@@ -1,0 +1,45 @@
+name: SDK independence
+on:
+  push:
+    branches: [refac/optional-official-packages]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  standalone:
+    name: Core SDK without official packages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - name: Remove maintainer package manifest from the available sources
+        run: |
+          mkdir -p "$RUNNER_TEMP/isolated-sdk"
+          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/isolated-sdk"
+          cd "$RUNNER_TEMP/isolated-sdk"
+          # No official package URLs may appear in the consumer manifest.
+          ! grep -E 'zengyengine/(character|navigation|physics-jolt|scripting-python|ui-markup|remote)/archive/' build.zig.zon
+          rm -rf tests/integration/official
+          # A lazy local dependency still requires its manifest in some Zig versions;
+          # an empty stand-in deliberately cannot resolve any provider.
+          mkdir -p tests/integration/official
+          printf '%s\n' '.{ .name = .zengy_official_integrations, .version = "0.1.0", .fingerprint = 0x9907ddd65d2fa478, .paths = .{ "build.zig", "build.zig.zon" } }' > tests/integration/official/build.zig.zon
+          printf '%s\n' 'const std = @import("std"); pub fn build(b: *std.Build) void { _ = b; @panic("Official integration manifest was resolved by default"); }' > tests/integration/official/build.zig
+          zig build -Dsdk-only=true --summary all
+          zig build test -Doptimize=ReleaseSafe --summary all
+          zig build cli -Doptimize=ReleaseSafe
+          zig build runtime -Doptimize=ReleaseSafe
+          zig build docs -Dzengy-profile=headless
+          zig build docs-check -Dzengy-profile=headless
+  integrations:
+    name: Explicit maintainer integration build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - run: zig build test -Dofficial-integrations=true -Doptimize=ReleaseSafe --summary all
+      - run: zig build run-village -Dofficial-integrations=true -Doptimize=ReleaseSafe
