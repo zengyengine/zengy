@@ -51,6 +51,8 @@ pub const Integration = struct {
 
 pub const Manifest = struct {
     name: []const u8 = "",
+    version: []const u8 = "",
+    engine: []const u8 = "",
     entry: []const u8 = "",
     dependencies: []const Dependency = &.{},
     installs: []const Install = &.{},
@@ -121,6 +123,12 @@ pub fn parse(arena: std.mem.Allocator, src: []const u8) Error!Manifest {
             .top => {
                 if (std.mem.eql(u8, key, "name")) {
                     m.name = try parseString(value);
+                } else if (std.mem.eql(u8, key, "version")) {
+                    if (m.version.len != 0) return error.InvalidValue;
+                    m.version = try parseString(value);
+                } else if (std.mem.eql(u8, key, "engine")) {
+                    if (m.engine.len != 0) return error.InvalidValue;
+                    m.engine = try parseString(value);
                 } else if (std.mem.eql(u8, key, "entry")) {
                     m.entry = try parseString(value);
                 } else return error.UnknownKey;
@@ -260,6 +268,8 @@ fn validateIntegration(integration: Integration) Error!void {
 }
 
 fn validate(m: Manifest) Error!void {
+    if (m.version.len != 0) _ = std.SemanticVersion.parse(m.version) catch return error.InvalidValue;
+    if (m.engine.len != 0) _ = std.SemanticVersion.parse(m.engine) catch return error.InvalidValue;
     if (m.integration) |integration| {
         if (m.name.len == 0) return error.InvalidName;
         try validateIntegration(integration);

@@ -13,9 +13,8 @@ const cwdFileExists = @import("process.zig").cwdFileExists;
 const runArgvIn = @import("process.zig").runArgvIn;
 const writeFileRelative = @import("project.zig").writeFileRelative;
 
-/// Verify that the immutable package archive matches the hash recorded by the official registry.
-fn verifyPackageArchive(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) !void {
-    const result = try std.process.run(allocator, io, .{ .argv = &.{ "zig", "fetch", pkg.url } });
+fn fetchArchiveHash(allocator: std.mem.Allocator, io: std.Io, url: []const u8) ![]u8 {
+    const result = try std.process.run(allocator, io, .{ .argv = &.{ "zig", "fetch", url } });
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
     switch (result.term) {
@@ -25,7 +24,13 @@ fn verifyPackageArchive(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialP
         },
         else => return error.PackageDownloadFailed,
     }
-    const hash = std.mem.trim(u8, result.stdout, " \t\r\n");
+    return allocator.dupe(u8, std.mem.trim(u8, result.stdout, " \t\r\n"));
+}
+
+/// Verify that the immutable package archive matches the hash recorded in its source pin.
+fn verifyPackageArchive(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) !void {
+    const hash = try fetchArchiveHash(allocator, io, pkg.url);
+    defer allocator.free(hash);
     if (!std.mem.eql(u8, hash, pkg.zig_hash)) {
         std.debug.print("Package hash mismatch for '{s}': expected {s}, got {s}\n", .{ pkg.name, pkg.zig_hash, hash });
         return error.PackageHashMismatch;
@@ -97,6 +102,85 @@ fn integrationManifest(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPa
     return result.stdout;
 }
 
+/// Managed community source support initially covers static modules and UI frontends.
+/// A tag is resolved once; the lock stores the actual repository, commit and Zig archive hash.
+pub fn installCommunity(allocator: std.mem.Allocator, io: std.Io, spec: []const u8) !void {
+    const sources = @import("community_source.zig");
+    const catalog = @import("catalog.zig");
+    const composer = @import("composer.zig");
+    const commands = @import("plugin_commands.zig");
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = try sources.parse(a, spec);
+    const commit = try sources.resolveCommit(a, io, source);
+    const url = try std.fmt.allocPrint(a, "{s}/archive/{s}.tar.gz", .{ source.repository, commit });
+    var package: OfficialPackageInfo = .{
+        .name = "community-source", .module = "", .summary = "", .repository = source.repository,
+        .kind = .zig_module, .commit = commit, .url = url, .community = true,
+    };
+    package.zig_hash = try fetchArchiveHash(a, io, url);
+    const bytes = try integrationManifest(a, io, package);
+    const metadata = try pkg_manifest.parse(a, bytes);
+    const integration = metadata.integration orelse return error.MissingIntegrationMetadata;
+    if (!std.mem.eql(u8, metadata.engine, catalog.engine_version)) return error.IncompatibleCommunitySdk;
+    _ = std.SemanticVersion.parse(metadata.version) catch return error.InvalidPackageVersion;
+    if (integration.registration == .native_plugin) return error.CommunityNativeIntegrationUnsupported;
+    // Legacy provisioning hooks are not automatically executed by the static composer.
+    if (metadata.dependencies.len != 0 or metadata.installs.len != 0) return error.CommunityProvisioningUnsupported;
+    package.name = metadata.name;
+    package.version = metadata.version;
+    package.module = integration.module;
+    const before = try catalog.readLock(a, io);
+    var after = try catalog.markDirect(a, try catalog.mergeLock(a, before, &.{package}), package.name);
+    const entries = try a.dupe(catalog.LockEntry, after.packages);
+    for (entries) |*entry| {
+        if (std.mem.eql(u8, entry.name, package.name)) entry.integration_manifest = bytes;
+    }
+    after.packages = entries;
+    const generated = try composer.renderLock(a, after);
+    const original_zon = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", a, .limited(2 * 1024 * 1024));
+    var already_locked = false;
+    for (before.packages) |entry| {
+        if (std.mem.eql(u8, entry.name, package.name)) already_locked = true;
+    }
+    if (!already_locked and try commands.hasDependency(a, original_zon, package.module)) return error.PackageModuleConflict;
+    errdefer commands.writeZonAtomically(io, "build.zig.zon", original_zon) catch {};
+    try installPlan(allocator, io, &.{package});
+    try catalog.writeLock(a, io, after);
+    composer.writeGenerated(io, generated) catch |err| {
+        std.debug.print("Package installed; composition will regenerate on next run ({s}).\n", .{@errorName(err)});
+    };
+}
+
+/// Reject accidental overwrites of user-owned Zig aliases, including the SDK alias.
+/// Managed operations may replace only aliases already owned by their prior lock.
+fn checkManagedAliases(allocator: std.mem.Allocator, source: []const u8, before: @import("catalog.zig").Lock, plan: []const OfficialPackageInfo) !void {
+    const commands = @import("plugin_commands.zig");
+    for (plan) |package| {
+        if (package.kind == .native_plugin) continue;
+        if (std.mem.eql(u8, package.module, "zengy")) return error.ReservedPackageModule;
+        var owned = false;
+        for (before.packages) |entry| {
+            if (std.mem.eql(u8, entry.name, package.name) and std.mem.eql(u8, entry.module, package.module)) owned = true;
+        }
+        if (!owned and try commands.hasDependency(allocator, source, package.module)) return error.PackageModuleConflict;
+    }
+}
+
+fn snapshotZon(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", allocator, .limited(2 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+}
+
+fn restoreZonOnFailure(io: std.Io, snapshot: ?[]const u8) void {
+    if (snapshot) |source| @import("plugin_commands.zig").writeZonAtomically(io, "build.zig.zon", source) catch |err| {
+        std.debug.print("Failed to restore build.zig.zon: {s}. Restore it from version control before retrying.\n", .{@errorName(err)});
+    };
+}
+
 pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -128,10 +212,15 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
         updated_lock.packages = entries;
         generated = try @import("composer.zig").renderLock(arena.allocator(), updated_lock);
     }
+    const original_zon = try snapshotZon(arena.allocator(), io);
+    if (managed) try checkManagedAliases(arena.allocator(), original_zon orelse return error.ZigProjectRequired, locked, plan);
+    errdefer restoreZonOnFailure(io, original_zon);
     try installPlan(allocator, io, plan);
     // Persist source pins only after every package in this request installed successfully.
     try catalog.writeLock(arena.allocator(), io, updated_lock);
-    if (generated) |files| try @import("composer.zig").writeGenerated(io, files);
+    if (generated) |files| @import("composer.zig").writeGenerated(io, files) catch |err| {
+        std.debug.print("Package installed; composition will regenerate on next run ({s}).\n", .{@errorName(err)});
+    };
 }
 
 fn installPlan(allocator: std.mem.Allocator, io: std.Io, plan: []const OfficialPackageInfo) !void {
@@ -169,9 +258,13 @@ pub fn restoreLocked(allocator: std.mem.Allocator, io: std.Io) !void {
     }
     lock.packages = entries;
     const generated = if (managed) try @import("composer.zig").renderLock(a, lock) else null;
+    const original_zon = try snapshotZon(a, io);
+    errdefer restoreZonOnFailure(io, original_zon);
     try installPlan(allocator, io, plan.items);
     if (entries.len != 0) try catalog.writeLock(a, io, lock);
-    if (generated) |files| try @import("composer.zig").writeGenerated(io, files);
+    if (generated) |files| @import("composer.zig").writeGenerated(io, files) catch |err| {
+        std.debug.print("Packages restored; composition will regenerate on next run ({s}).\n", .{@errorName(err)});
+    };
 }
 
 pub fn removeOfficial(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
@@ -221,6 +314,9 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
     const a = arena.allocator();
     const name = if (std.mem.indexOfScalar(u8, spec, '@')) |at| spec[0..at] else spec;
     const before = try catalog.readLock(a, io);
+    for (before.packages) |entry| {
+        if (std.mem.eql(u8, entry.name, name) and entry.repository != null) return error.CommunityUpdateRequiresExplicitSource;
+    }
     const retained = try catalog.removeRoot(a, before, name);
     const plan = try catalog.fetchPlan(a, io, spec, retained);
     var after = try catalog.markDirect(a, try catalog.mergeLock(a, retained, plan), name);
@@ -240,6 +336,7 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
     const source = try std.Io.Dir.cwd().readFileAlloc(io, "game.toml", a, .limited(4 * 1024 * 1024));
     const manifest = try toml_format.TomlService.parseGameManifest(a, source);
     const original_zon = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", a, .limited(2 * 1024 * 1024));
+    try checkManagedAliases(a, original_zon, before, plan);
     var updated_zon: []const u8 = original_zon;
     for (before.packages) |previous| {
         var same_module = false;
@@ -418,6 +515,10 @@ pub fn installPluginSpec(allocator: std.mem.Allocator, io: std.Io, spec: []const
     const is_url = std.mem.startsWith(u8, spec, "https://") or std.mem.startsWith(u8, spec, "http://");
     const has_slash = std.mem.indexOfScalar(u8, spec, '/') != null;
     if (is_url or has_slash) {
+        if ((try @import("project.zig").managedProfile(allocator, io)) != null) {
+            try installCommunity(allocator, io, spec);
+            return;
+        }
         var repo_part = spec;
         var tag: ?[]const u8 = null;
         if (std.mem.lastIndexOfScalar(u8, spec, '@')) |at_idx| {

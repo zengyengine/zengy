@@ -16,6 +16,7 @@ pub const OfficialPackageInfo = struct {
     commit: []const u8 = "",
     zig_hash: []const u8 = "",
     url: []const u8 = "",
+    community: bool = false,
 };
 
 pub const Requirement = struct {
@@ -77,7 +78,7 @@ pub fn parse(allocator: std.mem.Allocator, json: []const u8) !Registry {
     const registry = try std.json.parseFromSliceLeaky(Registry, allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     if (registry.schema_version != 1) return error.UnsupportedRegistrySchema;
     for (registry.packages, 0..) |entry, index| {
-        if (!validName(entry.name, '-') or !validName(entry.module, '_')) return error.InvalidRegistryEntry;
+        if (!validName(entry.name, '-') or !validName(entry.module, '_') or std.mem.eql(u8, entry.module, "zengy")) return error.InvalidRegistryEntry;
         const expected = try std.fmt.allocPrint(allocator, "https://github.com/zengyengine/{s}", .{entry.name});
         if (!std.mem.eql(u8, entry.repository, expected)) return error.InvalidRegistryEntry;
         _ = try parseKind(entry.kind);
@@ -165,6 +166,7 @@ pub const LockEntry = struct {
     commit: []const u8,
     zig_hash: []const u8,
     integration_manifest: []const u8 = "",
+    repository: ?[]const u8 = null,
     direct: bool = true,
     dependencies: ?[]const Requirement = null,
 };
@@ -178,10 +180,14 @@ pub const Lock = struct {
 pub const lock_path = "zengy.lock.json";
 
 fn lockEntry(package: OfficialPackageInfo) LockEntry {
-    return .{ .name = package.name, .version = package.version, .module = package.module, .kind = package.kind, .commit = package.commit, .zig_hash = package.zig_hash, .direct = false, .dependencies = package.dependencies };
+    return .{ .name = package.name, .version = package.version, .module = package.module, .kind = package.kind, .commit = package.commit, .zig_hash = package.zig_hash, .direct = false, .dependencies = package.dependencies, .repository = if (package.community) package.repository else null };
 }
 
 fn sameEntry(a: LockEntry, b: LockEntry) bool {
+    if ((a.repository == null) != (b.repository == null)) return false;
+    if (a.repository) |repository| {
+        if (!std.mem.eql(u8, repository, b.repository.?)) return false;
+    }
     return std.mem.eql(u8, a.name, b.name) and
         std.mem.eql(u8, a.version, b.version) and
         std.mem.eql(u8, a.module, b.module) and
@@ -196,6 +202,10 @@ fn validateLock(lock: Lock) !void {
     for (lock.packages, 0..) |entry, index| {
         if (!validName(entry.name, '-') or !validName(entry.module, '_') or !validCommit(entry.commit) or !validHash(entry.zig_hash)) return error.InvalidPackageLock;
         _ = std.SemanticVersion.parse(entry.version) catch return error.InvalidPackageLock;
+        if (std.mem.eql(u8, entry.module, "zengy")) return error.InvalidPackageLock;
+        if (entry.repository) |repository| {
+            if (!@import("community_source.zig").isRepository(repository) or entry.kind == .native_plugin) return error.InvalidPackageLock;
+        }
         for (lock.packages[0..index]) |previous| {
             if (std.mem.eql(u8, previous.name, entry.name) or std.mem.eql(u8, previous.module, entry.module)) return error.InvalidPackageLock;
         }
@@ -295,11 +305,13 @@ pub fn removeRoot(allocator: std.mem.Allocator, lock: Lock, name: []const u8) !L
 /// Reconstruct an official source identity from the lock without consulting the registry.
 pub fn packageFromLock(allocator: std.mem.Allocator, entry: LockEntry) !OfficialPackageInfo {
     if (!validName(entry.name, '-') or !validName(entry.module, '_') or !validCommit(entry.commit) or !validHash(entry.zig_hash)) return error.InvalidPackageLock;
-    const repo = try std.fmt.allocPrint(allocator, "https://github.com/zengyengine/{s}", .{entry.name});
+    const repo = entry.repository orelse try std.fmt.allocPrint(allocator, "https://github.com/zengyengine/{s}", .{entry.name});
+    if (!@import("community_source.zig").isRepository(repo)) return error.InvalidPackageLock;
     return .{
         .name = entry.name, .module = entry.module, .summary = "", .repository = repo,
         .kind = entry.kind, .version = entry.version, .commit = entry.commit,
         .zig_hash = entry.zig_hash, .dependencies = entry.dependencies orelse &.{},
+        .community = entry.repository != null,
         .url = try std.fmt.allocPrint(allocator, "{s}/archive/{s}.tar.gz", .{ repo, entry.commit }),
     };
 }
