@@ -1,0 +1,21 @@
+name: Community package candidate
+on:
+  push:
+    branches: [refac/community-package-sources]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: community-package-candidate
+  cancel-in-progress: true
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - run: zig test tools/cli/community_source.zig
+      - run: zig build test -Doptimize=ReleaseSafe --summary all
+      - run: zig build cli -Doptimize=ReleaseSafe --summary all
