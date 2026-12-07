@@ -1,0 +1,7 @@
+[game]
+title = "install-test"
+width = 1280
+height = 720
+mode = "2d"
+# Exercised by `zengy install` (reads this file). The path is relative to this project folder.
+plugins = ["physics-jolt"]

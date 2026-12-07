@@ -1,0 +1,38 @@
+{
+  "id": "canvas_charts",
+  "title": "03: UiCanvas Vector Primitives",
+  "subtitle": "Demonstrates immediate-mode vector drawing inside a retained UI node via UiCanvas (circles, arcs, Beziers, and bars).",
+  "how_to_test": "Watch the real-time animated arc gauge, quadratic Bezier curve, and bar chart; press F1 to inspect the UiCanvas node bounds.",
+  "theme": "dark",
+  "nodes": [
+    {
+      "id": "s3_card",
+      "kind": "panel",
+      "style": {
+        "position": "absolute",
+        "left": 20,
+        "top": 122,
+        "width": 1240,
+        "height": 500,
+        "padding": 16,
+        "gap": 12,
+        "corner_radius": 12,
+        "shadow": true
+      },
+      "children": [
+        {
+          "id": "s3_hdr",
+          "kind": "label",
+          "text": "Live UiCanvas Vector Telemetry (Animated Arc Gauge, Quadratic Bezier & Bar Chart)",
+          "style": { "font_scale": 1.8, "min_height": 28, "transparent": true }
+        },
+        {
+          "id": "s3_canvas",
+          "kind": "panel",
+          "on_render": "canvas_telemetry",
+          "style": { "width": 1208, "height": 420, "padding": 0, "corner_radius": 10, "inset": true }
+        }
+      ]
+    }
+  ]
+}

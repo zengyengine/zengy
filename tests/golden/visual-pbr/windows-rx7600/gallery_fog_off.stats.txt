@@ -1,0 +1,13 @@
+name=gallery_fog_off
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=1.1012
+p50_luma=0.3835
+p95_luma=3.7353
+speckle=0
+contrast=193.00
+hf_energy=3.4654
+hf_floor=3.0958
+luma_floor=129.6657

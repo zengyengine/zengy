@@ -1,0 +1,181 @@
+//! Real-adapter integration test for the example Fog of War plugin.
+extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+
+fn requireGpu() bool {
+    const value = getenv("ZENGY_REQUIRE_GPU") orelse return false;
+    return value[0] == '1' and value[1] == 0;
+}
+
+const std = @import("std");
+const engine = @import("engine");
+const graphics = @import("graphics");
+const prism = @import("prism");
+const wgpu_gpu = @import("wgpu_gpu");
+const gpu_3d = @import("gpu_3d");
+const render_3d = @import("render_3d");
+const fog_of_war = @import("fog_of_war");
+
+const gpu = graphics.gpu;
+const frame = graphics.frame;
+const pbr = render_3d.pbr;
+const math3d = render_3d.math3d;
+
+fn provideGraphicsLifetimeCapability(_: *anyopaque) !void {}
+
+fn testGraphicsLifetimeModule() engine.Module {
+    return .{
+        .descriptor = .{
+            .id = "tests.graphics_lifetime",
+            .version = "1.0.0",
+            .provides_capabilities = &.{"engine.graphics.device/1"},
+        },
+        .build = provideGraphicsLifetimeCapability,
+    };
+}
+
+const Fixture = struct {
+    allocator: std.mem.Allocator,
+    device: *wgpu_gpu.Device,
+    g: gpu.GpuDevice,
+    r3d: gpu_3d.Renderer3D,
+    renderer: gpu_3d.PbrRenderer,
+    textures: graphics.textures.TextureStore,
+
+    fn init(allocator: std.mem.Allocator) !*Fixture {
+        const device = wgpu_gpu.Device.initHeadless(allocator) catch |err| {
+            if (requireGpu()) return err;
+            return error.SkipZigTest;
+        };
+        errdefer device.deinit();
+        const self = try allocator.create(Fixture);
+        self.* = .{
+            .allocator = allocator,
+            .device = device,
+            .g = device.gpuDevice(),
+            .r3d = gpu_3d.Renderer3D.init(allocator),
+            .renderer = undefined,
+            .textures = graphics.textures.TextureStore.init(allocator),
+        };
+        self.renderer = try gpu_3d.PbrRenderer.init(allocator, &self.r3d);
+        return self;
+    }
+
+    fn deinit(self: *Fixture) void {
+        const allocator = self.allocator;
+        self.renderer.deinit();
+        self.r3d.deinit();
+        self.textures.deinit(self.g);
+        self.device.deinit();
+        allocator.destroy(self);
+    }
+
+    fn renderFrame(self: *Fixture, width: u32, height: u32) ![]u8 {
+        const format: gpu.TextureFormat = .rgba8_unorm;
+        const target = try self.g.createTexture(.{
+            .width = width,
+            .height = height,
+            .format = format,
+            .usage = .{ .render_attachment = true, .copy_src = true },
+        });
+        defer self.g.destroyTexture(target);
+        const view = try self.g.createTextureView(.{ .texture = target });
+        defer self.g.destroyTextureView(view);
+
+        var recorder = gpu.CommandRecorder.init(self.allocator);
+        defer recorder.deinit();
+        var input: frame.FrameInput = .{
+            .device = self.g,
+            .recorder = &recorder,
+            .textures = &self.textures,
+            .target = .{ .width = width, .height = height, .dpi_scale = 1, .color_format = format },
+            .clear = .{ .r = 1, .g = 0, .b = 1, .a = 1 },
+            .draw_commands = &.{},
+            .color_target = .{ .view = view },
+        };
+        const renderer = self.renderer.frameRenderer();
+        var submitted = false;
+        defer if (renderer.frame_result) |notify| notify(renderer.ctx, submitted);
+        try renderer.render(renderer.ctx, &input);
+        try recorder.finish();
+        try self.g.submit(recorder.slice());
+        submitted = true;
+
+        const row_pitch = gpu.alignedBytesPerRow(width * 4);
+        const staging = try self.g.createBuffer(.{
+            .size = @as(u64, row_pitch) * height,
+            .usage = .{ .map_read = true, .copy_dst = true },
+        });
+        defer self.g.destroyBuffer(staging);
+        var copy = gpu.CommandRecorder.init(self.allocator);
+        defer copy.deinit();
+        try copy.copyTextureToBuffer(.{ .texture = target }, staging, .{ .bytes_per_row = row_pitch, .rows_per_image = height }, .{ .width = width, .height = height });
+        try self.g.submit(copy.slice());
+        const raw = try self.allocator.alloc(u8, @as(usize, row_pitch) * height);
+        defer self.allocator.free(raw);
+        try self.g.readBufferBlocking(staging, 0, raw);
+        const tight = try self.allocator.alloc(u8, @as(usize, width) * 4 * height);
+        for (0..height) |row| @memcpy(tight[row * width * 4 ..][0 .. width * 4], raw[row * row_pitch ..][0 .. width * 4]);
+        return tight;
+    }
+};
+
+fn sceneFrame() pbr.ExtractedPbrFrame {
+    const eye = [_]f32{ 0, 1, 5 };
+    const view = math3d.Mat4.lookAt(.{ .x = eye[0], .y = eye[1], .z = eye[2] }, .{ .x = 0, .y = 0, .z = 0 }, .{ .x = 0, .y = 1, .z = 0 });
+    const proj = math3d.Mat4.perspective(std.math.pi / 3.0, 1.0, 0.1, 100.0);
+    var result: pbr.ExtractedPbrFrame = .{};
+    result.camera_position = eye;
+    const forward = math3d.Vec3.normalize(.{ .x = -eye[0], .y = -eye[1], .z = -eye[2] });
+    result.camera_forward = .{ forward.x, forward.y, forward.z };
+    result.view_matrix = view.m;
+    result.proj_matrix = proj.m;
+    result.view_proj = math3d.Mat4.mul(proj, view).m;
+    result.sky.kind = .solid_color;
+    result.sky.solid_color = .{ 0.8, 0.8, 0.8 };
+    result.post_process.bloom.enabled = false;
+    return result;
+}
+
+fn luma(pixels: []const u8, width: u32, x: u32, y: u32) f32 {
+    const i = (@as(usize, y) * width + x) * 4;
+    return 0.2126 * @as(f32, @floatFromInt(pixels[i])) +
+        0.7152 * @as(f32, @floatFromInt(pixels[i + 1])) +
+        0.0722 * @as(f32, @floatFromInt(pixels[i + 2]));
+}
+
+test "Fog of War plugin blends its WGSL mask into the live PBR frame and releases resources on shutdown" {
+    var fixture = try Fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(fog_of_war.FogOfWarState, .{});
+    const state = app.resources.get(fog_of_war.FogOfWarState).?;
+    try app.registerModule(prism.module());
+    try app.registerModule(testGraphicsLifetimeModule());
+    try app.addPlugin(fog_of_war.FogOfWarPlugin);
+    try app.initialize();
+
+    const service = app.resources.get(prism.PrismService).?;
+    fixture.renderer.setPrismService(service);
+    var renderer_attached = true;
+    defer if (renderer_attached) fixture.renderer.clearPrismService(service);
+
+    const backend = fixture.renderer.vtable();
+    var data = sceneFrame();
+    try backend.beginPbrFrame(backend.ctx, &data);
+    const pixels = try fixture.renderFrame(96, 96);
+    defer std.testing.allocator.free(pixels);
+
+    const revealed = luma(pixels, 96, 48, 48);
+    const obscured = luma(pixels, 96, 4, 4);
+    try std.testing.expectEqual(@as(u64, 1), state.frames_recorded);
+    try std.testing.expect(revealed > obscured + 24);
+    try std.testing.expectEqual(@as(usize, 1), service.extensions.count());
+
+    fixture.renderer.clearPrismService(service);
+    renderer_attached = false;
+    app.shutdown();
+    try std.testing.expectEqual(@as(?gpu.RenderPipelineHandle, null), state.pipeline);
+    try std.testing.expectEqual(@as(?gpu.ShaderModuleHandle, null), state.shader);
+}

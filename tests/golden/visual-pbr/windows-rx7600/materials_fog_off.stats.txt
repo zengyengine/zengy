@@ -1,0 +1,13 @@
+name=materials_fog_off
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=0.5512
+p50_luma=0.5000
+p95_luma=1.1356
+speckle=2
+contrast=163.00
+hf_energy=3.8185
+hf_floor=2.5643
+luma_floor=139.2178

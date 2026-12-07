@@ -1,0 +1,8 @@
+{
+  "id": "scene_01_inventory_catalog",
+  "title": "01: Inventory, Drag & Drop, 10k Virtual Catalog",
+  "subtitle": "Demonstrates an 8x5 inventory grid, 4-slot bag zone, PNG icons, 10k-row virtualized catalog, and live search filtering.",
+  "how_to_test": "Drag items between Grid and Bag slots; hover items for tooltips; scroll/click Buy in the catalog; type in Filter; press I (add) or L (locale).",
+  "theme": "dark",
+  "nodes": []
+}

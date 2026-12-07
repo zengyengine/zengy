@@ -1,0 +1,13 @@
+name=vol_room_fog_off
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=0.0199
+p50_luma=0.0083
+p95_luma=0.1133
+speckle=0
+contrast=130.00
+hf_energy=1.8051
+hf_floor=1.8867
+luma_floor=93.3062

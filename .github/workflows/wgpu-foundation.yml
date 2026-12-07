@@ -1,0 +1,57 @@
+name: wgpu foundation
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/renderer/gpu/wgpu/**'
+      - 'tools/wgpu/**'
+      - 'examples/visual-wgpu/**'
+      - 'src/platform/backends/sdl3/**'
+      - 'packages/render/**'
+      - 'src/renderer/gpu/**'
+      - 'build.zig'
+      - '.github/workflows/wgpu-foundation.yml'
+  pull_request:
+    paths:
+      - 'src/renderer/gpu/wgpu/**'
+      - 'tools/wgpu/**'
+      - 'examples/visual-wgpu/**'
+      - 'src/platform/backends/sdl3/**'
+      - 'packages/render/**'
+      - 'src/renderer/gpu/**'
+      - 'build.zig'
+      - '.github/workflows/wgpu-foundation.yml'
+permissions:
+  contents: read
+jobs:
+  cpu-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test shader candidate transformations
+        run: python -m unittest discover -s tools/wgpu -p 'test_*.py' -v
+  native-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Install pinned native SDK
+        run: python tools/wgpu/install_wgpu.py --output .deps/wgpu-native
+      - name: Compile and link every example on the wgpu stack
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path .deps/wgpu-native).Path
+          zig build build-wgpu-examples "-Dwgpu-root=$root" -Doptimize=ReleaseSafe
+      - name: GPU conformance tests (optional on hosted Windows)
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path .deps/wgpu-native).Path
+          zig build test-wgpu-gpu "-Dwgpu-root=$root"

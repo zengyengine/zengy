@@ -1,0 +1,13 @@
+name=acne_ref
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=1.2802
+p50_luma=0.3913
+p95_luma=4.3878
+speckle=0
+contrast=146.00
+hf_energy=2.5978
+hf_floor=2.3751
+luma_floor=113.5284

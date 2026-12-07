@@ -1,0 +1,13 @@
+name=vol_room_default
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=0.0401
+p50_luma=0.0274
+p95_luma=0.1286
+speckle=0
+contrast=125.00
+hf_energy=1.7747
+hf_floor=1.8594
+luma_floor=104.3342

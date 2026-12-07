@@ -1,0 +1,13 @@
+name=gallery_hybrid_ssr
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=1.1039
+p50_luma=0.3879
+p95_luma=3.7478
+speckle=4
+contrast=192.00
+hf_energy=3.6219
+hf_floor=3.2075
+luma_floor=132.8536

@@ -1,0 +1,13 @@
+name=closeup_default
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=1.1698
+p50_luma=0.6080
+p95_luma=5.0759
+speckle=0
+contrast=162.00
+hf_energy=2.4633
+hf_floor=1.9201
+luma_floor=116.5136

@@ -1,0 +1,106 @@
+//! Agnostic ECS Animation Domain (`official.animation`, `engine.animation/1`).
+//!
+//! Provides `TargetId`-addressed `AnimationClip`s, `AnimationPlayer` / `AnimationTarget`
+//! ECS components, multi-clip weighted blending, and `.frame` / `.fixed` playback clocks.
+
+pub const clip = @import("clip.zig");
+pub const player = @import("player.zig");
+pub const systems = @import("systems.zig");
+pub const mod = @import("module.zig");
+pub const parameters = @import("parameters.zig");
+pub const pose = @import("pose.zig");
+pub const blend_space = @import("blend_space.zig");
+pub const state_machine = @import("state_machine.zig");
+pub const layers = @import("layers.zig");
+pub const root_motion = @import("root_motion.zig");
+pub const attachments = @import("attachments.zig");
+pub const ik = @import("ik.zig");
+pub const assets = @import("assets.zig");
+pub const assets_pkg = @import("assets");
+
+pub const MODULE_OWNER_ID = mod.MODULE_OWNER_ID;
+pub const module = mod.module;
+
+pub const TargetId = clip.TargetId;
+pub const targetIdFromPath = clip.targetIdFromPath;
+pub const targetIdFromName = clip.targetIdFromName;
+pub const Interpolation = clip.Interpolation;
+pub const TrackPath = clip.TrackPath;
+pub const Curve = clip.Curve;
+pub const Track = clip.Track;
+pub const ClipEvent = clip.ClipEvent;
+pub const TargetSample = clip.TargetSample;
+pub const AnimationClip = clip.AnimationClip;
+
+pub const PlaybackMode = player.PlaybackMode;
+pub const AnimationClock = player.AnimationClock;
+pub const ActiveAnimation = player.ActiveAnimation;
+pub const AnimationPlayer = player.AnimationPlayer;
+pub const AnimationTarget = player.AnimationTarget;
+pub const AnimationTransitions = player.AnimationTransitions;
+pub const AnimationMask = player.AnimationMask;
+pub const AnimationGraphNode = player.AnimationGraphNode;
+pub const AnimationGraph = player.AnimationGraph;
+
+pub const AnimationService = systems.AnimationService;
+pub const LoadedControllerAsset = systems.LoadedControllerAsset;
+pub const AnimationEventPayload = systems.AnimationEventPayload;
+pub const evaluateGraphNode = systems.evaluateGraphNode;
+pub const registerWithAssetService = systems.registerWithAssetService;
+pub const animatorAdvanceSystem = systems.animatorAdvanceSystem;
+pub const animatorApplySystem = systems.animatorApplySystem;
+pub const SetAdvance = systems.SetAdvance;
+pub const SetApply = systems.SetApply;
+
+pub const ParamType = parameters.ParamType;
+pub const ParamValue = parameters.ParamValue;
+pub const ParameterDef = parameters.ParameterDef;
+pub const ParameterSet = parameters.ParameterSet;
+
+pub const BonePose = pose.BonePose;
+pub const slerpShortestPath = pose.slerpShortestPath;
+pub const blendPose = pose.blendPose;
+pub const addPose = pose.addPose;
+pub const PoseBuffer = pose.PoseBuffer;
+
+pub const Sample1D = blend_space.Sample1D;
+pub const BlendResult1D = blend_space.BlendResult1D;
+pub const BlendSpace1D = blend_space.BlendSpace1D;
+pub const Sample2D = blend_space.Sample2D;
+pub const WeightedClip = blend_space.WeightedClip;
+pub const BlendResult2D = blend_space.BlendResult2D;
+pub const BlendSpace2D = blend_space.BlendSpace2D;
+
+pub const ConditionOp = state_machine.ConditionOp;
+pub const TransitionCondition = state_machine.TransitionCondition;
+pub const TransitionMode = state_machine.TransitionMode;
+pub const StateTransition = state_machine.StateTransition;
+pub const StateKind = state_machine.StateKind;
+pub const AnimationState = state_machine.AnimationState;
+pub const AnimationStateMachine = state_machine.AnimationStateMachine;
+pub const EventInterval = state_machine.EventInterval;
+pub const StepResult = state_machine.StepResult;
+pub const StateMachineRuntime = state_machine.StateMachineRuntime;
+
+pub const LayerBlendMode = layers.LayerBlendMode;
+pub const AnimationLayer = layers.AnimationLayer;
+
+pub const RootMotionDelta = root_motion.RootMotionDelta;
+pub const RootMotionExtractor = root_motion.RootMotionExtractor;
+
+pub const BoneAttachment = attachments.BoneAttachment;
+pub const syncBoneAttachmentsSystem = attachments.syncBoneAttachmentsSystem;
+
+pub const LookAtConstraint = ik.LookAtConstraint;
+pub const solveLookAt = ik.solveLookAt;
+pub const TwoBoneIKResult = ik.TwoBoneIKResult;
+pub const TwoBoneIK = ik.TwoBoneIK;
+pub const solveTwoBone = ik.solveTwoBone;
+pub const IKRig = ik.IKRig;
+pub const LookAtConstraintComponent = ik.LookAtConstraintComponent;
+pub const TwoBoneIKConstraint = ik.TwoBoneIKConstraint;
+pub const applyIKSystem = ik.applyIKSystem;
+
+pub const ControllerValidationError = assets.ControllerValidationError;
+pub const AnimationControllerAsset = assets.AnimationControllerAsset;
+pub const Animator = assets.Animator;

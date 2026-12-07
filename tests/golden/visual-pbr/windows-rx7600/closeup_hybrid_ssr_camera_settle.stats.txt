@@ -1,0 +1,13 @@
+name=closeup_hybrid_ssr_camera_settle
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=1.0268
+p50_luma=0.3465
+p95_luma=5.3660
+speckle=1
+contrast=203.00
+hf_energy=3.2931
+hf_floor=2.6176
+luma_floor=118.1429

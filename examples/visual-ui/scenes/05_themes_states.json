@@ -1,0 +1,60 @@
+{
+  "id": "themes_states",
+  "title": "05: UiTheme, Materials & NineSlice",
+  "subtitle": "Demonstrates runtime UiTheme presets (Dark / Light / High Contrast), hover/pressed/disabled state styles, and ShadowSpec.",
+  "how_to_test": "Click Dark, Light, or High Contrast to restyle the preview card live; hover/click Interactive Button vs Disabled Button.",
+  "theme": "dark",
+  "nodes": [
+    {
+      "id": "s5_card",
+      "kind": "panel",
+      "style": {
+        "position": "absolute",
+        "left": 20,
+        "top": 122,
+        "width": 1240,
+        "height": 500,
+        "padding": 18,
+        "gap": 14,
+        "corner_radius": 12,
+        "shadow": true
+      },
+      "children": [
+        {
+          "id": "s5_hdr",
+          "kind": "label",
+          "text": "Live UiTheme Presets & State Styles",
+          "style": { "font_scale": 1.8, "min_height": 28, "transparent": true }
+        },
+        {
+          "id": "s5_theme_row",
+          "kind": "panel",
+          "style": { "direction": "row", "gap": 12, "height": 44, "min_height": 44, "padding": 0, "transparent": true },
+          "children": [
+            { "id": "s5_dark", "kind": "button", "text": "Dark Theme", "action": "s5.theme.dark", "focusable": true, "style": { "width": 180, "height": 40, "text_align": "center", "corner_radius": 8, "accent": true } },
+            { "id": "s5_light", "kind": "button", "text": "Light Theme", "action": "s5.theme.light", "focusable": true, "style": { "width": 180, "height": 40, "text_align": "center", "corner_radius": 8 } },
+            { "id": "s5_hc", "kind": "button", "text": "High Contrast", "action": "s5.theme.hc", "focusable": true, "style": { "width": 180, "height": 40, "text_align": "center", "corner_radius": 8 } }
+          ]
+        },
+        {
+          "id": "s5_states_row",
+          "kind": "panel",
+          "style": { "direction": "row", "gap": 14, "height": 56, "min_height": 56, "padding": 0, "transparent": true },
+          "children": [
+            { "id": "st_norm", "kind": "button", "text": "Interactive (Hover + Press)", "focusable": true, "style": { "width": 280, "height": 48, "text_align": "center", "corner_radius": 8, "accent": true, "shadow": true } },
+            { "id": "st_dis", "kind": "button", "text": "Disabled State", "disabled": true, "style": { "width": 220, "height": 48, "text_align": "center", "corner_radius": 8 } }
+          ]
+        },
+        {
+          "id": "s5_preview_card",
+          "kind": "panel",
+          "style": { "height": 220, "padding": 16, "gap": 10, "corner_radius": 10, "inset": true },
+          "children": [
+            { "id": "s5_preview_title", "kind": "label", "text": "Themed Surface Preview", "style": { "font_scale": 1.7, "transparent": true } },
+            { "id": "s5_preview_desc", "kind": "label", "text": "Switch themes above to update surface, border, accent, and text tokens live.", "style": { "font_scale": 1.5, "transparent": true } }
+          ]
+        }
+      ]
+    }
+  ]
+}

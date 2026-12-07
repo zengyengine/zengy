@@ -1,0 +1,13 @@
+name=materials_shadows_off
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=0.8821
+p50_luma=0.9251
+p95_luma=1.3914
+speckle=0
+contrast=66.00
+hf_energy=2.6534
+hf_floor=2.0665
+luma_floor=120.7632

@@ -1,0 +1,440 @@
+//! Engine Microbenchmark Suite (`benchmarks/main.zig`).
+//!
+//! Measures representative hot-path workloads (Phase C):
+//! 1. `World.spawn` + `World.set` (10,000 entities)
+//! 2. `World.query` iteration (10,000 entities x 100 frames = 1M updates)
+//! 3. `EventBus.post` + `EventBus.drain` (10,000 events)
+//! 4. `UiTree.layoutTree` + `UiTree.paint` (1,000 nodes)
+//! 5. `Scene` 2D transform propagation (1,000 entities)
+//!
+//! Run with: `zig build run-bench -Doptimize=ReleaseFast`
+
+const std = @import("std");
+const engine = @import("engine");
+const graphics = @import("graphics");
+const ui_core = @import("ui_core");
+const scene = @import("scene");
+const json_format = @import("json_format");
+const task_pool_bench = @import("task_pool.zig");
+
+const Position = struct { x: f32 = 0, y: f32 = 0 };
+const Velocity = struct { x: f32 = 1, y: f32 = 2 };
+
+fn elapsedNs(io: std.Io, start: std.Io.Timestamp) i96 {
+    const end = std.Io.Clock.now(.awake, io);
+    return start.durationTo(end).nanoseconds;
+}
+
+fn noOpSystem(_: *engine.SystemContext) !void {}
+
+fn PluginBenchmark(comptime index: usize) type {
+    return struct {
+        pub const id = "bench.plugin." ++ std.fmt.comptimePrint("{d}", .{index});
+
+        pub fn build(app: *engine.App) !void {
+            try app.addSystem(.{
+                .name = "bench.plugin_system." ++ std.fmt.comptimePrint("{d}", .{index}),
+                .run = noOpSystem,
+            });
+        }
+    };
+}
+
+const PluginBenchTimes = struct {
+    registration_ns: i96,
+    startup_ns: i96,
+    hundred_frames_ns: i96,
+};
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+
+    std.debug.print("=== Zengy Benchmark Suite ===\n", .{});
+
+    // 1. World spawn + set (10,000 entities)
+    var world = engine.World.init(allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    _ = try world.registerComponent(Position);
+    _ = try world.registerComponent(Velocity);
+
+    const t_spawn0 = std.Io.Clock.now(.awake, io);
+    for (0..10_000) |i| {
+        const e = try world.spawn();
+        try world.set(e, Position, .{ .x = @floatFromInt(i), .y = 0 });
+        try world.set(e, Velocity, .{ .x = 60.0, .y = 30.0 });
+    }
+    const spawn_ns = elapsedNs(io, t_spawn0);
+    std.debug.print(
+        "1. World spawn+set (10k entities): {d:.3} ms ({d} ns/entity)\n",
+        .{ @as(f64, @floatFromInt(spawn_ns)) / 1_000_000.0, @divTrunc(spawn_ns, 10_000) },
+    );
+
+    // 2. Query iteration (10k entities x 100 frames = 1M entity updates)
+    const t_query0 = std.Io.Clock.now(.awake, io);
+    var checksum: f64 = 0;
+    for (0..100) |_| {
+        var q = try world.query(.{ .write = .{Position}, .read = .{Velocity} });
+        defer q.deinit();
+        while (q.next()) |row| {
+            const p = row.write(Position);
+            const v = row.read(Velocity);
+            p.x += v.x * 0.016;
+            p.y += v.y * 0.016;
+            checksum += p.x;
+        }
+    }
+    const query_ns = elapsedNs(io, t_query0);
+    std.mem.doNotOptimizeAway(checksum);
+    std.debug.print(
+        "2. Query iter (10k x 100 = 1M updates): {d:.3} ms ({d} ns/update)\n",
+        .{ @as(f64, @floatFromInt(query_ns)) / 1_000_000.0, @divTrunc(query_ns, 1_000_000) },
+    );
+
+    // 3. EventBus post + drain (10,000 events)
+    var bus = engine.EventBus.init(allocator, 16_384, .drop_newest);
+    defer bus.deinit();
+
+    const Counter = struct {
+        n: usize = 0,
+        fn cb(raw: ?*anyopaque, _: engine.EventEnvelope) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.n += 1;
+        }
+    };
+    var counter = Counter{};
+    _ = try bus.subscribe(1, "bench.ev", Counter.cb, &counter);
+
+    const t_ev0 = std.Io.Clock.now(.awake, io);
+    for (0..10_000) |_| {
+        try bus.post(.{ .name = "bench.ev", .payload = "payload" });
+    }
+    _ = bus.drain();
+    const ev_ns = elapsedNs(io, t_ev0);
+    std.debug.print(
+        "3. EventBus post+drain (10k events): {d:.3} ms ({d} ns/event)\n",
+        .{ @as(f64, @floatFromInt(ev_ns)) / 1_000_000.0, @divTrunc(ev_ns, 10_000) },
+    );
+
+    // 4. UiTree layout + paint (1,000 nodes)
+    var tree = ui_core.UiTree.init(allocator);
+    defer tree.deinit();
+    const root = try tree.createNode(null, .{ .id = "root", .kind = .panel });
+    for (0..1000) |_| {
+        _ = try tree.createNode(root, .{ .id = "row", .kind = .label, .text = "item" });
+    }
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(allocator);
+
+    const t_ui0 = std.Io.Clock.now(.awake, io);
+    for (0..10) |_| {
+        tree.layoutTree(1280, 720);
+        cmds.clearRetainingCapacity();
+        try tree.paint(allocator, &cmds);
+    }
+    const ui_ns = elapsedNs(io, t_ui0);
+    std.debug.print(
+        "4. UiTree layout+paint (1k nodes x 10): {d:.3} ms ({d:.3} ms/frame)\n",
+        .{ @as(f64, @floatFromInt(ui_ns)) / 1_000_000.0, @as(f64, @floatFromInt(ui_ns)) / 10_000_000.0 },
+    );
+
+    // 5. Scene 2D transform propagation (1,000 entities)
+    var app = engine.App.init(allocator, .{ .max_frames = 10 });
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    const parent = try app.world.spawn();
+    try app.world.set(parent, scene.Transform2D, .{ .x = 10, .y = 20 });
+    for (0..999) |_| {
+        const c = try app.world.spawn();
+        try app.world.set(c, scene.Transform2D, .{ .x = 1, .y = 1 });
+        try app.world.set(c, scene.Parent, .{ .entity = parent });
+    }
+    const t_sc0 = std.Io.Clock.now(.awake, io);
+    try app.run();
+    const sc_ns = elapsedNs(io, t_sc0);
+    std.debug.print(
+        "5. Scene2D propagate (1k entities x 10 frames): {d:.3} ms ({d:.3} ms/frame)\n",
+        .{ @as(f64, @floatFromInt(sc_ns)) / 1_000_000.0, @as(f64, @floatFromInt(sc_ns)) / 10_000_000.0 },
+    );
+
+    // 7. Despawn cost vs. number of registered component types (membership index regression guard)
+    inline for (.{ 8, 100, 400 }) |type_count| {
+        var w = engine.World.init(allocator, .{ .index = 1, .generation = 1 });
+        defer w.deinit();
+        var name_buf: [32]u8 = undefined;
+        for (0..type_count) |i| {
+            _ = try w.registerDynamicComponent(try std.fmt.bufPrint(&name_buf, "bench.T{d}", .{i}), 8);
+        }
+        const n = 50_000;
+        const handles = try allocator.alloc(engine.EntityHandle, n);
+        defer allocator.free(handles);
+        for (handles) |*h| {
+            h.* = try w.spawn();
+            try w.set(h.*, Position, .{});
+        }
+        const t0 = std.Io.Clock.now(.awake, io);
+        for (handles) |h| _ = try w.despawn(h);
+        const ns = elapsedNs(io, t0);
+        std.debug.print(
+            "7. Despawn ({d} registered types, {d} entities): {d:.1} ns/entity\n",
+            .{ type_count, n, @as(f64, @floatFromInt(ns)) / @as(f64, n) },
+        );
+    }
+
+    // 8. Scene2D propagation on a deep chain (O(N) regression guard; was O(N x depth))
+    {
+        var deep_app = engine.App.init(allocator, .{ .max_frames = 1 });
+        defer deep_app.deinit();
+        try deep_app.registerModule(scene.module());
+        var prev = try deep_app.world.spawn();
+        try deep_app.world.set(prev, scene.Transform2D, .{ .x = 1 });
+        for (1..8000) |_| {
+            const e = try deep_app.world.spawn();
+            try deep_app.world.set(e, scene.Transform2D, .{ .x = 1 });
+            try deep_app.world.set(e, scene.Parent, .{ .entity = prev });
+            prev = e;
+        }
+        const t0 = std.Io.Clock.now(.awake, io);
+        try deep_app.run();
+        const ns = elapsedNs(io, t0);
+        std.debug.print("8. Scene2D propagate (chain depth 8000): {d:.3} ms\n", .{@as(f64, @floatFromInt(ns)) / 1_000_000.0});
+    }
+
+    // 9. CommandBuffer.apply (spawn + 2 sets per entity) and tracked-write iteration
+    {
+        var cw = engine.World.init(allocator, .{ .index = 2, .generation = 1 });
+        defer cw.deinit();
+        var ev = engine.EventBus.init(allocator, 8, .drop_newest);
+        defer ev.deinit();
+        var cb = engine.CommandBuffer.init(allocator);
+        defer cb.deinit();
+        const n = 10_000;
+        for (0..n) |_| {
+            const e = try cb.spawn();
+            try cb.set(e, Position, .{});
+            try cb.set(e, Velocity, .{});
+        }
+        const t0 = std.Io.Clock.now(.awake, io);
+        try cb.apply(&cw, &ev);
+        const apply_ns = elapsedNs(io, t0);
+        std.debug.print("9. CommandBuffer.apply ({d} spawn+2set): {d:.1} ns/entity\n", .{ n, @as(f64, @floatFromInt(apply_ns)) / @as(f64, n) });
+
+        try cw.enableChangeTracking(Position);
+        const t1 = std.Io.Clock.now(.awake, io);
+        var q = try cw.query(.{ .write = .{Position}, .read = .{Velocity} });
+        defer q.deinit();
+        var count: usize = 0;
+        while (q.next()) |row| {
+            row.write(Position).x += row.read(Velocity).x;
+            count += 1;
+        }
+        const it_ns = elapsedNs(io, t1);
+        std.debug.print("9. Tracked write iterate ({d} entities): {d:.1} ns/entity\n", .{ count, @as(f64, @floatFromInt(it_ns)) / @as(f64, @floatFromInt(count)) });
+    }
+
+    // 10. Incremental Local/Global propagation: ~10k nodes, full vs idle vs one dirty subtree
+    {
+        var inc_app = engine.App.init(allocator, .{});
+        defer inc_app.deinit();
+        try inc_app.registerModule(scene.module());
+        const w = &inc_app.world;
+        const inc_root = try w.spawn();
+        try w.set(inc_root, scene.incremental.LocalTransform2D, .{});
+        var first_mid: engine.EntityHandle = inc_root;
+        for (0..100) |mi| {
+            const mid = try w.spawn();
+            try w.set(mid, scene.incremental.LocalTransform2D, .{ .x = 1 });
+            try scene.graph.reparent(w, mid, inc_root, .{});
+            if (mi == 0) first_mid = mid;
+            for (0..100) |_| {
+                const leaf = try w.spawn();
+                try w.set(leaf, scene.incremental.LocalTransform2D, .{ .y = 1 });
+                try scene.graph.reparent(w, leaf, mid, .{});
+            }
+        }
+        const t_full = std.Io.Clock.now(.awake, io);
+        try inc_app.tick(1.0 / 60.0);
+        const full_ns = elapsedNs(io, t_full);
+        const t_idle = std.Io.Clock.now(.awake, io);
+        try inc_app.tick(1.0 / 60.0);
+        const idle_ns = elapsedNs(io, t_idle);
+        w.get(first_mid, scene.incremental.LocalTransform2D).?.x = 5;
+        const t_dirty = std.Io.Clock.now(.awake, io);
+        try inc_app.tick(1.0 / 60.0);
+        const dirty_ns = elapsedNs(io, t_dirty);
+        std.debug.print(
+            "10. Incremental propagate (10101 nodes): first {d:.3} ms, idle {d:.3} ms, 1 dirty subtree (101 nodes) {d:.3} ms\n",
+            .{ @as(f64, @floatFromInt(full_ns)) / 1e6, @as(f64, @floatFromInt(idle_ns)) / 1e6, @as(f64, @floatFromInt(dirty_ns)) / 1e6 },
+        );
+    }
+
+    // 11. Parallel scheduler: 4 independent systems over 100k entities, serial vs 3 worker threads
+    {
+        const W1 = struct { v: f32 = 1 };
+        const W2 = struct { v: f32 = 1 };
+        const W3 = struct { v: f32 = 1 };
+        const W4 = struct { v: f32 = 1 };
+        const heavy = struct {
+            fn make(comptime C: type) engine.scheduler.SystemFn {
+                return struct {
+                    fn run(ctx: *engine.SystemContext) !void {
+                        var q = try ctx.query(.{ .write = .{C} });
+                        defer q.deinit();
+                        while (q.next()) |row| {
+                            const c = row.write(C);
+                            var x = c.v;
+                            for (0..32) |_| x = x * 1.0001 + 0.0001;
+                            c.v = x;
+                        }
+                    }
+                }.run;
+            }
+        };
+        var times: [2]f64 = undefined;
+        for (0..2) |mode| {
+            var threaded = std.Io.Threaded.init(allocator, .{ .async_limit = .limited(3) });
+            defer threaded.deinit();
+            var papp = engine.App.init(allocator, .{});
+            defer papp.deinit();
+            for (0..100_000) |_| {
+                const e = try papp.world.spawn();
+                try papp.world.set(e, W1, .{});
+                try papp.world.set(e, W2, .{});
+                try papp.world.set(e, W3, .{});
+                try papp.world.set(e, W4, .{});
+            }
+            const aff: engine.scheduler.ThreadAffinity = if (mode == 1) .worker else .main;
+            try papp.addSystem(.{ .name = "w1", .run = heavy.make(W1), .writes = &.{"W1"}, .thread_affinity = aff });
+            try papp.addSystem(.{ .name = "w2", .run = heavy.make(W2), .writes = &.{"W2"}, .thread_affinity = aff });
+            try papp.addSystem(.{ .name = "w3", .run = heavy.make(W3), .writes = &.{"W3"}, .thread_affinity = aff });
+            try papp.addSystem(.{ .name = "w4", .run = heavy.make(W4), .writes = &.{"W4"}, .thread_affinity = aff });
+            if (mode == 1) papp.scheduler.setParallel(threaded.io());
+            try papp.tick(1.0 / 60.0); // warm-up (builds schedule and plan)
+            const t0 = std.Io.Clock.now(.awake, io);
+            for (0..10) |_| try papp.tick(1.0 / 60.0);
+            times[mode] = @as(f64, @floatFromInt(elapsedNs(io, t0))) / 10.0 / 1e6;
+        }
+        std.debug.print("11. Parallel scheduler (4 systems x 100k entities): serial {d:.2} ms/frame, parallel {d:.2} ms/frame ({d:.2}x)\n", .{ times[0], times[1], times[0] / times[1] });
+    }
+
+    // 6. JSON benchmark: std.json vs yyjson (small ~5KB, medium ~500KB, large ~5MB)
+    const sizes = [_]usize{ 100, 10_000, 100_000 };
+    const labels = [_][]const u8{ "~5 KB", "~500 KB", "~5 MB" };
+    for (sizes, labels) |count, lbl| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
+        try buf.appendSlice(allocator, "{\"entities\":[");
+        for (0..count) |idx| {
+            if (idx > 0) try buf.append(allocator, ',');
+            try buf.appendSlice(allocator, "{\"id\":123,\"x\":1.5,\"y\":2.5,\"name\":\"entity_item\"}");
+        }
+        try buf.appendSlice(allocator, "]}");
+
+        const t_std0 = std.Io.Clock.now(.awake, io);
+        const s_std = try json_format.JsonService.inspectStdJson(allocator, buf.items);
+        const std_ns = elapsedNs(io, t_std0);
+        std.mem.doNotOptimizeAway(s_std);
+
+        const t_yy0 = std.Io.Clock.now(.awake, io);
+        const s_yy = try json_format.JsonService.inspectYyjson(buf.items);
+        const yy_ns = elapsedNs(io, t_yy0);
+        std.mem.doNotOptimizeAway(s_yy);
+
+        std.debug.print(
+            "6. JSON ({s}, {d} KB): std.json={d:.3} ms vs yyjson={d:.3} ms\n",
+            .{
+                lbl,
+                buf.items.len / 1024,
+                @as(f64, @floatFromInt(std_ns)) / 1_000_000.0,
+                @as(f64, @floatFromInt(yy_ns)) / 1_000_000.0,
+            },
+        );
+    }
+
+    try task_pool_bench.run(allocator, io);
+    try runPluginCompositionBenchmarks(allocator, io);
+}
+
+fn runPluginCompositionBenchmarks(allocator: std.mem.Allocator, io: std.Io) !void {
+    const system_counts = [_]usize{ 10, 50, 100 };
+    const entity_counts = [_]usize{ 0, 1_000 };
+    std.debug.print("12. Plugin composition and scheduler benchmarks (single local run; values are measurements, not guarantees)\n", .{});
+
+    for (entity_counts) |entity_count| {
+        for (system_counts) |system_count| {
+            const direct = try benchmarkDirectSystems(allocator, io, system_count, entity_count);
+            const plugins = try benchmarkPluginSystems(allocator, io, system_count, entity_count);
+            std.debug.print(
+                "   systems={d}, entities={d}: direct register/start={d:.3}/{d:.3} ms, plugin compose/build-start={d:.3}/{d:.3} ms, 100 frames direct/plugin={d:.3}/{d:.3} ms\n",
+                .{
+                    system_count,
+                    entity_count,
+                    nsToMs(direct.registration_ns),
+                    nsToMs(direct.startup_ns),
+                    nsToMs(plugins.registration_ns),
+                    nsToMs(plugins.startup_ns),
+                    nsToMs(direct.hundred_frames_ns),
+                    nsToMs(plugins.hundred_frames_ns),
+                },
+            );
+        }
+    }
+}
+
+fn nsToMs(ns: i96) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+}
+
+fn benchmarkDirectSystems(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    system_count: usize,
+    entity_count: usize,
+) !PluginBenchTimes {
+    var app = engine.App.init(allocator, .{});
+    defer app.deinit();
+    for (0..entity_count) |_| _ = try app.world.spawn();
+
+    const registration_start = std.Io.Clock.now(.awake, io);
+    for (0..system_count) |index| {
+        var name_buf: [48]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "bench.direct.{d}", .{index});
+        try app.addSystem(.{ .name = name, .run = noOpSystem });
+    }
+    const registration_ns = elapsedNs(io, registration_start);
+
+    const startup_start = std.Io.Clock.now(.awake, io);
+    try app.initialize();
+    const startup_ns = elapsedNs(io, startup_start);
+
+    const frames_start = std.Io.Clock.now(.awake, io);
+    for (0..100) |_| try app.tick(1.0 / 60.0);
+    const hundred_frames_ns = elapsedNs(io, frames_start);
+    return .{ .registration_ns = registration_ns, .startup_ns = startup_ns, .hundred_frames_ns = hundred_frames_ns };
+}
+
+fn benchmarkPluginSystems(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    system_count: usize,
+    entity_count: usize,
+) !PluginBenchTimes {
+    var app = engine.App.init(allocator, .{});
+    defer app.deinit();
+    for (0..entity_count) |_| _ = try app.world.spawn();
+
+    const registration_start = std.Io.Clock.now(.awake, io);
+    inline for (0..100) |index| {
+        if (index < system_count) try app.addPlugin(PluginBenchmark(index));
+    }
+    const registration_ns = elapsedNs(io, registration_start);
+
+    const startup_start = std.Io.Clock.now(.awake, io);
+    try app.initialize();
+    const startup_ns = elapsedNs(io, startup_start);
+
+    const frames_start = std.Io.Clock.now(.awake, io);
+    for (0..100) |_| try app.tick(1.0 / 60.0);
+    const hundred_frames_ns = elapsedNs(io, frames_start);
+    return .{ .registration_ns = registration_ns, .startup_ns = startup_ns, .hundred_frames_ns = hundred_frames_ns };
+}

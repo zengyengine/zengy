@@ -1,0 +1,13 @@
+name=gallery_normal_offset
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=1.4364
+p50_luma=0.7836
+p95_luma=4.6824
+speckle=0
+contrast=146.00
+hf_energy=2.4000
+hf_floor=2.1338
+luma_floor=120.1611

@@ -1,0 +1,54 @@
+.zig-cache/
+zig-out
+zig-out-fast
+tests/golden/*
+!tests/golden/visual-pbr/
+tests/golden/visual-pbr/*
+!tests/golden/visual-pbr/windows-rx7600/
+tests/golden/visual-pbr/windows-rx7600/*
+!tests/golden/visual-pbr/windows-rx7600/README.md
+!tests/golden/visual-pbr/windows-rx7600/manifest.json
+!tests/golden/visual-pbr/windows-rx7600/*.png
+!tests/golden/visual-pbr/windows-rx7600/*.stats.txt
+include/projects/
+*.o
+*.so
+*.dylib
+*.dll
+*.a
+.DS_Store
+zig-pkg/
+
+# Rust build output (plugins built with cargo); Cargo.lock stays tracked for reproducible builds
+target/
+**/*.rs.bk
+*.rlib
+*.rmeta
+*.pdb
+
+# Plugins/caches installed by `zengy add` inside projects
+.zengy/
+.tmp
+__pycache__/
+*.py[cod]
+# Downloaded native SDKs (wgpu-native, etc.)
+.deps/
+bench.txt
+
+# Generated files and local configuration
+*.obj
+*.lib
+*.exe
+*.wasm
+*.so.*
+*.log
+*.tmp
+*.bak
+.venv/
+.pytest_cache/
+artifacts/
+coverage/
+.env
+.env.*
+!.env.example
+Thumbs.db

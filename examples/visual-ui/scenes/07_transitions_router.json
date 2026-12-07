@@ -1,0 +1,63 @@
+{
+  "id": "transitions_router",
+  "title": "07: UiRouter, Springs & Transitions",
+  "subtitle": "Demonstrates UiRouter screen stack (push/pop) with focus restoration, TransitionManager (ping_pong/scale), and SpringSpec physics.",
+  "how_to_test": "Click Push Screen B / Pop Screen to switch routes; click Animate (PingPong + Scale) or Trigger Spring to test motion (Esc -> Reduced Motion).",
+  "theme": "dark",
+  "nodes": [
+    {
+      "id": "s7_controls",
+      "kind": "panel",
+      "style": {
+        "position": "absolute",
+        "left": 20,
+        "top": 122,
+        "width": 1240,
+        "height": 68,
+        "direction": "row",
+        "align_items": "center",
+        "gap": 12,
+        "padding": 12,
+        "corner_radius": 12,
+        "shadow": true
+      },
+      "children": [
+        { "id": "s7_push_b", "kind": "button", "text": "Router: Push Sub-Screen", "action": "s7.push", "focusable": true, "style": { "width": 230, "height": 40, "text_align": "center", "corner_radius": 8, "accent": true } },
+        { "id": "s7_pop", "kind": "button", "text": "Router: Pop Screen", "action": "s7.pop", "focusable": true, "style": { "width": 200, "height": 40, "text_align": "center", "corner_radius": 8 } },
+        { "id": "s7_anim", "kind": "button", "text": "Trigger Ping-Pong Transition", "action": "s7.animate", "focusable": true, "style": { "width": 260, "height": 40, "text_align": "center", "corner_radius": 8 } },
+        { "id": "s7_spring", "kind": "button", "text": "Impulse SpringSpec", "action": "s7.spring", "focusable": true, "style": { "width": 200, "height": 40, "text_align": "center", "corner_radius": 8 } }
+      ]
+    },
+    {
+      "id": "s7_screen_a",
+      "kind": "panel",
+      "style": { "position": "absolute", "left": 20, "top": 204, "width": 600, "height": 410, "padding": 18, "gap": 12, "corner_radius": 12, "shadow": true },
+      "children": [
+        { "id": "s7_a_title", "kind": "label", "text": "Screen A (Active Root on UiRouter)", "style": { "font_scale": 1.8, "transparent": true } },
+        { "id": "s7_a_box", "kind": "panel", "style": { "width": 260, "height": 90, "padding": 14, "corner_radius": 10, "accent": true }, "children": [
+          { "id": "s7_a_box_lbl", "kind": "label", "text": "Animated Target Box", "style": { "text_align": "center", "transparent": true } }
+        ] }
+      ]
+    },
+    {
+      "id": "s7_screen_b",
+      "kind": "panel",
+      "style": { "position": "absolute", "left": 20, "top": 204, "width": 600, "height": 410, "padding": 18, "gap": 12, "corner_radius": 12, "shadow": true, "visible": false },
+      "children": [
+        { "id": "s7_b_title", "kind": "label", "text": "Screen B (Pushed Sub-Screen)", "style": { "font_scale": 1.8, "transparent": true } },
+        { "id": "s7_b_back", "kind": "button", "text": "Back to Screen A", "action": "s7.pop", "focusable": true, "style": { "width": 220, "height": 44, "text_align": "center", "corner_radius": 8, "accent": true } }
+      ]
+    },
+    {
+      "id": "s7_spring_card",
+      "kind": "panel",
+      "style": { "position": "absolute", "left": 640, "top": 204, "width": 620, "height": 410, "padding": 18, "gap": 12, "corner_radius": 12, "shadow": true },
+      "children": [
+        { "id": "s7_sp_title", "kind": "label", "text": "Damped Harmonic SpringSpec Target", "style": { "font_scale": 1.8, "transparent": true } },
+        { "id": "s7_sp_box", "kind": "panel", "style": { "width": 180, "height": 80, "corner_radius": 12, "accent": true }, "children": [
+          { "id": "s7_sp_lbl", "kind": "label", "text": "Spring Box", "style": { "text_align": "center", "transparent": true } }
+        ] }
+      ]
+    }
+  ]
+}

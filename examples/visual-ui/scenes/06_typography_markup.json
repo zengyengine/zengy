@@ -1,0 +1,65 @@
+{
+  "id": "typography_markup",
+  "title": "06: Typography, Rich Text & Markup",
+  "subtitle": "Demonstrates rich_text ([color]/[icon]), TextOverflow (ellipsis & shrink_to_fit), masked textbox input, and inline ui_markup.",
+  "how_to_test": "Compare ellipsis vs shrink_to_fit labels; click the masked textbox and type/backspace to test password masking and caret alignment.",
+  "theme": "dark",
+  "nodes": [
+    {
+      "id": "s6_card",
+      "kind": "panel",
+      "style": {
+        "position": "absolute",
+        "left": 20,
+        "top": 122,
+        "width": 1240,
+        "height": 500,
+        "padding": 18,
+        "gap": 12,
+        "corner_radius": 12,
+        "shadow": true
+      },
+      "children": [
+        {
+          "id": "s6_rich",
+          "kind": "label",
+          "text": "Rich Text: [color=#57EB9C]Emerald[/color]  [icon=settings]  [color=#60A5FA]Cyan[/color]  &  [color=#FBBF24]Amber[/color]",
+          "rich_text": true,
+          "style": { "min_height": 34, "font_scale": 1.85, "transparent": true, "text_shadow": true }
+        },
+        {
+          "id": "s6_ell",
+          "kind": "label",
+          "text": "TextOverflow.ellipsis: This very long string automatically truncates with UTF-8 safe ellipsis.",
+          "style": { "width": 460, "height": 38, "padding": 8, "corner_radius": 6, "inset": true, "text_overflow": "ellipsis", "font_scale": 1.55 }
+        },
+        {
+          "id": "s6_shrink",
+          "kind": "label",
+          "text": "TextOverflow.shrink_to_fit: This long label scales down proportionally to fit inside 460px.",
+          "style": { "width": 460, "height": 38, "padding": 8, "corner_radius": 6, "inset": true, "text_overflow": "shrink_to_fit", "font_scale": 1.8 }
+        },
+        {
+          "id": "s6_pw_hdr",
+          "kind": "label",
+          "text": "Masked TextInput (mask_char = '*', click and type):",
+          "style": { "min_height": 24, "font_scale": 1.5, "transparent": true }
+        },
+        {
+          "id": "s6_pw",
+          "kind": "textbox",
+          "text": "zengy123",
+          "mask_char": "*",
+          "focusable": true,
+          "style": { "width": 460, "height": 40, "padding": 10, "corner_radius": 8, "inset": true, "font_scale": 1.6 }
+        },
+        {
+          "id": "s6_markup_host",
+          "kind": "panel",
+          "markup": "<panel id=\"mk_inner\" direction=\"row\" corner-radius=\"8\"><button id=\"mk_btn1\" focusable=\"true\" text-align=\"center\">Markup Button A</button><button id=\"mk_btn2\" focusable=\"true\" text-align=\"center\">Markup Button B</button></panel>",
+          "style": { "width": 600, "height": 76, "padding": 10, "corner_radius": 8, "inset": true }
+        }
+      ]
+    }
+  ]
+}

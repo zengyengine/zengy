@@ -1,0 +1,13 @@
+name=gallery_hybrid_ssgi_cut
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=1.1011
+p50_luma=0.3823
+p95_luma=3.7353
+speckle=120
+contrast=196.00
+hf_energy=6.7361
+hf_floor=7.2748
+luma_floor=126.7523

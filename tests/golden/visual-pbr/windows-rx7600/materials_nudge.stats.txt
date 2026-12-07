@@ -1,0 +1,13 @@
+name=materials_nudge
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=0.8274
+p50_luma=0.9192
+p95_luma=1.3204
+speckle=0
+contrast=93.00
+hf_energy=2.7741
+hf_floor=2.1597
+luma_floor=116.6235

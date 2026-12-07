@@ -1,0 +1,13 @@
+name=glass_study
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=0.5482
+p50_luma=0.4914
+p95_luma=1.1415
+speckle=0
+contrast=151.00
+hf_energy=4.1214
+hf_floor=2.3847
+luma_floor=127.7776

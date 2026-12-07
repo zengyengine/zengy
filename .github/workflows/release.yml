@@ -1,0 +1,233 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    name: Resolve Release Tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.set.outputs.tag }}
+      prerelease: ${{ steps.set.outputs.prerelease }}
+      commit: ${{ steps.set.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+      - name: Test release metadata
+        run: python3 -m unittest tools/ci/test_release_metadata.py
+      - id: set
+        name: Validate tag and resolve commit
+        env:
+          RELEASE_EVENT_NAME: ${{ github.event_name }}
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_REF_NAME: ${{ github.ref_name }}
+          RELEASE_INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          python3 tools/ci/resolve_release.py >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Package Windows x64
+    needs: meta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.commit }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Install Windows wgpu-native SDK
+        run: python3 tools/wgpu/install_wgpu.py --target windows-x86_64-gnu --output .deps/wgpu-native
+      - name: Build Windows x64 (ReleaseSafe)
+        run: zig build -Dzengy-profile=desktop -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
+      - name: Stage Windows release archive
+        run: |
+          TAG="${{ needs.meta.outputs.tag }}"
+          STAGE="dist/zengy-${TAG}-x86_64-windows"
+          mkdir -p "$STAGE/include"
+          cp zig-out/bin/zengy.exe zig-out/bin/zengy-runtime.exe "$STAGE/"
+          cp .deps/wgpu-native/lib/wgpu_native.dll "$STAGE/"
+          curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip" -o /tmp/sdl3.zip
+          unzip -j -o /tmp/sdl3.zip "SDL3.dll" -d "$STAGE/"
+          cp include/engine_extension.h "$STAGE/include/"
+          cp README.md LICENSE "$STAGE/"
+          cp third_party/sdl3/LICENSE.txt "$STAGE/LICENSE-SDL3.txt"
+          curl -fsSL "https://raw.githubusercontent.com/gfx-rs/wgpu-native/v27.0.4.1/LICENSE.MIT" -o "$STAGE/LICENSE-wgpu-native-MIT.txt"
+          curl -fsSL "https://raw.githubusercontent.com/gfx-rs/wgpu-native/v27.0.4.1/LICENSE.APACHE" -o "$STAGE/LICENSE-wgpu-native-APACHE.txt"
+          (cd dist && zip -r "zengy-${TAG}-x86_64-windows.zip" "zengy-${TAG}-x86_64-windows")
+          unzip -t "dist/zengy-${TAG}-x86_64-windows.zip"
+          objdump -p "$STAGE/zengy-runtime.exe" | grep -qi 'DLL Name: SDL3.dll'
+          objdump -p "$STAGE/zengy-runtime.exe" | grep -qi 'DLL Name: wgpu_native.dll'
+          test -f "$STAGE/SDL3.dll" && test -f "$STAGE/wgpu_native.dll"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-bundle
+          path: dist/*.zip
+
+  build-linux:
+    name: Package Linux x64
+    needs: meta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.commit }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Install native build tools and SDL3 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake libx11-dev libxext-dev libxrandr-dev \
+            libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxrender-dev \
+            libxinerama-dev libxkbcommon-dev libwayland-dev libdrm-dev libgbm-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libasound2-dev libpulse-dev libudev-dev \
+            libdbus-1-dev libdecor-0-dev
+      - name: Build SDL3 3.4.20
+        run: |
+          git clone --depth 1 --branch release-3.4.20 https://github.com/libsdl-org/SDL /tmp/SDL
+          cmake -S /tmp/SDL -B /tmp/SDL/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=/opt/sdl3
+          cmake --build /tmp/SDL/build -j4
+          sudo cmake --install /tmp/SDL/build
+      - name: Install Linux wgpu-native SDK
+        run: python3 tools/wgpu/install_wgpu.py --target linux-x86_64 --output .deps/wgpu-native
+      - name: Run tests & build Linux x64 CLI and runtime (ReleaseSafe)
+        run: |
+          zig build test -Doptimize=ReleaseSafe
+          zig build -Dzengy-profile=desktop -Doptimize=ReleaseSafe --search-prefix /opt/sdl3
+      - name: Stage Linux release archive
+        run: |
+          TAG="${{ needs.meta.outputs.tag }}"
+          STAGE="dist/zengy-${TAG}-x86_64-linux"
+          BUNDLE="zengy-${TAG}-x86_64-linux"
+          mkdir -p "$STAGE/include"
+          cp zig-out/bin/zengy zig-out/bin/zengy-runtime "$STAGE/"
+          cp -L /opt/sdl3/lib/libSDL3.so.0 "$STAGE/libSDL3.so.0"
+          cp -L .deps/wgpu-native/lib/libwgpu_native.so "$STAGE/libwgpu_native.so"
+          ldd "$STAGE/zengy-runtime" | tee "$RUNNER_TEMP/zengy-runtime-ldd.txt"
+          ! grep -q "not found" "$RUNNER_TEMP/zengy-runtime-ldd.txt"
+          cp include/engine_extension.h "$STAGE/include/"
+          cp README.md LICENSE "$STAGE/"
+          cp third_party/sdl3/LICENSE.txt "$STAGE/LICENSE-SDL3.txt"
+          curl -fsSL https://raw.githubusercontent.com/gfx-rs/wgpu-native/v27.0.4.1/LICENSE.MIT -o "$STAGE/LICENSE-wgpu-native-MIT.txt"
+          curl -fsSL https://raw.githubusercontent.com/gfx-rs/wgpu-native/v27.0.4.1/LICENSE.APACHE -o "$STAGE/LICENSE-wgpu-native-APACHE.txt"
+          tar -czf "dist/zengy-${TAG}-x86_64-linux.tar.gz" -C dist "zengy-${TAG}-x86_64-linux"
+          SMOKE="$(mktemp -d)"
+          tar -xzf "dist/zengy-${TAG}-x86_64-linux.tar.gz" -C "$SMOKE"
+          mkdir -p "$SMOKE/project"
+          cat > "$SMOKE/project/game.toml" <<'EOF'
+          [game]
+          title = "Release smoke"
+          width = 640
+          height = 480
+          mode = "headless"
+          plugins = []
+          EOF
+          (cd "$SMOKE/project" && "$SMOKE/$BUNDLE/zengy" doctor && "$SMOKE/$BUNDLE/zengy" run --headless --ticks 1)
+          rm -rf "$SMOKE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64-bundle
+          path: dist/*.tar.gz
+
+  build-macos:
+    name: Package macOS arm64
+    needs: meta
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.commit }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Install SDL3 via Homebrew
+        run: brew install sdl3
+      - name: Install macOS arm64 wgpu-native SDK
+        run: python3 tools/wgpu/install_wgpu.py --target macos-aarch64 --output .deps/wgpu-native
+      - name: Build macOS arm64 CLI & runtime (ReleaseSafe)
+        run: zig build -Dzengy-profile=desktop -Doptimize=ReleaseSafe
+      - name: Stage macOS release archive
+        run: |
+          TAG="${{ needs.meta.outputs.tag }}"
+          STAGE="dist/zengy-${TAG}-arm64-macos"
+          BUNDLE="zengy-${TAG}-arm64-macos"
+          mkdir -p "$STAGE/include"
+          cp zig-out/bin/zengy zig-out/bin/zengy-runtime "$STAGE/"
+          cp .deps/wgpu-native/lib/libwgpu_native.dylib "$STAGE/libwgpu_native.dylib"
+          SDL3_PREFIX="$(brew --prefix sdl3)"
+          cp -L "$SDL3_PREFIX/lib/libSDL3.0.dylib" "$STAGE/libSDL3.0.dylib"
+          chmod 755 "$STAGE/libSDL3.0.dylib"
+          install_name_tool -id "@rpath/libSDL3.0.dylib" "$STAGE/libSDL3.0.dylib"
+          SDL3_DEP="$(otool -L "$STAGE/zengy-runtime" | awk '/libSDL3/{print $1; exit}')"
+          if [ -n "$SDL3_DEP" ]; then
+            install_name_tool -change "$SDL3_DEP" "@executable_path/libSDL3.0.dylib" "$STAGE/zengy-runtime"
+          fi
+          WGPU_DEP="$(otool -L "$STAGE/zengy-runtime" | awk '/libwgpu_native/{print $1; exit}')"
+          if [ -n "$WGPU_DEP" ]; then
+            install_name_tool -change "$WGPU_DEP" "@executable_path/libwgpu_native.dylib" "$STAGE/zengy-runtime"
+          fi
+          install_name_tool -id "@rpath/libwgpu_native.dylib" "$STAGE/libwgpu_native.dylib"
+          codesign --force --sign - "$STAGE/libSDL3.0.dylib"
+          codesign --force --sign - "$STAGE/libwgpu_native.dylib"
+          codesign --force --sign - "$STAGE/zengy-runtime"
+          otool -L "$STAGE/zengy-runtime"
+          otool -L "$STAGE/zengy-runtime" | grep -q '@executable_path/libSDL3.0.dylib'
+          otool -L "$STAGE/zengy-runtime" | grep -q '@executable_path/libwgpu_native.dylib'
+          cp include/engine_extension.h "$STAGE/include/"
+          cp README.md LICENSE "$STAGE/"
+          cp third_party/sdl3/LICENSE.txt "$STAGE/LICENSE-SDL3.txt"
+          curl -fsSL https://raw.githubusercontent.com/gfx-rs/wgpu-native/v27.0.4.1/LICENSE.MIT -o "$STAGE/LICENSE-wgpu-native-MIT.txt"
+          curl -fsSL https://raw.githubusercontent.com/gfx-rs/wgpu-native/v27.0.4.1/LICENSE.APACHE -o "$STAGE/LICENSE-wgpu-native-APACHE.txt"
+          tar -czf "dist/zengy-${TAG}-arm64-macos.tar.gz" -C dist "zengy-${TAG}-arm64-macos"
+          SMOKE="$(mktemp -d)"
+          tar -xzf "dist/zengy-${TAG}-arm64-macos.tar.gz" -C "$SMOKE"
+          mkdir -p "$SMOKE/project"
+          cat > "$SMOKE/project/game.toml" <<'EOF'
+          [game]
+          title = "Release smoke"
+          width = 640
+          height = 480
+          mode = "headless"
+          plugins = []
+          EOF
+          (cd "$SMOKE/project" && "$SMOKE/$BUNDLE/zengy" doctor && "$SMOKE/$BUNDLE/zengy" run --headless --ticks 1)
+          rm -rf "$SMOKE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-bundle
+          path: dist/*.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ meta, build-windows, build-linux, build-macos ]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            artifacts/windows-x64-bundle/*.zip
+            artifacts/linux-x64-bundle/*.tar.gz
+            artifacts/macos-arm64-bundle/*.tar.gz

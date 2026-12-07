@@ -1,0 +1,13 @@
+name=gallery_default
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=1.4347
+p50_luma=0.7832
+p95_luma=4.6824
+speckle=0
+contrast=146.00
+hf_energy=2.4119
+hf_floor=2.1229
+luma_floor=118.9435

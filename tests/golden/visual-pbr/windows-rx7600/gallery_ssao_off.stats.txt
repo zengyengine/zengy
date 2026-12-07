@@ -1,0 +1,13 @@
+name=gallery_ssao_off
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=1.4368
+p50_luma=0.7856
+p95_luma=4.6824
+speckle=0
+contrast=146.00
+hf_energy=2.4031
+hf_floor=2.1229
+luma_floor=119.4854

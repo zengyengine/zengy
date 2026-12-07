@@ -1,0 +1,63 @@
+{
+  "name": "02 - Kinematic Platform & Stack",
+  "description": "Kinematic elevator carrying stacked dynamic crates | Space: Pause/Resume Platform",
+  "mode": "kinematic",
+  "camera_pos": [0.0, 4.8, 11.5],
+  "camera_target": [0.0, 2.0, 0.0],
+  "bodies": [
+    {
+      "tag": "floor",
+      "body_type": "static",
+      "pos": [0.0, -0.5, 0.0],
+      "half_extents": [8.0, 0.5, 8.0],
+      "color": [0.16, 0.21, 0.30, 1.0]
+    },
+    {
+      "tag": "platform",
+      "body_type": "kinematic",
+      "pos": [0.0, 0.6, 0.0],
+      "half_extents": [2.4, 0.25, 2.0],
+      "color": [0.25, 0.75, 0.85, 1.0]
+    },
+    {
+      "tag": "crate",
+      "body_type": "dynamic",
+      "pos": [-0.8, 2.0, 0.0],
+      "half_extents": [0.5, 0.5, 0.5],
+      "restitution": 0.1,
+      "color": [0.95, 0.55, 0.28, 1.0]
+    },
+    {
+      "tag": "crate",
+      "body_type": "dynamic",
+      "pos": [-0.8, 3.3, 0.0],
+      "half_extents": [0.45, 0.45, 0.45],
+      "restitution": 0.1,
+      "color": [0.98, 0.80, 0.32, 1.0]
+    },
+    {
+      "tag": "crate",
+      "body_type": "dynamic",
+      "pos": [0.9, 2.4, 0.0],
+      "half_extents": [0.5, 0.5, 0.5],
+      "restitution": 0.15,
+      "color": [0.45, 0.88, 0.58, 1.0]
+    },
+    {
+      "tag": "crate",
+      "body_type": "dynamic",
+      "pos": [4.2, 4.0, 0.0],
+      "half_extents": [0.5, 0.5, 0.5],
+      "restitution": 0.2,
+      "color": [0.75, 0.55, 0.95, 1.0]
+    },
+    {
+      "tag": "crate",
+      "body_type": "dynamic",
+      "pos": [4.2, 5.5, 0.0],
+      "half_extents": [0.45, 0.45, 0.45],
+      "restitution": 0.2,
+      "color": [0.95, 0.40, 0.60, 1.0]
+    }
+  ]
+}

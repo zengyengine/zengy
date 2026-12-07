@@ -1,0 +1,13 @@
+name=gallery_dusk
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=0.4060
+p50_luma=0.1469
+p95_luma=1.5871
+speckle=0
+contrast=165.00
+hf_energy=2.4511
+hf_floor=2.3196
+luma_floor=112.1315

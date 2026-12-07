@@ -1,0 +1,136 @@
+{
+  "id": "layout_gallery",
+  "title": "02: Universal Layout Sandbox",
+  "subtitle": "Demonstrates FlexWrap.wrap with align_self, Grid col_span/row_span, 9-point anchors, and LayoutMode.radial.",
+  "how_to_test": "Click 'Width: 320px' vs 'Width: 560px' to watch the FlexWrap chips reflow; inspect the 2x2 Grid span and the centered radial ring.",
+  "theme": "dark",
+  "nodes": [
+    {
+      "id": "s2_left",
+      "kind": "panel",
+      "style": {
+        "position": "absolute",
+        "left": 20,
+        "top": 122,
+        "width": 600,
+        "height": 500,
+        "padding": 16,
+        "gap": 12,
+        "corner_radius": 12,
+        "shadow": true
+      },
+      "children": [
+        {
+          "id": "s2_wrap_hdr",
+          "kind": "label",
+          "text": "FlexWrap.wrap + align_self (Click width presets below)",
+          "style": { "font_scale": 1.7, "min_height": 26, "transparent": true }
+        },
+        {
+          "id": "s2_wrap_btns",
+          "kind": "panel",
+          "style": { "direction": "row", "gap": 8, "height": 36, "min_height": 36, "padding": 0, "transparent": true },
+          "children": [
+            { "id": "s2_w320", "kind": "button", "text": "Width: 320px", "action": "s2.width.320", "focusable": true, "style": { "width": 140, "height": 34, "text_align": "center", "corner_radius": 6 } },
+            { "id": "s2_w560", "kind": "button", "text": "Width: 560px", "action": "s2.width.560", "focusable": true, "style": { "width": 140, "height": 34, "text_align": "center", "corner_radius": 6 } }
+          ]
+        },
+        {
+          "id": "s2_wrap_box",
+          "kind": "panel",
+          "style": {
+            "direction": "row",
+            "flex_wrap": "wrap",
+            "gap": 8,
+            "width": 560,
+            "height": 150,
+            "padding": 10,
+            "corner_radius": 8,
+            "inset": true
+          },
+          "children": [
+            { "id": "chip_1", "kind": "button", "text": "Chip Alpha", "focusable": true, "style": { "width": 120, "height": 32, "text_align": "center", "corner_radius": 16 } },
+            { "id": "chip_2", "kind": "button", "text": "Chip Beta", "focusable": true, "style": { "width": 120, "height": 32, "text_align": "center", "corner_radius": 16 } },
+            { "id": "chip_3", "kind": "button", "text": "Chip Gamma", "focusable": true, "style": { "width": 120, "height": 32, "text_align": "center", "corner_radius": 16 } },
+            { "id": "chip_4", "kind": "button", "text": "Chip Delta", "focusable": true, "style": { "width": 120, "height": 32, "text_align": "center", "corner_radius": 16 } },
+            { "id": "chip_5", "kind": "button", "text": "Chip Epsilon", "focusable": true, "style": { "width": 130, "height": 32, "text_align": "center", "corner_radius": 16 } }
+          ]
+        },
+        {
+          "id": "s2_grid_hdr",
+          "kind": "label",
+          "text": "Grid col_span + row_span Occupancy",
+          "style": { "font_scale": 1.7, "min_height": 26, "transparent": true }
+        },
+        {
+          "id": "s2_grid",
+          "kind": "panel",
+          "style": {
+            "layout_mode": "grid",
+            "grid_columns": 4,
+            "grid_cell_w": 130,
+            "grid_cell_h": 48,
+            "gap": 6,
+            "width": 560,
+            "height": 160,
+            "padding": 8,
+            "corner_radius": 8,
+            "inset": true
+          },
+          "children": [
+            { "id": "g_span2x2", "kind": "button", "text": "2x2 Span", "focusable": true, "style": { "col_span": 2, "row_span": 2, "height": 102, "text_align": "center", "corner_radius": 6, "accent": true } },
+            { "id": "g_c1", "kind": "button", "text": "Cell (2,0)", "focusable": true, "style": { "height": 48, "text_align": "center", "corner_radius": 6 } },
+            { "id": "g_c2", "kind": "button", "text": "Cell (3,0)", "focusable": true, "style": { "height": 48, "text_align": "center", "corner_radius": 6 } },
+            { "id": "g_c3", "kind": "button", "text": "2x1 Span", "focusable": true, "style": { "col_span": 2, "height": 48, "text_align": "center", "corner_radius": 6 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "s2_right",
+      "kind": "panel",
+      "style": {
+        "position": "absolute",
+        "left": 640,
+        "top": 122,
+        "width": 620,
+        "height": 500,
+        "padding": 16,
+        "gap": 12,
+        "corner_radius": 12,
+        "shadow": true
+      },
+      "children": [
+        {
+          "id": "s2_rad_hdr",
+          "kind": "label",
+          "text": "LayoutMode.radial (RadialSpec Ring)",
+          "style": { "font_scale": 1.7, "min_height": 26, "transparent": true }
+        },
+        {
+          "id": "s2_radial",
+          "kind": "panel",
+          "style": {
+            "layout_mode": "radial",
+            "radial_radius": 135,
+            "width": 588,
+            "height": 390,
+            "padding": 0,
+            "corner_radius": 10,
+            "inset": true
+          },
+          "children": [
+            { "id": "rad_0", "kind": "button", "text": "North", "focusable": true, "style": { "width": 84, "height": 36, "text_align": "center", "corner_radius": 18, "accent": true } },
+            { "id": "rad_1", "kind": "button", "text": "NE", "focusable": true, "style": { "width": 70, "height": 36, "text_align": "center", "corner_radius": 18 } },
+            { "id": "rad_2", "kind": "button", "text": "East", "focusable": true, "style": { "width": 84, "height": 36, "text_align": "center", "corner_radius": 18 } },
+            { "id": "rad_3", "kind": "button", "text": "SE", "focusable": true, "style": { "width": 70, "height": 36, "text_align": "center", "corner_radius": 18 } },
+            { "id": "rad_4", "kind": "button", "text": "South", "focusable": true, "style": { "width": 84, "height": 36, "text_align": "center", "corner_radius": 18 } },
+            { "id": "rad_5", "kind": "button", "text": "SW", "focusable": true, "style": { "width": 70, "height": 36, "text_align": "center", "corner_radius": 18 } },
+            { "id": "rad_6", "kind": "button", "text": "West", "focusable": true, "style": { "width": 84, "height": 36, "text_align": "center", "corner_radius": 18 } },
+            { "id": "rad_7", "kind": "button", "text": "NW", "focusable": true, "style": { "width": 70, "height": 36, "text_align": "center", "corner_radius": 18 } }
+          ]
+        }
+      ]
+    }
+  ]
+}

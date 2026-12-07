@@ -1,0 +1,95 @@
+{
+  "id": "behaviors_custom",
+  "title": "04: BehaviorDescriptor & EventRouter",
+  "subtitle": "Demonstrates external BehaviorDescriptor(KnobState) components and 3-phase EventRouter dispatch (Capture -> Target -> Bubble).",
+  "how_to_test": "Click Knob A/B to increment their independent state; toggle stopPropagation ON/OFF and click 'Dispatch Click Event' to trace phases.",
+  "theme": "dark",
+  "nodes": [
+    {
+      "id": "s4_left",
+      "kind": "panel",
+      "style": {
+        "position": "absolute",
+        "left": 20,
+        "top": 122,
+        "width": 600,
+        "height": 500,
+        "padding": 16,
+        "gap": 12,
+        "corner_radius": 12,
+        "shadow": true
+      },
+      "children": [
+        {
+          "id": "s4_beh_hdr",
+          "kind": "label",
+          "text": "External BehaviorDescriptor(KnobState) (Click to step value)",
+          "style": { "font_scale": 1.7, "min_height": 28, "transparent": true }
+        },
+        {
+          "id": "s4_knob_a",
+          "kind": "button",
+          "text": "Knob A: 50%",
+          "action": "s4.knob_a",
+          "behavior": "knob",
+          "focusable": true,
+          "style": { "width": 220, "height": 48, "text_align": "center", "corner_radius": 8, "accent": true }
+        },
+        {
+          "id": "s4_knob_b",
+          "kind": "button",
+          "text": "Knob B: 25%",
+          "action": "s4.knob_b",
+          "behavior": "knob",
+          "focusable": true,
+          "style": { "width": 220, "height": 48, "text_align": "center", "corner_radius": 8 }
+        }
+      ]
+    },
+    {
+      "id": "s4_right",
+      "kind": "panel",
+      "style": {
+        "position": "absolute",
+        "left": 640,
+        "top": 122,
+        "width": 620,
+        "height": 500,
+        "padding": 16,
+        "gap": 12,
+        "corner_radius": 12,
+        "shadow": true
+      },
+      "children": [
+        {
+          "id": "s4_evt_hdr",
+          "kind": "label",
+          "text": "EventRouter (Capture -> Target -> Bubble)",
+          "style": { "font_scale": 1.7, "min_height": 28, "transparent": true }
+        },
+        {
+          "id": "s4_stop_btn",
+          "kind": "button",
+          "text": "stopPropagation: OFF (Click to toggle)",
+          "action": "s4.toggle_stop",
+          "focusable": true,
+          "style": { "height": 40, "text_align": "center", "corner_radius": 8 }
+        },
+        {
+          "id": "s4_dispatch_btn",
+          "kind": "button",
+          "text": "Dispatch Click Event Through Hierarchy",
+          "action": "s4.dispatch",
+          "focusable": true,
+          "style": { "height": 44, "text_align": "center", "corner_radius": 8, "accent": true }
+        },
+        {
+          "id": "s4_trace_lbl",
+          "kind": "label",
+          "text": "Event trace will appear here...",
+          "style": { "min_height": 200, "padding": 12, "corner_radius": 8, "inset": true, "font_scale": 1.5 }
+        }
+      ]
+    }
+  ]
+}

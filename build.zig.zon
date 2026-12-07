@@ -1,0 +1,70 @@
+.{
+    .name = .zengy,
+    .version = "0.3.0",
+    .fingerprint = 0x3894da901a447641,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .z_toml = .{
+            .url = "git+https://github.com/eneskemalergin/z-toml?ref=v0.4.1#53d891af838b13bbe727a0f20030aea19a1233ce",
+            .hash = "z_toml-0.4.1-QKon87ZJCADvMa8T85VNGDHfVD-GJ4RFPQtzFPnT8YIC",
+        },
+        .lookout = .{
+            .url = "git+https://github.com/pedronaugusto/lookout#a283a19ec488d17c75717926af022ace67baea78",
+            .hash = "lookout-0.7.4-EbT0_87LEwC0iI1WWwiS2c2yRaaO7l1cSsz154q15xxy",
+        },
+        .yyjson = .{
+            .url = "git+https://github.com/ibireme/yyjson#be9bd74bb3c96e00006c2075c330a6b8b90123dc",
+            .hash = "N-V-__8AAJsIbwD0xnA1FiI2YEmbcx30OjSxx8mr3F_6vf_N",
+        },
+        .sdl3_win64 = .{
+            .url = "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip",
+            .hash = "N-V-__8AAB5_KwAQEFMrn0mf8KV6LqWrZSQm_1DyEETmejhB",
+            .lazy = true,
+        },
+        .zaudio = .{
+            .url = "https://github.com/zig-gamedev/zaudio/archive/refs/heads/main.tar.gz",
+            .hash = "zaudio-0.11.0-dev-_M-91hV9QQDDAxcE4rPrEU90b3yiP25XYL1215u9M4sj",
+        },
+        .character_pkg = .{
+            .url = "https://github.com/zengyengine/character/archive/d6592906878a7988c3efeca00109578dc1e5ef96.tar.gz",
+            .hash = "character-0.1.0-nz3rAYz4AQDoyz2w-j8WCtWRURXBXy0UPAtaaCwqLm_X",
+        },
+        .navigation_pkg = .{
+            .url = "https://github.com/zengyengine/navigation/archive/1e816f90190a56e7d0d7530e55d519e464281a56.tar.gz",
+            .hash = "navigation_recast-0.1.0-9ZaHqwgRMQA7Kzb52bgtmkInIq5nVIgzfOJrUO1Oi0-Z",
+        },
+        .physics_jolt_pkg = .{
+            .url = "https://github.com/zengyengine/physics-jolt/archive/6b7471cc314a15926691e0f86b13b591fcf5830e.tar.gz",
+            .hash = "physics_jolt-0.1.0-9bVLxGDzBADeoCorVLl-4mI8ltbShKCgya7cdBgRgciV",
+            .lazy = true,
+        },
+        .python_pkg = .{
+            .url = "https://github.com/zengyengine/scripting-python/archive/cef8e0339af850a9968bdd368112d8620c462c66.tar.gz",
+            .hash = "scripting_python-0.1.0-vcSWnNO3FAB8SqhzdBI24P7XDB9t_qr1a9pqr-6jXkEz",
+        },
+        .markup_pkg = .{
+            .url = "https://github.com/zengyengine/ui-markup/archive/4f2c502fa215c20c0c6ab5f3c5287fc86b5c0c5e.tar.gz",
+            .hash = "ui_markup-0.1.0-o1wDpaVwAABcFfJEXAUiMdf1y0a-5-QaEvIcPn_aNrUM",
+        },
+        .remote_pkg = .{
+            .url = "https://github.com/zengyengine/remote/archive/b418456330a82e6027949f2e498dfe65473c7a3d.tar.gz",
+            .hash = "remote-0.1.0-SsQfWiHmAABD-iABEnIWq4CJiBb3eolxQNI7bl4D5_F3",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "build",
+        "include",
+        "src",
+        "third_party",
+        "apps",
+        "tools",
+        "examples",
+        "tests",
+        "benchmarks",
+        "sdk",
+        "LICENSE",
+        "README.md",
+    },
+}

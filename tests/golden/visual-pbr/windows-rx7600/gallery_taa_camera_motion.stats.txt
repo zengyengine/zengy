@@ -1,0 +1,13 @@
+name=gallery_taa_camera_motion
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=1.1323
+p50_luma=0.3876
+p95_luma=3.6768
+speckle=3
+contrast=192.00
+hf_energy=2.8560
+hf_floor=2.4228
+luma_floor=129.3770

@@ -1,0 +1,54 @@
+{
+  "id": "surfaces_a11y",
+  "title": "08: Surfaces, World Anchors & A11y",
+  "subtitle": "Demonstrates clamped 3D-to-2D world anchors, PointerEvents hit-testing (.none vs .auto), and live SemanticTreeSnapshot accessibility.",
+  "how_to_test": "Watch the live WorldAnchor coordinates & SemanticTreeSnapshot list; hover/click the PointerEvents.none overlay vs the button behind it.",
+  "theme": "dark",
+  "nodes": [
+    {
+      "id": "s8_left",
+      "kind": "panel",
+      "style": {
+        "position": "absolute",
+        "left": 20,
+        "top": 122,
+        "width": 600,
+        "height": 500,
+        "padding": 16,
+        "gap": 12,
+        "corner_radius": 12,
+        "shadow": true
+      },
+      "children": [
+        { "id": "s8_wa_hdr", "kind": "label", "text": "projectWorldAnchorClamped & PointerEvents Demo", "style": { "font_scale": 1.7, "min_height": 26, "transparent": true } },
+        { "id": "s8_wa_status", "kind": "label", "text": "Anchor tracking simulated 3D target...", "style": { "min_height": 44, "padding": 10, "corner_radius": 8, "inset": true, "font_scale": 1.45 } },
+        { "id": "s8_pe_stage", "kind": "panel", "style": { "height": 64, "padding": 0, "transparent": true }, "children": [
+          { "id": "s8_behind_btn", "kind": "button", "text": "Behind Button (s8_behind_btn)", "action": "s8.behind_click", "focusable": true, "style": { "position": "absolute", "left": 0, "top": 0, "width": 568, "height": 64, "padding": 14, "corner_radius": 8, "text_align": "left", "accent": true } },
+          { "id": "s8_pe_none", "kind": "panel", "style": { "position": "absolute", "left": 0, "top": 0, "width": 568, "height": 64, "padding": 14, "corner_radius": 8, "pointer_events": "none", "transparent": true }, "children": [
+            { "id": "s8_pe_lbl", "kind": "label", "text": "[PointerEvents.none overlay]", "style": { "transparent": true, "text_align": "right" } }
+          ] }
+        ] },
+        { "id": "s8_pe_status", "kind": "label", "text": "Clicks through PointerEvents.none overlay: 0", "style": { "min_height": 44, "padding": 10, "corner_radius": 8, "inset": true, "font_scale": 1.45 } }
+      ]
+    },
+    {
+      "id": "s8_right",
+      "kind": "panel",
+      "style": {
+        "position": "absolute",
+        "left": 640,
+        "top": 122,
+        "width": 620,
+        "height": 500,
+        "padding": 16,
+        "gap": 12,
+        "corner_radius": 12,
+        "shadow": true
+      },
+      "children": [
+        { "id": "s8_a11y_hdr", "kind": "label", "text": "Live SemanticTreeSnapshot (Accessibility Tree)", "style": { "font_scale": 1.7, "min_height": 26, "transparent": true } },
+        { "id": "s8_a11y_dump", "kind": "label", "text": "Building semantic snapshot...", "style": { "min_height": 400, "padding": 12, "corner_radius": 8, "inset": true, "font_scale": 1.4 } }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+name=gallery_pcss
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=1.4367
+p50_luma=0.7766
+p95_luma=4.6824
+speckle=0
+contrast=147.00
+hf_energy=2.4474
+hf_floor=2.2754
+luma_floor=118.9558

@@ -1,0 +1,2918 @@
+//! Optional Syntax-Agnostic Retained UI Core (`official.ui.core`).
+//!
+//! Provides a retained, cache-friendly `UiTree` IR (`engine.ui.tree/1`) with:
+//! - Generational `UiNodeId` handles and subtree removal.
+//! - Flex-like layout (`column`/`row`, `SizeSpec`, `AlignItems`, `JustifyContent`, `PositionMode`).
+//! - Layered hit testing & painting (`.base`, `.overlay`, `.modal`) with nested `clip_push`/`clip_pop`.
+//! - Pointer hover/press/capture, scroll, keyboard `Tab` navigation, and `ui.action` events.
+//! - Backend-neutral output via `graphics.DrawCommand`.
+
+const std = @import("std");
+const engine = @import("engine");
+const graphics = @import("graphics");
+
+/// Drag-and-drop payload and transaction validation helpers.
+pub const drag_drop = @import("drag_drop.zig");
+/// Modal focus stack, directional navigation, and tooltip clamping.
+pub const focus = @import("focus.zig");
+/// Change-driven typed bindings and virtualized grid windowing.
+pub const binding = @import("binding.zig");
+/// Lightweight rich-text span parser with safe malformed markup escaping.
+pub const rich_text = @import("rich_text.zig");
+/// Keyed localization lookup table with fallback and parameter formatting.
+pub const localization = @import("localization.zig");
+/// Eased UI property transitions and reduced-motion support.
+pub const transitions = @import("transitions.zig");
+/// World-space 3D anchor to 2D screen indicator projection.
+pub const world_anchor = @import("world_anchor.zig");
+/// Stack-based screen router (`UiRouter`) and auto-expiring notification queue (`ToastQueue`).
+pub const router = @import("router.zig");
+/// Semantic design tokens and runtime theme presets (`UiTheme`).
+pub const theme = @import("theme.zig");
+/// Headless UI testing harness (`UiTestHarness`).
+pub const test_harness = @import("test_harness.zig");
+/// Ordered capture/target/bubble event router (`EventRouter`).
+pub const event_router = @import("event_router.zig");
+/// Extensible custom component and behavior contract (`BehaviorDescriptor`, `BehaviorHost`).
+pub const behavior = @import("behavior.zig");
+/// UI material handles, blend modes, image-fit geometry, and generational material registry.
+pub const material = @import("material.zig");
+/// General 2D retained-command canvas (`UiCanvas`).
+pub const canvas = @import("canvas.zig");
+/// Generational font handle registry and metric scaling helpers (`FontRegistry`).
+pub const fonts = @import("fonts.zig");
+/// UI surface handles, modes, generational surface registry, and planar UV mapping.
+pub const surface = @import("surface.zig");
+/// Headless semantic accessibility snapshot builder for `UiTree`.
+pub const accessibility = @import("accessibility.zig");
+/// Unified UI runtime coordinating tree, events, behaviors, bindings, transitions, router, and toasts.
+pub const runtime = @import("runtime.zig");
+/// Reusable UI component templates, scoped local IDs, slot injection, and lifecycle hooks.
+pub const template = @import("template.zig");
+
+fn measureTextSimple(txt: []const u8, scale: f32) struct { width: f32, height: f32 } {
+    const s = if (scale > 0.0) scale else 1.0;
+    const adv = 4.4 * s;
+    const line_h = 8.0 * s;
+    var max_w: f32 = 0;
+    var cur_w: f32 = 0;
+    var lines: f32 = 1;
+    // Count UTF-8 code points (continuation bytes 0b10xxxxxx add no width) so multi-byte
+    // characters are not measured as several glyphs.
+    for (txt) |ch| {
+        if (ch == '\n') {
+            if (cur_w > max_w) max_w = cur_w;
+            cur_w = 0;
+            lines += 1;
+        } else if ((ch & 0xC0) != 0x80) {
+            cur_w += adv;
+        }
+    }
+    if (cur_w > max_w) max_w = cur_w;
+    return .{ .width = max_w, .height = lines * line_h };
+}
+
+/// Module owner identifier for `official.ui.core`.
+pub const MODULE_OWNER_ID: u64 = 2003;
+
+/// Semantic node kinds stored in `UiTree`.
+pub const NodeKind = enum {
+    panel,
+    label,
+    button,
+    textbox,
+    virtual_list,
+    custom,
+};
+
+/// Main-axis layout direction for child nodes.
+pub const FlexDirection = enum {
+    column,
+    row,
+};
+
+/// Cross-axis alignment for child nodes.
+pub const AlignItems = enum {
+    start,
+    center,
+    end,
+    stretch,
+};
+
+/// Main-axis distribution for child nodes.
+pub const JustifyContent = enum {
+    start,
+    center,
+    end,
+    space_between,
+};
+
+/// Positioning mode for a node inside its parent.
+pub const PositionMode = enum {
+    relative,
+    absolute,
+};
+
+/// Container child arrangement algorithm.
+pub const LayoutMode = enum {
+    flex,
+    grid,
+    radial,
+};
+
+/// Configuration for radial/pie containers (`LayoutMode.radial`).
+pub const RadialSpec = struct {
+    radius: f32 = 80.0,
+    start_angle_rad: f32 = -std.math.pi * 0.5,
+    sweep_angle_rad: f32 = std.math.pi * 2.0,
+};
+
+/// Configuration for grid containers (`LayoutMode.grid`).
+pub const GridSpec = struct {
+    columns: u16 = 1,
+    column_gap: f32 = 4,
+    row_gap: f32 = 4,
+    cell_width: ?f32 = null,
+    cell_height: ?f32 = null,
+};
+
+/// Nine-point viewport/parent anchor for `.absolute` overlays.
+pub const Anchor = enum {
+    none,
+    top_left,
+    top_center,
+    top_right,
+    center_left,
+    center,
+    center_right,
+    bottom_left,
+    bottom_center,
+    bottom_right,
+};
+
+/// Nine-slice border insets (pixels in source texture space).
+pub const NineSlice = struct {
+    left: f32 = 0,
+    top: f32 = 0,
+    right: f32 = 0,
+    bottom: f32 = 0,
+    tex_w: f32 = 0,
+    tex_h: f32 = 0,
+};
+
+/// Normalized UV sub-region inside an image or atlas texture.
+pub const TextureRegion = struct {
+    u0: f32 = 0,
+    v0: f32 = 0,
+    u1: f32 = 1,
+    v1: f32 = 1,
+    texture_id: u64 = 0,
+};
+
+/// Subtree invalidation flags so retained trees avoid unnecessary full rebuilds.
+pub const DirtyFlags = struct {
+    layout: bool = true,
+    paint: bool = true,
+    input: bool = true,
+};
+
+/// Drop-shadow specification rendered behind a `UiNode`.
+pub const ShadowSpec = struct {
+    offset_x: f32 = 0,
+    offset_y: f32 = 4,
+    spread: f32 = 2,
+    color: graphics.Color = .{ .r = 0, .g = 0, .b = 0, .a = 0.35 },
+};
+
+/// Per-node 2D local transform applied during painting and inverse-mapped in `hitTest`.
+pub const UiTransform2D = struct {
+    translate_x: f32 = 0,
+    translate_y: f32 = 0,
+    scale_x: f32 = 1.0,
+    scale_y: f32 = 1.0,
+};
+
+/// Horizontal text alignment within a node's inner box.
+pub const TextAlign = enum {
+    left,
+    center,
+    right,
+};
+
+/// Text overflow policy when text exceeds the node's inner width.
+pub const TextOverflow = enum {
+    clip,
+    ellipsis,
+    wrap,
+    shrink_to_fit,
+};
+
+/// Paint and hit-test layer priority.
+pub const UiLayer = enum(u8) {
+    base = 0,
+    overlay = 1,
+    modal = 2,
+};
+
+/// Cursor hint requested when the pointer hovers or captures a node.
+pub const CursorHint = enum {
+    default,
+    pointer,
+    text,
+    ew_resize,
+    ns_resize,
+    grab,
+    crosshair,
+};
+
+/// Dimensional sizing specification.
+pub const SizeSpec = union(enum) {
+    auto,
+    px: f32,
+    percent: f32,
+    grow: f32,
+};
+
+/// Four-sided edge spacing (top, right, bottom, left).
+pub const Edges = struct {
+    top: f32 = 0,
+    right: f32 = 0,
+    bottom: f32 = 0,
+    left: f32 = 0,
+
+    /// Uniform edge spacing on all four sides.
+    pub fn all(v: f32) Edges {
+        return .{ .top = v, .right = v, .bottom = v, .left = v };
+    }
+
+    /// Symmetric horizontal and vertical edge spacing.
+    pub fn xy(horiz: f32, vert: f32) Edges {
+        return .{ .top = vert, .right = horiz, .bottom = vert, .left = horiz };
+    }
+};
+
+/// Optional specialized visual payload rendered inside a node.
+pub const PaintExtra = union(enum) {
+    none,
+    gradient: struct {
+        kind: graphics.GradientKind,
+        stops: [4]graphics.Color,
+    },
+    color_wheel: struct {
+        hue_deg: f32,
+        ring_width: f32 = 12.0,
+    },
+    icon: struct {
+        kind: graphics.IconKind,
+        size: f32,
+        color: graphics.Color,
+    },
+    image: struct {
+        texture_id: u64,
+        width: f32 = 0,
+        height: f32 = 0,
+        u0: f32 = 0.0,
+        v0: f32 = 0.0,
+        u1: f32 = 1.0,
+        v1: f32 = 1.0,
+        tint: graphics.Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+        fit: material.ImageFit = .center,
+    },
+    viewport: struct {
+        texture_id: u64,
+        u0: f32 = 0.0,
+        v0: f32 = 0.0,
+        u1: f32 = 1.0,
+        v1: f32 = 1.0,
+    },
+};
+
+/// Generational node reference safe across node removal and slot reuse.
+pub const UiNodeId = packed struct(u64) {
+    index: u32,
+    generation: u32,
+};
+
+/// Controls how a node and its subtree participate in pointer hit-testing.
+pub const PointerEvents = enum {
+    /// Normal hit-testing for both children and self (if `pickable`).
+    auto,
+    /// Skip this node and its entire subtree during hit-testing.
+    none,
+    /// Test children, but never return this container node itself.
+    children_only,
+    /// Hit-test children and block pointer events on this node even if not `pickable`.
+    block,
+};
+
+/// Controls whether flex children wrap onto multiple lines when overflowing the main axis.
+pub const FlexWrap = enum {
+    nowrap,
+    wrap,
+};
+
+/// Styling and layout configuration for a `UiNode`.
+pub const UiStyle = struct {
+    direction: FlexDirection = .column,
+    width: ?f32 = null,
+    height: ?f32 = null,
+    width_spec: ?SizeSpec = null,
+    height_spec: ?SizeSpec = null,
+    min_width: f32 = 0,
+    min_height: f32 = 24,
+    max_width: f32 = std.math.inf(f32),
+    max_height: f32 = std.math.inf(f32),
+    padding: f32 = 8,
+    padding_edges: ?Edges = null,
+    gap: f32 = 4,
+    align_items: AlignItems = .stretch,
+    align_self: ?AlignItems = null,
+    flex_wrap: FlexWrap = .nowrap,
+    flex_shrink: f32 = 0.0,
+    margin: Edges = .{},
+    justify_content: JustifyContent = .start,
+    position: PositionMode = .relative,
+    left: ?f32 = null,
+    top: ?f32 = null,
+    right: ?f32 = null,
+    bottom: ?f32 = null,
+    clip_children: bool = false,
+    visible: bool = true,
+    layer: UiLayer = .base,
+    bg_color: graphics.Color = .{ .r = 0.08, .g = 0.10, .b = 0.13, .a = 1.0 },
+    /// Optional background fill color used when the node is hovered and enabled.
+    hover_bg_color: ?graphics.Color = null,
+    /// Optional background fill color used when the node is pressed and enabled.
+    pressed_bg_color: ?graphics.Color = null,
+    /// Optional background fill color used when the node is disabled.
+    disabled_bg_color: ?graphics.Color = null,
+    text_color: graphics.Color = .{ .r = 0.90, .g = 0.92, .b = 0.94, .a = 1.0 },
+    /// Optional text color used when the node is disabled.
+    disabled_text_color: ?graphics.Color = null,
+    border_color: graphics.Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    /// Optional border stroke color used when the node is hovered and enabled.
+    hover_border_color: ?graphics.Color = null,
+    /// Optional border stroke color used when the node is pressed and enabled.
+    pressed_border_color: ?graphics.Color = null,
+    /// Optional border stroke color used when the node is disabled.
+    disabled_border_color: ?graphics.Color = null,
+    /// Hierarchical opacity multiplier `[0..1]` applied to this node and its subtree.
+    opacity: f32 = 1.0,
+    /// Optional drop-shadow rendered behind the node.
+    shadow: ?ShadowSpec = null,
+    /// Vertical pixel offset applied when the node is pressed and enabled.
+    pressed_offset_y: f32 = 0.0,
+    /// Controls how this node and its subtree participate in pointer hit-testing.
+    pointer_events: PointerEvents = .auto,
+    /// Local 2D transform applied during painting and hit-testing.
+    transform: UiTransform2D = .{},
+    border_widths: [4]f32 = .{ 0, 0, 0, 0 },
+    corner_radii: [4]f32 = .{ 0, 0, 0, 0 },
+    focus_ring_color: graphics.Color = .{ .r = 0.25, .g = 0.58, .b = 0.96, .a = 0.70 },
+    font_scale: f32 = 2.0,
+    font_id: u64 = 0,
+    font_handle: ?fonts.FontHandle = null,
+    font_size_px: ?f32 = null,
+    text_align: TextAlign = .left,
+    text_overflow: TextOverflow = .clip,
+    text_shadow: ?ShadowSpec = null,
+    shader_effect_id: u32 = 0,
+    material_id: u64 = 0,
+    material_params: [4]f32 = .{ 0, 0, 0, 0 },
+    material_tint: graphics.Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+    is_portal: bool = false,
+    layout_mode: LayoutMode = .flex,
+    grid: GridSpec = .{},
+    radial: RadialSpec = .{},
+    col_span: u16 = 1,
+    row_span: u16 = 1,
+    anchor: Anchor = .none,
+    nine_slice: ?NineSlice = null,
+    texture_region: ?TextureRegion = null,
+
+    /// Resolves effective padding edges (falling back to uniform `padding`).
+    pub fn resolvedPadding(self: UiStyle) Edges {
+        return self.padding_edges orelse Edges.all(self.padding);
+    }
+};
+
+/// Axis-aligned rectangle in logical UI coordinates.
+pub const Rect = struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    width: f32 = 0,
+    height: f32 = 0,
+
+    /// Returns true if `(px, py)` lies within this rectangle.
+    pub fn contains(self: Rect, px: f32, py: f32) bool {
+        return px >= self.x and px <= self.x + self.width and
+            py >= self.y and py <= self.y + self.height;
+    }
+};
+
+/// Alias for `Rect` used by layout/paint hook signatures.
+pub const UiRect = Rect;
+
+/// Inherited paint state propagated down `UiTree.paintNode`.
+pub const UiPaintContext = struct {
+    transform: UiTransform2D = .{},
+    opacity: f32 = 1.0,
+    clip: ?graphics.ClipRect = null,
+};
+
+/// Custom per-node vector/canvas draw callback invoked during `UiTree.paint`.
+pub const CustomRenderFn = *const fn (
+    ctx: ?*anyopaque,
+    rect: Rect,
+    out_cmds: *std.ArrayList(graphics.DrawCommand),
+    allocator: std.mem.Allocator,
+) anyerror!void;
+
+/// Descriptor passed to `UiTree.createNode`.
+pub const UiNodeDescriptor = struct {
+    id: []const u8,
+    kind: NodeKind,
+    text: []const u8 = "",
+    placeholder: []const u8 = "",
+    action: []const u8 = "",
+    style: UiStyle = .{},
+    focusable: bool = false,
+    disabled: bool = false,
+    scrollable: bool = false,
+    pickable: bool = true,
+    cursor: CursorHint = .default,
+    tab_index: i32 = 0,
+    user_tag: u64 = 0,
+    paint_extra: PaintExtra = .none,
+    rich_text: bool = false,
+    mask_char: ?u8 = null,
+    on_render: ?CustomRenderFn = null,
+    on_render_ctx: ?*anyopaque = null,
+};
+
+/// Retained node stored inside `UiTree`.
+pub const UiNode = struct {
+    id: []const u8,
+    kind: NodeKind,
+    text: []const u8,
+    placeholder: []const u8 = "",
+    action: []const u8,
+    style: UiStyle,
+    layout: Rect,
+    children: std.ArrayList(usize),
+    parent: ?usize = null,
+    generation: u32 = 1,
+    alive: bool = true,
+    focused: bool = false,
+    focus_visible: bool = false,
+    hovered: bool = false,
+    pressed: bool = false,
+    disabled: bool = false,
+    checked: bool = false,
+    selected: bool = false,
+    rich_text: bool = false,
+    mask_char: ?u8 = null,
+    on_render: ?CustomRenderFn = null,
+    on_render_ctx: ?*anyopaque = null,
+    expanded: bool = false,
+    focusable: bool = false,
+    scrollable: bool = false,
+    pickable: bool = true,
+    cursor: CursorHint = .default,
+    tab_index: i32 = 0,
+    user_tag: u64 = 0,
+    paint_extra: PaintExtra = .none,
+    scroll_x: f32 = 0,
+    scroll_y: f32 = 0,
+    content_width: f32 = 0,
+    content_height: f32 = 0,
+};
+
+/// Retained UI tree IR providing layout, hit testing, interaction state, and draw emission.
+pub const UiTree = struct {
+    allocator: std.mem.Allocator,
+    nodes: std.ArrayList(UiNode),
+    roots: std.ArrayList(usize),
+    id_index: std.StringHashMapUnmanaged(usize),
+    /// Indices of dead slots available for reuse. Their `generation` was already bumped, so
+    /// handles to the previous occupant stay invalid.
+    free_slots: std.ArrayList(usize) = .empty,
+    focused_node: ?usize,
+    hovered_node: ?usize = null,
+    pressed_node: ?usize = null,
+    pointer_capture_node: ?usize = null,
+    last_modal_root: ?usize = null,
+    modal_restore_focus: ?UiNodeId = null,
+    focus_visible: bool = false,
+    caret_phase: f32 = 0.0,
+    /// Duration of the current frame in seconds; advances caret blinking (set by the widget runtime).
+    frame_dt_s: f32 = 1.0 / 60.0,
+    text_cursor: usize = 0,
+    measure_text_fn: ?TextMeasureFn = null,
+    measure_text_with_font_fn: ?TextMeasureFontFn = null,
+    measure_text_ctx: ?*anyopaque = null,
+    font_registry: ?*const fonts.FontRegistry = null,
+    dirty: DirtyFlags = .{},
+    dpi_scale: f32 = 1.0,
+    /// Global UI scale multiplier applied on top of `dpi_scale`.
+    ui_scale: f32 = 1.0,
+    viewport_width: f32 = 1280.0,
+    viewport_height: f32 = 720.0,
+    /// Opaque user context passed to optional tree lifecycle/layout/paint hooks.
+    hook_ctx: ?*anyopaque = null,
+    /// Optional custom intrinsic measurement hook for `.auto`-sized nodes.
+    measure_hook: ?*const fn (ctx: ?*anyopaque, tree: *const UiTree, node_id: UiNodeId, avail_w: f32, avail_h: f32) ?behavior.MeasureResult = null,
+    /// Optional post-layout hook invoked after a node's `layout` rect is finalized.
+    arrange_hook: ?*const fn (ctx: ?*anyopaque, tree: *UiTree, node_id: UiNodeId, rect: UiRect) void = null,
+    /// Optional custom paint hook; returning `true` skips default node chrome.
+    paint_hook: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, tree: *const UiTree, node_id: UiNodeId, rect: UiRect, out_cmds: *std.ArrayList(graphics.DrawCommand)) anyerror!bool = null,
+    /// Optional destruction hook invoked for each node before `alive` becomes `false`.
+    destroy_hook: ?*const fn (ctx: ?*anyopaque, node_id: UiNodeId) void = null,
+
+    /// Optional backend text width callback (`content`, `font_scale`) -> logical width in pixels.
+    pub const TextMeasureFn = *const fn (ctx: ?*anyopaque, content: []const u8, scale: f32) f32;
+    /// Optional font-aware backend text width callback (`font_id`, `content`, `font_scale`) -> logical width in pixels.
+    pub const TextMeasureFontFn = *const fn (ctx: ?*anyopaque, font_id: u64, content: []const u8, scale: f32) f32;
+
+    /// Marks layout (and downstream paint/input) dirty.
+    pub fn markLayoutDirty(self: *UiTree) void {
+        self.dirty.layout = true;
+        self.dirty.paint = true;
+        self.dirty.input = true;
+    }
+
+    /// Marks only visual paint commands dirty without invalidating layout or focus.
+    pub fn markPaintDirty(self: *UiTree) void {
+        self.dirty.paint = true;
+    }
+
+    /// Marks hit-test/input state dirty.
+    pub fn markInputDirty(self: *UiTree) void {
+        self.dirty.input = true;
+    }
+
+    /// Clears all dirty flags after a frame pass completes.
+    pub fn clearDirtyFlags(self: *UiTree) void {
+        self.dirty = .{ .layout = false, .paint = false, .input = false };
+    }
+
+    /// Updates viewport dimensions and `dpi_scale`, marking layout dirty only if changed.
+    pub fn setViewport(self: *UiTree, width: f32, height: f32, dpi: f32) void {
+        const s_dpi = if (dpi > 0.0 and std.math.isFinite(dpi)) dpi else 1.0;
+        if (self.viewport_width == width and self.viewport_height == height and self.dpi_scale == s_dpi) return;
+        self.viewport_width = width;
+        self.viewport_height = height;
+        self.dpi_scale = s_dpi;
+        self.markLayoutDirty();
+    }
+
+    /// Updates the global UI scale multiplier (`ui_scale`), marking layout dirty only if changed.
+    pub fn setScale(self: *UiTree, scale: f32) void {
+        const s = if (scale > 0.0 and std.math.isFinite(scale)) scale else 1.0;
+        if (self.ui_scale == s) return;
+        self.ui_scale = s;
+        self.markLayoutDirty();
+    }
+
+    /// Converts screen/viewport coordinates into unscaled UI layout coordinates.
+    pub fn screenToUi(self: *const UiTree, sx: f32, sy: f32) struct { x: f32, y: f32 } {
+        if (self.ui_scale == 1.0 or self.ui_scale <= 0.0) return .{ .x = sx, .y = sy };
+        return .{ .x = sx / self.ui_scale, .y = sy / self.ui_scale };
+    }
+
+    /// Computes the accumulated affine 2D transform (in unscaled UI layout coordinates) for `idx`
+    /// by composing its ancestors' transforms from root down to `idx` around each node's center.
+    pub fn computeAccumulatedTransform(self: *const UiTree, idx: usize) UiTransform2D {
+        var acc = UiTransform2D{};
+        var cur: ?usize = idx;
+        while (cur) |c_idx| {
+            if (c_idx >= self.nodes.items.len) break;
+            const node = &self.nodes.items[c_idx];
+            if (!node.alive) break;
+            const tr = node.style.transform;
+            const cx = node.layout.x + node.layout.width * 0.5;
+            const cy = node.layout.y + node.layout.height * 0.5;
+            const lx = cx * (1.0 - tr.scale_x) + tr.translate_x;
+            const ly = cy * (1.0 - tr.scale_y) + tr.translate_y;
+            acc = .{
+                .translate_x = acc.translate_x * tr.scale_x + lx,
+                .translate_y = acc.translate_y * tr.scale_y + ly,
+                .scale_x = acc.scale_x * tr.scale_x,
+                .scale_y = acc.scale_y * tr.scale_y,
+            };
+            cur = node.parent;
+        }
+        return acc;
+    }
+
+    /// Converts screen/viewport coordinates into local coordinates relative to `idx`'s layout origin,
+    /// inverting both `ui_scale` and the accumulated ancestor and node transforms.
+    pub fn screenToLocal(self: *const UiTree, idx: usize, sx: f32, sy: f32) struct { x: f32, y: f32 } {
+        const pt = self.screenToUi(sx, sy);
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return .{ .x = pt.x, .y = pt.y };
+        const acc = self.computeAccumulatedTransform(idx);
+        const inv_sx = if (@abs(acc.scale_x) > 1e-5) acc.scale_x else 1.0;
+        const inv_sy = if (@abs(acc.scale_y) > 1e-5) acc.scale_y else 1.0;
+        const layout = self.nodes.items[idx].layout;
+        return .{
+            .x = (pt.x - acc.translate_x) / inv_sx - layout.x,
+            .y = (pt.y - acc.translate_y) / inv_sy - layout.y,
+        };
+    }
+
+    /// Updates `node`'s text in place while preserving focus and scroll offsets.
+    /// Marks layout dirty only when text content actually changed.
+    pub fn setText(self: *UiTree, idx: usize, new_text: []const u8) !void {
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
+        const node = &self.nodes.items[idx];
+        if (std.mem.eql(u8, node.text, new_text)) return;
+        const copy = try self.allocator.dupe(u8, new_text);
+        self.allocator.free(node.text);
+        node.text = copy;
+        self.markLayoutDirty();
+    }
+
+    /// Updates `node`'s visibility, marking layout dirty only if changed.
+    pub fn setVisibility(self: *UiTree, idx: usize, visible: bool) void {
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
+        if (self.nodes.items[idx].style.visible == visible) return;
+        self.nodes.items[idx].style.visible = visible;
+        self.markLayoutDirty();
+    }
+
+    /// Updates `node`'s enabled state, marking paint and input dirty only if changed.
+    pub fn setEnabled(self: *UiTree, idx: usize, enabled: bool) void {
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
+        const disabled = !enabled;
+        if (self.nodes.items[idx].disabled == disabled) return;
+        self.nodes.items[idx].disabled = disabled;
+        self.markPaintDirty();
+        self.markInputDirty();
+    }
+
+    /// Updates `node`'s scroll offsets, marking layout dirty only if changed.
+    pub fn setScroll(self: *UiTree, idx: usize, sx: f32, sy: f32) void {
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
+        if (self.nodes.items[idx].scroll_x == sx and self.nodes.items[idx].scroll_y == sy) return;
+        self.nodes.items[idx].scroll_x = sx;
+        self.nodes.items[idx].scroll_y = sy;
+        self.markLayoutDirty();
+    }
+
+    /// Updates `node`'s local 2D transform, marking paint and input dirty.
+    pub fn setTransform(self: *UiTree, idx: usize, transform: UiTransform2D) void {
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
+        self.nodes.items[idx].style.transform = transform;
+        self.markPaintDirty();
+        self.markInputDirty();
+    }
+
+    /// Runs `layoutTree` only if `dirty.layout` is set, then clears `dirty.layout`.
+    pub fn layoutIfDirty(self: *UiTree, viewport_width: f32, viewport_height: f32) void {
+        self.setViewport(viewport_width, viewport_height, self.dpi_scale);
+        if (!self.dirty.layout) return;
+        self.layoutTree(viewport_width, viewport_height);
+        self.dirty.layout = false;
+    }
+
+    /// Wraps UTF-8 `text` into lines fitting within `max_width` using `measureTextWidth`.
+    /// Tolerates malformed/invalid UTF-8 sequences without failing or splitting codepoints.
+    pub fn wrapText(
+        self: *const UiTree,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        max_width: f32,
+        scale: f32,
+        out_lines: *std.ArrayList([]const u8),
+    ) !void {
+        return self.wrapTextForFont(0, allocator, text, max_width, scale, out_lines);
+    }
+
+    /// Wraps UTF-8 `text` into lines fitting within `max_width` using the resolved font for `node_style`.
+    pub fn wrapTextForNode(
+        self: *const UiTree,
+        node_style: UiStyle,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        max_width: f32,
+        scale: f32,
+        out_lines: *std.ArrayList([]const u8),
+    ) !void {
+        return self.wrapTextForFont(self.resolveFontId(node_style), allocator, text, max_width, scale, out_lines);
+    }
+
+    /// Wraps UTF-8 `text` into lines fitting within `max_width` using `measureTextWidthForFont`.
+    pub fn wrapTextForFont(
+        self: *const UiTree,
+        font_id: u64,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        max_width: f32,
+        scale: f32,
+        out_lines: *std.ArrayList([]const u8),
+    ) !void {
+        var line_iter = std.mem.splitScalar(u8, text, '\n');
+        while (line_iter.next()) |para| {
+            if (para.len == 0) {
+                try out_lines.append(allocator, "");
+                continue;
+            }
+            if (max_width <= 0.0 or self.measureTextWidthForFont(font_id, para, scale) <= max_width) {
+                try out_lines.append(allocator, para);
+                continue;
+            }
+            var start: usize = 0;
+            var last_space: ?usize = null;
+            var i: usize = 0;
+            while (i < para.len) {
+                const seq_len = std.unicode.utf8ByteSequenceLength(para[i]) catch 1;
+                const step = @min(seq_len, para.len - i);
+                if (para[i] == ' ' or para[i] == '\t') {
+                    last_space = i;
+                }
+                const next_i = i + step;
+                if (next_i > start and self.measureTextWidthForFont(font_id, para[start..next_i], scale) > max_width) {
+                    if (last_space) |sp| {
+                        if (sp > start) {
+                            try out_lines.append(allocator, para[start..sp]);
+                            start = sp + 1;
+                            last_space = null;
+                            i = start;
+                            continue;
+                        }
+                    }
+                    const break_at = if (i > start) i else next_i;
+                    try out_lines.append(allocator, para[start..break_at]);
+                    start = break_at;
+                    last_space = null;
+                    i = start;
+                    continue;
+                }
+                i = next_i;
+            }
+            if (start < para.len) {
+                try out_lines.append(allocator, para[start..]);
+            }
+        }
+    }
+
+    /// Attaches or detaches a `FontRegistry` used to resolve `font_handle` / `font_id` and `font_size_px`.
+    pub fn setFontRegistry(self: *UiTree, reg: ?*const fonts.FontRegistry) void {
+        if (self.font_registry == reg) return;
+        self.font_registry = reg;
+        self.markLayoutDirty();
+    }
+
+    fn resolveUnscaledFontScale(self: *const UiTree, style: UiStyle) f32 {
+        if (style.font_size_px) |px| {
+            if (px > 0.0) {
+                if (self.font_registry) |reg| {
+                    if (style.font_handle) |fh| {
+                        return reg.scaleFor(fh, px);
+                    }
+                    if (style.font_id != 0) {
+                        return reg.scaleForFontId(style.font_id, px);
+                    }
+                }
+                return px / 16.0;
+            }
+        }
+        return if (style.font_scale > 0.0) style.font_scale else 1.0;
+    }
+
+    fn resolveFontId(self: *const UiTree, style: UiStyle) u64 {
+        if (style.font_handle) |fh| {
+            if (self.font_registry) |reg| return reg.fontIdFor(fh);
+        }
+        return style.font_id;
+    }
+
+    /// Resolves the effective text scale factor for `style` using `font_size_px`, `font_registry`, and `ui_scale`.
+    pub fn resolveFontScale(self: *const UiTree, style: UiStyle) f32 {
+        const base = self.resolveUnscaledFontScale(style);
+        return if (self.ui_scale != 1.0 and self.ui_scale > 0.0) base * self.ui_scale else base;
+    }
+
+    fn measureTextWidth(self: *const UiTree, txt: []const u8, scale: f32) f32 {
+        if (self.measure_text_fn) |f| {
+            return f(self.measure_text_ctx, txt, scale);
+        }
+        if (self.measure_text_with_font_fn) |f| {
+            return f(self.measure_text_ctx, 0, txt, scale);
+        }
+        return measureTextSimple(txt, scale).width;
+    }
+
+    fn measureTextWidthForFont(self: *const UiTree, font_id: u64, txt: []const u8, scale: f32) f32 {
+        if (self.measure_text_with_font_fn) |f| {
+            return f(self.measure_text_ctx, font_id, txt, scale);
+        }
+        return self.measureTextWidth(txt, scale);
+    }
+
+    /// Initializes an empty `UiTree`.
+    pub fn init(allocator: std.mem.Allocator) UiTree {
+        return .{
+            .allocator = allocator,
+            .nodes = .empty,
+            .roots = .empty,
+            .id_index = .empty,
+            .focused_node = null,
+        };
+    }
+
+    /// Releases all node buffers and indices owned by `UiTree`.
+    pub fn deinit(self: *UiTree) void {
+        self.id_index.deinit(self.allocator);
+        for (self.nodes.items) |*node| {
+            if (node.alive) {
+                self.allocator.free(node.id);
+                self.allocator.free(node.text);
+                self.allocator.free(node.action);
+            }
+            node.children.deinit(self.allocator);
+        }
+        self.nodes.deinit(self.allocator);
+        self.roots.deinit(self.allocator);
+        self.free_slots.deinit(self.allocator);
+    }
+
+    /// Destroys every node while retaining backing capacity. Slots are kept (dead, generation
+    /// bumped) and reused by later `createNode` calls, so `UiNodeId`s from before the clear can
+    /// never resolve to a node created after it.
+    pub fn clear(self: *UiTree) void {
+        self.id_index.clearRetainingCapacity();
+        // Reserved by createNode (free_slots capacity >= nodes.len), so this cannot fail.
+        self.free_slots.clearRetainingCapacity();
+        var i = self.nodes.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.nodes.items[i].alive) {
+                if (self.destroy_hook) |dh| {
+                    if (self.idOf(i)) |nid| {
+                        dh(self.hook_ctx, nid);
+                    }
+                }
+                self.killNode(&self.nodes.items[i]);
+            }
+            self.nodes.items[i].children.clearRetainingCapacity();
+            self.nodes.items[i].parent = null;
+            self.free_slots.appendAssumeCapacity(i); // reverse order: lowest index is reused first
+        }
+        self.roots.clearRetainingCapacity();
+        self.focused_node = null;
+        self.hovered_node = null;
+        self.pressed_node = null;
+        self.pointer_capture_node = null;
+        self.last_modal_root = null;
+        self.modal_restore_focus = null;
+        self.focus_visible = false;
+        self.text_cursor = 0;
+        self.markLayoutDirty();
+    }
+
+    /// Frees a node's owned strings and marks it dead with a fresh generation.
+    fn killNode(self: *UiTree, node: *UiNode) void {
+        self.allocator.free(node.id);
+        self.allocator.free(node.text);
+        self.allocator.free(node.action);
+        node.id = &.{};
+        node.text = &.{};
+        node.action = &.{};
+        node.alive = false;
+        node.generation +%= 1;
+        if (node.generation == 0) node.generation = 1; // 0 is reserved for "no handle"
+    }
+
+    /// Creates a node under `parent_idx` (or as a root when `null`) and returns its index.
+    pub fn createNode(self: *UiTree, parent_idx: ?usize, desc: UiNodeDescriptor) !usize {
+        const id_copy = try self.allocator.dupe(u8, desc.id);
+        errdefer self.allocator.free(id_copy);
+        const text_copy = try self.allocator.dupe(u8, desc.text);
+        errdefer self.allocator.free(text_copy);
+        const action_copy = try self.allocator.dupe(u8, desc.action);
+        errdefer self.allocator.free(action_copy);
+
+        if (parent_idx) |p| {
+            if (p >= self.nodes.items.len or !self.nodes.items[p].alive) return error.InvalidParentNode;
+            try self.nodes.items[p].children.ensureUnusedCapacity(self.allocator, 1);
+        } else {
+            try self.roots.ensureUnusedCapacity(self.allocator, 1);
+        }
+        // Keep free_slots able to hold every slot so destroying nodes never allocates.
+        try self.free_slots.ensureTotalCapacity(self.allocator, self.nodes.items.len + 1);
+        if (self.free_slots.items.len == 0) try self.nodes.ensureUnusedCapacity(self.allocator, 1);
+        if (id_copy.len > 0) {
+            try self.id_index.ensureUnusedCapacity(self.allocator, 1);
+        }
+
+        const reused = self.free_slots.pop();
+        const idx = reused orelse self.nodes.items.len;
+        const auto_focusable = desc.focusable or desc.kind == .button or desc.kind == .textbox;
+        const prior_generation: u32 = if (reused) |r| self.nodes.items[r].generation else 1;
+        const prior_children: std.ArrayList(usize) = if (reused) |r| self.nodes.items[r].children else .empty;
+        const fresh: UiNode = .{
+            .id = id_copy,
+            .kind = desc.kind,
+            .text = text_copy,
+            .placeholder = desc.placeholder,
+            .action = action_copy,
+            .style = desc.style,
+            .layout = .{},
+            .children = prior_children, // keeps the dead slot's capacity instead of leaking it
+            .parent = parent_idx,
+            .generation = prior_generation,
+            .alive = true,
+            .focused = false,
+            .disabled = desc.disabled,
+            .focusable = auto_focusable,
+            .scrollable = desc.scrollable or desc.kind == .virtual_list,
+            .pickable = desc.pickable,
+            .cursor = desc.cursor,
+            .tab_index = desc.tab_index,
+            .user_tag = desc.user_tag,
+            .paint_extra = desc.paint_extra,
+            .rich_text = desc.rich_text,
+            .mask_char = desc.mask_char,
+            .on_render = desc.on_render,
+            .on_render_ctx = desc.on_render_ctx,
+        };
+        if (reused != null) self.nodes.items[idx] = fresh else self.nodes.appendAssumeCapacity(fresh);
+
+        if (parent_idx) |p| {
+            self.nodes.items[p].children.appendAssumeCapacity(idx);
+        } else {
+            self.roots.appendAssumeCapacity(idx);
+        }
+        if (id_copy.len > 0) {
+            self.id_index.putAssumeCapacity(id_copy, idx);
+        }
+        self.markLayoutDirty();
+        return idx;
+    }
+
+    /// Returns a generational `UiNodeId` for `idx`, or `null` if invalid/dead.
+    pub fn idOf(self: *const UiTree, idx: usize) ?UiNodeId {
+        if (idx >= self.nodes.items.len) return null;
+        const n = &self.nodes.items[idx];
+        if (!n.alive) return null;
+        return .{ .index = @intCast(idx), .generation = n.generation };
+    }
+
+    /// Resolves a generational `UiNodeId` to its current slice index if alive.
+    pub fn resolveId(self: *const UiTree, id: UiNodeId) ?usize {
+        if (id.index >= self.nodes.items.len) return null;
+        const n = &self.nodes.items[id.index];
+        if (!n.alive or n.generation != id.generation) return null;
+        return id.index;
+    }
+
+    /// Detaches and frees a node and all of its descendants.
+    pub fn removeSubtree(self: *UiTree, idx: usize) void {
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
+        if (self.nodes.items[idx].parent) |p_idx| {
+            if (p_idx < self.nodes.items.len and self.nodes.items[p_idx].alive) {
+                var children = &self.nodes.items[p_idx].children;
+                for (children.items, 0..) |c, ci| {
+                    if (c == idx) {
+                        _ = children.orderedRemove(ci);
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (self.roots.items, 0..) |r, ri| {
+                if (r == idx) {
+                    _ = self.roots.orderedRemove(ri);
+                    break;
+                }
+            }
+        }
+        self.destroySubtreeRecursive(idx);
+        self.markLayoutDirty();
+    }
+
+    /// Moves `idx` under `new_parent` (or to the root list when `null`), rejecting cycles.
+    pub fn reparent(self: *UiTree, idx: usize, new_parent: ?usize) !void {
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return error.InvalidNode;
+        if (new_parent) |p| {
+            if (p >= self.nodes.items.len or !self.nodes.items[p].alive) return error.InvalidParentNode;
+            if (p == idx or self.isInSubtree(p, idx)) return error.CyclicHierarchy;
+        }
+        const old_parent = self.nodes.items[idx].parent;
+        if (old_parent == new_parent) return;
+
+        if (new_parent) |p| {
+            try self.nodes.items[p].children.ensureUnusedCapacity(self.allocator, 1);
+        } else {
+            try self.roots.ensureUnusedCapacity(self.allocator, 1);
+        }
+
+        if (old_parent) |p_idx| {
+            if (p_idx < self.nodes.items.len and self.nodes.items[p_idx].alive) {
+                var children = &self.nodes.items[p_idx].children;
+                for (children.items, 0..) |c, ci| {
+                    if (c == idx) {
+                        _ = children.orderedRemove(ci);
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (self.roots.items, 0..) |r, ri| {
+                if (r == idx) {
+                    _ = self.roots.orderedRemove(ri);
+                    break;
+                }
+            }
+        }
+
+        if (new_parent) |p| {
+            self.nodes.items[p].children.appendAssumeCapacity(idx);
+        } else {
+            self.roots.appendAssumeCapacity(idx);
+        }
+        self.nodes.items[idx].parent = new_parent;
+        self.markLayoutDirty();
+    }
+
+    fn destroySubtreeRecursive(self: *UiTree, idx: usize) void {
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
+        // Pop children from back to front so reentrant destroy_hooks cannot dangle slices or pointers.
+        while (self.nodes.items[idx].children.items.len > 0) {
+            const c_idx = self.nodes.items[idx].children.pop().?;
+            self.destroySubtreeRecursive(c_idx);
+        }
+
+        if (self.nodes.items[idx].id.len > 0) {
+            _ = self.id_index.remove(self.nodes.items[idx].id);
+        }
+        if (self.focused_node == idx) self.focused_node = null;
+        if (self.hovered_node == idx) self.hovered_node = null;
+        if (self.pressed_node == idx) self.pressed_node = null;
+        if (self.pointer_capture_node == idx) self.pointer_capture_node = null;
+        if (self.last_modal_root == idx) self.last_modal_root = null;
+
+        const nid = self.idOf(idx);
+        if (self.destroy_hook) |dh| {
+            if (nid) |id_val| {
+                dh(self.hook_ctx, id_val);
+            }
+        }
+        if (idx < self.nodes.items.len and self.nodes.items[idx].alive) {
+            self.killNode(&self.nodes.items[idx]);
+            self.nodes.items[idx].parent = null;
+            self.free_slots.appendAssumeCapacity(idx);
+        }
+    }
+
+    /// Removes all children of `parent_idx` while keeping the parent node intact.
+    pub fn clearChildren(self: *UiTree, parent_idx: usize) void {
+        if (parent_idx >= self.nodes.items.len or !self.nodes.items[parent_idx].alive) return;
+        while (self.nodes.items[parent_idx].children.items.len > 0) {
+            const c_idx = self.nodes.items[parent_idx].children.pop().?;
+            self.destroySubtreeRecursive(c_idx);
+        }
+        self.markLayoutDirty();
+    }
+
+    /// Looks up a node index by string ID.
+    pub fn findById(self: *const UiTree, id: []const u8) ?usize {
+        const idx = self.id_index.get(id) orelse return null;
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return null;
+        return idx;
+    }
+
+    /// Returns the number of alive nodes in `UiTree`.
+    pub fn nodeCount(self: *const UiTree) usize {
+        var alive_count: usize = 0;
+        for (self.nodes.items) |n| {
+            if (n.alive) alive_count += 1;
+        }
+        return alive_count;
+    }
+
+    fn resolveWidthSpec(style: UiStyle) SizeSpec {
+        if (style.width_spec) |ws| return ws;
+        if (style.width) |w| return .{ .px = w };
+        return .auto;
+    }
+
+    fn resolveHeightSpec(style: UiStyle) SizeSpec {
+        if (style.height_spec) |hs| return hs;
+        if (style.height) |h| return .{ .px = h };
+        return .auto;
+    }
+
+    /// Measures and lays out all visible root trees inside `(viewport_width, viewport_height)`.
+    pub fn layoutTree(self: *UiTree, viewport_width: f32, viewport_height: f32) void {
+        const ui_s: f32 = if (self.ui_scale > 0.0) self.ui_scale else 1.0;
+        const vw = viewport_width / ui_s;
+        const vh = viewport_height / ui_s;
+        var y_cursor: f32 = 0;
+        for (self.roots.items) |root_idx| {
+            const root = &self.nodes.items[root_idx];
+            if (!root.alive or !root.style.visible) continue;
+            if (root.style.position == .absolute or root.style.layer != .base) {
+                self.layoutAbsoluteRoot(root_idx, vw, vh);
+            } else {
+                self.layoutNode(root_idx, 0, y_cursor, vw, vh);
+                y_cursor += self.nodes.items[root_idx].layout.height;
+            }
+        }
+    }
+
+    fn layoutAbsoluteRoot(self: *UiTree, idx: usize, vw: f32, vh: f32) void {
+        const style = self.nodes.items[idx].style;
+        const w = switch (resolveWidthSpec(style)) {
+            .px => |px_w| px_w,
+            .percent => |pct| vw * (pct * 0.01),
+            else => vw,
+        };
+        const h_avail = switch (resolveHeightSpec(style)) {
+            .px => |px_h| px_h,
+            .percent => |pct| vh * (pct * 0.01),
+            else => vh,
+        };
+        const anchored = resolveAnchorPos(style.anchor, 0.0, 0.0, vw, vh, w, h_avail);
+        const rx = style.left orelse if (style.right) |r| @max(0.0, vw - w - r) else anchored.x;
+        const ry = style.top orelse if (style.bottom) |b| @max(0.0, vh - h_avail - b) else anchored.y;
+        self.layoutNode(idx, rx, ry, vw, vh);
+    }
+
+    fn resolveAnchorPos(anchor: Anchor, ox: f32, oy: f32, pw: f32, ph: f32, cw: f32, ch: f32) struct { x: f32, y: f32 } {
+        return switch (anchor) {
+            .none, .top_left => .{ .x = ox, .y = oy },
+            .top_center => .{ .x = ox + (pw - cw) * 0.5, .y = oy },
+            .top_right => .{ .x = ox + @max(@as(f32, 0.0), pw - cw), .y = oy },
+            .center_left => .{ .x = ox, .y = oy + (ph - ch) * 0.5 },
+            .center => .{ .x = ox + (pw - cw) * 0.5, .y = oy + (ph - ch) * 0.5 },
+            .center_right => .{ .x = ox + @max(@as(f32, 0.0), pw - cw), .y = oy + (ph - ch) * 0.5 },
+            .bottom_left => .{ .x = ox, .y = oy + @max(@as(f32, 0.0), ph - ch) },
+            .bottom_center => .{ .x = ox + (pw - cw) * 0.5, .y = oy + @max(@as(f32, 0.0), ph - ch) },
+            .bottom_right => .{ .x = ox + @max(@as(f32, 0.0), pw - cw), .y = oy + @max(@as(f32, 0.0), ph - ch) },
+        };
+    }
+
+    fn estimateIntrinsicWidth(self: *const UiTree, idx: usize, avail_w: f32) f32 {
+        const node = &self.nodes.items[idx];
+        const pad = node.style.resolvedPadding();
+        switch (resolveWidthSpec(node.style)) {
+            .px => |px_w| return std.math.clamp(px_w, node.style.min_width, node.style.max_width),
+            .percent => |pct| return std.math.clamp(avail_w * (pct * 0.01), node.style.min_width, node.style.max_width),
+            .grow => return avail_w,
+            .auto => {
+                if (self.measure_hook) |mh| {
+                    if (self.idOf(idx)) |nid| {
+                        if (mh(self.hook_ctx, self, nid, avail_w, std.math.inf(f32))) |measured| {
+                            return std.math.clamp(@max(measured.width, node.style.min_width), node.style.min_width, @min(avail_w, node.style.max_width));
+                        }
+                    }
+                }
+                if (node.kind == .label or node.kind == .button) {
+                    const txt_w = self.measureTextWidthForFont(self.resolveFontId(node.style), node.text, self.resolveUnscaledFontScale(node.style)) + pad.left + pad.right;
+                    return std.math.clamp(@max(txt_w, node.style.min_width), node.style.min_width, @min(avail_w, node.style.max_width));
+                }
+                return std.math.clamp(avail_w, node.style.min_width, node.style.max_width);
+            },
+        }
+    }
+
+    fn estimateAutoRowChildWidth(self: *const UiTree, c_idx: usize, inner_w: f32) ?f32 {
+        const c_node = &self.nodes.items[c_idx];
+        if (c_node.children.items.len != 0) return null;
+        if (self.measure_hook) |mh| {
+            if (self.idOf(c_idx)) |nid| {
+                if (mh(self.hook_ctx, self, nid, inner_w, std.math.inf(f32))) |measured| {
+                    return std.math.clamp(@max(measured.width, c_node.style.min_width), c_node.style.min_width, @min(inner_w, c_node.style.max_width));
+                }
+            }
+        }
+        if (c_node.kind == .label or c_node.kind == .button) {
+            return self.estimateIntrinsicWidth(c_idx, inner_w);
+        }
+        return null;
+    }
+
+    fn layoutNode(self: *UiTree, idx: usize, x: f32, y: f32, avail_w: f32, avail_h: f32) void {
+        const style = self.nodes.items[idx].style;
+        if (!style.visible) {
+            self.nodes.items[idx].layout = .{ .x = x, .y = y, .width = 0, .height = 0 };
+            return;
+        }
+
+        const pad = style.resolvedPadding();
+        const gap = style.gap;
+        const dir = style.direction;
+        const w_spec = resolveWidthSpec(style);
+        const h_spec = resolveHeightSpec(style);
+        const hook_measured = if (self.measure_hook) |mh| blk: {
+            if (w_spec == .auto or h_spec == .auto) {
+                if (self.idOf(idx)) |nid| {
+                    break :blk mh(self.hook_ctx, self, nid, avail_w, avail_h);
+                }
+            }
+            break :blk null;
+        } else null;
+
+        const w_raw: f32 = switch (w_spec) {
+            .px => |px_w| px_w,
+            .percent => |pct| avail_w * (pct * 0.01),
+            .grow => avail_w,
+            .auto => if (hook_measured) |hm| hm.width else avail_w,
+        };
+        const w = std.math.clamp(w_raw, style.min_width, style.max_width);
+        const inner_w = @max(@as(f32, 0.0), w - pad.left - pad.right);
+        const inner_h = @max(@as(f32, 0.0), avail_h - pad.top - pad.bottom);
+
+        // Count visible relative children and collect grow weights.
+        var rel_count: usize = 0;
+        var total_grow: f32 = 0;
+        var fixed_main: f32 = 0;
+        const children_len = self.nodes.items[idx].children.items.len;
+
+        for (0..children_len) |ci| {
+            const c_idx = self.nodes.items[idx].children.items[ci];
+            const c_node = &self.nodes.items[c_idx];
+            if (!c_node.alive or !c_node.style.visible or c_node.style.position == .absolute) continue;
+            rel_count += 1;
+            if (dir == .row) {
+                switch (resolveWidthSpec(c_node.style)) {
+                    .grow => |g| total_grow += @max(@as(f32, 0.01), g),
+                    .px => |px_w| fixed_main += px_w,
+                    .percent => |pct| fixed_main += inner_w * (pct * 0.01),
+                    .auto => {
+                        if (self.estimateAutoRowChildWidth(c_idx, inner_w)) |auto_w| {
+                            fixed_main += auto_w;
+                        } else {
+                            total_grow += 1.0;
+                        }
+                    },
+                }
+            } else {
+                switch (resolveHeightSpec(c_node.style)) {
+                    .grow => |g| total_grow += @max(@as(f32, 0.01), g),
+                    .px => |px_h| fixed_main += px_h,
+                    .percent => |pct| fixed_main += inner_h * (pct * 0.01),
+                    .auto => {},
+                }
+            }
+        }
+
+        const total_gap = if (rel_count > 1) gap * @as(f32, @floatFromInt(rel_count - 1)) else 0.0;
+        const avail_for_grow = if (dir == .row)
+            @max(@as(f32, 0.0), inner_w - fixed_main - total_gap)
+        else
+            @max(@as(f32, 0.0), inner_h - fixed_main - total_gap);
+
+        const scroll_x = self.nodes.items[idx].scroll_x;
+        const scroll_y = self.nodes.items[idx].scroll_y;
+        var child_x = x + pad.left - scroll_x;
+        var child_y = y + pad.top - scroll_y;
+        var max_child_right: f32 = child_x;
+        var max_child_bottom: f32 = child_y;
+
+        // Pass 1: lay out relative children sequentially (or in grid tracks when `layout_mode == .grid`).
+        if (style.layout_mode == .grid) {
+            const cols: usize = @max(@as(usize, 1), @as(usize, style.grid.columns));
+            const col_gap = style.grid.column_gap;
+            const row_gap = style.grid.row_gap;
+            const total_col_gaps = col_gap * @as(f32, @floatFromInt(if (cols > 1) cols - 1 else 0));
+            const col_w = style.grid.cell_width orelse @max(@as(f32, 1.0), (inner_w - total_col_gaps) / @as(f32, @floatFromInt(cols)));
+
+            var col_idx: usize = 0;
+            var row_y: f32 = y + pad.top - scroll_y;
+            var cur_row_h: f32 = 0;
+            var row_occ_stack: [64]u16 = std.mem.zeroes([64]u16);
+            const row_occ_heap: ?[]u16 = if (cols > row_occ_stack.len) self.allocator.alloc(u16, cols) catch null else null;
+            defer if (row_occ_heap) |buf| self.allocator.free(buf);
+            const row_occ: []u16 = if (row_occ_heap) |buf| blk: {
+                @memset(buf, 0);
+                break :blk buf;
+            } else row_occ_stack[0..@min(cols, row_occ_stack.len)];
+            // Tracks row-span occupancy for columns >= 64 when heap allocation fails so cells never overlap.
+            var extra_col_rem: u16 = 0;
+
+            for (0..children_len) |ci| {
+                const c_idx = self.nodes.items[idx].children.items[ci];
+                const c_node = &self.nodes.items[c_idx];
+                if (!c_node.alive or !c_node.style.visible or c_node.style.position == .absolute) continue;
+
+                const span: usize = @min(cols, @max(@as(usize, 1), @as(usize, c_node.style.col_span)));
+                const r_span: usize = @max(@as(usize, 1), @as(usize, c_node.style.row_span));
+
+                // Find next available slot where `span` consecutive columns are unoccupied.
+                while (true) {
+                    if (col_idx + span > cols) {
+                        const step_h = if (cur_row_h > 0) cur_row_h else (style.grid.cell_height orelse 0.0);
+                        row_y += step_h + row_gap;
+                        col_idx = 0;
+                        cur_row_h = 0;
+                        for (row_occ) |*occ| {
+                            if (occ.* > 0) occ.* -= 1;
+                        }
+                        if (extra_col_rem > 0) extra_col_rem -= 1;
+                        continue;
+                    }
+                    var blocked = false;
+                    for (col_idx..col_idx + span) |c| {
+                        const occ_val: u16 = if (c < row_occ.len) row_occ[c] else extra_col_rem;
+                        if (occ_val > 0) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if (!blocked) break;
+                    col_idx += 1;
+                }
+
+                const cell_x = (x + pad.left - scroll_x) + @as(f32, @floatFromInt(col_idx)) * (col_w + col_gap);
+                const span_w_raw = col_w * @as(f32, @floatFromInt(span)) + col_gap * @as(f32, @floatFromInt(span - 1));
+                const span_w = std.math.clamp(span_w_raw, c_node.style.min_width, c_node.style.max_width);
+                const span_h_raw = if (style.grid.cell_height) |ch|
+                    ch * @as(f32, @floatFromInt(r_span)) + row_gap * @as(f32, @floatFromInt(r_span - 1))
+                else
+                    inner_h;
+                const span_h = std.math.clamp(span_h_raw, c_node.style.min_height, c_node.style.max_height);
+
+                self.layoutNode(c_idx, cell_x, row_y, span_w, span_h);
+                const c_rect = self.nodes.items[c_idx].layout;
+                if (c_rect.x + c_rect.width > max_child_right) max_child_right = c_rect.x + c_rect.width;
+                if (c_rect.y + c_rect.height > max_child_bottom) max_child_bottom = c_rect.y + c_rect.height;
+                if (r_span == 1) {
+                    if (c_rect.height > cur_row_h) cur_row_h = c_rect.height;
+                } else if (style.grid.cell_height) |ch| {
+                    if (ch > cur_row_h) cur_row_h = ch;
+                }
+
+                if (r_span > 1) {
+                    const rem: u16 = @intCast(@min(@as(usize, std.math.maxInt(u16)), r_span));
+                    for (col_idx..col_idx + span) |c| {
+                        if (c < row_occ.len) {
+                            if (rem > row_occ[c]) row_occ[c] = rem;
+                        } else if (rem > extra_col_rem) {
+                            extra_col_rem = rem;
+                        }
+                    }
+                }
+
+                col_idx += span;
+                if (col_idx >= cols) {
+                    row_y += cur_row_h + row_gap;
+                    col_idx = 0;
+                    cur_row_h = 0;
+                    for (row_occ) |*occ| {
+                        if (occ.* > 0) occ.* -= 1;
+                    }
+                    if (extra_col_rem > 0) extra_col_rem -= 1;
+                }
+            }
+        } else if (style.layout_mode == .radial) {
+            const h_spec_resolved: f32 = switch (resolveHeightSpec(style)) {
+                .px => |px_h| std.math.clamp(px_h, style.min_height, style.max_height),
+                .percent => |pct| std.math.clamp(avail_h * (pct * 0.01), style.min_height, style.max_height),
+                .grow, .auto => avail_h,
+            };
+            const radial_inner_h = @max(@as(f32, 0.0), h_spec_resolved - pad.top - pad.bottom);
+            const center_x = x + pad.left + inner_w * 0.5;
+            const center_y = y + pad.top + radial_inner_h * 0.5;
+            var r_idx: usize = 0;
+            for (0..children_len) |ci| {
+                const c_idx = self.nodes.items[idx].children.items[ci];
+                const c_node = &self.nodes.items[c_idx];
+                if (!c_node.alive or !c_node.style.visible or c_node.style.position == .absolute) continue;
+
+                const t: f32 = if (rel_count > 1) @as(f32, @floatFromInt(r_idx)) / @as(f32, @floatFromInt(rel_count)) else 0.0;
+                const angle = style.radial.start_angle_rad + t * style.radial.sweep_angle_rad;
+                const cw = if (c_node.style.width_spec) |ws| switch (ws) {
+                    .px => |v| v,
+                    else => 40.0,
+                } else (c_node.style.width orelse 40.0);
+                const ch = if (c_node.style.height_spec) |hs| switch (hs) {
+                    .px => |v| v,
+                    else => 40.0,
+                } else (c_node.style.height orelse 40.0);
+
+                const cx = center_x + @cos(angle) * style.radial.radius - cw * 0.5;
+                const cy = center_y + @sin(angle) * style.radial.radius - ch * 0.5;
+                self.layoutNode(c_idx, cx, cy, cw, ch);
+                const c_rect = self.nodes.items[c_idx].layout;
+                if (c_rect.x + c_rect.width > max_child_right) max_child_right = c_rect.x + c_rect.width;
+                if (c_rect.y + c_rect.height > max_child_bottom) max_child_bottom = c_rect.y + c_rect.height;
+                r_idx += 1;
+            }
+        } else if (style.flex_wrap == .wrap) {
+            const origin_x = x + pad.left - scroll_x;
+            const origin_y = y + pad.top - scroll_y;
+            var line_x = origin_x;
+            var line_y = origin_y;
+            var line_cross: f32 = 0;
+            var line_count: usize = 0;
+
+            for (0..children_len) |ci| {
+                const c_idx = self.nodes.items[idx].children.items[ci];
+                const c_node = &self.nodes.items[c_idx];
+                if (!c_node.alive or !c_node.style.visible or c_node.style.position == .absolute) continue;
+
+                const slot_w: f32 = if (dir == .row) blk: {
+                    switch (resolveWidthSpec(c_node.style)) {
+                        .grow => |g| break :blk if (total_grow > 0) avail_for_grow * (@max(@as(f32, 0.01), g) / total_grow) else 0,
+                        .px => |px_w| break :blk px_w,
+                        .percent => break :blk inner_w,
+                        .auto => {
+                            if (self.estimateAutoRowChildWidth(c_idx, inner_w)) |auto_w| {
+                                break :blk auto_w;
+                            }
+                            break :blk if (total_grow > 0) avail_for_grow * (1.0 / total_grow) else inner_w;
+                        },
+                    }
+                } else inner_w;
+
+                const slot_h: f32 = if (dir == .column) blk: {
+                    switch (resolveHeightSpec(c_node.style)) {
+                        .grow => |g| break :blk if (total_grow > 0) avail_for_grow * (@max(@as(f32, 0.01), g) / total_grow) else inner_h,
+                        else => break :blk inner_h,
+                    }
+                } else inner_h;
+
+                self.layoutNode(c_idx, line_x, line_y, slot_w, slot_h);
+                var c_rect = self.nodes.items[c_idx].layout;
+
+                if (dir == .row) {
+                    if (line_count > 0 and (line_x - origin_x) + c_rect.width > inner_w + 0.1) {
+                        line_x = origin_x;
+                        line_y += line_cross + gap;
+                        line_cross = 0;
+                        line_count = 0;
+                        self.shiftSubtree(c_idx, line_x - c_rect.x, line_y - c_rect.y);
+                        c_rect = self.nodes.items[c_idx].layout;
+                    }
+                    line_x += c_rect.width + gap;
+                    if (c_rect.height > line_cross) line_cross = c_rect.height;
+                } else {
+                    if (line_count > 0 and (line_y - origin_y) + c_rect.height > inner_h + 0.1) {
+                        line_y = origin_y;
+                        line_x += line_cross + gap;
+                        line_cross = 0;
+                        line_count = 0;
+                        self.shiftSubtree(c_idx, line_x - c_rect.x, line_y - c_rect.y);
+                        c_rect = self.nodes.items[c_idx].layout;
+                    }
+                    line_y += c_rect.height + gap;
+                    if (c_rect.width > line_cross) line_cross = c_rect.width;
+                }
+                line_count += 1;
+
+                if (c_rect.x + c_rect.width > max_child_right) max_child_right = c_rect.x + c_rect.width;
+                if (c_rect.y + c_rect.height > max_child_bottom) max_child_bottom = c_rect.y + c_rect.height;
+            }
+        } else {
+            var rel_seen: usize = 0;
+            for (0..children_len) |ci| {
+                const c_idx = self.nodes.items[idx].children.items[ci];
+                const c_node = &self.nodes.items[c_idx];
+                if (!c_node.alive or !c_node.style.visible or c_node.style.position == .absolute) continue;
+
+                const slot_w: f32 = if (dir == .row) blk: {
+                    switch (resolveWidthSpec(c_node.style)) {
+                        .grow => |g| break :blk if (total_grow > 0) avail_for_grow * (@max(@as(f32, 0.01), g) / total_grow) else 0,
+                        .px => |px_w| break :blk px_w,
+                        .percent => break :blk inner_w,
+                        .auto => {
+                            if (self.estimateAutoRowChildWidth(c_idx, inner_w)) |auto_w| {
+                                break :blk auto_w;
+                            }
+                            break :blk if (total_grow > 0) avail_for_grow * (1.0 / total_grow) else inner_w;
+                        },
+                    }
+                } else inner_w;
+
+                const slot_h: f32 = if (dir == .column) blk: {
+                    switch (resolveHeightSpec(c_node.style)) {
+                        .grow => |g| break :blk if (total_grow > 0) avail_for_grow * (@max(@as(f32, 0.01), g) / total_grow) else inner_h,
+                        else => break :blk inner_h,
+                    }
+                } else inner_h;
+
+                self.layoutNode(c_idx, child_x, child_y, slot_w, slot_h);
+                const c_rect = self.nodes.items[c_idx].layout;
+
+                if (c_rect.x + c_rect.width > max_child_right) max_child_right = c_rect.x + c_rect.width;
+                if (c_rect.y + c_rect.height > max_child_bottom) max_child_bottom = c_rect.y + c_rect.height;
+
+                rel_seen += 1;
+                if (rel_seen < rel_count) {
+                    if (dir == .column) {
+                        child_y += c_rect.height + gap;
+                    } else {
+                        child_x += c_rect.width + gap;
+                    }
+                }
+            }
+        }
+
+        const content_w = (max_child_right - (x + pad.left - scroll_x)) + pad.left + pad.right;
+        const content_h = (max_child_bottom - (y + pad.top - scroll_y)) + pad.top + pad.bottom;
+
+        const computed_h_raw: f32 = switch (h_spec) {
+            .px => |px_h| px_h,
+            .percent => |pct| avail_h * (pct * 0.01),
+            .grow => avail_h,
+            .auto => blk: {
+                if (hook_measured) |hm| {
+                    const base_h = if (children_len == 0) hm.height else @max(hm.height, content_h);
+                    break :blk @max(style.min_height, base_h);
+                }
+                break :blk @max(style.min_height, content_h);
+            },
+        };
+        const computed_h = std.math.clamp(computed_h_raw, style.min_height, style.max_height);
+
+        self.nodes.items[idx].layout = .{
+            .x = x,
+            .y = y,
+            .width = w,
+            .height = computed_h,
+        };
+        self.nodes.items[idx].content_width = content_w;
+        self.nodes.items[idx].content_height = content_h;
+
+        // Clamp scroll offsets to valid range.
+        const max_scroll_y = @max(@as(f32, 0.0), content_h - computed_h);
+        const max_scroll_x = @max(@as(f32, 0.0), content_w - w);
+        self.nodes.items[idx].scroll_y = std.math.clamp(self.nodes.items[idx].scroll_y, 0.0, max_scroll_y);
+        self.nodes.items[idx].scroll_x = std.math.clamp(self.nodes.items[idx].scroll_x, 0.0, max_scroll_x);
+
+        // Pass 2: align cross-axis and position `.absolute` children relative to finalized parent box.
+        const final_inner_h = @max(@as(f32, 0.0), computed_h - pad.top - pad.bottom);
+        for (0..children_len) |ci| {
+            const c_idx = self.nodes.items[idx].children.items[ci];
+            const c_node = &self.nodes.items[c_idx];
+            if (!c_node.alive or !c_node.style.visible) continue;
+
+            if (c_node.style.position == .absolute) {
+                const aw: f32 = switch (resolveWidthSpec(c_node.style)) {
+                    .px => |px_w| px_w,
+                    .percent => |pct| w * (pct * 0.01),
+                    else => inner_w,
+                };
+                const ah: f32 = switch (resolveHeightSpec(c_node.style)) {
+                    .px => |px_h| px_h,
+                    .percent => |pct| computed_h * (pct * 0.01),
+                    else => final_inner_h,
+                };
+                const anchored = resolveAnchorPos(c_node.style.anchor, x + pad.left, y + pad.top, inner_w, final_inner_h, aw, ah);
+                const ax = if (c_node.style.left) |l|
+                    x + l
+                else if (c_node.style.right) |r|
+                    x + w - aw - r
+                else
+                    anchored.x;
+                const ay = if (c_node.style.top) |t|
+                    y + t
+                else if (c_node.style.bottom) |b|
+                    y + computed_h - ah - b
+                else
+                    anchored.y;
+                const child_avail_w = switch (resolveWidthSpec(c_node.style)) {
+                    .percent => w,
+                    else => inner_w,
+                };
+                const child_avail_h = switch (resolveHeightSpec(c_node.style)) {
+                    .percent => computed_h,
+                    else => final_inner_h,
+                };
+                self.layoutNode(c_idx, ax, ay, child_avail_w, child_avail_h);
+            } else if (dir == .row) {
+                const eff_align = c_node.style.align_self orelse style.align_items;
+                if (eff_align == .center) {
+                    const dy = (final_inner_h - c_node.layout.height) * 0.5;
+                    if (@abs(dy) > 0.1) self.shiftSubtree(c_idx, 0, dy);
+                } else if (eff_align == .end) {
+                    const dy = final_inner_h - c_node.layout.height;
+                    if (@abs(dy) > 0.1) self.shiftSubtree(c_idx, 0, dy);
+                }
+            } else if (dir == .column) {
+                const eff_align = c_node.style.align_self orelse style.align_items;
+                if (eff_align == .center) {
+                    const dx = (inner_w - c_node.layout.width) * 0.5;
+                    if (@abs(dx) > 0.1) self.shiftSubtree(c_idx, dx, 0);
+                } else if (eff_align == .end) {
+                    const dx = inner_w - c_node.layout.width;
+                    if (@abs(dx) > 0.1) self.shiftSubtree(c_idx, dx, 0);
+                }
+            }
+        }
+
+        // Cross-check main-axis justification (`center` / `end`) for `.column` and `.row` containers.
+        if (rel_count > 0 and (style.justify_content == .center or style.justify_content == .end)) {
+            if (dir == .column) {
+                const used_h = @max(@as(f32, 0.0), max_child_bottom - (y + pad.top - scroll_y));
+                const extra_h = @max(@as(f32, 0.0), final_inner_h - used_h);
+                const shift_y = if (style.justify_content == .center) extra_h * 0.5 else extra_h;
+                if (shift_y > 0.1) {
+                    for (0..children_len) |ci| {
+                        const c_idx = self.nodes.items[idx].children.items[ci];
+                        if (self.nodes.items[c_idx].alive and self.nodes.items[c_idx].style.visible and self.nodes.items[c_idx].style.position != .absolute) {
+                            self.shiftSubtree(c_idx, 0, shift_y);
+                        }
+                    }
+                }
+            } else {
+                const used_w = @max(@as(f32, 0.0), max_child_right - (x + pad.left - scroll_x));
+                const extra_w = @max(@as(f32, 0.0), inner_w - used_w);
+                const shift_x = if (style.justify_content == .center) extra_w * 0.5 else extra_w;
+                if (shift_x > 0.1) {
+                    for (0..children_len) |ci| {
+                        const c_idx = self.nodes.items[idx].children.items[ci];
+                        if (self.nodes.items[c_idx].alive and self.nodes.items[c_idx].style.visible and self.nodes.items[c_idx].style.position != .absolute) {
+                            self.shiftSubtree(c_idx, shift_x, 0);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (self.arrange_hook) |ah| {
+            if (self.idOf(idx)) |nid| {
+                ah(self.hook_ctx, self, nid, self.nodes.items[idx].layout);
+            }
+        }
+    }
+
+    fn shiftSubtree(self: *UiTree, idx: usize, dx: f32, dy: f32) void {
+        const node = &self.nodes.items[idx];
+        node.layout.x += dx;
+        node.layout.y += dy;
+        for (node.children.items) |c_idx| {
+            self.shiftSubtree(c_idx, dx, dy);
+        }
+    }
+
+    fn hitTestPortalsInLayer(self: *const UiTree, layer: UiLayer, px: f32, py: f32) ?usize {
+        var p_idx = self.nodes.items.len;
+        while (p_idx > 0) {
+            p_idx -= 1;
+            const node = &self.nodes.items[p_idx];
+            if (!node.alive or !node.style.visible or !node.style.is_portal or node.style.layer != layer) continue;
+            if (!self.isEffectivelyVisible(p_idx)) continue;
+            var anc_blocked = false;
+            var cur = node.parent;
+            while (cur) |a_idx| {
+                if (a_idx >= self.nodes.items.len) {
+                    anc_blocked = true;
+                    break;
+                }
+                const anc = &self.nodes.items[a_idx];
+                if (!anc.alive or !anc.style.visible or anc.style.opacity <= 0.0 or anc.style.pointer_events == .none) {
+                    anc_blocked = true;
+                    break;
+                }
+                cur = anc.parent;
+            }
+            if (anc_blocked) continue;
+            const anc_tr = if (node.parent) |p| self.computeAccumulatedTransform(p) else UiTransform2D{};
+            if (self.hitTestNode(p_idx, px, py, true, anc_tr)) |hit| {
+                return hit;
+            }
+        }
+        return null;
+    }
+
+    /// Hit-tests all visible roots (and portals) in exact reverse composition order:
+    /// `.modal` portals -> `.modal` roots -> `.overlay` portals -> `.base` portals -> `.overlay` roots -> `.base` roots.
+    pub fn hitTest(self: *const UiTree, px_screen: f32, py_screen: f32) ?usize {
+        const pt = self.screenToUi(px_screen, py_screen);
+        const px = pt.x;
+        const py = pt.y;
+
+        if (self.hitTestPortalsInLayer(.modal, px, py)) |hit| return hit;
+        var mi = self.roots.items.len;
+        while (mi > 0) {
+            mi -= 1;
+            const root_idx = self.roots.items[mi];
+            const root = &self.nodes.items[root_idx];
+            if (!root.alive or !root.style.visible or root.style.layer != .modal) continue;
+            if (self.hitTestNode(root_idx, px, py, false, .{})) |hit| {
+                return hit;
+            }
+        }
+        // Modal layers block hit-testing on lower layers when visible.
+        for (self.roots.items) |root_idx| {
+            const root = &self.nodes.items[root_idx];
+            if (root.alive and root.style.visible and root.style.layer == .modal) {
+                return root_idx;
+            }
+        }
+
+        const non_modal_layers = [2]UiLayer{ .overlay, .base };
+        for (non_modal_layers) |layer| {
+            if (self.hitTestPortalsInLayer(layer, px, py)) |hit| return hit;
+        }
+        for (non_modal_layers) |layer| {
+            var i = self.roots.items.len;
+            while (i > 0) {
+                i -= 1;
+                const root_idx = self.roots.items[i];
+                const root = &self.nodes.items[root_idx];
+                if (!root.alive or !root.style.visible or root.style.layer != layer) continue;
+                if (self.hitTestNode(root_idx, px, py, false, .{})) |hit| {
+                    return hit;
+                }
+            }
+        }
+        return null;
+    }
+
+    fn hitTestNode(self: *const UiTree, idx: usize, px_raw: f32, py_raw: f32, allow_portal_self: bool, parent_tr: UiTransform2D) ?usize {
+        const node = &self.nodes.items[idx];
+        if (!node.alive or !node.style.visible or node.style.opacity <= 0.0 or node.style.pointer_events == .none) return null;
+        if (node.style.is_portal and !allow_portal_self) return null;
+        const tr = node.style.transform;
+        const cx = node.layout.x + node.layout.width * 0.5;
+        const cy = node.layout.y + node.layout.height * 0.5;
+        const lx = cx * (1.0 - tr.scale_x) + tr.translate_x;
+        const ly = cy * (1.0 - tr.scale_y) + tr.translate_y;
+        const eff_sx = parent_tr.scale_x * tr.scale_x;
+        const eff_sy = parent_tr.scale_y * tr.scale_y;
+        const sx = if (@abs(eff_sx) > 1e-5) eff_sx else 1.0;
+        const sy = if (@abs(eff_sy) > 1e-5) eff_sy else 1.0;
+        const eff_tx = parent_tr.translate_x + lx * parent_tr.scale_x;
+        const eff_ty = parent_tr.translate_y + ly * parent_tr.scale_y;
+        const px = (px_raw - eff_tx) / sx;
+        const py = (py_raw - eff_ty) / sy;
+        if (!node.layout.contains(px, py)) return null;
+
+        var i = node.children.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.hitTestNode(node.children.items[i], px, py, false, .{})) |child_hit| {
+                return child_hit;
+            }
+        }
+        if (node.style.pointer_events == .children_only) return null;
+        if (node.style.pointer_events == .block) return idx;
+        if (!node.pickable) return null;
+        return idx;
+    }
+
+    /// Updates hover, active press, and pointer capture state for the current frame.
+    pub fn updatePointer(self: *UiTree, px: f32, py: f32, down: bool, clicked: bool, released: bool) ?usize {
+        if (self.focused_node != null) {
+            self.caret_phase = @mod(self.caret_phase + self.frame_dt_s, 1.0);
+        }
+        if (self.hovered_node) |prev_h| {
+            if (prev_h < self.nodes.items.len) self.nodes.items[prev_h].hovered = false;
+        }
+        const hit = self.hitTest(px, py);
+        if (hit) |h| {
+            if (!self.nodes.items[h].disabled) {
+                self.nodes.items[h].hovered = true;
+                self.hovered_node = h;
+            } else {
+                self.hovered_node = null;
+            }
+        } else {
+            self.hovered_node = null;
+        }
+
+        if (clicked) {
+            self.focus_visible = false;
+            if (hit) |h| {
+                if (!self.nodes.items[h].disabled) {
+                    self.pressed_node = h;
+                    self.pointer_capture_node = h;
+                    self.nodes.items[h].pressed = true;
+                }
+            }
+        }
+
+        if (released or !down) {
+            if (self.pressed_node) |p| {
+                if (p < self.nodes.items.len) self.nodes.items[p].pressed = false;
+            }
+            self.pressed_node = null;
+            self.pointer_capture_node = null;
+        }
+
+        return self.pointer_capture_node orelse self.hovered_node;
+    }
+
+    /// Handles a pointer click, updating focus and emitting `ui.action` when configured.
+    pub fn handlePointerClick(self: *UiTree, px: f32, py: f32, events: *engine.EventBus) ?usize {
+        const hit = self.hitTest(px, py) orelse return null;
+        if (self.nodes.items[hit].disabled) return hit;
+
+        self.setFocus(hit, false);
+
+        const action = self.nodes.items[hit].action;
+        if (action.len > 0) {
+            events.post(.{
+                .name = "ui.action",
+                .payload = action,
+                .entity_handle = @bitCast(self.idOf(hit) orelse UiNodeId{ .index = 0, .generation = 0 }),
+            }) catch {};
+        }
+        return hit;
+    }
+
+    /// Moves focus to `target_idx` (or clears focus if `null`).
+    pub fn setFocus(self: *UiTree, target_idx: ?usize, via_keyboard: bool) void {
+        if (self.focused_node) |prev| {
+            if (prev < self.nodes.items.len) {
+                self.nodes.items[prev].focused = false;
+                self.nodes.items[prev].focus_visible = false;
+                if (self.nodes.items[prev].kind == .textbox) {
+                    self.nodes.items[prev].selected = false;
+                }
+            }
+        }
+        self.focus_visible = via_keyboard;
+        if (target_idx) |idx| {
+            if (idx < self.nodes.items.len and self.nodes.items[idx].alive and !self.nodes.items[idx].disabled) {
+                if (self.focused_node != idx) {
+            self.caret_phase = 0.0;
+            self.text_cursor = self.nodes.items[idx].text.len;
+        }
+        self.focused_node = idx;
+                self.nodes.items[idx].focused = true;
+                self.nodes.items[idx].focus_visible = via_keyboard;
+                return;
+            }
+        }
+        self.focused_node = null;
+    }
+
+    /// True when `idx` is alive and it and every ancestor is visible.
+    pub fn isEffectivelyVisible(self: *const UiTree, idx: usize) bool {
+        var cur: ?usize = idx;
+        while (cur) |i| {
+            if (i >= self.nodes.items.len) return false;
+            const n = &self.nodes.items[i];
+            if (!n.alive or !n.style.visible) return false;
+            cur = n.parent;
+        }
+        return true;
+    }
+
+    /// True when `idx` is `ancestor` or lies inside its subtree.
+    pub fn isInSubtree(self: *const UiTree, idx: usize, ancestor: usize) bool {
+        var cur: ?usize = idx;
+        while (cur) |i| {
+            if (i == ancestor) return true;
+            if (i >= self.nodes.items.len) return false;
+            cur = self.nodes.items[i].parent;
+        }
+        return false;
+    }
+
+    /// Returns the topmost visible root in `UiLayer.modal` (the focus scope while a modal is open).
+    pub fn activeModalRoot(self: *const UiTree) ?usize {
+        var i = self.roots.items.len;
+        while (i > 0) {
+            i -= 1;
+            const r = self.roots.items[i];
+            if (r < self.nodes.items.len) {
+                const n = &self.nodes.items[r];
+                if (n.alive and n.style.visible and n.style.layer == .modal) return r;
+            }
+        }
+        return null;
+    }
+
+    fn isFocusCandidate(self: *const UiTree, idx: usize, modal: ?usize) bool {
+        const n = &self.nodes.items[idx];
+        if (!n.alive or n.disabled or !n.focusable or !self.isEffectivelyVisible(idx)) return false;
+        if (modal) |m| return self.isInSubtree(idx, m);
+        return true;
+    }
+
+    /// Drops focus when the focused node was destroyed, hidden (itself or via an ancestor such as a
+    /// closed popover), or sits outside the active modal, so keyboard input never reaches
+    /// invisible or blocked widgets.
+    pub fn sanitizeFocus(self: *UiTree) void {
+        const modal = self.activeModalRoot();
+        if (modal) |m| {
+            if (self.focused_node) |pf| {
+                if (pf < self.nodes.items.len and self.nodes.items[pf].alive and !self.isInSubtree(pf, m)) {
+                    self.modal_restore_focus = self.idOf(pf);
+                }
+            }
+            self.last_modal_root = m;
+        } else if (self.last_modal_root != null) {
+            self.last_modal_root = null;
+            if (self.modal_restore_focus) |rid| {
+                self.modal_restore_focus = null;
+                if (self.resolveId(rid)) |ridx| {
+                    if (self.isEffectivelyVisible(ridx) and !self.nodes.items[ridx].disabled) {
+                        self.setFocus(ridx, self.focus_visible);
+                        return;
+                    }
+                }
+            }
+        }
+
+        const f = self.focused_node orelse return;
+        const valid = f < self.nodes.items.len and self.nodes.items[f].alive and
+            self.isEffectivelyVisible(f) and (modal == null or self.isInSubtree(f, modal.?));
+        if (!valid) self.setFocus(null, false);
+    }
+
+    /// Returns `idx` or its nearest ancestor that is focusable, if any.
+    pub fn focusableAncestorOrSelf(self: *const UiTree, idx: usize) ?usize {
+        var cur: ?usize = idx;
+        while (cur) |i| {
+            if (i >= self.nodes.items.len) return null;
+            const n = &self.nodes.items[i];
+            if (n.alive and n.focusable and !n.disabled) return i;
+            cur = n.parent;
+        }
+        return null;
+    }
+
+    /// Moves keyboard focus to the next (or previous) focusable node in tree order, wrapping at the
+    /// ends. Hidden nodes (including children of hidden ancestors) are skipped, and while a modal
+    /// is open focus is confined to it. Any number of focusable nodes is supported.
+    pub fn focusNext(self: *UiTree, reverse: bool) ?usize {
+        const modal = self.activeModalRoot();
+        var count: usize = 0;
+        var cur_pos: ?usize = null;
+        for (self.nodes.items, 0..) |_, idx| {
+            if (!self.isFocusCandidate(idx, modal)) continue;
+            if (self.focused_node == idx) cur_pos = count;
+            count += 1;
+        }
+        if (count == 0) return null;
+
+        const next_pos: usize = if (cur_pos) |cp| blk: {
+            if (reverse) {
+                break :blk if (cp == 0) count - 1 else cp - 1;
+            } else {
+                break :blk (cp + 1) % count;
+            }
+        } else (if (reverse) count - 1 else 0);
+
+        var pos: usize = 0;
+        for (self.nodes.items, 0..) |_, idx| {
+            if (!self.isFocusCandidate(idx, modal)) continue;
+            if (pos == next_pos) {
+                self.setFocus(idx, true);
+                return idx;
+            }
+            pos += 1;
+        }
+        return null;
+    }
+
+    /// Scrolls the nearest scrollable ancestor containing `(px, py)`.
+    pub fn handleScroll(self: *UiTree, px: f32, py: f32, delta_y: f32) bool {
+        var cur = self.hitTest(px, py);
+        while (cur) |idx| {
+            const n = &self.nodes.items[idx];
+            if (n.scrollable and n.content_height > n.layout.height) {
+                const max_sy = @max(@as(f32, 0.0), n.content_height - n.layout.height);
+                n.scroll_y = std.math.clamp(n.scroll_y - delta_y * 24.0, 0.0, max_sy);
+                self.markPaintDirty();
+                return true;
+            }
+            cur = n.parent;
+        }
+        return false;
+    }
+
+    /// Replaces the text string owned by node `idx`.
+    pub fn setNodeText(self: *UiTree, idx: usize, new_text: []const u8) !void {
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return error.InvalidNode;
+        const copy = try self.allocator.dupe(u8, new_text);
+        self.allocator.free(self.nodes.items[idx].text);
+        self.nodes.items[idx].text = copy;
+        self.markLayoutDirty();
+        if (self.focused_node == idx) {
+            self.text_cursor = @min(self.text_cursor, new_text.len);
+        }
+    }
+
+    /// Returns the largest UTF-8 code point boundary `<= pos` (clamped to `text.len`).
+    pub fn utf8Floor(text: []const u8, pos: usize) usize {
+        var p = @min(pos, text.len);
+        while (p > 0 and p < text.len and (text[p] & 0xC0) == 0x80) p -= 1;
+        return p;
+    }
+
+    /// Returns the code point boundary before `pos` (0 stays 0).
+    pub fn utf8Prev(text: []const u8, pos: usize) usize {
+        var p = utf8Floor(text, pos);
+        if (p == 0) return 0;
+        p -= 1;
+        while (p > 0 and (text[p] & 0xC0) == 0x80) p -= 1;
+        return p;
+    }
+
+    /// Returns the code point boundary after `pos` (`text.len` stays `text.len`).
+    pub fn utf8Next(text: []const u8, pos: usize) usize {
+        var p = utf8Floor(text, pos);
+        if (p >= text.len) return text.len;
+        p += 1;
+        while (p < text.len and (text[p] & 0xC0) == 0x80) p += 1;
+        return p;
+    }
+
+    /// Inserts `input_text` at `text_cursor` into the focused `.textbox` node.
+    /// Invalid UTF-8 is rejected (returns false) so stored text always stays valid.
+    pub fn handleTextInput(self: *UiTree, input_text: []const u8) !bool {
+        const idx = self.focused_node orelse return false;
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return false;
+        const node = &self.nodes.items[idx];
+        if (node.kind != .textbox or node.disabled or input_text.len == 0) return false;
+        if (!std.unicode.utf8ValidateSlice(input_text)) return false;
+
+        const pos = utf8Floor(node.text, self.text_cursor);
+        const next = try std.mem.concat(self.allocator, u8, &.{ node.text[0..pos], input_text, node.text[pos..] });
+        self.allocator.free(node.text);
+        node.text = next;
+        self.text_cursor = pos + input_text.len;
+        self.caret_phase = 0.0;
+        return true;
+    }
+
+    /// Deletes the code point before `text_cursor` from the currently focused `.textbox` node.
+    pub fn handleBackspace(self: *UiTree) !bool {
+        const idx = self.focused_node orelse return false;
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return false;
+        const node = &self.nodes.items[idx];
+        const pos = utf8Floor(node.text, self.text_cursor);
+        if (node.kind != .textbox or node.disabled or pos == 0) return false;
+
+        const start = utf8Prev(node.text, pos);
+        const next = try std.mem.concat(self.allocator, u8, &.{ node.text[0..start], node.text[pos..] });
+        self.allocator.free(node.text);
+        node.text = next;
+        self.text_cursor = start;
+        self.caret_phase = 0.0;
+        return true;
+    }
+
+    /// Deletes the code point at `text_cursor` from the currently focused `.textbox` node.
+    pub fn handleDelete(self: *UiTree) !bool {
+        const idx = self.focused_node orelse return false;
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return false;
+        const node = &self.nodes.items[idx];
+        const pos = utf8Floor(node.text, self.text_cursor);
+        if (node.kind != .textbox or node.disabled or pos >= node.text.len) return false;
+
+        const end = utf8Next(node.text, pos);
+        const next = try std.mem.concat(self.allocator, u8, &.{ node.text[0..pos], node.text[end..] });
+        self.allocator.free(node.text);
+        node.text = next;
+        self.text_cursor = pos;
+        self.caret_phase = 0.0;
+        return true;
+    }
+
+    /// Selects all text in the currently focused `.textbox` node.
+    pub fn selectAll(self: *UiTree) bool {
+        const idx = self.focused_node orelse return false;
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return false;
+        if (self.nodes.items[idx].kind != .textbox or self.nodes.items[idx].disabled) return false;
+        self.nodes.items[idx].selected = true;
+        self.text_cursor = self.nodes.items[idx].text.len;
+        return true;
+    }
+
+    /// Returns a newly allocated copy of the focused `.textbox` text when selected, or `null`.
+    pub fn copySelection(self: *const UiTree, allocator: std.mem.Allocator) !?[]u8 {
+        const idx = self.focused_node orelse return null;
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return null;
+        const node = &self.nodes.items[idx];
+        if (node.kind != .textbox or !node.selected or node.text.len == 0) return null;
+        return try allocator.dupe(u8, node.text);
+    }
+
+    /// Moves `text_cursor` by `delta` code points (`< 0` left, `> 0` right) on the focused `.textbox`.
+    pub fn moveTextCursor(self: *UiTree, delta: isize) void {
+        const idx = self.focused_node orelse return;
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
+        const text = self.nodes.items[idx].text;
+        var cur = utf8Floor(text, self.text_cursor);
+        var steps = if (delta < 0) -delta else delta;
+        while (steps > 0) : (steps -= 1) {
+            cur = if (delta < 0) utf8Prev(text, cur) else utf8Next(text, cur);
+        }
+        self.text_cursor = cur;
+        self.caret_phase = 0.0;
+    }
+
+    /// Moves `text_cursor` to the start (`to_end == false`) or end (`to_end == true`) of the current line.
+    pub fn moveTextCursorLineEdge(self: *UiTree, to_end: bool) void {
+        const idx = self.focused_node orelse return;
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
+        const txt = self.nodes.items[idx].text;
+        const pos = @min(self.text_cursor, txt.len);
+        if (!to_end) {
+            const prev_nl = std.mem.lastIndexOfScalar(u8, txt[0..pos], '\n');
+            self.text_cursor = if (prev_nl) |nl| nl + 1 else 0;
+        } else {
+            const next_nl = std.mem.indexOfScalarPos(u8, txt, pos, '\n');
+            self.text_cursor = next_nl orelse txt.len;
+        }
+        self.caret_phase = 0.0;
+    }
+
+    /// Moves `text_cursor` up (`delta_lines < 0`) or down (`delta_lines > 0`) in multiline `.textbox` nodes.
+    pub fn moveTextCursorVertical(self: *UiTree, delta_lines: isize) void {
+        const idx = self.focused_node orelse return;
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
+        const txt = self.nodes.items[idx].text;
+        const pos = @min(self.text_cursor, txt.len);
+        const cur_line_start = if (std.mem.lastIndexOfScalar(u8, txt[0..pos], '\n')) |nl| nl + 1 else 0;
+        const col = pos - cur_line_start;
+        if (delta_lines < 0) {
+            if (cur_line_start == 0) {
+                self.text_cursor = 0;
+            } else {
+                const prev_end = cur_line_start - 1;
+                const prev_start = if (std.mem.lastIndexOfScalar(u8, txt[0..prev_end], '\n')) |nl| nl + 1 else 0;
+                self.text_cursor = @min(prev_start + col, prev_end);
+            }
+        } else if (delta_lines > 0) {
+            if (std.mem.indexOfScalarPos(u8, txt, pos, '\n')) |nl| {
+                const next_start = nl + 1;
+                const next_end = std.mem.indexOfScalarPos(u8, txt, next_start, '\n') orelse txt.len;
+                self.text_cursor = @min(next_start + col, next_end);
+            } else {
+                self.text_cursor = txt.len;
+            }
+        }
+        self.text_cursor = utf8Floor(txt, self.text_cursor); // column math is byte-based
+        self.caret_phase = 0.0;
+    }
+
+    /// Adjusts `scroll_y` directly on node `idx`.
+    pub fn scrollNode(self: *UiTree, idx: usize, delta_y: f32) void {
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
+        self.nodes.items[idx].scroll_y = @max(0.0, self.nodes.items[idx].scroll_y + delta_y);
+    }
+
+    const PortalEntry = struct {
+        idx: usize,
+        ctx: UiPaintContext,
+    };
+
+    /// Emits `graphics.DrawCommand`s for all visible nodes ordered by `UiLayer`.
+    /// Non-modal portals paint after `.base`/`.overlay` roots and before `.modal` roots;
+    /// `.modal` portals paint with `.modal` roots.
+    pub fn paint(self: *const UiTree, allocator: std.mem.Allocator, out_cmds: *std.ArrayList(graphics.DrawCommand)) !void {
+        var portals: std.ArrayList(PortalEntry) = .empty;
+        defer portals.deinit(allocator);
+        var modal_portals: std.ArrayList(PortalEntry) = .empty;
+        defer modal_portals.deinit(allocator);
+        const non_modal_layers = [2]UiLayer{ .base, .overlay };
+        const all_layers = [3]UiLayer{ .base, .overlay, .modal };
+        const base_ctx = UiPaintContext{};
+
+        for (non_modal_layers) |layer| {
+            for (self.roots.items) |root_idx| {
+                const root = &self.nodes.items[root_idx];
+                if (!root.alive or !root.style.visible or root.style.layer != layer) continue;
+                try self.paintNode(allocator, root_idx, base_ctx, out_cmds, &portals);
+            }
+        }
+
+        var pass_start: usize = 0;
+        while (pass_start < portals.items.len) {
+            const pass_end = portals.items.len;
+            for (non_modal_layers) |layer| {
+                var pi: usize = pass_start;
+                while (pi < pass_end) : (pi += 1) {
+                    const p = portals.items[pi];
+                    const p_node = &self.nodes.items[p.idx];
+                    if (!p_node.alive or !p_node.style.visible or p_node.style.layer != layer) continue;
+                    try self.paintNode(allocator, p.idx, p.ctx, out_cmds, &portals);
+                }
+            }
+            var mi: usize = pass_start;
+            while (mi < pass_end) : (mi += 1) {
+                const p = portals.items[mi];
+                const p_node = &self.nodes.items[p.idx];
+                if (p_node.alive and p_node.style.visible and p_node.style.layer == .modal) {
+                    try modal_portals.append(allocator, p);
+                }
+            }
+            pass_start = pass_end;
+        }
+
+        for (self.roots.items) |root_idx| {
+            const root = &self.nodes.items[root_idx];
+            if (!root.alive or !root.style.visible or root.style.layer != .modal) continue;
+            try self.paintNode(allocator, root_idx, base_ctx, out_cmds, &modal_portals);
+        }
+
+        var m_start: usize = 0;
+        while (m_start < modal_portals.items.len) {
+            const m_end = modal_portals.items.len;
+            for (all_layers) |layer| {
+                var pi: usize = m_start;
+                while (pi < m_end) : (pi += 1) {
+                    const p = modal_portals.items[pi];
+                    const p_node = &self.nodes.items[p.idx];
+                    if (!p_node.alive or !p_node.style.visible or p_node.style.layer != layer) continue;
+                    try self.paintNode(allocator, p.idx, p.ctx, out_cmds, &modal_portals);
+                }
+            }
+            m_start = m_end;
+        }
+    }
+
+    fn withOpacity(c: graphics.Color, opacity: f32) graphics.Color {
+        return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a * opacity };
+    }
+
+    fn paintNineSlice(
+        allocator: std.mem.Allocator,
+        rect: Rect,
+        ns: NineSlice,
+        reg: TextureRegion,
+        tint: graphics.Color,
+        out_cmds: *std.ArrayList(graphics.DrawCommand),
+    ) !void {
+        if (reg.texture_id == 0 or ns.tex_w <= 0 or ns.tex_h <= 0) return;
+        const u_span = reg.u1 - reg.u0;
+        const v_span = reg.v1 - reg.v0;
+        const u_l = reg.u0 + u_span * (ns.left / ns.tex_w);
+        const u_r = reg.u1 - u_span * (ns.right / ns.tex_w);
+        const v_t = reg.v0 + v_span * (ns.top / ns.tex_h);
+        const v_b = reg.v1 - v_span * (ns.bottom / ns.tex_h);
+
+        const sum_x = ns.left + ns.right;
+        const scale_x = if (sum_x > 0 and rect.width < sum_x) @max(@as(f32, 0.0), rect.width) / sum_x else 1.0;
+        const l = ns.left * scale_x;
+        const r = ns.right * scale_x;
+        const sum_y = ns.top + ns.bottom;
+        const scale_y = if (sum_y > 0 and rect.height < sum_y) @max(@as(f32, 0.0), rect.height) / sum_y else 1.0;
+        const t = ns.top * scale_y;
+        const b = ns.bottom * scale_y;
+
+        const xs = [4]f32{ rect.x, rect.x + l, rect.x + @max(l, rect.width - r), rect.x + rect.width };
+        const ys = [4]f32{ rect.y, rect.y + t, rect.y + @max(t, rect.height - b), rect.y + rect.height };
+        const us = [4]f32{ reg.u0, u_l, u_r, reg.u1 };
+        const vs = [4]f32{ reg.v0, v_t, v_b, reg.v1 };
+
+        for (0..3) |row| {
+            const h = ys[row + 1] - ys[row];
+            if (h <= 0) continue;
+            for (0..3) |col| {
+                const w = xs[col + 1] - xs[col];
+                if (w <= 0) continue;
+                try out_cmds.append(allocator, .{
+                    .image = .{
+                        .x = xs[col],
+                        .y = ys[row],
+                        .width = w,
+                        .height = h,
+                        .texture_id = reg.texture_id,
+                        .u0 = us[col],
+                        .v0 = vs[row],
+                        .u1 = us[col + 1],
+                        .v1 = vs[row + 1],
+                        .tint = tint,
+                    },
+                });
+            }
+        }
+    }
+
+    fn paintNode(
+        self: *const UiTree,
+        allocator: std.mem.Allocator,
+        idx: usize,
+        ctx: UiPaintContext,
+        out_cmds: *std.ArrayList(graphics.DrawCommand),
+        portals: *std.ArrayList(PortalEntry),
+    ) !void {
+        const node = &self.nodes.items[idx];
+        if (!node.alive or !node.style.visible) return;
+
+        const eff_opacity = std.math.clamp(ctx.opacity * node.style.opacity, 0.0, 1.0);
+        if (eff_opacity <= 0.0) return;
+
+        const ui_s: f32 = if (self.ui_scale > 0.0 and self.ui_scale != 1.0) self.ui_scale else 1.0;
+        const tr = node.style.transform;
+        const cx = node.layout.x + node.layout.width * 0.5;
+        const cy = node.layout.y + node.layout.height * 0.5;
+        const local_tx = cx * (1.0 - tr.scale_x) + tr.translate_x;
+        const local_ty = cy * (1.0 - tr.scale_y) + tr.translate_y;
+        const eff_sx = ctx.transform.scale_x * tr.scale_x;
+        const eff_sy = ctx.transform.scale_y * tr.scale_y;
+        const eff_tx = ctx.transform.translate_x + local_tx * ctx.transform.scale_x;
+        const eff_ty = ctx.transform.translate_y + local_ty * ctx.transform.scale_y;
+        const press_dy: f32 = if (node.pressed and !node.disabled) node.style.pressed_offset_y else 0.0;
+        const draw_rect = Rect{
+            .x = (node.layout.x * eff_sx + eff_tx) * ui_s,
+            .y = (node.layout.y * eff_sy + eff_ty + press_dy * eff_sy) * ui_s,
+            .width = node.layout.width * eff_sx * ui_s,
+            .height = node.layout.height * eff_sy * ui_s,
+        };
+
+        var skip_default_chrome = false;
+        if (self.paint_hook) |ph| {
+            if (self.idOf(idx)) |nid| {
+                skip_default_chrome = try ph(self.hook_ctx, allocator, self, nid, draw_rect, out_cmds);
+            }
+        }
+
+        if (!skip_default_chrome) {
+        const scaled_radii = [4]f32{
+            node.style.corner_radii[0] * ui_s,
+            node.style.corner_radii[1] * ui_s,
+            node.style.corner_radii[2] * ui_s,
+            node.style.corner_radii[3] * ui_s,
+        };
+        const scaled_borders = [4]f32{
+            node.style.border_widths[0] * ui_s,
+            node.style.border_widths[1] * ui_s,
+            node.style.border_widths[2] * ui_s,
+            node.style.border_widths[3] * ui_s,
+        };
+        if (node.style.shadow) |sh| {
+            const sh_ox = sh.offset_x * ui_s;
+            const sh_oy = sh.offset_y * ui_s;
+            const sh_sp = sh.spread * ui_s;
+            try out_cmds.append(allocator, .{
+                .rounded_rect = .{
+                    .x = draw_rect.x + sh_ox - sh_sp,
+                    .y = draw_rect.y + sh_oy - sh_sp,
+                    .width = draw_rect.width + sh_sp * 2.0,
+                    .height = draw_rect.height + sh_sp * 2.0,
+                    .color = withOpacity(sh.color, eff_opacity),
+                    .corner_radii = scaled_radii,
+                },
+            });
+        }
+
+        const has_rounded_or_border = (node.style.corner_radii[0] > 0 or node.style.corner_radii[1] > 0 or
+            node.style.corner_radii[2] > 0 or node.style.corner_radii[3] > 0 or
+            node.style.border_widths[0] > 0 or node.style.border_widths[1] > 0 or
+            node.style.border_widths[2] > 0 or node.style.border_widths[3] > 0);
+
+        const base_bg = if (node.disabled)
+            (node.style.disabled_bg_color orelse node.style.bg_color)
+        else if (node.pressed)
+            (node.style.pressed_bg_color orelse node.style.hover_bg_color orelse node.style.bg_color)
+        else if (node.hovered)
+            (node.style.hover_bg_color orelse node.style.bg_color)
+        else
+            node.style.bg_color;
+
+        const base_border = if (node.disabled)
+            (node.style.disabled_border_color orelse node.style.border_color)
+        else if (node.pressed)
+            (node.style.pressed_border_color orelse node.style.hover_border_color orelse node.style.border_color)
+        else if (node.hovered)
+            (node.style.hover_border_color orelse node.style.border_color)
+        else
+            node.style.border_color;
+
+        const effective_bg = withOpacity(base_bg, eff_opacity);
+        const effective_border = withOpacity(base_border, eff_opacity);
+        const effective_text = withOpacity(if (node.disabled) (node.style.disabled_text_color orelse node.style.text_color) else node.style.text_color, eff_opacity);
+
+        if (node.style.nine_slice != null and node.style.texture_region != null) {
+            try paintNineSlice(allocator, draw_rect, node.style.nine_slice.?, node.style.texture_region.?, withOpacity(.{ .r = 1, .g = 1, .b = 1, .a = 1 }, eff_opacity), out_cmds);
+        } else if (has_rounded_or_border) {
+            try out_cmds.append(allocator, .{
+                .rounded_rect = .{
+                    .x = draw_rect.x,
+                    .y = draw_rect.y,
+                    .width = draw_rect.width,
+                    .height = draw_rect.height,
+                    .color = effective_bg,
+                    .border_color = effective_border,
+                    .border_widths = scaled_borders,
+                    .corner_radii = scaled_radii,
+                    .material_id = node.style.material_id,
+                    .material_params = node.style.material_params,
+                    .material_tint = node.style.material_tint,
+                },
+            });
+        } else if (effective_bg.a > 0.0) {
+            try out_cmds.append(allocator, .{
+                .rect = .{
+                    .x = draw_rect.x,
+                    .y = draw_rect.y,
+                    .width = draw_rect.width,
+                    .height = draw_rect.height,
+                    .color = effective_bg,
+                    .material_id = node.style.material_id,
+                    .material_params = node.style.material_params,
+                    .material_tint = node.style.material_tint,
+                },
+            });
+        }
+
+        switch (node.paint_extra) {
+            .none => {},
+            .gradient => |gr| {
+                var eff_stops = gr.stops;
+                for (&eff_stops) |*st| {
+                    st.* = withOpacity(st.*, eff_opacity);
+                }
+                try out_cmds.append(allocator, .{
+                    .gradient_rect = .{
+                        .x = draw_rect.x,
+                        .y = draw_rect.y,
+                        .width = draw_rect.width,
+                        .height = draw_rect.height,
+                        .kind = gr.kind,
+                        .stops = eff_stops,
+                        .corner_radii = scaled_radii,
+                    },
+                });
+            },
+            .color_wheel => |cw| {
+                const sz = @min(draw_rect.width, draw_rect.height);
+                try out_cmds.append(allocator, .{
+                    .color_wheel = .{
+                        .x = draw_rect.x + (draw_rect.width - sz) * 0.5,
+                        .y = draw_rect.y + (draw_rect.height - sz) * 0.5,
+                        .size = sz,
+                        .hue_deg = cw.hue_deg,
+                        .ring_width = cw.ring_width * ui_s,
+                    },
+                });
+            },
+            .icon => |ic| {
+                const ic_size = ic.size * ui_s;
+                try out_cmds.append(allocator, .{
+                    .icon = .{
+                        .x = draw_rect.x + (draw_rect.width - ic_size) * 0.5,
+                        .y = draw_rect.y + (draw_rect.height - ic_size) * 0.5,
+                        .size = ic_size,
+                        .kind = ic.kind,
+                        .color = withOpacity(ic.color, eff_opacity),
+                    },
+                });
+            },
+            .image => |im| {
+                if (im.texture_id != 0) {
+                    const tex_w = if (im.width > 0) im.width * ui_s else draw_rect.width;
+                    const tex_h = if (im.height > 0) im.height * ui_s else draw_rect.height;
+                    const fitted = material.computeImageFitRect(draw_rect, tex_w, tex_h, im.fit);
+                    if (im.fit == .cover) {
+                        try out_cmds.append(allocator, .{
+                            .clip_push = .{
+                                .x = draw_rect.x,
+                                .y = draw_rect.y,
+                                .width = draw_rect.width,
+                                .height = draw_rect.height,
+                            },
+                        });
+                    }
+                    try out_cmds.append(allocator, .{
+                        .image = .{
+                            .x = fitted.x,
+                            .y = fitted.y,
+                            .width = fitted.width,
+                            .height = fitted.height,
+                            .texture_id = im.texture_id,
+                            .u0 = im.u0,
+                            .v0 = im.v0,
+                            .u1 = im.u1,
+                            .v1 = im.v1,
+                            .tint = withOpacity(im.tint, eff_opacity),
+                            .material_id = node.style.material_id,
+                            .material_params = node.style.material_params,
+                            .material_tint = node.style.material_tint,
+                        },
+                    });
+                    if (im.fit == .cover) {
+                        try out_cmds.append(allocator, .{ .clip_pop = {} });
+                    }
+                }
+            },
+            .viewport => |vp| {
+                if (vp.texture_id != 0) {
+                    try out_cmds.append(allocator, .{
+                        .image = .{
+                            .x = draw_rect.x,
+                            .y = draw_rect.y,
+                            .width = draw_rect.width,
+                            .height = draw_rect.height,
+                            .texture_id = vp.texture_id,
+                            .u0 = vp.u0,
+                            .v0 = vp.v0,
+                            .u1 = vp.u1,
+                            .v1 = vp.v1,
+                        },
+                    });
+                }
+            },
+        }
+        if (node.on_render) |cb| {
+            try cb(node.on_render_ctx, draw_rect, out_cmds, allocator);
+        }
+
+        const effective_font_id: u64 = self.resolveFontId(node.style);
+
+        const clip_text = (node.kind == .textbox or node.scrollable) and (node.text.len > 0 or (node.kind == .textbox and node.focused));
+        if (clip_text) {
+            try out_cmds.append(allocator, .{
+                .clip_push = .{
+                    .x = draw_rect.x,
+                    .y = draw_rect.y,
+                    .width = draw_rect.width,
+                    .height = draw_rect.height,
+                },
+            });
+        }
+
+        const s_txt = self.resolveFontScale(node.style);
+        const line_h_txt = 8.0 * s_txt;
+        const line_step_txt = line_h_txt * 1.25;
+        var nl_count: usize = 0;
+        for (node.text) |ch| {
+            if (ch == '\n') nl_count += 1;
+        }
+        const total_txt_h = line_h_txt + @as(f32, @floatFromInt(nl_count)) * line_step_txt;
+        const pad_txt = node.style.resolvedPadding();
+        const pad_txt_left = pad_txt.left * ui_s;
+        const pad_txt_top = pad_txt.top * ui_s;
+        const inner_w_txt = @max(@as(f32, 0.0), (node.layout.width - pad_txt.left - pad_txt.right) * ui_s);
+        const inner_h_txt = @max(@as(f32, 0.0), (node.layout.height - pad_txt.top - pad_txt.bottom) * ui_s);
+        const auto_scroll_y: f32 = if (node.kind == .textbox and total_txt_h > inner_h_txt) total_txt_h - inner_h_txt else 0.0;
+        const base_tx_y = if (node.kind == .textbox and nl_count > 0)
+            node.layout.y * ui_s + pad_txt_top - auto_scroll_y
+        else
+            node.layout.y * ui_s + pad_txt_top + @max(@as(f32, 0.0), (inner_h_txt - total_txt_h) * 0.5);
+
+        if (node.kind == .textbox and node.selected and node.text.len > 0) {
+            var line_it = std.mem.splitScalar(u8, node.text, '\n');
+            var li: usize = 0;
+            while (line_it.next()) |line_str| : (li += 1) {
+                if (line_str.len == 0) continue;
+                const lw = self.measureTextWidthForFont(effective_font_id, line_str, s_txt);
+                const sel_x = switch (node.style.text_align) {
+                    .left => node.layout.x * ui_s + pad_txt_left,
+                    .center => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), (inner_w_txt - lw) * 0.5),
+                    .right => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), inner_w_txt - lw),
+                };
+                const ly = base_tx_y + @as(f32, @floatFromInt(li)) * line_step_txt;
+                try out_cmds.append(allocator, .{
+                    .rect = .{
+                        .x = sel_x,
+                        .y = ly,
+                        .width = @min(lw + 2.0, inner_w_txt),
+                        .height = line_h_txt,
+                        .color = .{ .r = 0.18, .g = 0.45, .b = 0.85, .a = 0.45 },
+                    },
+                });
+            }
+        }
+
+        if (node.text.len > 0) {
+            if (node.rich_text) {
+                var spans: std.ArrayList(rich_text.RichTextSpan) = .empty;
+                defer spans.deinit(allocator);
+                try rich_text.parseRichText(allocator, node.text, &spans);
+                var rx = draw_rect.x + pad_txt_left;
+                var ry = base_tx_y;
+                for (spans.items) |sp| switch (sp) {
+                    .line_break => {
+                        rx = draw_rect.x + pad_txt_left;
+                        ry += line_step_txt;
+                    },
+                    .text => |t| {
+                        if (t.slice.len == 0) continue;
+                        try out_cmds.append(allocator, .{
+                            .text = .{
+                                .x = rx,
+                                .y = ry,
+                                .content = t.slice,
+                                .color = withOpacity(t.color orelse effective_text, eff_opacity),
+                                .scale = s_txt,
+                                .align_mode = .left,
+                                .box_width = 0,
+                                .font_id = effective_font_id,
+                            },
+                        });
+                        rx += self.measureTextWidthForFont(effective_font_id, t.slice, s_txt);
+                    },
+                    .icon => |name| {
+                        const icon_kind: graphics.IconKind = if (std.mem.eql(u8, name, "settings"))
+                            .settings
+                        else if (std.mem.eql(u8, name, "search"))
+                            .search
+                        else if (std.mem.eql(u8, name, "check"))
+                            .check
+                        else if (std.mem.eql(u8, name, "plus"))
+                            .plus
+                        else
+                            .info;
+                        try out_cmds.append(allocator, .{
+                            .icon = .{
+                                .x = rx,
+                                .y = ry,
+                                .size = line_h_txt,
+                                .kind = icon_kind,
+                                .color = effective_text,
+                            },
+                        });
+                        rx += line_h_txt;
+                    },
+                };
+            } else {
+                const raw_text = if (node.mask_char) |mc| blk: {
+                    const cp_count = std.unicode.utf8CountCodepoints(node.text) catch node.text.len;
+                    const m_buf = try allocator.alloc(u8, cp_count);
+                    @memset(m_buf, mc);
+                    break :blk m_buf;
+                } else node.text;
+
+                var eff_scale = s_txt;
+                var display_text = raw_text;
+                if (inner_w_txt > 8.0) {
+                    const full_w = self.measureTextWidthForFont(effective_font_id, raw_text, eff_scale);
+                    if (full_w > inner_w_txt) {
+                        switch (node.style.text_overflow) {
+                            .shrink_to_fit => {
+                                eff_scale = @max(@as(f32, 0.75), eff_scale * (inner_w_txt / full_w));
+                            },
+                            .ellipsis => {
+                                const ell_w = self.measureTextWidthForFont(effective_font_id, "...", eff_scale);
+                                var cut = raw_text.len;
+                                while (cut > 0 and self.measureTextWidthForFont(effective_font_id, raw_text[0..cut], eff_scale) + ell_w > inner_w_txt) {
+                                    cut = utf8Floor(raw_text, cut - 1);
+                                }
+                                display_text = try std.fmt.allocPrint(allocator, "{s}...", .{raw_text[0..cut]});
+                            },
+                            else => {},
+                        }
+                    }
+                }
+
+                if (node.style.text_shadow) |tsh| {
+                    try out_cmds.append(allocator, .{
+                        .text = .{
+                            .x = draw_rect.x + pad_txt_left + tsh.offset_x * ui_s,
+                            .y = base_tx_y + tsh.offset_y * ui_s,
+                            .content = display_text,
+                            .color = withOpacity(tsh.color, eff_opacity),
+                            .scale = eff_scale,
+                            .align_mode = switch (node.style.text_align) {
+                                .left => .left,
+                                .center => .center,
+                                .right => .right,
+                            },
+                            .box_width = inner_w_txt,
+                            .font_id = effective_font_id,
+                        },
+                    });
+                }
+
+                try out_cmds.append(allocator, .{
+                    .text = .{
+                        .x = draw_rect.x + pad_txt_left,
+                        .y = base_tx_y,
+                        .content = display_text,
+                        .color = effective_text,
+                        .scale = eff_scale,
+                        .align_mode = switch (node.style.text_align) {
+                            .left => .left,
+                            .center => .center,
+                            .right => .right,
+                        },
+                        .box_width = inner_w_txt,
+                        .font_id = effective_font_id,
+                    },
+                });
+            }
+        } else if (node.kind == .textbox and node.placeholder.len > 0) {
+            try out_cmds.append(allocator, .{
+                .text = .{
+                    .x = node.layout.x * ui_s + pad_txt_left,
+                    .y = base_tx_y,
+                    .content = node.placeholder,
+                    .color = .{
+                        .r = node.style.text_color.r,
+                        .g = node.style.text_color.g,
+                        .b = node.style.text_color.b,
+                        .a = node.style.text_color.a * 0.45,
+                    },
+                    .scale = s_txt,
+                    .align_mode = switch (node.style.text_align) {
+                        .left => .left,
+                        .center => .center,
+                        .right => .right,
+                    },
+                    .box_width = inner_w_txt,
+                    .font_id = effective_font_id,
+                },
+            });
+        }
+
+        // Draw blinking text caret at `self.text_cursor` for focused `.textbox` nodes.
+        if (node.kind == .textbox and node.focused and !node.disabled and self.caret_phase < 0.55) {
+            const cur_pos = @min(self.text_cursor, node.text.len);
+            const prefix = node.text[0..cur_pos];
+            var cur_line: usize = 0;
+            for (prefix) |ch| {
+                if (ch == '\n') cur_line += 1;
+            }
+            const last_nl = std.mem.lastIndexOfScalar(u8, prefix, '\n');
+            const line_start = if (last_nl) |nl| nl + 1 else 0;
+            const line_end = std.mem.indexOfScalarPos(u8, node.text, cur_pos, '\n') orelse node.text.len;
+            const full_line = node.text[line_start..line_end];
+            const tail = prefix[line_start..];
+            const full_line_w: f32 = if (node.mask_char) |mc| blk: {
+                const cp = std.unicode.utf8CountCodepoints(full_line) catch full_line.len;
+                const mb = try allocator.alloc(u8, cp);
+                @memset(mb, mc);
+                break :blk self.measureTextWidthForFont(effective_font_id, mb, s_txt);
+            } else self.measureTextWidthForFont(effective_font_id, full_line, s_txt);
+            const tail_w: f32 = if (node.mask_char) |mc| blk: {
+                const cp = std.unicode.utf8CountCodepoints(tail) catch tail.len;
+                const mb = try allocator.alloc(u8, cp);
+                @memset(mb, mc);
+                break :blk self.measureTextWidthForFont(effective_font_id, mb, s_txt);
+            } else self.measureTextWidthForFont(effective_font_id, tail, s_txt);
+            const caret_pad: f32 = if (tail_w <= 0.01) -1.0 * ui_s else 0.0;
+            const caret_x = switch (node.style.text_align) {
+                .left => node.layout.x * ui_s + pad_txt_left + @min(tail_w + caret_pad, inner_w_txt),
+                .center => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), (inner_w_txt - full_line_w) * 0.5) + tail_w + caret_pad,
+                .right => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), inner_w_txt - full_line_w) + tail_w + caret_pad,
+            };
+            const caret_y = base_tx_y + @as(f32, @floatFromInt(cur_line)) * line_step_txt;
+            try out_cmds.append(allocator, .{
+                .rect = .{
+                    .x = caret_x,
+                    .y = caret_y,
+                    .width = 1.5 * ui_s,
+                    .height = line_h_txt,
+                    .color = node.style.text_color,
+                },
+            });
+        }
+
+        if (clip_text) {
+            try out_cmds.append(allocator, .{ .clip_pop = {} });
+        }
+
+        if (node.focused and node.focus_visible) {
+            const ring_off = 1.0 * ui_s;
+            const ring_bw = 2.0 * ui_s;
+            try out_cmds.append(allocator, .{
+                .rounded_rect = .{
+                    .x = draw_rect.x - ring_off,
+                    .y = draw_rect.y - ring_off,
+                    .width = draw_rect.width + ring_off * 2.0,
+                    .height = draw_rect.height + ring_off * 2.0,
+                    .color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+                    .border_color = node.style.focus_ring_color,
+                    .border_widths = .{ ring_bw, ring_bw, ring_bw, ring_bw },
+                    .corner_radii = scaled_radii,
+                },
+            });
+        }
+        } // end if (!skip_default_chrome)
+
+        const clips = (node.style.clip_children or node.scrollable or node.kind == .virtual_list) and node.children.items.len > 0;
+        if (clips) {
+            try out_cmds.append(allocator, .{
+                .clip_push = .{
+                    .x = draw_rect.x,
+                    .y = draw_rect.y,
+                    .width = draw_rect.width,
+                    .height = draw_rect.height,
+                },
+            });
+        }
+        const child_ctx = UiPaintContext{
+            .transform = .{
+                .translate_x = eff_tx,
+                .translate_y = eff_ty,
+                .scale_x = eff_sx,
+                .scale_y = eff_sy,
+            },
+            .opacity = eff_opacity,
+            .clip = ctx.clip,
+        };
+        for (node.children.items) |c_idx| {
+            if (self.nodes.items[c_idx].style.is_portal) {
+                try portals.append(allocator, .{ .idx = c_idx, .ctx = child_ctx });
+                continue;
+            }
+            try self.paintNode(allocator, c_idx, child_ctx, out_cmds, portals);
+        }
+        if (clips) {
+            try out_cmds.append(allocator, .{ .clip_pop = {} });
+        }
+        if (!skip_default_chrome and (node.scrollable or node.kind == .virtual_list) and node.content_height > node.layout.height + 1.0 and node.layout.height > 8.0) {
+            const track_w: f32 = 6.0 * ui_s;
+            const track_pad: f32 = 2.0 * ui_s;
+            const track_r: f32 = 3.0 * ui_s;
+            const track_x = draw_rect.x + draw_rect.width - track_w - track_pad;
+            const track_y = draw_rect.y + track_pad;
+            const track_h = draw_rect.height - track_pad * 2.0;
+            const ratio = std.math.clamp(node.layout.height / node.content_height, 0.08, 1.0);
+            const thumb_h = @max(@as(f32, 14.0) * ui_s, track_h * ratio);
+            const max_scroll = @max(@as(f32, 1.0), node.content_height - node.layout.height);
+            const scroll_t = std.math.clamp(node.scroll_y / max_scroll, 0.0, 1.0);
+            const thumb_y = track_y + (track_h - thumb_h) * scroll_t;
+            try out_cmds.append(allocator, .{ .rounded_rect = .{
+                .x = track_x,
+                .y = track_y,
+                .width = track_w,
+                .height = track_h,
+                .color = withOpacity(.{ .r = 0.05, .g = 0.07, .b = 0.10, .a = 0.55 }, eff_opacity),
+                .corner_radii = .{ track_r, track_r, track_r, track_r },
+            } });
+            try out_cmds.append(allocator, .{ .rounded_rect = .{
+                .x = track_x,
+                .y = thumb_y,
+                .width = track_w,
+                .height = thumb_h,
+                .color = withOpacity(.{ .r = 0.42, .g = 0.55, .b = 0.72, .a = 0.85 }, eff_opacity),
+                .corner_radii = .{ track_r, track_r, track_r, track_r },
+            } });
+        }
+    }
+
+    /// Emits debug bounding boxes for all visible nodes, highlighting hovered and focused nodes.
+    pub fn paintInspector(self: *const UiTree, allocator: std.mem.Allocator, out_cmds: *std.ArrayList(graphics.DrawCommand)) !void {
+        const ui_s: f32 = if (self.ui_scale > 0.0 and self.ui_scale != 1.0) self.ui_scale else 1.0;
+        const bw = 1.0 * ui_s;
+        for (self.nodes.items, 0..) |node, idx| {
+            if (!node.alive or !self.isEffectivelyVisible(idx)) continue;
+            const col: graphics.Color = if (self.focused_node == idx)
+                .{ .r = 1.0, .g = 0.75, .b = 0.2, .a = 0.9 }
+            else if (self.hovered_node == idx)
+                .{ .r = 0.2, .g = 0.85, .b = 1.0, .a = 0.9 }
+            else
+                .{ .r = 0.4, .g = 0.6, .b = 0.9, .a = 0.35 };
+            try out_cmds.append(allocator, .{
+                .rounded_rect = .{
+                    .x = node.layout.x * ui_s,
+                    .y = node.layout.y * ui_s,
+                    .width = node.layout.width * ui_s,
+                    .height = node.layout.height * ui_s,
+                    .color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+                    .border_color = col,
+                    .border_widths = .{ bw, bw, bw, bw },
+                },
+            });
+        }
+    }
+};
+
+/// Returns the canonical `UiTree` owned by `UiRuntime` (or a standalone `UiTree` resource if present).
+pub fn treeOf(app: *engine.App) ?*UiTree {
+    if (app.resources.get(runtime.UiRuntime)) |rt| return &rt.tree;
+    return app.resources.get(UiTree);
+}
+
+fn buildModule(raw_app: *anyopaque) !void {
+    const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    try app.resources.insert(runtime.UiRuntime, runtime.UiRuntime.init(app.allocator));
+    errdefer _ = app.resources.remove(runtime.UiRuntime);
+    const rt = app.resources.get(runtime.UiRuntime).?;
+    rt.bindTreeHooks();
+
+    try app.services.register(.{
+        .capability = "engine.ui.tree",
+        .major_version = 1,
+        .provider_id = "official.ui.core",
+        .owner_id = MODULE_OWNER_ID,
+        .exclusive = true,
+        .api_ptr = &rt.tree,
+        .api_size = @sizeOf(UiTree),
+    });
+
+    try app.services.register(.{
+        .capability = "engine.ui.runtime",
+        .major_version = 1,
+        .provider_id = "official.ui.core",
+        .owner_id = MODULE_OWNER_ID,
+        .exclusive = true,
+        .api_ptr = rt,
+        .api_size = @sizeOf(runtime.UiRuntime),
+    });
+}
+
+fn stopModule(raw_app: *anyopaque) void {
+    const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
+    _ = app.resources.remove(runtime.UiRuntime);
+}
+
+/// Returns the `official.ui.core` module descriptor.
+pub fn module() engine.Module {
+    return .{
+        .descriptor = .{
+            .id = "official.ui.core",
+            .version = "0.4.1",
+            .provides_capabilities = &.{ "engine.ui.tree/1", "engine.ui.runtime/1" },
+            .required_capabilities = &.{"engine.graphics.device/1"},
+        },
+        .build = buildModule,
+        .stop = stopModule,
+    };
+}

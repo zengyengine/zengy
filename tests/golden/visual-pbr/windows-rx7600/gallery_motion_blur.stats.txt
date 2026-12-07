@@ -1,0 +1,13 @@
+name=gallery_motion_blur
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=3.9137
+p50_luma=0.4717
+p95_luma=5.3627
+speckle=0
+contrast=197.00
+hf_energy=3.2077
+hf_floor=2.8562
+luma_floor=138.5985

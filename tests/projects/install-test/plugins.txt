@@ -1,0 +1,2 @@
+# Plugins installed by `zengy add` (step 1 of the test). Keep in sync with game.toml.
+physics-jolt

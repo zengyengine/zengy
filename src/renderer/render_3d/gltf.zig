@@ -1,0 +1,1301 @@
+//! glTF 2.0 & GLB Scene Importer & Procedural 3D Primitives (`src/renderer/render_3d/gltf.zig`).
+//!
+//! Provides:
+//! - `Vertex3D`, `MeshData`, `createCubeMesh`, and `loadGltfFromMemory` (single-primitive fast path).
+//! - Full GLB 2.0 + glTF 2.0 scene importer (`loadGltfSceneFromMemory` -> `GltfScene`)
+//!   supporting multi-buffer (GLB BIN, base64 data URIs, external buffers), multi-mesh,
+//!   multi-primitive (with morph target count, `JOINTS_0`, `WEIGHTS_0`), PBR materials,
+//!   textures/images, node hierarchy and extras metadata, scenes, skins
+//!   (`inverseBindMatrices`), and animations.
+
+const std = @import("std");
+const pbr = @import("pbr.zig");
+
+pub const GLB_MAGIC: u32 = 0x46546C67; // "glTF"
+pub const GLB_CHUNK_JSON: u32 = 0x4E4F534A; // "JSON"
+pub const GLB_CHUNK_BIN: u32 = 0x004E4942; // "BIN\0"
+
+pub const Vertex3D = extern struct {
+    x: f32,
+    y: f32,
+    z: f32,
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    u: f32,
+    v: f32,
+};
+
+pub const MeshData = struct {
+    allocator: std.mem.Allocator,
+    vertices: []Vertex3D,
+    indices: []u32,
+    bounds_center: [3]f32,
+    bounds_radius: f32,
+
+    pub fn deinit(self: *MeshData) void {
+        self.allocator.free(self.vertices);
+        self.allocator.free(self.indices);
+    }
+
+    /// Deep-copies vertex and index buffers into `allocator`.
+    pub fn clone(self: *const MeshData, allocator: std.mem.Allocator) !MeshData {
+        const verts = try allocator.dupe(Vertex3D, self.vertices);
+        errdefer allocator.free(verts);
+        const inds = try allocator.dupe(u32, self.indices);
+        return .{
+            .allocator = allocator,
+            .vertices = verts,
+            .indices = inds,
+            .bounds_center = self.bounds_center,
+            .bounds_radius = self.bounds_radius,
+        };
+    }
+};
+
+/// External buffer slice matched by glTF buffer `uri`.
+pub const ExternalBuffer = struct {
+    uri: []const u8,
+    bytes: []const u8,
+};
+
+/// Extracted GLB container chunks (or raw JSON if not a GLB container).
+pub const GlbChunks = struct {
+    json_bytes: []const u8,
+    bin_bytes: ?[]const u8,
+};
+
+/// A single renderable primitive within a `GltfMesh`.
+pub const GltfPrimitive = struct {
+    name: ?[]u8 = null,
+    mesh_data: MeshData,
+    material_index: ?usize = null,
+    morph_target_count: usize = 0,
+    joint_indices: ?[][4]u16 = null,
+    joint_weights: ?[][4]f32 = null,
+
+    pub fn deinit(self: *GltfPrimitive, allocator: std.mem.Allocator) void {
+        if (self.name) |n| allocator.free(n);
+        self.mesh_data.deinit();
+        if (self.joint_indices) |ji| allocator.free(ji);
+        if (self.joint_weights) |jw| allocator.free(jw);
+    }
+};
+
+/// A glTF mesh containing one or more primitives.
+pub const GltfMesh = struct {
+    name: ?[]u8 = null,
+    primitives: []GltfPrimitive = &.{},
+
+    pub fn deinit(self: *GltfMesh, allocator: std.mem.Allocator) void {
+        if (self.name) |n| allocator.free(n);
+        for (self.primitives) |*prim| prim.deinit(allocator);
+        if (self.primitives.len > 0) allocator.free(self.primitives);
+    }
+};
+
+/// Parsed glTF 2.0 PBR metallic-roughness material.
+pub const GltfMaterial = struct {
+    name: ?[]u8 = null,
+    base_color_factor: [4]f32 = .{ 1.0, 1.0, 1.0, 1.0 },
+    metallic_factor: f32 = 1.0,
+    roughness_factor: f32 = 1.0,
+    emissive_factor: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    alpha_mode: pbr.AlphaMode = .opaque_,
+    alpha_cutoff: f32 = 0.5,
+    double_sided: bool = false,
+    base_color_tex: ?usize = null,
+    metallic_roughness_tex: ?usize = null,
+    normal_tex: ?usize = null,
+    occlusion_tex: ?usize = null,
+    emissive_tex: ?usize = null,
+
+    pub fn deinit(self: *GltfMaterial, allocator: std.mem.Allocator) void {
+        if (self.name) |n| allocator.free(n);
+    }
+
+    pub fn clone(self: *const GltfMaterial, allocator: std.mem.Allocator) !GltfMaterial {
+        var copy = self.*;
+        copy.name = if (self.name) |n| try allocator.dupe(u8, n) else null;
+        return copy;
+    }
+};
+
+/// Parsed glTF 2.0 image descriptor and optional embedded byte payload.
+pub const GltfImage = struct {
+    name: ?[]u8 = null,
+    uri: ?[]u8 = null,
+    mime_type: ?[]u8 = null,
+    buffer_view: ?usize = null,
+    data: ?[]u8 = null,
+
+    pub fn deinit(self: *GltfImage, allocator: std.mem.Allocator) void {
+        if (self.name) |n| allocator.free(n);
+        if (self.uri) |u| allocator.free(u);
+        if (self.mime_type) |m| allocator.free(m);
+        if (self.data) |d| allocator.free(d);
+    }
+};
+
+/// Parsed glTF 2.0 texture referencing an image index and optional sampler index.
+pub const GltfTexture = struct {
+    name: ?[]u8 = null,
+    source: ?usize = null,
+    sampler: ?usize = null,
+
+    pub fn deinit(self: *GltfTexture, allocator: std.mem.Allocator) void {
+        if (self.name) |n| allocator.free(n);
+    }
+
+    pub fn clone(self: *const GltfTexture, allocator: std.mem.Allocator) !GltfTexture {
+        var copy = self.*;
+        copy.name = if (self.name) |n| try allocator.dupe(u8, n) else null;
+        return copy;
+    }
+};
+
+/// Parsed glTF 2.0 scene graph node.
+pub const GltfNode = struct {
+    name: ?[]u8 = null,
+    mesh: ?usize = null,
+    skin: ?usize = null,
+    children: []usize = &.{},
+    translation: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    rotation: [4]f32 = .{ 0.0, 0.0, 0.0, 1.0 },
+    scale: [3]f32 = .{ 1.0, 1.0, 1.0 },
+    matrix: ?[16]f32 = null,
+    /// Compact JSON serialization of the source node's glTF `extras`, if present.
+    /// The node owns this string. The importer preserves application-defined data but does not
+    /// interpret its schema or convert it into engine components.
+    extras_json: ?[]u8 = null,
+
+    pub fn deinit(self: *GltfNode, allocator: std.mem.Allocator) void {
+        if (self.name) |n| allocator.free(n);
+        if (self.children.len > 0) allocator.free(self.children);
+        if (self.extras_json) |extras| allocator.free(extras);
+    }
+};
+
+/// Parsed glTF 2.0 scene root listing top-level node indices.
+pub const GltfSceneRoot = struct {
+    name: ?[]u8 = null,
+    nodes: []usize = &.{},
+
+    pub fn deinit(self: *GltfSceneRoot, allocator: std.mem.Allocator) void {
+        if (self.name) |n| allocator.free(n);
+        if (self.nodes.len > 0) allocator.free(self.nodes);
+    }
+
+    pub fn clone(self: *const GltfSceneRoot, allocator: std.mem.Allocator) !GltfSceneRoot {
+        const name_copy = if (self.name) |n| try allocator.dupe(u8, n) else null;
+        errdefer if (name_copy) |n| allocator.free(n);
+        const nodes_copy: []usize = if (self.nodes.len > 0) try allocator.dupe(usize, self.nodes) else &.{};
+        return .{ .name = name_copy, .nodes = nodes_copy };
+    }
+};
+
+/// Parsed glTF 2.0 skin (skeleton) with joint node indices and inverse bind matrices.
+pub const GltfSkin = struct {
+    name: ?[]u8 = null,
+    skeleton_root: ?usize = null,
+    joints: []usize = &.{},
+    inverse_bind_matrices: [][16]f32 = &.{},
+
+    pub fn deinit(self: *GltfSkin, allocator: std.mem.Allocator) void {
+        if (self.name) |n| allocator.free(n);
+        if (self.joints.len > 0) allocator.free(self.joints);
+        if (self.inverse_bind_matrices.len > 0) allocator.free(self.inverse_bind_matrices);
+    }
+
+    pub fn clone(self: *const GltfSkin, allocator: std.mem.Allocator) !GltfSkin {
+        const name_copy = if (self.name) |n| try allocator.dupe(u8, n) else null;
+        errdefer if (name_copy) |n| allocator.free(n);
+        const joints_copy: []usize = if (self.joints.len > 0) try allocator.dupe(usize, self.joints) else &.{};
+        errdefer if (joints_copy.len > 0) allocator.free(joints_copy);
+        const ibm_copy: [][16]f32 = if (self.inverse_bind_matrices.len > 0) try allocator.dupe([16]f32, self.inverse_bind_matrices) else &.{};
+        return .{
+            .name = name_copy,
+            .skeleton_root = self.skeleton_root,
+            .joints = joints_copy,
+            .inverse_bind_matrices = ibm_copy,
+        };
+    }
+};
+
+/// Keyframe interpolation mode for glTF 2.0 animations.
+pub const GltfAnimationInterpolation = enum {
+    linear,
+    step,
+    cubicspline,
+};
+
+/// Animated node property target path.
+pub const GltfAnimationPath = enum {
+    translation,
+    rotation,
+    scale,
+    weights,
+};
+
+/// Keyframe sampler holding input timestamps and flattened output values.
+pub const GltfAnimationSampler = struct {
+    input_times: []f32 = &.{},
+    output_values: []f32 = &.{},
+    interpolation: GltfAnimationInterpolation = .linear,
+
+    pub fn deinit(self: *GltfAnimationSampler, allocator: std.mem.Allocator) void {
+        if (self.input_times.len > 0) allocator.free(self.input_times);
+        if (self.output_values.len > 0) allocator.free(self.output_values);
+    }
+
+    pub fn clone(self: *const GltfAnimationSampler, allocator: std.mem.Allocator) !GltfAnimationSampler {
+        const times_copy: []f32 = if (self.input_times.len > 0) try allocator.dupe(f32, self.input_times) else &.{};
+        errdefer if (times_copy.len > 0) allocator.free(times_copy);
+        const vals_copy: []f32 = if (self.output_values.len > 0) try allocator.dupe(f32, self.output_values) else &.{};
+        return .{
+            .input_times = times_copy,
+            .output_values = vals_copy,
+            .interpolation = self.interpolation,
+        };
+    }
+};
+
+/// Animation channel binding a sampler to a target node and property path.
+pub const GltfAnimationChannel = struct {
+    sampler_index: usize,
+    target_node: ?usize = null,
+    path: GltfAnimationPath,
+};
+
+/// Parsed glTF 2.0 animation clip.
+pub const GltfAnimation = struct {
+    name: ?[]u8 = null,
+    samplers: []GltfAnimationSampler = &.{},
+    channels: []GltfAnimationChannel = &.{},
+
+    pub fn deinit(self: *GltfAnimation, allocator: std.mem.Allocator) void {
+        if (self.name) |n| allocator.free(n);
+        for (self.samplers) |*s| s.deinit(allocator);
+        if (self.samplers.len > 0) allocator.free(self.samplers);
+        if (self.channels.len > 0) allocator.free(self.channels);
+    }
+
+    pub fn clone(self: *const GltfAnimation, allocator: std.mem.Allocator) !GltfAnimation {
+        const name_copy = if (self.name) |n| try allocator.dupe(u8, n) else null;
+        errdefer if (name_copy) |n| allocator.free(n);
+
+        const samplers_copy: []GltfAnimationSampler = if (self.samplers.len > 0) try allocator.alloc(GltfAnimationSampler, self.samplers.len) else &.{};
+        var cloned_samplers: usize = 0;
+        errdefer {
+            for (samplers_copy[0..cloned_samplers]) |*s| s.deinit(allocator);
+            if (samplers_copy.len > 0) allocator.free(samplers_copy);
+        }
+        for (self.samplers, 0..) |s, i| {
+            samplers_copy[i] = try s.clone(allocator);
+            cloned_samplers += 1;
+        }
+
+        const channels_copy: []GltfAnimationChannel = if (self.channels.len > 0) try allocator.dupe(GltfAnimationChannel, self.channels) else &.{};
+        return .{
+            .name = name_copy,
+            .samplers = samplers_copy,
+            .channels = channels_copy,
+        };
+    }
+};
+
+/// Complete parsed glTF 2.0 / GLB scene container.
+pub const GltfScene = struct {
+    allocator: std.mem.Allocator,
+    meshes: []GltfMesh = &.{},
+    materials: []GltfMaterial = &.{},
+    images: []GltfImage = &.{},
+    textures: []GltfTexture = &.{},
+    nodes: []GltfNode = &.{},
+    scenes: []GltfSceneRoot = &.{},
+    default_scene: ?usize = null,
+    skins: []GltfSkin = &.{},
+    animations: []GltfAnimation = &.{},
+
+    pub fn deinit(self: *GltfScene) void {
+        for (self.meshes) |*m| m.deinit(self.allocator);
+        if (self.meshes.len > 0) self.allocator.free(self.meshes);
+
+        for (self.materials) |*m| m.deinit(self.allocator);
+        if (self.materials.len > 0) self.allocator.free(self.materials);
+
+        for (self.images) |*img| img.deinit(self.allocator);
+        if (self.images.len > 0) self.allocator.free(self.images);
+
+        for (self.textures) |*t| t.deinit(self.allocator);
+        if (self.textures.len > 0) self.allocator.free(self.textures);
+
+        for (self.nodes) |*n| n.deinit(self.allocator);
+        if (self.nodes.len > 0) self.allocator.free(self.nodes);
+
+        for (self.scenes) |*s| s.deinit(self.allocator);
+        if (self.scenes.len > 0) self.allocator.free(self.scenes);
+
+        for (self.skins) |*sk| sk.deinit(self.allocator);
+        if (self.skins.len > 0) self.allocator.free(self.skins);
+
+        for (self.animations) |*a| a.deinit(self.allocator);
+        if (self.animations.len > 0) self.allocator.free(self.animations);
+    }
+};
+
+fn computeBounds(vertices: []const Vertex3D) struct { center: [3]f32, radius: f32 } {
+    if (vertices.len == 0) return .{ .center = .{ 0, 0, 0 }, .radius = 0.0 };
+    var min_p = [3]f32{ vertices[0].x, vertices[0].y, vertices[0].z };
+    var max_p = min_p;
+    for (vertices) |v| {
+        min_p[0] = @min(min_p[0], v.x);
+        min_p[1] = @min(min_p[1], v.y);
+        min_p[2] = @min(min_p[2], v.z);
+        max_p[0] = @max(max_p[0], v.x);
+        max_p[1] = @max(max_p[1], v.y);
+        max_p[2] = @max(max_p[2], v.z);
+    }
+    const cx = (min_p[0] + max_p[0]) * 0.5;
+    const cy = (min_p[1] + max_p[1]) * 0.5;
+    const cz = (min_p[2] + max_p[2]) * 0.5;
+    var max_r2: f32 = 0.0;
+    for (vertices) |v| {
+        const dx = v.x - cx;
+        const dy = v.y - cy;
+        const dz = v.z - cz;
+        max_r2 = @max(max_r2, dx * dx + dy * dy + dz * dz);
+    }
+    return .{ .center = .{ cx, cy, cz }, .radius = @sqrt(max_r2) };
+}
+
+fn readF32(bytes: []const u8, offset: usize) f32 {
+    const bits = std.mem.readInt(u32, bytes[offset..][0..4], .little);
+    return @bitCast(bits);
+}
+
+fn decodeBase64DataUri(allocator: std.mem.Allocator, uri: []const u8) ![]u8 {
+    const marker = ";base64,";
+    const pos = std.mem.indexOf(u8, uri, marker) orelse return error.UnsupportedBufferUri;
+    const b64 = uri[pos + marker.len ..];
+    const decoded_len = try std.base64.standard.Decoder.calcSizeForSlice(b64);
+    const buf = try allocator.alloc(u8, decoded_len);
+    errdefer allocator.free(buf);
+    try std.base64.standard.Decoder.decode(buf, b64);
+    return buf;
+}
+
+/// Extracts the JSON and optional BIN chunks from a GLB 2.0 binary, or returns raw JSON
+/// when `bytes` does not begin with the GLB magic header.
+pub fn extractGlbChunks(bytes: []const u8) !GlbChunks {
+    if (bytes.len >= 4 and std.mem.readInt(u32, bytes[0..4], .little) == GLB_MAGIC) {
+        if (bytes.len < 12) return error.InvalidGlb;
+        const version = std.mem.readInt(u32, bytes[4..8], .little);
+        if (version != 2) return error.UnsupportedGlbVersion;
+        const total_len = std.mem.readInt(u32, bytes[8..12], .little);
+        if (total_len < 12 or total_len > bytes.len) return error.InvalidGlb;
+
+        var offset: usize = 12;
+        var json_bytes: ?[]const u8 = null;
+        var bin_bytes: ?[]const u8 = null;
+
+        while (true) {
+            const hdr_end = std.math.add(usize, offset, 8) catch return error.InvalidGlb;
+            if (hdr_end > total_len) break;
+            const chunk_len = std.mem.readInt(u32, bytes[offset..][0..4], .little);
+            const chunk_type = std.mem.readInt(u32, bytes[offset + 4 ..][0..4], .little);
+            offset = hdr_end;
+            const chunk_end = std.math.add(usize, offset, chunk_len) catch return error.InvalidGlb;
+            if (chunk_end > total_len) return error.InvalidGlb;
+            const payload = bytes[offset..chunk_end];
+            offset = chunk_end;
+
+            if (chunk_type == GLB_CHUNK_JSON) {
+                if (json_bytes == null) json_bytes = payload;
+            } else if (chunk_type == GLB_CHUNK_BIN) {
+                if (bin_bytes == null) bin_bytes = payload;
+            }
+        }
+        return .{
+            .json_bytes = json_bytes orelse return error.InvalidGlb,
+            .bin_bytes = bin_bytes,
+        };
+    }
+
+    return .{
+        .json_bytes = bytes,
+        .bin_bytes = null,
+    };
+}
+
+pub fn jsonObject(val: std.json.Value) !std.json.ObjectMap {
+    return switch (val) {
+        .object => |o| o,
+        else => error.InvalidGltf,
+    };
+}
+
+pub fn jsonArray(val: std.json.Value) ![]const std.json.Value {
+    return switch (val) {
+        .array => |a| a.items,
+        else => error.InvalidGltf,
+    };
+}
+
+pub fn jsonInt(val: std.json.Value) !i64 {
+    return switch (val) {
+        .integer => |i| i,
+        else => error.InvalidGltf,
+    };
+}
+
+pub fn jsonUsize(val: std.json.Value) !usize {
+    return switch (val) {
+        .integer => |i| std.math.cast(usize, i) orelse return error.InvalidGltf,
+        else => error.InvalidGltf,
+    };
+}
+
+pub fn jsonFloat(val: std.json.Value) !f32 {
+    return switch (val) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => error.InvalidGltf,
+    };
+}
+
+pub fn jsonString(val: std.json.Value) ![]const u8 {
+    return switch (val) {
+        .string => |s| s,
+        else => error.InvalidGltf,
+    };
+}
+
+pub fn jsonBool(val: std.json.Value) !bool {
+    return switch (val) {
+        .bool => |b| b,
+        else => error.InvalidGltf,
+    };
+}
+
+fn optName(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !?[]u8 {
+    if (obj.get("name")) |nv| {
+        const s = try jsonString(nv);
+        return try allocator.dupe(u8, s);
+    }
+    return null;
+}
+
+const AccessorView = struct {
+    bytes: []const u8,
+    offset: usize,
+    count: usize,
+    stride: usize,
+    component_type: i64,
+    type_str: []const u8,
+};
+
+fn componentCountForType(type_str: []const u8) !usize {
+    if (std.mem.eql(u8, type_str, "SCALAR")) return 1;
+    if (std.mem.eql(u8, type_str, "VEC2")) return 2;
+    if (std.mem.eql(u8, type_str, "VEC3")) return 3;
+    if (std.mem.eql(u8, type_str, "VEC4")) return 4;
+    if (std.mem.eql(u8, type_str, "MAT2")) return 4;
+    if (std.mem.eql(u8, type_str, "MAT3")) return 9;
+    if (std.mem.eql(u8, type_str, "MAT4")) return 16;
+    return error.InvalidGltf;
+}
+
+fn componentByteSize(comp_type: i64) !usize {
+    return switch (comp_type) {
+        5120, 5121 => 1,
+        5122, 5123 => 2,
+        5125, 5126 => 4,
+        else => error.InvalidGltf,
+    };
+}
+
+fn resolveAccessorView(
+    accessors: []const std.json.Value,
+    buffer_views: []const std.json.Value,
+    resolved_buffers: []const []const u8,
+    acc_idx: usize,
+) !AccessorView {
+    if (acc_idx >= accessors.len) return error.InvalidGltf;
+    const acc = try jsonObject(accessors[acc_idx]);
+    const count = try jsonUsize(acc.get("count") orelse return error.InvalidGltf);
+    const comp_type = try jsonInt(acc.get("componentType") orelse return error.InvalidGltf);
+    const type_str = try jsonString(acc.get("type") orelse return error.InvalidGltf);
+    const bv_idx = try jsonUsize(acc.get("bufferView") orelse return error.InvalidGltf);
+    if (bv_idx >= buffer_views.len) return error.InvalidGltf;
+    const bv = try jsonObject(buffer_views[bv_idx]);
+    const buf_idx: usize = if (bv.get("buffer")) |b| try jsonUsize(b) else 0;
+    if (buf_idx >= resolved_buffers.len) return error.InvalidGltf;
+    const bv_off: usize = if (bv.get("byteOffset")) |o| try jsonUsize(o) else 0;
+    const acc_off: usize = if (acc.get("byteOffset")) |o| try jsonUsize(o) else 0;
+    const comp_count = try componentCountForType(type_str);
+    const comp_size = try componentByteSize(comp_type);
+    const elem_size = std.math.mul(usize, comp_count, comp_size) catch return error.InvalidGltf;
+    const stride: usize = if (bv.get("byteStride")) |s| blk: {
+        const st = try jsonUsize(s);
+        if (st < elem_size) return error.InvalidGltf;
+        break :blk st;
+    } else elem_size;
+    const buf = resolved_buffers[buf_idx];
+    if (bv.get("byteLength")) |bvl_val| {
+        const bv_len = try jsonUsize(bvl_val);
+        const bv_end = std.math.add(usize, bv_off, bv_len) catch return error.InvalidGltf;
+        if (bv_end > buf.len) return error.InvalidGltf;
+        if (count > 0) {
+            const rel_step = std.math.mul(usize, count - 1, stride) catch return error.InvalidGltf;
+            const rel_start = std.math.add(usize, acc_off, rel_step) catch return error.InvalidGltf;
+            const rel_end = std.math.add(usize, rel_start, elem_size) catch return error.InvalidGltf;
+            if (rel_end > bv_len) return error.InvalidGltf;
+        } else {
+            if (acc_off > bv_len) return error.InvalidGltf;
+        }
+    }
+    const start_off = std.math.add(usize, bv_off, acc_off) catch return error.InvalidGltf;
+    if (count > 0) {
+        const step = std.math.mul(usize, count - 1, stride) catch return error.InvalidGltf;
+        const last_start = std.math.add(usize, start_off, step) catch return error.InvalidGltf;
+        const last_end = std.math.add(usize, last_start, elem_size) catch return error.InvalidGltf;
+        if (last_end > buf.len) return error.InvalidGltf;
+    } else {
+        if (start_off > buf.len) return error.InvalidGltf;
+    }
+    return .{
+        .bytes = buf,
+        .offset = start_off,
+        .count = count,
+        .stride = stride,
+        .component_type = comp_type,
+        .type_str = type_str,
+    };
+}
+
+fn readNormalizedComponentF32(bytes: []const u8, offset: usize, comp_type: i64) !f32 {
+    return switch (comp_type) {
+        5126 => readF32(bytes, offset),
+        5121 => @as(f32, @floatFromInt(bytes[offset])) / 255.0,
+        5123 => @as(f32, @floatFromInt(std.mem.readInt(u16, bytes[offset..][0..2], .little))) / 65535.0,
+        else => error.InvalidGltf,
+    };
+}
+
+fn parsePrimitive(
+    allocator: std.mem.Allocator,
+    prim: std.json.ObjectMap,
+    accessors: []const std.json.Value,
+    buffer_views: []const std.json.Value,
+    resolved_buffers: []const []const u8,
+) !GltfPrimitive {
+    const attrs = try jsonObject(prim.get("attributes") orelse return error.InvalidGltf);
+    const pos_acc_idx = try jsonUsize(attrs.get("POSITION") orelse return error.MissingPositionAttribute);
+    const pos_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers, pos_acc_idx);
+    if (!std.mem.eql(u8, pos_view.type_str, "VEC3") or pos_view.component_type != 5126) return error.InvalidGltf;
+    const vert_count = pos_view.count;
+
+    const norm_view: ?AccessorView = if (attrs.get("NORMAL")) |nv| blk: {
+        const v = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(nv));
+        if (!std.mem.eql(u8, v.type_str, "VEC3") or v.component_type != 5126 or v.count != vert_count) return error.InvalidGltf;
+        break :blk v;
+    } else null;
+
+    const uv_view: ?AccessorView = if (attrs.get("TEXCOORD_0")) |tv| blk: {
+        const v = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(tv));
+        if (!std.mem.eql(u8, v.type_str, "VEC2") or v.count != vert_count) return error.InvalidGltf;
+        if (v.component_type != 5126 and v.component_type != 5121 and v.component_type != 5123) return error.InvalidGltf;
+        break :blk v;
+    } else null;
+
+    const vertices = try allocator.alloc(Vertex3D, vert_count);
+    errdefer allocator.free(vertices);
+
+    for (0..vert_count) |vi| {
+        const p_base = pos_view.offset + vi * pos_view.stride;
+        var v = Vertex3D{
+            .x = readF32(pos_view.bytes, p_base + 0),
+            .y = readF32(pos_view.bytes, p_base + 4),
+            .z = readF32(pos_view.bytes, p_base + 8),
+            .nx = 0,
+            .ny = 1,
+            .nz = 0,
+            .u = 0,
+            .v = 0,
+        };
+        if (norm_view) |nv| {
+            const base = nv.offset + vi * nv.stride;
+            v.nx = readF32(nv.bytes, base + 0);
+            v.ny = readF32(nv.bytes, base + 4);
+            v.nz = readF32(nv.bytes, base + 8);
+        }
+        if (uv_view) |tv| {
+            const base = tv.offset + vi * tv.stride;
+            const csz = try componentByteSize(tv.component_type);
+            v.u = try readNormalizedComponentF32(tv.bytes, base + 0, tv.component_type);
+            v.v = try readNormalizedComponentF32(tv.bytes, base + csz, tv.component_type);
+        }
+        vertices[vi] = v;
+    }
+
+    var indices: []u32 = undefined;
+    if (prim.get("indices")) |idx_val| {
+        const idx_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(idx_val));
+        if (!std.mem.eql(u8, idx_view.type_str, "SCALAR")) return error.InvalidGltf;
+        if (idx_view.component_type != 5121 and idx_view.component_type != 5123 and idx_view.component_type != 5125) {
+            return error.UnsupportedIndexType;
+        }
+        indices = try allocator.alloc(u32, idx_view.count);
+        errdefer allocator.free(indices);
+        for (0..idx_view.count) |ii| {
+            const off = idx_view.offset + ii * idx_view.stride;
+            const idx: u32 = switch (idx_view.component_type) {
+                5123 => std.mem.readInt(u16, idx_view.bytes[off..][0..2], .little),
+                5125 => std.mem.readInt(u32, idx_view.bytes[off..][0..4], .little),
+                5121 => idx_view.bytes[off],
+                else => return error.UnsupportedIndexType,
+            };
+            if (idx >= vert_count) return error.InvalidGltf;
+            indices[ii] = idx;
+        }
+    } else {
+        indices = try allocator.alloc(u32, vert_count);
+        for (0..vert_count) |ii| indices[ii] = @intCast(ii);
+    }
+    errdefer allocator.free(indices);
+
+    var joint_indices: ?[][4]u16 = null;
+    errdefer if (joint_indices) |ji| allocator.free(ji);
+    if (attrs.get("JOINTS_0")) |jv| {
+        const j_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(jv));
+        if (!std.mem.eql(u8, j_view.type_str, "VEC4") or j_view.count != vert_count) return error.InvalidGltf;
+        if (j_view.component_type != 5121 and j_view.component_type != 5123) return error.InvalidGltf;
+        const ji = try allocator.alloc([4]u16, j_view.count);
+        errdefer allocator.free(ji);
+        for (0..j_view.count) |vi| {
+            const base = j_view.offset + vi * j_view.stride;
+            switch (j_view.component_type) {
+                5121 => {
+                    ji[vi] = .{
+                        j_view.bytes[base + 0],
+                        j_view.bytes[base + 1],
+                        j_view.bytes[base + 2],
+                        j_view.bytes[base + 3],
+                    };
+                },
+                5123 => {
+                    ji[vi] = .{
+                        std.mem.readInt(u16, j_view.bytes[base + 0 ..][0..2], .little),
+                        std.mem.readInt(u16, j_view.bytes[base + 2 ..][0..2], .little),
+                        std.mem.readInt(u16, j_view.bytes[base + 4 ..][0..2], .little),
+                        std.mem.readInt(u16, j_view.bytes[base + 6 ..][0..2], .little),
+                    };
+                },
+                else => return error.InvalidGltf,
+            }
+        }
+        joint_indices = ji;
+    }
+
+    var joint_weights: ?[][4]f32 = null;
+    errdefer if (joint_weights) |jw| allocator.free(jw);
+    if (attrs.get("WEIGHTS_0")) |wv| {
+        const w_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(wv));
+        if (!std.mem.eql(u8, w_view.type_str, "VEC4") or w_view.count != vert_count) return error.InvalidGltf;
+        if (w_view.component_type != 5126 and w_view.component_type != 5121 and w_view.component_type != 5123) return error.InvalidGltf;
+        const csz = try componentByteSize(w_view.component_type);
+        const jw = try allocator.alloc([4]f32, w_view.count);
+        errdefer allocator.free(jw);
+        for (0..w_view.count) |vi| {
+            const base = w_view.offset + vi * w_view.stride;
+            jw[vi] = .{
+                try readNormalizedComponentF32(w_view.bytes, base + 0 * csz, w_view.component_type),
+                try readNormalizedComponentF32(w_view.bytes, base + 1 * csz, w_view.component_type),
+                try readNormalizedComponentF32(w_view.bytes, base + 2 * csz, w_view.component_type),
+                try readNormalizedComponentF32(w_view.bytes, base + 3 * csz, w_view.component_type),
+            };
+        }
+        joint_weights = jw;
+    }
+
+    const material_index: ?usize = if (prim.get("material")) |mv| try jsonUsize(mv) else null;
+    const morph_target_count: usize = if (prim.get("targets")) |tv| (try jsonArray(tv)).len else 0;
+    const bounds = computeBounds(vertices);
+
+    return .{
+        .name = null,
+        .mesh_data = .{
+            .allocator = allocator,
+            .vertices = vertices,
+            .indices = indices,
+            .bounds_center = bounds.center,
+            .bounds_radius = bounds.radius,
+        },
+        .material_index = material_index,
+        .morph_target_count = morph_target_count,
+        .joint_indices = joint_indices,
+        .joint_weights = joint_weights,
+    };
+}
+
+/// Loads a full glTF 2.0 or GLB 2.0 scene from memory, resolving GLB `BIN` chunks,
+/// `;base64,` data URIs, and `external_buffers` by URI.
+pub fn loadGltfSceneFromMemory(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    external_buffers: ?[]const ExternalBuffer,
+) !GltfScene {
+    return loadGltfSceneInternal(allocator, bytes, external_buffers, null);
+}
+
+fn loadGltfSceneInternal(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    external_buffers: ?[]const ExternalBuffer,
+    fallback_buffer0: ?[]const u8,
+) !GltfScene {
+    const chunks = try extractGlbChunks(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, chunks.json_bytes, .{});
+    defer parsed.deinit();
+    const root = try jsonObject(parsed.value);
+
+    // 1. Resolve buffers
+    var owned_buffers: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_buffers.items) |b| allocator.free(b);
+        owned_buffers.deinit(allocator);
+    }
+    var resolved_buffers: std.ArrayList([]const u8) = .empty;
+    defer resolved_buffers.deinit(allocator);
+
+    if (root.get("buffers")) |bufs_val| {
+        const buf_items = try jsonArray(bufs_val);
+        for (buf_items, 0..) |b_val, bi| {
+            const b_obj = try jsonObject(b_val);
+            if (bi == 0 and fallback_buffer0 != null) {
+                try resolved_buffers.append(allocator, fallback_buffer0.?);
+            } else if (b_obj.get("uri")) |uri_val| {
+                const uri = try jsonString(uri_val);
+                if (std.mem.startsWith(u8, uri, "data:")) {
+                    const decoded = try decodeBase64DataUri(allocator, uri);
+                    errdefer allocator.free(decoded);
+                    try owned_buffers.append(allocator, decoded);
+                    try resolved_buffers.append(allocator, decoded);
+                } else if (external_buffers) |exts| {
+                    var found: ?[]const u8 = null;
+                    for (exts) |ext| {
+                        if (std.mem.eql(u8, ext.uri, uri)) {
+                            found = ext.bytes;
+                            break;
+                        }
+                    }
+                    try resolved_buffers.append(allocator, found orelse return error.MissingExternalBuffer);
+                } else {
+                    return error.MissingExternalBuffer;
+                }
+            } else if (bi == 0 and chunks.bin_bytes != null) {
+                try resolved_buffers.append(allocator, chunks.bin_bytes.?);
+            } else {
+                return error.MissingGltfBufferUri;
+            }
+        }
+    } else if (fallback_buffer0) |fb| {
+        try resolved_buffers.append(allocator, fb);
+    } else if (chunks.bin_bytes) |bin| {
+        try resolved_buffers.append(allocator, bin);
+    }
+
+    const empty_vals: []const std.json.Value = &.{};
+    const buffer_views = if (root.get("bufferViews")) |bv| try jsonArray(bv) else empty_vals;
+    const accessors = if (root.get("accessors")) |ac| try jsonArray(ac) else empty_vals;
+
+    var scene = GltfScene{ .allocator = allocator };
+    errdefer scene.deinit();
+
+    // 2. Meshes & Primitives
+    if (root.get("meshes")) |meshes_val| {
+        const mesh_items = try jsonArray(meshes_val);
+        const meshes = try allocator.alloc(GltfMesh, mesh_items.len);
+        @memset(meshes, GltfMesh{});
+        scene.meshes = meshes;
+
+        for (mesh_items, 0..) |m_val, mi| {
+            const m_obj = try jsonObject(m_val);
+            meshes[mi].name = try optName(allocator, m_obj);
+            const prim_items = try jsonArray(m_obj.get("primitives") orelse return error.InvalidGltf);
+            const prims = try allocator.alloc(GltfPrimitive, prim_items.len);
+            var prim_count: usize = 0;
+            errdefer {
+                for (prims[0..prim_count]) |*p| p.deinit(allocator);
+                allocator.free(prims);
+            }
+            for (prim_items, 0..) |p_val, pi| {
+                prims[pi] = try parsePrimitive(allocator, try jsonObject(p_val), accessors, buffer_views, resolved_buffers.items);
+                prim_count += 1;
+            }
+            meshes[mi].primitives = prims;
+        }
+    }
+
+    // 3. Materials
+    if (root.get("materials")) |mats_val| {
+        const mat_items = try jsonArray(mats_val);
+        const materials = try allocator.alloc(GltfMaterial, mat_items.len);
+        @memset(materials, GltfMaterial{});
+        scene.materials = materials;
+
+        for (mat_items, 0..) |m_val, mi| {
+            const m_obj = try jsonObject(m_val);
+            var mat = GltfMaterial{
+                .name = try optName(allocator, m_obj),
+            };
+            errdefer mat.deinit(allocator);
+            if (m_obj.get("pbrMetallicRoughness")) |pbr_val| {
+                const pbr_obj = try jsonObject(pbr_val);
+                if (pbr_obj.get("baseColorFactor")) |bcf| {
+                    const bcf_arr = try jsonArray(bcf);
+                    if (bcf_arr.len != 4) return error.InvalidGltf;
+                    for (0..4) |ci| mat.base_color_factor[ci] = try jsonFloat(bcf_arr[ci]);
+                }
+                if (pbr_obj.get("metallicFactor")) |mf| mat.metallic_factor = try jsonFloat(mf);
+                if (pbr_obj.get("roughnessFactor")) |rf| mat.roughness_factor = try jsonFloat(rf);
+                if (pbr_obj.get("baseColorTexture")) |bct| {
+                    const bct_obj = try jsonObject(bct);
+                    mat.base_color_tex = try jsonUsize(bct_obj.get("index") orelse return error.InvalidGltf);
+                }
+                if (pbr_obj.get("metallicRoughnessTexture")) |mrt| {
+                    const mrt_obj = try jsonObject(mrt);
+                    mat.metallic_roughness_tex = try jsonUsize(mrt_obj.get("index") orelse return error.InvalidGltf);
+                }
+            }
+            if (m_obj.get("emissiveFactor")) |ef| {
+                const ef_arr = try jsonArray(ef);
+                if (ef_arr.len != 3) return error.InvalidGltf;
+                for (0..3) |ci| mat.emissive_factor[ci] = try jsonFloat(ef_arr[ci]);
+            }
+            if (m_obj.get("alphaMode")) |am| {
+                const am_str = try jsonString(am);
+                if (std.mem.eql(u8, am_str, "MASK"))
+                    mat.alpha_mode = .mask
+                else if (std.mem.eql(u8, am_str, "BLEND"))
+                    mat.alpha_mode = .blend
+                else if (std.mem.eql(u8, am_str, "OPAQUE"))
+                    mat.alpha_mode = .opaque_
+                else
+                    return error.InvalidGltf;
+            }
+            if (m_obj.get("alphaCutoff")) |ac| mat.alpha_cutoff = try jsonFloat(ac);
+            if (m_obj.get("doubleSided")) |ds| mat.double_sided = try jsonBool(ds);
+            if (m_obj.get("normalTexture")) |nt| {
+                const nt_obj = try jsonObject(nt);
+                mat.normal_tex = try jsonUsize(nt_obj.get("index") orelse return error.InvalidGltf);
+            }
+            if (m_obj.get("occlusionTexture")) |ot| {
+                const ot_obj = try jsonObject(ot);
+                mat.occlusion_tex = try jsonUsize(ot_obj.get("index") orelse return error.InvalidGltf);
+            }
+            if (m_obj.get("emissiveTexture")) |et| {
+                const et_obj = try jsonObject(et);
+                mat.emissive_tex = try jsonUsize(et_obj.get("index") orelse return error.InvalidGltf);
+            }
+            materials[mi] = mat;
+        }
+    }
+
+    // 4. Images
+    if (root.get("images")) |imgs_val| {
+        const img_items = try jsonArray(imgs_val);
+        const images = try allocator.alloc(GltfImage, img_items.len);
+        @memset(images, GltfImage{});
+        scene.images = images;
+
+        for (img_items, 0..) |i_val, ii| {
+            const i_obj = try jsonObject(i_val);
+            var img = GltfImage{
+                .name = try optName(allocator, i_obj),
+            };
+            errdefer img.deinit(allocator);
+            if (i_obj.get("mimeType")) |mt| img.mime_type = try allocator.dupe(u8, try jsonString(mt));
+            if (i_obj.get("uri")) |u| {
+                const u_str = try jsonString(u);
+                img.uri = try allocator.dupe(u8, u_str);
+                if (std.mem.startsWith(u8, u_str, "data:")) {
+                    img.data = try decodeBase64DataUri(allocator, u_str);
+                }
+            }
+            if (i_obj.get("bufferView")) |bv_val| {
+                const bv_idx = try jsonUsize(bv_val);
+                if (bv_idx >= buffer_views.len) return error.InvalidGltf;
+                img.buffer_view = bv_idx;
+                const bv = try jsonObject(buffer_views[bv_idx]);
+                const buf_idx: usize = if (bv.get("buffer")) |b| try jsonUsize(b) else 0;
+                if (buf_idx >= resolved_buffers.items.len) return error.InvalidGltf;
+                const off: usize = if (bv.get("byteOffset")) |o| try jsonUsize(o) else 0;
+                const len = try jsonUsize(bv.get("byteLength") orelse return error.InvalidGltf);
+                const end = std.math.add(usize, off, len) catch return error.InvalidGltf;
+                const buf = resolved_buffers.items[buf_idx];
+                if (end > buf.len) return error.InvalidGltf;
+                img.data = try allocator.dupe(u8, buf[off..end]);
+            }
+            images[ii] = img;
+        }
+    }
+
+    // 5. Textures
+    if (root.get("textures")) |texs_val| {
+        const tex_items = try jsonArray(texs_val);
+        const textures = try allocator.alloc(GltfTexture, tex_items.len);
+        @memset(textures, GltfTexture{});
+        scene.textures = textures;
+
+        for (tex_items, 0..) |t_val, ti| {
+            const t_obj = try jsonObject(t_val);
+            textures[ti] = .{
+                .name = try optName(allocator, t_obj),
+                .source = if (t_obj.get("source")) |s| try jsonUsize(s) else null,
+                .sampler = if (t_obj.get("sampler")) |s| try jsonUsize(s) else null,
+            };
+        }
+    }
+
+    // 6. Nodes
+    if (root.get("nodes")) |nodes_val| {
+        const node_items = try jsonArray(nodes_val);
+        const nodes = try allocator.alloc(GltfNode, node_items.len);
+        @memset(nodes, GltfNode{});
+        scene.nodes = nodes;
+
+        for (node_items, 0..) |n_val, ni| {
+            const n_obj = try jsonObject(n_val);
+            var node = GltfNode{
+                .name = try optName(allocator, n_obj),
+                .mesh = if (n_obj.get("mesh")) |m| try jsonUsize(m) else null,
+                .skin = if (n_obj.get("skin")) |s| try jsonUsize(s) else null,
+                .extras_json = if (n_obj.get("extras")) |extras|
+                    try std.json.Stringify.valueAlloc(allocator, extras, .{})
+                else
+                    null,
+            };
+            errdefer node.deinit(allocator);
+            if (n_obj.get("children")) |ch_val| {
+                const ch_arr = try jsonArray(ch_val);
+                const ch = try allocator.alloc(usize, ch_arr.len);
+                errdefer allocator.free(ch);
+                for (ch_arr, 0..) |c, ci| ch[ci] = try jsonUsize(c);
+                node.children = ch;
+            }
+            if (n_obj.get("translation")) |t_val| {
+                const t_arr = try jsonArray(t_val);
+                if (t_arr.len != 3) return error.InvalidGltf;
+                for (0..3) |k| node.translation[k] = try jsonFloat(t_arr[k]);
+            }
+            if (n_obj.get("rotation")) |r_val| {
+                const r_arr = try jsonArray(r_val);
+                if (r_arr.len != 4) return error.InvalidGltf;
+                for (0..4) |k| node.rotation[k] = try jsonFloat(r_arr[k]);
+            }
+            if (n_obj.get("scale")) |s_val| {
+                const s_arr = try jsonArray(s_val);
+                if (s_arr.len != 3) return error.InvalidGltf;
+                for (0..3) |k| node.scale[k] = try jsonFloat(s_arr[k]);
+            }
+            if (n_obj.get("matrix")) |m_val| {
+                const m_arr = try jsonArray(m_val);
+                if (m_arr.len != 16) return error.InvalidGltf;
+                var mat: [16]f32 = undefined;
+                for (0..16) |k| mat[k] = try jsonFloat(m_arr[k]);
+                node.matrix = mat;
+            }
+            nodes[ni] = node;
+        }
+        // Validate node.children indices and detect cycles using iterative 3-color DFS.
+        if (nodes.len > 0) {
+            const visit_state = try allocator.alloc(u8, nodes.len);
+            defer allocator.free(visit_state);
+            @memset(visit_state, 0);
+
+            const DfsFrame = struct { node: usize, child_pos: usize };
+            var stack: std.ArrayList(DfsFrame) = .empty;
+            defer stack.deinit(allocator);
+
+            for (0..nodes.len) |start| {
+                if (visit_state[start] != 0) continue;
+                visit_state[start] = 1;
+                try stack.append(allocator, .{ .node = start, .child_pos = 0 });
+
+                while (stack.items.len > 0) {
+                    const top = &stack.items[stack.items.len - 1];
+                    const children = nodes[top.node].children;
+                    if (top.child_pos < children.len) {
+                        const child_idx = children[top.child_pos];
+                        top.child_pos += 1;
+                        if (child_idx >= nodes.len) return error.InvalidGltf;
+                        if (visit_state[child_idx] == 1) return error.InvalidGltf;
+                        if (visit_state[child_idx] == 0) {
+                            visit_state[child_idx] = 1;
+                            try stack.append(allocator, .{ .node = child_idx, .child_pos = 0 });
+                        }
+                    } else {
+                        visit_state[top.node] = 2;
+                        _ = stack.pop();
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Scenes
+    if (root.get("scene")) |ds| scene.default_scene = try jsonUsize(ds);
+    if (root.get("scenes")) |scenes_val| {
+        const scene_items = try jsonArray(scenes_val);
+        const scenes = try allocator.alloc(GltfSceneRoot, scene_items.len);
+        @memset(scenes, GltfSceneRoot{});
+        scene.scenes = scenes;
+
+        for (scene_items, 0..) |s_val, si| {
+            const s_obj = try jsonObject(s_val);
+            var sr = GltfSceneRoot{
+                .name = try optName(allocator, s_obj),
+            };
+            errdefer sr.deinit(allocator);
+            if (s_obj.get("nodes")) |n_val| {
+                const n_arr = try jsonArray(n_val);
+                const nds = try allocator.alloc(usize, n_arr.len);
+                errdefer allocator.free(nds);
+                for (n_arr, 0..) |nv, ni| nds[ni] = try jsonUsize(nv);
+                sr.nodes = nds;
+            }
+            scenes[si] = sr;
+        }
+    }
+
+    // 8. Skins
+    if (root.get("skins")) |skins_val| {
+        const skin_items = try jsonArray(skins_val);
+        const skins = try allocator.alloc(GltfSkin, skin_items.len);
+        @memset(skins, GltfSkin{});
+        scene.skins = skins;
+
+        for (skin_items, 0..) |sk_val, ski| {
+            const sk_obj = try jsonObject(sk_val);
+            var skin = GltfSkin{
+                .name = try optName(allocator, sk_obj),
+                .skeleton_root = if (sk_obj.get("skeleton")) |s| try jsonUsize(s) else null,
+            };
+            errdefer skin.deinit(allocator);
+            if (sk_obj.get("joints")) |j_val| {
+                const j_arr = try jsonArray(j_val);
+                const jts = try allocator.alloc(usize, j_arr.len);
+                errdefer allocator.free(jts);
+                for (j_arr, 0..) |jv, ji| jts[ji] = try jsonUsize(jv);
+                skin.joints = jts;
+            }
+            if (skin.skeleton_root) |sr| {
+                if (sr >= scene.nodes.len) return error.InvalidGltf;
+            }
+            for (skin.joints) |joint| {
+                if (joint >= scene.nodes.len) return error.InvalidGltf;
+            }
+            if (sk_obj.get("inverseBindMatrices")) |ibm_val| {
+                const ibm_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers.items, try jsonUsize(ibm_val));
+                if (!std.mem.eql(u8, ibm_view.type_str, "MAT4") or ibm_view.component_type != 5126) return error.InvalidGltf;
+                if (ibm_view.count != skin.joints.len) return error.InvalidGltf;
+                const mats = try allocator.alloc([16]f32, ibm_view.count);
+                errdefer allocator.free(mats);
+                for (0..ibm_view.count) |mi| {
+                    const base = ibm_view.offset + mi * ibm_view.stride;
+                    for (0..16) |k| {
+                        mats[mi][k] = readF32(ibm_view.bytes, base + k * 4);
+                    }
+                }
+                skin.inverse_bind_matrices = mats;
+            }
+            skins[ski] = skin;
+        }
+    }
+
+    // 9. Animations
+    if (root.get("animations")) |anims_val| {
+        const anim_items = try jsonArray(anims_val);
+        const anims = try allocator.alloc(GltfAnimation, anim_items.len);
+        @memset(anims, GltfAnimation{});
+        scene.animations = anims;
+
+        for (anim_items, 0..) |a_val, ai| {
+            const a_obj = try jsonObject(a_val);
+            var anim = GltfAnimation{
+                .name = try optName(allocator, a_obj),
+            };
+            errdefer anim.deinit(allocator);
+
+            if (a_obj.get("samplers")) |s_val| {
+                const s_items = try jsonArray(s_val);
+                const samplers = try allocator.alloc(GltfAnimationSampler, s_items.len);
+                var s_done: usize = 0;
+                errdefer {
+                    for (samplers[0..s_done]) |*sp| sp.deinit(allocator);
+                    allocator.free(samplers);
+                }
+                for (s_items, 0..) |sp_val, si| {
+                    const sp_obj = try jsonObject(sp_val);
+                    const in_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers.items, try jsonUsize(sp_obj.get("input") orelse return error.InvalidGltf));
+                    if (!std.mem.eql(u8, in_view.type_str, "SCALAR") or in_view.component_type != 5126) return error.InvalidGltf;
+
+                    const out_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers.items, try jsonUsize(sp_obj.get("output") orelse return error.InvalidGltf));
+                    if (!std.mem.eql(u8, out_view.type_str, "VEC3") and !std.mem.eql(u8, out_view.type_str, "VEC4") and !std.mem.eql(u8, out_view.type_str, "SCALAR")) {
+                        return error.InvalidGltf;
+                    }
+                    if (out_view.component_type != 5126 and out_view.component_type != 5121 and out_view.component_type != 5123) {
+                        return error.InvalidGltf;
+                    }
+                    const out_comps = try componentCountForType(out_view.type_str);
+
+                    const times = try allocator.alloc(f32, in_view.count);
+                    errdefer allocator.free(times);
+                    for (0..in_view.count) |ti| {
+                        const t = readF32(in_view.bytes, in_view.offset + ti * in_view.stride);
+                        if (!std.math.isFinite(t)) return error.InvalidGltf;
+                        if (ti > 0 and t < times[ti - 1]) return error.InvalidGltf;
+                        times[ti] = t;
+                    }
+
+                    const total_vals = std.math.mul(usize, out_view.count, out_comps) catch return error.InvalidGltf;
+                    const vals = try allocator.alloc(f32, total_vals);
+                    errdefer allocator.free(vals);
+                    const csz = try componentByteSize(out_view.component_type);
+                    for (0..out_view.count) |oi| {
+                        const base = out_view.offset + oi * out_view.stride;
+                        for (0..out_comps) |ci| {
+                            vals[oi * out_comps + ci] = try readNormalizedComponentF32(out_view.bytes, base + ci * csz, out_view.component_type);
+                        }
+                    }
+
+                    var interp: GltfAnimationInterpolation = .linear;
+                    if (sp_obj.get("interpolation")) |iv| {
+                        const iv_str = try jsonString(iv);
+                        if (std.mem.eql(u8, iv_str, "STEP"))
+                            interp = .step
+                        else if (std.mem.eql(u8, iv_str, "CUBICSPLINE"))
+                            interp = .cubicspline
+                        else if (!std.mem.eql(u8, iv_str, "LINEAR"))
+                            return error.InvalidGltf;
+                    }
+                    samplers[si] = .{
+                        .input_times = times,
+                        .output_values = vals,
+                        .interpolation = interp,
+                    };
+                    s_done += 1;
+                }
+                anim.samplers = samplers;
+            }
+
+            if (a_obj.get("channels")) |c_val| {
+                const c_items = try jsonArray(c_val);
+                const channels = try allocator.alloc(GltfAnimationChannel, c_items.len);
+                errdefer allocator.free(channels);
+                for (c_items, 0..) |ch_val, ci| {
+                    const ch_obj = try jsonObject(ch_val);
+                    const sampler_idx = try jsonUsize(ch_obj.get("sampler") orelse return error.InvalidGltf);
+                    if (sampler_idx >= anim.samplers.len) return error.InvalidGltf;
+                    const target_obj = try jsonObject(ch_obj.get("target") orelse return error.InvalidGltf);
+                    const target_node: ?usize = if (target_obj.get("node")) |nv| blk: {
+                        const tn = try jsonUsize(nv);
+                        if (tn >= scene.nodes.len) return error.InvalidGltf;
+                        break :blk tn;
+                    } else null;
+                    const path_str = try jsonString(target_obj.get("path") orelse return error.InvalidGltf);
+                    const path: GltfAnimationPath = if (std.mem.eql(u8, path_str, "translation"))
+                        .translation
+                    else if (std.mem.eql(u8, path_str, "rotation"))
+                        .rotation
+                    else if (std.mem.eql(u8, path_str, "scale"))
+                        .scale
+                    else if (std.mem.eql(u8, path_str, "weights"))
+                        .weights
+                    else
+                        return error.InvalidGltf;
+
+                    channels[ci] = .{
+                        .sampler_index = sampler_idx,
+                        .target_node = target_node,
+                        .path = path,
+                    };
+                }
+                anim.channels = channels;
+            }
+
+            anims[ai] = anim;
+        }
+    }
+
+    return scene;
+}
+
+/// Loads the first mesh primitive from a glTF 2.0 JSON document (or GLB binary).
+/// If `external_bin` is null, buffer 0 must be an embedded `;base64,` data URI or GLB BIN chunk.
+pub fn loadGltfFromMemory(
+    allocator: std.mem.Allocator,
+    gltf_json: []const u8,
+    external_bin: ?[]const u8,
+) !MeshData {
+    var scene = try loadGltfSceneInternal(allocator, gltf_json, null, external_bin);
+    defer scene.deinit();
+    if (scene.meshes.len == 0 or scene.meshes[0].primitives.len == 0) return error.InvalidGltf;
+    return try scene.meshes[0].primitives[0].mesh_data.clone(allocator);
+}
+
+/// Generates a unit cube mesh centered at the origin with half-extent `h`.
+pub fn createCubeMesh(allocator: std.mem.Allocator, h: f32) !MeshData {
+    const verts = try allocator.dupe(Vertex3D, &.{
+        // Front (+Z)
+        .{ .x = -h, .y = -h, .z = h, .nx = 0, .ny = 0, .nz = 1, .u = 0, .v = 1 },
+        .{ .x = h, .y = -h, .z = h, .nx = 0, .ny = 0, .nz = 1, .u = 1, .v = 1 },
+        .{ .x = h, .y = h, .z = h, .nx = 0, .ny = 0, .nz = 1, .u = 1, .v = 0 },
+        .{ .x = -h, .y = h, .z = h, .nx = 0, .ny = 0, .nz = 1, .u = 0, .v = 0 },
+        // Back (-Z)
+        .{ .x = h, .y = -h, .z = -h, .nx = 0, .ny = 0, .nz = -1, .u = 0, .v = 1 },
+        .{ .x = -h, .y = -h, .z = -h, .nx = 0, .ny = 0, .nz = -1, .u = 1, .v = 1 },
+        .{ .x = -h, .y = h, .z = -h, .nx = 0, .ny = 0, .nz = -1, .u = 1, .v = 0 },
+        .{ .x = h, .y = h, .z = -h, .nx = 0, .ny = 0, .nz = -1, .u = 0, .v = 0 },
+        // Top (+Y)
+        .{ .x = -h, .y = h, .z = h, .nx = 0, .ny = 1, .nz = 0, .u = 0, .v = 1 },
+        .{ .x = h, .y = h, .z = h, .nx = 0, .ny = 1, .nz = 0, .u = 1, .v = 1 },
+        .{ .x = h, .y = h, .z = -h, .nx = 0, .ny = 1, .nz = 0, .u = 1, .v = 0 },
+        .{ .x = -h, .y = h, .z = -h, .nx = 0, .ny = 1, .nz = 0, .u = 0, .v = 0 },
+        // Bottom (-Y)
+        .{ .x = -h, .y = -h, .z = -h, .nx = 0, .ny = -1, .nz = 0, .u = 0, .v = 1 },
+        .{ .x = h, .y = -h, .z = -h, .nx = 0, .ny = -1, .nz = 0, .u = 1, .v = 1 },
+        .{ .x = h, .y = -h, .z = h, .nx = 0, .ny = -1, .nz = 0, .u = 1, .v = 0 },
+        .{ .x = -h, .y = -h, .z = h, .nx = 0, .ny = -1, .nz = 0, .u = 0, .v = 0 },
+        // Right (+X)
+        .{ .x = h, .y = -h, .z = h, .nx = 1, .ny = 0, .nz = 0, .u = 0, .v = 1 },
+        .{ .x = h, .y = -h, .z = -h, .nx = 1, .ny = 0, .nz = 0, .u = 1, .v = 1 },
+        .{ .x = h, .y = h, .z = -h, .nx = 1, .ny = 0, .nz = 0, .u = 1, .v = 0 },
+        .{ .x = h, .y = h, .z = h, .nx = 1, .ny = 0, .nz = 0, .u = 0, .v = 0 },
+        // Left (-X)
+        .{ .x = -h, .y = -h, .z = -h, .nx = -1, .ny = 0, .nz = 0, .u = 0, .v = 1 },
+        .{ .x = -h, .y = -h, .z = h, .nx = -1, .ny = 0, .nz = 0, .u = 1, .v = 1 },
+        .{ .x = -h, .y = h, .z = h, .nx = -1, .ny = 0, .nz = 0, .u = 1, .v = 0 },
+        .{ .x = -h, .y = h, .z = -h, .nx = -1, .ny = 0, .nz = 0, .u = 0, .v = 0 },
+    });
+    errdefer allocator.free(verts);
+
+    const inds = try allocator.dupe(u32, &.{
+        0,  1,  2,  0,  2,  3,
+        4,  5,  6,  4,  6,  7,
+        8,  9,  10, 8,  10, 11,
+        12, 13, 14, 12, 14, 15,
+        16, 17, 18, 16, 18, 19,
+        20, 21, 22, 20, 22, 23,
+    });
+    const bounds = computeBounds(verts);
+    return .{
+        .allocator = allocator,
+        .vertices = verts,
+        .indices = inds,
+        .bounds_center = bounds.center,
+        .bounds_radius = bounds.radius,
+    };
+}

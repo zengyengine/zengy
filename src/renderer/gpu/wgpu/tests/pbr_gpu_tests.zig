@@ -1,0 +1,1211 @@
+//! Real-GPU tests for the PBR renderer. They drive the `PbrBackendVTable` exactly like the ECS frontend and
+//! check pixels read back from an offscreen target.
+extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+fn requireGpu() bool {
+    const value = getenv("ZENGY_REQUIRE_GPU") orelse return false;
+    return value[0] == '1' and value[1] == 0;
+}
+
+const std = @import("std");
+const graphics = @import("graphics");
+const wgpu_gpu = @import("wgpu_gpu");
+const gpu_3d = @import("gpu_3d");
+const render_3d = @import("render_3d");
+const prism = @import("prism");
+
+const gpu = graphics.gpu;
+const frame = graphics.frame;
+const pbr = render_3d.pbr;
+const math3d = render_3d.math3d;
+
+const ExtensionFrameStats = struct { calls: usize = 0, epoch: u64 = 0 };
+
+fn recordPrismExtension(context: ?*anyopaque, frame_context: *prism.RenderExtensionContext) !void {
+    const stats: *ExtensionFrameStats = @ptrCast(@alignCast(context.?));
+    stats.calls += 1;
+    stats.epoch = frame_context.frame_epoch;
+    const target = frame_context.scene_color orelse return error.MissingExtensionResource;
+    const attachments = [_]gpu.ColorAttachment{.{
+        .target = .{ .view = target },
+        .load = .clear,
+        .clear_value = .{ .r = 0.05, .g = 0.35, .b = 0.65, .a = 1 },
+    }};
+    try frame_context.frame.recorder.beginRenderPass(.{ .label = "test Prism extension clear", .color_attachments = &attachments });
+    try frame_context.frame.recorder.endRenderPass();
+}
+
+const Fixture = struct {
+    allocator: std.mem.Allocator,
+    device: *wgpu_gpu.Device,
+    g: gpu.GpuDevice,
+    r3d: gpu_3d.Renderer3D,
+    renderer: gpu_3d.PbrRenderer,
+    textures: graphics.textures.TextureStore,
+
+    fn init(allocator: std.mem.Allocator) !*Fixture {
+        const device = wgpu_gpu.Device.initHeadless(allocator) catch |err| {
+            if (requireGpu()) return err;
+            return error.SkipZigTest;
+        };
+        errdefer device.deinit();
+        const self = try allocator.create(Fixture);
+        self.* = .{
+            .allocator = allocator,
+            .device = device,
+            .g = device.gpuDevice(),
+            .r3d = gpu_3d.Renderer3D.init(allocator),
+            .renderer = undefined,
+            .textures = graphics.textures.TextureStore.init(allocator),
+        };
+        self.renderer = try gpu_3d.PbrRenderer.init(allocator, &self.r3d);
+        return self;
+    }
+
+    fn deinit(self: *Fixture) void {
+        const allocator = self.allocator;
+        self.renderer.deinit();
+        self.r3d.deinit();
+        self.textures.deinit(self.g);
+        self.device.deinit();
+        allocator.destroy(self);
+    }
+
+    /// Runs the PBR frame renderer into an offscreen target and returns tight RGBA pixels.
+    fn renderFrame(self: *Fixture, width: u32, height: u32, format: gpu.TextureFormat) ![]u8 {
+        const target = try self.g.createTexture(.{ .width = width, .height = height, .format = format, .usage = .{ .render_attachment = true, .copy_src = true } });
+        defer self.g.destroyTexture(target);
+        const view = try self.g.createTextureView(.{ .texture = target });
+        defer self.g.destroyTextureView(view);
+
+        var rec = gpu.CommandRecorder.init(self.allocator);
+        defer rec.deinit();
+        var input: frame.FrameInput = .{
+            .device = self.g,
+            .recorder = &rec,
+            .textures = &self.textures,
+            .target = .{ .width = width, .height = height, .dpi_scale = 1, .color_format = format },
+            .clear = .{ .r = 1, .g = 0, .b = 1, .a = 1 },
+            .draw_commands = &.{},
+            .color_target = .{ .view = view },
+        };
+        const r = self.renderer.frameRenderer();
+        var submitted = false;
+        defer if (r.frame_result) |notify| notify(r.ctx, submitted);
+        try r.render(r.ctx, &input);
+        try rec.finish();
+        try self.g.submit(rec.slice());
+        submitted = true;
+
+        const pitch = gpu.alignedBytesPerRow(width * 4);
+        const staging = try self.g.createBuffer(.{ .size = @as(u64, pitch) * height, .usage = .{ .map_read = true, .copy_dst = true } });
+        defer self.g.destroyBuffer(staging);
+        var copy = gpu.CommandRecorder.init(self.allocator);
+        defer copy.deinit();
+        try copy.copyTextureToBuffer(.{ .texture = target }, staging, .{ .bytes_per_row = pitch, .rows_per_image = height }, .{ .width = width, .height = height });
+        try self.g.submit(copy.slice());
+        const raw = try self.allocator.alloc(u8, @as(usize, pitch) * height);
+        defer self.allocator.free(raw);
+        try self.g.readBufferBlocking(staging, 0, raw);
+        const tight = try self.allocator.alloc(u8, @as(usize, width) * 4 * height);
+        for (0..height) |row| @memcpy(tight[row * width * 4 ..][0 .. width * 4], raw[row * pitch ..][0 .. width * 4]);
+        return tight;
+    }
+
+    /// Records a frame, then reports a failed submit so frame-history rollback paths can be tested.
+    fn recordFrameWithFailedSubmit(self: *Fixture, width: u32, height: u32, format: gpu.TextureFormat) !void {
+        const target = try self.g.createTexture(.{ .width = width, .height = height, .format = format, .usage = .{ .render_attachment = true, .copy_src = true } });
+        defer self.g.destroyTexture(target);
+        const view = try self.g.createTextureView(.{ .texture = target });
+        defer self.g.destroyTextureView(view);
+        var rec = gpu.CommandRecorder.init(self.allocator);
+        defer rec.deinit();
+        var input: frame.FrameInput = .{
+            .device = self.g,
+            .recorder = &rec,
+            .textures = &self.textures,
+            .target = .{ .width = width, .height = height, .dpi_scale = 1, .color_format = format },
+            .clear = .{ .r = 1, .g = 0, .b = 1, .a = 1 },
+            .draw_commands = &.{},
+            .color_target = .{ .view = view },
+        };
+        const renderer = self.renderer.frameRenderer();
+        try renderer.render(renderer.ctx, &input);
+        try rec.finish();
+        if (renderer.frame_result) |notify| notify(renderer.ctx, false);
+    }
+};
+
+fn px(pixels: []const u8, width: u32, x: u32, y: u32) [4]u8 {
+    const i = (@as(usize, y) * width + x) * 4;
+    return .{ pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3] };
+}
+
+fn luma(p: [4]u8) f32 {
+    return 0.2126 * @as(f32, @floatFromInt(p[0])) + 0.7152 * @as(f32, @floatFromInt(p[1])) + 0.0722 * @as(f32, @floatFromInt(p[2]));
+}
+
+fn sceneFrame(eye: [3]f32, aspect: f32) pbr.ExtractedPbrFrame {
+    const view = math3d.Mat4.lookAt(.{ .x = eye[0], .y = eye[1], .z = eye[2] }, .{ .x = 0, .y = 0, .z = 0 }, .{ .x = 0, .y = 1, .z = 0 });
+    const proj = math3d.Mat4.perspective(std.math.pi / 3.0, aspect, 0.1, 100.0);
+    var f: pbr.ExtractedPbrFrame = .{};
+    f.camera_position = eye;
+    const fwd = math3d.Vec3.normalize(.{ .x = -eye[0], .y = -eye[1], .z = -eye[2] });
+    f.camera_forward = .{ fwd.x, fwd.y, fwd.z };
+    f.view_matrix = view.m;
+    f.proj_matrix = proj.m;
+    f.view_proj = math3d.Mat4.mul(proj, view).m;
+    return f;
+}
+
+const sun = [_]pbr.ExtractedDirectionalLight{.{
+    .direction = .{ -0.3, -1.0, -0.2 },
+    .color = .{ 1, 1, 1 },
+    .illuminance_lux = 10_000,
+    .shadows_enabled = false,
+    .shadow_depth_bias = 0.005,
+    .shadow_normal_bias = 0.05,
+    .cascade_count = 4,
+}};
+
+test "lit cube: sun-facing top is brighter than the side and the sky shows behind it" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+
+    var data = sceneFrame(.{ 0, 3.5, 5.0 }, 1.0);
+    data.directional_lights = &sun;
+    data.post_process.bloom.enabled = false;
+    data.post_process.tonemap_mode = .neutral;
+
+    const backend = f.renderer.vtable();
+    try backend.beginPbrFrame(backend.ctx, &data);
+    const model = math3d.Mat4.identity();
+    try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+
+    const pixels = try f.renderFrame(160, 160, .rgba8_unorm);
+    defer std.testing.allocator.free(pixels);
+
+    // Sky pixel in a corner: the procedural sky, not the magenta clear color and not black.
+    const sky = px(pixels, 160, 4, 4);
+    try std.testing.expect(!(sky[0] > 200 and sky[1] < 50 and sky[2] > 200));
+    try std.testing.expect(luma(sky) > 8);
+
+    // Find the cube: top face above, front face below the same column through the image centre.
+    const top = px(pixels, 160, 80, 64);
+    const front = px(pixels, 160, 80, 100);
+    std.debug.print("\n[pbr] sky={any} top={any} front={any}\n", .{ sky, top, front });
+    try std.testing.expect(luma(top) > luma(front)); // the sun comes from above
+    try std.testing.expect(luma(top) > luma(sky) * 0.5);
+}
+
+test "pbr frame with no meshes still produces a sky and does not leak state across frames" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var data = sceneFrame(.{ 0, 1, 5 }, 1.0);
+    data.post_process.bloom.enabled = false;
+    for (0..3) |_| {
+        const backend = f.renderer.vtable();
+        try backend.beginPbrFrame(backend.ctx, &data);
+        const pixels = try f.renderFrame(64, 64, .rgba8_unorm);
+        defer std.testing.allocator.free(pixels);
+        const p = px(pixels, 64, 32, 10);
+        try std.testing.expect(luma(p) > 5);
+        try std.testing.expectEqual(@as(u8, 255), p[3]);
+    }
+}
+
+test "PBR executes plugin Prism extensions in its real recorder and resizes the view" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+
+    var prism_service = prism.PrismService.init(std.testing.allocator);
+    defer prism_service.deinit();
+    var stats = ExtensionFrameStats{};
+    try prism_service.extensions.registerHook(.{
+        .id = "tests.pbr_extension",
+        .owner_id = 781,
+        .point = .after_opaque,
+        .accesses = &.{.{ .resource = .scene_color, .mode = .write }},
+        .ctx = &stats,
+        .execute = recordPrismExtension,
+    });
+    f.renderer.setPrismService(&prism_service);
+
+    var data = sceneFrame(.{ 0, 1, 5 }, 1.0);
+    data.post_process.bloom.enabled = false;
+    const backend = f.renderer.vtable();
+    try backend.beginPbrFrame(backend.ctx, &data);
+    const first_pixels = try f.renderFrame(64, 64, .rgba8_unorm);
+    defer std.testing.allocator.free(first_pixels);
+    try std.testing.expectEqual(@as(usize, 1), stats.calls);
+    try std.testing.expectEqual(@as(u64, 1), stats.epoch);
+    try std.testing.expectEqual(@as(usize, 1), prism_service.views.activeCount());
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    const second_pixels = try f.renderFrame(80, 48, .rgba8_unorm);
+    defer std.testing.allocator.free(second_pixels);
+    try std.testing.expectEqual(@as(usize, 2), stats.calls);
+    try std.testing.expectEqual(@as(u64, 2), stats.epoch);
+    const view = prism_service.views.getView(f.renderer.prism_view.?).?;
+    try std.testing.expectEqual(@as(u32, 80), view.width);
+    try std.testing.expectEqual(@as(u32, 48), view.height);
+
+    f.renderer.clearPrismService(&prism_service);
+    try std.testing.expectEqual(@as(usize, 0), prism_service.views.activeCount());
+}
+
+test "two primary-window camera views render into independent surface viewports" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+
+    var left = sceneFrame(.{ -1.0, 1.5, 5.0 }, 0.5);
+    left.camera_key = 101;
+    left.viewport_origin = .{ 0, 0 };
+    left.viewport_size = .{ 80, 160 };
+    left.directional_lights = &sun;
+    left.post_process.bloom.enabled = false;
+    left.post_process.tonemap_mode = .neutral;
+
+    var right = sceneFrame(.{ 1.0, 1.5, 5.0 }, 0.5);
+    right.camera_key = 202;
+    right.viewport_origin = .{ 80, 0 };
+    right.viewport_size = .{ 80, 160 };
+    right.directional_lights = &sun;
+    right.post_process.bloom.enabled = false;
+    right.post_process.tonemap_mode = .neutral;
+
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    try backend.beginPbrFrame(backend.ctx, &left);
+    try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, left.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+    try backend.endPbrFrame(backend.ctx);
+    try backend.beginPbrFrame(backend.ctx, &right);
+    try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, right.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+    try backend.endPbrFrame(backend.ctx);
+
+    const pixels = try f.renderFrame(160, 160, .rgba8_unorm);
+    defer std.testing.allocator.free(pixels);
+    for ([_]u32{ 40, 120 }) |center_x| {
+        var lit_pixels: usize = 0;
+        for (20..140) |y| for ((center_x - 32)..(center_x + 32)) |x| {
+            const p = px(pixels, 160, @intCast(x), @intCast(y));
+            if (!(p[0] > 245 and p[1] < 8 and p[2] > 245)) lit_pixels += 1;
+        };
+        try std.testing.expect(lit_pixels > 500);
+    }
+    try std.testing.expectEqual(@as(usize, 1), f.renderer.view_renderers.items.len);
+    try std.testing.expectEqual(@as(?u64, 101), f.renderer.primary_camera_key);
+    try std.testing.expectEqual(@as(u64, 202), f.renderer.view_renderers.items[0].frame_data.camera_key);
+}
+
+test "inactive PBR camera views release their Prism view and GPU targets" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+
+    var left = sceneFrame(.{ -1.0, 1.5, 5.0 }, 0.5);
+    left.camera_key = 101;
+    left.viewport_origin = .{ 0, 0 };
+    left.viewport_size = .{ 80, 160 };
+    left.post_process.bloom.enabled = false;
+
+    var right = sceneFrame(.{ 1.0, 1.5, 5.0 }, 0.5);
+    right.camera_key = 202;
+    right.viewport_origin = .{ 80, 0 };
+    right.viewport_size = .{ 80, 160 };
+    right.post_process.bloom.enabled = false;
+    right.post_process.quality.screen_transport.ssgi_strength = 0.5;
+
+    const backend = f.renderer.vtable();
+    try backend.beginPbrFrame(backend.ctx, &left);
+    try backend.endPbrFrame(backend.ctx);
+    try backend.beginPbrFrame(backend.ctx, &right);
+    try backend.endPbrFrame(backend.ctx);
+    std.testing.allocator.free(try f.renderFrame(160, 160, .rgba8_unorm));
+    if (f.renderer.view_renderers.items.len != 1 or f.renderer.view_renderers.items[0].screen == null) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 2), service.views.activeCount());
+    const before_prune = f.device.textures.count();
+
+    // Only the primary camera submits the next frame. The secondary renderer must be destroyed before recording.
+    try backend.beginPbrFrame(backend.ctx, &left);
+    try backend.endPbrFrame(backend.ctx);
+    std.testing.allocator.free(try f.renderFrame(160, 160, .rgba8_unorm));
+
+    try std.testing.expectEqual(@as(usize, 0), f.renderer.view_renderers.items.len);
+    try std.testing.expectEqual(@as(usize, 1), service.views.activeCount());
+    try std.testing.expect(f.device.textures.count() < before_prune);
+}
+
+fn readExposure(f: *Fixture) !f32 {
+    const image = f.renderer.gpu.?.exposure;
+    const staging = try f.g.createBuffer(.{ .size = 256, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer f.g.destroyBuffer(staging);
+    var rec = gpu.CommandRecorder.init(f.allocator);
+    defer rec.deinit();
+    try rec.copyTextureToBuffer(.{ .texture = image.texture }, staging, .{ .bytes_per_row = 256, .rows_per_image = 1 }, .{ .width = 1, .height = 1 });
+    try f.g.submit(rec.slice());
+    var raw: [256]u8 = undefined;
+    try f.g.readBufferBlocking(staging, 0, &raw);
+    return @bitCast(raw[0..4].*);
+}
+
+const MotionVectorStats = struct { valid_pixels: usize = 0, max_motion: f32 = 0 };
+
+fn readMotionVectorStats(f: *Fixture) !MotionVectorStats {
+    const target = f.renderer.motion_vectors orelse return error.MissingMotionVectorTarget;
+    const pitch = gpu.alignedBytesPerRow(target.width * 8);
+    const staging = try f.g.createBuffer(.{ .size = @as(u64, pitch) * target.height, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer f.g.destroyBuffer(staging);
+    var rec = gpu.CommandRecorder.init(f.allocator);
+    defer rec.deinit();
+    try rec.copyTextureToBuffer(.{ .texture = target.texture }, staging, .{ .bytes_per_row = pitch, .rows_per_image = target.height }, .{ .width = target.width, .height = target.height });
+    try f.g.submit(rec.slice());
+    const raw = try f.allocator.alloc(u8, @as(usize, pitch) * target.height);
+    defer f.allocator.free(raw);
+    try f.g.readBufferBlocking(staging, 0, raw);
+
+    var stats: MotionVectorStats = .{};
+    for (0..target.height) |y| {
+        for (0..target.width) |x| {
+            const offset = y * pitch + x * 8;
+            const vx_bits = @as(u16, raw[offset]) | (@as(u16, raw[offset + 1]) << 8);
+            const vy_bits = @as(u16, raw[offset + 2]) | (@as(u16, raw[offset + 3]) << 8);
+            const valid_bits = @as(u16, raw[offset + 4]) | (@as(u16, raw[offset + 5]) << 8);
+            const vx: f32 = @floatCast(@as(f16, @bitCast(vx_bits)));
+            const vy: f32 = @floatCast(@as(f16, @bitCast(vy_bits)));
+            const valid: f32 = @floatCast(@as(f16, @bitCast(valid_bits)));
+            if (valid > 0.5) {
+                stats.valid_pixels += 1;
+                stats.max_motion = @max(stats.max_motion, @max(@abs(vx), @abs(vy)));
+            }
+        }
+    }
+    return stats;
+}
+
+test "TAA resolves GPU motion vectors with a per-view history" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    service.views.default_settings.anti_aliasing = .taa;
+    var prism_backend = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
+    defer prism_backend.deinit();
+    service.setBackend(prism_backend.vtable());
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    var data = sceneFrame(.{ 0, 2.5, 6.0 }, 1.0);
+    data.directional_lights = &sun;
+    data.post_process.bloom.enabled = false;
+    data.post_process.tonemap_mode = .neutral;
+
+    const backend = f.renderer.vtable();
+    var last_pixels: ?[]u8 = null;
+    defer if (last_pixels) |pixels| std.testing.allocator.free(pixels);
+    for (0..3) |frame_index| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        var model = math3d.Mat4.identity();
+        model.m[12] = @as(f32, @floatFromInt(frame_index)) * 0.03;
+        const mvp = math3d.Mat4.mul(.{ .m = data.view_proj }, model);
+        try backend.submitLitMesh(backend.ctx, 0x7472616e736c6174, @bitCast(mesh), model.m, mvp.m, .{ .base_color = .{ 0.75, 0.35, 0.12, 1 }, .roughness = 0.45 }, .{ 1, 1, 1, 1 });
+        const pixels = try f.renderFrame(96, 96, .rgba8_unorm);
+        try std.testing.expectEqual(@as(u64, @intCast(frame_index + 1)), f.renderer.taa_resolve_draw_count);
+        if (frame_index == 2) {
+            const motion = try readMotionVectorStats(f);
+            try std.testing.expect(motion.valid_pixels > 0);
+            try std.testing.expect(motion.max_motion > 0.0001);
+        }
+        if (last_pixels) |previous| {
+            var changed: usize = 0;
+            for (pixels, previous) |current, old| if (current != old) {
+                changed += 1;
+            };
+            try std.testing.expect(changed > 0);
+            std.testing.allocator.free(previous);
+        }
+        last_pixels = pixels;
+    }
+    const view_id = f.renderer.prism_view orelse return error.MissingTaaView;
+    const effective = try service.resolveView(view_id);
+    try std.testing.expectEqual(prism.AntiAliasingMode.taa, effective.anti_aliasing);
+    try std.testing.expect(f.renderer.taa_color[0] != null and f.renderer.taa_color[1] != null);
+    try std.testing.expect(f.renderer.taa_history_valid);
+}
+
+test "failed frame submit invalidates TAA and screen-transport history" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    service.views.default_settings.anti_aliasing = .taa;
+    var backend_recorder = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
+    defer backend_recorder.deinit();
+    service.setBackend(backend_recorder.vtable());
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 2.5, 6.0 }, 1.0);
+    data.post_process.bloom.enabled = false;
+    data.post_process.quality.screen_transport.ssgi_strength = 0.5;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    if (f.renderer.screen == null) return error.SkipZigTest;
+    const view_id = f.renderer.prism_view.?;
+    try std.testing.expect(f.renderer.taa_history_valid);
+    try std.testing.expect(f.renderer.screen.?.history_valid);
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    try f.recordFrameWithFailedSubmit(64, 64, .rgba8_unorm);
+    try std.testing.expect(!f.renderer.taa_history_valid);
+    try std.testing.expect(f.renderer.taa_pending_write == null);
+    try std.testing.expect(!f.renderer.screen.?.history_valid);
+    try std.testing.expect(f.renderer.screen.?.pending_write == null);
+    try std.testing.expect(!(service.views.getView(view_id).?).history_valid);
+}
+
+test "TAA pre-exposure history compensates moderate gain changes and resets large jumps" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    service.views.default_settings.anti_aliasing = .taa;
+    var backend_recorder = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
+    defer backend_recorder.deinit();
+    service.setBackend(backend_recorder.vtable());
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 2.5, 6.0 }, 1.0);
+    data.post_process.bloom.enabled = false;
+    data.post_process.auto_exposure.physical.enabled = true;
+
+    data.post_process.auto_exposure.physical.pre_exposure_stops = 0;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(48, 48, .rgba8_unorm));
+    const view_id = f.renderer.prism_view.?;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), f.renderer.taa_history_pre_gain, 1e-5);
+
+    data.post_process.auto_exposure.physical.pre_exposure_stops = 2;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(48, 48, .rgba8_unorm));
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), f.renderer.taa_history_pre_gain, 1e-5);
+    const view_key = @as(u64, @bitCast(view_id));
+    const moderate = service.history.entries.get(view_key).?;
+    try std.testing.expect(!moderate.cut_detected);
+    try std.testing.expectEqual(@as(u64, 2), moderate.valid_frames);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), moderate.exposure_scale, 1e-5);
+
+    data.post_process.auto_exposure.physical.pre_exposure_stops = 8;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(48, 48, .rgba8_unorm));
+    try std.testing.expectApproxEqAbs(@as(f32, 256.0), f.renderer.taa_history_pre_gain, 1e-4);
+    const large_jump = service.history.entries.get(view_key).?;
+    try std.testing.expect(large_jump.cut_detected);
+    try std.testing.expectEqual(@as(u64, 1), large_jump.valid_frames);
+}
+
+test "temporal and cinematic targets are released after an idle grace period" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    service.views.default_settings.anti_aliasing = .taa;
+    var prism_backend = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
+    defer prism_backend.deinit();
+    service.setBackend(prism_backend.vtable());
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+
+    var data = sceneFrame(.{ 0, 2.5, 6.0 }, 1.0);
+    data.post_process.depth_of_field.enabled = true;
+    data.post_process.depth_of_field.focus_distance_m = 4.0;
+    data.post_process.bloom.enabled = false;
+    const backend = f.renderer.vtable();
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(32, 32, .rgba8_unorm));
+    try std.testing.expect(f.renderer.taa_color[0] != null);
+    try std.testing.expect(f.renderer.postfx_scratch[0] != null);
+
+    service.views.getView(f.renderer.prism_view.?).?.settings.anti_aliasing = .none;
+    data.post_process.depth_of_field.enabled = false;
+    for (0..120) |_| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        std.testing.allocator.free(try f.renderFrame(32, 32, .rgba8_unorm));
+    }
+    try std.testing.expect(f.renderer.taa_color[0] == null);
+    try std.testing.expect(f.renderer.taa_depth[0] == null);
+    try std.testing.expect(f.renderer.postfx_scratch[0] == null);
+}
+
+test "motion vectors are allocated only while an effect consumes them" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 2.5, 6.0 }, 1.0);
+    data.post_process.bloom.enabled = false;
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(32, 32, .rgba8_unorm));
+    try std.testing.expect(f.renderer.motion_vectors == null);
+
+    data.post_process.motion_blur.enabled = true;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(32, 32, .rgba8_unorm));
+    try std.testing.expect(f.renderer.motion_vectors != null);
+
+    data.post_process.motion_blur.enabled = false;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(32, 32, .rgba8_unorm));
+    try std.testing.expect(f.renderer.motion_vectors == null);
+}
+
+test "sliced IBL rebuild continues under changing sunlight and orthographic post effects stay finite" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 2.5, 6.0 }, 1.0);
+    data.sky.kind = .physical;
+    data.post_process.quality.ibl_rebuild_budget = .sliced;
+    data.post_process.bloom.enabled = false;
+    data.post_process.depth_of_field.enabled = true;
+    data.post_process.depth_of_field.focus_distance_m = 5.0;
+
+    var light = sun[0];
+    var saw_mip_progress = false;
+    for (0..28) |frame_index| {
+        light.color[0] = 0.9 + @as(f32, @floatFromInt(frame_index)) * 0.002;
+        data.directional_lights = &.{light};
+        try backend.beginPbrFrame(backend.ctx, &data);
+        std.testing.allocator.free(try f.renderFrame(32, 32, .rgba8_unorm));
+        if (f.renderer.ibl_job) |job| {
+            if (job.stage == .mips and job.next_level >= 2) saw_mip_progress = true;
+        }
+    }
+    try std.testing.expect(saw_mip_progress);
+
+    const near: f32 = -10.0;
+    const far: f32 = 100.0;
+    var projection: [16]f32 = @splat(0);
+    projection[0] = 0.2;
+    projection[5] = 0.2;
+    projection[10] = -1.0 / (far - near);
+    projection[14] = -near / (far - near);
+    data.proj_matrix = projection;
+    data.view_proj = math3d.Mat4.mul(.{ .m = projection }, .{ .m = data.view_matrix }).m;
+    data.post_process.motion_blur.enabled = true;
+    const motion_blur_before = f.renderer.motion_blur_draw_count;
+    const dof_before = f.renderer.depth_of_field_draw_count;
+    for (0..2) |_| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        const pixels = try f.renderFrame(32, 32, .rgba8_unorm);
+        defer std.testing.allocator.free(pixels);
+        try std.testing.expect(pixels.len == 32 * 32 * 4);
+    }
+    try std.testing.expect(f.renderer.motion_blur_draw_count > motion_blur_before);
+    try std.testing.expect(f.renderer.depth_of_field_draw_count > dof_before);
+}
+
+test "auto exposure stores a higher EV100 for a brighter scene" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    const backend = f.renderer.vtable();
+
+    var dim = sceneFrame(.{ 0, 1, 5 }, 1.0);
+    dim.post_process.auto_exposure.enabled = true;
+    dim.post_process.auto_exposure.speed_brighten = 100;
+    dim.post_process.auto_exposure.speed_darken = 100;
+    dim.post_process.bloom.enabled = false;
+    dim.sky.kind = .solid_color;
+    dim.sky.solid_color = .{ 0.02, 0.02, 0.02 };
+    dim.dt = 0.1;
+    var bright = dim;
+    bright.sky.solid_color = .{ 8.0, 8.0, 8.0 };
+
+    var dim_ev: f32 = 0;
+    for (0..8) |_| {
+        try backend.beginPbrFrame(backend.ctx, &dim);
+        const px_ = try f.renderFrame(64, 64, .rgba8_unorm);
+        std.testing.allocator.free(px_);
+        dim_ev = try readExposure(f);
+    }
+    var bright_ev: f32 = 0;
+    for (0..8) |_| {
+        try backend.beginPbrFrame(backend.ctx, &bright);
+        const px_ = try f.renderFrame(64, 64, .rgba8_unorm);
+        std.testing.allocator.free(px_);
+        bright_ev = try readExposure(f);
+    }
+    std.debug.print("\n[pbr] exposure dim={d:.3} bright={d:.3}\n", .{ dim_ev, bright_ev });
+    try std.testing.expect(std.math.isFinite(dim_ev) and std.math.isFinite(bright_ev));
+    try std.testing.expect(dim_ev != bright_ev);
+    // The texture holds the metered EV100: a brighter scene meters a higher value (the composite then applies less gain).
+    try std.testing.expect(bright_ev > dim_ev + 3.0);
+    // Both stay inside the configured bounds (-4..8 by default).
+    try std.testing.expect(dim_ev >= -4.0 and bright_ev <= 8.0);
+}
+
+fn fogScene(fog_on: bool, temporal: bool, froxel: bool) pbr.ExtractedPbrFrame {
+    var data = sceneFrame(.{ 0, 1, 5 }, 1.0);
+    data.directional_lights = &sun;
+    data.post_process.bloom.enabled = false;
+    data.fog.enabled = fog_on;
+    data.fog.density = 0.08;
+    data.fog.color = .{ 0.6, 0.65, 0.7 };
+    data.fog.volumetric.enabled = fog_on;
+    data.fog.volumetric.temporal = temporal;
+    data.fog.volumetric.froxel_enabled = froxel;
+    return data;
+}
+
+test "volumetric fog changes the scene for ray march, temporal resolve and froxels" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    const backend = f.renderer.vtable();
+
+    var base = fogScene(false, false, false);
+    try backend.beginPbrFrame(backend.ctx, &base);
+    const clear = try f.renderFrame(96, 96, .rgba8_unorm);
+    defer std.testing.allocator.free(clear);
+
+    const modes = [_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } };
+    for (modes) |m| {
+        var data = fogScene(true, m[0], m[1]);
+        var last: []u8 = &.{};
+        defer if (last.len != 0) std.testing.allocator.free(last);
+        // Several frames so the temporal history is exercised (valid history path, ping-pong).
+        for (0..4) |_| {
+            if (last.len != 0) std.testing.allocator.free(last);
+            try backend.beginPbrFrame(backend.ctx, &data);
+            last = try f.renderFrame(96, 96, .rgba8_unorm);
+        }
+        var changed: usize = 0;
+        var i: usize = 0;
+        while (i < last.len) : (i += 4) {
+            const a = clear[i .. i + 3];
+            const b = last[i .. i + 3];
+            if (!std.mem.eql(u8, a, b)) changed += 1;
+            // Never NaN-black or blown out to the clear colour.
+            try std.testing.expect(!(b[0] > 250 and b[1] < 5 and b[2] > 250));
+        }
+        std.debug.print("\n[pbr] fog temporal={} froxel={} changed={d}/{d}\n", .{ m[0], m[1], changed, last.len / 4 });
+        try std.testing.expect(changed > last.len / 4 / 4);
+    }
+}
+
+test "screen transport traces the Hi-Z pyramid and changes indirect lighting" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    // A smooth floor and a bright box above it: the floor has something to reflect and to receive bounce from.
+    const floor_model = math3d.Mat4.mul(math3d.Mat4.translation(0, -0.5, 0), math3d.Mat4.scale(8, 0.1, 8));
+    const box_model = math3d.Mat4.translation(0, 0.4, 0);
+
+    var off = sceneFrame(.{ 0, 2.5, 5.0 }, 1.0);
+    off.directional_lights = &sun;
+    off.post_process.bloom.enabled = false;
+    var on = off;
+    on.post_process.quality.screen_transport = .{ .ssr_strength = 1.0, .ssgi_strength = 0.6 };
+
+    var results: [2][]u8 = undefined;
+    for ([_]*const pbr.ExtractedPbrFrame{ &off, &on }, 0..) |data, i| {
+        try backend.beginPbrFrame(backend.ctx, data);
+        const floor_mvp = math3d.Mat4.mul(math3d.Mat4{ .m = data.view_proj }, floor_model);
+        const box_mvp = math3d.Mat4.mul(math3d.Mat4{ .m = data.view_proj }, box_model);
+        try backend.submitLitMesh(backend.ctx, 0x73637265656e0001, @bitCast(mesh), floor_model.m, floor_mvp.m, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.05 }, .{ 1, 1, 1, 1 });
+        try backend.submitLitMesh(backend.ctx, 0x73637265656e0002, @bitCast(mesh), box_model.m, box_mvp.m, .{ .base_color = .{ 0.9, 0.2, 0.1, 1 }, .roughness = 0.6, .emissive = .{ 2, 0.4, 0.2, 1 } }, .{ 1, 1, 1, 1 });
+        results[i] = try f.renderFrame(96, 96, .rgba8_unorm);
+        if (i == 0 and !f.renderer.gpu.?.supportsScreenTransport()) {
+            std.testing.allocator.free(results[i]);
+            return error.SkipZigTest;
+        }
+    }
+    defer for (results) |r| std.testing.allocator.free(r);
+    try std.testing.expect(f.renderer.screen != null);
+    var differing: usize = 0;
+    var i: usize = 0;
+    while (i < results[0].len) : (i += 4) {
+        if (!std.mem.eql(u8, results[0][i .. i + 3], results[1][i .. i + 3])) differing += 1;
+    }
+    std.debug.print("\n[pbr] screen transport: {d}/{d} pixels differ\n", .{ differing, results[0].len / 4 });
+    // The smooth floor reflects the box, so a visible share of pixels must change, and the frame must stay plausible.
+    try std.testing.expect(differing > 200);
+    try std.testing.expect(luma(px(results[1], 96, 48, 48)) > 5);
+}
+
+test "Prism dispatch records screen transport, volumetric, and exposure GPU passes in graph order" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    var recorder = prism.RecordingBackend.init(std.testing.allocator, .{});
+    defer recorder.deinit();
+    service.setBackend(recorder.vtable());
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+
+    var data = sceneFrame(.{ 0, 2.5, 5.0 }, 1.0);
+    data.fog = .{ .enabled = true, .density = 0.02, .volumetric = .{ .enabled = true, .scattering = 0.1 } };
+    data.post_process.quality.screen_transport = .{ .ssr_strength = 0.5, .ssgi_strength = 0.5 };
+    data.post_process.auto_exposure.enabled = true;
+    data.post_process.bloom.enabled = false;
+
+    const backend = f.renderer.vtable();
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    if (!f.renderer.screen_on) return error.SkipZigTest;
+
+    try std.testing.expectEqual(@as(usize, 3), recorder.recorded_passes.items.len);
+    try std.testing.expectEqual(prism.PassKind.screen_transport, recorder.recorded_passes.items[0].pass_kind);
+    try std.testing.expectEqual(prism.PassKind.volumetric, recorder.recorded_passes.items[1].pass_kind);
+    try std.testing.expectEqual(prism.PassKind.auto_exposure, recorder.recorded_passes.items[2].pass_kind);
+    try std.testing.expect(f.renderer.screen.?.frame_index > 0);
+    try std.testing.expect(f.renderer.vol_frame > 0);
+    try std.testing.expect(!f.renderer.gpu.?.exposure.texture.isNone());
+}
+
+test "screen transport allocates reflection history only while SSR is enabled" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 2.5, 5.0 }, 1.0);
+    data.directional_lights = &sun;
+    data.post_process.bloom.enabled = false;
+    data.post_process.quality.screen_transport = .{ .ssgi_strength = 0.5 };
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    if (f.renderer.screen == null) return error.SkipZigTest;
+    try std.testing.expect(f.renderer.screen.?.ssr_history[0] != null);
+    try std.testing.expect(f.renderer.screen.?.ssr_history[1] == null);
+
+    data.post_process.quality.screen_transport.ssr_strength = 0.5;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    try std.testing.expect(f.renderer.screen.?.ssr_history[1] != null);
+
+    data.post_process.quality.screen_transport.ssr_strength = 0;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    try std.testing.expect(f.renderer.screen.?.ssr_history[1] == null);
+}
+
+test "SSR temporal history key invalidates when camera identity changes" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 2.5, 5.0 }, 1.0);
+    data.camera_key = 101;
+    data.post_process.bloom.enabled = false;
+    data.post_process.quality.screen_transport = .{ .ssr_strength = 0.5, .ssgi_strength = 0.5 };
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    if (f.renderer.screen == null) return error.SkipZigTest;
+    try std.testing.expect(f.renderer.screen.?.history_valid);
+    try std.testing.expect(f.renderer.screen.?.ssr_history[1] != null);
+    const first_key = f.renderer.screen.?.history_key;
+
+    data.camera_key = 202;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    try std.testing.expectEqual(@as(usize, 1), f.renderer.view_renderers.items.len);
+    const second_view = f.renderer.view_renderers.items[0];
+    try std.testing.expectEqual(@as(u64, 202), second_view.frame_data.camera_key);
+    try std.testing.expect(second_view.screen.?.history_valid);
+    try std.testing.expect(second_view.screen.?.history_key != first_key);
+    try std.testing.expectEqual(first_key, f.renderer.screen.?.history_key);
+}
+
+const TimingCollector = struct {
+    frames: u32 = 0,
+    forward_ns: u64 = 0,
+    shadow_seen: bool = false,
+    last_frame_ns: u64 = 0,
+
+    fn begin(_: *anyopaque) void {}
+    fn record(ctx: *anyopaque, name: []const u8, _: gpu_3d.pbr_renderer.TimingCategory, ns: u64) void {
+        const self: *TimingCollector = @ptrCast(@alignCast(ctx));
+        if (std.mem.eql(u8, name, "Forward+")) self.forward_ns += ns;
+        if (std.mem.eql(u8, name, "Shadow")) self.shadow_seen = true;
+    }
+    fn end(ctx: *anyopaque, frame_ns: u64) void {
+        const self: *TimingCollector = @ptrCast(@alignCast(ctx));
+        self.frames += 1;
+        self.last_frame_ns = frame_ns;
+    }
+};
+
+test "gpu pass timings arrive asynchronously through the sink" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    if (!f.g.capabilities().features.timestamp_query) return error.SkipZigTest;
+    var collector: TimingCollector = .{};
+    f.renderer.setTimingSink(.{ .ctx = &collector, .begin_frame = TimingCollector.begin, .record = TimingCollector.record, .end_frame = TimingCollector.end });
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    var data = sceneFrame(.{ 0, 2.5, 5.0 }, 1.0);
+    data.directional_lights = &sun;
+    data.directional_lights = &.{.{ .direction = .{ -0.3, -1.0, -0.2 }, .color = .{ 1, 1, 1 }, .illuminance_lux = 10_000, .shadows_enabled = true, .shadow_depth_bias = 0.005, .shadow_normal_bias = 0.05, .cascade_count = 4 }};
+    data.dt = 1.0 / 60.0;
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    for (0..8) |_| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 } }, .{ 1, 1, 1, 1 });
+        std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    }
+    std.debug.print("\n[pbr] gpu timing: frames={d} forward+={d}ns shadow={}\n", .{ collector.frames, collector.forward_ns, collector.shadow_seen });
+    try std.testing.expect(collector.frames >= 3);
+    try std.testing.expect(collector.forward_ns > 0);
+    try std.testing.expect(collector.shadow_seen);
+    try std.testing.expect(collector.last_frame_ns >= 16_666_666 and collector.last_frame_ns <= 16_666_667);
+}
+
+test "shadow draw reservation follows the passes that really run" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    const count = 600;
+
+    // Sun shadows only: four cascades, no local tiles, no depth prepass, no masked materials.
+    var data = sceneFrame(.{ 0, 4, 12.0 }, 1.0);
+    data.directional_lights = &.{.{ .direction = .{ -0.3, -1.0, -0.2 }, .color = .{ 1, 1, 1 }, .illuminance_lux = 10_000, .shadows_enabled = true, .shadow_depth_bias = 0.005, .shadow_normal_bias = 0.05, .cascade_count = 4 }};
+    data.post_process.bloom.enabled = false;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    for (0..count) |i| {
+        const x: f32 = @as(f32, @floatFromInt(i % 30)) - 15.0;
+        const z: f32 = @as(f32, @floatFromInt(i / 30)) - 10.0;
+        const model = math3d.Mat4.translation(x, 0, z);
+        const mvp = math3d.Mat4.mul(math3d.Mat4{ .m = data.view_proj }, model);
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, mvp.m, .{ .base_color = .{ 0.7, 0.7, 0.7, 1 } }, .{ 1, 1, 1, 1 });
+    }
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+
+    // The old reservation was (draws + 1) * (4 + 16 tiles + 2) slots of one uniform-offset step each.
+    const slot: u64 = @max(f.g.capabilities().limits.min_uniform_buffer_offset_alignment, 64);
+    const old_reservation: u64 = (count + 1) * 22 * slot;
+    const shadow_capacity = f.renderer.shadow_vs.capacity;
+    const mask_capacity = f.renderer.mask_params.capacity;
+    std.debug.print("\n[pbr] shadow reservation {d} B (old {d} B), mask {d} B\n", .{ shadow_capacity, old_reservation, mask_capacity });
+    try std.testing.expect(shadow_capacity >= count * 4 * slot); // four cascades must fit
+    try std.testing.expect(shadow_capacity < old_reservation / 3 * 2); // power-of-two growth rounds up
+    try std.testing.expect(mask_capacity <= 64 * 1024); // nothing is alpha masked
+
+    // Every kind of depth-only pass at once must still fit: cascades, a shadowed spot light, prepass, masked draws.
+    var busy = data;
+    busy.post_process.ssao.enabled = true;
+    busy.spot_lights = &.{.{ .position = .{ 0, 6, 0 }, .direction = .{ 0, -1, 0 }, .color = .{ 1, 1, 1 }, .intensity_lumens = 2000, .range = 20, .inner_angle_rad = 0.3, .outer_angle_rad = 0.6, .shadows_enabled = true }};
+    try backend.beginPbrFrame(backend.ctx, &busy);
+    for (0..40) |i| {
+        const model = math3d.Mat4.translation(@as(f32, @floatFromInt(i)) - 20.0, 0, 0);
+        const mvp = math3d.Mat4.mul(math3d.Mat4{ .m = busy.view_proj }, model);
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, mvp.m, .{ .base_color = .{ 0.7, 0.7, 0.7, 1 }, .alpha_mode = .mask, .alpha_cutoff = 0.5 }, .{ 1, 1, 1, 1 });
+    }
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm)); // would fail with ShadowDrawBudgetExceeded
+}
+
+test "volumetric history ignores distant casters and resets for casters that shadow the fog" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+
+    var data = sceneFrame(.{ 0, 2, 8.0 }, 1.0);
+    data.directional_lights = &.{.{ .direction = .{ -0.3, -1.0, -0.2 }, .color = .{ 1, 1, 1 }, .illuminance_lux = 10_000, .shadows_enabled = true, .shadow_depth_bias = 0.005, .shadow_normal_bias = 0.05, .cascade_count = 4 }};
+    data.post_process.bloom.enabled = false;
+    data.fog.enabled = true;
+    data.fog.density = 0.05;
+    data.fog.volumetric.enabled = true;
+    data.fog.volumetric.temporal = true;
+    data.fog.volumetric.max_distance = 50;
+
+    const Frame = struct {
+        fn run(fx: *Fixture, d: *const pbr.ExtractedPbrFrame, m: gpu_3d.MeshHandle, near_x: f32, far_x: f32) !u64 {
+            const be = fx.renderer.vtable();
+            try be.beginPbrFrame(be.ctx, d);
+            for ([_]f32{ near_x, far_x }, 0..) |x, i| {
+                const model = math3d.Mat4.translation(x, 0, if (i == 0) 0 else -2000);
+                const mvp = math3d.Mat4.mul(math3d.Mat4{ .m = d.view_proj }, model);
+                try be.submitLitMesh(be.ctx, @bitCast(m), @bitCast(m), model.m, mvp.m, .{ .base_color = .{ 0.7, 0.7, 0.7, 1 } }, .{ 1, 1, 1, 1 });
+            }
+            std.testing.allocator.free(try fx.renderFrame(64, 64, .rgba8_unorm));
+            return fx.renderer.vol_light_key;
+        }
+    };
+    _ = backend;
+    const settled = try Frame.run(f, &data, mesh, 0, 5000);
+    try std.testing.expectEqual(settled, try Frame.run(f, &data, mesh, 0, 5000)); // static scene keeps its history
+    try std.testing.expectEqual(settled, try Frame.run(f, &data, mesh, 0, 7000)); // far caster moved: history survives
+    try std.testing.expect(settled != try Frame.run(f, &data, mesh, 2, 7000)); // near caster moved: history resets
+}
+
+test "a failing gpu gi dispatch drops the step and falls back without failing the frame" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    const backend = f.renderer.vtable();
+
+    // One triangle BVH is enough to drive the compute pass.
+    const nodes = [_]pbr.GpuGiNode{.{ .aabb_min = .{ -1, 0, -1 }, .left_or_first = 0, .aabb_max = .{ 1, 0.1, 1 }, .prim_count = 1 }};
+    const tris = [_]pbr.GpuGiTriangle{.{ .v0 = .{ -1, 0, -1 }, .material = 0, .v1 = .{ 1, 0, -1 }, .mask = 0xffff_ffff, .v2 = .{ 0, 0, 1 } }};
+    const mats = [_]pbr.GpuGiMaterial{.{ .albedo_metal = .{ 0.8, 0.2, 0.2, 0 }, .emissive_rough = .{ 0, 0, 0, 0.8 } }};
+    var data = sceneFrame(.{ 0, 2, 6.0 }, 1.0);
+    data.directional_lights = &sun;
+    data.post_process.bloom.enabled = false;
+    data.dynamic_gi.origin_enabled = .{ -4, 0, -4, 1 };
+    data.dynamic_gi.spacing = .{ 2, 2, 2, 0 };
+    data.gpu_gi = .{ .enabled = true, .geometry_revision = 1, .grid_epoch = 1, .nodes = &nodes, .triangles = &tris, .materials = &mats };
+
+    for (0..2) |_| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    }
+    try std.testing.expect(f.renderer.gi.valid);
+    try std.testing.expect(!f.renderer.gi.failed);
+
+    // Break the compute inputs: the bind group for the destroyed snapshot buffer can no longer be created.
+    f.renderer.groups.?.clear();
+    f.g.destroyBuffer(f.renderer.gi.snapshot.?);
+    try backend.beginPbrFrame(backend.ctx, &data);
+    const pixels = try f.renderFrame(64, 64, .rgba8_unorm); // must still render
+    defer std.testing.allocator.free(pixels);
+    try std.testing.expect(f.renderer.gi.failed);
+    try std.testing.expect(!f.renderer.gi.valid);
+    try std.testing.expect(luma(px(pixels, 64, 32, 8)) > 5);
+
+    // It stays on the fallback instead of retrying a broken pass every frame.
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    try std.testing.expect(f.renderer.gi.failed);
+}
+
+test "bind group cache reaches a steady state: no groups are created after the first frames" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 3.5, 5.0 }, 1.0);
+    data.directional_lights = &sun;
+    data.post_process.ssao.enabled = true;
+    data.post_process.bloom.enabled = true;
+    const model = math3d.Mat4.identity();
+    for (0..6) |_| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 } }, .{ 1, 1, 1, 1 });
+        std.testing.allocator.free(try f.renderFrame(96, 96, .rgba8_unorm));
+    }
+    const s = f.renderer.bindGroupStats();
+    std.debug.print("\n[pbr] bind groups: entries={d} peak={d} hits/frame={d} created/frame={d} evicted={d}\n", .{ s.entries, s.peak_entries, s.hits_last_frame, s.created_last_frame, s.evicted_total });
+    try std.testing.expect(s.entries > 0 and s.entries < 64);
+    try std.testing.expectEqual(@as(u32, 0), s.created_last_frame); // steady state: only cache hits
+    try std.testing.expect(s.hits_last_frame > 0);
+    try std.testing.expectEqual(@as(u64, 0), s.over_budget_frames);
+}
+
+test "custom material: 128-byte uniform buffer renders expected color and caches pipeline across updates" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 2.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 0.5, 3.2 }, 1.0);
+    data.directional_lights = &sun;
+    const model = math3d.Mat4.identity();
+
+    const fs_128 =
+        \\struct BigUniforms {
+        \\    pad0: vec4<f32>,
+        \\    pad1: vec4<f32>,
+        \\    pad2: vec4<f32>,
+        \\    pad3: vec4<f32>,
+        \\    pad4: vec4<f32>,
+        \\    pad5: vec4<f32>,
+        \\    pad6: vec4<f32>,
+        \\    tail_color: vec4<f32>,
+        \\}
+        \\struct FragOut {
+        \\    @location(0) color: vec4<f32>,
+        \\    @location(1) motion: vec4<f32>,
+        \\}
+        \\@group(0) @binding(3) var<uniform> custom: BigUniforms;
+        \\@fragment
+        \\fn main(@location(0) v_world_pos: vec3<f32>) -> FragOut {
+        \\    return FragOut(custom.tail_color, vec4<f32>(0.0));
+        \\}
+    ;
+
+    var u_green: [32]f32 = @splat(0.0);
+    u_green[28] = 0.05;
+    u_green[29] = 0.95;
+    u_green[30] = 0.05;
+    u_green[31] = 1.0;
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x1234, 0xABCD, .{}, std.mem.sliceAsBytes(&u_green), null, fs_128);
+    try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+    const p1 = try f.renderFrame(64, 64, .rgba8_unorm);
+    defer std.testing.allocator.free(p1);
+    const c1 = px(p1, 64, 32, 32);
+    try std.testing.expect(c1[1] > c1[0] + 40 and c1[1] > c1[2] + 40);
+    try std.testing.expectEqual(@as(usize, 1), f.renderer.custom_pipelines.count());
+
+    var u_red: [32]f32 = @splat(0.0);
+    u_red[28] = 0.95;
+    u_red[29] = 0.05;
+    u_red[30] = 0.05;
+    u_red[31] = 1.0;
+    for (0..5) |_| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x1234, 0xABCD, .{}, std.mem.sliceAsBytes(&u_red), null, fs_128);
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+        const p2 = try f.renderFrame(64, 64, .rgba8_unorm);
+        defer std.testing.allocator.free(p2);
+        const c2 = px(p2, 64, 32, 32);
+        try std.testing.expect(c2[0] > c2[1] + 40 and c2[0] > c2[2] + 40);
+    }
+    try std.testing.expectEqual(@as(usize, 1), f.renderer.custom_pipelines.count());
+}
+
+test "custom material: mixed 512-byte and 32-byte uniforms and resize with prepass copies succeed" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.5);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 0.5, 4.5 }, 1.0);
+    data.directional_lights = &sun;
+
+    const fs_32 =
+        \\struct SmallU { color: vec4<f32>, pad: vec4<f32>, }
+        \\struct FragOut { @location(0) color: vec4<f32>, @location(1) motion: vec4<f32>, }
+        \\@group(0) @binding(3) var<uniform> custom: SmallU;
+        \\@fragment
+        \\fn main(@location(0) v_world_pos: vec3<f32>) -> FragOut {
+        \\    return FragOut(custom.color, vec4<f32>(0.0));
+        \\}
+    ;
+    const fs_512 =
+        \\struct LargeU { pad: array<vec4<f32>, 31>, tail_color: vec4<f32>, }
+        \\struct FragOut { @location(0) color: vec4<f32>, @location(1) motion: vec4<f32>, }
+        \\@group(0) @binding(3) var<uniform> custom: LargeU;
+        \\@fragment
+        \\fn main(@location(0) v_world_pos: vec3<f32>) -> FragOut {
+        \\    return FragOut(custom.tail_color, vec4<f32>(0.0));
+        \\}
+    ;
+
+    var u_512: [128]f32 = @splat(0.0);
+    u_512[124] = 0.05;
+    u_512[125] = 0.05;
+    u_512[126] = 0.95;
+    u_512[127] = 1.0;
+    const u_32 = [8]f32{ 0.95, 0.95, 0.05, 1.0, 0, 0, 0, 0 };
+
+    const m_left = math3d.Mat4.translation(-1.2, 0.0, 0.0);
+    const m_right = math3d.Mat4.translation(1.2, 0.0, 0.0);
+    const refr_state: render_3d.materials.MaterialPipelineState = .{
+        .phase = .transparent,
+        .blend = .alpha,
+        .needs_scene_color = true,
+        .needs_scene_depth = true,
+    };
+
+    // Frame 1 at 64x64, Frame 2 resized to 96x96 (tests P0-01 mixed sizes + P0-03 resize safety).
+    for ([2]u32{ 64, 96 }) |sz| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x512, 1, .{}, std.mem.sliceAsBytes(&u_512), null, fs_512);
+        try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), m_left.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+        backend.setCustomMaterial.?(backend.ctx, .{ .index = 2, .generation = 1 }, 0x032, 1, refr_state, std.mem.sliceAsBytes(&u_32), null, fs_32);
+        try backend.submitLitMesh(backend.ctx, 2, @bitCast(mesh), m_right.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+        const pixels = try f.renderFrame(sz, sz, .rgba8_unorm);
+        std.testing.allocator.free(pixels);
+    }
+}
+
+test "custom material: hot-reload invalid shader rolls back to last valid pipeline and retires replaced pipelines" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 2.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 0.5, 3.2 }, 1.0);
+    data.directional_lights = &sun;
+    const model = math3d.Mat4.identity();
+
+    const fs_green =
+        \\struct FragOut { @location(0) color: vec4<f32>, @location(1) motion: vec4<f32>, }
+        \\@fragment
+        \\fn main(@location(0) v_world_pos: vec3<f32>) -> FragOut {
+        \\    return FragOut(vec4<f32>(0.05, 0.95, 0.05, 1.0), vec4<f32>(0.0));
+        \\}
+    ;
+    const fs_blue =
+        \\struct FragOut { @location(0) color: vec4<f32>, @location(1) motion: vec4<f32>, }
+        \\@fragment
+        \\fn main(@location(0) v_world_pos: vec3<f32>) -> FragOut {
+        \\    return FragOut(vec4<f32>(0.05, 0.05, 0.95, 1.0), vec4<f32>(0.0));
+        \\}
+    ;
+
+    // 1. Valid green shader -> renders green.
+    try backend.beginPbrFrame(backend.ctx, &data);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x9999, 1, .{}, null, null, fs_green);
+    try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+    const p1 = try f.renderFrame(64, 64, .rgba8_unorm);
+    defer std.testing.allocator.free(p1);
+    const c1 = px(p1, 64, 32, 32);
+    try std.testing.expect(c1[1] > c1[0] + 40 and c1[1] > c1[2] + 40);
+
+    // 2. Hot-reload to invalid WGSL -> MUST roll back to last valid green pipeline (NOT magenta!).
+    try backend.beginPbrFrame(backend.ctx, &data);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x9999, 2, .{}, null, null, "this is invalid wgsl syntax");
+    try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+    const p2 = try f.renderFrame(64, 64, .rgba8_unorm);
+    defer std.testing.allocator.free(p2);
+    const c2 = px(p2, 64, 32, 32);
+    try std.testing.expect(c2[1] > c2[0] + 40 and c2[1] > c2[2] + 40);
+
+    // 3. Hot-reload to valid blue shader -> renders blue and retires old green pipeline.
+    try backend.beginPbrFrame(backend.ctx, &data);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x9999, 3, .{}, null, null, fs_blue);
+    try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+    const p3 = try f.renderFrame(64, 64, .rgba8_unorm);
+    defer std.testing.allocator.free(p3);
+    const c3 = px(p3, 64, 32, 32);
+    try std.testing.expect(c3[2] > c3[0] + 40 and c3[2] > c3[1] + 40);
+    try std.testing.expectEqual(@as(usize, 1), f.renderer.retired_custom_pipelines.items.len);
+
+    // 4. Next frame collects retired pipeline cleanly.
+    try backend.beginPbrFrame(backend.ctx, &data);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x9999, 3, .{}, null, null, fs_blue);
+    try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    try std.testing.expectEqual(@as(usize, 0), f.renderer.retired_custom_pipelines.items.len);
+}

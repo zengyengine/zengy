@@ -1,0 +1,957 @@
+//! Core Application Lifecycle Coordinator (`core/app`).
+//!
+//! `App` owns the root engine subsystems: `World`, `Scheduler`, `CommandBuffer`,
+//! `EventBus`, `ResourceRegistry`, `ServiceRegistry`, `ModuleRegistry`, `TypeRegistry`,
+//! `Diagnostics`, and the optional C ABI `PluginHost`.
+//!
+//! Lifecycle states:
+//! `created -> configured -> initialized -> running -> stopping -> stopped`
+//!
+//! Responsibilities:
+//! - Resolves and builds registered modules in topological order.
+//! - Rolls back already-initialized modules in reverse order if startup fails.
+//! - Drives the headless simulation loop (`run`, `tick`) or delegates stepping to an external loop.
+//! - Tears down modules and native plugins deterministically in reverse order on `shutdown()`.
+
+const std = @import("std");
+const world_mod = @import("world.zig");
+const scheduler_mod = @import("scheduler.zig");
+const commands_mod = @import("commands.zig");
+const events_mod = @import("events.zig");
+const observers_mod = @import("observers.zig");
+const resources_mod = @import("resources.zig");
+const service_mod = @import("service_registry.zig");
+const module_mod = @import("module_registry.zig");
+const reflection_mod = @import("reflection.zig");
+const diagnostics_mod = @import("diagnostics.zig");
+const time_mod = @import("time.zig");
+const abi_mod = @import("abi.zig");
+
+/// Explicit lifecycle state machine for an `App` instance.
+pub const AppState = enum {
+    created,
+    configured,
+    initializing,
+    initialized,
+    running,
+    stopping,
+    stopped,
+};
+
+/// Configuration parameters for `App.init`.
+pub const AppConfig = struct {
+    /// Fixed timestep duration in seconds for the `.fixed_update` stage.
+    fixed_dt: f64 = 1.0 / 60.0,
+    /// Maximum number of fixed-update steps executed per frame to prevent spiral-of-death.
+    max_fixed_steps: u32 = 8,
+    /// Optional frame limit for headless runs and deterministic tests (`null` = run until `quit()`).
+    max_frames: ?u64 = null,
+    /// Maximum number of queued events before applying `event_overflow_policy`.
+    event_queue_capacity: usize = 1024,
+    /// Strategy used when `EventBus` reaches `event_queue_capacity`.
+    event_overflow_policy: events_mod.OverflowPolicy = .drop_newest,
+    /// Maximum number of log records retained in the `Diagnostics` ring buffer.
+    log_capacity: usize = 256,
+    /// Minimum wall-clock duration of a `runRealtime` frame in nanoseconds. The loop sleeps for the
+    /// remainder so it does not spin a CPU core; `0` disables pacing (e.g. when vsync paces frames).
+    min_frame_ns: u64 = 0,
+    /// Opt-in parallel scheduler execution for `.worker`/`.any` systems.
+    enable_parallel: bool = false,
+    /// Optional worker limit when `enable_parallel` is true (`null` uses default CPU-scaled limit).
+    parallel_threads: ?usize = null,
+    /// Maximum inline event-buffer storage used by one parallel system batch before it falls back
+    /// to serial execution. Dynamically allocated event payload bytes are excluded from this budget.
+    parallel_event_buffer_budget_bytes: usize = scheduler_mod.Scheduler.default_parallel_event_buffer_budget_bytes,
+};
+
+const PluginCleanup = struct {
+    owner_id: u64,
+    context: *anyopaque,
+    callback: *const fn (*anyopaque, u64) void,
+
+    fn run(self: PluginCleanup) void {
+        self.callback(self.context, self.owner_id);
+    }
+};
+
+const PluginRegistration = struct {
+    id: []const u8,
+    remove_config: *const fn (*App) void,
+};
+
+const OwnedSystemDescriptor = struct {
+    allocator: std.mem.Allocator,
+    descriptor: scheduler_mod.SystemDescriptor,
+
+    fn clone(allocator: std.mem.Allocator, source: scheduler_mod.SystemDescriptor) !OwnedSystemDescriptor {
+        const name = try allocator.dupe(u8, source.name);
+        errdefer allocator.free(name);
+        const sets = try cloneStringList(allocator, source.sets);
+        errdefer freeStringList(allocator, sets);
+        const after_sets = try cloneStringList(allocator, source.after_sets);
+        errdefer freeStringList(allocator, after_sets);
+        const before_sets = try cloneStringList(allocator, source.before_sets);
+        errdefer freeStringList(allocator, before_sets);
+        const reads = try cloneStringList(allocator, source.reads);
+        errdefer freeStringList(allocator, reads);
+        const writes = try cloneStringList(allocator, source.writes);
+        errdefer freeStringList(allocator, writes);
+        const before = try cloneStringList(allocator, source.before);
+        errdefer freeStringList(allocator, before);
+        const after = try cloneStringList(allocator, source.after);
+        var descriptor = source;
+        descriptor.name = name;
+        descriptor.sets = sets;
+        descriptor.after_sets = after_sets;
+        descriptor.before_sets = before_sets;
+        descriptor.reads = reads;
+        descriptor.writes = writes;
+        descriptor.before = before;
+        descriptor.after = after;
+        return .{ .allocator = allocator, .descriptor = descriptor };
+    }
+
+    fn deinit(self: *OwnedSystemDescriptor) void {
+        self.allocator.free(self.descriptor.name);
+        freeStringList(self.allocator, self.descriptor.sets);
+        freeStringList(self.allocator, self.descriptor.after_sets);
+        freeStringList(self.allocator, self.descriptor.before_sets);
+        freeStringList(self.allocator, self.descriptor.reads);
+        freeStringList(self.allocator, self.descriptor.writes);
+        freeStringList(self.allocator, self.descriptor.before);
+        freeStringList(self.allocator, self.descriptor.after);
+    }
+};
+
+const SystemOverrideOperation = union(enum) {
+    disable,
+    remove,
+    callback: scheduler_mod.SystemFn,
+    descriptor: OwnedSystemDescriptor,
+};
+
+const PendingSystemOverride = struct {
+    name: []u8,
+    owner_id: u64,
+    operation: SystemOverrideOperation,
+};
+
+const PluginHookPhase = enum { none, build, rollback, start, stop, cleanup };
+
+fn deinitSystemOverrideOperation(operation: SystemOverrideOperation) void {
+    switch (operation) {
+        .disable, .remove, .callback => {},
+        .descriptor => |descriptor| {
+            var owned = descriptor;
+            owned.deinit();
+        },
+    }
+}
+
+fn deinitPendingSystemOverride(allocator: std.mem.Allocator, pending: PendingSystemOverride) void {
+    allocator.free(pending.name);
+    deinitSystemOverrideOperation(pending.operation);
+}
+
+fn cloneStringList(allocator: std.mem.Allocator, source: []const []const u8) ![]const []const u8 {
+    if (source.len == 0) return &.{};
+    const copy = try allocator.alloc([]const u8, source.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (copy[0..initialized]) |item| allocator.free(item);
+        allocator.free(copy);
+    }
+    for (source, 0..) |item, i| {
+        copy[i] = try allocator.dupe(u8, item);
+        initialized += 1;
+    }
+    return copy;
+}
+
+fn freeStringList(allocator: std.mem.Allocator, items: []const []const u8) void {
+    if (items.len == 0) return;
+    for (items) |item| allocator.free(item);
+    allocator.free(items);
+}
+
+/// Root application container composing all core subsystems.
+pub const App = struct {
+    allocator: std.mem.Allocator,
+    config: AppConfig,
+    state: AppState,
+    world: world_mod.World,
+    scheduler: scheduler_mod.Scheduler,
+    commands: commands_mod.CommandBuffer,
+    events: events_mod.EventBus,
+    observers: observers_mod.ObserverRegistry,
+    resources: resources_mod.ResourceRegistry,
+    services: service_mod.ServiceRegistry,
+    modules: module_mod.ModuleRegistry,
+    types: reflection_mod.TypeRegistry,
+    diagnostics: diagnostics_mod.Diagnostics,
+    plugin_host: ?*abi_mod.PluginHost,
+    active_plugin_owner_id: u64 = 0,
+    active_plugin_hook_phase: PluginHookPhase = .none,
+    plugin_cleanups: std.ArrayList(PluginCleanup) = .empty,
+    pending_system_overrides: std.ArrayList(PendingSystemOverride) = .empty,
+    plugin_registrations: std.ArrayList(PluginRegistration) = .empty,
+    plugin_registration_depth: u32 = 0,
+    system_registration_closed: bool = false,
+    parallel_io: ?*std.Io.Threaded = null,
+    should_quit: bool,
+
+    /// Initializes a new headless `App` without allocating any optional UI, GPU, or VM resources.
+    pub fn init(allocator: std.mem.Allocator, config: AppConfig) App {
+        var sched = scheduler_mod.Scheduler.init(allocator);
+        sched.fixed_dt = config.fixed_dt;
+        sched.max_fixed_steps = config.max_fixed_steps;
+        sched.parallel_event_buffer_budget_bytes = config.parallel_event_buffer_budget_bytes;
+
+        return .{
+            .allocator = allocator,
+            .config = config,
+            .state = .created,
+            .world = world_mod.World.init(allocator, .{ .index = 0, .generation = 1 }),
+            .scheduler = sched,
+            .commands = commands_mod.CommandBuffer.init(allocator),
+            .events = events_mod.EventBus.init(allocator, config.event_queue_capacity, config.event_overflow_policy),
+            .observers = observers_mod.ObserverRegistry.init(allocator),
+            .resources = resources_mod.ResourceRegistry.init(allocator),
+            .services = service_mod.ServiceRegistry.init(allocator),
+            .modules = module_mod.ModuleRegistry.init(allocator),
+            .types = reflection_mod.TypeRegistry.init(allocator),
+            .diagnostics = diagnostics_mod.Diagnostics.init(allocator, config.log_capacity),
+            .plugin_host = null,
+            .should_quit = false,
+        };
+    }
+
+    /// Shuts down the application if still active and releases all owned subsystems.
+    pub fn deinit(self: *App) void {
+        if (self.state == .initialized or self.state == .running) {
+            self.shutdownInternal(true);
+        }
+        self.world.destroyEntities();
+        // Unload external C ABI plugins if shutdown() was not called (e.g. failed startup).
+        self.deinitPluginHost();
+        self.modules.deinit();
+        self.plugin_cleanups.deinit(self.allocator);
+        self.clearPendingSystemOverrides();
+        self.pending_system_overrides.deinit(self.allocator);
+        self.plugin_registrations.deinit(self.allocator);
+        self.services.deinit();
+        self.types.deinit();
+        self.observers.deinit();
+        self.resources.deinit();
+        self.events.deinit();
+        self.commands.deinit();
+        self.scheduler.deinit();
+        if (self.parallel_io) |pio| {
+            pio.deinit();
+            self.allocator.destroy(pio);
+            self.parallel_io = null;
+        }
+        self.world.deinit();
+        self.diagnostics.deinit();
+    }
+
+    /// Lazily creates the C ABI `PluginHost` only when dynamic native plugins are used.
+    pub fn ensurePluginHost(self: *App) !*abi_mod.PluginHost {
+        if (self.plugin_host) |host| return host;
+        const host = try abi_mod.PluginHost.init(
+            self.allocator,
+            &self.world,
+            &self.diagnostics,
+            &self.services,
+            &self.events,
+            &self.types,
+        );
+        self.plugin_host = host;
+        return host;
+    }
+
+    fn deinitPluginHost(self: *App) void {
+        if (self.plugin_host) |host| {
+            host.deinit();
+            self.plugin_host = null;
+        }
+    }
+
+    fn deinitPluginHostBeforeModuleRollback(raw_app: *anyopaque) void {
+        const app: *App = @ptrCast(@alignCast(raw_app));
+        // ModuleRegistry invokes this while every module service is still active, before its
+        // failing module's rollback hook or any already-built module's stop hook.
+        app.world.destroyEntities();
+        app.deinitPluginHost();
+    }
+
+    fn clearPendingSystemOverrides(self: *App) void {
+        for (self.pending_system_overrides.items) |pending| deinitPendingSystemOverride(self.allocator, pending);
+        self.pending_system_overrides.deinit(self.allocator);
+        self.pending_system_overrides = .empty;
+    }
+
+    /// Registers an optional `Module` to participate in topological resolution.
+    pub fn registerModule(self: *App, module: module_mod.Module) !void {
+        if (self.modules.registration_closed) return error.PluginCompositionClosed;
+        if (self.state != .created and self.state != .configured) return error.InvalidAppState;
+        try self.modules.register(module);
+        self.state = .configured;
+    }
+
+    /// Registers a statically known Zig plugin through the module lifecycle adapter.
+    /// Plugins declare a stable `id` and `build(app) !void`; configurable plugins may
+    /// also declare `Config` and accept it as the second `build` argument.
+    pub fn addPlugin(self: *App, comptime Plugin: type) !void {
+        if (@hasDecl(Plugin, "Config")) {
+            try self.addPluginWithConfig(Plugin, Plugin.Config{});
+        } else {
+            try self.addPluginWithConfig(Plugin, {});
+        }
+    }
+
+    /// Registers a plugin with its typed configuration. Config values are copied by value;
+    /// any slices, pointers, or handles inside them remain borrowed and must outlive the plugin.
+    /// Re-registering the same ID with an equivalent configuration is idempotent.
+    pub fn addPluginWithConfig(
+        self: *App,
+        comptime Plugin: type,
+        config: if (@hasDecl(Plugin, "Config")) Plugin.Config else void,
+    ) !void {
+        const outermost_registration = self.plugin_registration_depth == 0;
+        const registration_checkpoint = self.plugin_registrations.items.len;
+        self.plugin_registration_depth += 1;
+        defer self.plugin_registration_depth -= 1;
+        errdefer if (outermost_registration) self.rollbackPluginRegistrations(registration_checkpoint);
+
+        if (!@hasDecl(Plugin, "id")) @compileError("Zig plugins must declare pub const id");
+        if (!@hasDecl(Plugin, "build")) @compileError("Zig plugins must declare pub fn build");
+        if (@hasDecl(Plugin, "Config")) {
+            if (!@hasDecl(Plugin.Config, "eql")) @compileError("plugin Config must declare pub fn eql(a: Config, b: Config) bool");
+        } else if (@TypeOf(config) != void) {
+            @compileError("plugin without Config must use addPlugin or pass void");
+        }
+
+        const plugin_id = Plugin.id;
+        if (plugin_id.len == 0) @compileError("plugin id must not be empty");
+        const ConfigRecord = PluginConfig(Plugin);
+        const IdentityRecord = PluginIdentity(Plugin);
+        if (self.modules.getState(plugin_id) != null) {
+            const existing = self.resources.get(ConfigRecord) orelse return error.DuplicateModule;
+            if (comptime @hasDecl(Plugin, "Config")) {
+                if (Plugin.Config.eql(existing.value, config)) return;
+            } else {
+                return;
+            }
+            return error.PluginConfigurationConflict;
+        }
+        if (self.modules.registration_closed) return error.PluginCompositionClosed;
+        if (self.state != .created and self.state != .configured) return error.InvalidAppState;
+        try self.resources.insert(ConfigRecord, .{ .value = config });
+        errdefer _ = self.resources.remove(ConfigRecord);
+        try self.resources.insert(IdentityRecord, .{});
+        errdefer _ = self.resources.remove(IdentityRecord);
+        errdefer {
+            _ = self.modules.unregisterDiscovered(plugin_id);
+            _ = self.resources.remove(ConfigRecord);
+            _ = self.resources.remove(IdentityRecord);
+        }
+        try self.registerModule(PluginModule(Plugin).module());
+        try self.plugin_registrations.append(self.allocator, .{
+            .id = plugin_id,
+            .remove_config = removePluginConfig(Plugin),
+        });
+        if (@hasDecl(Plugin, "dependencies")) {
+            inline for (Plugin.dependencies) |Dependency| try self.ensurePlugin(Dependency);
+        }
+        if (outermost_registration) self.plugin_registrations.items.len = registration_checkpoint;
+    }
+
+    fn removePluginConfig(comptime Plugin: type) *const fn (*App) void {
+        const ConfigRecord = PluginConfig(Plugin);
+        const IdentityRecord = PluginIdentity(Plugin);
+        const Callback = struct {
+            fn remove(app: *App) void {
+                _ = app.resources.remove(ConfigRecord);
+                _ = app.resources.remove(IdentityRecord);
+            }
+        };
+        return Callback.remove;
+    }
+
+    fn rollbackPluginRegistrations(self: *App, checkpoint: usize) void {
+        while (self.plugin_registrations.items.len > checkpoint) {
+            const registration = self.plugin_registrations.pop().?;
+            _ = self.modules.unregisterDiscovered(registration.id);
+            registration.remove_config(self);
+        }
+    }
+
+    /// Ensures a typed plugin dependency is registered, preserving any configuration
+    /// already selected by the application or another framework.
+    pub fn ensurePlugin(self: *App, comptime Plugin: type) !void {
+        if (!@hasDecl(Plugin, "id")) @compileError("Zig plugins must declare pub const id");
+        if (self.modules.getState(Plugin.id) != null) {
+            if (!self.resources.contains(PluginIdentity(Plugin))) return error.PluginIdentityConflict;
+            return;
+        }
+        try self.addPlugin(Plugin);
+    }
+
+    /// Returns whether a plugin with the type's stable ID has been registered.
+    pub fn hasPlugin(self: *const App, comptime Plugin: type) bool {
+        if (!@hasDecl(Plugin, "id")) @compileError("Zig plugins must declare pub const id");
+        return self.modules.getState(Plugin.id) != null and self.resources.contains(PluginIdentity(Plugin));
+    }
+
+    /// Returns whether the exact plugin type has completed its start hook, if it has one.
+    pub fn isPluginActive(self: *const App, comptime Plugin: type) bool {
+        if (!self.hasPlugin(Plugin)) return false;
+        return self.modules.getState(Plugin.id) == .started;
+    }
+
+    /// Returns the lifecycle state of a registered plugin by its stable ID.
+    pub fn pluginState(self: *const App, id: []const u8) ?module_mod.ModuleLifecycleState {
+        return self.modules.getState(id);
+    }
+
+    fn PluginConfig(comptime Plugin: type) type {
+        return struct { value: if (@hasDecl(Plugin, "Config")) Plugin.Config else void };
+    }
+
+    fn PluginIdentity(comptime Plugin: type) type {
+        return struct { plugin_type: ?*Plugin = null };
+    }
+
+    fn PluginModule(comptime Plugin: type) type {
+        return struct {
+            const adapter = @This();
+            const plugin_id = Plugin.id;
+            const plugin_capability = "zengy.plugin/" ++ Plugin.id;
+            const provided_capabilities = [_][]const u8{plugin_capability};
+            const required_capabilities = pluginRequiredCapabilities(Plugin);
+            const ConfigRecord = PluginConfig(Plugin);
+
+            fn appFrom(raw_app: *anyopaque) *App {
+                return @ptrCast(@alignCast(raw_app));
+            }
+
+            fn build(raw_app: *anyopaque) anyerror!void {
+                const app = appFrom(raw_app);
+                const config = app.resources.get(ConfigRecord).?.value;
+                const previous_owner = app.active_plugin_owner_id;
+                const previous_phase = app.active_plugin_hook_phase;
+                app.active_plugin_owner_id = pluginOwnerId(Plugin.id);
+                app.active_plugin_hook_phase = .build;
+                defer app.active_plugin_owner_id = previous_owner;
+                defer app.active_plugin_hook_phase = previous_phase;
+                if (comptime @hasDecl(Plugin, "Config")) {
+                    try Plugin.build(app, config);
+                } else {
+                    try Plugin.build(app);
+                }
+            }
+
+            fn rollback(raw_app: *anyopaque) void {
+                const app = appFrom(raw_app);
+                const previous_owner = app.active_plugin_owner_id;
+                const previous_phase = app.active_plugin_hook_phase;
+                app.active_plugin_owner_id = pluginOwnerId(Plugin.id);
+                app.active_plugin_hook_phase = .rollback;
+                defer app.active_plugin_owner_id = previous_owner;
+                defer app.active_plugin_hook_phase = previous_phase;
+                if (@hasDecl(Plugin, "rollback")) Plugin.rollback(app);
+                app.cleanupPluginOwnedRegistrations(app.active_plugin_owner_id);
+                _ = app.resources.remove(ConfigRecord);
+            }
+
+            fn start(raw_app: *anyopaque) anyerror!void {
+                const app = appFrom(raw_app);
+                const previous_owner = app.active_plugin_owner_id;
+                const previous_phase = app.active_plugin_hook_phase;
+                app.active_plugin_owner_id = pluginOwnerId(Plugin.id);
+                app.active_plugin_hook_phase = .start;
+                defer app.active_plugin_owner_id = previous_owner;
+                defer app.active_plugin_hook_phase = previous_phase;
+                if (@hasDecl(Plugin, "start")) try Plugin.start(app);
+            }
+
+            fn stop(raw_app: *anyopaque) void {
+                const app = appFrom(raw_app);
+                const previous_owner = app.active_plugin_owner_id;
+                const previous_phase = app.active_plugin_hook_phase;
+                app.active_plugin_owner_id = pluginOwnerId(Plugin.id);
+                app.active_plugin_hook_phase = .stop;
+                defer app.active_plugin_owner_id = previous_owner;
+                defer app.active_plugin_hook_phase = previous_phase;
+                if (@hasDecl(Plugin, "stop")) Plugin.stop(app);
+                app.cleanupPluginOwnedRegistrations(app.active_plugin_owner_id);
+                _ = app.resources.remove(ConfigRecord);
+            }
+
+            fn module() module_mod.Module {
+                return .{
+                    .descriptor = .{
+                        .id = plugin_id,
+                        .version = if (@hasDecl(Plugin, "version")) Plugin.version else "0.1.0",
+                        .provides_capabilities = &provided_capabilities,
+                        .required_capabilities = &required_capabilities,
+                    },
+                    .build = adapter.build,
+                    .rollback = adapter.rollback,
+                    .start = if (@hasDecl(Plugin, "start")) adapter.start else null,
+                    .stop = adapter.stop,
+                };
+            }
+        };
+    }
+
+    fn pluginRequiredCapabilities(comptime Plugin: type) [
+        (if (@hasDecl(Plugin, "dependencies")) Plugin.dependencies.len else 0) +
+            (if (@hasDecl(Plugin, "required_capabilities")) Plugin.required_capabilities.len else 0)
+    ][]const u8 {
+        const dependency_count = if (@hasDecl(Plugin, "dependencies")) Plugin.dependencies.len else 0;
+        const declared_count = if (@hasDecl(Plugin, "required_capabilities")) Plugin.required_capabilities.len else 0;
+        const count = dependency_count + declared_count;
+        var capabilities: [count][]const u8 = undefined;
+        if (@hasDecl(Plugin, "dependencies")) {
+            inline for (Plugin.dependencies, 0..) |Dependency, index| {
+                capabilities[index] = "zengy.plugin/" ++ Dependency.id;
+            }
+        }
+        if (@hasDecl(Plugin, "required_capabilities")) {
+            inline for (Plugin.required_capabilities, 0..) |capability, index| {
+                capabilities[dependency_count + index] = capability;
+            }
+        }
+        return capabilities;
+    }
+
+    fn pluginOwnerId(plugin_id: []const u8) u64 {
+        const value = std.hash.Wyhash.hash(0x7a656e6779706c75, plugin_id);
+        return if (value == 0) 1 else value;
+    }
+
+    fn cleanupPluginOwnedRegistrations(self: *App, owner_id: u64) void {
+        _ = self.scheduler.removeSystemsByOwner(owner_id);
+        _ = self.events.unsubscribeByOwner(owner_id);
+        _ = self.observers.unsubscribeByOwner(owner_id);
+        _ = self.types.unregisterByOwner(owner_id);
+        var i = self.plugin_cleanups.items.len;
+        while (i > 0) {
+            i -= 1;
+            const cleanup = self.plugin_cleanups.items[i];
+            if (cleanup.owner_id != owner_id) continue;
+            _ = self.plugin_cleanups.orderedRemove(i);
+            const previous_phase = self.active_plugin_hook_phase;
+            self.active_plugin_hook_phase = .cleanup;
+            cleanup.run();
+            self.active_plugin_hook_phase = previous_phase;
+        }
+    }
+
+    /// Returns the active plugin owner when extension registrations are still permitted.
+    pub fn requirePluginRegistrationOwner(self: *const App) !u64 {
+        const owner_id = self.currentPluginOwnerId() orelse return error.NotBuildingPlugin;
+        return switch (self.active_plugin_hook_phase) {
+            .build, .start => owner_id,
+            .none, .rollback, .stop, .cleanup => error.PluginRegistrationClosed,
+        };
+    }
+
+    /// Registers a cleanup for the currently building plugin. Callbacks run in reverse registration
+    /// order during rollback or stop; their contexts must stay valid until the callback runs.
+    pub fn registerPluginCleanup(self: *App, context: *anyopaque, callback: *const fn (*anyopaque, u64) void) !void {
+        const owner_id = try self.requirePluginRegistrationOwner();
+        try self.plugin_cleanups.append(self.allocator, .{
+            .owner_id = owner_id,
+            .context = context,
+            .callback = callback,
+        });
+    }
+
+    /// Pre-registers a Zig component type in the `World`.
+    pub fn registerComponent(self: *App, comptime T: type) !world_mod.ComponentTypeId {
+        return self.world.registerComponent(T);
+    }
+
+    /// Registers a system descriptor in the `Scheduler`.
+    pub fn addSystem(self: *App, desc: scheduler_mod.SystemDescriptor) !void {
+        try self.validateSystemConfigurationPhase();
+        var owned_desc = desc;
+        if (owned_desc.owner_id == 0) owned_desc.owner_id = self.active_plugin_owner_id;
+        try self.scheduler.addSystem(owned_desc);
+    }
+
+    /// Registers a typed observer owned by the active plugin lifecycle hook, if any.
+    pub fn addObserver(
+        self: *App,
+        comptime T: type,
+        callback: observers_mod.ObserverFn(T),
+        user_data: ?*anyopaque,
+    ) !observers_mod.ObserverId {
+        if (@atomicLoad(bool, &self.world.parallel_phase, .acquire)) {
+            return error.ObserverRegistryDuringParallelPhase;
+        }
+        return self.observers.subscribe(T, self.active_plugin_owner_id, callback, user_data);
+    }
+
+    /// Queues a system disable for initialization. Returns true when accepted; unknown IDs fail initialization.
+    pub fn disableSystem(self: *App, name: []const u8) !bool {
+        try self.validateSystemConfigurationPhase();
+        return try self.queueSystemOverride(name, .disable);
+    }
+
+    /// Queues full removal of a system from the schedule graph before initialization.
+    pub fn removeSystem(self: *App, name: []const u8) !bool {
+        try self.validateSystemConfigurationPhase();
+        return try self.queueSystemOverride(name, .remove);
+    }
+
+    /// Replaces the complete system descriptor before system registration closes.
+    pub fn replaceSystem(self: *App, desc: scheduler_mod.SystemDescriptor) !void {
+        try self.validateSystemConfigurationPhase();
+        var owned_desc = desc;
+        if (owned_desc.owner_id == 0) owned_desc.owner_id = self.active_plugin_owner_id;
+        const owned = try OwnedSystemDescriptor.clone(self.allocator, owned_desc);
+        _ = try self.queueSystemOverride(owned.descriptor.name, .{ .descriptor = owned });
+    }
+
+    /// Replaces a callback while preserving its system metadata. Overrides are applied after all
+    /// module builds; game-level requests take precedence over plugin framework customizations.
+    pub fn replaceSystemCallback(self: *App, name: []const u8, callback: scheduler_mod.SystemFn) !void {
+        try self.validateSystemConfigurationPhase();
+        _ = try self.queueSystemOverride(name, .{ .callback = callback });
+    }
+
+    fn validateSystemConfigurationPhase(self: *const App) !void {
+        if (self.state != .created and self.state != .configured and self.state != .initializing) return error.InvalidAppState;
+        if (self.system_registration_closed) return error.SystemRegistrationClosed;
+        switch (self.active_plugin_hook_phase) {
+            .start => return error.SystemRegistrationClosed,
+            .rollback, .stop, .cleanup => return error.PluginTeardownInProgress,
+            .none, .build => {},
+        }
+    }
+
+    fn queueSystemOverride(self: *App, name: []const u8, operation: SystemOverrideOperation) !bool {
+        var transferred = false;
+        defer if (!transferred) deinitSystemOverrideOperation(operation);
+        const owner_id = if (self.active_plugin_hook_phase == .build) self.active_plugin_owner_id else 0;
+        for (self.pending_system_overrides.items) |*pending| {
+            if (!std.mem.eql(u8, pending.name, name)) continue;
+            if (pending.owner_id == 0 and owner_id != 0) return true;
+            if (owner_id == 0) {
+                pending.owner_id = 0;
+                deinitSystemOverrideOperation(pending.operation);
+                pending.operation = operation;
+                transferred = true;
+                return true;
+            }
+            if (pending.owner_id != owner_id) {
+                if (sameSystemOverride(pending.operation, operation)) return true;
+                return error.SystemOverrideConflict;
+            }
+            if (sameSystemOverride(pending.operation, operation)) return true;
+            if (std.meta.activeTag(pending.operation) == std.meta.activeTag(operation)) {
+                deinitSystemOverrideOperation(pending.operation);
+                pending.operation = operation;
+                transferred = true;
+                return true;
+            }
+            return error.SystemOverrideConflict;
+        }
+
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
+        try self.pending_system_overrides.append(self.allocator, .{
+            .name = name_copy,
+            .owner_id = owner_id,
+            .operation = operation,
+        });
+        transferred = true;
+        return true;
+    }
+
+    fn sameSystemOverride(a: SystemOverrideOperation, b: SystemOverrideOperation) bool {
+        return switch (a) {
+            .disable => b == .disable,
+            .remove => b == .remove,
+            .callback => |callback| switch (b) {
+                .disable, .remove => false,
+                .callback => |other| callback == other,
+                .descriptor => false,
+            },
+            .descriptor => |descriptor| switch (b) {
+                .disable, .remove, .callback => false,
+                .descriptor => |other| sameSystemDescriptor(descriptor.descriptor, other.descriptor),
+            },
+        };
+    }
+
+    fn sameSystemDescriptor(a: scheduler_mod.SystemDescriptor, b: scheduler_mod.SystemDescriptor) bool {
+        return std.mem.eql(u8, a.name, b.name) and
+            a.run == b.run and
+            a.stage == b.stage and
+            a.run_if == b.run_if and
+            a.exclusive == b.exclusive and
+            a.thread_affinity == b.thread_affinity and
+            a.owner_id == b.owner_id and
+            sameStringList(a.sets, b.sets) and
+            sameStringList(a.after_sets, b.after_sets) and
+            sameStringList(a.before_sets, b.before_sets) and
+            sameStringList(a.reads, b.reads) and
+            sameStringList(a.writes, b.writes) and
+            sameStringList(a.before, b.before) and
+            sameStringList(a.after, b.after);
+    }
+
+    fn sameStringList(a: []const []const u8, b: []const []const u8) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |left, right| {
+            if (!std.mem.eql(u8, left, right)) return false;
+        }
+        return true;
+    }
+
+    /// Returns the stable owner ID for registrations made by the currently building plugin.
+    pub fn currentPluginOwnerId(self: *const App) ?u64 {
+        return if (self.active_plugin_owner_id == 0) null else self.active_plugin_owner_id;
+    }
+
+    /// Registers a stable serialized component schema owned by the plugin lifecycle hook in progress.
+    pub fn registerPluginSchema(
+        self: *App,
+        namespace: []const u8,
+        name: []const u8,
+        version: u32,
+        storage: reflection_mod.StoragePolicy,
+        fields: []const reflection_mod.FieldDescriptor,
+    ) !reflection_mod.ComponentSchema {
+        const owner_id = try self.requirePluginRegistrationOwner();
+        return self.types.registerSchemaWithOwner(owner_id, namespace, name, version, storage, fields);
+    }
+
+    /// Registers a version migration owned by the plugin lifecycle hook in progress.
+    pub fn registerPluginMigration(
+        self: *App,
+        namespace: []const u8,
+        name: []const u8,
+        from_version: u32,
+        migration: reflection_mod.MigrationFn,
+    ) !void {
+        const owner_id = try self.requirePluginRegistrationOwner();
+        try self.types.registerMigrationWithOwner(owner_id, namespace, name, from_version, migration);
+    }
+
+    /// Constructs a `SystemContext` for the current frame delta time.
+    pub fn makeSystemContext(self: *App, dt: f32) scheduler_mod.SystemContext {
+        return .{
+            .world = &self.world,
+            .commands = &self.commands,
+            .events = &self.events,
+            .observers = &self.observers,
+            .resources = &self.resources,
+            .diagnostics = &self.diagnostics,
+            .dt = dt,
+            .fixed_dt = @floatCast(self.scheduler.fixed_dt),
+        };
+    }
+
+    /// Resolves and builds all modules, starts them, compiles schedules, and runs `.startup`.
+    pub fn initialize(self: *App) !void {
+        if (self.state == .stopped or self.state == .stopping) return error.InvalidAppState;
+        if (self.state == .initializing) return error.InitializationInProgress;
+        if (self.state == .initialized or self.state == .running) return;
+
+        // Initialization is terminal on error: module rollback may have released plugin
+        // configuration and other state that cannot be reconstructed for a second attempt.
+        self.state = .initializing;
+        errdefer self.state = .stopped;
+
+        // Systems registered by modules that later fail are removed again so a failed
+        // initialize leaves the scheduler as it was.
+        var sched_checkpoint = try self.scheduler.checkpoint();
+        defer sched_checkpoint.deinit();
+        errdefer self.scheduler.rollbackTo(&sched_checkpoint);
+
+        try self.modules.buildAllWithRollbackHook(self, deinitPluginHostBeforeModuleRollback);
+        // Cover failures while applying user overrides as well as later start/schedule failures.
+        errdefer self.modules.stopAll(self);
+        // Dynamic plugins may depend on services or resources owned by modules being stopped.
+        errdefer self.deinitPluginHost();
+        // Startup/build callbacks may have created entities. Their destruction hooks must run
+        // while plugin/module services are still registered, including rollback after startup.
+        errdefer self.world.destroyEntities();
+
+        for (self.pending_system_overrides.items) |pending| {
+            switch (pending.operation) {
+                .disable => {
+                    if (self.scheduler.isSystemEnabled(pending.name) == null) return error.UnknownSystem;
+                    try self.scheduler.setSystemEnabled(pending.name, false);
+                },
+                .remove => if (!self.scheduler.removeSystem(pending.name)) return error.UnknownSystem,
+                .callback => |callback| try self.scheduler.replaceSystemCallback(pending.name, callback),
+                .descriptor => |descriptor| try self.scheduler.replaceSystem(descriptor.descriptor),
+            }
+        }
+        self.clearPendingSystemOverrides();
+
+        self.system_registration_closed = true;
+        try self.modules.startAllWithRollbackHook(self, deinitPluginHostBeforeModuleRollback);
+
+        if (self.config.enable_parallel and self.parallel_io == null) {
+            const pio = try self.allocator.create(std.Io.Threaded);
+            errdefer self.allocator.destroy(pio);
+            pio.* = if (self.config.parallel_threads) |n|
+                std.Io.Threaded.init(self.allocator, .{ .async_limit = .limited(n) })
+            else
+                std.Io.Threaded.init(self.allocator, .{});
+            self.parallel_io = pio;
+            self.scheduler.setParallel(pio.io());
+        }
+
+        if (!self.resources.contains(time_mod.Time)) {
+            try self.resources.insert(time_mod.Time, .{
+                .fixed_delta_s = @floatCast(self.scheduler.fixed_dt),
+            });
+        }
+        if (!self.resources.contains(time_mod.ClockRegistry)) {
+            try self.resources.insert(time_mod.ClockRegistry, time_mod.ClockRegistry.init(self.allocator));
+        }
+
+        try self.scheduler.buildAll();
+
+        var ctx = self.makeSystemContext(0.0);
+        try self.scheduler.runStage(.startup, &ctx);
+        _ = self.events.drain();
+
+        self.state = .initialized;
+    }
+
+    /// Advances the application by one frame of duration `frame_dt` seconds.
+    pub fn tick(self: *App, frame_dt: f64) !void {
+        if (self.state == .created or self.state == .configured) {
+            try self.initialize();
+        }
+        if (self.state == .initialized) {
+            self.state = .running;
+        }
+        if (self.state != .running) return error.InvalidAppState;
+
+        if (self.resources.get(time_mod.Time)) |t| {
+            t.advance(@floatCast(frame_dt), @floatCast(self.scheduler.fixed_dt));
+        }
+        if (self.resources.get(time_mod.ClockRegistry)) |clocks| {
+            clocks.advance(@floatCast(frame_dt));
+            clocks.setFixedDelta(@floatCast(self.scheduler.fixed_dt));
+        }
+        var ctx = self.makeSystemContext(@floatCast(frame_dt));
+        _ = try self.scheduler.stepFrame(frame_dt, &ctx);
+        self.diagnostics.frame_count += 1;
+        if (std.math.isFinite(frame_dt) and frame_dt >= 0.0) {
+            self.diagnostics.last_frame_ns = @intFromFloat(frame_dt * 1_000_000_000.0);
+        }
+    }
+
+    /// Runs `.pre_update` state barriers, then advances exactly one `.fixed_update` tick.
+    pub fn tickFixed(self: *App) !void {
+        if (self.state == .created or self.state == .configured) {
+            try self.initialize();
+        }
+        if (self.state == .initialized) {
+            self.state = .running;
+        }
+        if (self.state != .running) return error.InvalidAppState;
+
+        if (self.resources.get(time_mod.Time)) |t| {
+            t.advance(@floatCast(self.scheduler.fixed_dt), @floatCast(self.scheduler.fixed_dt));
+        }
+        if (self.resources.get(time_mod.ClockRegistry)) |clocks| {
+            clocks.advance(@floatCast(self.scheduler.fixed_dt));
+            clocks.setFixedDelta(@floatCast(self.scheduler.fixed_dt));
+        }
+        var ctx = self.makeSystemContext(@floatCast(self.scheduler.fixed_dt));
+        try self.scheduler.runStage(.pre_update, &ctx);
+        try self.scheduler.stepFixedTick(&ctx);
+        self.diagnostics.frame_count += 1;
+    }
+
+    /// Initializes the app and runs the deterministic headless loop until `quit()` or `config.max_frames` is reached.
+    pub fn run(self: *App) !void {
+        try self.initialize();
+        self.state = .running;
+        // A failing frame must still stop modules in reverse order instead of leaking them to deinit.
+        errdefer self.shutdown();
+
+        var frame: u64 = 0;
+        while (!self.should_quit) {
+            if (self.config.max_frames) |limit| {
+                if (frame >= limit) break;
+            }
+            try self.tick(self.config.fixed_dt);
+            frame += 1;
+        }
+
+        self.shutdown();
+    }
+
+    /// Initializes the app and runs a monotonic real-time loop using `io` clock until `quit()` or `config.max_frames`.
+    pub fn runRealtime(self: *App, io: std.Io) !void {
+        try self.initialize();
+        self.state = .running;
+        errdefer self.shutdown();
+
+        var last = std.Io.Clock.now(.awake, io);
+        var frame: u64 = 0;
+        while (!self.should_quit) {
+            if (self.config.max_frames) |limit| {
+                if (frame >= limit) break;
+            }
+            const now = std.Io.Clock.now(.awake, io);
+            const raw_dt = @as(f64, @floatFromInt(last.durationTo(now).nanoseconds)) / 1_000_000_000.0;
+            last = now;
+            const dt = @min(@max(raw_dt, 0.0), 0.25);
+            try self.tick(dt);
+            frame += 1;
+
+            if (self.config.min_frame_ns > 0) {
+                const spent = now.durationTo(std.Io.Clock.now(.awake, io)).nanoseconds;
+                const budget: i96 = @intCast(self.config.min_frame_ns);
+                if (spent < budget) {
+                    // Cancelation only shortens the pause; the next frame measures real elapsed time.
+                    std.Io.sleep(io, .fromNanoseconds(budget - spent), .awake) catch {};
+                }
+            }
+        }
+
+        self.shutdown();
+    }
+
+    /// Signals the main loop to exit after the current frame completes.
+    pub fn quit(self: *App) void {
+        self.should_quit = true;
+    }
+
+    /// Executes `.shutdown` systems, destroys entities, drains events, and stops modules in reverse order.
+    pub fn shutdown(self: *App) void {
+        self.shutdownInternal(true);
+    }
+
+    fn shutdownInternal(self: *App, cleanup_world: bool) void {
+        if (self.state == .stopped or self.state == .stopping or self.state == .initializing) return;
+        self.state = .stopping;
+
+        var ctx = self.makeSystemContext(0.0);
+        self.scheduler.runStage(.shutdown, &ctx) catch {};
+        _ = self.events.drain();
+
+        if (cleanup_world) self.world.destroyEntities();
+
+        // Unload external C ABI plugins before stopping modules and unregistering their services.
+        self.deinitPluginHost();
+
+        self.modules.stopAll(self);
+        self.state = .stopped;
+    }
+};

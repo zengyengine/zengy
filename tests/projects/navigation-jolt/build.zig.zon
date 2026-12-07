@@ -1,0 +1,17 @@
+.{
+    .name = .navigation_jolt_smoke,
+    .version = "0.1.0",
+    .fingerprint = 0x80c84efe8db964cd,
+    .dependencies = .{
+        .zengy = .{ .path = "../../.." },
+        .navigation_recast = .{
+            .url = "https://github.com/zengyengine/navigation/archive/1e816f90190a56e7d0d7530e55d519e464281a56.tar.gz",
+            .hash = "navigation_recast-0.1.0-9ZaHqwgRMQA7Kzb52bgtmkInIq5nVIgzfOJrUO1Oi0-Z",
+        },
+        .physics_jolt = .{
+            .url = "https://github.com/zengyengine/physics-jolt/archive/6b7471cc314a15926691e0f86b13b591fcf5830e.tar.gz",
+            .hash = "physics_jolt-0.1.0-9bVLxGDzBADeoCorVLl-4mI8ltbShKCgya7cdBgRgciV",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}

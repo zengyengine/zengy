@@ -1,0 +1,13 @@
+name=vol_room_lights_zero
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=0.0144
+p50_luma=0.0045
+p95_luma=0.0932
+speckle=0
+contrast=129.00
+hf_energy=2.0787
+hf_floor=2.1341
+luma_floor=67.2487

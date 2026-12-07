@@ -1,0 +1,16 @@
+﻿{
+  "schema_version": 1,
+  "profile": "windows-rx7600",
+  "adapter": {
+    "vendor": "AMD",
+    "model": "Radeon RX 7600",
+    "backend": "Vulkan",
+    "driver": "not recorded by the current capture runner"
+  },
+  "operating_system": "Windows x64",
+  "capture_resolution": "1280x720 (profile is resolution-specific)",
+  "capture_suite": "examples/visual-pbr SCENARIOS (62/62 completed, 0 failures)",
+  "comparison": "tolerant RGB per-pixel threshold and HDR image statistics; not exact pixel hashes",
+  "provenance": "Captured on the Windows x64 developer workstation with an AMD Radeon RX 7600 using the Vulkan backend. Driver version is not recorded by the current capture runner.",
+  "last_refreshed": "2026-12-03"
+}

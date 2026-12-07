@@ -1,0 +1,13 @@
+name=local_pcss
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=0.8648
+p50_luma=0.1385
+p95_luma=3.3749
+speckle=0
+contrast=186.00
+hf_energy=3.0399
+hf_floor=2.6135
+luma_floor=118.1785

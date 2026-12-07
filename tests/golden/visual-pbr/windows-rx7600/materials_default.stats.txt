@@ -1,0 +1,13 @@
+name=materials_default
+width=1280
+height=720
+nan=0
+inf=0
+mean_luma=0.8387
+p50_luma=0.9196
+p95_luma=1.3310
+speckle=0
+contrast=93.00
+hf_energy=2.7760
+hf_floor=2.2379
+luma_floor=116.0693
