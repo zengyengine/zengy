@@ -157,9 +157,97 @@ fn parseRequest(spec: []const u8) !Request {
     return .{ .name = spec, .version = null };
 }
 
+pub const LockEntry = struct {
+    name: []const u8,
+    version: []const u8,
+    module: []const u8,
+    kind: PackageKind,
+    commit: []const u8,
+    zig_hash: []const u8,
+};
+
+pub const Lock = struct {
+    schema_version: u32 = 1,
+    sdk_version: []const u8 = engine_version,
+    packages: []const LockEntry = &.{},
+};
+
+pub const lock_path = "zengy.lock.json";
+
+fn lockEntry(package: OfficialPackageInfo) LockEntry {
+    return .{ .name = package.name, .version = package.version, .module = package.module, .kind = package.kind, .commit = package.commit, .zig_hash = package.zig_hash };
+}
+
+fn sameEntry(a: LockEntry, b: LockEntry) bool {
+    return std.mem.eql(u8, a.name, b.name) and
+        std.mem.eql(u8, a.version, b.version) and
+        std.mem.eql(u8, a.module, b.module) and
+        a.kind == b.kind and
+        std.mem.eql(u8, a.commit, b.commit) and
+        std.mem.eql(u8, a.zig_hash, b.zig_hash);
+}
+
+fn validateLock(lock: Lock) !void {
+    if (lock.schema_version != 1 or !std.mem.eql(u8, lock.sdk_version, engine_version)) return error.IncompatiblePackageLock;
+    if (lock.packages.len > 512) return error.PackageGraphTooLarge;
+    for (lock.packages, 0..) |entry, index| {
+        if (!validName(entry.name, '-') or !validName(entry.module, '_') or !validCommit(entry.commit) or !validHash(entry.zig_hash)) return error.InvalidPackageLock;
+        _ = std.SemanticVersion.parse(entry.version) catch return error.InvalidPackageLock;
+        for (lock.packages[0..index]) |previous| {
+            if (std.mem.eql(u8, previous.name, entry.name) or std.mem.eql(u8, previous.module, entry.module)) return error.InvalidPackageLock;
+        }
+    }
+}
+
+pub fn readLock(allocator: std.mem.Allocator, io: std.Io) !Lock {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, lock_path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        else => return err,
+    };
+    defer allocator.free(bytes);
+    const lock = try std.json.parseFromSliceLeaky(Lock, allocator, bytes, .{ .allocate = .alloc_always });
+    try validateLock(lock);
+    return lock;
+}
+
+/// Preserve the pins of all previously installed official packages.
+pub fn mergeLock(allocator: std.mem.Allocator, old: Lock, plan: []const OfficialPackageInfo) !Lock {
+    try validateLock(old);
+    var entries: std.ArrayList(LockEntry) = .empty;
+    try entries.appendSlice(allocator, old.packages);
+    for (plan) |package| {
+        const candidate = lockEntry(package);
+        var found = false;
+        for (entries.items) |entry| {
+            if (std.mem.eql(u8, entry.name, candidate.name)) {
+                if (!sameEntry(entry, candidate)) return error.PackageLockConflict;
+                found = true;
+                break;
+            }
+            if (std.mem.eql(u8, entry.module, candidate.module)) return error.PackageModuleConflict;
+        }
+        if (!found) try entries.append(allocator, candidate);
+    }
+    const result: Lock = .{ .packages = entries.items };
+    try validateLock(result);
+    return result;
+}
+
+pub fn writeLock(allocator: std.mem.Allocator, io: std.Io, lock: Lock) !void {
+    try validateLock(lock);
+    const json = try std.json.Stringify.valueAlloc(allocator, lock, .{ .whitespace = .indent_2 });
+    defer allocator.free(json);
+    var file = try std.Io.Dir.cwd().createFileAtomic(io, lock_path, .{});
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, json);
+    try file.file.writeStreamingAll(io, "\n");
+    try file.replace(io);
+}
+
 const Planner = struct {
     allocator: std.mem.Allocator,
     registry: Registry,
+    locked: Lock = .{},
     visiting: std.StringHashMapUnmanaged(void) = .empty,
     selected: std.ArrayList(OfficialPackageInfo) = .empty,
 
@@ -173,7 +261,21 @@ const Planner = struct {
             }
             return;
         }
-        const package = try selectRelease(self.allocator, self.registry, request.name, request.version);
+        var requested_version = request.version;
+        var pinned: ?LockEntry = null;
+        for (self.locked.packages) |entry| {
+            if (!std.mem.eql(u8, entry.name, request.name)) continue;
+            if (requested_version) |v| {
+                if (!std.mem.eql(u8, v, entry.version)) return error.PackageLockConflict;
+            }
+            requested_version = entry.version;
+            pinned = entry;
+            break;
+        }
+        const package = try selectRelease(self.allocator, self.registry, request.name, requested_version);
+        if (pinned) |entry| {
+            if (!sameEntry(entry, lockEntry(package))) return error.PackageLockConflict;
+        }
         try self.visiting.put(self.allocator, package.name, {});
         defer _ = self.visiting.remove(package.name);
         for (package.dependencies) |dependency| {
@@ -190,8 +292,14 @@ const Planner = struct {
 /// Exact constraints are intentional: incompatible graphs fail rather than silently replacing modules.
 /// The caller owns an arena for the returned plan.
 pub fn resolvePlan(allocator: std.mem.Allocator, json: []const u8, spec: []const u8) ![]const OfficialPackageInfo {
-    var planner: Planner = .{ .allocator = allocator, .registry = try parse(allocator, json) };
+    return resolveLockedPlan(allocator, json, spec, .{});
+}
+
+pub fn resolveLockedPlan(allocator: std.mem.Allocator, json: []const u8, spec: []const u8, lock: Lock) ![]const OfficialPackageInfo {
+    try validateLock(lock);
+    var planner: Planner = .{ .allocator = allocator, .registry = try parse(allocator, json), .locked = lock };
     try planner.visit(try parseRequest(spec), 0);
+    _ = try mergeLock(allocator, lock, planner.selected.items);
     return planner.selected.items;
 }
 
@@ -213,10 +321,10 @@ pub fn fetchRelease(allocator: std.mem.Allocator, io: std.Io, name: []const u8) 
     return resolve(allocator, json, name);
 }
 
-pub fn fetchPlan(allocator: std.mem.Allocator, io: std.Io, spec: []const u8) ![]const OfficialPackageInfo {
+pub fn fetchPlan(allocator: std.mem.Allocator, io: std.Io, spec: []const u8, lock: Lock) ![]const OfficialPackageInfo {
     const json = try download(allocator, io);
     defer allocator.free(json);
-    return resolvePlan(allocator, json, spec);
+    return resolveLockedPlan(allocator, json, spec, lock);
 }
 
 pub fn fetchRegistry(allocator: std.mem.Allocator, io: std.Io) !Registry {
@@ -293,4 +401,21 @@ test "latest stable version does not depend on registry order" {
     try std.testing.expectEqualStrings("2.0.0", plan[0].version);
     const exact = try resolvePlan(arena.allocator(), json, "root@3.0.0-rc.1");
     try std.testing.expectEqualStrings("3.0.0-rc.1", exact[0].version);
+}
+
+test "existing lock pins version and immutable identity across installs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const json =
+        \\{"schema_version":1,"packages":[{"name":"root","repository":"https://github.com/zengyengine/root","module":"root","kind":"zig-module","status":"available","releases":[{"version":"1.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"root-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/root/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz"},{"version":"2.0.0","commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","engine_version":"0.3.0","zig_hash":"root-2.0.0-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","url":"https://github.com/zengyengine/root/archive/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.tar.gz"}]}]}
+    ;
+    const first = try resolvePlan(allocator, json, "root@1.0.0");
+    const lock = try mergeLock(allocator, .{}, first);
+    const again = try resolveLockedPlan(allocator, json, "root", lock);
+    try std.testing.expectEqualStrings("1.0.0", again[0].version);
+    try std.testing.expectError(error.PackageLockConflict, resolveLockedPlan(allocator, json, "root@2.0.0", lock));
+    var changed = lock.packages[0];
+    changed.commit = "cccccccccccccccccccccccccccccccccccccccc";
+    try std.testing.expectError(error.PackageLockConflict, resolveLockedPlan(allocator, json, "root", .{ .packages = &.{changed} }));
 }

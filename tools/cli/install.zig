@@ -81,7 +81,10 @@ fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: Official
 pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const plan = try @import("catalog.zig").fetchPlan(arena.allocator(), io, name);
+    const catalog = @import("catalog.zig");
+    const locked = try catalog.readLock(arena.allocator(), io);
+    const plan = try catalog.fetchPlan(arena.allocator(), io, name, locked);
+    const updated_lock = try catalog.mergeLock(arena.allocator(), locked, plan);
     // Check the complete graph before modifying the project or executing package build scripts.
     for (plan) |pkg| {
         if (pkg.kind != .native_plugin and !cwdFileExists(io, "build.zig.zon")) {
@@ -101,6 +104,8 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
             },
         }
     }
+    // Persist source pins only after every package in this request installed successfully.
+    try catalog.writeLock(arena.allocator(), io, updated_lock);
 }
 
 /// Runs the install flow declared by `<dir>/zengy.toml` (if any) inside the user's project:

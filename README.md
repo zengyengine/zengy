@@ -26,6 +26,12 @@ Static extensions are declared by the Zig project in its own `build.zig.zon` and
 
 For an existing Zig project with a `run` build step, use `zig build run` or `zengy run --project-runtime --ticks 60`. The latter delegates to the project's build; without the flag the CLI launches the distributed generic runtime. This does not yet generate composition code or install static extensions automatically.
 
+### Official package resolution
+
+The official resolver selects a compatible stable release, or an exact version with `zengy add package@0.1.0`. Release metadata may declare exact dependencies. A request resolves the complete graph before fetching/installing packages and rejects cycles, version conflicts and module-name collisions. Successful installs record source identities in `zengy.lock.json`; subsequent requests preserve those pins and reject conflicting versions or changed hashes. Keep this file in version control.
+
+This first lock implementation covers official registry requests, not arbitrary Git/local dependencies. Upgrades, removal, offline restoration and fully transactional installation are not yet implemented. Native plugins still require explicit activation in the project manifest.
+
 ## Make it your own
 
 Zengy exposes an integrated Zig SDK for ECS, scenes, rendering, input, audio, UI, assets and physics contracts. Install a compatible solver package when your game needs physics. Packages can also provide reusable gameplay, tools and integrations; some packages are linked into Zig applications and others are loaded by the runtime.
