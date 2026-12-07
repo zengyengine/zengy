@@ -317,6 +317,11 @@ pub fn installFromGameToml(allocator: std.mem.Allocator, io: std.Io) !void {
 
     std.debug.print("[zengy] Installing {d} plugin(s) from game.toml...\n", .{manifest.plugins.len});
     for (manifest.plugins) |p| {
+        // Explicit library paths are already-built artifacts, not package installation specs.
+        if (isPluginLib(p)) {
+            try std.Io.Dir.cwd().access(io, p, .{});
+            continue;
+        }
         try installPluginSpec(allocator, io, p);
     }
     std.debug.print("[zengy] All plugins installed.\n", .{});

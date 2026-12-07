@@ -18,6 +18,14 @@ The current starter is a minimal headless project without scripting, character, 
 
 `zig build test` tests the core engine. `zig build cli` and `zig build runtime` produce generic tools without optional providers. Maintainers can explicitly select the integration manifest with `zig build test -Dofficial-integrations=true`. Examples and assets remain in this repository.
 
+## Project-owned providers
+
+The SDK does not select optional implementations. Native packages must be installed and selected in `game.toml` using their installed name or an explicit shared-library path. Merely copying a library into `.zengy/plugins/` does not activate it.
+
+Static extensions are declared by the Zig project in its own `build.zig.zon` and registered in its own composition. The SDK exposes `createRuntime` to build a runtime with a caller-provided composition. See [the independent runtime fixture](tests/integration/project-runtime/) for a minimal provider implemented without any official package.
+
+For an existing Zig project with a `run` build step, use `zig build run` or `zengy run --project-runtime --ticks 60`. The latter delegates to the project's build; without the flag the CLI launches the distributed generic runtime. This does not yet generate composition code or install static extensions automatically.
+
 ## Make it your own
 
 Zengy exposes an integrated Zig SDK for ECS, scenes, rendering, input, audio, UI, assets and physics contracts. Install a compatible solver package when your game needs physics. Packages can also provide reusable gameplay, tools and integrations; some packages are linked into Zig applications and others are loaded by the runtime.

@@ -44,15 +44,27 @@ pub fn runProject(allocator: std.mem.Allocator, io: std.Io, args_it: anytype) !v
 
     var argv_list: std.ArrayList([]const u8) = .empty;
     defer argv_list.deinit(allocator);
-    try argv_list.append(allocator, runtime_path);
+    // A static provider is compiled in the project, never injected into the distributed runtime.
+    // Opt in explicitly; a manifest-only project keeps using the standalone runtime.
+    const first_arg = args_it.next();
+    if (first_arg != null and std.mem.eql(u8, first_arg.?, "--project-runtime")) {
+        if (!@import("process.zig").cwdFileExists(io, "build.zig") or !@import("process.zig").cwdFileExists(io, "build.zig.zon")) {
+            std.debug.print("[zengy] --project-runtime requires a Zig project with a run build step.\n", .{});
+            return error.ZigProjectRequired;
+        }
+        try argv_list.appendSlice(allocator, &.{ "zig", "build", "run", "--" });
+    } else {
+        try argv_list.append(allocator, runtime_path);
+        if (first_arg) |arg| try argv_list.append(allocator, arg);
+    }
     while (args_it.next()) |arg| {
         try argv_list.append(allocator, arg);
     }
 
     var child = std.process.spawn(io, .{ .argv = argv_list.items }) catch |err| {
         std.debug.print(
-            "[zengy] Could not start '{s}': {}. Install zengy-runtime beside the CLI or make it available on PATH.\n",
-            .{ runtime_bin, err },
+            "[zengy] Could not start '{s}': {}. Ensure the selected runtime or Zig toolchain is available.\n",
+            .{ argv_list.items[0], err },
         );
         return err;
     };

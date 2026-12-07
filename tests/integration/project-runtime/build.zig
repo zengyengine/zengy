@@ -14,6 +14,6 @@ pub fn build(b: *std.Build) void {
     const runtime = sdk_build.createRuntime(b, sdk, composition, target, optimize, false);
     const run = b.addRunArtifact(runtime);
     run.setCwd(b.path("."));
-    run.addArgs(&.{ "--ticks", "1" });
+    run.addArgs(b.args orelse &.{ "--ticks", "1" });
     b.step("run", "Run a project-selected third-party scripting provider").dependOn(&run.step);
 }

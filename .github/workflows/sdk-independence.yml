@@ -67,7 +67,7 @@ jobs:
           cp "$sdk/tests/integration/project-runtime/"{build.zig,composition.zig,game.toml,fixture.script} .
           mkdir -p .zengy/plugins
           printf 'not a shared library' > .zengy/plugins/unused.so
-          zig build run -Doptimize=ReleaseSafe --summary all 2>&1 | tee result.log
+          "$sdk/zig-out/bin/zengy" run --project-runtime --ticks 1 2>&1 | tee result.log
           grep -F 'fixture provider invoked' result.log
           grep -F '"dynamic_plugins":0' result.log
           grep -F '"status":"ok"' result.log
