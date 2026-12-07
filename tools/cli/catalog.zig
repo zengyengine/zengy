@@ -185,6 +185,14 @@ fn lockEntry(package: OfficialPackageInfo) LockEntry {
     return .{ .name = package.name, .version = package.version, .module = package.module, .kind = package.kind, .commit = package.commit, .zig_hash = package.zig_hash, .direct = false, .dependencies = package.dependencies, .repository = if (package.community) package.repository else null, .local_path = package.local_path };
 }
 
+fn sameRequirements(a: []const Requirement, b: []const Requirement) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (!std.mem.eql(u8, left.name, right.name) or !std.mem.eql(u8, left.version, right.version)) return false;
+    }
+    return true;
+}
+
 fn sameEntry(a: LockEntry, b: LockEntry) bool {
     if ((a.local_path == null) != (b.local_path == null)) return false;
     if (a.local_path) |path| if (!std.mem.eql(u8, path, b.local_path.?)) return false;
@@ -223,7 +231,10 @@ fn validateLock(lock: Lock) !void {
             if (std.mem.eql(u8, previous.name, entry.name) or std.mem.eql(u8, previous.module, entry.module)) return error.InvalidPackageLock;
         }
         if (entry.dependencies) |dependencies| {
-            for (dependencies) |dep| {
+            for (dependencies, 0..) |dep, dep_index| {
+                for (dependencies[0..dep_index]) |previous_dep| {
+                    if (std.mem.eql(u8, previous_dep.name, dep.name)) return error.InvalidPackageLock;
+                }
                 var found = false;
                 for (lock.packages[0..index]) |previous| {
                     if (std.mem.eql(u8, previous.name, dep.name) and std.mem.eql(u8, previous.version, dep.version)) found = true;
@@ -256,7 +267,9 @@ pub fn mergeLock(allocator: std.mem.Allocator, old: Lock, plan: []const Official
         for (entries.items) |*entry| {
             if (std.mem.eql(u8, entry.name, candidate.name)) {
                 if (!sameEntry(entry.*, candidate)) return error.PackageLockConflict;
-                if (entry.dependencies == null) entry.dependencies = candidate.dependencies;
+                if (entry.dependencies) |previous| {
+                    if (!sameRequirements(previous, package.dependencies)) return error.PackageDependencyGraphChanged;
+                } else entry.dependencies = candidate.dependencies;
                 found = true;
                 break;
             }

@@ -18,6 +18,7 @@ jobs:
           version: '0.17.1'
       - run: zig test tools/cli/community_source.zig
       - run: zig test tools/cli/project_operation.zig
+      - run: zig test tools/cli/pkg_manifest.zig
       - run: zig test apps/runtime/src/plugin_paths.zig
       - run: zig build test -Doptimize=ReleaseSafe --summary all
       - run: zig build cli -Doptimize=ReleaseSafe --summary all
@@ -171,3 +172,5 @@ jobs:
           "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
           grep -F '"dynamic_plugins":0' output.log
           test -d ../native_provider
+      - name: Verify community graph resolution and shared dependency lifetime
+        run: python3 tools/ci/community_graph_smoke.py "$GITHUB_WORKSPACE"

@@ -61,10 +61,32 @@ The managed lifecycle now records direct roots and exact dependency edges. `zeng
 
 `zengy update <package>` (or `<package>@<version>`) resolves one direct root while retaining the pins of all other roots. The first implementation refuses to update a root required by another root, rather than silently changing its dependents. Managed runtime composition uses revision-specific native plugin receipts; previous builds remain pinned to their selected commit. Managed mutation commands keep a transaction journal until completion; metadata recovery can be retried after interruption. Cached source and binaries may remain after failures. The lifecycle still requires end-to-end validation.
 
-Managed community source prototype: `zengy add developer/weather-system@v1.0.0` or `@<40-character-commit>` resolves a GitHub tag or commit, hashes the archive, and reads the integration manifest from that immutable commit. The manifest declares `name`, `version`, `engine` (exact SDK version) and `[integration]`. The package uses the same lockfile and generated composition as official modules. The managed flow supports static modules, UI frontends and pinned native GitHub plugins without arbitrary provisioning hooks. Inter-package community dependency resolution and in-place community upgrades remain unsupported. Git source tags are never followed on restore. Only install repositories you trust.
+Managed community source prototype: `zengy add developer/weather-system@v1.0.0` or `@<40-character-commit>` resolves a GitHub tag or commit, hashes the archive, and reads the integration manifest from that immutable commit. The manifest declares `name`, `version`, `engine` (exact SDK version) and `[integration]`. The package uses the same lockfile and generated composition as official modules. The managed flow supports static modules, UI frontends and pinned native GitHub plugins without arbitrary provisioning hooks. Managed inter-package dependencies are declared with `[[requires]]` and exact versions; in-place community upgrades still require explicit remove/add. Git source tags are never followed on restore. Only install repositories you trust.
 
 Managed projects serialize `add`, `install`, `remove`, `update`, `compose` and `run` through an exclusive project operation file. The lock is held during the entire run (including gameplay); interrupted operations may leave `.zengy/operation.lock`. Remove it only after confirming no CLI/runtime process is still operating on the project. Before changing managed package metadata, the CLI atomically writes `.zengy/transaction.json` with the previous build files, lockfile and generated composition. The next operation after releasing a stale operation lock restores these files if a journal remains. Do not remove the journal manually. This protects against process interruption, not arbitrary package build-script side effects, cache changes, power-loss durability or unrelated tools editing the project.
 
-Editable local source candidate: `zengy add ../my-package` selects a static package with a compatible integration manifest, stores a relative path in the lock, and composes it using the same SDK instance. Local code is mutable by design; moving a checkout requires restoring the same directory layout. Changes to the integration manifest require an explicit remove/add. Community native GitHub packages may declare `registration = "native"`; the pinned installer compiles and activates them via the existing native ABI. Local native packages use the same editable source lock with a dedicated `@local` runtime slot; `zengy run` rebuilds them before launching, and `zengy install` restores their cached library. Git/local transitive dependencies and arbitrary provisioning hooks remain unsupported in managed projects. These additions require CI validation.
+Editable local source candidate: `zengy add ../my-package` selects a static package with a compatible integration manifest, stores a relative path in the lock, and composes it using the same SDK instance. Local code is mutable by design; moving a checkout requires restoring the same directory layout. Changes to the integration manifest require an explicit remove/add. Community native GitHub packages may declare `registration = "native"`; the pinned installer compiles and activates them via the existing native ABI. Local native packages use the same editable source lock with a dedicated `@local` runtime slot; `zengy run` rebuilds them before launching, and `zengy install` restores their cached library. Arbitrary provisioning hooks remain unsupported in managed projects. These additions require CI validation.
 
 Desktop distribution candidate: the desktop bundle includes the pinned wgpu-native headers and link libraries and the SDL3 development/runtime libraries. The CLI uses these automatically for managed Edge builds. Source-checkout developers can point `ZENGY_WGPU_ROOT` and `ZENGY_SDL3_ROOT` to compatible SDK installations instead. The desktop archive smoke test builds a clean Edge project and runs its desktop-linked runtime in headless mode; actual rendering conformance remains a separate GPU test.
+
+### Managed package requirements
+
+Package authors declare dependency edges separately from legacy build provisioning:
+
+```toml
+[[requires]]
+name = "character"
+version = "0.1.0"
+
+[[requires]]
+name = "wind"
+version = "1.2.0"
+source = "developer/wind@v1.2.0"
+
+[[requires]]
+name = "shared"
+version = "0.1.0"
+source = "../shared"
+```
+
+An omitted source selects the official registry. Git sources resolve to a commit and archive hash; local source paths are relative to the declaring editable package and are not allowed in remote manifests. The resolver uses one exact version and source identity per package, rejects cycles and mismatches before executing build scripts, and stores dependency-first edges in the same lockfile used by the composer. Removal preserves dependencies shared by other roots. Restore uses recorded pins rather than resolving tags again. This candidate requires CI validation.

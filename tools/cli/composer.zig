@@ -137,11 +137,35 @@ fn writeAtomic(io: std.Io, path: []const u8, content: []const u8) !void {
 
 pub fn renderLock(allocator: std.mem.Allocator, lock: catalog.Lock) !Generated {
     var manifests: std.ArrayList(pkg.Manifest) = .empty;
-    for (lock.packages) |entry| {
+    for (lock.packages, 0..) |entry, index| {
         if (entry.integration_manifest.len == 0) return error.MissingIntegrationMetadata;
         const manifest = try pkg.parse(allocator, entry.integration_manifest);
         const integration = manifest.integration orelse return error.MissingIntegrationMetadata;
         if (!std.mem.eql(u8, manifest.name, entry.name)) return error.PackageIdentityMismatch;
+        if (entry.repository != null or entry.local_path != null) {
+            if (!std.mem.eql(u8, manifest.version, entry.version) or !std.mem.eql(u8, manifest.engine, catalog.engine_version)) return error.PackageIdentityMismatch;
+            const dependencies = entry.dependencies orelse return error.PackageDependencyGraphUnknown;
+            if (dependencies.len != manifest.requires.len) return error.PackageDependencyGraphChanged;
+            for (manifest.requires, dependencies) |requirement, edge| {
+                if (!std.mem.eql(u8, requirement.name, edge.name) or !std.mem.eql(u8, requirement.version, edge.version)) return error.PackageDependencyGraphChanged;
+                var target: ?catalog.LockEntry = null;
+                for (lock.packages[0..index]) |previous| {
+                    if (std.mem.eql(u8, previous.name, edge.name) and std.mem.eql(u8, previous.version, edge.version)) target = previous;
+                }
+                const dependency = target orelse return error.PackageDependencyGraphChanged;
+                if (requirement.source.len == 0) {
+                    if (dependency.repository != null or dependency.local_path != null) return error.PackageSourceMismatch;
+                } else if (std.mem.startsWith(u8, requirement.source, "./") or std.mem.startsWith(u8, requirement.source, "../")) {
+                    if (entry.local_path == null or dependency.local_path == null) return error.PackageSourceMismatch;
+                } else {
+                    const sources = @import("community_source.zig");
+                    const source = try sources.parse(allocator, requirement.source);
+                    const repository = dependency.repository orelse return error.PackageSourceMismatch;
+                    if (!std.mem.eql(u8, source.repository, repository)) return error.PackageSourceMismatch;
+                    if (sources.isCommit(source.reference) and !std.mem.eql(u8, source.reference, dependency.commit)) return error.PackageSourceMismatch;
+                }
+            }
+        }
         const kind = integration.registration orelse return error.MissingIntegrationMetadata;
         if ((entry.kind == .native_plugin) != (kind == .native_plugin)) return error.PackageIdentityMismatch;
         if (kind != .native_plugin and !std.mem.eql(u8, integration.module, entry.module)) return error.PackageIdentityMismatch;

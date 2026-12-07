@@ -49,6 +49,15 @@ pub const Integration = struct {
     format: []const u8 = "",
 };
 
+/// A managed package graph edge. An absent source selects the official registry.
+/// Explicit Git sources must identify a tag or commit; editable local sources
+/// are resolved relative to the declaring local package, never a Git archive.
+pub const PackageRequirement = struct {
+    name: []const u8 = "",
+    version: []const u8 = "",
+    source: []const u8 = "",
+};
+
 pub const Manifest = struct {
     name: []const u8 = "",
     version: []const u8 = "",
@@ -57,6 +66,7 @@ pub const Manifest = struct {
     dependencies: []const Dependency = &.{},
     installs: []const Install = &.{},
     integration: ?Integration = null,
+    requires: []const PackageRequirement = &.{},
 };
 
 pub const Error = error{
@@ -87,12 +97,13 @@ pub fn platformMatches(platforms: []const []const u8, platform: []const u8) bool
     return false;
 }
 
-const Section = enum { top, dependency, install, integration };
+const Section = enum { top, dependency, install, integration, requires };
 
 pub fn parse(arena: std.mem.Allocator, src: []const u8) Error!Manifest {
     var m: Manifest = .{};
     var deps: std.ArrayList(Dependency) = .empty;
     var installs: std.ArrayList(Install) = .empty;
+    var required: std.ArrayList(PackageRequirement) = .empty;
     var section: Section = .top;
 
     var lines = std.mem.splitScalar(u8, src, '\n');
@@ -107,6 +118,10 @@ pub fn parse(arena: std.mem.Allocator, src: []const u8) Error!Manifest {
             } else if (std.mem.eql(u8, line, "[[install]]")) {
                 try installs.append(arena, .{});
                 section = .install;
+            } else if (std.mem.eql(u8, line, "[[requires]]")) {
+                if (required.items.len >= 512) return error.InvalidValue;
+                try required.append(arena, .{});
+                section = .requires;
             } else if (std.mem.eql(u8, line, "[integration]")) {
                 if (m.integration != null) return error.DuplicateIntegrationField;
                 m.integration = .{};
@@ -160,6 +175,21 @@ pub fn parse(arena: std.mem.Allocator, src: []const u8) Error!Manifest {
                     integration.format = parsed;
                 } else return error.UnknownKey;
             },
+            .requires => {
+                const requirement = &required.items[required.items.len - 1];
+                const parsed = try parseString(value);
+                if (parsed.len == 0) return error.InvalidValue;
+                if (std.mem.eql(u8, key, "name")) {
+                    if (requirement.name.len != 0) return error.InvalidValue;
+                    requirement.name = parsed;
+                } else if (std.mem.eql(u8, key, "version")) {
+                    if (requirement.version.len != 0) return error.InvalidValue;
+                    requirement.version = parsed;
+                } else if (std.mem.eql(u8, key, "source")) {
+                    if (requirement.source.len != 0) return error.InvalidValue;
+                    requirement.source = parsed;
+                } else return error.UnknownKey;
+            },
             .dependency => {
                 const d = &deps.items[deps.items.len - 1];
                 if (std.mem.eql(u8, key, "name")) {
@@ -185,6 +215,7 @@ pub fn parse(arena: std.mem.Allocator, src: []const u8) Error!Manifest {
 
     m.dependencies = deps.items;
     m.installs = installs.items;
+    m.requires = required.items;
     try validate(m);
     return m;
 }
@@ -277,6 +308,17 @@ fn validate(m: Manifest) Error!void {
     if (m.name.len != 0 and !isPackageName(m.name)) return error.InvalidName;
     if (m.entry.len != 0 and !isSafePath(m.entry)) return error.InvalidPath;
 
+    if (m.requires.len != 0 and m.integration == null) return error.InvalidIntegration;
+    for (m.requires, 0..) |requirement, index| {
+        if (requirement.name.len == 0 or requirement.name.len > 80 or requirement.name[0] < 'a' or requirement.name[0] > 'z') return error.InvalidName;
+        for (requirement.name) |c| if (!(c >= 'a' and c <= 'z') and !std.ascii.isDigit(c) and c != '-') return error.InvalidName;
+        _ = std.SemanticVersion.parse(requirement.version) catch return error.InvalidValue;
+        if (requirement.source.len > 4096 or std.fs.path.isAbsolute(requirement.source)) return error.InvalidValue;
+        for (requirement.source) |c| if (c < 32 or c == 127) return error.InvalidValue;
+        for (m.requires[0..index]) |previous| {
+            if (std.mem.eql(u8, previous.name, requirement.name)) return error.InvalidValue;
+        }
+    }
     for (m.dependencies) |d| {
         if (!isIdent(d.name)) return error.InvalidName;
         if (!std.mem.startsWith(u8, d.url, "https://")) return error.InvalidUrl;
@@ -498,4 +540,17 @@ test "integration metadata rejects missing fields and unsafe code generation" {
     try std.testing.expectError(error.DuplicateIntegrationField, parse(a, base ++ "registration = \"native\"\n[integration]\n"));
     try std.testing.expectError(error.DuplicateIntegrationField, parse(a, base ++ "registration = \"native\"\nregistration = \"static\"\n"));
     try std.testing.expectError(error.InvalidIntegration, parse(a, base ++ "registration = \"script\"\n"));
+}
+
+test "managed package requirements use explicit exact versions and sources" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = "name = \"weather\"\n[integration]\nregistration = \"native\"\n";
+    const parsed = try parse(a, base ++ "[[requires]]\nname = \"character\"\nversion = \"0.1.0\"\n[[requires]]\nname = \"wind\"\nversion = \"1.2.3\"\nsource = \"../wind\"\n");
+    try std.testing.expectEqual(@as(usize, 2), parsed.requires.len);
+    try std.testing.expectEqualStrings("", parsed.requires[0].source);
+    try std.testing.expectEqualStrings("../wind", parsed.requires[1].source);
+    try std.testing.expectError(error.InvalidValue, parse(a, base ++ "[[requires]]\nname = \"wind\"\nversion = \"^1.2.3\"\n"));
+    try std.testing.expectError(error.InvalidValue, parse(a, base ++ "[[requires]]\nname = \"wind\"\nversion = \"1.2.3\"\n[[requires]]\nname = \"wind\"\nversion = \"1.2.3\"\n"));
 }
