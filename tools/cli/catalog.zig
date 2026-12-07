@@ -11,9 +11,16 @@ pub const OfficialPackageInfo = struct {
     summary: []const u8,
     repository: []const u8,
     kind: PackageKind,
+    version: []const u8 = "",
+    dependencies: []const Requirement = &.{},
     commit: []const u8 = "",
     zig_hash: []const u8 = "",
     url: []const u8 = "",
+};
+
+pub const Requirement = struct {
+    name: []const u8,
+    version: []const u8,
 };
 
 const Release = struct {
@@ -23,6 +30,7 @@ const Release = struct {
     zig_hash: []const u8,
     url: []const u8,
     abi_version: ?u32 = null,
+    dependencies: []const Requirement = &.{},
 };
 
 pub const RegistryPackage = struct {
@@ -80,39 +88,111 @@ pub fn parse(allocator: std.mem.Allocator, json: []const u8) !Registry {
     return registry;
 }
 
-/// Resolve a published compatible release without a compiled-in package allowlist.
-pub fn resolve(allocator: std.mem.Allocator, json: []const u8, name: []const u8) !OfficialPackageInfo {
+/// Select a compatible published release from one registry snapshot.
+fn selectRelease(allocator: std.mem.Allocator, registry: Registry, name: []const u8, version: ?[]const u8) !OfficialPackageInfo {
     if (!validName(name, '-')) return error.InvalidPackageName;
-    const registry = try parse(allocator, json);
+    if (version) |v| _ = std.SemanticVersion.parse(v) catch return error.InvalidPackageVersion;
     var found: ?RegistryPackage = null;
     for (registry.packages) |entry| {
         if (std.mem.eql(u8, entry.name, name)) found = entry;
     }
     const entry = found orelse return error.PackageNotPublished;
-    const info: OfficialPackageInfo = .{
+    if (!std.mem.eql(u8, entry.status, "available")) return error.PackageNotPublished;
+    const kind = try parseKind(entry.kind);
+    var best: ?Release = null;
+    for (entry.releases) |release| {
+        if (!std.mem.eql(u8, release.engine_version, engine_version)) continue;
+        if (kind == .native_plugin and release.abi_version != 1) continue;
+        if (version) |v| {
+            if (!std.mem.eql(u8, v, release.version)) continue;
+        }
+        const parsed = std.SemanticVersion.parse(release.version) catch return error.InvalidRegistryEntry;
+        // Unqualified requests select stable versions; prereleases require an exact version.
+        if (version == null and parsed.pre != null) continue;
+        if (best) |previous| {
+            const previous_version = try std.SemanticVersion.parse(previous.version);
+            if (parsed.order(previous_version) != .gt) continue;
+        }
+        best = release;
+    }
+    const release = best orelse return error.NoCompatiblePackageRelease;
+    if (!validCommit(release.commit) or !validHash(release.zig_hash)) return error.InvalidRegistryEntry;
+    const expected_url = try std.fmt.allocPrint(allocator, "{s}/archive/{s}.tar.gz", .{ entry.repository, release.commit });
+    if (!std.mem.eql(u8, release.url, expected_url)) return error.InvalidRegistryEntry;
+    for (release.dependencies, 0..) |dependency, index| {
+        if (!validName(dependency.name, '-')) return error.InvalidRegistryEntry;
+        _ = std.SemanticVersion.parse(dependency.version) catch return error.InvalidRegistryEntry;
+        for (release.dependencies[0..index]) |previous| {
+            if (std.mem.eql(u8, previous.name, dependency.name)) return error.DuplicatePackageDependency;
+        }
+    }
+    return .{
         .name = entry.name,
         .module = entry.module,
         .summary = entry.description,
         .repository = entry.repository,
-        .kind = try parseKind(entry.kind),
+        .kind = kind,
+        .version = release.version,
+        .dependencies = release.dependencies,
+        .commit = release.commit,
+        .zig_hash = release.zig_hash,
+        .url = expected_url,
     };
-    if (!std.mem.eql(u8, entry.status, "available")) return error.PackageNotPublished;
-    var i = entry.releases.len;
-    while (i > 0) {
-        i -= 1;
-        const release = entry.releases[i];
-        if (!std.mem.eql(u8, release.engine_version, engine_version)) continue;
-        if (info.kind == .native_plugin and release.abi_version != 1) continue;
-        if (!validCommit(release.commit) or !validHash(release.zig_hash)) return error.InvalidRegistryEntry;
-        const expected_url = try std.fmt.allocPrint(allocator, "{s}/archive/{s}.tar.gz", .{ info.repository, release.commit });
-        if (!std.mem.eql(u8, release.url, expected_url)) return error.InvalidRegistryEntry;
-        var selected = info;
-        selected.commit = release.commit;
-        selected.zig_hash = release.zig_hash;
-        selected.url = expected_url;
-        return selected;
+}
+
+pub fn resolve(allocator: std.mem.Allocator, json: []const u8, name: []const u8) !OfficialPackageInfo {
+    return selectRelease(allocator, try parse(allocator, json), name, null);
+}
+
+const Request = struct { name: []const u8, version: ?[]const u8 };
+
+fn parseRequest(spec: []const u8) !Request {
+    if (std.mem.indexOfScalar(u8, spec, '@')) |at| {
+        const version = spec[at + 1 ..];
+        _ = std.SemanticVersion.parse(version) catch return error.InvalidPackageVersion;
+        if (!validName(spec[0..at], '-')) return error.InvalidPackageName;
+        return .{ .name = spec[0..at], .version = version };
     }
-    return error.NoCompatiblePackageRelease;
+    if (!validName(spec, '-')) return error.InvalidPackageName;
+    return .{ .name = spec, .version = null };
+}
+
+const Planner = struct {
+    allocator: std.mem.Allocator,
+    registry: Registry,
+    visiting: std.StringHashMapUnmanaged(void) = .empty,
+    selected: std.ArrayList(OfficialPackageInfo) = .empty,
+
+    fn visit(self: *Planner, request: Request, depth: usize) !void {
+        if (depth > 128 or self.selected.items.len >= 512) return error.PackageGraphTooLarge;
+        if (self.visiting.contains(request.name)) return error.PackageDependencyCycle;
+        for (self.selected.items) |package| {
+            if (!std.mem.eql(u8, package.name, request.name)) continue;
+            if (request.version) |version| {
+                if (!std.mem.eql(u8, package.version, version)) return error.PackageVersionConflict;
+            }
+            return;
+        }
+        const package = try selectRelease(self.allocator, self.registry, request.name, request.version);
+        try self.visiting.put(self.allocator, package.name, {});
+        defer _ = self.visiting.remove(package.name);
+        for (package.dependencies) |dependency| {
+            try self.visit(.{ .name = dependency.name, .version = dependency.version }, depth + 1);
+        }
+        for (self.selected.items) |previous| {
+            if (std.mem.eql(u8, previous.module, package.module)) return error.PackageModuleConflict;
+        }
+        try self.selected.append(self.allocator, package);
+    }
+};
+
+/// Dependencies precede their dependents. A single version per package is supported.
+/// Exact constraints are intentional: incompatible graphs fail rather than silently replacing modules.
+/// The caller owns an arena for the returned plan.
+pub fn resolvePlan(allocator: std.mem.Allocator, json: []const u8, spec: []const u8) ![]const OfficialPackageInfo {
+    var planner: Planner = .{ .allocator = allocator, .registry = try parse(allocator, json) };
+    try planner.visit(try parseRequest(spec), 0);
+    return planner.selected.items;
 }
 
 fn download(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
@@ -131,6 +211,12 @@ pub fn fetchRelease(allocator: std.mem.Allocator, io: std.Io, name: []const u8) 
     const json = try download(allocator, io);
     defer allocator.free(json);
     return resolve(allocator, json, name);
+}
+
+pub fn fetchPlan(allocator: std.mem.Allocator, io: std.Io, spec: []const u8) ![]const OfficialPackageInfo {
+    const json = try download(allocator, io);
+    defer allocator.free(json);
+    return resolvePlan(allocator, json, spec);
 }
 
 pub fn fetchRegistry(allocator: std.mem.Allocator, io: std.Io) !Registry {
@@ -164,4 +250,47 @@ test "registry rejects nonofficial repository identities" {
         \\{"schema_version":1,"packages":[{"name":"new-extension","repository":"https://github.com/other/new-extension","module":"new_extension","kind":"zig-module","status":"available","releases":[]}]}
     ;
     try std.testing.expectError(error.InvalidRegistryEntry, parse(arena.allocator(), json));
+}
+
+test "dependency plan is ordered and deduplicated" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const json =
+        \\{"schema_version":1,"packages":[{"name":"root","repository":"https://github.com/zengyengine/root","module":"root","kind":"zig-module","status":"available","releases":[{"version":"1.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"root-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/root/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[{"name":"left","version":"1.0.0"},{"name":"right","version":"1.0.0"}]}]},{"name":"left","repository":"https://github.com/zengyengine/left","module":"left","kind":"zig-module","status":"available","releases":[{"version":"1.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"left-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/left/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[{"name":"shared","version":"1.0.0"}]}]},{"name":"right","repository":"https://github.com/zengyengine/right","module":"right","kind":"zig-module","status":"available","releases":[{"version":"1.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"right-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/right/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[{"name":"shared","version":"1.0.0"}]}]},{"name":"shared","repository":"https://github.com/zengyengine/shared","module":"shared","kind":"zig-module","status":"available","releases":[{"version":"1.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"shared-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/shared/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[]},{"version":"2.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"shared-2.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/shared/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[]}]}]}
+    ;
+    const plan = try resolvePlan(arena.allocator(), json, "root@1.0.0");
+    try std.testing.expectEqual(@as(usize, 4), plan.len);
+    try std.testing.expectEqualStrings("shared", plan[0].name);
+    try std.testing.expectEqualStrings("1.0.0", plan[0].version);
+    try std.testing.expectEqualStrings("root", plan[3].name);
+}
+
+test "dependency cycle is rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const json =
+        \\{"schema_version":1,"packages":[{"name":"alpha","repository":"https://github.com/zengyengine/alpha","module":"alpha","kind":"zig-module","status":"available","releases":[{"version":"1.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"alpha-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/alpha/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[{"name":"beta","version":"1.0.0"}]}]},{"name":"beta","repository":"https://github.com/zengyengine/beta","module":"beta","kind":"zig-module","status":"available","releases":[{"version":"1.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"beta-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/beta/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[{"name":"alpha","version":"1.0.0"}]}]}]}
+    ;
+    try std.testing.expectError(error.PackageDependencyCycle, resolvePlan(arena.allocator(), json, "alpha"));
+}
+
+test "conflicting exact dependencies fail before installing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const json =
+        \\{"schema_version":1,"packages":[{"name":"root","repository":"https://github.com/zengyengine/root","module":"root","kind":"zig-module","status":"available","releases":[{"version":"1.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"root-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/root/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[{"name":"left","version":"1.0.0"},{"name":"right","version":"1.0.0"}]}]},{"name":"left","repository":"https://github.com/zengyengine/left","module":"left","kind":"zig-module","status":"available","releases":[{"version":"1.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"left-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/left/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[{"name":"shared","version":"1.0.0"}]}]},{"name":"right","repository":"https://github.com/zengyengine/right","module":"right","kind":"zig-module","status":"available","releases":[{"version":"1.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"right-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/right/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[{"name":"shared","version":"2.0.0"}]}]},{"name":"shared","repository":"https://github.com/zengyengine/shared","module":"shared","kind":"zig-module","status":"available","releases":[{"version":"1.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"shared-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/shared/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[]},{"version":"2.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"shared-2.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/shared/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[]}]}]}
+    ;
+    try std.testing.expectError(error.PackageVersionConflict, resolvePlan(arena.allocator(), json, "root"));
+}
+
+test "latest stable version does not depend on registry order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const json =
+        \\{"schema_version":1,"packages":[{"name":"root","repository":"https://github.com/zengyengine/root","module":"root","kind":"zig-module","status":"available","releases":[{"version":"2.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"root-2.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/root/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[]},{"version":"3.0.0-rc.1","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"root-3.0.0-rc.1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/root/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[]},{"version":"1.0.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"root-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/root/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","dependencies":[]}]}]}
+    ;
+    const plan = try resolvePlan(arena.allocator(), json, "root");
+    try std.testing.expectEqualStrings("2.0.0", plan[0].version);
+    const exact = try resolvePlan(arena.allocator(), json, "root@3.0.0-rc.1");
+    try std.testing.expectEqualStrings("3.0.0-rc.1", exact[0].version);
 }

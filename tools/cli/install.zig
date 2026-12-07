@@ -81,20 +81,25 @@ fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: Official
 pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const pkg = try @import("catalog.zig").fetchRelease(arena.allocator(), io, name);
-    if (pkg.kind != .native_plugin and !cwdFileExists(io, "build.zig.zon")) {
-        std.debug.print("'{s}' is a Zig source module and requires a Zig project; it is not a dynamic runtime plugin.\n", .{pkg.name});
-        return error.ZigProjectRequired;
+    const plan = try @import("catalog.zig").fetchPlan(arena.allocator(), io, name);
+    // Check the complete graph before modifying the project or executing package build scripts.
+    for (plan) |pkg| {
+        if (pkg.kind != .native_plugin and !cwdFileExists(io, "build.zig.zon")) {
+            std.debug.print("'{s}' is a Zig source module and requires a Zig project.\n", .{pkg.name});
+            return error.ZigProjectRequired;
+        }
+        try verifyPackageArchive(allocator, io, pkg);
     }
-    try verifyPackageArchive(allocator, io, pkg);
-    switch (pkg.kind) {
-        .native_plugin => try installNativeOfficial(allocator, io, pkg),
-        .zig_module, .runtime_provider => {
-            const save_flag = try std.fmt.allocPrint(allocator, "--save={s}", .{pkg.module});
-            defer allocator.free(save_flag);
-            try runArgv(allocator, io, &.{ "zig", "fetch", save_flag, pkg.url });
-            std.debug.print("Added pinned dependency '{s}'. Use b.dependency(\"{s}\", .{{ .target = target, .optimize = optimize }}).module(\"{s}\") in build.zig.\n", .{ pkg.name, pkg.module, pkg.module });
-        },
+    for (plan) |pkg| {
+        switch (pkg.kind) {
+            .native_plugin => try installNativeOfficial(allocator, io, pkg),
+            .zig_module, .runtime_provider => {
+                const save_flag = try std.fmt.allocPrint(allocator, "--save-exact={s}", .{pkg.module});
+                defer allocator.free(save_flag);
+                try runArgv(allocator, io, &.{ "zig", "fetch", save_flag, pkg.url });
+                std.debug.print("Added pinned dependency '{s}' ({s}). Import and register it in your project composition.\n", .{ pkg.name, pkg.version });
+            },
+        }
     }
 }
 
