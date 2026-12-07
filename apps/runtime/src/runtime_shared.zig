@@ -6,7 +6,7 @@ const hook_tracker = @import("hook_tracker.zig");
 const zengy = @import("zengy");
 const engine = zengy.core;
 const scripting_host = zengy.scripting.host;
-const features = @import("runtime_features");
+const composition = @import("runtime_composition");
 const toml_format = zengy.serialization.toml;
 const physics = zengy.physics;
 
@@ -20,11 +20,6 @@ pub fn readFileCwd(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !
     return try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024));
 }
 
-pub fn scriptLanguageForPath(path: []const u8) ![]const u8 {
-    if (std.mem.endsWith(u8, path, ".py")) return "python";
-    return error.UnsupportedScriptLanguage;
-}
-
 pub fn invokeOptionalHook(tracker: *hook_tracker.HookTracker, hook: hook_tracker.Hook, host: *scripting_host.ScriptingHost, script: scripting_host.ScriptModuleHandle, fn_name: []const u8, arg: []const u8) void {
     if (!tracker.shouldCall(hook)) return;
     const result = host.invokeScript(script, fn_name, arg);
@@ -32,7 +27,7 @@ pub fn invokeOptionalHook(tracker: *hook_tracker.HookTracker, hook: hook_tracker
         tracker.recordSuccess();
         return;
     }
-    if (std.mem.eql(u8, result.error_message, "python function not found")) {
+    if (composition.isMissingFunction(result)) {
         tracker.markMissing(hook);
         return;
     }
@@ -108,10 +103,7 @@ pub fn runHeadless(allocator: std.mem.Allocator, io: std.Io, manifest: *toml_for
     try zengy.bootstrap.registerModules(&app, .{ .profile = .headless });
 
     const entry_script: ?[]const u8 = if (manifest.entry_script.len > 0) manifest.entry_script else null;
-    if (entry_script) |path| {
-        _ = try scriptLanguageForPath(path);
-        if (comptime features.official_integrations) try app.registerModule(@import("scripting_python").module());
-    }
+    try composition.register(&app, manifest);
     try app.scheduler.addSystem(.{ .name = "runtime.headless_fixed_update", .stage = .fixed_update, .run = headlessFixedUpdateSystem });
     try app.scheduler.addSystem(.{ .name = "runtime.headless_update", .stage = .update, .run = headlessUpdateSystem });
     try app.scheduler.addSystem(.{ .name = "runtime.headless_destroy", .stage = .shutdown, .run = headlessDestroySystem });
@@ -123,7 +115,7 @@ pub fn runHeadless(allocator: std.mem.Allocator, io: std.Io, manifest: *toml_for
         const host = app.resources.get(scripting_host.ScriptingHost).?;
         const source = try readFileCwd(allocator, io, path);
         defer allocator.free(source);
-        const runtime_index = host.findRuntimeByLanguage(try scriptLanguageForPath(path)) orelse return error.MissingScriptingRuntime;
+        const runtime_index = host.findRuntimeByLanguage(try composition.scriptLanguage(manifest)) orelse return error.MissingScriptingRuntime;
         loaded_script = try host.loadScript(runtime_index, path, source);
         try app.resources.insert(HeadlessScriptState, .{ .host = host, .script = loaded_script });
         invokeOptionalHook(&app.resources.get(HeadlessScriptState).?.hooks, .start, host, loaded_script.?, "start", "");

@@ -16,23 +16,20 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     runtime_mod.addImport("zengy", mods.zengy_mod);
-    const options = b.addOptions();
-    options.addOption(bool, "official_integrations", integrations != null);
-    runtime_mod.addOptions("runtime_features", options);
+    const composition_mod = b.createModule(.{
+        .root_source_file = b.path(if (integrations != null)
+            "tests/integration/official/runtime_composition.zig"
+        else
+            "apps/runtime/src/empty_composition.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    composition_mod.addImport("zengy", mods.zengy_mod);
     if (integrations) |ext| {
-        runtime_mod.addImport("scripting_python", ext.scripting_python_mod);
-        runtime_mod.addImport("ui_markup", ext.ui_markup_mod);
+        composition_mod.addImport("scripting_python", ext.scripting_python_mod);
+        composition_mod.addImport("ui_markup", ext.ui_markup_mod);
     }
-    if (mods.desktop_profile) {
-        runtime_mod.addImport("engine", mods.engine_mod);
-        runtime_mod.addImport("window", mods.window_mod);
-        runtime_mod.addImport("window_sdl3", mods.window_sdl3_mod);
-        runtime_mod.addImport("graphics", mods.graphics_mod);
-        runtime_mod.addImport("physics", mods.physics_mod);
-        runtime_mod.addImport("ui_core", mods.ui_core_mod);
-        runtime_mod.addImport("scripting_host", mods.scripting_host_mod);
-        runtime_mod.addImport("toml_format", mods.toml_format_mod);
-    }
+    runtime_mod.addImport("runtime_composition", composition_mod);
     if (target.result.os.tag == .linux) runtime_mod.addRPathSpecial("$ORIGIN");
 
     const runtime_exe = b.addExecutable(.{

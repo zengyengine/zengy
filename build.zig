@@ -38,3 +38,18 @@ pub fn build(b: *std.Build) void {
     tests.add(b, target, optimize, mods, example_steps, integrations);
     docs.add(b, mods);
 }
+
+/// Build a project-selected runtime from an SDK dependency and a caller-provided composition.
+/// The caller must use the same target, optimize mode and profile as the SDK dependency.
+pub fn createRuntime(b: *std.Build, sdk: *std.Build.Dependency, composition: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, desktop: bool) *std.Build.Step.Compile {
+    const runtime_mod = b.createModule(.{
+        .root_source_file = sdk.path(if (desktop) "apps/runtime/src/main.zig" else "apps/runtime/src/main_headless.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    runtime_mod.addImport("zengy", sdk.module("zengy"));
+    runtime_mod.addImport("runtime_composition", composition);
+    if (target.result.os.tag == .linux) runtime_mod.addRPathSpecial("$ORIGIN");
+    return b.addExecutable(.{ .name = "zengy-runtime", .root_module = runtime_mod });
+}
