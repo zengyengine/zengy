@@ -2,6 +2,7 @@
 //! This command does not fetch packages or change the user's build.zig.
 const std = @import("std");
 const pkg = @import("pkg_manifest.zig");
+const catalog = @import("catalog.zig");
 
 pub const Generated = struct { build: []const u8, composition: []const u8 };
 
@@ -106,6 +107,13 @@ pub fn render(allocator: std.mem.Allocator, manifests: []const pkg.Manifest) !Ge
         \\}
         \\
     );
+    try source.appendSlice(allocator, "\npub const native_plugins: []const []const u8 = &.{\n");
+    for (manifests) |manifest| {
+        if (manifest.integration.?.registration.? != .native_plugin) continue;
+        // The parser restricts package names to safe characters.
+        try appendFmt(allocator, &source, "    \"{s}\",\n", .{manifest.name});
+    }
+    try source.appendSlice(allocator, "};\n");
     return .{ .build = build_src.items, .composition = source.items };
 }
 
@@ -114,6 +122,35 @@ fn writeAtomic(io: std.Io, path: []const u8, content: []const u8) !void {
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, content);
     try file.replace(io);
+}
+
+pub fn renderLock(allocator: std.mem.Allocator, lock: catalog.Lock) !Generated {
+    var manifests: std.ArrayList(pkg.Manifest) = .empty;
+    for (lock.packages) |entry| {
+        if (entry.integration_manifest.len == 0) return error.MissingIntegrationMetadata;
+        const manifest = try pkg.parse(allocator, entry.integration_manifest);
+        const integration = manifest.integration orelse return error.MissingIntegrationMetadata;
+        if (!std.mem.eql(u8, manifest.name, entry.name)) return error.PackageIdentityMismatch;
+        const kind = integration.registration orelse return error.MissingIntegrationMetadata;
+        if ((entry.kind == .native_plugin) != (kind == .native_plugin)) return error.PackageIdentityMismatch;
+        if (kind != .native_plugin and !std.mem.eql(u8, integration.module, entry.module)) return error.PackageIdentityMismatch;
+        try manifests.append(allocator, manifest);
+    }
+    return render(allocator, manifests.items);
+}
+
+pub fn writeGenerated(io: std.Io, generated: Generated) !void {
+    try std.Io.Dir.cwd().createDirPath(io, ".zengy/generated");
+    try writeAtomic(io, ".zengy/generated/packages.zig", generated.build);
+    try writeAtomic(io, ".zengy/generated/composition.zig", generated.composition);
+}
+
+pub fn composeLock(allocator: std.mem.Allocator, io: std.Io) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lock = try catalog.readLock(a, io);
+    try writeGenerated(io, try renderLock(a, lock));
 }
 
 /// Explicit local manifests in dependency-first order. The user owns build.zig and build.zig.zon.

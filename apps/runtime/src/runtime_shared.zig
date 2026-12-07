@@ -65,7 +65,9 @@ pub fn loadDynamicPlugins(allocator: std.mem.Allocator, io: std.Io, app: *engine
     const arena = arena_state.allocator();
 
     var selected: std.ArrayList([]const u8) = .empty;
-    for (manifest_plugins) |spec| {
+    const composed_plugins: []const []const u8 = if (comptime @hasDecl(composition, "native_plugins")) composition.native_plugins else &.{};
+    for ([_][]const []const u8{ manifest_plugins, composed_plugins }) |specs| {
+    for (specs) |spec| {
         const path = if (plugin_paths.isSharedLibName(spec))
             spec
         else blk: {
@@ -81,6 +83,7 @@ pub fn loadDynamicPlugins(allocator: std.mem.Allocator, io: std.Io, app: *engine
         };
         const canonical = try std.Io.Dir.cwd().realPathFileAlloc(io, path, arena);
         try selected.append(arena, canonical);
+    }
     }
     const plan = try plugin_paths.planLoadOrder(arena, selected.items);
     for (plan) |path| {

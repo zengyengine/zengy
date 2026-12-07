@@ -52,3 +52,7 @@ Zig applications have the broadest API access today. Embedded Python exposes a s
 ## License
 
 See [LICENSE](LICENSE) for the engine license and individual dependency notices for third-party code.
+
+### Managed project candidate
+
+`zengy new my-game -T zeng` creates a managed headless project; `-T edge` creates a desktop project. These initial template presets select no optional packages. Set `ZENGY_SDK_SOURCE` to a local SDK checkout or immutable SDK archive until release builds configure `-Dsdk-source`. Managed projects persist their profile in `.zengy-project`. `zengy add` reads integration metadata from the pinned official commit and regenerates project-owned composition; `zengy run` regenerates from the lock and builds the project runtime automatically. Unmanaged projects retain their explicit build configuration. The managed installation flow is a candidate awaiting CI; restore, update, remove, rollback and community-package integration remain incomplete.

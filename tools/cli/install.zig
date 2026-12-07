@@ -78,13 +78,30 @@ fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: Official
     std.debug.print("[zengy] Installed '{s}'. Select it explicitly in game.toml plugins to activate it.\n", .{pkg.name});
 }
 
+/// Read metadata from the exact verified source commit, not a mutable branch.
+fn integrationManifest(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) ![]const u8 {
+    const dir = try std.fmt.allocPrint(allocator, ".zengy/cache/metadata/{s}/{s}", .{ pkg.name, pkg.commit });
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    if (!fileExists(allocator, io, dir, "HEAD")) try runArgvIn(allocator, io, &.{ "git", "init", "--bare", "." }, dir);
+    try runArgvIn(allocator, io, &.{ "git", "fetch", "--depth=1", pkg.repository, pkg.commit }, dir);
+    const object = try std.fmt.allocPrint(allocator, "{s}:zengy.toml", .{pkg.commit});
+    const result = try std.process.run(allocator, io, .{ .argv = &.{ "git", "show", object }, .cwd = .{ .path = dir } });
+    switch (result.term) {
+        .exited => |code| if (code != 0) return error.MissingIntegrationMetadata,
+        else => return error.MissingIntegrationMetadata,
+    }
+    if (result.stdout.len > 1024 * 1024) return error.PackageManifestTooLarge;
+    return result.stdout;
+}
+
 pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const catalog = @import("catalog.zig");
     const locked = try catalog.readLock(arena.allocator(), io);
     const plan = try catalog.fetchPlan(arena.allocator(), io, name, locked);
-    const updated_lock = try catalog.mergeLock(arena.allocator(), locked, plan);
+    var updated_lock = try catalog.mergeLock(arena.allocator(), locked, plan);
+    const managed = (try @import("project.zig").managedProfile(allocator, io)) != null;
     // Check the complete graph before modifying the project or executing package build scripts.
     for (plan) |pkg| {
         if (pkg.kind != .native_plugin and !cwdFileExists(io, "build.zig.zon")) {
@@ -92,6 +109,21 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
             return error.ZigProjectRequired;
         }
         try verifyPackageArchive(allocator, io, pkg);
+    }
+    var generated: ?@import("composer.zig").Generated = null;
+    if (managed) {
+        const entries = try arena.allocator().dupe(catalog.LockEntry, updated_lock.packages);
+        for (entries) |*entry| {
+            if (entry.integration_manifest.len != 0) continue;
+            for (plan) |pkg| {
+                if (std.mem.eql(u8, entry.name, pkg.name)) {
+                    entry.integration_manifest = try integrationManifest(arena.allocator(), io, pkg);
+                    break;
+                }
+            }
+        }
+        updated_lock.packages = entries;
+        generated = try @import("composer.zig").renderLock(arena.allocator(), updated_lock);
     }
     for (plan) |pkg| {
         switch (pkg.kind) {
@@ -106,6 +138,7 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
     }
     // Persist source pins only after every package in this request installed successfully.
     try catalog.writeLock(arena.allocator(), io, updated_lock);
+    if (generated) |files| try @import("composer.zig").writeGenerated(io, files);
 }
 
 /// Runs the install flow declared by `<dir>/zengy.toml` (if any) inside the user's project:

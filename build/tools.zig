@@ -30,6 +30,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     cli_mod.addImport("assets", assets_mod);
     cli_mod.addImport("testing_sdk", testing_sdk_mod);
     cli_mod.addImport("toml_format", toml_format_mod);
+    const cli_config = b.addOptions();
+    cli_config.addOption([]const u8, "sdk_source", b.option([]const u8, "sdk-source", "Immutable SDK archive for generated projects") orelse "");
+    cli_mod.addOptions("cli_config", cli_config);
     const cli_exe = b.addExecutable(.{
         .name = "zengy",
         .root_module = cli_mod,

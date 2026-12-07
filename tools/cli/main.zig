@@ -40,10 +40,17 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "new")) {
         const proj_name = args_it.next() orelse {
-            std.debug.print("Usage: zengy new <project-name>\n", .{});
+            std.debug.print("Usage: zengy new <project-name> [-T zeng|edge]\n", .{});
             return;
         };
-        try project.scaffoldProject(allocator, init.io, proj_name);
+        var template: []const u8 = "zeng";
+        if (args_it.next()) |flag| {
+            if (!std.mem.eql(u8, flag, "-T") and !std.mem.eql(u8, flag, "--template")) return error.UnknownProjectOption;
+            template = args_it.next() orelse return error.MissingProjectTemplate;
+            if (args_it.next() != null) return error.UnknownProjectOption;
+        }
+        const sdk_source = init.environ_map.get("ZENGY_SDK_SOURCE") orelse @import("cli_config").sdk_source;
+        try project.scaffoldProject(allocator, init.io, proj_name, sdk_source, template);
         return;
     }
 

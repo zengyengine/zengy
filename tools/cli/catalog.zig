@@ -164,6 +164,7 @@ pub const LockEntry = struct {
     kind: PackageKind,
     commit: []const u8,
     zig_hash: []const u8,
+    integration_manifest: []const u8 = "",
 };
 
 pub const Lock = struct {
