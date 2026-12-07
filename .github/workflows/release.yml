@@ -53,7 +53,7 @@ jobs:
       - name: Install Windows wgpu-native SDK
         run: python3 tools/wgpu/install_wgpu.py --target windows-x86_64-gnu --output .deps/wgpu-native
       - name: Build Windows x64 (ReleaseSafe)
-        run: zig build -Dzengy-profile=desktop -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
+        run: zig build -Dzengy-profile=desktop -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe -Dsdk-source="https://github.com/${{ github.repository }}/archive/${{ needs.meta.outputs.commit }}.tar.gz"
       - name: Stage Windows release archive
         run: |
           TAG="${{ needs.meta.outputs.tag }}"
@@ -109,7 +109,7 @@ jobs:
       - name: Run tests & build Linux x64 CLI and runtime (ReleaseSafe)
         run: |
           zig build test -Doptimize=ReleaseSafe
-          zig build -Dzengy-profile=desktop -Doptimize=ReleaseSafe --search-prefix /opt/sdl3
+          zig build -Dzengy-profile=desktop -Doptimize=ReleaseSafe --search-prefix /opt/sdl3 -Dsdk-source="https://github.com/${{ github.repository }}/archive/${{ needs.meta.outputs.commit }}.tar.gz"
       - name: Stage Linux release archive
         run: |
           TAG="${{ needs.meta.outputs.tag }}"
@@ -161,7 +161,7 @@ jobs:
       - name: Install macOS arm64 wgpu-native SDK
         run: python3 tools/wgpu/install_wgpu.py --target macos-aarch64 --output .deps/wgpu-native
       - name: Build macOS arm64 CLI & runtime (ReleaseSafe)
-        run: zig build -Dzengy-profile=desktop -Doptimize=ReleaseSafe
+        run: zig build -Dzengy-profile=desktop -Doptimize=ReleaseSafe -Dsdk-source="https://github.com/${{ github.repository }}/archive/${{ needs.meta.outputs.commit }}.tar.gz"
       - name: Stage macOS release archive
         run: |
           TAG="${{ needs.meta.outputs.tag }}"
