@@ -47,6 +47,11 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "compose")) {
+        try @import("composer.zig").compose(allocator, init.io, &args_it);
+        return;
+    }
+
     if (std.mem.eql(u8, cmd, "run")) {
         try project.runProject(allocator, init.io, &args_it);
         return;
@@ -289,7 +294,7 @@ pub fn main(init: std.process.Init) !void {
         }
     } else {
         std.debug.print(
-            "Unknown command '{s}'. Available: new <name>, run, install, add <plugin>, plugin <new|list|info|validate>, doctor, packages, test-scenario, list-official. Planned: build, test, editor, export.\n",
+            "Unknown command '{s}'. Available: new <name>, compose, run, install, add <plugin>, plugin <new|list|info|validate>, doctor, packages, test-scenario, list-official. Planned: build, test, editor, export.\n",
             .{cmd},
         );
     }
