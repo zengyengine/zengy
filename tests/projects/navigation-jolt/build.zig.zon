@@ -4,6 +4,10 @@
     .fingerprint = 0x80c84efe8db964cd,
     .dependencies = .{
         .zengy = .{ .path = "../../.." },
+        .character = .{
+            .url = "https://github.com/zengyengine/character/archive/d6592906878a7988c3efeca00109578dc1e5ef96.tar.gz",
+            .hash = "character-0.1.0-nz3rAYz4AQDoyz2w-j8WCtWRURXBXy0UPAtaaCwqLm_X",
+        },
         .navigation_recast = .{
             .url = "https://github.com/zengyengine/navigation/archive/1e816f90190a56e7d0d7530e55d519e464281a56.tar.gz",
             .hash = "navigation_recast-0.1.0-9ZaHqwgRMQA7Kzb52bgtmkInIq5nVIgzfOJrUO1Oi0-Z",

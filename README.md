@@ -12,7 +12,11 @@ cd my-game
 zengy run
 ```
 
-The current starter is a small 2D script project. The planned public CLI name is `zeng`; the commands in this README use the executable that the documented source revision actually builds. The generic template interface is not implemented yet.
+The current starter is a minimal headless project without scripting, character, UI markup, navigation, physics solver or remote tooling. Optional packages are selected explicitly. The current executable is `zengy`; the planned `zeng` template interface is not implemented yet.
+
+## Build without official packages
+
+`zig build test` tests the core engine. `zig build cli` and `zig build runtime` produce generic tools without optional providers. Maintainers can explicitly select the integration manifest with `zig build test -Dofficial-integrations=true`. Examples and assets remain in this repository.
 
 ## Make it your own
 

@@ -33,7 +33,7 @@ pub fn build(b: *std.Build) void {
     const with_official = b.option(bool, "official-integrations", "Enable explicit maintainer integration examples and runtime composition") orelse false;
     const integrations: ?official.Integrations = if (with_official) official.create(b, target, optimize, mods) orelse return else null;
     const example_steps = examples.add(b, target, optimize, mods, integrations);
-    tools.add(b, target, optimize, mods, integrations);
+    tools.add(b, target, optimize, mods);
     apps.add(b, target, optimize, mods, integrations);
     tests.add(b, target, optimize, mods, example_steps, integrations);
     docs.add(b, mods);

@@ -7,7 +7,6 @@
 //! - `list-official`: lists official native plugin packages; integrated SDK features are aliases.
 //! - `plugin new|list|info|validate|build|test|add-engine|install|remove`: plugin author and dependency workflows.
 //! - `new <name>`: scaffolds a minimal game.toml project; optional providers are selected explicitly.
-//! - `typings`: writes Python `.pyi` stubs (`typings/`) and `pyrightconfig.json` in CWD.
 //! - `add <plugin>`: installs an official or community native plugin; integrated SDK names are
 //!   accepted as migration aliases and never copied into the project.
 //!
@@ -46,12 +45,6 @@ pub fn main(init: std.process.Init) !void {
             return;
         };
         try project.scaffoldProject(allocator, init.io, proj_name);
-        return;
-    }
-
-    if (std.mem.eql(u8, cmd, "typings")) {
-        try project.writePythonTypings(allocator, init.io, ".");
-        std.debug.print("Generated Python typings in ./typings/ and ./pyrightconfig.json.\n", .{});
         return;
     }
 
@@ -297,7 +290,7 @@ pub fn main(init: std.process.Init) !void {
         }
     } else {
         std.debug.print(
-            "Unknown command '{s}'. Available: new <name>, run, install, add <plugin>, plugin <new|list|info|validate>, doctor, packages, test-scenario, list-official, typings. Planned: build, test, editor, export.\n",
+            "Unknown command '{s}'. Available: new <name>, run, install, add <plugin>, plugin <new|list|info|validate>, doctor, packages, test-scenario, list-official. Planned: build, test, editor, export.\n",
             .{cmd},
         );
     }
