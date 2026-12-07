@@ -2,7 +2,6 @@ name: Managed ecosystem candidate
 on:
   push:
     branches: [test/managed-ecosystem]
-    paths: ['tools/ci/candidate_package_smoke.py', '.github/workflows/managed-ecosystem-candidate.yml']
   workflow_dispatch:
 permissions:
   contents: read
