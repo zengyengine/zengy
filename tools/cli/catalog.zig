@@ -308,7 +308,7 @@ pub fn writeLock(allocator: std.mem.Allocator, io: std.Io, lock: Lock) !void {
     try validateLock(lock);
     const json = try std.json.Stringify.valueAlloc(allocator, lock, .{ .whitespace = .indent_2 });
     defer allocator.free(json);
-    var file = try std.Io.Dir.cwd().createFileAtomic(io, lock_path, .{});
+    var file = try std.Io.Dir.cwd().createFileAtomic(io, lock_path, .{ .replace = true });
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, json);
     try file.file.writeStreamingAll(io, "\n");
