@@ -6,7 +6,7 @@ const hook_tracker = @import("hook_tracker.zig");
 const zengy = @import("zengy");
 const engine = zengy.core;
 const scripting_host = zengy.scripting.host;
-const scripting_python = zengy.scripting.python;
+const features = @import("runtime_features");
 const toml_format = zengy.serialization.toml;
 const physics = zengy.physics;
 
@@ -110,7 +110,7 @@ pub fn runHeadless(allocator: std.mem.Allocator, io: std.Io, manifest: *toml_for
     const entry_script: ?[]const u8 = if (manifest.entry_script.len > 0) manifest.entry_script else null;
     if (entry_script) |path| {
         _ = try scriptLanguageForPath(path);
-        try app.registerModule(scripting_python.module());
+        if (comptime features.official_integrations) try app.registerModule(@import("scripting_python").module());
     }
     try app.scheduler.addSystem(.{ .name = "runtime.headless_fixed_update", .stage = .fixed_update, .run = headlessFixedUpdateSystem });
     try app.scheduler.addSystem(.{ .name = "runtime.headless_update", .stage = .update, .run = headlessUpdateSystem });

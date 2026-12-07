@@ -45,29 +45,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     character_mod.addImport("scene", scene_mod);
     character_mod.addImport("animation", animation_mod);
 
-    // External dependencies (validated for Zig 0.17.1)
-    const z_toml_dep = b.dependency("z_toml", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const lookout_dep = b.dependency("lookout", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const yyjson_dep = b.dependency("yyjson", .{});
-
-    const translate_yyjson = b.addTranslateC(.{
-        .root_source_file = yyjson_dep.path("src/yyjson.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const yyjson_c_mod = translate_yyjson.createModule();
-    yyjson_c_mod.addIncludePath(yyjson_dep.path("src"));
-    yyjson_c_mod.addCSourceFile(.{
-        .file = yyjson_dep.path("src/yyjson.c"),
-        .flags = &.{"-std=c11"},
-    });
-
     // PocketPy v2.2.0 (MIT) vendored in the official scripting-python package.
     const pocketpy_c_mod = blk: {
         const translate_pocketpy = b.addTranslateC(.{

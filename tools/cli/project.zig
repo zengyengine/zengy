@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const features = @import("cli_features");
 
 pub fn writeFileRelative(io: std.Io, path: []const u8, content: []const u8) !void {
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
@@ -9,11 +10,11 @@ pub fn writeFileRelative(io: std.Io, path: []const u8, content: []const u8) !voi
     try file.writeStreamingAll(io, content);
 }
 
-pub const PY_ZENGY_INIT_PYI = @embedFile("py_zengy_init_pyi");
+pub const PY_ZENGY_INIT_PYI = if (features.official_integrations) @embedFile("py_zengy_init_pyi") else "";
 
-pub const PY_ZENGY_INPUT_PYI = @embedFile("py_zengy_input_pyi");
+pub const PY_ZENGY_INPUT_PYI = if (features.official_integrations) @embedFile("py_zengy_input_pyi") else "";
 
-pub const PY_ZENGY_KEY_PYI = @embedFile("py_zengy_key_pyi");
+pub const PY_ZENGY_KEY_PYI = if (features.official_integrations) @embedFile("py_zengy_key_pyi") else "";
 
 pub const PYRIGHT_CONFIG_JSON =
     \\{
@@ -51,6 +52,7 @@ pub const STARTER_MAIN_PY =
 ;
 
 pub fn writePythonTypings(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8) !void {
+    if (!features.official_integrations) return error.PythonProviderNotConfigured;
     const typings_zengy_dir = try std.fmt.allocPrint(allocator, "{s}/typings/zengy", .{base_dir});
     defer allocator.free(typings_zengy_dir);
     try std.Io.Dir.cwd().createDirPath(io, typings_zengy_dir);
@@ -71,10 +73,6 @@ pub fn writePythonTypings(allocator: std.mem.Allocator, io: std.Io, base_dir: []
 pub fn scaffoldProject(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(io, name);
 
-    const scripts_dir = try std.fmt.allocPrint(allocator, "{s}/scripts", .{name});
-    defer allocator.free(scripts_dir);
-    try std.Io.Dir.cwd().createDirPath(io, scripts_dir);
-
     const toml_path = try std.fmt.allocPrint(allocator, "{s}/game.toml", .{name});
     defer allocator.free(toml_path);
     const toml_src = try std.fmt.allocPrint(allocator,
@@ -83,20 +81,12 @@ pub fn scaffoldProject(allocator: std.mem.Allocator, io: std.Io, name: []const u
         \\width = 1280
         \\height = 720
         \\mode = "2d"
-        \\entry_script = "scripts/main.py"
         \\plugins = []
         \\
     , .{name});
     defer allocator.free(toml_src);
     try writeFileRelative(io, toml_path, toml_src);
-
-    const main_py_path = try std.fmt.allocPrint(allocator, "{s}/scripts/main.py", .{name});
-    defer allocator.free(main_py_path);
-    try writeFileRelative(io, main_py_path, STARTER_MAIN_PY);
-
-    try writePythonTypings(allocator, io, name);
-
-    std.debug.print("Created zengy project '{s}/' (with scripts/main.py + Python typings):\n  cd {s}\n  zengy run\n", .{ name, name });
+    std.debug.print("Created minimal project '{s}/'. Add packages explicitly for optional features.\n", .{name});
 }
 
 pub fn runProject(allocator: std.mem.Allocator, io: std.Io, args_it: anytype) !void {

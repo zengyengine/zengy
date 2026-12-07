@@ -2,9 +2,10 @@
 
 const std = @import("std");
 const Modules = @import("modules.zig").Modules;
+const Integrations = @import("official_integrations.zig").Integrations;
 
 /// Adds the CLI (`cli`, `run-cli`) and benchmark (`run-bench`) targets.
-pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mods: Modules) void {
+pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mods: Modules, integrations: ?Integrations) void {
     const engine_mod = mods.engine_mod;
     const window_mod = mods.window_mod;
     const graphics_mod = mods.graphics_mod;
@@ -30,15 +31,20 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     cli_mod.addImport("assets", assets_mod);
     cli_mod.addImport("testing_sdk", testing_sdk_mod);
     cli_mod.addImport("toml_format", toml_format_mod);
-    cli_mod.addAnonymousImport("py_zengy_init_pyi", .{
-        .root_source_file = mods.python_dep.path("typings/zengy/__init__.pyi"),
-    });
-    cli_mod.addAnonymousImport("py_zengy_input_pyi", .{
-        .root_source_file = mods.python_dep.path("typings/zengy/input.pyi"),
-    });
-    cli_mod.addAnonymousImport("py_zengy_key_pyi", .{
-        .root_source_file = mods.python_dep.path("typings/zengy/Key.pyi"),
-    });
+    const options = b.addOptions();
+    options.addOption(bool, "official_integrations", integrations != null);
+    cli_mod.addOptions("cli_features", options);
+    if (integrations) |ext| {
+        cli_mod.addAnonymousImport("py_zengy_init_pyi", .{
+            .root_source_file = ext.python_dep.path("typings/zengy/__init__.pyi"),
+        });
+        cli_mod.addAnonymousImport("py_zengy_input_pyi", .{
+            .root_source_file = ext.python_dep.path("typings/zengy/input.pyi"),
+        });
+        cli_mod.addAnonymousImport("py_zengy_key_pyi", .{
+            .root_source_file = ext.python_dep.path("typings/zengy/Key.pyi"),
+        });
+    }
 
     const cli_exe = b.addExecutable(.{
         .name = "zengy",

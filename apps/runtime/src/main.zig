@@ -25,9 +25,8 @@ const window_sdl3 = @import("window_sdl3");
 const graphics = @import("graphics");
 const physics = @import("physics");
 const ui_core = @import("ui_core");
-const ui_markup = @import("ui_markup");
 const scripting_host = @import("scripting_host");
-const scripting_python = @import("scripting_python");
+const features = @import("runtime_features");
 const toml_format = @import("toml_format");
 
 const RuntimeState = struct {
@@ -197,7 +196,7 @@ pub fn main(init: std.process.Init) !void {
     });
     if (entry_script) |sp| {
         _ = try runtime_shared.scriptLanguageForPath(sp);
-        try app.registerModule(scripting_python.module());
+        if (comptime features.official_integrations) try app.registerModule(@import("scripting_python").module());
     }
 
     try app.resources.insert(window_sdl3.WindowConfig, .{
@@ -226,7 +225,11 @@ pub fn main(init: std.process.Init) !void {
     if (ui_path) |up| {
         const ui_src = try runtime_shared.readFileCwd(allocator, io, up);
         defer allocator.free(ui_src);
-        try ui_markup.parseIntoTree(allocator, ui_src, tree);
+        if (comptime features.official_integrations) {
+            try @import("ui_markup").parseIntoTree(allocator, ui_src, tree);
+        } else {
+            return error.MissingUiFrontend;
+        }
         has_ui = true;
     }
 

@@ -48,6 +48,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const wgpu_root = mods.wgpu_root;
     const wgpu_present = mods.wgpu_present;
     const wgpu_missing = mods.wgpu_missing;
+    const wgpu_examples_step = b.step("build-wgpu-examples", "Install the examples that run on the wgpu stack");
 
     if (integrations) |ext| {
         const recast_dep = ext.navigation_dep.builder.dependency("zrecast", .{ .target = target, .optimize = optimize });
@@ -603,6 +604,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .root_module = visual_ui_mod,
         });
         if (wgpu_missing) |fail| visual_ui_exe.step.dependOn(&fail.step) else b.installArtifact(visual_ui_exe);
+        wgpu_examples_step.dependOn(&b.addInstallArtifact(visual_ui_exe, .{}).step);
 
         const run_visual_ui = b.addSystemCommand(&.{"zig-out/bin/visual-ui.exe"});
         run_visual_ui.setCwd(b.path("."));
@@ -636,6 +638,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .root_module = visual_pg_mod,
         });
         if (wgpu_missing) |fail| visual_pg_exe.step.dependOn(&fail.step) else b.installArtifact(visual_pg_exe);
+        wgpu_examples_step.dependOn(&b.addInstallArtifact(visual_pg_exe, .{}).step);
 
         const run_visual_pg = b.addSystemCommand(&.{"zig-out/bin/visual-playground.exe"});
         run_visual_pg.setCwd(b.path("."));
@@ -707,6 +710,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .root_module = visual_py_mod,
         });
         if (wgpu_missing) |fail| visual_py_exe.step.dependOn(&fail.step) else b.installArtifact(visual_py_exe);
+        wgpu_examples_step.dependOn(&b.addInstallArtifact(visual_py_exe, .{}).step);
 
         const run_visual_py = b.addSystemCommand(&.{"zig-out/bin/visual-python.exe"});
         run_visual_py.setCwd(b.path("."));
@@ -839,6 +843,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .root_module = visual_char_anim_mod,
         });
         if (wgpu_missing) |fail| visual_char_anim_exe.step.dependOn(&fail.step) else b.installArtifact(visual_char_anim_exe);
+        wgpu_examples_step.dependOn(&b.addInstallArtifact(visual_char_anim_exe, .{}).step);
 
         const run_visual_char_anim = b.addSystemCommand(&.{b.fmt("zig-out/bin/visual-character-animation{s}", .{target.result.exeFileExt()})});
         run_visual_char_anim.setCwd(b.path("."));
@@ -1182,8 +1187,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     run_visual_prism_step.dependOn(&run_visual_prism.step);
 
     // Builds and installs only the examples already running on wgpu (plus runtime DLLs), without the SDL GPU ones.
-    const wgpu_examples_step = b.step("build-wgpu-examples", "Install the examples that run on the wgpu stack");
-    for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_ui_exe, visual_pg_exe, visual_py_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_pbr_exe, visual_city_exe, visual_prism_exe, visual_custom_mat_exe, visual_char_anim_exe }) |exe| {
+    for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_pbr_exe, visual_city_exe, visual_prism_exe, visual_custom_mat_exe }) |exe| {
         wgpu_examples_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
     if (wgpu_present and target.result.os.tag == .windows) {
