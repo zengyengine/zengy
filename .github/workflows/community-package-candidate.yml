@@ -1,0 +1,192 @@
+name: Community package candidate
+on:
+  push:
+    branches: [refac/optional-official-packages, refac/local-package-sources]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: community-package-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - run: zig test tools/cli/community_source.zig
+      - run: zig test tools/cli/project_operation.zig
+      - run: zig test tools/cli/pkg_manifest.zig
+      - run: zig test tools/cli/catalog.zig
+      - run: zig test apps/runtime/src/plugin_paths.zig
+      - run: zig build test -Doptimize=ReleaseSafe --summary all
+      - run: zig build cli -Doptimize=ReleaseSafe --summary all
+      - name: Check managed project operation exclusion
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          ZENGY_SDK_SOURCE="$sdk" "$sdk/zig-out/bin/zengy" new guard_fixture
+          cd guard_fixture
+          touch .zengy/operation.lock
+          if "$sdk/zig-out/bin/zengy" run --ticks 1 > output.log 2>&1; then
+            echo "Concurrent invocation unexpectedly succeeded"; exit 1
+          fi
+          grep -F ProjectOperationBusy output.log
+          test -f .zengy/operation.lock
+          rm .zengy/operation.lock
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F '"status":"ok"' output.log
+          test ! -e .zengy/operation.lock
+      - name: Compose an editable local package
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          mkdir -p local_provider
+          cd local_provider
+          zig init
+          cp "$sdk/tests/integration/composer/provider/build.zig" .
+          cp "$sdk/tests/integration/composer/provider/src/root.zig" src/root.zig
+          { printf 'version = "0.1.0"\nengine = "0.3.0"\n'; cat "$sdk/tests/integration/composer/provider/zengy.toml"; } > zengy.toml
+          cd ..
+          ZENGY_SDK_SOURCE="$sdk" "$sdk/zig-out/bin/zengy" new local_game
+          cd local_game
+          "$sdk/zig-out/bin/zengy" add ../local_provider
+          cp "$sdk/tests/integration/project-runtime/"{game.toml,fixture.script} .
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F 'fixture provider invoked' output.log
+          rm -rf .zengy/generated
+          "$sdk/zig-out/bin/zengy" install
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F 'fixture provider invoked' output.log
+          "$sdk/zig-out/bin/zengy" remove fixture-provider
+          python3 -c 'import json; assert not json.load(open("zengy.lock.json"))["packages"]'
+          test -d ../local_provider
+      - name: Recover interrupted and failed managed transactions
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP/local_game"
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          files = {
+              "build_zig": "build.zig",
+              "build_zon": "build.zig.zon",
+              "package_lock": "zengy.lock.json",
+              "generated_build": ".zengy/generated/packages.zig",
+              "generated_composition": ".zengy/generated/composition.zig",
+          }
+          snapshot = {"version": 1, **{key: Path(path).read_text() if Path(path).exists() else None for key, path in files.items()}}
+          Path("expected-transaction.json").write_text(json.dumps(snapshot))
+          Path(".zengy/transaction.json").write_text(json.dumps(snapshot))
+          Path("build.zig.zon").write_text("interrupted write")
+          Path("zengy.lock.json").unlink()
+          Path(".zengy/generated/packages.zig").write_text("interrupted composition")
+          Path(".zengy/operation.lock").touch()
+          PY
+          if "$sdk/zig-out/bin/zengy" run --ticks 1 > output.log 2>&1; then
+            echo "Interrupted operation lock was ignored"; exit 1
+          fi
+          grep -F ProjectOperationBusy output.log
+          test -f .zengy/transaction.json
+          rm .zengy/operation.lock
+          "$sdk/zig-out/bin/zengy" install 2>&1 | tee output.log
+          grep -F 'Recovered interrupted managed package transaction' output.log
+          test ! -e .zengy/transaction.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          snapshot = json.loads(Path("expected-transaction.json").read_text())
+          assert Path("build.zig.zon").read_text() == snapshot["build_zon"]
+          assert Path("zengy.lock.json").read_text() == snapshot["package_lock"]
+          PY
+          cp build.zig.zon original.zon
+          cp game.toml original-game.toml
+          "$sdk/zig-out/bin/zengy" add ../local_provider
+          cp original.zon build.zig.zon
+          sed -i 's/^plugins = .*/plugins = ["missing-plugin.so"]/' game.toml
+          if "$sdk/zig-out/bin/zengy" install > output.log 2>&1; then
+            echo "Install with missing explicit library unexpectedly succeeded"; exit 1
+          fi
+          grep -F 'Recovered interrupted managed package transaction' output.log
+          cmp build.zig.zon original.zon
+          test ! -e .zengy/transaction.json
+          mv original-game.toml game.toml
+          "$sdk/zig-out/bin/zengy" install
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F 'fixture provider invoked' output.log
+      - name: Build, reload and remove an editable native plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          mkdir native_provider
+          cd native_provider
+          zig init
+          cp "$sdk/examples/plugins/native-c/plugin.c" .
+          cp "$sdk/include/engine_extension.h" .
+          # The host may suppress informational ABI logs in ReleaseSafe.
+          # Emit an independent marker from the actual start callback.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("plugin.c")
+          source = path.read_text()
+          old = 'log_msg(state->host, 1, "c-plugin: started");'
+          assert source.count(old) == 1
+          source = source.replace('#include <stdlib.h>', '#include <stdlib.h>\n#include <stdio.h>')
+          source = source.replace(old, old + '\n    fputs("c-plugin: started\\n", stderr);\n    fflush(stderr);')
+          path.write_text(source)
+          PY
+          cat > build.zig <<'ZIG'
+          const std = @import("std");
+          pub fn build(b: *std.Build) void {
+              const mod = b.createModule(.{
+                  .target = b.standardTargetOptions(.{}),
+                  .optimize = b.standardOptimizeOption(.{}),
+                  .link_libc = true,
+              });
+              mod.addIncludePath(b.path("."));
+              mod.addCSourceFile(.{ .file = b.path("plugin.c"), .flags = &.{"-std=c11"} });
+              const lib = b.addLibrary(.{ .name = "native_fixture", .linkage = .dynamic, .root_module = mod });
+              b.installArtifact(lib);
+          }
+          ZIG
+          cat > zengy.toml <<'TOML'
+          name = "native-fixture"
+          version = "0.1.0"
+          engine = "0.3.0"
+          [integration]
+          registration = "native"
+          TOML
+          cd ..
+          ZENGY_SDK_SOURCE="$sdk" "$sdk/zig-out/bin/zengy" new native_game
+          cd native_game
+          "$sdk/zig-out/bin/zengy" add ../native_provider
+          grep -F 'native-fixture@local' .zengy/generated/composition.zig
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F '"dynamic_plugins":1' output.log
+          grep -F 'c-plugin: started' output.log
+          sed -i 's/c-plugin: started/c-plugin: edited/' ../native_provider/plugin.c
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F 'c-plugin: edited' output.log
+          if grep -F 'c-plugin: started' output.log; then
+            echo "Stale local native plugin executed"; exit 1
+          fi
+          rm -rf .zengy/plugins/native-fixture/local
+          "$sdk/zig-out/bin/zengy" install
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F '"dynamic_plugins":1' output.log
+          "$sdk/zig-out/bin/zengy" remove native-fixture
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F '"dynamic_plugins":0' output.log
+          test -d ../native_provider
+      - name: Verify community graph resolution and shared dependency lifetime
+        run: python3 tools/ci/community_graph_smoke.py "$GITHUB_WORKSPACE"

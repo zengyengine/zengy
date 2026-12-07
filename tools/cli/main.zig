@@ -4,12 +4,10 @@
 //! - `doctor`: validates ABI version, module graph resolution, and service count.
 //! - `packages`: prints resolved topological module order and registered providers.
 //! - `test-scenario`: runs a deterministic TOML scenario and outputs a structured JSON report.
-//! - `list-official`: lists official native plugin packages; integrated SDK features are aliases.
+//! - `list-official`: lists packages declared in the official registry.
 //! - `plugin new|list|info|validate|build|test|add-engine|install|remove`: plugin author and dependency workflows.
-//! - `new <name>`: scaffolds a game.toml + starter Python script + IDE typings project.
-//! - `typings`: writes Python `.pyi` stubs (`typings/`) and `pyrightconfig.json` in CWD.
-//! - `add <plugin>`: installs an official or community native plugin; integrated SDK names are
-//!   accepted as migration aliases and never copied into the project.
+//! - `new <name>`: scaffolds a minimal game.toml project; optional providers are selected explicitly.
+//! - `add <package>`: installs a registry, Git or local package. Native plugins are activated explicitly in game.toml.
 //!
 //! Usage:
 //!   zig build run-cli
@@ -39,24 +37,47 @@ pub fn main(init: std.process.Init) !void {
     defer args_it.deinit();
     _ = args_it.next(); // skip executable name
     const cmd = args_it.next() orelse "doctor";
+    const operation = @import("project_operation.zig");
+    const locked = operation.requiresLock(cmd) and (try project.managedProfile(allocator, init.io)) != null;
+    if (locked) try operation.acquire(init.io);
+    defer if (locked) operation.release(init.io);
+    if (locked) try operation.recover(allocator, init.io);
+    const transactional = locked and operation.requiresTransaction(cmd);
+    if (transactional) try operation.begin(allocator, init.io);
+    dispatch(init, &args_it, cmd) catch |err| {
+        if (transactional) operation.recover(allocator, init.io) catch |recovery_error| {
+            std.debug.print("Package recovery failed: {s}. Keep the transaction journal and retry after resolving the filesystem error.\n", .{@errorName(recovery_error)});
+        };
+        return err;
+    };
+    if (transactional) try operation.commit(init.io);
+}
 
+fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
+    const allocator = init.gpa;
     if (std.mem.eql(u8, cmd, "new")) {
         const proj_name = args_it.next() orelse {
-            std.debug.print("Usage: zengy new <project-name>\n", .{});
+            std.debug.print("Usage: zengy new <project-name> [-T zeng|edge]\n", .{});
             return;
         };
-        try project.scaffoldProject(allocator, init.io, proj_name);
+        var template: []const u8 = "zeng";
+        if (args_it.next()) |flag| {
+            if (!std.mem.eql(u8, flag, "-T") and !std.mem.eql(u8, flag, "--template")) return error.UnknownProjectOption;
+            template = args_it.next() orelse return error.MissingProjectTemplate;
+            if (args_it.next() != null) return error.UnknownProjectOption;
+        }
+        const sdk_source = init.environ_map.get("ZENGY_SDK_SOURCE") orelse @import("cli_config").sdk_source;
+        try project.scaffoldProject(allocator, init.io, proj_name, sdk_source, template);
         return;
     }
 
-    if (std.mem.eql(u8, cmd, "typings")) {
-        try project.writePythonTypings(allocator, init.io, ".");
-        std.debug.print("Generated Python typings in ./typings/ and ./pyrightconfig.json.\n", .{});
+    if (std.mem.eql(u8, cmd, "compose")) {
+        try @import("composer.zig").compose(allocator, init.io, args_it);
         return;
     }
 
     if (std.mem.eql(u8, cmd, "run")) {
-        try project.runProject(allocator, init.io, &args_it);
+        try project.runProject(allocator, init.io, args_it, init.environ_map.get("ZENGY_WGPU_ROOT"), init.environ_map.get("ZENGY_SDL3_ROOT"));
         return;
     }
 
@@ -71,8 +92,11 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "list-official")) {
         std.debug.print("Official packages from the registry (zengy add <name>):\n", .{});
-        for (catalog.OFFICIAL_PACKAGES) |pkg| {
-            std.debug.print("  - {s:<18} {s} [{s}{s}]\n", .{ pkg.name, pkg.summary, @tagName(pkg.kind), if (pkg.bundled) ", bundled" else "" });
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const registry = try catalog.fetchRegistry(arena.allocator(), init.io);
+        for (registry.packages) |pkg| {
+            std.debug.print("  - {s:<18} {s} [{s}, {s}]\n", .{ pkg.name, pkg.description, pkg.kind, pkg.status });
         }
         return;
     }
@@ -175,6 +199,21 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "update")) {
+        install.g_fork_path = init.environ_map.get("ZENGY_FORK");
+        const name = args_it.next() orelse return error.MissingPackageName;
+        if (args_it.next() != null) return error.InvalidPackageArguments;
+        try install.updateOfficial(allocator, init.io, name);
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "remove")) {
+        const name = args_it.next() orelse return error.MissingPackageName;
+        if (args_it.next() != null) return error.InvalidPackageArguments;
+        try install.removeOfficial(allocator, init.io, name);
+        return;
+    }
+
     if (std.mem.eql(u8, cmd, "add")) {
         install.g_fork_path = init.environ_map.get("ZENGY_FORK");
         var pkg_spec: ?[]const u8 = null;
@@ -185,8 +224,9 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("Official package versions are pinned by the registry; --ref is no longer supported.\n", .{});
                 return error.UnsupportedPackageRef;
             } else if (pkg_spec == null) {
+                if (std.mem.startsWith(u8, a, "-")) return error.InvalidPackageArguments;
                 pkg_spec = a;
-            }
+            } else return error.InvalidPackageArguments;
         }
         const spec = pkg_spec orelse {
             std.debug.print("Usage: zengy add [--fork=<zengy-checkout>] <package | owner/repo[@tag] | github-url | ./local-path>\n", .{});
@@ -294,7 +334,7 @@ pub fn main(init: std.process.Init) !void {
         }
     } else {
         std.debug.print(
-            "Unknown command '{s}'. Available: new <name>, run, install, add <plugin>, plugin <new|list|info|validate>, doctor, packages, test-scenario, list-official, typings. Planned: build, test, editor, export.\n",
+            "Unknown command '{s}'. Available: new <name>, compose, run, install, remove <package>, add <package>, plugin <new|list|info|validate>, doctor, packages, test-scenario, list-official. Planned: build, test, editor, export.\n",
             .{cmd},
         );
     }

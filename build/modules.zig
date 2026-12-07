@@ -5,11 +5,6 @@ const std = @import("std");
 
 /// Modules shared by the other build files. Field names match the local names used in `create`.
 pub const Modules = struct {
-    character_dep: *std.Build.Dependency,
-    python_dep: *std.Build.Dependency,
-    markup_dep: *std.Build.Dependency,
-    remote_dep: *std.Build.Dependency,
-    navigation_dep: *std.Build.Dependency,
     engine_mod: *std.Build.Module,
     zengy_mod: *std.Build.Module,
     bootstrap_runtime_mod: *std.Build.Module,
@@ -18,7 +13,6 @@ pub const Modules = struct {
     window_mod: *std.Build.Module,
     graphics_mod: *std.Build.Module,
     ui_core_mod: *std.Build.Module,
-    ui_markup_mod: *std.Build.Module,
     ui_widgets_mod: *std.Build.Module,
     ui_plume_mod: *std.Build.Module,
     scripting_host_mod: *std.Build.Module,
@@ -27,14 +21,12 @@ pub const Modules = struct {
     prefab_mod: *std.Build.Module,
     physics_mod: *std.Build.Module,
     animation_mod: *std.Build.Module,
-    character_mod: *std.Build.Module,
     toml_format_mod: *std.Build.Module,
     json_format_mod: *std.Build.Module,
     persistence_mod: *std.Build.Module,
     navigation_mod: *std.Build.Module,
     file_watcher_mod: *std.Build.Module,
     testing_sdk_mod: *std.Build.Module,
-    scripting_python_mod: *std.Build.Module,
     input_mod: *std.Build.Module,
     input_haptics_mod: *std.Build.Module,
     camera_mod: *std.Build.Module,
@@ -46,7 +38,6 @@ pub const Modules = struct {
     shapes_mod: *std.Build.Module,
     dev_tools_mod: *std.Build.Module,
     picking_mod: *std.Build.Module,
-    remote_mod: *std.Build.Module,
     log_mod: *std.Build.Module,
     window_sdl3_mod: *std.Build.Module,
     input_sdl3_mod: *std.Build.Module,
@@ -77,12 +68,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         @panic("Invalid -Dzengy-profile value. Supported profiles: headless, desktop.");
     const profile_options = b.addOptions();
     profile_options.addOption([]const u8, "compiled_profile", selected_profile_name);
-
-    const character_dep = b.dependency("character_pkg", .{ .@"source-only" = true });
-    const python_dep = b.dependency("python_pkg", .{ .@"source-only" = true });
-    const markup_dep = b.dependency("markup_pkg", .{ .@"source-only" = true });
-    const remote_dep = b.dependency("remote_pkg", .{ .@"source-only" = true });
-    const navigation_dep = b.dependency("navigation_pkg", .{ .@"source-only" = true });
 
     // Legacy headless core SDK module ("engine").
     const engine_mod = b.addModule("engine", .{
@@ -127,13 +112,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     ui_core_mod.addImport("engine", engine_mod);
     ui_core_mod.addImport("graphics", graphics_mod);
-
-    const ui_markup_mod = b.createModule(.{
-        .root_source_file = markup_dep.path("src/ui_markup.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    ui_markup_mod.addImport("ui_core", ui_core_mod);
 
     const ui_widgets_mod = b.createModule(.{
         .root_source_file = b.path("src/ui/widgets/ui_widgets.zig"),
@@ -202,15 +180,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     animation_mod.addImport("engine", engine_mod);
     animation_mod.addImport("scene", scene_mod);
     animation_mod.addImport("assets", assets_mod);
-
-    const character_mod = b.addModule("character", .{
-        .root_source_file = character_dep.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    character_mod.addImport("engine", engine_mod);
-    character_mod.addImport("scene", scene_mod);
-    character_mod.addImport("animation", animation_mod);
 
     // External dependencies (validated for Zig 0.17.1)
     const z_toml_dep = b.dependency("z_toml", .{
@@ -283,35 +252,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     testing_sdk_mod.addImport("graphics", graphics_mod);
     testing_sdk_mod.addImport("ui_core", ui_core_mod);
     testing_sdk_mod.addImport("toml_format", toml_format_mod);
-
-    // PocketPy v2.2.0 (MIT) vendored in the official scripting-python package.
-    const pocketpy_c_mod = blk: {
-        const translate_pocketpy = b.addTranslateC(.{
-            .root_source_file = python_dep.path("src/pocketpy_bundle.h"),
-            .target = target,
-            .optimize = optimize,
-        });
-        translate_pocketpy.addIncludePath(python_dep.path("third_party/pocketpy"));
-        const mod = translate_pocketpy.createModule();
-        mod.addIncludePath(python_dep.path("third_party/pocketpy"));
-        mod.addCSourceFile(.{
-            .file = python_dep.path("third_party/pocketpy/pocketpy.c"),
-            .flags = &.{ "-std=c11", "-DPK_ENABLE_OS=0" },
-        });
-        // PocketPy's `socket` module uses Winsock on Windows.
-        if (target.result.os.tag == .windows) mod.linkSystemLibrary("ws2_32", .{});
-        break :blk mod;
-    };
-
-    const scripting_python_mod = b.createModule(.{
-        .root_source_file = python_dep.path("src/scripting_python.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    scripting_python_mod.addImport("engine", engine_mod);
-    scripting_python_mod.addImport("scripting_host", scripting_host_mod);
-    scripting_python_mod.addImport("pocketpy_c", pocketpy_c_mod);
 
     const default_plugins_mod = b.createModule(.{
         .root_source_file = b.path("src/bootstrap/default_modules.zig"),
@@ -420,11 +360,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     picking_mod.addImport("input", input_mod);
     picking_mod.addImport("render_3d", render_3d_mod);
 
-    const remote_mod = b.createModule(.{
-        .root_source_file = remote_dep.path("src/remote.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
     const log_mod = b.addModule("log", .{
         .root_source_file = b.path("src/diagnostics/logging/log.zig"),
         .target = target,
@@ -447,11 +382,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     helios_mod.addImport("engine", engine_mod);
     helios_mod.addImport("prism", prism_mod);
-
-    remote_mod.addImport("engine", engine_mod);
-    remote_mod.addImport("dev_tools", dev_tools_mod);
-    remote_mod.addImport("picking", picking_mod);
-    remote_mod.addImport("log", log_mod);
 
     // SDL 3.4.20 (zlib) vendored in third_party/sdl3 (Windows x64 binaries).
     const sdl3_c_mod = blk: {
@@ -669,11 +599,9 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     zengy_mod.addImport("physics", physics_mod);
     zengy_mod.addImport("animation", animation_mod);
     zengy_mod.addImport("ui_core", ui_core_mod);
-    zengy_mod.addImport("ui_markup", ui_markup_mod);
     zengy_mod.addImport("ui_widgets", ui_widgets_mod);
     zengy_mod.addImport("ui_plume", ui_plume_mod);
     zengy_mod.addImport("scripting_host", scripting_host_mod);
-    zengy_mod.addImport("scripting_python", scripting_python_mod);
     zengy_mod.addImport("toml_format", toml_format_mod);
     zengy_mod.addImport("json_format", json_format_mod);
     zengy_mod.addImport("persistence", persistence_mod);
@@ -688,7 +616,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     zengy_mod.addImport("shapes", shapes_mod);
     zengy_mod.addImport("dev_tools", dev_tools_mod);
     zengy_mod.addImport("picking", picking_mod);
-    zengy_mod.addImport("remote", remote_mod);
     zengy_mod.addImport("log", log_mod);
     zengy_mod.addImport("testing", testing_sdk_mod);
     zengy_mod.addImport("file_watcher", file_watcher_mod);
@@ -708,11 +635,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     }
 
     return .{
-        .character_dep = character_dep,
-        .python_dep = python_dep,
-        .markup_dep = markup_dep,
-        .remote_dep = remote_dep,
-        .navigation_dep = navigation_dep,
         .engine_mod = engine_mod,
         .zengy_mod = zengy_mod,
         .bootstrap_runtime_mod = bootstrap_runtime_mod,
@@ -721,7 +643,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .window_mod = window_mod,
         .graphics_mod = graphics_mod,
         .ui_core_mod = ui_core_mod,
-        .ui_markup_mod = ui_markup_mod,
         .ui_widgets_mod = ui_widgets_mod,
         .ui_plume_mod = ui_plume_mod,
         .scripting_host_mod = scripting_host_mod,
@@ -730,14 +651,12 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .prefab_mod = prefab_mod,
         .physics_mod = physics_mod,
         .animation_mod = animation_mod,
-        .character_mod = character_mod,
         .toml_format_mod = toml_format_mod,
         .json_format_mod = json_format_mod,
         .persistence_mod = persistence_mod,
         .navigation_mod = navigation_mod,
         .file_watcher_mod = file_watcher_mod,
         .testing_sdk_mod = testing_sdk_mod,
-        .scripting_python_mod = scripting_python_mod,
         .input_mod = input_mod,
         .input_haptics_mod = input_haptics_mod,
         .camera_mod = camera_mod,
@@ -749,7 +668,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .shapes_mod = shapes_mod,
         .dev_tools_mod = dev_tools_mod,
         .picking_mod = picking_mod,
-        .remote_mod = remote_mod,
         .log_mod = log_mod,
         .window_sdl3_mod = window_sdl3_mod,
         .input_sdl3_mod = input_sdl3_mod,

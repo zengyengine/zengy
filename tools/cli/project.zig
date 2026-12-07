@@ -1,4 +1,4 @@
-//! Project scaffolding, Python typings and the `zengy run` launcher (spawns the `zengy-runtime` executable).
+//! Project scaffolding and the `zengy run` launcher (spawns the `zengy-runtime` executable).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -9,97 +9,128 @@ pub fn writeFileRelative(io: std.Io, path: []const u8, content: []const u8) !voi
     try file.writeStreamingAll(io, content);
 }
 
-pub const PY_ZENGY_INIT_PYI = @embedFile("py_zengy_init_pyi");
-
-pub const PY_ZENGY_INPUT_PYI = @embedFile("py_zengy_input_pyi");
-
-pub const PY_ZENGY_KEY_PYI = @embedFile("py_zengy_key_pyi");
-
-pub const PYRIGHT_CONFIG_JSON =
-    \\{
-    \\  "include": ["scripts"],
-    \\  "extraPaths": ["typings"]
+pub const managed_marker = ".zengy-project";
+pub const managed_build =
+    \\//! Project build entrypoint. Generated wiring lives in .zengy/generated/.
+    \\const std = @import("std");
+    \\pub fn build(b: *std.Build) void {
+    \\    @import(".zengy/generated/packages.zig").build(b);
     \\}
     \\
 ;
 
-pub const STARTER_MAIN_PY =
-    \\import zengy
-    \\from zengy import Key
-    \\
-    \\x = 600.0
-    \\y = 320.0
-    \\
-    \\
-    \\def start():
-    \\    zengy.log("zengy game started!")
-    \\
-    \\
-    \\def update(dt):
-    \\    global x, y
-    \\    speed = 300.0 * float(dt)
-    \\    if zengy.input.is_key_down(Key.A) or zengy.input.is_key_down(Key.LEFT):
-    \\        x -= speed
-    \\    if zengy.input.is_key_down(Key.D) or zengy.input.is_key_down(Key.RIGHT):
-    \\        x += speed
-    \\    if zengy.input.is_key_down(Key.W) or zengy.input.is_key_down(Key.UP):
-    \\        y -= speed
-    \\    if zengy.input.is_key_down(Key.S) or zengy.input.is_key_down(Key.DOWN):
-    \\        y += speed
-    \\    zengy.draw_rect(x, y, 64.0, 64.0, 0.25, 0.75, 1.0, 1.0)
-    \\
-;
-
-pub fn writePythonTypings(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8) !void {
-    const typings_zengy_dir = try std.fmt.allocPrint(allocator, "{s}/typings/zengy", .{base_dir});
-    defer allocator.free(typings_zengy_dir);
-    try std.Io.Dir.cwd().createDirPath(io, typings_zengy_dir);
-
-    const files = [_]struct { rel: []const u8, content: []const u8 }{
-        .{ .rel = "typings/zengy/__init__.pyi", .content = PY_ZENGY_INIT_PYI },
-        .{ .rel = "typings/zengy/input.pyi", .content = PY_ZENGY_INPUT_PYI },
-        .{ .rel = "typings/zengy/Key.pyi", .content = PY_ZENGY_KEY_PYI },
-        .{ .rel = "pyrightconfig.json", .content = PYRIGHT_CONFIG_JSON },
+pub fn managedProfile(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, managed_marker, allocator, .limited(128)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
     };
-    for (files) |f| {
-        const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_dir, f.rel });
-        defer allocator.free(path);
-        try writeFileRelative(io, path, f.content);
-    }
+    defer allocator.free(raw);
+    const profile = std.mem.trim(u8, raw, " \r\n\t");
+    if (std.mem.eql(u8, profile, "headless")) return "headless";
+    if (std.mem.eql(u8, profile, "desktop")) return "desktop";
+    return error.InvalidManagedProject;
 }
 
-pub fn scaffoldProject(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
+pub fn scaffoldProject(allocator: std.mem.Allocator, io: std.Io, name: []const u8, sdk_source: []const u8, template: []const u8) !void {
+    if (name.len == 0 or name.len > 64 or !std.ascii.isAlphabetic(name[0])) return error.InvalidProjectName;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return error.InvalidProjectName;
+    const profile: []const u8 = if (std.ascii.eqlIgnoreCase(template, "zeng")) "headless" else if (std.ascii.eqlIgnoreCase(template, "edge")) "desktop" else return error.UnknownProjectTemplate;
+    if (sdk_source.len == 0) {
+        std.debug.print("No SDK source configured. Set ZENGY_SDK_SOURCE to an immutable SDK archive or a local SDK checkout.\n", .{});
+        return error.MissingSdkSource;
+    }
+    if (std.Io.Dir.cwd().access(io, name, .{})) |_| return error.ProjectAlreadyExists else |err| {
+        if (err != error.FileNotFound) return err;
+    }
     try std.Io.Dir.cwd().createDirPath(io, name);
-
-    const scripts_dir = try std.fmt.allocPrint(allocator, "{s}/scripts", .{name});
-    defer allocator.free(scripts_dir);
-    try std.Io.Dir.cwd().createDirPath(io, scripts_dir);
-
-    const toml_path = try std.fmt.allocPrint(allocator, "{s}/game.toml", .{name});
-    defer allocator.free(toml_path);
-    const toml_src = try std.fmt.allocPrint(allocator,
+    const process = @import("process.zig");
+    try process.runArgvIn(allocator, io, &.{ "zig", "init" }, name);
+    if (std.mem.startsWith(u8, sdk_source, "https://")) {
+        try process.runArgvIn(allocator, io, &.{ "zig", "fetch", "--save-exact=zengy", sdk_source }, name);
+    } else {
+        try @import("plugin_commands.zig").installEngineDependency(allocator, io, sdk_source, name);
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const generated = try @import("composer.zig").render(alloc, &.{});
+    const dir = try std.fmt.allocPrint(alloc, "{s}/.zengy/generated", .{name});
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/build.zig", .{name}), managed_build);
+    try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/.zengy/generated/packages.zig", .{name}), generated.build);
+    try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/.zengy/generated/composition.zig", .{name}), generated.composition);
+    const toml_src = try std.fmt.allocPrint(alloc,
         \\[game]
         \\title = "{s}"
         \\width = 1280
         \\height = 720
-        \\mode = "2d"
-        \\entry_script = "scripts/main.py"
+        \\mode = "{s}"
         \\plugins = []
         \\
-    , .{name});
-    defer allocator.free(toml_src);
-    try writeFileRelative(io, toml_path, toml_src);
-
-    const main_py_path = try std.fmt.allocPrint(allocator, "{s}/scripts/main.py", .{name});
-    defer allocator.free(main_py_path);
-    try writeFileRelative(io, main_py_path, STARTER_MAIN_PY);
-
-    try writePythonTypings(allocator, io, name);
-
-    std.debug.print("Created zengy project '{s}/' (with scripts/main.py + Python typings):\n  cd {s}\n  zengy run\n", .{ name, name });
+    , .{ name, if (std.mem.eql(u8, profile, "desktop")) "2d" else "headless" });
+    try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/game.toml", .{name}), toml_src);
+    try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/.gitignore", .{name}), ".zengy/\n.zig-cache/\nzig-out/\n");
+    try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/{s}", .{ name, managed_marker }), profile);
+    std.debug.print("Created managed project '{s}/' ({s}). Add packages explicitly.\n", .{ name, template });
 }
 
-pub fn runProject(allocator: std.mem.Allocator, io: std.Io, args_it: anytype) !void {
+fn copyDesktopLibrary(allocator: std.mem.Allocator, io: std.Io, root: []const u8, name: []const u8) !void {
+    const library_dir = try std.fs.path.join(allocator, &.{ root, "lib" });
+    defer allocator.free(library_dir);
+    const cwd = std.Io.Dir.cwd();
+    var source = try cwd.openDir(io, library_dir, .{});
+    defer source.close(io);
+    var output = try cwd.openDir(io, "zig-out/bin", .{});
+    defer output.close(io);
+    try source.copyFile(name, output, name, io, .{});
+}
+
+/// Use development libraries from the distributed CLI bundle by default.
+/// Source checkouts may explicitly select their own compatible SDK roots.
+fn buildDesktop(allocator: std.mem.Allocator, io: std.Io, executable_dir: ?[]const u8, wgpu_override: ?[]const u8, sdl_override: ?[]const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const process = @import("process.zig");
+    const bundled_wgpu: ?[]const u8 = if (executable_dir) |dir| try std.fs.path.join(a, &.{ dir, "sdk", "wgpu-native" }) else null;
+    const bundled_sdl: ?[]const u8 = if (executable_dir) |dir| try std.fs.path.join(a, &.{ dir, "sdk", "sdl3" }) else null;
+    const default_wgpu = if (bundled_wgpu) |root| blk: {
+        if (process.fileExists(a, io, root, "include/webgpu/webgpu.h")) break :blk root;
+        break :blk ".deps/wgpu-native";
+    } else ".deps/wgpu-native";
+    const wgpu_root = cwd.realPathFileAlloc(io, wgpu_override orelse default_wgpu, a) catch |err| {
+        std.debug.print("Desktop SDK missing: install the desktop CLI bundle or set ZENGY_WGPU_ROOT to the pinned wgpu-native SDK.\n", .{});
+        return err;
+    };
+    if (!process.fileExists(a, io, wgpu_root, "include/webgpu/webgpu.h")) return error.MissingDesktopSdk;
+    const sdl_root: ?[]const u8 = if (sdl_override) |root| try cwd.realPathFileAlloc(io, root, a) else if (bundled_sdl) |root| blk: {
+        if (process.fileExists(a, io, root, "lib")) break :blk root;
+        break :blk null;
+    } else null;
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ "zig", "build", "runtime", "-Doptimize=ReleaseSafe", "-Dzengy-profile=desktop", try std.fmt.allocPrint(a, "-Dwgpu-root={s}", .{wgpu_root}) });
+    if (sdl_root) |root| try argv.appendSlice(a, &.{ "--search-prefix", root });
+    try process.runArgv(a, io, argv.items);
+    const wgpu_name = switch (builtin.os.tag) {
+        .windows => "wgpu_native.dll",
+        .macos => "libwgpu_native.dylib",
+        .linux => "libwgpu_native.so",
+        else => return error.UnsupportedDesktopPlatform,
+    };
+    try copyDesktopLibrary(a, io, wgpu_root, wgpu_name);
+    if (sdl_root) |root| {
+        const sdl_name = switch (builtin.os.tag) {
+            .windows => "SDL3.dll",
+            .macos => "libSDL3.0.dylib",
+            .linux => "libSDL3.so.0",
+            else => unreachable,
+        };
+        try copyDesktopLibrary(a, io, root, sdl_name);
+    }
+}
+
+pub fn runProject(allocator: std.mem.Allocator, io: std.Io, args_it: anytype, wgpu_override: ?[]const u8, sdl_override: ?[]const u8) !void {
     const runtime_bin = if (builtin.os.tag == .windows) "zengy-runtime.exe" else "zengy-runtime";
     const executable_dir = std.process.executableDirPathAlloc(io, allocator) catch null;
     defer if (executable_dir) |path| allocator.free(path);
@@ -115,15 +146,44 @@ pub fn runProject(allocator: std.mem.Allocator, io: std.Io, args_it: anytype) !v
 
     var argv_list: std.ArrayList([]const u8) = .empty;
     defer argv_list.deinit(allocator);
-    try argv_list.append(allocator, runtime_path);
+    // A static provider is compiled in the project, never injected into the distributed runtime.
+    // Opt in explicitly; a manifest-only project keeps using the standalone runtime.
+    const first_arg = args_it.next();
+    const profile = try managedProfile(allocator, io);
+    const explicit_runtime = first_arg != null and std.mem.eql(u8, first_arg.?, "--project-runtime");
+    if (profile != null or explicit_runtime) {
+        if (profile != null) {
+            try @import("composer.zig").composeLock(allocator, io);
+            try @import("install.zig").refreshLocalNative(allocator, io);
+        }
+        if (!@import("process.zig").cwdFileExists(io, "build.zig") or !@import("process.zig").cwdFileExists(io, "build.zig.zon")) {
+            std.debug.print("[zengy] --project-runtime requires a Zig project with a run build step.\n", .{});
+            return error.ZigProjectRequired;
+        }
+        if (profile) |p| {
+            if (std.mem.eql(u8, p, "desktop")) {
+                try buildDesktop(allocator, io, executable_dir, wgpu_override, sdl_override);
+            } else {
+                try @import("process.zig").runArgv(allocator, io, &.{ "zig", "build", "runtime", "-Doptimize=ReleaseSafe", "-Dzengy-profile=headless" });
+            }
+        } else try @import("process.zig").runArgv(allocator, io, &.{ "zig", "build", "runtime", "-Doptimize=ReleaseSafe" });
+        // Run the installed artifact directly; Zig 0.17 no longer exposes b.args.
+        try argv_list.append(allocator, if (builtin.os.tag == .windows) "zig-out/bin/zengy-runtime.exe" else "./zig-out/bin/zengy-runtime");
+        if (!explicit_runtime) {
+            if (first_arg) |arg| try argv_list.append(allocator, arg);
+        }
+    } else {
+        try argv_list.append(allocator, runtime_path);
+        if (first_arg) |arg| try argv_list.append(allocator, arg);
+    }
     while (args_it.next()) |arg| {
         try argv_list.append(allocator, arg);
     }
 
     var child = std.process.spawn(io, .{ .argv = argv_list.items }) catch |err| {
         std.debug.print(
-            "[zengy] Could not start '{s}': {}. Install zengy-runtime beside the CLI or make it available on PATH.\n",
-            .{ runtime_bin, err },
+            "[zengy] Could not start '{s}': {}. Ensure the selected runtime or Zig toolchain is available.\n",
+            .{ argv_list.items[0], err },
         );
         return err;
     };

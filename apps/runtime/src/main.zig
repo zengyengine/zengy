@@ -20,15 +20,14 @@ const hook_tracker = @import("hook_tracker.zig");
 const runtime_shared = @import("runtime_shared.zig");
 const zengy = @import("zengy");
 const engine = zengy.core;
-const window = @import("window");
-const window_sdl3 = @import("window_sdl3");
-const graphics = @import("graphics");
-const physics = @import("physics");
-const ui_core = @import("ui_core");
-const ui_markup = @import("ui_markup");
-const scripting_host = @import("scripting_host");
-const scripting_python = @import("scripting_python");
-const toml_format = @import("toml_format");
+const window = zengy.platform.window;
+const window_sdl3 = zengy.platform.sdl3.window;
+const graphics = zengy.renderer.gpu;
+const physics = zengy.physics;
+const ui_core = zengy.ui.core;
+const scripting_host = zengy.scripting.host;
+const composition = @import("runtime_composition");
+const toml_format = zengy.serialization.toml;
 
 const RuntimeState = struct {
     allocator: std.mem.Allocator,
@@ -67,7 +66,7 @@ fn runtimeFixedUpdateSystem(ctx: *engine.SystemContext) !void {
 fn runtimeUpdateSystem(ctx: *engine.SystemContext) !void {
     const st = ctx.resources.get(RuntimeState) orelse return;
 
-    // Sync Window InputService -> ScriptInputState for Python scripts.
+    // Sync input state for registered scripting providers.
     if (st.app.resources.get(scripting_host.ScriptInputState)) |sinp| {
         sinp.mouse_x = st.input.mouse_x;
         sinp.mouse_y = st.input.mouse_y;
@@ -195,10 +194,7 @@ pub fn main(init: std.process.Init) !void {
         .profile = .desktop,
         .renderer = .{ .ui = ui_path != null },
     });
-    if (entry_script) |sp| {
-        _ = try runtime_shared.scriptLanguageForPath(sp);
-        try app.registerModule(scripting_python.module());
-    }
+    try composition.register(&app, &manifest);
 
     try app.resources.insert(window_sdl3.WindowConfig, .{
         .title = title,
@@ -226,7 +222,7 @@ pub fn main(init: std.process.Init) !void {
     if (ui_path) |up| {
         const ui_src = try runtime_shared.readFileCwd(allocator, io, up);
         defer allocator.free(ui_src);
-        try ui_markup.parseIntoTree(allocator, ui_src, tree);
+        try composition.loadUi(allocator, ui_src, tree, &manifest);
         has_ui = true;
     }
 
@@ -236,7 +232,7 @@ pub fn main(init: std.process.Init) !void {
         const host = host_opt.?;
         const src = try runtime_shared.readFileCwd(allocator, io, sp);
         defer allocator.free(src);
-        const rt_idx = host.findRuntimeByLanguage(try runtime_shared.scriptLanguageForPath(sp)) orelse return error.MissingScriptingRuntime;
+        const rt_idx = host.findRuntimeByLanguage(try composition.scriptLanguage(&manifest)) orelse return error.MissingScriptingRuntime;
         loaded_script = try host.loadScript(rt_idx, sp, src);
     }
 

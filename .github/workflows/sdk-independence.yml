@@ -1,0 +1,146 @@
+name: SDK independence
+on:
+  push:
+    branches: [main, staging, refac/local-package-sources]
+  pull_request:
+    branches: [main, staging]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  standalone:
+    name: Core SDK without official packages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - name: Remove maintainer package manifest from the available sources
+        run: |
+          mkdir -p "$RUNNER_TEMP/isolated-sdk"
+          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/isolated-sdk"
+          cd "$RUNNER_TEMP/isolated-sdk"
+          # No official package URLs may appear in the consumer manifest.
+          ! grep -E 'zengyengine/(character|navigation|physics-jolt|scripting-python|ui-markup|remote)/archive/' build.zig.zon
+          rm -rf tests/integration/official
+          # A lazy local dependency still requires its manifest in some Zig versions;
+          # an empty stand-in deliberately cannot resolve any provider.
+          mkdir -p tests/integration/official
+          printf '%s\n' '.{ .name = .zengy_official_integrations, .version = "0.1.0", .fingerprint = 0x9907ddd65d2fa478, .paths = .{ "build.zig", "build.zig.zon" } }' > tests/integration/official/build.zig.zon
+          printf '%s\n' 'const std = @import("std"); pub fn build(b: *std.Build) void { _ = b; @panic("Official integration manifest was resolved by default"); }' > tests/integration/official/build.zig
+          zig build -Dsdk-only=true --summary all
+          zig build test -Doptimize=ReleaseSafe --summary all
+          zig build cli -Doptimize=ReleaseSafe
+          zig build runtime -Doptimize=ReleaseSafe
+          zig build docs -Dzengy-profile=headless
+          zig build docs-check -Dzengy-profile=headless
+      - name: Build an external project with its own scripting provider
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/isolated-sdk"
+          fixture="$RUNNER_TEMP/zengy_project_fixture"
+          mkdir -p "$fixture"
+          cd "$fixture"
+          zig init
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path("build.zig.zon")
+          original = p.read_text()
+          name = re.search(r"\.name\s*=\s*(\.\w+)", original).group(1)
+          fingerprint = re.search(r"\.fingerprint\s*=\s*(0x[0-9a-fA-F]+)", original).group(1)
+          p.write_text(f""".{{
+              .name = {name},
+              .version = "0.1.0",
+              .fingerprint = {fingerprint},
+              .minimum_zig_version = "0.17.1",
+              .dependencies = .{{ .zengy = .{{ .path = "../isolated-sdk" }} }},
+              .paths = .{{ "build.zig", "build.zig.zon", "composition.zig", "game.toml", "fixture.script" }},
+          }}\n""")
+          PY
+          cp "$sdk/tests/integration/project-runtime/"{build.zig,composition.zig,game.toml,fixture.script} .
+          mkdir -p .zengy/plugins
+          printf 'not a shared library' > .zengy/plugins/unused.so
+          "$sdk/zig-out/bin/zengy" run --project-runtime --ticks 1 2>&1 | tee result.log
+          grep -F 'fixture provider invoked' result.log
+          grep -F '"dynamic_plugins":0' result.log
+          grep -F '"status":"ok"' result.log
+          # A named package that was not installed is an error, not silently ignored.
+          sed -i 's/plugins = \[\]/plugins = ["missing-plugin"]/' game.toml
+          if zig build run -Doptimize=ReleaseSafe > missing.log 2>&1; then
+            echo "Runtime accepted an uninstalled package" >&2
+            exit 1
+          fi
+          grep -F 'PluginPackageNotInstalled' missing.log
+      - name: Generate and execute a third-party package composition
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/isolated-sdk"
+          fixture="$RUNNER_TEMP/composer_fixture"
+          mkdir -p "$fixture/provider"
+          cd "$fixture/provider"
+          zig init
+          cp "$sdk/tests/integration/composer/provider/"build.zig .
+          cp "$sdk/tests/integration/composer/provider/"zengy.toml .
+          cp "$sdk/tests/integration/composer/provider/src/root.zig" src/root.zig
+          cd "$fixture"
+          zig init
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path("build.zig.zon")
+          original = p.read_text()
+          name = re.search(r"\.name\s*=\s*(\.\w+)", original).group(1)
+          fingerprint = re.search(r"\.fingerprint\s*=\s*(0x[0-9a-fA-F]+)", original).group(1)
+          p.write_text(f""".{{
+              .name = {name},
+              .version = "0.1.0",
+              .fingerprint = {fingerprint},
+              .minimum_zig_version = "0.17.1",
+              .dependencies = .{{
+                  .zengy = .{{ .path = "../isolated-sdk" }},
+                  .fixture_provider = .{{ .path = "provider" }},
+              }},
+              .paths = .{{ "build.zig", "build.zig.zon", ".zengy", "provider", "game.toml", "fixture.script" }},
+          }}\n""")
+          PY
+          printf '%s\n' 'const std = @import("std"); pub fn build(b: *std.Build) void { @import(".zengy/generated/packages.zig").build(b); }' > build.zig
+          cp "$sdk/tests/integration/project-runtime/"{game.toml,fixture.script} .
+          "$sdk/zig-out/bin/zengy" compose provider/zengy.toml
+          "$sdk/zig-out/bin/zengy" run --project-runtime --ticks 1 2>&1 | tee generated.log
+          grep -F 'fixture provider invoked' generated.log
+          grep -F '"status":"ok"' generated.log
+          # Recomposition is deterministic and does not modify the project build file.
+          cp .zengy/generated/packages.zig before.zig
+          "$sdk/zig-out/bin/zengy" compose provider/zengy.toml
+          cmp before.zig .zengy/generated/packages.zig
+      - name: Scaffold and run a managed project without official packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/isolated-sdk"
+          cd "$RUNNER_TEMP"
+          ZENGY_SDK_SOURCE="$sdk" "$sdk/zig-out/bin/zengy" new managed_fixture -T zeng
+          cd managed_fixture
+          test -f .zengy-project
+          rm -rf .zengy/generated
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee result.log
+          grep -F '"status":"ok"' result.log
+          grep -F '"dynamic_plugins":0' result.log
+  integrations:
+    name: Explicit maintainer integration build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - run: zig build test -Dofficial-integrations=true -Doptimize=ReleaseSafe --summary all
+      - run: zig build run-village -Dofficial-integrations=true -Doptimize=ReleaseSafe

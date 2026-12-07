@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const modules = @import("build/modules.zig");
+const official = @import("build/official_integrations.zig");
 const examples = @import("build/examples.zig");
 const tools = @import("build/tools.zig");
 const apps = @import("build/apps.zig");
@@ -29,9 +30,27 @@ pub fn build(b: *std.Build) void {
     const sdk_only = b.option(bool, "sdk-only", "Export SDK modules without maintainer tools, examples, tests, and runtime artifacts") orelse false;
     const mods = modules.create(b, target, optimize);
     if (sdk_only) return;
-    const example_steps = examples.add(b, target, optimize, mods);
+    const with_official = b.option(bool, "official-integrations", "Enable explicit maintainer integration examples and runtime composition") orelse false;
+    const integrations: ?official.Integrations = if (with_official) official.create(b, target, optimize, mods) orelse return else null;
+    const example_steps = examples.add(b, target, optimize, mods, integrations);
     tools.add(b, target, optimize, mods);
-    apps.add(b, target, optimize, mods);
-    tests.add(b, target, optimize, mods, example_steps);
+    apps.add(b, target, optimize, mods, integrations);
+    tests.add(b, target, optimize, mods, example_steps, integrations);
     docs.add(b, mods);
+}
+
+/// Build a project-selected runtime from an SDK dependency and a caller-provided composition.
+/// The caller must use the same target, optimize mode and profile as the SDK dependency.
+pub fn createRuntime(b: *std.Build, sdk: *std.Build.Dependency, composition: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, desktop: bool) *std.Build.Step.Compile {
+    const runtime_mod = b.createModule(.{
+        .root_source_file = sdk.path(if (desktop) "apps/runtime/src/main.zig" else "apps/runtime/src/main_headless.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    runtime_mod.addImport("zengy", sdk.module("zengy"));
+    runtime_mod.addImport("runtime_composition", composition);
+    if (target.result.os.tag == .linux) runtime_mod.addRPathSpecial("$ORIGIN");
+    if (target.result.os.tag == .macos) runtime_mod.addRPathSpecial("@loader_path");
+    return b.addExecutable(.{ .name = "zengy-runtime", .root_module = runtime_mod });
 }

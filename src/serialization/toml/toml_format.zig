@@ -121,14 +121,18 @@ pub const TomlService = struct {
         height: u32 = 720,
         mode: []const u8,
         entry_script: []const u8,
+        script_language: []const u8 = "",
         ui: []const u8,
+        ui_format: []const u8 = "",
         plugins: []const []const u8 = &.{},
 
         pub fn deinit(self: *GameManifest, allocator: std.mem.Allocator) void {
             allocator.free(self.title);
             allocator.free(self.mode);
             allocator.free(self.entry_script);
+            allocator.free(self.script_language);
             allocator.free(self.ui);
+            allocator.free(self.ui_format);
             for (self.plugins) |p| allocator.free(p);
             if (self.plugins.len > 0) allocator.free(self.plugins);
         }
@@ -149,6 +153,8 @@ pub const TomlService = struct {
         const title_s = if (tbl.get("title")) |v| (if (v == .string) v.string else "Zengy Game") else "Zengy Game";
         const mode_s = if (tbl.get("mode")) |v| (if (v == .string) v.string else "2d") else "2d";
         const script_s = if (tbl.get("entry_script")) |v| (if (v == .string) v.string else "") else "";
+        const language_s = if (tbl.get("script_language")) |v| (if (v == .string) v.string else "") else "";
+        const format_s = if (tbl.get("ui_format")) |v| (if (v == .string) v.string else "") else "";
         const ui_s = if (tbl.get("ui")) |v| (if (v == .string) v.string else "") else "";
         const w: u32 = if (tbl.get("width")) |v| (if (v == .integer and v.integer.value > 0) @intCast(v.integer.value) else 1280) else 1280;
         const h: u32 = if (tbl.get("height")) |v| (if (v == .integer and v.integer.value > 0) @intCast(v.integer.value) else 720) else 720;
@@ -174,6 +180,10 @@ pub const TomlService = struct {
         errdefer allocator.free(mode_copy);
         const script_copy = try allocator.dupe(u8, script_s);
         errdefer allocator.free(script_copy);
+        const language_copy = try allocator.dupe(u8, language_s);
+        errdefer allocator.free(language_copy);
+        const format_copy = try allocator.dupe(u8, format_s);
+        errdefer allocator.free(format_copy);
         const ui_copy = try allocator.dupe(u8, ui_s);
         errdefer allocator.free(ui_copy);
 
@@ -183,7 +193,9 @@ pub const TomlService = struct {
             .height = h,
             .mode = mode_copy,
             .entry_script = script_copy,
+            .script_language = language_copy,
             .ui = ui_copy,
+            .ui_format = format_copy,
             .plugins = try plugins_list.toOwnedSlice(allocator),
         };
     }

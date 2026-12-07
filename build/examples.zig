@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Modules = @import("modules.zig").Modules;
+const Integrations = @import("official_integrations.zig").Integrations;
 
 /// Build pieces other build files depend on.
 pub const Result = struct {
@@ -9,16 +10,15 @@ pub const Result = struct {
     install_c_physics_plugins: *std.Build.Step,
     capture_check_step: *std.Build.Step,
     plugin_example_test_steps: [3]*std.Build.Step,
-    ui_examples_test_step: *std.Build.Step,
+    ui_examples_test_step: ?*std.Build.Step,
 };
 
 /// Adds all examples. Returns the pieces the test suite depends on.
-pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mods: Modules) Result {
+pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mods: Modules, integrations: ?Integrations) Result {
     const engine_mod = mods.engine_mod;
     const window_mod = mods.window_mod;
     const graphics_mod = mods.graphics_mod;
     const ui_core_mod = mods.ui_core_mod;
-    const ui_markup_mod = mods.ui_markup_mod;
     const ui_widgets_mod = mods.ui_widgets_mod;
     const ui_plume_mod = mods.ui_plume_mod;
     const scripting_host_mod = mods.scripting_host_mod;
@@ -26,7 +26,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const scene_mod = mods.scene_mod;
     const physics_mod = mods.physics_mod;
     const testing_sdk_mod = mods.testing_sdk_mod;
-    const scripting_python_mod = mods.scripting_python_mod;
     const input_mod = mods.input_mod;
     const input_haptics_mod = mods.input_haptics_mod;
     const camera_mod = mods.camera_mod;
@@ -49,33 +48,36 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const wgpu_root = mods.wgpu_root;
     const wgpu_present = mods.wgpu_present;
     const wgpu_missing = mods.wgpu_missing;
+    const wgpu_examples_step = b.step("build-wgpu-examples", "Install the examples that run on the wgpu stack");
 
-    const recast_dep = mods.navigation_dep.builder.dependency("zrecast", .{ .target = target, .optimize = optimize });
-    const village_navigation_mod = b.createModule(.{
-        .root_source_file = mods.navigation_dep.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .link_libcpp = true,
-    });
-    village_navigation_mod.addImport("engine", engine_mod);
-    village_navigation_mod.addImport("zengy", mods.zengy_mod);
-    village_navigation_mod.addImport("character", mods.character_mod);
-    village_navigation_mod.addImport("zrecast", recast_dep.module("zrecast"));
-    const village_mod = b.createModule(.{
-        .root_source_file = b.path("examples/navigation/village.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .link_libcpp = true,
-    });
-    village_mod.addImport("engine", engine_mod);
-    village_mod.addImport("zengy", mods.zengy_mod);
-    village_mod.addImport("character", mods.character_mod);
-    village_mod.addImport("navigation_recast", village_navigation_mod);
-    const village_exe = b.addExecutable(.{ .name = "village", .root_module = village_mod });
-    const run_village = b.addRunArtifact(village_exe);
-    b.step("run-village", "Run the headless village navigation example").dependOn(&run_village.step);
+    if (integrations) |ext| {
+        const recast_dep = ext.navigation_dep.builder.dependency("zrecast", .{ .target = target, .optimize = optimize });
+        const village_navigation_mod = b.createModule(.{
+            .root_source_file = ext.navigation_dep.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .link_libcpp = true,
+        });
+        village_navigation_mod.addImport("engine", engine_mod);
+        village_navigation_mod.addImport("zengy", mods.zengy_mod);
+        village_navigation_mod.addImport("character", ext.character_mod);
+        village_navigation_mod.addImport("zrecast", recast_dep.module("zrecast"));
+        const village_mod = b.createModule(.{
+            .root_source_file = b.path("examples/navigation/village.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .link_libcpp = true,
+        });
+        village_mod.addImport("engine", engine_mod);
+        village_mod.addImport("zengy", mods.zengy_mod);
+        village_mod.addImport("character", ext.character_mod);
+        village_mod.addImport("navigation_recast", village_navigation_mod);
+        const village_exe = b.addExecutable(.{ .name = "village", .root_module = village_mod });
+        const run_village = b.addRunArtifact(village_exe);
+        b.step("run-village", "Run the headless village navigation example").dependOn(&run_village.step);
+    }
 
     const fog_of_war_mod = b.createModule(.{
         .root_source_file = b.path("examples/plugins/fog-of-war/plugin.zig"),
@@ -325,34 +327,36 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     install_c_physics_plugins.dependOn(&install_c_physics_consumer.step);
     install_c_physics_plugins.dependOn(&install_c_physics_backend.step);
 
-    // Integrated Playground example (`examples/playground`)
-    const playground_mod = b.createModule(.{
-        .root_source_file = b.path("examples/playground/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    playground_mod.addImport("engine", engine_mod);
-    playground_mod.addImport("window", window_mod);
-    playground_mod.addImport("graphics", graphics_mod);
-    playground_mod.addImport("ui_core", ui_core_mod);
-    playground_mod.addImport("ui_markup", ui_markup_mod);
-    playground_mod.addImport("scripting_host", scripting_host_mod);
-    playground_mod.addImport("assets", assets_mod);
-    playground_mod.addImport("scene", scene_mod);
-    playground_mod.addImport("camera", camera_mod);
-    playground_mod.addImport("render_3d", render_3d_mod);
+    if (integrations) |ext| {
+        // Integrated Playground example (`examples/playground`)
+        const playground_mod = b.createModule(.{
+            .root_source_file = b.path("examples/playground/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        playground_mod.addImport("engine", engine_mod);
+        playground_mod.addImport("window", window_mod);
+        playground_mod.addImport("graphics", graphics_mod);
+        playground_mod.addImport("ui_core", ui_core_mod);
+        playground_mod.addImport("ui_markup", ext.ui_markup_mod);
+        playground_mod.addImport("scripting_host", scripting_host_mod);
+        playground_mod.addImport("assets", assets_mod);
+        playground_mod.addImport("scene", scene_mod);
+        playground_mod.addImport("camera", camera_mod);
+        playground_mod.addImport("render_3d", render_3d_mod);
 
-    const playground_exe = b.addExecutable(.{
-        .name = "playground",
-        .root_module = playground_mod,
-    });
-    b.installArtifact(playground_exe);
+        const playground_exe = b.addExecutable(.{
+            .name = "playground",
+            .root_module = playground_mod,
+        });
+        b.installArtifact(playground_exe);
 
-    const run_playground = b.addRunArtifact(playground_exe);
-    run_playground.step.dependOn(&install_c_plugin.step);
-    const run_playground_step = b.step("run-playground", "Run the integrated engine playground");
-    run_playground_step.dependOn(&run_playground.step);
+        const run_playground = b.addRunArtifact(playground_exe);
+        run_playground.step.dependOn(&install_c_plugin.step);
+        const run_playground_step = b.step("run-playground", "Run the integrated engine playground");
+        run_playground_step.dependOn(&run_playground.step);
+    }
 
     // Visual hello (D1): native SDL3 window, input and DPI. Run with `zig build run-visual-hello`.
     const visual_hello_mod = b.createModule(.{
@@ -577,137 +581,144 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_visual_plume_step = b.step("run-visual-plume", "Open the native SDL3 Plume Widget Gallery demo");
     run_visual_plume_step.dependOn(&run_visual_plume.step);
 
-    // Visual UI hello (D4): UiTree, ui_markup, font atlas text, click, textbox & clipping. Run with `zig build run-visual-ui`.
-    const visual_ui_mod = b.createModule(.{
-        .root_source_file = b.path("examples/visual-ui/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    visual_ui_mod.addImport("engine", engine_mod);
-    visual_ui_mod.addImport("zengy", mods.zengy_mod);
-    visual_ui_mod.addImport("window", window_mod);
-    visual_ui_mod.addImport("window_sdl3", window_sdl3_mod);
-    visual_ui_mod.addImport("graphics", graphics_mod);
-    visual_ui_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
-    visual_ui_mod.addImport("draw_2d", draw_2d_mod);
-    visual_ui_mod.addImport("ui_core", ui_core_mod);
-    visual_ui_mod.addImport("ui_markup", ui_markup_mod);
+    if (integrations) |ext| {
+        // Visual UI hello (D4): UiTree, ui_markup, font atlas text, click, textbox & clipping. Run with `zig build run-visual-ui`.
+        const visual_ui_mod = b.createModule(.{
+            .root_source_file = b.path("examples/visual-ui/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        visual_ui_mod.addImport("engine", engine_mod);
+        visual_ui_mod.addImport("zengy", mods.zengy_mod);
+        visual_ui_mod.addImport("window", window_mod);
+        visual_ui_mod.addImport("window_sdl3", window_sdl3_mod);
+        visual_ui_mod.addImport("graphics", graphics_mod);
+        visual_ui_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
+        visual_ui_mod.addImport("draw_2d", draw_2d_mod);
+        visual_ui_mod.addImport("ui_core", ui_core_mod);
+        visual_ui_mod.addImport("ui_markup", ext.ui_markup_mod);
 
-    const visual_ui_exe = b.addExecutable(.{
-        .name = "visual-ui",
-        .root_module = visual_ui_mod,
-    });
-    if (wgpu_missing) |fail| visual_ui_exe.step.dependOn(&fail.step) else b.installArtifact(visual_ui_exe);
+        const visual_ui_exe = b.addExecutable(.{
+            .name = "visual-ui",
+            .root_module = visual_ui_mod,
+        });
+        if (wgpu_missing) |fail| visual_ui_exe.step.dependOn(&fail.step) else b.installArtifact(visual_ui_exe);
+        wgpu_examples_step.dependOn(&b.addInstallArtifact(visual_ui_exe, .{}).step);
 
-    const run_visual_ui = b.addSystemCommand(&.{"zig-out/bin/visual-ui.exe"});
-    run_visual_ui.setCwd(b.path("."));
-    run_visual_ui.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_ui.step.dependOn(&fail.step);
-    const run_visual_ui_step = b.step("run-visual-ui", "Open the native SDL3 UI & text demo (D4)");
-    run_visual_ui_step.dependOn(&run_visual_ui.step);
+        const run_visual_ui = b.addSystemCommand(&.{"zig-out/bin/visual-ui.exe"});
+        run_visual_ui.setCwd(b.path("."));
+        run_visual_ui.step.dependOn(b.getInstallStep());
+        if (wgpu_missing) |fail| run_visual_ui.step.dependOn(&fail.step);
+        const run_visual_ui_step = b.step("run-visual-ui", "Open the native SDL3 UI & text demo (D4)");
+        run_visual_ui_step.dependOn(&run_visual_ui.step);
 
-    // Visual Playground (D5): integrated 2D scene + UI panel (FPS, Spawn, Log). Run with `zig build run-visual-playground`.
-    const visual_pg_mod = b.createModule(.{
-        .root_source_file = b.path("examples/visual-playground/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    visual_pg_mod.addImport("engine", engine_mod);
-    visual_pg_mod.addImport("zengy", mods.zengy_mod);
-    visual_pg_mod.addImport("window", window_mod);
-    visual_pg_mod.addImport("window_sdl3", window_sdl3_mod);
-    visual_pg_mod.addImport("graphics", graphics_mod);
-    visual_pg_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
-    visual_pg_mod.addImport("draw_2d", draw_2d_mod);
-    visual_pg_mod.addImport("scene", scene_mod);
-    visual_pg_mod.addImport("camera", camera_mod);
-    visual_pg_mod.addImport("render_2d", render_2d_mod);
-    visual_pg_mod.addImport("ui_core", ui_core_mod);
-    visual_pg_mod.addImport("ui_markup", ui_markup_mod);
+        // Visual Playground (D5): integrated 2D scene + UI panel (FPS, Spawn, Log). Run with `zig build run-visual-playground`.
+        const visual_pg_mod = b.createModule(.{
+            .root_source_file = b.path("examples/visual-playground/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        visual_pg_mod.addImport("engine", engine_mod);
+        visual_pg_mod.addImport("zengy", mods.zengy_mod);
+        visual_pg_mod.addImport("window", window_mod);
+        visual_pg_mod.addImport("window_sdl3", window_sdl3_mod);
+        visual_pg_mod.addImport("graphics", graphics_mod);
+        visual_pg_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
+        visual_pg_mod.addImport("draw_2d", draw_2d_mod);
+        visual_pg_mod.addImport("scene", scene_mod);
+        visual_pg_mod.addImport("camera", camera_mod);
+        visual_pg_mod.addImport("render_2d", render_2d_mod);
+        visual_pg_mod.addImport("ui_core", ui_core_mod);
+        visual_pg_mod.addImport("ui_markup", ext.ui_markup_mod);
 
-    const visual_pg_exe = b.addExecutable(.{
-        .name = "visual-playground",
-        .root_module = visual_pg_mod,
-    });
-    if (wgpu_missing) |fail| visual_pg_exe.step.dependOn(&fail.step) else b.installArtifact(visual_pg_exe);
+        const visual_pg_exe = b.addExecutable(.{
+            .name = "visual-playground",
+            .root_module = visual_pg_mod,
+        });
+        if (wgpu_missing) |fail| visual_pg_exe.step.dependOn(&fail.step) else b.installArtifact(visual_pg_exe);
+        wgpu_examples_step.dependOn(&b.addInstallArtifact(visual_pg_exe, .{}).step);
 
-    const run_visual_pg = b.addSystemCommand(&.{"zig-out/bin/visual-playground.exe"});
-    run_visual_pg.setCwd(b.path("."));
-    run_visual_pg.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_pg.step.dependOn(&fail.step);
-    const run_visual_pg_step = b.step("run-visual-playground", "Open the integrated 2D + UI Visual Playground (D5)");
-    run_visual_pg_step.dependOn(&run_visual_pg.step);
+        const run_visual_pg = b.addSystemCommand(&.{"zig-out/bin/visual-playground.exe"});
+        run_visual_pg.setCwd(b.path("."));
+        run_visual_pg.step.dependOn(b.getInstallStep());
+        if (wgpu_missing) |fail| run_visual_pg.step.dependOn(&fail.step);
+        const run_visual_pg_step = b.step("run-visual-playground", "Open the integrated 2D + UI Visual Playground (D5)");
+        run_visual_pg_step.dependOn(&run_visual_pg.step);
 
-    // Plugin tools example: plugin-owned runtime controls and deterministic ECS item spawning.
-    const plugin_tools_mod = b.createModule(.{
-        .root_source_file = b.path("examples/plugins/runtime-ui/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    plugin_tools_mod.addImport("engine", engine_mod);
-    plugin_tools_mod.addImport("zengy", mods.zengy_mod);
-    plugin_tools_mod.addImport("window", window_mod);
-    plugin_tools_mod.addImport("window_sdl3", window_sdl3_mod);
-    plugin_tools_mod.addImport("graphics", graphics_mod);
-    plugin_tools_mod.addImport("ui_core", ui_core_mod);
-    plugin_tools_mod.addImport("ui_markup", ui_markup_mod);
-    const plugin_tools_plugin_mod = b.createModule(.{
-        .root_source_file = b.path("examples/plugins/runtime-ui/plugin.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    plugin_tools_plugin_mod.addImport("engine", engine_mod);
-    plugin_tools_plugin_mod.addImport("ui_core", ui_core_mod);
-    plugin_tools_plugin_mod.addImport("ui_markup", ui_markup_mod);
-    plugin_tools_mod.addImport("plugin", plugin_tools_plugin_mod);
+        // Plugin tools example: plugin-owned runtime controls and deterministic ECS item spawning.
+        const plugin_tools_mod = b.createModule(.{
+            .root_source_file = b.path("examples/plugins/runtime-ui/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        plugin_tools_mod.addImport("engine", engine_mod);
+        plugin_tools_mod.addImport("zengy", mods.zengy_mod);
+        plugin_tools_mod.addImport("window", window_mod);
+        plugin_tools_mod.addImport("window_sdl3", window_sdl3_mod);
+        plugin_tools_mod.addImport("graphics", graphics_mod);
+        plugin_tools_mod.addImport("ui_core", ui_core_mod);
+        plugin_tools_mod.addImport("ui_markup", ext.ui_markup_mod);
+        const plugin_tools_plugin_mod = b.createModule(.{
+            .root_source_file = b.path("examples/plugins/runtime-ui/plugin.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        plugin_tools_plugin_mod.addImport("engine", engine_mod);
+        plugin_tools_plugin_mod.addImport("ui_core", ui_core_mod);
+        plugin_tools_plugin_mod.addImport("ui_markup", ext.ui_markup_mod);
+        plugin_tools_mod.addImport("plugin", plugin_tools_plugin_mod);
 
-    const plugin_tools_exe = b.addExecutable(.{
-        .name = "plugin-tools",
-        .root_module = plugin_tools_mod,
-    });
-    if (wgpu_missing) |fail| plugin_tools_exe.step.dependOn(&fail.step) else b.installArtifact(plugin_tools_exe);
-    const run_plugin_tools = b.addSystemCommand(&.{"zig-out/bin/plugin-tools.exe"});
-    run_plugin_tools.setCwd(b.path("."));
-    run_plugin_tools.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_plugin_tools.step.dependOn(&fail.step);
-    const run_plugin_tools_step = b.step("run-plugin-tools", "Open the plugin-owned runtime tools example");
-    run_plugin_tools_step.dependOn(&run_plugin_tools.step);
+        const plugin_tools_exe = b.addExecutable(.{
+            .name = "plugin-tools",
+            .root_module = plugin_tools_mod,
+        });
+        if (wgpu_missing) |fail| plugin_tools_exe.step.dependOn(&fail.step) else b.installArtifact(plugin_tools_exe);
+        const run_plugin_tools = b.addSystemCommand(&.{"zig-out/bin/plugin-tools.exe"});
+        run_plugin_tools.setCwd(b.path("."));
+        run_plugin_tools.step.dependOn(b.getInstallStep());
+        if (wgpu_missing) |fail| run_plugin_tools.step.dependOn(&fail.step);
+        const run_plugin_tools_step = b.step("run-plugin-tools", "Open the plugin-owned runtime tools example");
+        run_plugin_tools_step.dependOn(&run_plugin_tools.step);
 
-    const plugin_tools_tests = b.addTest(.{ .root_module = plugin_tools_plugin_mod });
-    const run_plugin_tools_tests = b.addRunArtifact(plugin_tools_tests);
-    const test_plugin_tools_step = b.step("test-plugin-tools", "Run headless plugin-tools behavior tests");
-    test_plugin_tools_step.dependOn(&run_plugin_tools_tests.step);
+        const plugin_tools_tests = b.addTest(.{ .root_module = plugin_tools_plugin_mod });
+        const run_plugin_tools_tests = b.addRunArtifact(plugin_tools_tests);
+        const test_plugin_tools_step = b.step("test-plugin-tools", "Run headless plugin-tools behavior tests");
+        test_plugin_tools_step.dependOn(&run_plugin_tools_tests.step);
+    }
 
-    // Visual Python (PocketPy + SDL_GPU): Python script driving `engine.draw_rect`. Run with `zig build run-visual-python`.
-    const visual_py_mod = b.createModule(.{
-        .root_source_file = b.path("examples/visual-python/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    visual_py_mod.addImport("engine", engine_mod);
-    visual_py_mod.addImport("window_sdl3", window_sdl3_mod);
-    visual_py_mod.addImport("graphics", graphics_mod);
-    visual_py_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
-    visual_py_mod.addImport("draw_2d", draw_2d_mod);
-    visual_py_mod.addImport("scripting_host", scripting_host_mod);
-    visual_py_mod.addImport("scripting_python", scripting_python_mod);
+    if (integrations) |ext| {
+        // Visual Python (PocketPy + SDL_GPU): Python script driving `engine.draw_rect`. Run with `zig build run-visual-python`.
+        const visual_py_mod = b.createModule(.{
+            .root_source_file = b.path("examples/visual-python/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        visual_py_mod.addImport("engine", engine_mod);
+        visual_py_mod.addImport("window_sdl3", window_sdl3_mod);
+        visual_py_mod.addImport("graphics", graphics_mod);
+        visual_py_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
+        visual_py_mod.addImport("draw_2d", draw_2d_mod);
+        visual_py_mod.addImport("scripting_host", scripting_host_mod);
+        visual_py_mod.addImport("scripting_python", ext.scripting_python_mod);
 
-    const visual_py_exe = b.addExecutable(.{
-        .name = "visual-python",
-        .root_module = visual_py_mod,
-    });
-    if (wgpu_missing) |fail| visual_py_exe.step.dependOn(&fail.step) else b.installArtifact(visual_py_exe);
+        const visual_py_exe = b.addExecutable(.{
+            .name = "visual-python",
+            .root_module = visual_py_mod,
+        });
+        if (wgpu_missing) |fail| visual_py_exe.step.dependOn(&fail.step) else b.installArtifact(visual_py_exe);
+        wgpu_examples_step.dependOn(&b.addInstallArtifact(visual_py_exe, .{}).step);
 
-    const run_visual_py = b.addSystemCommand(&.{"zig-out/bin/visual-python.exe"});
-    run_visual_py.setCwd(b.path("."));
-    run_visual_py.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_py.step.dependOn(&fail.step);
-    const run_visual_py_step = b.step("run-visual-python", "Open the PocketPy + SDL_GPU visual demo");
-    run_visual_py_step.dependOn(&run_visual_py.step);
+        const run_visual_py = b.addSystemCommand(&.{"zig-out/bin/visual-python.exe"});
+        run_visual_py.setCwd(b.path("."));
+        run_visual_py.step.dependOn(b.getInstallStep());
+        if (wgpu_missing) |fail| run_visual_py.step.dependOn(&fail.step);
+        const run_visual_py_step = b.step("run-visual-python", "Open the PocketPy + SDL_GPU visual demo");
+        run_visual_py_step.dependOn(&run_visual_py.step);
+    }
 
     // Visual 3D (Phase E): 3D unlit meshes, depth buffer, Camera3D & frustum culling. Run with `zig build run-visual-3d`.
     const visual_3d_mod = b.createModule(.{
@@ -806,38 +817,41 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_visual_animation_step = b.step("run-visual-animation", "Open the Visual Animation & Character Controller demo");
     run_visual_animation_step.dependOn(&run_visual_animation.step);
 
-    // Visual Character Controller + Animation State Machine demo. Run with `zig build run-visual-character-animation -Dzengy-profile=desktop`.
-    const visual_char_anim_mod = b.createModule(.{
-        .root_source_file = b.path("examples/visual-character-animation/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    visual_char_anim_mod.addImport("zengy", mods.zengy_mod);
-    visual_char_anim_mod.addImport("engine", engine_mod);
-    visual_char_anim_mod.addImport("assets", assets_mod);
-    visual_char_anim_mod.addImport("window", window_mod);
-    visual_char_anim_mod.addImport("window_sdl3", window_sdl3_mod);
-    visual_char_anim_mod.addImport("graphics", graphics_mod);
-    visual_char_anim_mod.addImport("gpu_3d", gpu_3d_mod);
-    visual_char_anim_mod.addImport("camera", camera_mod);
-    visual_char_anim_mod.addImport("render_3d", render_3d_mod);
-    visual_char_anim_mod.addImport("scene", mods.scene_mod);
-    visual_char_anim_mod.addImport("animation", mods.animation_mod);
-    visual_char_anim_mod.addImport("character", mods.character_mod);
+    if (integrations) |ext| {
+        // Visual Character Controller + Animation State Machine demo. Run with `zig build run-visual-character-animation -Dzengy-profile=desktop`.
+        const visual_char_anim_mod = b.createModule(.{
+            .root_source_file = b.path("examples/visual-character-animation/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        visual_char_anim_mod.addImport("zengy", mods.zengy_mod);
+        visual_char_anim_mod.addImport("engine", engine_mod);
+        visual_char_anim_mod.addImport("assets", assets_mod);
+        visual_char_anim_mod.addImport("window", window_mod);
+        visual_char_anim_mod.addImport("window_sdl3", window_sdl3_mod);
+        visual_char_anim_mod.addImport("graphics", graphics_mod);
+        visual_char_anim_mod.addImport("gpu_3d", gpu_3d_mod);
+        visual_char_anim_mod.addImport("camera", camera_mod);
+        visual_char_anim_mod.addImport("render_3d", render_3d_mod);
+        visual_char_anim_mod.addImport("scene", mods.scene_mod);
+        visual_char_anim_mod.addImport("animation", mods.animation_mod);
+        visual_char_anim_mod.addImport("character", ext.character_mod);
 
-    const visual_char_anim_exe = b.addExecutable(.{
-        .name = "visual-character-animation",
-        .root_module = visual_char_anim_mod,
-    });
-    if (wgpu_missing) |fail| visual_char_anim_exe.step.dependOn(&fail.step) else b.installArtifact(visual_char_anim_exe);
+        const visual_char_anim_exe = b.addExecutable(.{
+            .name = "visual-character-animation",
+            .root_module = visual_char_anim_mod,
+        });
+        if (wgpu_missing) |fail| visual_char_anim_exe.step.dependOn(&fail.step) else b.installArtifact(visual_char_anim_exe);
+        wgpu_examples_step.dependOn(&b.addInstallArtifact(visual_char_anim_exe, .{}).step);
 
-    const run_visual_char_anim = b.addSystemCommand(&.{b.fmt("zig-out/bin/visual-character-animation{s}", .{target.result.exeFileExt()})});
-    run_visual_char_anim.setCwd(b.path("."));
-    run_visual_char_anim.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_char_anim.step.dependOn(&fail.step);
-    const run_visual_char_anim_step = b.step("run-visual-character-animation", "Open the Visual Character Controller & Animation State Machine demo");
-    run_visual_char_anim_step.dependOn(&run_visual_char_anim.step);
+        const run_visual_char_anim = b.addSystemCommand(&.{b.fmt("zig-out/bin/visual-character-animation{s}", .{target.result.exeFileExt()})});
+        run_visual_char_anim.setCwd(b.path("."));
+        run_visual_char_anim.step.dependOn(b.getInstallStep());
+        if (wgpu_missing) |fail| run_visual_char_anim.step.dependOn(&fail.step);
+        const run_visual_char_anim_step = b.step("run-visual-character-animation", "Open the Visual Character Controller & Animation State Machine demo");
+        run_visual_char_anim_step.dependOn(&run_visual_char_anim.step);
+    }
 
     // Visual Custom & Extended Material demo. Run with `zig build run-visual-custom-material -Dzengy-profile=desktop`.
     const visual_custom_mat_mod = b.createModule(.{
@@ -1173,8 +1187,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     run_visual_prism_step.dependOn(&run_visual_prism.step);
 
     // Builds and installs only the examples already running on wgpu (plus runtime DLLs), without the SDL GPU ones.
-    const wgpu_examples_step = b.step("build-wgpu-examples", "Install the examples that run on the wgpu stack");
-    for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_ui_exe, visual_pg_exe, visual_py_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_pbr_exe, visual_city_exe, visual_prism_exe, visual_custom_mat_exe, visual_char_anim_exe }) |exe| {
+    for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_pbr_exe, visual_city_exe, visual_prism_exe, visual_custom_mat_exe }) |exe| {
         wgpu_examples_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
     if (wgpu_present and target.result.os.tag == .windows) {
@@ -1205,58 +1218,61 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const capture_update_step = b.step("capture-update", "Re-render the visual-pbr scenarios and overwrite the golden images");
     capture_update_step.dependOn(&capture_update.step);
 
-    const ui_examples_mod = b.createModule(.{
-        .root_source_file = b.path("examples/ui/runner.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    ui_examples_mod.addImport("engine", engine_mod);
-    ui_examples_mod.addImport("graphics", graphics_mod);
-    ui_examples_mod.addImport("ui_core", ui_core_mod);
-    ui_examples_mod.addImport("ui_widgets", ui_widgets_mod);
-    ui_examples_mod.addImport("ui_plume", ui_plume_mod);
-    ui_examples_mod.addImport("ui_markup", ui_markup_mod);
+    const ui_examples_test: ?*std.Build.Step = if (integrations) |ext| blk: {
+        const ui_examples_mod = b.createModule(.{
+            .root_source_file = b.path("examples/ui/runner.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        ui_examples_mod.addImport("engine", engine_mod);
+        ui_examples_mod.addImport("graphics", graphics_mod);
+        ui_examples_mod.addImport("ui_core", ui_core_mod);
+        ui_examples_mod.addImport("ui_widgets", ui_widgets_mod);
+        ui_examples_mod.addImport("ui_plume", ui_plume_mod);
+        ui_examples_mod.addImport("ui_markup", ext.ui_markup_mod);
 
-    const ui_examples_exe = b.addExecutable(.{
-        .name = "ui-examples",
-        .root_module = ui_examples_mod,
-    });
-    b.installArtifact(ui_examples_exe);
+        const ui_examples_exe = b.addExecutable(.{
+            .name = "ui-examples",
+            .root_module = ui_examples_mod,
+        });
+        b.installArtifact(ui_examples_exe);
 
-    const run_ui_examples_all = b.addRunArtifact(ui_examples_exe);
-    run_ui_examples_all.addArg("--all");
-    b.step("run-ui-examples", "Run all 53 headless UI examples").dependOn(&run_ui_examples_all.step);
+        const run_ui_examples_all = b.addRunArtifact(ui_examples_exe);
+        run_ui_examples_all.addArg("--all");
+        b.step("run-ui-examples", "Run all 53 headless UI examples").dependOn(&run_ui_examples_all.step);
 
-    const run_ui_example_single = b.addRunArtifact(ui_examples_exe);
-    if (b.option([]const u8, "example", "UI example name or 1-based index for run-ui-example")) |ex| {
-        run_ui_example_single.addArg(ex);
-    } else {
-        run_ui_example_single.addArg("--all");
-    }
-    b.step("run-ui-example", "Run a single UI example (-Dexample=<name|index>) or --all").dependOn(&run_ui_example_single.step);
+        const run_ui_example_single = b.addRunArtifact(ui_examples_exe);
+        if (b.option([]const u8, "example", "UI example name or 1-based index for run-ui-example")) |ex| {
+            run_ui_example_single.addArg(ex);
+        } else {
+            run_ui_example_single.addArg("--all");
+        }
+        b.step("run-ui-example", "Run a single UI example (-Dexample=<name|index>) or --all").dependOn(&run_ui_example_single.step);
 
-    const ui_examples_test_mod = b.createModule(.{
-        .root_source_file = b.path("examples/ui/runner.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    ui_examples_test_mod.addImport("engine", engine_mod);
-    ui_examples_test_mod.addImport("graphics", graphics_mod);
-    ui_examples_test_mod.addImport("ui_core", ui_core_mod);
-    ui_examples_test_mod.addImport("ui_widgets", ui_widgets_mod);
-    ui_examples_test_mod.addImport("ui_plume", ui_plume_mod);
-    ui_examples_test_mod.addImport("ui_markup", ui_markup_mod);
-    const ui_examples_tests = b.addTest(.{ .root_module = ui_examples_test_mod });
-    const run_ui_examples_tests = b.addRunArtifact(ui_examples_tests);
-    const ui_examples_test_step = b.step("test-ui-examples", "Test all 53 headless UI examples");
-    ui_examples_test_step.dependOn(&run_ui_examples_tests.step);
+        const ui_examples_test_mod = b.createModule(.{
+            .root_source_file = b.path("examples/ui/runner.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        ui_examples_test_mod.addImport("engine", engine_mod);
+        ui_examples_test_mod.addImport("graphics", graphics_mod);
+        ui_examples_test_mod.addImport("ui_core", ui_core_mod);
+        ui_examples_test_mod.addImport("ui_widgets", ui_widgets_mod);
+        ui_examples_test_mod.addImport("ui_plume", ui_plume_mod);
+        ui_examples_test_mod.addImport("ui_markup", ext.ui_markup_mod);
+        const ui_examples_tests = b.addTest(.{ .root_module = ui_examples_test_mod });
+        const run_ui_examples_tests = b.addRunArtifact(ui_examples_tests);
+        const ui_examples_test_step = b.step("test-ui-examples", "Test all 53 headless UI examples");
+        ui_examples_test_step.dependOn(&run_ui_examples_tests.step);
+        break :blk &run_ui_examples_tests.step;
+    } else null;
 
     return .{
         .install_c_plugin = install_c_plugin,
         .install_c_physics_plugins = install_c_physics_plugins,
         .capture_check_step = capture_check_step,
         .plugin_example_test_steps = .{ advanced_navigation_tests, occlusion_fade_tests, procedural_world_tests },
-        .ui_examples_test_step = &run_ui_examples_tests.step,
+        .ui_examples_test_step = ui_examples_test,
     };
 }
 

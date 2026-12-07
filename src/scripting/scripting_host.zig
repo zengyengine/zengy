@@ -31,6 +31,7 @@ pub const ScriptModuleHandle = packed struct(u64) {
 pub const ScriptResult = struct {
     ok: bool,
     error_message: []const u8 = "",
+    missing_function: bool = false,
 };
 
 pub const ScriptRect = struct {

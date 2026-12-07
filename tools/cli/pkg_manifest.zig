@@ -39,11 +39,34 @@ pub const Install = struct {
     platforms: []const []const u8 = &.{},
 };
 
+/// Declarative integration metadata. No arbitrary Zig expressions or shell commands.
+pub const Registration = enum { static_module, ui_frontend, native_plugin };
+
+pub const Integration = struct {
+    registration: ?Registration = null,
+    module: []const u8 = "",
+    entry: []const u8 = "",
+    format: []const u8 = "",
+};
+
+/// A managed package graph edge. An absent source selects the official registry.
+/// Explicit Git sources must identify a tag or commit; editable local sources
+/// are resolved relative to the declaring local package, never a Git archive.
+pub const PackageRequirement = struct {
+    name: []const u8 = "",
+    version: []const u8 = "",
+    source: []const u8 = "",
+};
+
 pub const Manifest = struct {
     name: []const u8 = "",
+    version: []const u8 = "",
+    engine: []const u8 = "",
     entry: []const u8 = "",
     dependencies: []const Dependency = &.{},
     installs: []const Install = &.{},
+    integration: ?Integration = null,
+    requires: []const PackageRequirement = &.{},
 };
 
 pub const Error = error{
@@ -56,6 +79,8 @@ pub const Error = error{
     InvalidPath,
     InvalidPlatform,
     UnknownDependency,
+    InvalidIntegration,
+    DuplicateIntegrationField,
     NoAnchor,
     UnterminatedBlock,
     OutOfMemory,
@@ -72,12 +97,13 @@ pub fn platformMatches(platforms: []const []const u8, platform: []const u8) bool
     return false;
 }
 
-const Section = enum { top, dependency, install };
+const Section = enum { top, dependency, install, integration, requires };
 
 pub fn parse(arena: std.mem.Allocator, src: []const u8) Error!Manifest {
     var m: Manifest = .{};
     var deps: std.ArrayList(Dependency) = .empty;
     var installs: std.ArrayList(Install) = .empty;
+    var required: std.ArrayList(PackageRequirement) = .empty;
     var section: Section = .top;
 
     var lines = std.mem.splitScalar(u8, src, '\n');
@@ -92,6 +118,14 @@ pub fn parse(arena: std.mem.Allocator, src: []const u8) Error!Manifest {
             } else if (std.mem.eql(u8, line, "[[install]]")) {
                 try installs.append(arena, .{});
                 section = .install;
+            } else if (std.mem.eql(u8, line, "[[requires]]")) {
+                if (required.items.len >= 512) return error.InvalidValue;
+                try required.append(arena, .{});
+                section = .requires;
+            } else if (std.mem.eql(u8, line, "[integration]")) {
+                if (m.integration != null) return error.DuplicateIntegrationField;
+                m.integration = .{};
+                section = .integration;
             } else return error.UnknownSection;
             continue;
         }
@@ -104,8 +138,56 @@ pub fn parse(arena: std.mem.Allocator, src: []const u8) Error!Manifest {
             .top => {
                 if (std.mem.eql(u8, key, "name")) {
                     m.name = try parseString(value);
+                } else if (std.mem.eql(u8, key, "version")) {
+                    if (m.version.len != 0) return error.InvalidValue;
+                    m.version = try parseString(value);
+                } else if (std.mem.eql(u8, key, "engine")) {
+                    if (m.engine.len != 0) return error.InvalidValue;
+                    m.engine = try parseString(value);
                 } else if (std.mem.eql(u8, key, "entry")) {
                     m.entry = try parseString(value);
+                } else return error.UnknownKey;
+            },
+            .integration => {
+                const integration = &m.integration.?;
+                const parsed = try parseString(value);
+                if (std.mem.eql(u8, key, "registration")) {
+                    if (integration.registration != null) return error.DuplicateIntegrationField;
+                    integration.registration = if (std.mem.eql(u8, parsed, "static"))
+                        .static_module
+                    else if (std.mem.eql(u8, parsed, "ui-frontend"))
+                        .ui_frontend
+                    else if (std.mem.eql(u8, parsed, "native"))
+                        .native_plugin
+                    else
+                        return error.InvalidIntegration;
+                } else if (std.mem.eql(u8, key, "module")) {
+                    if (integration.module.len != 0) return error.DuplicateIntegrationField;
+                    if (parsed.len == 0) return error.InvalidIntegration;
+                    integration.module = parsed;
+                } else if (std.mem.eql(u8, key, "entry")) {
+                    if (integration.entry.len != 0) return error.DuplicateIntegrationField;
+                    if (parsed.len == 0) return error.InvalidIntegration;
+                    integration.entry = parsed;
+                } else if (std.mem.eql(u8, key, "format")) {
+                    if (integration.format.len != 0) return error.DuplicateIntegrationField;
+                    if (parsed.len == 0) return error.InvalidIntegration;
+                    integration.format = parsed;
+                } else return error.UnknownKey;
+            },
+            .requires => {
+                const requirement = &required.items[required.items.len - 1];
+                const parsed = try parseString(value);
+                if (parsed.len == 0) return error.InvalidValue;
+                if (std.mem.eql(u8, key, "name")) {
+                    if (requirement.name.len != 0) return error.InvalidValue;
+                    requirement.name = parsed;
+                } else if (std.mem.eql(u8, key, "version")) {
+                    if (requirement.version.len != 0) return error.InvalidValue;
+                    requirement.version = parsed;
+                } else if (std.mem.eql(u8, key, "source")) {
+                    if (requirement.source.len != 0) return error.InvalidValue;
+                    requirement.source = parsed;
                 } else return error.UnknownKey;
             },
             .dependency => {
@@ -133,6 +215,7 @@ pub fn parse(arena: std.mem.Allocator, src: []const u8) Error!Manifest {
 
     m.dependencies = deps.items;
     m.installs = installs.items;
+    m.requires = required.items;
     try validate(m);
     return m;
 }
@@ -193,10 +276,49 @@ fn isPlatform(s: []const u8) bool {
     return isIdent(s[0..dash]) and isIdent(s[dash + 1 ..]);
 }
 
+/// Only simple identifiers may be emitted into generated Zig source.
+fn isIntegrationIdent(value: []const u8) bool {
+    if (value.len == 0 or value.len > 80) return false;
+    if (!(std.ascii.isAlphabetic(value[0]) or value[0] == '_')) return false;
+    return isIdent(value);
+}
+
+fn validateIntegration(integration: Integration) Error!void {
+    const registration = integration.registration orelse return error.InvalidIntegration;
+    switch (registration) {
+        .static_module, .ui_frontend => {
+            if (!isIntegrationIdent(integration.module) or !isIntegrationIdent(integration.entry)) return error.InvalidIntegration;
+            if (registration == .ui_frontend) {
+                if (!isPackageName(integration.format) or integration.format.len > 80) return error.InvalidIntegration;
+            } else if (integration.format.len != 0) return error.InvalidIntegration;
+        },
+        .native_plugin => {
+            if (integration.module.len != 0 or integration.entry.len != 0 or integration.format.len != 0) return error.InvalidIntegration;
+        },
+    }
+}
+
 fn validate(m: Manifest) Error!void {
+    if (m.version.len != 0) _ = std.SemanticVersion.parse(m.version) catch return error.InvalidValue;
+    if (m.engine.len != 0) _ = std.SemanticVersion.parse(m.engine) catch return error.InvalidValue;
+    if (m.integration) |integration| {
+        if (m.name.len == 0) return error.InvalidName;
+        try validateIntegration(integration);
+    }
     if (m.name.len != 0 and !isPackageName(m.name)) return error.InvalidName;
     if (m.entry.len != 0 and !isSafePath(m.entry)) return error.InvalidPath;
 
+    if (m.requires.len != 0 and m.integration == null) return error.InvalidIntegration;
+    for (m.requires, 0..) |requirement, index| {
+        if (requirement.name.len == 0 or requirement.name.len > 80 or requirement.name[0] < 'a' or requirement.name[0] > 'z') return error.InvalidName;
+        for (requirement.name) |c| if (!(c >= 'a' and c <= 'z') and !std.ascii.isDigit(c) and c != '-') return error.InvalidName;
+        _ = std.SemanticVersion.parse(requirement.version) catch return error.InvalidValue;
+        if (requirement.source.len > 4096 or std.fs.path.isAbsolute(requirement.source)) return error.InvalidValue;
+        for (requirement.source) |c| if (c < 32 or c == 127) return error.InvalidValue;
+        for (m.requires[0..index]) |previous| {
+            if (std.mem.eql(u8, previous.name, requirement.name)) return error.InvalidValue;
+        }
+    }
     for (m.dependencies) |d| {
         if (!isIdent(d.name)) return error.InvalidName;
         if (!std.mem.startsWith(u8, d.url, "https://")) return error.InvalidUrl;
@@ -377,4 +499,58 @@ test "block render and idempotent apply" {
 
     try std.testing.expectError(error.NoAnchor, applyBlock(a, "pub fn build() void {}\n", "sdl3", block));
     try std.testing.expectError(error.UnterminatedBlock, applyBlock(a, "// zengy:begin sdl3\n", "sdl3", block));
+}
+
+test "parse declared static and UI integrations without package-specific logic" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const m = try parse(a,
+        \\name = "custom-weather"
+        \\[integration]
+        \\registration = "static"
+        \\module = "weather"
+        \\entry = "module"
+    );
+    try std.testing.expectEqual(Registration.static_module, m.integration.?.registration.?);
+    try std.testing.expectEqualStrings("weather", m.integration.?.module);
+    const ui = try parse(a,
+        \\name = "custom-ui"
+        \\[integration]
+        \\registration = "ui-frontend"
+        \\module = "custom_ui"
+        \\entry = "parseIntoTree"
+        \\format = "custom"
+    );
+    try std.testing.expectEqual(Registration.ui_frontend, ui.integration.?.registration.?);
+    try std.testing.expectEqualStrings("custom", ui.integration.?.format);
+    const native = try parse(a, "name = \"native-extension\"\n[integration]\nregistration = \"native\"\n");
+    try std.testing.expectEqual(Registration.native_plugin, native.integration.?.registration.?);
+}
+
+test "integration metadata rejects missing fields and unsafe code generation" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const base = "name = \"extension\"\n[integration]\n";
+    try std.testing.expectError(error.InvalidIntegration, parse(a, base ++ "registration = \"static\"\nmodule = \"test_module\"\n"));
+    try std.testing.expectError(error.InvalidIntegration, parse(a, base ++ "registration = \"static\"\nmodule = \"test_module\"\nentry = \"module();\"\n"));
+    try std.testing.expectError(error.InvalidIntegration, parse(a, base ++ "registration = \"ui-frontend\"\nmodule = \"test_module\"\nentry = \"parse\"\n"));
+    try std.testing.expectError(error.InvalidIntegration, parse(a, base ++ "registration = \"native\"\nentry = \"module\"\n"));
+    try std.testing.expectError(error.DuplicateIntegrationField, parse(a, base ++ "registration = \"native\"\n[integration]\n"));
+    try std.testing.expectError(error.DuplicateIntegrationField, parse(a, base ++ "registration = \"native\"\nregistration = \"static\"\n"));
+    try std.testing.expectError(error.InvalidIntegration, parse(a, base ++ "registration = \"script\"\n"));
+}
+
+test "managed package requirements use explicit exact versions and sources" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = "name = \"weather\"\n[integration]\nregistration = \"native\"\n";
+    const parsed = try parse(a, base ++ "[[requires]]\nname = \"character\"\nversion = \"0.1.0\"\n[[requires]]\nname = \"wind\"\nversion = \"1.2.3\"\nsource = \"../wind\"\n");
+    try std.testing.expectEqual(@as(usize, 2), parsed.requires.len);
+    try std.testing.expectEqualStrings("", parsed.requires[0].source);
+    try std.testing.expectEqualStrings("../wind", parsed.requires[1].source);
+    try std.testing.expectError(error.InvalidValue, parse(a, base ++ "[[requires]]\nname = \"wind\"\nversion = \"^1.2.3\"\n"));
+    try std.testing.expectError(error.InvalidValue, parse(a, base ++ "[[requires]]\nname = \"wind\"\nversion = \"1.2.3\"\n[[requires]]\nname = \"wind\"\nversion = \"1.2.3\"\n"));
 }

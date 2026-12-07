@@ -6,7 +6,7 @@ const hook_tracker = @import("hook_tracker.zig");
 const zengy = @import("zengy");
 const engine = zengy.core;
 const scripting_host = zengy.scripting.host;
-const scripting_python = zengy.scripting.python;
+const composition = @import("runtime_composition");
 const toml_format = zengy.serialization.toml;
 const physics = zengy.physics;
 
@@ -20,11 +20,6 @@ pub fn readFileCwd(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !
     return try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024));
 }
 
-pub fn scriptLanguageForPath(path: []const u8) ![]const u8 {
-    if (std.mem.endsWith(u8, path, ".py")) return "python";
-    return error.UnsupportedScriptLanguage;
-}
-
 pub fn invokeOptionalHook(tracker: *hook_tracker.HookTracker, hook: hook_tracker.Hook, host: *scripting_host.ScriptingHost, script: scripting_host.ScriptModuleHandle, fn_name: []const u8, arg: []const u8) void {
     if (!tracker.shouldCall(hook)) return;
     const result = host.invokeScript(script, fn_name, arg);
@@ -32,7 +27,7 @@ pub fn invokeOptionalHook(tracker: *hook_tracker.HookTracker, hook: hook_tracker
         tracker.recordSuccess();
         return;
     }
-    if (std.mem.eql(u8, result.error_message, "python function not found")) {
+    if (composition.isMissingFunction(result)) {
         tracker.markMissing(hook);
         return;
     }
@@ -69,30 +64,35 @@ pub fn loadDynamicPlugins(allocator: std.mem.Allocator, io: std.Io, app: *engine
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    for (manifest_plugins) |spec| {
-        if (!plugin_paths.isSharedLibName(spec)) {
-            std.debug.print(
-                "[zengy-runtime] ignoring game.toml plugin entry '{s}': plugins must be shared-library paths; SDK features are selected through the application profile.\n",
-                .{spec},
-            );
-        }
+    var selected: std.ArrayList([]const u8) = .empty;
+    const composed_plugins: []const []const u8 = if (comptime @hasDecl(composition, "native_plugins")) composition.native_plugins else &.{};
+    for ([_][]const []const u8{ manifest_plugins, composed_plugins }) |specs| {
+        for (specs) |spec| {
+        const path = if (plugin_paths.isSharedLibName(spec))
+            spec
+        else blk: {
+            const package = try plugin_paths.parsePackageSelection(spec);
+            const receipt_path = if (package.revision) |revision|
+                try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/{s}/entry.txt", .{ package.name, revision })
+            else
+                try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/entry.txt", .{package.name});
+            const bytes = std.Io.Dir.cwd().readFileAlloc(io, receipt_path, arena, .limited(1024)) catch |err| {
+                std.debug.print("[zengy-runtime] package '{s}' is not installed or its entry is unreadable: {s}\n", .{ spec, @errorName(err) });
+                return error.PluginPackageNotInstalled;
+            };
+            const entry = std.mem.trim(u8, bytes, " \r\n\t");
+            if (!plugin_paths.isInstalledEntry(entry)) return error.InvalidPluginEntry;
+            if (package.revision) |revision| {
+                const separator = std.mem.indexOfScalar(u8, entry, '/') orelse return error.InvalidPluginEntry;
+                if (!std.mem.eql(u8, entry[0..separator], revision)) return error.InvalidPluginEntry;
+            }
+            break :blk try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/{s}", .{ package.name, entry });
+        };
+        const canonical = try std.Io.Dir.cwd().realPathFileAlloc(io, path, arena);
+        try selected.append(arena, canonical);
     }
-
-    var discovered: std.ArrayList([]const u8) = .empty;
-    if (std.Io.Dir.cwd().openDir(io, ".zengy/plugins", .{ .iterate = true })) |opened| {
-        var dir = opened;
-        defer dir.close(io);
-        var it = dir.iterate();
-        while (try it.next(io)) |entry| {
-            if (entry.kind != .file or !plugin_paths.isSharedLibName(entry.name)) continue;
-            try discovered.append(arena, try arena.dupe(u8, entry.name));
-        }
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
     }
-
-    const plan = try plugin_paths.planLoadOrder(arena, manifest_plugins, ".zengy/plugins", discovered.items);
+    const plan = try plugin_paths.planLoadOrder(arena, selected.items);
     for (plan) |path| {
         const host = try app.ensurePluginHost();
         const handle = try host.loadSharedLibrary(path);
@@ -108,10 +108,7 @@ pub fn runHeadless(allocator: std.mem.Allocator, io: std.Io, manifest: *toml_for
     try zengy.bootstrap.registerModules(&app, .{ .profile = .headless });
 
     const entry_script: ?[]const u8 = if (manifest.entry_script.len > 0) manifest.entry_script else null;
-    if (entry_script) |path| {
-        _ = try scriptLanguageForPath(path);
-        try app.registerModule(scripting_python.module());
-    }
+    try composition.register(&app, manifest);
     try app.scheduler.addSystem(.{ .name = "runtime.headless_fixed_update", .stage = .fixed_update, .run = headlessFixedUpdateSystem });
     try app.scheduler.addSystem(.{ .name = "runtime.headless_update", .stage = .update, .run = headlessUpdateSystem });
     try app.scheduler.addSystem(.{ .name = "runtime.headless_destroy", .stage = .shutdown, .run = headlessDestroySystem });
@@ -123,7 +120,7 @@ pub fn runHeadless(allocator: std.mem.Allocator, io: std.Io, manifest: *toml_for
         const host = app.resources.get(scripting_host.ScriptingHost).?;
         const source = try readFileCwd(allocator, io, path);
         defer allocator.free(source);
-        const runtime_index = host.findRuntimeByLanguage(try scriptLanguageForPath(path)) orelse return error.MissingScriptingRuntime;
+        const runtime_index = host.findRuntimeByLanguage(try composition.scriptLanguage(manifest)) orelse return error.MissingScriptingRuntime;
         loaded_script = try host.loadScript(runtime_index, path, source);
         try app.resources.insert(HeadlessScriptState, .{ .host = host, .script = loaded_script });
         invokeOptionalHook(&app.resources.get(HeadlessScriptState).?.hooks, .start, host, loaded_script.?, "start", "");

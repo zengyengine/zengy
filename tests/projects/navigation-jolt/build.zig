@@ -10,7 +10,15 @@ pub fn build(b: *std.Build) void {
     const engine_mod = sdk.module("engine");
     const physics_mod = sdk.module("physics");
     const zengy_mod = sdk.module("zengy");
-    const character_mod = sdk.module("character");
+    const character = b.dependency("character", .{ .@"source-only" = true });
+    const character_mod = b.createModule(.{
+        .root_source_file = character.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    character_mod.addImport("engine", engine_mod);
+    character_mod.addImport("scene", sdk.module("scene"));
+    character_mod.addImport("animation", sdk.module("animation"));
     const nav_mod = b.createModule(.{
         .root_source_file = navigation.path("src/root.zig"),
         .target = target,

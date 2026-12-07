@@ -1,0 +1,21 @@
+name: Managed ecosystem candidate
+on:
+  push:
+    branches: [refac/optional-official-packages, refac/local-package-sources]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: managed-ecosystem-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - run: zig build cli -Doptimize=ReleaseSafe --summary all
+      - run: python3 tools/ci/candidate_package_smoke.py "$GITHUB_WORKSPACE"
