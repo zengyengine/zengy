@@ -19,6 +19,17 @@ jobs:
       - name: Check dependency boundaries
         run: python3 tools/ci/check_architecture.py
 
+  official-integrations:
+    name: Explicit official package integration tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build test -Dofficial-integrations=true -Doptimize=ReleaseSafe --summary all
+      - run: zig build run-village -Dofficial-integrations=true -Doptimize=ReleaseSafe
+
   docs:
     name: API Documentation (Headless Autodoc & AI Index)
     runs-on: ubuntu-24.04
@@ -159,13 +170,13 @@ jobs:
         run: python3 tools/wgpu/install_wgpu.py --output .deps/wgpu-native
       - name: Build all native targets
         # zig build finds SDL3 through its library search paths (not pkg-config), so point it at the prefix.
-        run: zig build --search-prefix /opt/sdl3 --summary all -Doptimize=ReleaseSafe -Dzengy-profile=desktop
+        run: zig build --search-prefix /opt/sdl3 --summary all -Doptimize=ReleaseSafe -Dzengy-profile=desktop -Dofficial-integrations=true
       - name: Run mandatory real-adapter tests under Xvfb
         run: |
           export LD_LIBRARY_PATH=/opt/sdl3/lib:$PWD/.deps/wgpu-native/lib
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
           export SDL_VIDEODRIVER=x11 ZENGY_REQUIRE_GPU=1 ZENGY_WGPU_BACKEND=vulkan
-          xvfb-run -a zig build test-wgpu-gpu --search-prefix /opt/sdl3 -Doptimize=ReleaseSafe --summary all
+          xvfb-run -a zig build test-wgpu-gpu --search-prefix /opt/sdl3 -Doptimize=ReleaseSafe -Dzengy-profile=desktop --summary all
       - name: Run each visual demo for 8s and check for leaks, panics, and errors
         run: |
           export LD_LIBRARY_PATH=/opt/sdl3/lib:$PWD/.deps/wgpu-native/lib
@@ -182,14 +193,7 @@ jobs:
           for demo in visual-gpu visual-2d visual-plume visual-ui visual-playground visual-3d visual-python visual-hello visual-pbr visual-prism visual-camera visual-gamepad visual-audio visual-gizmos; do
             rc=0
             xvfb-run -a timeout 8 ./zig-out/bin/$demo > /tmp/$demo.log 2>&1 || rc=$?
-            if { [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; } || (grep -vE '^libEGL warning: (DRI3 error: Could not get DRI3 device|Ensure your X server supports DRI3 to get accelerated rendering); then
-              echo "::error::$demo reported problems"; cat /tmp/$demo.log; status=1
-            else
-              echo "ok $demo"
-            fi
-          done
-          exit $status
- /tmp/$demo.log | grep -qiE 'leak|panic|error'); then
+            if { [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; } || (grep -vE '^libEGL warning: (DRI3 error: Could not get DRI3 device|Ensure your X server supports DRI3 to get accelerated rendering)$' /tmp/$demo.log | grep -qiE 'leak|panic|error'); then
               echo "::error::$demo reported problems"; cat /tmp/$demo.log; status=1
             else
               echo "ok $demo"

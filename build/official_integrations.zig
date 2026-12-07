@@ -23,11 +23,12 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const dev_tools_mod = mods.dev_tools_mod;
     const picking_mod = mods.picking_mod;
     const log_mod = mods.log_mod;
-    const character_dep = b.lazyDependency("character_pkg", .{ .@"source-only" = true }) orelse return null;
-    const python_dep = b.lazyDependency("python_pkg", .{ .@"source-only" = true }) orelse return null;
-    const markup_dep = b.lazyDependency("markup_pkg", .{ .@"source-only" = true }) orelse return null;
-    const remote_dep = b.lazyDependency("remote_pkg", .{ .@"source-only" = true }) orelse return null;
-    const navigation_dep = b.lazyDependency("navigation_pkg", .{ .@"source-only" = true }) orelse return null;
+    const sources = b.lazyDependency("official_integrations", .{}) orelse return null;
+    const character_dep = sources.builder.lazyDependency("character_pkg", .{ .@"source-only" = true }) orelse return null;
+    const python_dep = sources.builder.lazyDependency("python_pkg", .{ .@"source-only" = true }) orelse return null;
+    const markup_dep = sources.builder.lazyDependency("markup_pkg", .{ .@"source-only" = true }) orelse return null;
+    const remote_dep = sources.builder.lazyDependency("remote_pkg", .{ .@"source-only" = true }) orelse return null;
+    const navigation_dep = sources.builder.lazyDependency("navigation_pkg", .{ .@"source-only" = true }) orelse return null;
 
     const ui_markup_mod = b.createModule(.{
         .root_source_file = markup_dep.path("src/ui_markup.zig"),

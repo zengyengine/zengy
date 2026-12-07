@@ -6,7 +6,7 @@
 //! - `test-scenario`: runs a deterministic TOML scenario and outputs a structured JSON report.
 //! - `list-official`: lists official native plugin packages; integrated SDK features are aliases.
 //! - `plugin new|list|info|validate|build|test|add-engine|install|remove`: plugin author and dependency workflows.
-//! - `new <name>`: scaffolds a game.toml + starter Python script + IDE typings project.
+//! - `new <name>`: scaffolds a minimal game.toml project; optional providers are selected explicitly.
 //! - `typings`: writes Python `.pyi` stubs (`typings/`) and `pyrightconfig.json` in CWD.
 //! - `add <plugin>`: installs an official or community native plugin; integrated SDK names are
 //!   accepted as migration aliases and never copied into the project.

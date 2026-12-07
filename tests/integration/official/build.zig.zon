@@ -1,0 +1,34 @@
+.{
+    .name = .zengy_official_integrations,
+    .version = "0.1.0",
+    .fingerprint = 0x9907ddd65d2fa478,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .character_pkg = .{
+            .url = "https://github.com/zengyengine/character/archive/d6592906878a7988c3efeca00109578dc1e5ef96.tar.gz",
+            .hash = "character-0.1.0-nz3rAYz4AQDoyz2w-j8WCtWRURXBXy0UPAtaaCwqLm_X",
+            .lazy = true,
+        },
+        .navigation_pkg = .{
+            .url = "https://github.com/zengyengine/navigation/archive/1e816f90190a56e7d0d7530e55d519e464281a56.tar.gz",
+            .hash = "navigation_recast-0.1.0-9ZaHqwgRMQA7Kzb52bgtmkInIq5nVIgzfOJrUO1Oi0-Z",
+            .lazy = true,
+        },
+        .python_pkg = .{
+            .url = "https://github.com/zengyengine/scripting-python/archive/cef8e0339af850a9968bdd368112d8620c462c66.tar.gz",
+            .hash = "scripting_python-0.1.0-vcSWnNO3FAB8SqhzdBI24P7XDB9t_qr1a9pqr-6jXkEz",
+            .lazy = true,
+        },
+        .markup_pkg = .{
+            .url = "https://github.com/zengyengine/ui-markup/archive/4f2c502fa215c20c0c6ab5f3c5287fc86b5c0c5e.tar.gz",
+            .hash = "ui_markup-0.1.0-o1wDpaVwAABcFfJEXAUiMdf1y0a-5-QaEvIcPn_aNrUM",
+            .lazy = true,
+        },
+        .remote_pkg = .{
+            .url = "https://github.com/zengyengine/remote/archive/b418456330a82e6027949f2e498dfe65473c7a3d.tar.gz",
+            .hash = "remote-0.1.0-SsQfWiHmAABD-iABEnIWq4CJiBb3eolxQNI7bl4D5_F3",
+            .lazy = true,
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon" },
+}
