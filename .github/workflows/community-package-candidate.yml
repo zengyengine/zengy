@@ -133,6 +133,18 @@ jobs:
           zig init
           cp "$sdk/examples/plugins/native-c/plugin.c" .
           cp "$sdk/include/engine_extension.h" .
+          # The host may suppress informational ABI logs in ReleaseSafe.
+          # Emit an independent marker from the actual start callback.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("plugin.c")
+          source = path.read_text()
+          old = 'log_msg(state->host, 1, "c-plugin: started");'
+          assert source.count(old) == 1
+          source = source.replace('#include <stdlib.h>', '#include <stdlib.h>\n#include <stdio.h>')
+          source = source.replace(old, old + '\n    fputs("c-plugin: started\\n", stderr);\n    fflush(stderr);')
+          path.write_text(source)
+          PY
           cat > build.zig <<'ZIG'
           const std = @import("std");
           pub fn build(b: *std.Build) void {
@@ -165,6 +177,9 @@ jobs:
           sed -i 's/c-plugin: started/c-plugin: edited/' ../native_provider/plugin.c
           "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
           grep -F 'c-plugin: edited' output.log
+          if grep -F 'c-plugin: started' output.log; then
+            echo "Stale local native plugin executed"; exit 1
+          fi
           rm -rf .zengy/plugins/native-fixture/local
           "$sdk/zig-out/bin/zengy" install
           "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
