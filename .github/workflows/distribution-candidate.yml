@@ -1,7 +1,7 @@
 name: Distribution candidate
 on:
   push:
-    branches: [refac/optional-official-packages]
+    branches: [refac/optional-official-packages, refac/local-package-sources]
   workflow_dispatch:
 permissions:
   contents: read

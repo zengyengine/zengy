@@ -41,7 +41,20 @@ pub fn main(init: std.process.Init) !void {
     const locked = operation.requiresLock(cmd) and (try project.managedProfile(allocator, init.io)) != null;
     if (locked) try operation.acquire(init.io);
     defer if (locked) operation.release(init.io);
+    if (locked) try operation.recover(allocator, init.io);
+    const transactional = locked and operation.requiresTransaction(cmd);
+    if (transactional) try operation.begin(allocator, init.io);
+    dispatch(init, &args_it, cmd) catch |err| {
+        if (transactional) operation.recover(allocator, init.io) catch |recovery_error| {
+            std.debug.print("Package recovery failed: {s}. Keep the transaction journal and retry after resolving the filesystem error.\n", .{@errorName(recovery_error)});
+        };
+        return err;
+    };
+    if (transactional) try operation.commit(init.io);
+}
 
+fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
+    const allocator = init.gpa;
     if (std.mem.eql(u8, cmd, "new")) {
         const proj_name = args_it.next() orelse {
             std.debug.print("Usage: zengy new <project-name> [-T zeng|edge]\n", .{});
@@ -59,12 +72,12 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "compose")) {
-        try @import("composer.zig").compose(allocator, init.io, &args_it);
+        try @import("composer.zig").compose(allocator, init.io, args_it);
         return;
     }
 
     if (std.mem.eql(u8, cmd, "run")) {
-        try project.runProject(allocator, init.io, &args_it);
+        try project.runProject(allocator, init.io, args_it);
         return;
     }
 

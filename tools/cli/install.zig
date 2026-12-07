@@ -205,11 +205,7 @@ pub fn installCommunity(allocator: std.mem.Allocator, io: std.Io, spec: []const 
     after.packages = entries;
     const generated = try composer.renderLock(a, after);
     const original_zon = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", a, .limited(2 * 1024 * 1024));
-    var already_locked = false;
-    for (before.packages) |entry| {
-        if (std.mem.eql(u8, entry.name, package.name)) already_locked = true;
-    }
-    if (package.kind != .native_plugin and !already_locked and try commands.hasDependency(a, original_zon, package.module)) return error.PackageModuleConflict;
+    try checkManagedAliases(a, original_zon, before, &.{package});
     errdefer commands.writeZonAtomically(io, "build.zig.zon", original_zon) catch {};
     try installPlan(allocator, io, &.{package});
     try catalog.writeLock(a, io, after);

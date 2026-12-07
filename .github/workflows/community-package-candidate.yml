@@ -17,6 +17,7 @@ jobs:
         with:
           version: '0.17.1'
       - run: zig test tools/cli/community_source.zig
+      - run: zig test tools/cli/project_operation.zig
       - run: zig build test -Doptimize=ReleaseSafe --summary all
       - run: zig build cli -Doptimize=ReleaseSafe --summary all
       - name: Check managed project operation exclusion
@@ -63,3 +64,58 @@ jobs:
           "$sdk/zig-out/bin/zengy" remove fixture-provider
           python3 -c 'import json; assert not json.load(open("zengy.lock.json"))["packages"]'
           test -d ../local_provider
+      - name: Recover interrupted and failed managed transactions
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP/local_game"
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          files = {
+              "build_zig": "build.zig",
+              "build_zon": "build.zig.zon",
+              "package_lock": "zengy.lock.json",
+              "generated_build": ".zengy/generated/packages.zig",
+              "generated_composition": ".zengy/generated/composition.zig",
+          }
+          snapshot = {"version": 1, **{key: Path(path).read_text() if Path(path).exists() else None for key, path in files.items()}}
+          Path("expected-transaction.json").write_text(json.dumps(snapshot))
+          Path(".zengy/transaction.json").write_text(json.dumps(snapshot))
+          Path("build.zig.zon").write_text("interrupted write")
+          Path("zengy.lock.json").unlink()
+          Path(".zengy/generated/packages.zig").write_text("interrupted composition")
+          Path(".zengy/operation.lock").touch()
+          PY
+          if "$sdk/zig-out/bin/zengy" run --ticks 1 > output.log 2>&1; then
+            echo "Interrupted operation lock was ignored"; exit 1
+          fi
+          grep -F ProjectOperationBusy output.log
+          test -f .zengy/transaction.json
+          rm .zengy/operation.lock
+          "$sdk/zig-out/bin/zengy" install 2>&1 | tee output.log
+          grep -F 'Recovered interrupted managed package transaction' output.log
+          test ! -e .zengy/transaction.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          snapshot = json.loads(Path("expected-transaction.json").read_text())
+          assert Path("build.zig.zon").read_text() == snapshot["build_zon"]
+          assert Path("zengy.lock.json").read_text() == snapshot["package_lock"]
+          PY
+          cp build.zig.zon original.zon
+          cp game.toml original-game.toml
+          "$sdk/zig-out/bin/zengy" add ../local_provider
+          cp original.zon build.zig.zon
+          sed -i 's/^plugins = .*/plugins = ["missing-plugin.so"]/' game.toml
+          if "$sdk/zig-out/bin/zengy" install > output.log 2>&1; then
+            echo "Install with missing explicit library unexpectedly succeeded"; exit 1
+          fi
+          grep -F 'Recovered interrupted managed package transaction' output.log
+          cmp build.zig.zon original.zon
+          test ! -e .zengy/transaction.json
+          mv original-game.toml game.toml
+          "$sdk/zig-out/bin/zengy" install
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F 'fixture provider invoked' output.log
