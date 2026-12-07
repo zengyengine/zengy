@@ -14,6 +14,20 @@ pub fn isPackageName(name: []const u8) bool {
     return true;
 }
 
+pub const PackageSelection = struct { name: []const u8, revision: ?[]const u8 };
+
+pub fn parsePackageSelection(spec: []const u8) !PackageSelection {
+    if (std.mem.indexOfScalar(u8, spec, '@')) |at| {
+        const name = spec[0..at];
+        const revision = spec[at + 1 ..];
+        if (!isPackageName(name) or revision.len != 40) return error.InvalidPluginPackageName;
+        for (revision) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.InvalidPluginPackageName;
+        return .{ .name = name, .revision = revision };
+    }
+    if (!isPackageName(spec)) return error.InvalidPluginPackageName;
+    return .{ .name = spec, .revision = null };
+}
+
 /// An installed entry identifies one immutable revision and one shared-library basename.
 pub fn isInstalledEntry(entry: []const u8) bool {
     if (entry.len <= 41 or entry[40] != '/') return false;
@@ -56,4 +70,12 @@ test "installed package entries reject traversal and malformed revisions" {
     try std.testing.expect(!isInstalledEntry("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/../libsolver.so"));
     try std.testing.expect(!isInstalledEntry("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/folder\\libsolver.dll"));
     try std.testing.expect(!isInstalledEntry("main/libsolver.so"));
+}
+
+test "explicit revision selection rejects malformed package paths" {
+    const pinned = try parsePackageSelection("solver@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    try std.testing.expectEqualStrings("solver", pinned.name);
+    try std.testing.expectEqualStrings("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", pinned.revision.?);
+    try std.testing.expectError(error.InvalidPluginPackageName, parsePackageSelection("solver@main"));
+    try std.testing.expectError(error.InvalidPluginPackageName, parsePackageSelection("../solver@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
 }

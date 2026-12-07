@@ -67,19 +67,25 @@ pub fn loadDynamicPlugins(allocator: std.mem.Allocator, io: std.Io, app: *engine
     var selected: std.ArrayList([]const u8) = .empty;
     const composed_plugins: []const []const u8 = if (comptime @hasDecl(composition, "native_plugins")) composition.native_plugins else &.{};
     for ([_][]const []const u8{ manifest_plugins, composed_plugins }) |specs| {
-    for (specs) |spec| {
+        for (specs) |spec| {
         const path = if (plugin_paths.isSharedLibName(spec))
             spec
         else blk: {
-            if (!plugin_paths.isPackageName(spec)) return error.InvalidPluginPackageName;
-            const receipt_path = try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/entry.txt", .{spec});
+            const package = try plugin_paths.parsePackageSelection(spec);
+            const receipt_path = if (package.revision) |revision|
+                try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/{s}/entry.txt", .{ package.name, revision })
+            else
+                try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/entry.txt", .{package.name});
             const bytes = std.Io.Dir.cwd().readFileAlloc(io, receipt_path, arena, .limited(1024)) catch |err| {
                 std.debug.print("[zengy-runtime] package '{s}' is not installed or its entry is unreadable: {s}\n", .{ spec, @errorName(err) });
                 return error.PluginPackageNotInstalled;
             };
             const entry = std.mem.trim(u8, bytes, " \r\n\t");
             if (!plugin_paths.isInstalledEntry(entry)) return error.InvalidPluginEntry;
-            break :blk try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/{s}", .{ spec, entry });
+            if (package.revision) |revision| {
+                if (!std.mem.eql(u8, entry[0..40], revision)) return error.InvalidPluginEntry;
+            }
+            break :blk try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/{s}", .{ package.name, entry });
         };
         const canonical = try std.Io.Dir.cwd().realPathFileAlloc(io, path, arena);
         try selected.append(arena, canonical);

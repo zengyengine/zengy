@@ -13,6 +13,10 @@ fn appendFmt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), comptime fmt
 }
 
 pub fn render(allocator: std.mem.Allocator, manifests: []const pkg.Manifest) !Generated {
+    return renderWithPins(allocator, manifests, &.{});
+}
+
+fn renderWithPins(allocator: std.mem.Allocator, manifests: []const pkg.Manifest, pins: []const catalog.LockEntry) !Generated {
     var build_src: std.ArrayList(u8) = .empty;
     var source: std.ArrayList(u8) = .empty;
     for (manifests, 0..) |manifest, index| {
@@ -111,7 +115,13 @@ pub fn render(allocator: std.mem.Allocator, manifests: []const pkg.Manifest) !Ge
     for (manifests) |manifest| {
         if (manifest.integration.?.registration.? != .native_plugin) continue;
         // The parser restricts package names to safe characters.
-        try appendFmt(allocator, &source, "    \"{s}\",\n", .{manifest.name});
+        var revision: ?[]const u8 = null;
+        for (pins) |pin| {
+            if (std.mem.eql(u8, manifest.name, pin.name)) revision = pin.commit;
+        }
+        if (revision) |commit| {
+            try appendFmt(allocator, &source, "    \"{s}@{s}\",\n", .{ manifest.name, commit });
+        } else try appendFmt(allocator, &source, "    \"{s}\",\n", .{manifest.name});
     }
     try source.appendSlice(allocator, "};\n");
     return .{ .build = build_src.items, .composition = source.items };
@@ -136,7 +146,7 @@ pub fn renderLock(allocator: std.mem.Allocator, lock: catalog.Lock) !Generated {
         if (kind != .native_plugin and !std.mem.eql(u8, integration.module, entry.module)) return error.PackageIdentityMismatch;
         try manifests.append(allocator, manifest);
     }
-    return render(allocator, manifests.items);
+    return renderWithPins(allocator, manifests.items, lock.packages);
 }
 
 pub fn writeGenerated(io: std.Io, generated: Generated) !void {

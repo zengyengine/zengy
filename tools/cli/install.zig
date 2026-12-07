@@ -74,6 +74,9 @@ fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: Official
     defer allocator.free(receipt);
     const value = try std.fmt.allocPrint(allocator, "{s}/{s}\n", .{ pkg.commit, name });
     defer allocator.free(value);
+    const revision_receipt = try std.fmt.allocPrint(allocator, "{s}/entry.txt", .{destination});
+    defer allocator.free(revision_receipt);
+    try writeFileRelative(io, revision_receipt, value);
     try writeFileRelative(io, receipt, value);
     std.debug.print("[zengy] Installed '{s}'. Select it explicitly in game.toml plugins to activate it.\n", .{pkg.name});
 }
@@ -206,6 +209,62 @@ pub fn removeOfficial(allocator: std.mem.Allocator, io: std.Io, name: []const u8
         std.debug.print("Package removed; regenerate composition on next run ({s}).\n", .{@errorName(err)});
     };
     std.debug.print("Removed '{s}' and unneeded dependencies. Cached artifacts are retained but not activated.\n", .{name});
+}
+
+/// Update one direct root while retaining the exact pins of all other roots.
+pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8) !void {
+    if ((try @import("project.zig").managedProfile(allocator, io)) == null) return error.ManagedProjectRequired;
+    const catalog = @import("catalog.zig");
+    const commands = @import("plugin_commands.zig");
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const name = if (std.mem.indexOfScalar(u8, spec, '@')) |at| spec[0..at] else spec;
+    const before = try catalog.readLock(a, io);
+    const retained = try catalog.removeRoot(a, before, name);
+    const plan = try catalog.fetchPlan(a, io, spec, retained);
+    var after = try catalog.markDirect(a, try catalog.mergeLock(a, retained, plan), name);
+    const entries = try a.dupe(catalog.LockEntry, after.packages);
+    for (plan) |package| try verifyPackageArchive(allocator, io, package);
+    for (entries) |*entry| {
+        if (entry.integration_manifest.len != 0) continue;
+        for (plan) |package| {
+            if (std.mem.eql(u8, package.name, entry.name)) {
+                entry.integration_manifest = try integrationManifest(a, io, package);
+                break;
+            }
+        }
+    }
+    after.packages = entries;
+    const generated = try @import("composer.zig").renderLock(a, after);
+    const source = try std.Io.Dir.cwd().readFileAlloc(io, "game.toml", a, .limited(4 * 1024 * 1024));
+    const manifest = try toml_format.TomlService.parseGameManifest(a, source);
+    const original_zon = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", a, .limited(2 * 1024 * 1024));
+    var updated_zon: []const u8 = original_zon;
+    for (before.packages) |previous| {
+        var same_module = false;
+        var same_revision = false;
+        for (after.packages) |next| {
+            if (!std.mem.eql(u8, next.name, previous.name)) continue;
+            same_module = next.kind != .native_plugin and std.mem.eql(u8, next.module, previous.module);
+            same_revision = std.mem.eql(u8, next.commit, previous.commit);
+        }
+        if (!same_revision) {
+            for (manifest.plugins) |explicit| {
+                if (std.mem.eql(u8, previous.name, explicit)) return error.PackageStillSelectedInGameManifest;
+            }
+        }
+        if (previous.kind != .native_plugin and !same_module) updated_zon = try commands.removeDependencyField(a, updated_zon, previous.module);
+    }
+    try commands.validateZon(a, updated_zon);
+    try commands.writeZonAtomically(io, "build.zig.zon", updated_zon);
+    errdefer commands.writeZonAtomically(io, "build.zig.zon", original_zon) catch {};
+    try installPlan(allocator, io, plan);
+    try catalog.writeLock(a, io, after);
+    @import("composer.zig").writeGenerated(io, generated) catch |err| {
+        std.debug.print("Package updated; composition will regenerate on next run ({s}).\n", .{@errorName(err)});
+    };
+    std.debug.print("Updated '{s}' with unrelated roots pinned.\n", .{name});
 }
 
 /// Runs the install flow declared by `<dir>/zengy.toml` (if any) inside the user's project:

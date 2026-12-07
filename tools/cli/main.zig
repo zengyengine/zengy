@@ -182,6 +182,13 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "update")) {
+        const name = args_it.next() orelse return error.MissingPackageName;
+        if (args_it.next() != null) return error.InvalidPackageArguments;
+        try install.updateOfficial(allocator, init.io, name);
+        return;
+    }
+
     if (std.mem.eql(u8, cmd, "remove")) {
         const name = args_it.next() orelse return error.MissingPackageName;
         if (args_it.next() != null) return error.InvalidPackageArguments;
