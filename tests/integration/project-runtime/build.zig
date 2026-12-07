@@ -12,8 +12,9 @@ pub fn build(b: *std.Build) void {
     });
     composition.addImport("zengy", sdk.module("zengy"));
     const runtime = sdk_build.createRuntime(b, sdk, composition, target, optimize, false);
+    b.step("runtime", "Install the project-owned runtime").dependOn(&b.addInstallArtifact(runtime, .{}).step);
     const run = b.addRunArtifact(runtime);
     run.setCwd(b.path("."));
-    run.addArgs(b.args orelse &.{ "--ticks", "1" });
+    run.addArgs(&.{ "--ticks", "1" });
     b.step("run", "Run a project-selected third-party scripting provider").dependOn(&run.step);
 }

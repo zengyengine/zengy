@@ -52,7 +52,9 @@ pub fn runProject(allocator: std.mem.Allocator, io: std.Io, args_it: anytype) !v
             std.debug.print("[zengy] --project-runtime requires a Zig project with a run build step.\n", .{});
             return error.ZigProjectRequired;
         }
-        try argv_list.appendSlice(allocator, &.{ "zig", "build", "run", "--" });
+        try @import("process.zig").runArgv(allocator, io, &.{ "zig", "build", "runtime", "-Doptimize=ReleaseSafe" });
+        // Run the installed artifact directly; Zig 0.17 no longer exposes b.args.
+        try argv_list.append(allocator, if (builtin.os.tag == .windows) "zig-out/bin/zengy-runtime.exe" else "./zig-out/bin/zengy-runtime");
     } else {
         try argv_list.append(allocator, runtime_path);
         if (first_arg) |arg| try argv_list.append(allocator, arg);

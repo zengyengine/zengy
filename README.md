@@ -24,7 +24,7 @@ The SDK does not select optional implementations. Native packages must be instal
 
 Static extensions are declared by the Zig project in its own `build.zig.zon` and registered in its own composition. The SDK exposes `createRuntime` to build a runtime with a caller-provided composition. See [the independent runtime fixture](tests/integration/project-runtime/) for a minimal provider implemented without any official package.
 
-For an existing Zig project with a `run` build step, use `zig build run` or `zengy run --project-runtime --ticks 60`. The latter delegates to the project's build; without the flag the CLI launches the distributed generic runtime. This does not yet generate composition code or install static extensions automatically.
+For an existing Zig project with a `run` build step, use `zig build run` or `zengy run --project-runtime --ticks 60`. The latter invokes the project's `runtime` build step and launches its installed `zig-out/bin/zengy-runtime` artifact with the supplied arguments; without the flag the CLI launches the distributed generic runtime. This does not yet generate composition code or install static extensions automatically.
 
 ### Official package resolution
 
