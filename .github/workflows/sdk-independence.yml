@@ -1,10 +1,16 @@
 name: SDK independence
 on:
   push:
-    branches: [refac/optional-official-packages]
+    branches: [main, staging]
   pull_request:
+    branches: [main, staging]
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   standalone:
     name: Core SDK without official packages

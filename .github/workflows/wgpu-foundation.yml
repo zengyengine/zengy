@@ -2,14 +2,16 @@ name: wgpu foundation
 on:
   workflow_dispatch:
   push:
+    branches: [main, staging]
     paths:
       - 'src/renderer/gpu/wgpu/**'
       - 'tools/wgpu/**'
       - 'examples/visual-wgpu/**'
       - 'src/platform/backends/sdl3/**'
-      - 'packages/render/**'
       - 'src/renderer/gpu/**'
       - 'build.zig'
+      - 'build/**'
+      - 'build.zig.zon'
       - '.github/workflows/wgpu-foundation.yml'
   pull_request:
     paths:
@@ -17,12 +19,17 @@ on:
       - 'tools/wgpu/**'
       - 'examples/visual-wgpu/**'
       - 'src/platform/backends/sdl3/**'
-      - 'packages/render/**'
       - 'src/renderer/gpu/**'
       - 'build.zig'
+      - 'build/**'
+      - 'build.zig.zon'
       - '.github/workflows/wgpu-foundation.yml'
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   cpu-tests:
     runs-on: ubuntu-24.04
