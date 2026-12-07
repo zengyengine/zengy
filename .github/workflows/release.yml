@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   meta:
-    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository)
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository)
     name: Resolve Release Tag
     runs-on: ubuntu-24.04
     outputs:
@@ -294,6 +294,19 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - name: Verify automatic release still targets main
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ needs.meta.outputs.commit }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$TARGET"
+          refs="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')"
+          if printf '%s\n' "$refs" | grep -Fxq "refs/tags/$RELEASE_TAG"; then
+            echo "Refusing to overwrite an existing release tag"; exit 1
+          fi
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

@@ -27,6 +27,7 @@ def main():
     allowed = {
         ".github/release-request.json",
         ".github/workflows/release.yml",
+        ".github/workflows/ci.yml",
         "tools/ci/release_request.py",
         "README.md",
     }
