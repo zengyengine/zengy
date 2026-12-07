@@ -212,7 +212,7 @@ pub fn removeDependencyField(allocator: std.mem.Allocator, source: []const u8, n
     return out;
 }
 
-fn addPathDependencyField(allocator: std.mem.Allocator, source: []const u8, name: []const u8, path: []const u8) ![]u8 {
+pub fn addPathDependencyField(allocator: std.mem.Allocator, source: []const u8, name: []const u8, path: []const u8) ![]u8 {
     if (!isZigIdentifier(name)) return error.InvalidDependencyName;
     try validateZon(allocator, source);
     if (try hasDependency(allocator, source, name)) return error.PluginDependencyAlreadyExists;

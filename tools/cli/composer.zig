@@ -160,6 +160,13 @@ pub fn composeLock(allocator: std.mem.Allocator, io: std.Io) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const lock = try catalog.readLock(a, io);
+    for (lock.packages) |entry| {
+        if (entry.local_path) |path| {
+            const metadata_path = try std.fs.path.join(a, &.{ path, "zengy.toml" });
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, metadata_path, a, .limited(1024 * 1024));
+            if (!std.mem.eql(u8, bytes, entry.integration_manifest)) return error.PackageIntegrationChanged;
+        }
+    }
     try writeGenerated(io, try renderLock(a, lock));
 }
 

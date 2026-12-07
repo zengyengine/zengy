@@ -17,6 +17,7 @@ pub const OfficialPackageInfo = struct {
     zig_hash: []const u8 = "",
     url: []const u8 = "",
     community: bool = false,
+    local_path: ?[]const u8 = null,
 };
 
 pub const Requirement = struct {
@@ -167,6 +168,7 @@ pub const LockEntry = struct {
     zig_hash: []const u8,
     integration_manifest: []const u8 = "",
     repository: ?[]const u8 = null,
+    local_path: ?[]const u8 = null,
     direct: bool = true,
     dependencies: ?[]const Requirement = null,
 };
@@ -180,10 +182,12 @@ pub const Lock = struct {
 pub const lock_path = "zengy.lock.json";
 
 fn lockEntry(package: OfficialPackageInfo) LockEntry {
-    return .{ .name = package.name, .version = package.version, .module = package.module, .kind = package.kind, .commit = package.commit, .zig_hash = package.zig_hash, .direct = false, .dependencies = package.dependencies, .repository = if (package.community) package.repository else null };
+    return .{ .name = package.name, .version = package.version, .module = package.module, .kind = package.kind, .commit = package.commit, .zig_hash = package.zig_hash, .direct = false, .dependencies = package.dependencies, .repository = if (package.community) package.repository else null, .local_path = package.local_path };
 }
 
 fn sameEntry(a: LockEntry, b: LockEntry) bool {
+    if ((a.local_path == null) != (b.local_path == null)) return false;
+    if (a.local_path) |path| if (!std.mem.eql(u8, path, b.local_path.?)) return false;
     if ((a.repository == null) != (b.repository == null)) return false;
     if (a.repository) |repository| {
         if (!std.mem.eql(u8, repository, b.repository.?)) return false;
@@ -196,15 +200,24 @@ fn sameEntry(a: LockEntry, b: LockEntry) bool {
         std.mem.eql(u8, a.zig_hash, b.zig_hash);
 }
 
+pub fn validLocalPath(path: []const u8) bool {
+    if (path.len == 0 or path.len > 4096 or std.fs.path.isAbsolute(path) or path[0] == '/' or path[0] == '\\') return false;
+    for (path) |c| if (c < 32 or c == 127 or c == ':' or c == '\\') return false;
+    return !std.mem.eql(u8, path, ".");
+}
+
 fn validateLock(lock: Lock) !void {
     if (lock.schema_version != 1 or !std.mem.eql(u8, lock.sdk_version, engine_version)) return error.IncompatiblePackageLock;
     if (lock.packages.len > 512) return error.PackageGraphTooLarge;
     for (lock.packages, 0..) |entry, index| {
-        if (!validName(entry.name, '-') or !validName(entry.module, '_') or !validCommit(entry.commit) or !validHash(entry.zig_hash)) return error.InvalidPackageLock;
+        if (!validName(entry.name, '-') or !validName(entry.module, '_')) return error.InvalidPackageLock;
+        if (entry.local_path) |path| {
+            if (!validLocalPath(path) or entry.repository != null or entry.kind == .native_plugin or entry.commit.len != 0 or entry.zig_hash.len != 0) return error.InvalidPackageLock;
+        } else if (!validCommit(entry.commit) or !validHash(entry.zig_hash)) return error.InvalidPackageLock;
         _ = std.SemanticVersion.parse(entry.version) catch return error.InvalidPackageLock;
         if (std.mem.eql(u8, entry.module, "zengy")) return error.InvalidPackageLock;
         if (entry.repository) |repository| {
-            if (!@import("community_source.zig").isRepository(repository) or entry.kind == .native_plugin) return error.InvalidPackageLock;
+            if (!@import("community_source.zig").isRepository(repository)) return error.InvalidPackageLock;
         }
         for (lock.packages[0..index]) |previous| {
             if (std.mem.eql(u8, previous.name, entry.name) or std.mem.eql(u8, previous.module, entry.module)) return error.InvalidPackageLock;
@@ -304,7 +317,12 @@ pub fn removeRoot(allocator: std.mem.Allocator, lock: Lock, name: []const u8) !L
 
 /// Reconstruct an official source identity from the lock without consulting the registry.
 pub fn packageFromLock(allocator: std.mem.Allocator, entry: LockEntry) !OfficialPackageInfo {
-    if (!validName(entry.name, '-') or !validName(entry.module, '_') or !validCommit(entry.commit) or !validHash(entry.zig_hash)) return error.InvalidPackageLock;
+    if (!validName(entry.name, '-') or !validName(entry.module, '_')) return error.InvalidPackageLock;
+    if (entry.local_path) |path| {
+        if (!validLocalPath(path) or entry.kind == .native_plugin or entry.repository != null or entry.commit.len != 0 or entry.zig_hash.len != 0) return error.InvalidPackageLock;
+        return .{ .name = entry.name, .module = entry.module, .summary = "", .repository = "", .kind = entry.kind, .version = entry.version, .dependencies = entry.dependencies orelse &.{}, .local_path = path };
+    }
+    if (!validCommit(entry.commit) or !validHash(entry.zig_hash)) return error.InvalidPackageLock;
     const repo = entry.repository orelse try std.fmt.allocPrint(allocator, "https://github.com/zengyengine/{s}", .{entry.name});
     if (!@import("community_source.zig").isRepository(repo)) return error.InvalidPackageLock;
     return .{

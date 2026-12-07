@@ -104,6 +104,68 @@ fn integrationManifest(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPa
 
 /// Managed community source support initially covers static modules and UI frontends.
 /// A tag is resolved once; the lock stores the actual repository, commit and Zig archive hash.
+/// Editable local dependencies intentionally have no immutable Git revision or archive hash.
+pub fn installLocalManaged(allocator: std.mem.Allocator, io: std.Io, source: []const u8) !void {
+    const catalog = @import("catalog.zig");
+    const commands = @import("plugin_commands.zig");
+    const composer = @import("composer.zig");
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", a);
+    const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, source, a);
+    if (std.mem.eql(u8, root, absolute)) return error.CannotInstallProjectIntoItself;
+    const relative = try std.fs.path.relativeAlloc(a, root, null, root, absolute);
+    for (relative) |*c| if (c.* == '\\') { c.* = '/'; };
+    if (!catalog.validLocalPath(relative)) return error.InvalidLocalPackagePath;
+    const metadata_path = try std.fs.path.join(a, &.{ relative, "zengy.toml" });
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, metadata_path, a, .limited(1024 * 1024));
+    const metadata = try pkg_manifest.parse(a, bytes);
+    const integration = metadata.integration orelse return error.MissingIntegrationMetadata;
+    if (!std.mem.eql(u8, metadata.engine, catalog.engine_version)) return error.IncompatibleCommunitySdk;
+    _ = std.SemanticVersion.parse(metadata.version) catch return error.InvalidPackageVersion;
+    if (integration.registration == .native_plugin) return error.LocalNativeIntegrationUnsupported;
+    if (metadata.dependencies.len != 0 or metadata.installs.len != 0) return error.CommunityProvisioningUnsupported;
+    const package: OfficialPackageInfo = .{ .name = metadata.name, .module = integration.module, .summary = "", .repository = "", .kind = .zig_module, .version = metadata.version, .local_path = relative };
+    const before = try catalog.readLock(a, io);
+    var after = try catalog.markDirect(a, try catalog.mergeLock(a, before, &.{package}), package.name);
+    const entries = try a.dupe(catalog.LockEntry, after.packages);
+    for (entries) |*entry| {
+        if (!std.mem.eql(u8, entry.name, package.name)) continue;
+        if (entry.integration_manifest.len != 0 and !std.mem.eql(u8, entry.integration_manifest, bytes)) return error.PackageIntegrationChanged;
+        entry.integration_manifest = bytes;
+    }
+    after.packages = entries;
+    const generated = try composer.renderLock(a, after);
+    const original_zon = try snapshotZon(a, io) orelse return error.ZigProjectRequired;
+    try checkManagedAliases(a, original_zon, before, &.{package});
+    errdefer restoreZonOnFailure(io, original_zon);
+    try installLocalAlias(a, io, package);
+    try catalog.writeLock(a, io, after);
+    composer.writeGenerated(io, generated) catch |err| {
+        std.debug.print("Package installed; composition will regenerate on next run ({s}).\n", .{@errorName(err)});
+    };
+}
+
+fn installLocalAlias(a: std.mem.Allocator, io: std.Io, package: OfficialPackageInfo) !void {
+    const commands = @import("plugin_commands.zig");
+    const path = package.local_path orelse return error.InvalidLocalPackagePath;
+    if (!@import("catalog.zig").validLocalPath(path)) return error.InvalidLocalPackagePath;
+    for ([_][]const u8{ "build.zig", "build.zig.zon" }) |file| {
+        const full = try std.fs.path.join(a, &.{ path, file });
+        defer a.free(full);
+        try std.Io.Dir.cwd().access(io, full, .{});
+    }
+    const original = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", a, .limited(2 * 1024 * 1024));
+    defer a.free(original);
+    const removed = if (try commands.hasDependency(a, original, package.module)) try commands.removeDependencyField(a, original, package.module) else null;
+    defer if (removed) |source| a.free(source);
+    const updated = try commands.addPathDependencyField(a, removed orelse original, package.module, path);
+    defer a.free(updated);
+    try commands.validateZon(a, updated);
+    try commands.writeZonAtomically(io, "build.zig.zon", updated);
+}
+
 pub fn installCommunity(allocator: std.mem.Allocator, io: std.Io, spec: []const u8) !void {
     const sources = @import("community_source.zig");
     const catalog = @import("catalog.zig");
@@ -125,12 +187,16 @@ pub fn installCommunity(allocator: std.mem.Allocator, io: std.Io, spec: []const 
     const integration = metadata.integration orelse return error.MissingIntegrationMetadata;
     if (!std.mem.eql(u8, metadata.engine, catalog.engine_version)) return error.IncompatibleCommunitySdk;
     _ = std.SemanticVersion.parse(metadata.version) catch return error.InvalidPackageVersion;
-    if (integration.registration == .native_plugin) return error.CommunityNativeIntegrationUnsupported;
-    // Legacy provisioning hooks are not automatically executed by the static composer.
+    // Legacy provisioning hooks are not automatically executed by the managed composer.
     if (metadata.dependencies.len != 0 or metadata.installs.len != 0) return error.CommunityProvisioningUnsupported;
     package.name = metadata.name;
     package.version = metadata.version;
-    package.module = integration.module;
+    if (integration.registration == .native_plugin) {
+        package.kind = .native_plugin;
+        const alias = try a.dupe(u8, metadata.name);
+        for (alias) |*c| if (c.* == '-') { c.* = '_'; };
+        package.module = alias;
+    } else package.module = integration.module;
     const before = try catalog.readLock(a, io);
     var after = try catalog.markDirect(a, try catalog.mergeLock(a, before, &.{package}), package.name);
     const entries = try a.dupe(catalog.LockEntry, after.packages);
@@ -144,7 +210,7 @@ pub fn installCommunity(allocator: std.mem.Allocator, io: std.Io, spec: []const 
     for (before.packages) |entry| {
         if (std.mem.eql(u8, entry.name, package.name)) already_locked = true;
     }
-    if (!already_locked and try commands.hasDependency(a, original_zon, package.module)) return error.PackageModuleConflict;
+    if (package.kind != .native_plugin and !already_locked and try commands.hasDependency(a, original_zon, package.module)) return error.PackageModuleConflict;
     errdefer commands.writeZonAtomically(io, "build.zig.zon", original_zon) catch {};
     try installPlan(allocator, io, &.{package});
     try catalog.writeLock(a, io, after);
@@ -225,6 +291,10 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
 
 fn installPlan(allocator: std.mem.Allocator, io: std.Io, plan: []const OfficialPackageInfo) !void {
     for (plan) |pkg| {
+        if (pkg.local_path != null) {
+            try installLocalAlias(allocator, io, pkg);
+            continue;
+        }
         switch (pkg.kind) {
             .native_plugin => try installNativeOfficial(allocator, io, pkg),
             .zig_module, .runtime_provider => {
@@ -248,9 +318,11 @@ pub fn restoreLocked(allocator: std.mem.Allocator, io: std.Io) !void {
     var plan: std.ArrayList(OfficialPackageInfo) = .empty;
     for (entries) |*entry| {
         const package = try catalog.packageFromLock(a, entry.*);
-        try verifyPackageArchive(allocator, io, package);
+        if (package.local_path == null) try verifyPackageArchive(allocator, io, package);
         if (managed) {
-            const source = try integrationManifest(a, io, package);
+            const source = if (package.local_path) |path|
+                try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ path, "zengy.toml" }), a, .limited(1024 * 1024))
+            else try integrationManifest(a, io, package);
             if (entry.integration_manifest.len != 0 and !std.mem.eql(u8, source, entry.integration_manifest)) return error.PackageIntegrationChanged;
             entry.integration_manifest = source;
         }
@@ -315,7 +387,7 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
     const name = if (std.mem.indexOfScalar(u8, spec, '@')) |at| spec[0..at] else spec;
     const before = try catalog.readLock(a, io);
     for (before.packages) |entry| {
-        if (std.mem.eql(u8, entry.name, name) and entry.repository != null) return error.CommunityUpdateRequiresExplicitSource;
+        if (std.mem.eql(u8, entry.name, name) and (entry.repository != null or entry.local_path != null)) return error.CommunityUpdateRequiresExplicitSource;
     }
     const retained = try catalog.removeRoot(a, before, name);
     const plan = try catalog.fetchPlan(a, io, spec, retained);
@@ -506,7 +578,11 @@ pub fn installPluginSpec(allocator: std.mem.Allocator, io: std.Io, spec: []const
     }
 
     // 1. Local directory path (e.g. ./my-plugin or ../my-plugin)
-    if (std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../") or std.mem.startsWith(u8, spec, "/")) {
+    if (std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../") or std.mem.startsWith(u8, spec, ".\\") or std.mem.startsWith(u8, spec, "..\\") or std.fs.path.isAbsolute(spec)) {
+        if ((try @import("project.zig").managedProfile(allocator, io)) != null) {
+            try installLocalManaged(allocator, io, spec);
+            return;
+        }
         try installPluginDirAndProvision(allocator, io, spec, spec);
         return;
     }

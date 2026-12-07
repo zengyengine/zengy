@@ -1,7 +1,7 @@
 name: Community package candidate
 on:
   push:
-    branches: [refac/optional-official-packages]
+    branches: [refac/optional-official-packages, refac/local-package-sources]
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,3 +37,29 @@ jobs:
           "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
           grep -F '"status":"ok"' output.log
           test ! -e .zengy/operation.lock
+      - name: Compose an editable local package
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          mkdir -p local_provider
+          cd local_provider
+          zig init
+          cp "$sdk/tests/integration/composer/provider/build.zig" .
+          cp "$sdk/tests/integration/composer/provider/src/root.zig" src/root.zig
+          { printf 'version = "0.1.0"\nengine = "0.3.0"\n'; cat "$sdk/tests/integration/composer/provider/zengy.toml"; } > zengy.toml
+          cd ..
+          ZENGY_SDK_SOURCE="$sdk" "$sdk/zig-out/bin/zengy" new local_game
+          cd local_game
+          "$sdk/zig-out/bin/zengy" add ../local_provider
+          cp "$sdk/tests/integration/project-runtime/"{game.toml,fixture.script} .
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F 'fixture provider invoked' output.log
+          rm -rf .zengy/generated
+          "$sdk/zig-out/bin/zengy" install
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F 'fixture provider invoked' output.log
+          "$sdk/zig-out/bin/zengy" remove fixture-provider
+          python3 -c 'import json; assert not json.load(open("zengy.lock.json"))["packages"]'
+          test -d ../local_provider
