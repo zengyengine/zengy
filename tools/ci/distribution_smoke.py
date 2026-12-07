@@ -22,7 +22,7 @@ def main():
     commit = sys.argv[2]
     cli = bundle / ("zengy.exe" if os.name == "nt" else "zengy")
     env = os.environ.copy()
-    for key in ("ZENGY_SDK_SOURCE", "ZENGY_FORK"):
+    for key in ("ZENGY_SDK_SOURCE", "ZENGY_FORK", "ZENGY_WGPU_ROOT", "ZENGY_SDL3_ROOT"):
         env.pop(key, None)
     with tempfile.TemporaryDirectory(prefix="zengy-distribution-") as work:
         invoke([cli, "doctor"], work, env, "Status: OK")
@@ -34,6 +34,17 @@ def main():
         invoke([cli, "install"], project, env)
         output = invoke([cli, "run", "--ticks", "1"], project, env, '"status":"ok"')
         assert '"dynamic_plugins":0' in output
+        if "--desktop" in sys.argv[3:]:
+            invoke([cli, "new", "edge_game", "-T", "edge"], work, env)
+            edge = Path(work) / "edge_game"
+            assert (edge / ".zengy-project").read_text().strip() == "desktop"
+            assert commit in (edge / "build.zig.zon").read_text()
+            invoke([cli, "run", "--headless", "--ticks", "1"], edge, env, '"status":"ok"')
+            libraries = {"win32": ("SDL3.dll", "wgpu_native.dll"),
+                         "darwin": ("libSDL3.0.dylib", "libwgpu_native.dylib"),
+                         "linux": ("libSDL3.so.0", "libwgpu_native.so")}[sys.platform]
+            for library in libraries:
+                assert (edge / "zig-out/bin" / library).is_file(), library
         print("Distributed CLI smoke passed.", flush=True)
 
 

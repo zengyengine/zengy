@@ -77,7 +77,7 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     }
 
     if (std.mem.eql(u8, cmd, "run")) {
-        try project.runProject(allocator, init.io, args_it);
+        try project.runProject(allocator, init.io, args_it, init.environ_map.get("ZENGY_WGPU_ROOT"), init.environ_map.get("ZENGY_SDL3_ROOT"));
         return;
     }
 

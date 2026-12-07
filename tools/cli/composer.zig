@@ -39,7 +39,8 @@ fn renderWithPins(allocator: std.mem.Allocator, manifests: []const pkg.Manifest,
         \\    const optimize = b.standardOptimizeOption(.{});
         \\    const profile = b.option([]const u8, "zengy-profile", "Runtime profile: headless or desktop") orelse "headless";
         \\    if (!std.mem.eql(u8, profile, "headless") and !std.mem.eql(u8, profile, "desktop")) @panic("Invalid runtime profile");
-        \\    const sdk = b.dependency("zengy", .{ .target = target, .optimize = optimize, .@"sdk-only" = true, .@"zengy-profile" = profile });
+        \\    const wgpu_root = b.option([]const u8, "wgpu-root", "Path to the pinned wgpu-native SDK") orelse ".deps/wgpu-native";
+        \\    const sdk = b.dependency("zengy", .{ .target = target, .optimize = optimize, .@"sdk-only" = true, .@"zengy-profile" = profile, .@"wgpu-root" = wgpu_root });
         \\    const composition = b.createModule(.{ .root_source_file = b.path(".zengy/generated/composition.zig"), .target = target, .optimize = optimize });
         \\    composition.addImport("zengy", sdk.module("zengy"));
         \\

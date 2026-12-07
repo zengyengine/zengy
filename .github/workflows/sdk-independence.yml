@@ -1,7 +1,7 @@
 name: SDK independence
 on:
   push:
-    branches: [main, staging]
+    branches: [main, staging, refac/local-package-sources]
   pull_request:
     branches: [main, staging]
   workflow_dispatch:

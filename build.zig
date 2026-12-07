@@ -51,5 +51,6 @@ pub fn createRuntime(b: *std.Build, sdk: *std.Build.Dependency, composition: *st
     runtime_mod.addImport("zengy", sdk.module("zengy"));
     runtime_mod.addImport("runtime_composition", composition);
     if (target.result.os.tag == .linux) runtime_mod.addRPathSpecial("$ORIGIN");
+    if (target.result.os.tag == .macos) runtime_mod.addRPathSpecial("@loader_path");
     return b.addExecutable(.{ .name = "zengy-runtime", .root_module = runtime_mod });
 }

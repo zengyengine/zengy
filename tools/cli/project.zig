@@ -74,7 +74,63 @@ pub fn scaffoldProject(allocator: std.mem.Allocator, io: std.Io, name: []const u
     std.debug.print("Created managed project '{s}/' ({s}). Add packages explicitly.\n", .{ name, template });
 }
 
-pub fn runProject(allocator: std.mem.Allocator, io: std.Io, args_it: anytype) !void {
+fn copyDesktopLibrary(allocator: std.mem.Allocator, io: std.Io, root: []const u8, name: []const u8) !void {
+    const library_dir = try std.fs.path.join(allocator, &.{ root, "lib" });
+    defer allocator.free(library_dir);
+    const cwd = std.Io.Dir.cwd();
+    var source = try cwd.openDir(io, library_dir, .{});
+    defer source.close(io);
+    var output = try cwd.openDir(io, "zig-out/bin", .{});
+    defer output.close(io);
+    try source.copyFile(name, output, name, io, .{});
+}
+
+/// Use development libraries from the distributed CLI bundle by default.
+/// Source checkouts may explicitly select their own compatible SDK roots.
+fn buildDesktop(allocator: std.mem.Allocator, io: std.Io, executable_dir: ?[]const u8, wgpu_override: ?[]const u8, sdl_override: ?[]const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const process = @import("process.zig");
+    const bundled_wgpu: ?[]const u8 = if (executable_dir) |dir| try std.fs.path.join(a, &.{ dir, "sdk", "wgpu-native" }) else null;
+    const bundled_sdl: ?[]const u8 = if (executable_dir) |dir| try std.fs.path.join(a, &.{ dir, "sdk", "sdl3" }) else null;
+    const default_wgpu = if (bundled_wgpu) |root| blk: {
+        if (process.fileExists(a, io, root, "include/webgpu/webgpu.h")) break :blk root;
+        break :blk ".deps/wgpu-native";
+    } else ".deps/wgpu-native";
+    const wgpu_root = cwd.realPathFileAlloc(io, wgpu_override orelse default_wgpu, a) catch |err| {
+        std.debug.print("Desktop SDK missing: install the desktop CLI bundle or set ZENGY_WGPU_ROOT to the pinned wgpu-native SDK.\n", .{});
+        return err;
+    };
+    if (!process.fileExists(a, io, wgpu_root, "include/webgpu/webgpu.h")) return error.MissingDesktopSdk;
+    const sdl_root: ?[]const u8 = if (sdl_override) |root| try cwd.realPathFileAlloc(io, root, a) else if (bundled_sdl) |root| blk: {
+        if (process.fileExists(a, io, root, "lib")) break :blk root;
+        break :blk null;
+    } else null;
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ "zig", "build", "runtime", "-Doptimize=ReleaseSafe", "-Dzengy-profile=desktop", try std.fmt.allocPrint(a, "-Dwgpu-root={s}", .{wgpu_root}) });
+    if (sdl_root) |root| try argv.appendSlice(a, &.{ "--search-prefix", root });
+    try process.runArgv(a, io, argv.items);
+    const wgpu_name = switch (builtin.os.tag) {
+        .windows => "wgpu_native.dll",
+        .macos => "libwgpu_native.dylib",
+        .linux => "libwgpu_native.so",
+        else => return error.UnsupportedDesktopPlatform,
+    };
+    try copyDesktopLibrary(a, io, wgpu_root, wgpu_name);
+    if (sdl_root) |root| {
+        const sdl_name = switch (builtin.os.tag) {
+            .windows => "SDL3.dll",
+            .macos => "libSDL3.0.dylib",
+            .linux => "libSDL3.so.0",
+            else => unreachable,
+        };
+        try copyDesktopLibrary(a, io, root, sdl_name);
+    }
+}
+
+pub fn runProject(allocator: std.mem.Allocator, io: std.Io, args_it: anytype, wgpu_override: ?[]const u8, sdl_override: ?[]const u8) !void {
     const runtime_bin = if (builtin.os.tag == .windows) "zengy-runtime.exe" else "zengy-runtime";
     const executable_dir = std.process.executableDirPathAlloc(io, allocator) catch null;
     defer if (executable_dir) |path| allocator.free(path);
@@ -105,9 +161,11 @@ pub fn runProject(allocator: std.mem.Allocator, io: std.Io, args_it: anytype) !v
             return error.ZigProjectRequired;
         }
         if (profile) |p| {
-            const flag = try std.fmt.allocPrint(allocator, "-Dzengy-profile={s}", .{p});
-            defer allocator.free(flag);
-            try @import("process.zig").runArgv(allocator, io, &.{ "zig", "build", "runtime", "-Doptimize=ReleaseSafe", flag });
+            if (std.mem.eql(u8, p, "desktop")) {
+                try buildDesktop(allocator, io, executable_dir, wgpu_override, sdl_override);
+            } else {
+                try @import("process.zig").runArgv(allocator, io, &.{ "zig", "build", "runtime", "-Doptimize=ReleaseSafe", "-Dzengy-profile=headless" });
+            }
         } else try @import("process.zig").runArgv(allocator, io, &.{ "zig", "build", "runtime", "-Doptimize=ReleaseSafe" });
         // Run the installed artifact directly; Zig 0.17 no longer exposes b.args.
         try argv_list.append(allocator, if (builtin.os.tag == .windows) "zig-out/bin/zengy-runtime.exe" else "./zig-out/bin/zengy-runtime");
