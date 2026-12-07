@@ -165,6 +165,8 @@ pub const LockEntry = struct {
     commit: []const u8,
     zig_hash: []const u8,
     integration_manifest: []const u8 = "",
+    direct: bool = true,
+    dependencies: ?[]const Requirement = null,
 };
 
 pub const Lock = struct {
@@ -176,7 +178,7 @@ pub const Lock = struct {
 pub const lock_path = "zengy.lock.json";
 
 fn lockEntry(package: OfficialPackageInfo) LockEntry {
-    return .{ .name = package.name, .version = package.version, .module = package.module, .kind = package.kind, .commit = package.commit, .zig_hash = package.zig_hash };
+    return .{ .name = package.name, .version = package.version, .module = package.module, .kind = package.kind, .commit = package.commit, .zig_hash = package.zig_hash, .direct = false, .dependencies = package.dependencies };
 }
 
 fn sameEntry(a: LockEntry, b: LockEntry) bool {
@@ -196,6 +198,15 @@ fn validateLock(lock: Lock) !void {
         _ = std.SemanticVersion.parse(entry.version) catch return error.InvalidPackageLock;
         for (lock.packages[0..index]) |previous| {
             if (std.mem.eql(u8, previous.name, entry.name) or std.mem.eql(u8, previous.module, entry.module)) return error.InvalidPackageLock;
+        }
+        if (entry.dependencies) |dependencies| {
+            for (dependencies) |dep| {
+                var found = false;
+                for (lock.packages[0..index]) |previous| {
+                    if (std.mem.eql(u8, previous.name, dep.name) and std.mem.eql(u8, previous.version, dep.version)) found = true;
+                }
+                if (!found) return error.InvalidPackageLock;
+            }
         }
     }
 }
@@ -219,9 +230,10 @@ pub fn mergeLock(allocator: std.mem.Allocator, old: Lock, plan: []const Official
     for (plan) |package| {
         const candidate = lockEntry(package);
         var found = false;
-        for (entries.items) |entry| {
+        for (entries.items) |*entry| {
             if (std.mem.eql(u8, entry.name, candidate.name)) {
-                if (!sameEntry(entry, candidate)) return error.PackageLockConflict;
+                if (!sameEntry(entry.*, candidate)) return error.PackageLockConflict;
+                if (entry.dependencies == null) entry.dependencies = candidate.dependencies;
                 found = true;
                 break;
             }
@@ -232,6 +244,64 @@ pub fn mergeLock(allocator: std.mem.Allocator, old: Lock, plan: []const Official
     const result: Lock = .{ .packages = entries.items };
     try validateLock(result);
     return result;
+}
+
+/// Explicitly requested roots are distinct from packages selected only as dependencies.
+pub fn markDirect(allocator: std.mem.Allocator, lock: Lock, name: []const u8) !Lock {
+    const entries = try allocator.dupe(LockEntry, lock.packages);
+    for (entries) |*entry| {
+        if (std.mem.eql(u8, entry.name, name)) {
+            entry.direct = true;
+            return .{ .packages = entries };
+        }
+    }
+    return error.PackageNotInstalled;
+}
+
+/// Preserve every other explicit root and its transitive closure. Refuse legacy locks without graph metadata.
+pub fn removeRoot(allocator: std.mem.Allocator, lock: Lock, name: []const u8) !Lock {
+    try validateLock(lock);
+    var target: ?usize = null;
+    const keep = try allocator.alloc(bool, lock.packages.len);
+    defer allocator.free(keep);
+    for (lock.packages, 0..) |entry, i| {
+        if (entry.dependencies == null) return error.PackageDependencyGraphUnknown;
+        const is_target = std.mem.eql(u8, entry.name, name);
+        if (is_target) target = i;
+        keep[i] = entry.direct and !is_target;
+    }
+    const index = target orelse return error.PackageNotInstalled;
+    if (!lock.packages[index].direct) return error.PackageStillRequired;
+    var i = lock.packages.len;
+    while (i > 0) {
+        i -= 1;
+        if (!keep[i]) continue;
+        for (lock.packages[i].dependencies.?) |dep| {
+            for (lock.packages[0..i], 0..) |previous, j| {
+                if (std.mem.eql(u8, previous.name, dep.name)) keep[j] = true;
+            }
+        }
+    }
+    if (keep[index]) return error.PackageStillRequired;
+    var entries: std.ArrayList(LockEntry) = .empty;
+    for (lock.packages, keep) |entry, retained| {
+        if (retained) try entries.append(allocator, entry);
+    }
+    const result: Lock = .{ .packages = entries.items };
+    try validateLock(result);
+    return result;
+}
+
+/// Reconstruct an official source identity from the lock without consulting the registry.
+pub fn packageFromLock(allocator: std.mem.Allocator, entry: LockEntry) !OfficialPackageInfo {
+    if (!validName(entry.name, '-') or !validName(entry.module, '_') or !validCommit(entry.commit) or !validHash(entry.zig_hash)) return error.InvalidPackageLock;
+    const repo = try std.fmt.allocPrint(allocator, "https://github.com/zengyengine/{s}", .{entry.name});
+    return .{
+        .name = entry.name, .module = entry.module, .summary = "", .repository = repo,
+        .kind = entry.kind, .version = entry.version, .commit = entry.commit,
+        .zig_hash = entry.zig_hash, .dependencies = entry.dependencies orelse &.{},
+        .url = try std.fmt.allocPrint(allocator, "{s}/archive/{s}.tar.gz", .{ repo, entry.commit }),
+    };
 }
 
 pub fn writeLock(allocator: std.mem.Allocator, io: std.Io, lock: Lock) !void {
@@ -419,4 +489,30 @@ test "existing lock pins version and immutable identity across installs" {
     var changed = lock.packages[0];
     changed.commit = "cccccccccccccccccccccccccccccccccccccccc";
     try std.testing.expectError(error.PackageLockConflict, resolveLockedPlan(allocator, json, "root", .{ .packages = &.{changed} }));
+}
+
+test "remove direct root retains shared and separately selected dependencies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const shared: LockEntry = .{ .name = "shared", .module = "shared", .version = "1.0.0", .kind = .zig_module, .commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .zig_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .dependencies = &.{}, .direct = false };
+    var left = shared;
+    left.name = "left";
+    left.module = "left";
+    left.direct = true;
+    left.dependencies = &.{.{ .name = "shared", .version = "1.0.0" }};
+    var right = left;
+    right.name = "right";
+    right.module = "right";
+    const initial: Lock = .{ .packages = &.{ shared, left, right } };
+    try std.testing.expectError(error.PackageStillRequired, removeRoot(a, initial, "shared"));
+    const after_left = try removeRoot(a, initial, "left");
+    try std.testing.expectEqual(@as(usize, 2), after_left.packages.len);
+    try std.testing.expectEqualStrings("shared", after_left.packages[0].name);
+    const empty = try removeRoot(a, after_left, "right");
+    try std.testing.expectEqual(@as(usize, 0), empty.packages.len);
+    const direct_shared = try markDirect(a, after_left, "shared");
+    const retained = try removeRoot(a, direct_shared, "right");
+    try std.testing.expectEqual(@as(usize, 1), retained.packages.len);
+    try std.testing.expectEqualStrings("shared", retained.packages[0].name);
 }

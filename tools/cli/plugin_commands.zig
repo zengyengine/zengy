@@ -155,7 +155,7 @@ fn isZigIdentifier(name: []const u8) bool {
     return true;
 }
 
-fn validateZon(allocator: std.mem.Allocator, source: []const u8) !void {
+pub fn validateZon(allocator: std.mem.Allocator, source: []const u8) !void {
     const terminated = try allocator.dupeSentinel(u8, source, 0);
     defer allocator.free(terminated);
     var tree = try std.zig.Ast.parse(allocator, terminated, .{ .mode = .zon });
@@ -163,7 +163,7 @@ fn validateZon(allocator: std.mem.Allocator, source: []const u8) !void {
     if (tree.errors.len != 0) return error.InvalidBuildManifest;
 }
 
-fn writeZonAtomically(io: std.Io, path: []const u8, source: []const u8) !void {
+pub fn writeZonAtomically(io: std.Io, path: []const u8, source: []const u8) !void {
     var atomic_file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{});
     defer atomic_file.deinit(io);
     try atomic_file.file.writeStreamingAll(io, source);
@@ -174,7 +174,7 @@ fn hasDependency(allocator: std.mem.Allocator, source: []const u8, name: []const
     return (try dependencyFieldSpan(allocator, source, name)) != null;
 }
 
-fn removeDependencyField(allocator: std.mem.Allocator, source: []const u8, name: []const u8) ![]u8 {
+pub fn removeDependencyField(allocator: std.mem.Allocator, source: []const u8, name: []const u8) ![]u8 {
     try validateZon(allocator, source);
     const span = (try dependencyFieldSpan(allocator, source, name)) orelse return error.PluginDependencyNotFound;
     const out = try allocator.alloc(u8, source.len - (span.end - span.start));

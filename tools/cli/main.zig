@@ -182,6 +182,13 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "remove")) {
+        const name = args_it.next() orelse return error.MissingPackageName;
+        if (args_it.next() != null) return error.InvalidPackageArguments;
+        try install.removeOfficial(allocator, init.io, name);
+        return;
+    }
+
     if (std.mem.eql(u8, cmd, "add")) {
         install.g_fork_path = init.environ_map.get("ZENGY_FORK");
         var pkg_spec: ?[]const u8 = null;
@@ -301,7 +308,7 @@ pub fn main(init: std.process.Init) !void {
         }
     } else {
         std.debug.print(
-            "Unknown command '{s}'. Available: new <name>, compose, run, install, add <plugin>, plugin <new|list|info|validate>, doctor, packages, test-scenario, list-official. Planned: build, test, editor, export.\n",
+            "Unknown command '{s}'. Available: new <name>, compose, run, install, remove <package>, add <package>, plugin <new|list|info|validate>, doctor, packages, test-scenario, list-official. Planned: build, test, editor, export.\n",
             .{cmd},
         );
     }
