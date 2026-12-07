@@ -12,7 +12,7 @@ cd my-game
 zengy run
 ```
 
-The current starter is a minimal headless project without scripting, character, UI markup, navigation, physics solver or remote tooling. Optional packages are selected explicitly. The current executable is `zengy`; the planned `zeng` template interface is not implemented yet.
+The current starter is a minimal headless project without scripting, character, UI markup, navigation, physics solver or remote tooling. Optional packages are selected explicitly. The official executable is `zengy`. Project template selection is planned via `zengy new <name> -T <template>` and is not implemented yet.
 
 ## Build without official packages
 
