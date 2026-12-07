@@ -319,7 +319,7 @@ pub fn removeRoot(allocator: std.mem.Allocator, lock: Lock, name: []const u8) !L
 pub fn packageFromLock(allocator: std.mem.Allocator, entry: LockEntry) !OfficialPackageInfo {
     if (!validName(entry.name, '-') or !validName(entry.module, '_')) return error.InvalidPackageLock;
     if (entry.local_path) |path| {
-        if (!validLocalPath(path) or entry.kind == .native_plugin or entry.repository != null or entry.commit.len != 0 or entry.zig_hash.len != 0) return error.InvalidPackageLock;
+        if (!validLocalPath(path) or entry.repository != null or entry.commit.len != 0 or entry.zig_hash.len != 0) return error.InvalidPackageLock;
         return .{ .name = entry.name, .module = entry.module, .summary = "", .repository = "", .kind = entry.kind, .version = entry.version, .dependencies = entry.dependencies orelse &.{}, .local_path = path };
     }
     if (!validCommit(entry.commit) or !validHash(entry.zig_hash)) return error.InvalidPackageLock;

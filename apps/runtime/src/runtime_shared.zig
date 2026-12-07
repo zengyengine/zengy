@@ -83,7 +83,8 @@ pub fn loadDynamicPlugins(allocator: std.mem.Allocator, io: std.Io, app: *engine
             const entry = std.mem.trim(u8, bytes, " \r\n\t");
             if (!plugin_paths.isInstalledEntry(entry)) return error.InvalidPluginEntry;
             if (package.revision) |revision| {
-                if (!std.mem.eql(u8, entry[0..40], revision)) return error.InvalidPluginEntry;
+                const separator = std.mem.indexOfScalar(u8, entry, '/') orelse return error.InvalidPluginEntry;
+                if (!std.mem.eql(u8, entry[0..separator], revision)) return error.InvalidPluginEntry;
             }
             break :blk try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/{s}", .{ package.name, entry });
         };

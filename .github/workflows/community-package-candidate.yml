@@ -18,6 +18,7 @@ jobs:
           version: '0.17.1'
       - run: zig test tools/cli/community_source.zig
       - run: zig test tools/cli/project_operation.zig
+      - run: zig test apps/runtime/src/plugin_paths.zig
       - run: zig build test -Doptimize=ReleaseSafe --summary all
       - run: zig build cli -Doptimize=ReleaseSafe --summary all
       - name: Check managed project operation exclusion
@@ -119,3 +120,54 @@ jobs:
           "$sdk/zig-out/bin/zengy" install
           "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
           grep -F 'fixture provider invoked' output.log
+      - name: Build, reload and remove an editable native plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          mkdir native_provider
+          cd native_provider
+          zig init
+          cp "$sdk/examples/plugins/native-c/plugin.c" .
+          cp "$sdk/include/engine_extension.h" .
+          cat > build.zig <<'ZIG'
+          const std = @import("std");
+          pub fn build(b: *std.Build) void {
+              const mod = b.createModule(.{
+                  .target = b.standardTargetOptions(.{}),
+                  .optimize = b.standardOptimizeOption(.{}),
+                  .link_libc = true,
+              });
+              mod.addIncludePath(b.path("."));
+              mod.addCSourceFile(.{ .file = b.path("plugin.c"), .flags = &.{"-std=c11"} });
+              const lib = b.addLibrary(.{ .name = "native_fixture", .linkage = .dynamic, .root_module = mod });
+              b.installArtifact(lib);
+          }
+          ZIG
+          cat > zengy.toml <<'TOML'
+          name = "native-fixture"
+          version = "0.1.0"
+          engine = "0.3.0"
+          [integration]
+          registration = "native"
+          TOML
+          cd ..
+          ZENGY_SDK_SOURCE="$sdk" "$sdk/zig-out/bin/zengy" new native_game
+          cd native_game
+          "$sdk/zig-out/bin/zengy" add ../native_provider
+          grep -F 'native-fixture@local' .zengy/generated/composition.zig
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F '"dynamic_plugins":1' output.log
+          grep -F 'c-plugin: started' output.log
+          sed -i 's/c-plugin: started/c-plugin: edited/' ../native_provider/plugin.c
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F 'c-plugin: edited' output.log
+          rm -rf .zengy/plugins/native-fixture/local
+          "$sdk/zig-out/bin/zengy" install
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F '"dynamic_plugins":1' output.log
+          "$sdk/zig-out/bin/zengy" remove native-fixture
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F '"dynamic_plugins":0' output.log
+          test -d ../native_provider

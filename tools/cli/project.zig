@@ -96,7 +96,10 @@ pub fn runProject(allocator: std.mem.Allocator, io: std.Io, args_it: anytype) !v
     const profile = try managedProfile(allocator, io);
     const explicit_runtime = first_arg != null and std.mem.eql(u8, first_arg.?, "--project-runtime");
     if (profile != null or explicit_runtime) {
-        if (profile != null) try @import("composer.zig").composeLock(allocator, io);
+        if (profile != null) {
+            try @import("composer.zig").composeLock(allocator, io);
+            try @import("install.zig").refreshLocalNative(allocator, io);
+        }
         if (!@import("process.zig").cwdFileExists(io, "build.zig") or !@import("process.zig").cwdFileExists(io, "build.zig.zon")) {
             std.debug.print("[zengy] --project-runtime requires a Zig project with a run build step.\n", .{});
             return error.ZigProjectRequired;

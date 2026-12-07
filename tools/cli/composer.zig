@@ -117,7 +117,7 @@ fn renderWithPins(allocator: std.mem.Allocator, manifests: []const pkg.Manifest,
         // The parser restricts package names to safe characters.
         var revision: ?[]const u8 = null;
         for (pins) |pin| {
-            if (std.mem.eql(u8, manifest.name, pin.name)) revision = pin.commit;
+            if (std.mem.eql(u8, manifest.name, pin.name)) revision = if (pin.local_path != null) "local" else pin.commit;
         }
         if (revision) |commit| {
             try appendFmt(allocator, &source, "    \"{s}@{s}\",\n", .{ manifest.name, commit });

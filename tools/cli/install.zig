@@ -86,6 +86,58 @@ fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: Official
     std.debug.print("[zengy] Installed '{s}'. Select it explicitly in game.toml plugins to activate it.\n", .{pkg.name});
 }
 
+/// Build editable native sources into an isolated local cache. No Git pin or
+/// immutable receipt is fabricated for a local directory.
+fn installNativeLocal(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = pkg.local_path orelse return error.InvalidLocalPackagePath;
+    const staging = try std.fmt.allocPrint(a, ".zengy/plugins/{s}/local-stage", .{pkg.name});
+    const destination = try std.fmt.allocPrint(a, ".zengy/plugins/{s}/local", .{pkg.name});
+    const cwd = std.Io.Dir.cwd();
+    // The staging directory is owned by this package installer, never the source checkout.
+    try cwd.deleteTree(io, staging);
+    defer cwd.deleteTree(io, staging) catch {};
+    try compileAndInstallPluginDirTo(a, io, source, pkg.name, staging);
+    var staged = try cwd.openDir(io, staging, .{ .iterate = true });
+    defer staged.close(io);
+    var iter = staged.iterate();
+    var library: ?[]const u8 = null;
+    while (try iter.next(io)) |entry| {
+        if (entry.kind != .file or !isPluginLib(entry.name)) continue;
+        if (library != null) return error.AmbiguousNativePluginEntry;
+        for (entry.name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return error.InvalidPluginEntry;
+        library = try a.dupe(u8, entry.name);
+    }
+    const name = library orelse return error.PluginBuildOutputMissing;
+    try cwd.createDirPath(io, destination);
+    var installed = try cwd.openDir(io, destination, .{});
+    defer installed.close(io);
+    try staged.copyFile(name, installed, name, io, .{});
+    const receipt = try std.fmt.allocPrint(a, "{s}/entry.txt", .{destination});
+    const value = try std.fmt.allocPrint(a, "local/{s}\n", .{name});
+    var file = try cwd.createFileAtomic(io, receipt, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, value);
+    try file.replace(io);
+}
+
+/// Rebuild local native packages before each managed run, after the composer
+/// has checked that the editable integration manifests still match the lock.
+pub fn refreshLocalNative(allocator: std.mem.Allocator, io: std.Io) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const catalog = @import("catalog.zig");
+    const lock = try catalog.readLock(a, io);
+    for (lock.packages) |entry| {
+        if (entry.local_path != null and entry.kind == .native_plugin) {
+            try installNativeLocal(a, io, try catalog.packageFromLock(a, entry));
+        }
+    }
+}
+
 /// Read metadata from the exact verified source commit, not a mutable branch.
 fn integrationManifest(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) ![]const u8 {
     const dir = try std.fmt.allocPrint(allocator, ".zengy/cache/metadata/{s}/{s}", .{ pkg.name, pkg.commit });
@@ -123,9 +175,13 @@ pub fn installLocalManaged(allocator: std.mem.Allocator, io: std.Io, source: []c
     const integration = metadata.integration orelse return error.MissingIntegrationMetadata;
     if (!std.mem.eql(u8, metadata.engine, catalog.engine_version)) return error.IncompatibleCommunitySdk;
     _ = std.SemanticVersion.parse(metadata.version) catch return error.InvalidPackageVersion;
-    if (integration.registration == .native_plugin) return error.LocalNativeIntegrationUnsupported;
     if (metadata.dependencies.len != 0 or metadata.installs.len != 0) return error.CommunityProvisioningUnsupported;
-    const package: OfficialPackageInfo = .{ .name = metadata.name, .module = integration.module, .summary = "", .repository = "", .kind = .zig_module, .version = metadata.version, .local_path = relative };
+    const native = integration.registration == .native_plugin;
+    const alias = if (native) try a.dupe(u8, metadata.name) else null;
+    if (alias) |name| for (name) |*c| {
+        if (c.* == '-') c.* = '_';
+    };
+    const package: OfficialPackageInfo = .{ .name = metadata.name, .module = alias orelse integration.module, .summary = "", .repository = "", .kind = if (native) .native_plugin else .zig_module, .version = metadata.version, .local_path = relative };
     const before = try catalog.readLock(a, io);
     var after = try catalog.markDirect(a, try catalog.mergeLock(a, before, &.{package}), package.name);
     const entries = try a.dupe(catalog.LockEntry, after.packages);
@@ -139,7 +195,7 @@ pub fn installLocalManaged(allocator: std.mem.Allocator, io: std.Io, source: []c
     const original_zon = try snapshotZon(a, io) orelse return error.ZigProjectRequired;
     try checkManagedAliases(a, original_zon, before, &.{package});
     errdefer restoreZonOnFailure(io, original_zon);
-    try installLocalAlias(a, io, package);
+    try installPlan(a, io, &.{package});
     try catalog.writeLock(a, io, after);
     composer.writeGenerated(io, generated) catch |err| {
         std.debug.print("Package installed; composition will regenerate on next run ({s}).\n", .{@errorName(err)});
@@ -287,7 +343,7 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
 fn installPlan(allocator: std.mem.Allocator, io: std.Io, plan: []const OfficialPackageInfo) !void {
     for (plan) |pkg| {
         if (pkg.local_path != null) {
-            try installLocalAlias(allocator, io, pkg);
+            if (pkg.kind == .native_plugin) try installNativeLocal(allocator, io, pkg) else try installLocalAlias(allocator, io, pkg);
             continue;
         }
         switch (pkg.kind) {

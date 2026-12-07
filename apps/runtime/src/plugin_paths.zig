@@ -20,19 +20,26 @@ pub fn parsePackageSelection(spec: []const u8) !PackageSelection {
     if (std.mem.indexOfScalar(u8, spec, '@')) |at| {
         const name = spec[0..at];
         const revision = spec[at + 1 ..];
-        if (!isPackageName(name) or revision.len != 40) return error.InvalidPluginPackageName;
-        for (revision) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.InvalidPluginPackageName;
+        if (!isPackageName(name) or !isRevision(revision)) return error.InvalidPluginPackageName;
         return .{ .name = name, .revision = revision };
     }
     if (!isPackageName(spec)) return error.InvalidPluginPackageName;
     return .{ .name = spec, .revision = null };
 }
 
-/// An installed entry identifies one immutable revision and one shared-library basename.
+fn isRevision(revision: []const u8) bool {
+    if (std.mem.eql(u8, revision, "local")) return true;
+    if (revision.len != 40) return false;
+    for (revision) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
+    return true;
+}
+
+/// An installed entry identifies one immutable revision or editable local
+/// source slot, followed by exactly one shared-library basename.
 pub fn isInstalledEntry(entry: []const u8) bool {
-    if (entry.len <= 41 or entry[40] != '/') return false;
-    for (entry[0..40]) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
-    const name = entry[41..];
+    const separator = std.mem.indexOfScalar(u8, entry, '/') orelse return false;
+    if (!isRevision(entry[0..separator])) return false;
+    const name = entry[separator + 1 ..];
     if (!isSharedLibName(name)) return false;
     for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
     return true;
@@ -78,4 +85,13 @@ test "explicit revision selection rejects malformed package paths" {
     try std.testing.expectEqualStrings("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", pinned.revision.?);
     try std.testing.expectError(error.InvalidPluginPackageName, parsePackageSelection("solver@main"));
     try std.testing.expectError(error.InvalidPluginPackageName, parsePackageSelection("../solver@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+}
+
+test "local native plugin selection uses a dedicated safe slot" {
+    const selection = try parsePackageSelection("solver@local");
+    try std.testing.expectEqualStrings("local", selection.revision.?);
+    try std.testing.expect(isInstalledEntry("local/libsolver.so"));
+    try std.testing.expect(!isInstalledEntry("local/../libsolver.so"));
+    try std.testing.expect(!isInstalledEntry("local/other/libsolver.so"));
+    try std.testing.expectError(error.InvalidPluginPackageName, parsePackageSelection("solver@local/../other"));
 }
