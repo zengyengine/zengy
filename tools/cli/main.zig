@@ -71,8 +71,11 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "list-official")) {
         std.debug.print("Official packages from the registry (zengy add <name>):\n", .{});
-        for (catalog.OFFICIAL_PACKAGES) |pkg| {
-            std.debug.print("  - {s:<18} {s} [{s}{s}]\n", .{ pkg.name, pkg.summary, @tagName(pkg.kind), if (pkg.bundled) ", bundled" else "" });
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const registry = try catalog.fetchRegistry(arena.allocator(), init.io);
+        for (registry.packages) |pkg| {
+            std.debug.print("  - {s:<18} {s} [{s}, {s}]\n", .{ pkg.name, pkg.description, pkg.kind, pkg.status });
         }
         return;
     }

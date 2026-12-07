@@ -11,27 +11,10 @@ pub const OfficialPackageInfo = struct {
     summary: []const u8,
     repository: []const u8,
     kind: PackageKind,
-    bundled: bool,
     commit: []const u8 = "",
     zig_hash: []const u8 = "",
     url: []const u8 = "",
 };
-
-pub const OFFICIAL_PACKAGES = [_]OfficialPackageInfo{
-    .{ .name = "character", .module = "character", .summary = "Backend-neutral character controller", .repository = "https://github.com/zengyengine/character", .kind = .zig_module, .bundled = true },
-    .{ .name = "navigation", .module = "navigation_recast", .summary = "Recast and Detour navigation provider", .repository = "https://github.com/zengyengine/navigation", .kind = .zig_module, .bundled = false },
-    .{ .name = "physics-jolt", .module = "physics_jolt", .summary = "Jolt Physics backend", .repository = "https://github.com/zengyengine/physics-jolt", .kind = .native_plugin, .bundled = false },
-    .{ .name = "scripting-python", .module = "scripting_python", .summary = "PocketPy scripting provider", .repository = "https://github.com/zengyengine/scripting-python", .kind = .runtime_provider, .bundled = true },
-    .{ .name = "ui-markup", .module = "ui_markup", .summary = "Declarative UI frontend", .repository = "https://github.com/zengyengine/ui-markup", .kind = .zig_module, .bundled = true },
-    .{ .name = "remote", .module = "remote", .summary = "Remote development and inspection", .repository = "https://github.com/zengyengine/remote", .kind = .zig_module, .bundled = true },
-};
-
-pub fn findOfficialPackage(name: []const u8) ?OfficialPackageInfo {
-    for (OFFICIAL_PACKAGES) |pkg| {
-        if (std.mem.eql(u8, pkg.name, name)) return pkg;
-    }
-    return null;
-}
 
 const Release = struct {
     version: []const u8,
@@ -42,16 +25,17 @@ const Release = struct {
     abi_version: ?u32 = null,
 };
 
-const RegistryPackage = struct {
+pub const RegistryPackage = struct {
     name: []const u8,
     repository: []const u8,
     module: []const u8,
     kind: []const u8,
+    description: []const u8 = "",
     status: []const u8,
     releases: []const Release,
 };
 
-const Registry = struct {
+pub const Registry = struct {
     schema_version: u32,
     packages: []const RegistryPackage,
 };
@@ -68,23 +52,50 @@ fn validHash(hash: []const u8) bool {
     return true;
 }
 
-/// Resolve a published compatible release. Strings in the result are owned by the caller's arena.
-pub fn resolve(allocator: std.mem.Allocator, json: []const u8, info: OfficialPackageInfo) !OfficialPackageInfo {
+fn validName(name: []const u8, comptime separator: u8) bool {
+    if (name.len == 0 or name.len > 80 or name[0] < 'a' or name[0] > 'z') return false;
+    for (name) |c| if (!(c >= 'a' and c <= 'z') and !std.ascii.isDigit(c) and c != separator) return false;
+    return true;
+}
+
+fn parseKind(kind: []const u8) !PackageKind {
+    if (std.mem.eql(u8, kind, "native-plugin")) return .native_plugin;
+    if (std.mem.eql(u8, kind, "zig-module")) return .zig_module;
+    if (std.mem.eql(u8, kind, "runtime-provider")) return .runtime_provider;
+    return error.UnsupportedPackageKind;
+}
+
+pub fn parse(allocator: std.mem.Allocator, json: []const u8) !Registry {
     const registry = try std.json.parseFromSliceLeaky(Registry, allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     if (registry.schema_version != 1) return error.UnsupportedRegistrySchema;
+    for (registry.packages, 0..) |entry, index| {
+        if (!validName(entry.name, '-') or !validName(entry.module, '_')) return error.InvalidRegistryEntry;
+        const expected = try std.fmt.allocPrint(allocator, "https://github.com/zengyengine/{s}", .{entry.name});
+        if (!std.mem.eql(u8, entry.repository, expected)) return error.InvalidRegistryEntry;
+        _ = try parseKind(entry.kind);
+        for (registry.packages[0..index]) |previous| {
+            if (std.mem.eql(u8, previous.name, entry.name)) return error.DuplicateRegistryEntry;
+        }
+    }
+    return registry;
+}
+
+/// Resolve a published compatible release without a compiled-in package allowlist.
+pub fn resolve(allocator: std.mem.Allocator, json: []const u8, name: []const u8) !OfficialPackageInfo {
+    if (!validName(name, '-')) return error.InvalidPackageName;
+    const registry = try parse(allocator, json);
     var found: ?RegistryPackage = null;
     for (registry.packages) |entry| {
-        if (!std.mem.eql(u8, entry.name, info.name)) continue;
-        if (found != null) return error.DuplicateRegistryEntry;
-        found = entry;
+        if (std.mem.eql(u8, entry.name, name)) found = entry;
     }
     const entry = found orelse return error.PackageNotPublished;
-    const kind = switch (info.kind) {
-        .native_plugin => "native-plugin",
-        .zig_module => "zig-module",
-        .runtime_provider => "runtime-provider",
+    const info: OfficialPackageInfo = .{
+        .name = entry.name,
+        .module = entry.module,
+        .summary = entry.description,
+        .repository = entry.repository,
+        .kind = try parseKind(entry.kind),
     };
-    if (!std.mem.eql(u8, entry.repository, info.repository) or !std.mem.eql(u8, entry.module, info.module) or !std.mem.eql(u8, entry.kind, kind)) return error.InvalidRegistryEntry;
     if (!std.mem.eql(u8, entry.status, "available")) return error.PackageNotPublished;
     var i = entry.releases.len;
     while (i > 0) {
@@ -104,38 +115,53 @@ pub fn resolve(allocator: std.mem.Allocator, json: []const u8, info: OfficialPac
     return error.NoCompatiblePackageRelease;
 }
 
-pub fn fetchRelease(allocator: std.mem.Allocator, io: std.Io, info: OfficialPackageInfo) !OfficialPackageInfo {
-    const result = try std.process.run(allocator, io, .{ .argv = &.{ "curl", "--fail", "--silent", "--show-error", "--location", "--max-time", "30", registry_url } });
-    defer allocator.free(result.stdout);
+fn download(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+    const result = try std.process.run(allocator, io, .{ .argv = &.{ "curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https", "--max-time", "30", "--max-filesize", "2097152", registry_url } });
     defer allocator.free(result.stderr);
+    errdefer allocator.free(result.stdout);
     switch (result.term) {
         .exited => |code| if (code != 0) return error.RegistryDownloadFailed,
         else => return error.RegistryDownloadFailed,
     }
-    return resolve(allocator, result.stdout, info);
+    if (result.stdout.len > 2 * 1024 * 1024) return error.RegistryTooLarge;
+    return result.stdout;
 }
 
-test "registry package identities" {
-    try std.testing.expect(findOfficialPackage("camera") == null);
-    try std.testing.expectEqual(PackageKind.native_plugin, findOfficialPackage("physics-jolt").?.kind);
-    try std.testing.expect(findOfficialPackage("scripting-python").?.bundled);
-    try std.testing.expect(!findOfficialPackage("navigation").?.bundled);
+pub fn fetchRelease(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !OfficialPackageInfo {
+    const json = try download(allocator, io);
+    defer allocator.free(json);
+    return resolve(allocator, json, name);
 }
 
-test "registry refuses unpublished packages and incompatible schema" {
+pub fn fetchRegistry(allocator: std.mem.Allocator, io: std.Io) !Registry {
+    const json = try download(allocator, io);
+    defer allocator.free(json);
+    return parse(allocator, json);
+}
+
+test "registry rejects unknown packages and incompatible schema" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const pkg = findOfficialPackage("physics-jolt").?;
-    try std.testing.expectError(error.PackageNotPublished, resolve(arena.allocator(), "{\"schema_version\":1,\"packages\":[]}", pkg));
-    try std.testing.expectError(error.UnsupportedRegistrySchema, resolve(arena.allocator(), "{\"schema_version\":2,\"packages\":[]}", pkg));
+    try std.testing.expectError(error.PackageNotPublished, resolve(arena.allocator(), "{\"schema_version\":1,\"packages\":[]}", "new-extension"));
+    try std.testing.expectError(error.UnsupportedRegistrySchema, resolve(arena.allocator(), "{\"schema_version\":2,\"packages\":[]}", "new-extension"));
 }
 
-test "registry accepts only the official immutable release URL and compatible ABI" {
+test "registry resolves a previously unknown package without changing the CLI" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const json =
-        \\{"schema_version":1,"packages":[{"name":"physics-jolt","repository":"https://github.com/zengyengine/physics-jolt","module":"physics_jolt","kind":"native-plugin","status":"available","releases":[{"version":"0.1.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"physics_jolt-0.1.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/physics-jolt/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","abi_version":1}]}]}
+        \\{"schema_version":1,"packages":[{"name":"new-extension","repository":"https://github.com/zengyengine/new-extension","module":"new_extension","kind":"zig-module","status":"available","releases":[{"version":"0.1.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"new_extension-0.1.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/new-extension/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz"}]}]}
     ;
-    const selected = try resolve(arena.allocator(), json, findOfficialPackage("physics-jolt").?);
-    try std.testing.expectEqualStrings("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", selected.commit);
+    const selected = try resolve(arena.allocator(), json, "new-extension");
+    try std.testing.expectEqualStrings("new_extension", selected.module);
+    try std.testing.expectEqual(PackageKind.zig_module, selected.kind);
+}
+
+test "registry rejects nonofficial repository identities" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const json =
+        \\{"schema_version":1,"packages":[{"name":"new-extension","repository":"https://github.com/other/new-extension","module":"new_extension","kind":"zig-module","status":"available","releases":[]}]}
+    ;
+    try std.testing.expectError(error.InvalidRegistryEntry, parse(arena.allocator(), json));
 }

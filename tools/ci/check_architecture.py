@@ -273,14 +273,10 @@ def check_catalog(root, errors):
     if not os.path.isfile(p):
         return
     text = open(p, encoding="utf-8").read()
-    if "https://github.com/zengyengine/" in text:
-        entries = re.findall(r'\.name = "([\w-]+)", \.module = "([\w]+)",[^\n]*?\.repository = "([^"]+)"', text)
-        expected = {"character", "navigation", "physics-jolt", "scripting-python", "ui-markup", "remote"}
-        if {name for name, _, _ in entries} != expected or len(entries) != len(expected):
-            errors.append("Official registry package identities are missing or duplicated")
-        for name, _, repository in entries:
-            if repository != "https://github.com/zengyengine/" + name:
-                errors.append(f"Invalid official package repository: {name}")
+    if "pub fn fetchRegistry" in text:
+        # Catalog identities come from the registry, not an engine-specific allowlist.
+        if "OFFICIAL_PACKAGES" in text:
+            errors.append("The generic registry resolver must not hardcode official packages")
         return
     dirs = dict(re.findall(r'if \(std\.mem\.eql\(u8, name, "([\w-]+)"\)\) return "([\w/]+)";', text))
     dirs.update(dict(re.findall(r'\.\{ "([\w-]+)", "([\w/]+)" \},', text)))

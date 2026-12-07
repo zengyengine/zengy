@@ -5,7 +5,6 @@ const builtin = @import("builtin");
 const toml_format = @import("toml_format");
 const pkg_manifest = @import("pkg_manifest.zig");
 const OfficialPackageInfo = @import("catalog.zig").OfficialPackageInfo;
-const findOfficialPackage = @import("catalog.zig").findOfficialPackage;
 const runShell = @import("process.zig").runShell;
 const hasCommand = @import("process.zig").hasCommand;
 const fileExists = @import("process.zig").fileExists;
@@ -59,14 +58,10 @@ fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: Official
     try provisionPackageDir(allocator, io, cache_dir);
 }
 
-pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, info: OfficialPackageInfo) !void {
-    if (info.bundled) {
-        std.debug.print("[zengy] '{s}' is already composed into this SDK from its official repository.\n", .{info.name});
-        return;
-    }
+pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const pkg = try @import("catalog.zig").fetchRelease(arena.allocator(), io, info);
+    const pkg = try @import("catalog.zig").fetchRelease(arena.allocator(), io, name);
     if (pkg.kind != .native_plugin and !cwdFileExists(io, "build.zig.zon")) {
         std.debug.print("'{s}' is a Zig source module and requires a Zig project; it is not a dynamic runtime plugin.\n", .{pkg.name});
         return error.ZigProjectRequired;
@@ -282,11 +277,7 @@ pub fn installPluginSpec(allocator: std.mem.Allocator, io: std.Io, spec: []const
     }
 
     // 3. Official optional package catalog fallback
-    const pkg = findOfficialPackage(spec) orelse {
-        std.debug.print("Unknown package or plugin '{s}'. Use an official name, owner/repo[@tag], GitHub URL, or ./local-path.\n", .{spec});
-        return error.UnknownPackage;
-    };
-    try installOfficialPackage(allocator, io, pkg);
+    try installOfficialPackage(allocator, io, spec);
 }
 
 pub fn installFromGameToml(allocator: std.mem.Allocator, io: std.Io) !void {
