@@ -372,13 +372,9 @@ fn compileAndInstallPluginDirTo(allocator: std.mem.Allocator, io: std.Io, dir_pa
     if (has_zig) {
         std.debug.print("[zengy] Building plugin '{s}' locally with zig...\n", .{label});
         if (g_fork_path) |fork| {
-            // Local zengy checkout overrides the pinned `zengy` dependency of the plugin
-            // (`zig build --fork`); used when developing inside the zengy repository.
-            const abs_fork = try std.Io.Dir.cwd().realPathFileAlloc(io, fork, allocator);
-            defer allocator.free(abs_fork);
-            const fork_arg = try std.fmt.allocPrint(allocator, "--fork={s}", .{abs_fork});
-            defer allocator.free(fork_arg);
-            try runArgvIn(allocator, io, &.{ "zig", "build", "-Doptimize=ReleaseSafe", fork_arg }, dir_path);
+            // Zig's fork resolver rejects nested local dependencies in this SDK.
+            // Override only the package's direct SDK dependency with a relative path.
+            try @import("plugin_commands.zig").buildWithLocalSdk(allocator, io, dir_path, fork);
         } else {
             try runArgvIn(allocator, io, &.{ "zig", "build", "-Doptimize=ReleaseSafe" }, dir_path);
         }

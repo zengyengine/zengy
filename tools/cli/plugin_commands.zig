@@ -137,6 +137,35 @@ pub fn removeDependency(allocator: std.mem.Allocator, io: std.Io, name: []const 
     std.debug.print("Removed dependency '{s}' from {s}. Remove any matching module wiring from build.zig separately.\n", .{ name, zon_path });
 }
 
+/// Development-only override. Restore the original package manifest even if the build fails.
+pub fn buildWithLocalSdk(allocator: std.mem.Allocator, io: std.Io, root: []const u8, sdk_path: []const u8) !void {
+    const zon_path = try std.fs.path.join(allocator, &.{ root, build_manifest_name });
+    defer allocator.free(zon_path);
+    const original = try std.Io.Dir.cwd().readFileAlloc(io, zon_path, allocator, .limited(2 * 1024 * 1024));
+    defer allocator.free(original);
+    const sdk_absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, sdk_path, allocator);
+    defer allocator.free(sdk_absolute.ptr[0 .. sdk_absolute.len + 1]);
+    const root_absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, root, allocator);
+    defer allocator.free(root_absolute.ptr[0 .. root_absolute.len + 1]);
+    const sdk_build = try std.fs.path.join(allocator, &.{ sdk_absolute, "build.zig" });
+    defer allocator.free(sdk_build);
+    try std.Io.Dir.cwd().access(io, sdk_build, .{});
+    if (std.mem.eql(u8, sdk_absolute, root_absolute)) return error.CannotInstallProjectIntoItself;
+    const relative = try std.fs.path.relativeAlloc(allocator, root_absolute, null, root_absolute, sdk_absolute);
+    defer allocator.free(relative);
+    if (std.fs.path.isAbsolute(relative)) return error.LocalSdkDifferentVolume;
+    const removed = try removeDependencyField(allocator, original, "zengy");
+    defer allocator.free(removed);
+    const updated = try addPathDependencyField(allocator, removed, "zengy", relative);
+    defer allocator.free(updated);
+    try validateZon(allocator, updated);
+    try writeZonAtomically(io, zon_path, updated);
+    const result = cli_process.runArgvIn(allocator, io, &.{ "zig", "build", "-Doptimize=ReleaseSafe" }, root);
+    // A failed restoration is reported rather than leaving a silently changed source pin.
+    try writeZonAtomically(io, zon_path, original);
+    try result;
+}
+
 fn validatePluginDirectory(allocator: std.mem.Allocator, io: std.Io, root: []const u8) !void {
     const metadata_path = try std.fs.path.join(allocator, &.{ root, manifest_name });
     defer allocator.free(metadata_path);
