@@ -170,7 +170,7 @@ pub fn writeZonAtomically(io: std.Io, path: []const u8, source: []const u8) !voi
     try atomic_file.replace(io);
 }
 
-fn hasDependency(allocator: std.mem.Allocator, source: []const u8, name: []const u8) !bool {
+pub fn hasDependency(allocator: std.mem.Allocator, source: []const u8, name: []const u8) !bool {
     return (try dependencyFieldSpan(allocator, source, name)) != null;
 }
 
