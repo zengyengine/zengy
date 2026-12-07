@@ -37,6 +37,10 @@ pub fn main(init: std.process.Init) !void {
     defer args_it.deinit();
     _ = args_it.next(); // skip executable name
     const cmd = args_it.next() orelse "doctor";
+    const operation = @import("project_operation.zig");
+    const locked = operation.requiresLock(cmd) and (try project.managedProfile(allocator, init.io)) != null;
+    if (locked) try operation.acquire(init.io);
+    defer if (locked) operation.release(init.io);
 
     if (std.mem.eql(u8, cmd, "new")) {
         const proj_name = args_it.next() orelse {
@@ -183,6 +187,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "update")) {
+        install.g_fork_path = init.environ_map.get("ZENGY_FORK");
         const name = args_it.next() orelse return error.MissingPackageName;
         if (args_it.next() != null) return error.InvalidPackageArguments;
         try install.updateOfficial(allocator, init.io, name);
@@ -206,8 +211,9 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("Official package versions are pinned by the registry; --ref is no longer supported.\n", .{});
                 return error.UnsupportedPackageRef;
             } else if (pkg_spec == null) {
+                if (std.mem.startsWith(u8, a, "-")) return error.InvalidPackageArguments;
                 pkg_spec = a;
-            }
+            } else return error.InvalidPackageArguments;
         }
         const spec = pkg_spec orelse {
             std.debug.print("Usage: zengy add [--fork=<zengy-checkout>] <package | owner/repo[@tag] | github-url | ./local-path>\n", .{});

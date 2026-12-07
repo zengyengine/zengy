@@ -19,3 +19,21 @@ jobs:
       - run: zig test tools/cli/community_source.zig
       - run: zig build test -Doptimize=ReleaseSafe --summary all
       - run: zig build cli -Doptimize=ReleaseSafe --summary all
+      - name: Check managed project operation exclusion
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          ZENGY_SDK_SOURCE="$sdk" "$sdk/zig-out/bin/zengy" new guard_fixture
+          cd guard_fixture
+          touch .zengy/operation.lock
+          if "$sdk/zig-out/bin/zengy" run --ticks 1 > output.log 2>&1; then
+            echo "Concurrent invocation unexpectedly succeeded"; exit 1
+          fi
+          grep -F ProjectOperationBusy output.log
+          test -f .zengy/operation.lock
+          rm .zengy/operation.lock
+          "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
+          grep -F '"status":"ok"' output.log
+          test ! -e .zengy/operation.lock

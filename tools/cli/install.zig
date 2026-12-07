@@ -153,6 +153,34 @@ pub fn installCommunity(allocator: std.mem.Allocator, io: std.Io, spec: []const 
     };
 }
 
+/// Reject accidental overwrites of user-owned Zig aliases, including the SDK alias.
+/// Managed operations may replace only aliases already owned by their prior lock.
+fn checkManagedAliases(allocator: std.mem.Allocator, source: []const u8, before: @import("catalog.zig").Lock, plan: []const OfficialPackageInfo) !void {
+    const commands = @import("plugin_commands.zig");
+    for (plan) |package| {
+        if (package.kind == .native_plugin) continue;
+        if (std.mem.eql(u8, package.module, "zengy")) return error.ReservedPackageModule;
+        var owned = false;
+        for (before.packages) |entry| {
+            if (std.mem.eql(u8, entry.name, package.name) and std.mem.eql(u8, entry.module, package.module)) owned = true;
+        }
+        if (!owned and try commands.hasDependency(allocator, source, package.module)) return error.PackageModuleConflict;
+    }
+}
+
+fn snapshotZon(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", allocator, .limited(2 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+}
+
+fn restoreZonOnFailure(io: std.Io, snapshot: ?[]const u8) void {
+    if (snapshot) |source| @import("plugin_commands.zig").writeZonAtomically(io, "build.zig.zon", source) catch |err| {
+        std.debug.print("Failed to restore build.zig.zon: {s}. Restore it from version control before retrying.\n", .{@errorName(err)});
+    };
+}
+
 pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -184,10 +212,15 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
         updated_lock.packages = entries;
         generated = try @import("composer.zig").renderLock(arena.allocator(), updated_lock);
     }
+    const original_zon = try snapshotZon(arena.allocator(), io);
+    if (managed) try checkManagedAliases(arena.allocator(), original_zon orelse return error.ZigProjectRequired, locked, plan);
+    errdefer restoreZonOnFailure(io, original_zon);
     try installPlan(allocator, io, plan);
     // Persist source pins only after every package in this request installed successfully.
     try catalog.writeLock(arena.allocator(), io, updated_lock);
-    if (generated) |files| try @import("composer.zig").writeGenerated(io, files);
+    if (generated) |files| @import("composer.zig").writeGenerated(io, files) catch |err| {
+        std.debug.print("Package installed; composition will regenerate on next run ({s}).\n", .{@errorName(err)});
+    };
 }
 
 fn installPlan(allocator: std.mem.Allocator, io: std.Io, plan: []const OfficialPackageInfo) !void {
@@ -225,9 +258,13 @@ pub fn restoreLocked(allocator: std.mem.Allocator, io: std.Io) !void {
     }
     lock.packages = entries;
     const generated = if (managed) try @import("composer.zig").renderLock(a, lock) else null;
+    const original_zon = try snapshotZon(a, io);
+    errdefer restoreZonOnFailure(io, original_zon);
     try installPlan(allocator, io, plan.items);
     if (entries.len != 0) try catalog.writeLock(a, io, lock);
-    if (generated) |files| try @import("composer.zig").writeGenerated(io, files);
+    if (generated) |files| @import("composer.zig").writeGenerated(io, files) catch |err| {
+        std.debug.print("Packages restored; composition will regenerate on next run ({s}).\n", .{@errorName(err)});
+    };
 }
 
 pub fn removeOfficial(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
@@ -299,6 +336,7 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
     const source = try std.Io.Dir.cwd().readFileAlloc(io, "game.toml", a, .limited(4 * 1024 * 1024));
     const manifest = try toml_format.TomlService.parseGameManifest(a, source);
     const original_zon = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", a, .limited(2 * 1024 * 1024));
+    try checkManagedAliases(a, original_zon, before, plan);
     var updated_zon: []const u8 = original_zon;
     for (before.packages) |previous| {
         var same_module = false;
