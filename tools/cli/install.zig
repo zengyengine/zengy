@@ -54,8 +54,28 @@ fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: Official
     }
     try runArgvIn(allocator, io, &.{ "git", "fetch", "--depth=1", pkg.repository, pkg.commit }, cache_dir);
     try runArgvIn(allocator, io, &.{ "git", "checkout", "--detach", pkg.commit }, cache_dir);
-    try compileAndInstallPluginDir(allocator, io, cache_dir, pkg.name);
+    const destination = try std.fmt.allocPrint(allocator, ".zengy/plugins/{s}/{s}", .{ pkg.name, pkg.commit });
+    defer allocator.free(destination);
+    try compileAndInstallPluginDirTo(allocator, io, cache_dir, pkg.name, destination);
+    var installed = try std.Io.Dir.cwd().openDir(io, destination, .{ .iterate = true });
+    defer installed.close(io);
+    var iter = installed.iterate();
+    var library: ?[]u8 = null;
+    defer if (library) |name| allocator.free(name);
+    while (try iter.next(io)) |entry| {
+        if (entry.kind != .file or !isPluginLib(entry.name)) continue;
+        if (library != null) return error.AmbiguousNativePluginEntry;
+        for (entry.name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return error.InvalidPluginEntry;
+        library = try allocator.dupe(u8, entry.name);
+    }
+    const name = library orelse return error.PluginBuildOutputMissing;
     try provisionPackageDir(allocator, io, cache_dir);
+    const receipt = try std.fmt.allocPrint(allocator, ".zengy/plugins/{s}/entry.txt", .{pkg.name});
+    defer allocator.free(receipt);
+    const value = try std.fmt.allocPrint(allocator, "{s}/{s}\n", .{ pkg.commit, name });
+    defer allocator.free(value);
+    try writeFileRelative(io, receipt, value);
+    std.debug.print("[zengy] Installed '{s}'. Select it explicitly in game.toml plugins to activate it.\n", .{pkg.name});
 }
 
 pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
@@ -142,9 +162,9 @@ pub fn isPluginLib(name: []const u8) bool {
 }
 
 /// Copies shared libraries found under `src_dir` into `./.zengy/plugins/` (created on demand).
-pub fn copyPluginLibs(allocator: std.mem.Allocator, io: std.Io, src_dir: []const u8, recursive: bool) !void {
-    try std.Io.Dir.cwd().createDirPath(io, ".zengy/plugins");
-    var plugins = try std.Io.Dir.cwd().openDir(io, ".zengy/plugins", .{});
+fn copyPluginLibsTo(allocator: std.mem.Allocator, io: std.Io, src_dir: []const u8, recursive: bool, destination: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(io, destination);
+    var plugins = try std.Io.Dir.cwd().openDir(io, destination, .{});
     defer plugins.close(io);
     var src = std.Io.Dir.cwd().openDir(io, src_dir, .{ .iterate = true }) catch return error.PluginBuildOutputMissing;
     defer src.close(io);
@@ -156,7 +176,7 @@ pub fn copyPluginLibs(allocator: std.mem.Allocator, io: std.Io, src_dir: []const
         if (entry.kind != .file or !isPluginLib(entry.basename)) continue;
         if (!recursive and std.mem.indexOfAny(u8, entry.path, "/\\") != null) continue;
         try entry.dir.copyFile(entry.basename, plugins, entry.basename, io, .{});
-        std.debug.print("[zengy] Copied {s} -> .zengy/plugins/\n", .{entry.basename});
+        std.debug.print("[zengy] Copied {s} -> {s}/\n", .{ entry.basename, destination });
         copied += 1;
     }
     if (copied == 0) {
@@ -165,7 +185,7 @@ pub fn copyPluginLibs(allocator: std.mem.Allocator, io: std.Io, src_dir: []const
     }
 }
 
-pub fn compileAndInstallPluginDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8, label: []const u8) !void {
+fn compileAndInstallPluginDirTo(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8, label: []const u8, destination: []const u8) !void {
     const has_cargo = fileExists(allocator, io, dir_path, "Cargo.toml");
     const has_zig = fileExists(allocator, io, dir_path, "build.zig");
 
@@ -195,17 +215,17 @@ pub fn compileAndInstallPluginDir(allocator: std.mem.Allocator, io: std.Io, dir_
         }
         const out_dir = try std.fmt.allocPrint(allocator, "{s}/zig-out", .{dir_path});
         defer allocator.free(out_dir);
-        try copyPluginLibs(allocator, io, out_dir, true);
+        try copyPluginLibsTo(allocator, io, out_dir, true, destination);
     } else if (has_cargo) {
         const out_dir = try std.fmt.allocPrint(allocator, "{s}/target/release", .{dir_path});
         defer allocator.free(out_dir);
-        try copyPluginLibs(allocator, io, out_dir, false);
+        try copyPluginLibsTo(allocator, io, out_dir, false, destination);
     } else {
         std.debug.print("[zengy] Error: plugin '{s}' has neither build.zig nor Cargo.toml.\n", .{label});
         return error.InvalidPluginDirectory;
     }
 
-    std.debug.print("[zengy] Installed compiled plugin '{s}' into .zengy/plugins/\n", .{label});
+    std.debug.print("[zengy] Installed compiled plugin '{s}' into {s}/\n", .{ label, destination });
 }
 
 /// Community/local package flow: compile it when it has build files, then run its `zengy.toml` install flow.
@@ -213,7 +233,7 @@ pub fn compileAndInstallPluginDir(allocator: std.mem.Allocator, io: std.Io, dir_
 pub fn installPluginDirAndProvision(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8, label: []const u8) !void {
     const has_build = fileExists(allocator, io, dir_path, "build.zig") or fileExists(allocator, io, dir_path, "Cargo.toml");
     const has_manifest = fileExists(allocator, io, dir_path, "zengy.toml");
-    if (has_build or !has_manifest) try compileAndInstallPluginDir(allocator, io, dir_path, label);
+    if (has_build or !has_manifest) try compileAndInstallPluginDirTo(allocator, io, dir_path, label, ".zengy/plugins");
     try provisionPackageDir(allocator, io, dir_path);
 }
 

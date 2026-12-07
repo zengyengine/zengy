@@ -64,30 +64,25 @@ pub fn loadDynamicPlugins(allocator: std.mem.Allocator, io: std.Io, app: *engine
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    var selected: std.ArrayList([]const u8) = .empty;
     for (manifest_plugins) |spec| {
-        if (!plugin_paths.isSharedLibName(spec)) {
-            std.debug.print(
-                "[zengy-runtime] ignoring game.toml plugin entry '{s}': plugins must be shared-library paths; SDK features are selected through the application profile.\n",
-                .{spec},
-            );
-        }
+        const path = if (plugin_paths.isSharedLibName(spec))
+            spec
+        else blk: {
+            if (!plugin_paths.isPackageName(spec)) return error.InvalidPluginPackageName;
+            const receipt_path = try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/entry.txt", .{spec});
+            const bytes = std.Io.Dir.cwd().readFileAlloc(io, receipt_path, arena, .limited(1024)) catch |err| {
+                std.debug.print("[zengy-runtime] package '{s}' is not installed or its entry is unreadable: {s}\n", .{ spec, @errorName(err) });
+                return error.PluginPackageNotInstalled;
+            };
+            const entry = std.mem.trim(u8, bytes, " \r\n\t");
+            if (!plugin_paths.isInstalledEntry(entry)) return error.InvalidPluginEntry;
+            break :blk try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/{s}", .{ spec, entry });
+        };
+        const canonical = try std.Io.Dir.cwd().realPathFileAlloc(io, path, arena);
+        try selected.append(arena, canonical);
     }
-
-    var discovered: std.ArrayList([]const u8) = .empty;
-    if (std.Io.Dir.cwd().openDir(io, ".zengy/plugins", .{ .iterate = true })) |opened| {
-        var dir = opened;
-        defer dir.close(io);
-        var it = dir.iterate();
-        while (try it.next(io)) |entry| {
-            if (entry.kind != .file or !plugin_paths.isSharedLibName(entry.name)) continue;
-            try discovered.append(arena, try arena.dupe(u8, entry.name));
-        }
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    }
-
-    const plan = try plugin_paths.planLoadOrder(arena, manifest_plugins, ".zengy/plugins", discovered.items);
+    const plan = try plugin_paths.planLoadOrder(arena, selected.items);
     for (plan) |path| {
         const host = try app.ensurePluginHost();
         const handle = try host.loadSharedLibrary(path);
