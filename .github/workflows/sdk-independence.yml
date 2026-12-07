@@ -78,6 +78,49 @@ jobs:
             exit 1
           fi
           grep -F 'PluginPackageNotInstalled' missing.log
+      - name: Generate and execute a third-party package composition
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/isolated-sdk"
+          fixture="$RUNNER_TEMP/composer_fixture"
+          mkdir -p "$fixture/provider"
+          cd "$fixture/provider"
+          zig init
+          cp "$sdk/tests/integration/composer/provider/"build.zig .
+          cp "$sdk/tests/integration/composer/provider/"zengy.toml .
+          cp "$sdk/tests/integration/composer/provider/src/root.zig" src/root.zig
+          cd "$fixture"
+          zig init
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path("build.zig.zon")
+          original = p.read_text()
+          name = re.search(r"\.name\s*=\s*(\.\w+)", original).group(1)
+          fingerprint = re.search(r"\.fingerprint\s*=\s*(0x[0-9a-fA-F]+)", original).group(1)
+          p.write_text(f""".{{
+              .name = {name},
+              .version = "0.1.0",
+              .fingerprint = {fingerprint},
+              .minimum_zig_version = "0.17.1",
+              .dependencies = .{{
+                  .zengy = .{{ .path = "../isolated-sdk" }},
+                  .fixture_provider = .{{ .path = "provider" }},
+              }},
+              .paths = .{{ "build.zig", "build.zig.zon", ".zengy", "provider", "game.toml", "fixture.script" }},
+          }}\n""")
+          PY
+          printf '%s\n' 'const std = @import("std"); pub fn build(b: *std.Build) void { @import(".zengy/generated/packages.zig").build(b); }' > build.zig
+          cp "$sdk/tests/integration/project-runtime/"{game.toml,fixture.script} .
+          "$sdk/zig-out/bin/zengy" compose provider/zengy.toml
+          "$sdk/zig-out/bin/zengy" run --project-runtime --ticks 1 2>&1 | tee generated.log
+          grep -F 'fixture provider invoked' generated.log
+          grep -F '"status":"ok"' generated.log
+          # Recomposition is deterministic and does not modify the project build file.
+          cp .zengy/generated/packages.zig before.zig
+          "$sdk/zig-out/bin/zengy" compose provider/zengy.toml
+          cmp before.zig .zengy/generated/packages.zig
   integrations:
     name: Explicit maintainer integration build
     runs-on: ubuntu-24.04

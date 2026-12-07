@@ -1,0 +1,5 @@
+name = "fixture-provider"
+[integration]
+registration = "static"
+module = "fixture_provider"
+entry = "module"
