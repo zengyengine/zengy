@@ -59,8 +59,6 @@ pub const audio = @import("audio");
 pub const ui = struct {
     /// UI capability contracts.
     pub const core = @import("ui_core");
-    /// Declarative markup frontend.
-    pub const markup = @import("ui_markup");
     /// Standard widgets.
     pub const widgets = @import("ui_widgets");
     /// Plume toolkit.
@@ -75,8 +73,6 @@ pub const plugins = struct {
 pub const scripting = struct {
     /// Language host contracts.
     pub const host = @import("scripting_host");
-    /// Python provider.
-    pub const python = @import("scripting_python");
 };
 /// Diagnostics and structured logging.
 pub const diagnostics = struct {
@@ -103,8 +99,6 @@ pub const interaction = struct {
 pub const testing = @import("testing");
 /// Startup profiles and module composition.
 pub const bootstrap = @import("bootstrap_runtime");
-/// Remote development tools.
-pub const remote = @import("remote");
 
 /// Application type for custom compositions.
 pub const App = core.App;
