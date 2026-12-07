@@ -2,9 +2,10 @@
 
 const std = @import("std");
 const Modules = @import("modules.zig").Modules;
+const Integrations = @import("official_integrations.zig").Integrations;
 
 /// Registers every test root. `examples` supplies the C plugin install and capture check steps.
-pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mods: Modules, examples: @import("examples.zig").Result) void {
+pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mods: Modules, examples: @import("examples.zig").Result, integrations: ?Integrations) void {
     const engine_mod = mods.engine_mod;
     const zengy_mod = mods.zengy_mod;
     const bootstrap_runtime_mod = mods.bootstrap_runtime_mod;
@@ -12,7 +13,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const window_mod = mods.window_mod;
     const graphics_mod = mods.graphics_mod;
     const ui_core_mod = mods.ui_core_mod;
-    const ui_markup_mod = mods.ui_markup_mod;
     const ui_widgets_mod = mods.ui_widgets_mod;
     const ui_plume_mod = mods.ui_plume_mod;
     const scripting_host_mod = mods.scripting_host_mod;
@@ -21,12 +21,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const prefab_mod = mods.prefab_mod;
     const physics_mod = mods.physics_mod;
     const animation_mod = mods.animation_mod;
-    const character_mod = mods.character_mod;
     const toml_format_mod = mods.toml_format_mod;
     const json_format_mod = mods.json_format_mod;
     const file_watcher_mod = mods.file_watcher_mod;
     const testing_sdk_mod = mods.testing_sdk_mod;
-    const scripting_python_mod = mods.scripting_python_mod;
     const input_mod = mods.input_mod;
     const input_haptics_mod = mods.input_haptics_mod;
     const camera_mod = mods.camera_mod;
@@ -37,7 +35,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const shapes_mod = mods.shapes_mod;
     const dev_tools_mod = mods.dev_tools_mod;
     const picking_mod = mods.picking_mod;
-    const remote_mod = mods.remote_mod;
     const log_mod = mods.log_mod;
     const zaudio_pkg_mod = mods.zaudio_pkg_mod;
     const audio_zaudio_mod = mods.audio_zaudio_mod;
@@ -49,7 +46,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // Per-module test suites
     const test_step = b.step("test", "Run all per-module unit, integration, and C ABI tests");
     for (examples.plugin_example_test_steps) |example_tests| test_step.dependOn(example_tests);
-    test_step.dependOn(examples.ui_examples_test_step);
+    if (examples.ui_examples_test_step) |step| test_step.dependOn(step);
 
     const sdk_tests = b.addTest(.{ .root_module = zengy_mod });
     test_step.dependOn(&b.addRunArtifact(sdk_tests).step);
@@ -159,12 +156,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "scene", .mod = mods.scene_mod },
         .{ .name = "animation", .mod = animation_mod },
     }, null);
-    addModuleTest(b, test_step, mods.character_dep.path("tests/character_tests.zig"), target, optimize, false, &.{
-        .{ .name = "engine", .mod = engine_mod },
-        .{ .name = "scene", .mod = scene_mod },
-        .{ .name = "animation", .mod = animation_mod },
-        .{ .name = "character", .mod = character_mod },
-    }, null);
+    if (integrations) |ext| {
+        addModuleTest(b, test_step, ext.character_dep.path("tests/character_tests.zig"), target, optimize, false, &.{
+            .{ .name = "engine", .mod = engine_mod },
+            .{ .name = "scene", .mod = scene_mod },
+            .{ .name = "animation", .mod = animation_mod },
+            .{ .name = "character", .mod = ext.character_mod },
+        }, null);
+    }
     addModuleTest(b, test_step, "src/core/tests/observers_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
@@ -218,10 +217,12 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "ui_core", .mod = ui_core_mod },
     }, null);
 
-    addModuleTest(b, test_step, mods.markup_dep.path("tests/ui_frontends_tests.zig"), target, optimize, false, &.{
-        .{ .name = "ui_core", .mod = ui_core_mod },
-        .{ .name = "ui_markup", .mod = ui_markup_mod },
-    }, null);
+    if (integrations) |ext| {
+        addModuleTest(b, test_step, ext.markup_dep.path("tests/ui_frontends_tests.zig"), target, optimize, false, &.{
+            .{ .name = "ui_core", .mod = ui_core_mod },
+            .{ .name = "ui_markup", .mod = ext.ui_markup_mod },
+        }, null);
+    }
 
     addModuleTest(b, test_step, "src/ui/widgets/tests/ui_widgets_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
@@ -306,16 +307,18 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "picking", .mod = picking_mod },
     }, null);
 
-    addModuleTest(b, test_step, mods.remote_dep.path("tests/remote_tests.zig"), target, optimize, false, &.{
-        .{ .name = "engine", .mod = engine_mod },
-        .{ .name = "window", .mod = window_mod },
-        .{ .name = "graphics", .mod = graphics_mod },
-        .{ .name = "ui_core", .mod = ui_core_mod },
-        .{ .name = "dev_tools", .mod = dev_tools_mod },
-        .{ .name = "picking", .mod = picking_mod },
-        .{ .name = "log", .mod = log_mod },
-        .{ .name = "remote", .mod = remote_mod },
-    }, null);
+    if (integrations) |ext| {
+        addModuleTest(b, test_step, ext.remote_dep.path("tests/remote_tests.zig"), target, optimize, false, &.{
+            .{ .name = "engine", .mod = engine_mod },
+            .{ .name = "window", .mod = window_mod },
+            .{ .name = "graphics", .mod = graphics_mod },
+            .{ .name = "ui_core", .mod = ui_core_mod },
+            .{ .name = "dev_tools", .mod = dev_tools_mod },
+            .{ .name = "picking", .mod = picking_mod },
+            .{ .name = "log", .mod = log_mod },
+            .{ .name = "remote", .mod = ext.remote_mod },
+        }, null);
+    }
 
     addModuleTest(b, test_step, "src/diagnostics/logging/tests/log_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
@@ -362,11 +365,13 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "testing_sdk", .mod = testing_sdk_mod },
     }, null);
 
-    addModuleTest(b, test_step, mods.python_dep.path("tests/scripting_python_tests.zig"), target, optimize, true, &.{
-        .{ .name = "engine", .mod = engine_mod },
-        .{ .name = "scripting_host", .mod = scripting_host_mod },
-        .{ .name = "scripting_python", .mod = scripting_python_mod },
-    }, null);
+    if (integrations) |ext| {
+        addModuleTest(b, test_step, ext.python_dep.path("tests/scripting_python_tests.zig"), target, optimize, true, &.{
+            .{ .name = "engine", .mod = engine_mod },
+            .{ .name = "scripting_host", .mod = scripting_host_mod },
+            .{ .name = "scripting_python", .mod = ext.scripting_python_mod },
+        }, null);
+    }
 
     // Pure-logic parts of the PBR renderer (no GPU needed).
     for ([_][]const u8{

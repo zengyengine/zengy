@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const modules = @import("build/modules.zig");
+const official = @import("build/official_integrations.zig");
 const examples = @import("build/examples.zig");
 const tools = @import("build/tools.zig");
 const apps = @import("build/apps.zig");
@@ -29,9 +30,11 @@ pub fn build(b: *std.Build) void {
     const sdk_only = b.option(bool, "sdk-only", "Export SDK modules without maintainer tools, examples, tests, and runtime artifacts") orelse false;
     const mods = modules.create(b, target, optimize);
     if (sdk_only) return;
-    const example_steps = examples.add(b, target, optimize, mods);
-    tools.add(b, target, optimize, mods);
-    apps.add(b, target, optimize, mods);
-    tests.add(b, target, optimize, mods, example_steps);
+    const with_official = b.option(bool, "official-integrations", "Enable explicit maintainer integration examples and runtime composition") orelse false;
+    const integrations: ?official.Integrations = if (with_official) official.create(b, target, optimize, mods) orelse return else null;
+    const example_steps = examples.add(b, target, optimize, mods, integrations);
+    tools.add(b, target, optimize, mods, integrations);
+    apps.add(b, target, optimize, mods, integrations);
+    tests.add(b, target, optimize, mods, example_steps, integrations);
     docs.add(b, mods);
 }

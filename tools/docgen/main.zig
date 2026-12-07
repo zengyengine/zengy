@@ -79,14 +79,6 @@ pub const CURATED_ROOTS = [_]RootSpec{
     .{ .domain = "ui", .module_id = "ui_core.runtime", .import_path = "ui_core.runtime", .file_path = "src/ui/runtime.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "audio", .module_id = "audio", .import_path = "audio", .file_path = "src/audio/audio.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     // Packages
-    .{ .domain = "packages/character", .module_id = "character", .import_path = "character", .file_path = "packages/character/src/root.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
-    .{ .domain = "packages/character", .module_id = "character.components", .import_path = "character.components", .file_path = "packages/character/src/components.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
-    .{ .domain = "packages/character", .module_id = "character.controller_service", .import_path = "character.controller_service", .file_path = "packages/character/src/controller_service.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
-    .{ .domain = "packages/character", .module_id = "character.movement", .import_path = "character.movement", .file_path = "packages/character/src/movement.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
-    .{ .domain = "packages/character", .module_id = "character.grounding", .import_path = "character.grounding", .file_path = "packages/character/src/grounding.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
-    .{ .domain = "packages/character", .module_id = "character.systems", .import_path = "character.systems", .file_path = "packages/character/src/systems.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
-    .{ .domain = "packages/character", .module_id = "character.plugin", .import_path = "character.plugin", .file_path = "packages/character/src/plugin.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
-    .{ .domain = "packages/character", .module_id = "character.backends.jolt", .import_path = "character.backends.jolt", .file_path = "packages/character/src/backends/jolt.zig", .profiles = &.{ "headless", "desktop" }, .status = "provider-dependent" },
 };
 
 pub const SymbolKind = enum {
@@ -385,15 +377,10 @@ fn writeOutFile(io: std.Io, dir_path: []const u8, rel_path: []const u8, content:
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = full, .data = content });
 }
 
-fn collectAllSymbols(allocator: std.mem.Allocator, io: std.Io, character_root: ?[]const u8) !std.ArrayList(Symbol) {
+fn collectAllSymbols(allocator: std.mem.Allocator, io: std.Io) !std.ArrayList(Symbol) {
     var symbols: std.ArrayList(Symbol) = .empty;
     for (CURATED_ROOTS) |spec| {
-        const prefix = "packages/character/";
-        const source_path = if (std.mem.startsWith(u8, spec.file_path, prefix))
-            try std.fs.path.join(allocator, &.{ character_root orelse return error.MissingCharacterSource, spec.file_path[prefix.len..] })
-        else
-            spec.file_path;
-        const src_z = readFileZ(allocator, io, source_path) catch continue;
+        const src_z = readFileZ(allocator, io, spec.file_path) catch continue;
         defer allocator.free(src_z);
         try extractFromSource(allocator, src_z, spec, &symbols);
     }
@@ -412,13 +399,10 @@ pub fn main(init: std.process.Init) !void {
     var out_dir: []const u8 = "zig-out/docs";
     var mode: enum { export_all, report_missing, check } = .export_all;
     var strict_missing = false;
-    var character_root: ?[]const u8 = null;
 
     while (args_it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--out")) {
             out_dir = args_it.next() orelse return error.MissingOutArg;
-        } else if (std.mem.eql(u8, arg, "--character-root")) {
-            character_root = args_it.next() orelse return error.MissingCharacterSource;
         } else if (std.mem.eql(u8, arg, "--report-missing")) {
             mode = .report_missing;
         } else if (std.mem.eql(u8, arg, "--strict-missing")) {
@@ -428,7 +412,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const symbols = try collectAllSymbols(allocator, init.io, character_root);
+    const symbols = try collectAllSymbols(allocator, init.io);
 
     switch (mode) {
         .report_missing => {
@@ -474,7 +458,6 @@ pub fn main(init: std.process.Init) !void {
                 .{ .name = "rendering", .file = "ai/rendering.md" },
                 .{ .name = "ui", .file = "ai/ui.md" },
                 .{ .name = "audio", .file = "ai/audio.md" },
-                .{ .name = "packages/character", .file = "ai/packages/character.md" },
             };
 
             for (domains) |dom| {
@@ -506,7 +489,6 @@ pub fn main(init: std.process.Init) !void {
                 \\## Native Autodoc
                 \\- [Headless SDK Autodoc](api/headless/index.html)
                 \\- [Desktop SDK Autodoc](api/desktop/index.html)
-                \\- [Character Package Autodoc](api/packages/character/index.html)
                 \\
                 \\## Machine-Readable Index & Domain References
                 \\- [API Index JSON](api-index.json)
@@ -519,7 +501,6 @@ pub fn main(init: std.process.Init) !void {
                 \\- [Rendering & Shaders](ai/rendering.md)
                 \\- [UI](ai/ui.md)
                 \\- [Audio](ai/audio.md)
-                \\- [Character Package](ai/packages/character.md)
                 \\
             ;
             try writeOutFile(init.io, out_dir, "llms.txt", llms);
@@ -528,14 +509,12 @@ pub fn main(init: std.process.Init) !void {
         .check => {
             const required_files = [_][]const u8{
                 "api/headless/index.html",
-                "api/packages/character/index.html",
                 "api-index.json",
                 "manifest.json",
                 "llms.txt",
                 "ai/core.md",
                 "ai/animation.md",
                 "ai/physics.md",
-                "ai/packages/character.md",
             };
             for (required_files) |rf| {
                 const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ out_dir, rf });
@@ -555,7 +534,6 @@ pub fn main(init: std.process.Init) !void {
                 "engine.world.World",
                 "animation.systems.AnimationService.registerController",
                 "physics.world.PhysicsService",
-                "character.components.CharacterController",
                 "assets.AssetService",
             };
             for (required_symbols) |rs| {
