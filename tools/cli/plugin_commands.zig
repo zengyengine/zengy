@@ -164,7 +164,7 @@ pub fn validateZon(allocator: std.mem.Allocator, source: []const u8) !void {
 }
 
 pub fn writeZonAtomically(io: std.Io, path: []const u8, source: []const u8) !void {
-    var atomic_file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{});
+    var atomic_file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
     defer atomic_file.deinit(io);
     try atomic_file.file.writeStreamingAll(io, source);
     try atomic_file.replace(io);

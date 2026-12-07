@@ -128,7 +128,7 @@ fn renderWithPins(allocator: std.mem.Allocator, manifests: []const pkg.Manifest,
 }
 
 fn writeAtomic(io: std.Io, path: []const u8, content: []const u8) !void {
-    var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{});
+    var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, content);
     try file.replace(io);
