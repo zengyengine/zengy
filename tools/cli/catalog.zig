@@ -220,7 +220,7 @@ fn validateLock(lock: Lock) !void {
     for (lock.packages, 0..) |entry, index| {
         if (!validName(entry.name, '-') or !validName(entry.module, '_')) return error.InvalidPackageLock;
         if (entry.local_path) |path| {
-            if (!validLocalPath(path) or entry.repository != null or entry.kind == .native_plugin or entry.commit.len != 0 or entry.zig_hash.len != 0) return error.InvalidPackageLock;
+            if (!validLocalPath(path) or entry.repository != null or entry.commit.len != 0 or entry.zig_hash.len != 0) return error.InvalidPackageLock;
         } else if (!validCommit(entry.commit) or !validHash(entry.zig_hash)) return error.InvalidPackageLock;
         _ = std.SemanticVersion.parse(entry.version) catch return error.InvalidPackageLock;
         if (std.mem.eql(u8, entry.module, "zengy")) return error.InvalidPackageLock;
@@ -558,4 +558,30 @@ test "remove direct root retains shared and separately selected dependencies" {
     const retained = try removeRoot(a, direct_shared, "right");
     try std.testing.expectEqual(@as(usize, 1), retained.packages.len);
     try std.testing.expectEqualStrings("shared", retained.packages[0].name);
+}
+
+test "editable native package survives managed lock validation and restoration" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const package: OfficialPackageInfo = .{
+        .name = "native-fixture",
+        .module = "native_fixture",
+        .summary = "",
+        .repository = "",
+        .kind = .native_plugin,
+        .version = "0.1.0",
+        .local_path = "../native_provider",
+    };
+    const lock = try markDirect(a, try mergeLock(a, .{}, &.{package}), package.name);
+    try validateLock(lock);
+    const restored = try packageFromLock(a, lock.packages[0]);
+    try std.testing.expectEqual(PackageKind.native_plugin, restored.kind);
+    try std.testing.expectEqualStrings("../native_provider", restored.local_path.?);
+    try std.testing.expectEqualStrings("", restored.commit);
+    var invalid = lock.packages[0];
+    invalid.commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try std.testing.expectError(error.InvalidPackageLock, validateLock(.{ .packages = &.{invalid} }));
+    const removed = try removeRoot(a, lock, package.name);
+    try std.testing.expectEqual(@as(usize, 0), removed.packages.len);
 }

@@ -92,13 +92,13 @@ def main():
         run([cli, "remove", "root-b"], game, env)
         assert lock(game) == []
         git = work / "root-git/zengy.toml"
-        git.write_text(git.read_text() + requirement("remote", source="zengyengine/remote@56380858ffbb7ee130bbfd7f3e4e88fb6e0a38d2"))
+        git.write_text(git.read_text() + requirement("remote", source="zengyengine/remote@4d769a9e849ddbe50c9123d10c252076e42237a6"))
         run([cli, "add", "../root-git"], game, env)
         saved = lock(game)
         assert [p["name"] for p in saved] == ["remote", "root-git"]
         assert not saved[0]["direct"]
         assert saved[0]["repository"] == "https://github.com/zengyengine/remote"
-        assert saved[0]["commit"] == "56380858ffbb7ee130bbfd7f3e4e88fb6e0a38d2"
+        assert saved[0]["commit"] == "4d769a9e849ddbe50c9123d10c252076e42237a6"
         run([cli, "install"], game, env)
         assert lock(game) == saved
         run([cli, "remove", "root-git"], game, env)
