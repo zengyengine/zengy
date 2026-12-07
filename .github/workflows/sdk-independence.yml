@@ -39,6 +39,45 @@ jobs:
           zig build runtime -Doptimize=ReleaseSafe
           zig build docs -Dzengy-profile=headless
           zig build docs-check -Dzengy-profile=headless
+      - name: Build an external project with its own scripting provider
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/isolated-sdk"
+          fixture="$RUNNER_TEMP/zengy_project_fixture"
+          mkdir -p "$fixture"
+          cd "$fixture"
+          zig init
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path("build.zig.zon")
+          original = p.read_text()
+          name = re.search(r"\.name\s*=\s*(\.\w+)", original).group(1)
+          fingerprint = re.search(r"\.fingerprint\s*=\s*(0x[0-9a-fA-F]+)", original).group(1)
+          p.write_text(f""".{{
+              .name = {name},
+              .version = "0.1.0",
+              .fingerprint = {fingerprint},
+              .minimum_zig_version = "0.17.1",
+              .dependencies = .{{ .zengy = .{{ .path = "../isolated-sdk" }} }},
+              .paths = .{{ "build.zig", "build.zig.zon", "composition.zig", "game.toml", "fixture.script" }},
+          }}\n""")
+          PY
+          cp "$sdk/tests/integration/project-runtime/"{build.zig,composition.zig,game.toml,fixture.script} .
+          mkdir -p .zengy/plugins
+          printf 'not a shared library' > .zengy/plugins/unused.so
+          zig build run -Doptimize=ReleaseSafe --summary all 2>&1 | tee result.log
+          grep -F 'fixture provider invoked' result.log
+          grep -F '"dynamic_plugins":0' result.log
+          grep -F '"status":"ok"' result.log
+          # A named package that was not installed is an error, not silently ignored.
+          sed -i 's/plugins = \[\]/plugins = ["missing-plugin"]/' game.toml
+          if zig build run -Doptimize=ReleaseSafe > missing.log 2>&1; then
+            echo "Runtime accepted an uninstalled package" >&2
+            exit 1
+          fi
+          grep -F 'PluginPackageNotInstalled' missing.log
   integrations:
     name: Explicit maintainer integration build
     runs-on: ubuntu-24.04

@@ -1,0 +1,6 @@
+[game]
+title = "Independent runtime fixture"
+mode = "headless"
+entry_script = "fixture.script"
+script_language = "fixture"
+plugins = []

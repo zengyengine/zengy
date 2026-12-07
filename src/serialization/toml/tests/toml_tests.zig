@@ -39,3 +39,19 @@ test "TomlService parses engine.package.toml manifest via z-toml" {
     try testing.expectEqualStrings("native-module", manifest.kind);
     try testing.expectEqual(@as(i64, 1), manifest.abi_major);
 }
+
+test "game manifest explicitly selects language and UI format" {
+    var manifest = try toml_format.TomlService.parseGameManifest(testing.allocator,
+        \\[game]
+        \\entry_script = "fixture.script"
+        \\script_language = "fixture"
+        \\ui = "menu.custom"
+        \\ui_format = "custom"
+        \\plugins = ["solver"]
+    );
+    defer manifest.deinit(testing.allocator);
+    try testing.expectEqualStrings("fixture", manifest.script_language);
+    try testing.expectEqualStrings("custom", manifest.ui_format);
+    try testing.expectEqual(@as(usize, 1), manifest.plugins.len);
+    try testing.expectEqualStrings("solver", manifest.plugins[0]);
+}
