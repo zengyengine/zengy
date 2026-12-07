@@ -107,7 +107,6 @@ fn integrationManifest(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPa
 /// Editable local dependencies intentionally have no immutable Git revision or archive hash.
 pub fn installLocalManaged(allocator: std.mem.Allocator, io: std.Io, source: []const u8) !void {
     const catalog = @import("catalog.zig");
-    const commands = @import("plugin_commands.zig");
     const composer = @import("composer.zig");
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
