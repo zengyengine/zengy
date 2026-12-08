@@ -55,6 +55,11 @@ pub fn main(init: std.process.Init) !void {
 
 fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     const allocator = init.gpa;
+    if (try @import("lifecycle.zig").dispatch(init, args_it, cmd)) return;
+    if (std.mem.eql(u8, cmd, "package")) {
+        try @import("package_author.zig").dispatch(init, args_it);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "new")) {
         const proj_name = args_it.next() orelse {
             std.debug.print("Usage: zengy new <project-name> [-T zeng|edge]\n", .{});
@@ -334,8 +339,9 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
         }
     } else {
         std.debug.print(
-            "Unknown command '{s}'. Available: new <name>, compose, run, install, remove <package>, add <package>, plugin <new|list|info|validate>, doctor, packages, test-scenario, list-official. Planned: build, test, editor, export.\n",
+            "Unknown command '{s}'. Run zengy --help.\n",
             .{cmd},
         );
+        return error.UnknownCommand;
     }
 }

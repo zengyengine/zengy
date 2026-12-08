@@ -83,7 +83,11 @@ fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: Official
     defer allocator.free(revision_receipt);
     try writeFileRelative(io, revision_receipt, value);
     try writeFileRelative(io, receipt, value);
-    std.debug.print("[zengy] Installed '{s}'. Select it explicitly in game.toml plugins to activate it.\n", .{pkg.name});
+    if ((try @import("project.zig").managedProfile(allocator, io)) != null) {
+        std.debug.print("[zengy] Installed '{s}'. Managed composition selects this provider automatically.\n", .{pkg.name});
+    } else {
+        std.debug.print("[zengy] Installed '{s}'. Select it explicitly in game.toml plugins to activate it.\n", .{pkg.name});
+    }
 }
 
 /// Build editable native sources into an isolated local cache. No Git pin or
@@ -293,7 +297,7 @@ fn installManagedSource(allocator: std.mem.Allocator, io: std.Io, spec: []const 
     var planner: ManagedPlanner = .{ .a = a, .io = io, .lock = before };
     const root = try planner.visit(spec, local, 0, null);
     const after = try catalog.markDirect(a, planner.lock, root.name);
-    const generated = try composer.renderLock(a, after);
+    const generated = try composer.renderLockForProject(a, io, after);
     const original_zon = try snapshotZon(a, io) orelse return error.ZigProjectRequired;
     try checkManagedAliases(a, original_zon, before, planner.selected.items);
     errdefer restoreZonOnFailure(io, original_zon);
@@ -361,7 +365,7 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
             }
         }
         updated_lock.packages = entries;
-        generated = try @import("composer.zig").renderLock(arena.allocator(), updated_lock);
+        generated = try @import("composer.zig").renderLockForProject(arena.allocator(), io, updated_lock);
     }
     const original_zon = try snapshotZon(arena.allocator(), io);
     if (managed) try checkManagedAliases(arena.allocator(), original_zon orelse return error.ZigProjectRequired, locked, plan);
@@ -386,7 +390,11 @@ fn installPlan(allocator: std.mem.Allocator, io: std.Io, plan: []const OfficialP
                 const save_flag = try std.fmt.allocPrint(allocator, "--save-exact={s}", .{pkg.module});
                 defer allocator.free(save_flag);
                 try runArgv(allocator, io, &.{ "zig", "fetch", save_flag, pkg.url });
-                std.debug.print("Added pinned dependency '{s}' ({s}). Import and register it in your project composition.\n", .{ pkg.name, pkg.version });
+                if ((try @import("project.zig").managedProfile(allocator, io)) != null) {
+                    std.debug.print("Added pinned dependency '{s}' ({s}). Managed composition registers it automatically.\n", .{ pkg.name, pkg.version });
+                } else {
+                    std.debug.print("Added pinned dependency '{s}' ({s}). Import and register it in your project composition.\n", .{ pkg.name, pkg.version });
+                }
             },
         }
     }
@@ -414,7 +422,7 @@ pub fn restoreLocked(allocator: std.mem.Allocator, io: std.Io) !void {
         try plan.append(a, package);
     }
     lock.packages = entries;
-    const generated = if (managed) try @import("composer.zig").renderLock(a, lock) else null;
+    const generated = if (managed) try @import("composer.zig").renderLockForProject(a, io, lock) else null;
     const original_zon = try snapshotZon(a, io);
     errdefer restoreZonOnFailure(io, original_zon);
     try installPlan(allocator, io, plan.items);
@@ -433,7 +441,7 @@ pub fn removeOfficial(allocator: std.mem.Allocator, io: std.Io, name: []const u8
     const a = arena.allocator();
     const before = try catalog.readLock(a, io);
     const after = try catalog.removeRoot(a, before, name);
-    const generated = try @import("composer.zig").renderLock(a, after);
+    const generated = try @import("composer.zig").renderLockForProject(a, io, after);
     const source = try std.Io.Dir.cwd().readFileAlloc(io, "game.toml", a, .limited(4 * 1024 * 1024));
     const manifest = try toml_format.TomlService.parseGameManifest(a, source);
     const original_zon = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", a, .limited(2 * 1024 * 1024));
@@ -489,7 +497,7 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
         }
     }
     after.packages = entries;
-    const generated = try @import("composer.zig").renderLock(a, after);
+    const generated = try @import("composer.zig").renderLockForProject(a, io, after);
     const source = try std.Io.Dir.cwd().readFileAlloc(io, "game.toml", a, .limited(4 * 1024 * 1024));
     const manifest = try toml_format.TomlService.parseGameManifest(a, source);
     const original_zon = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", a, .limited(2 * 1024 * 1024));

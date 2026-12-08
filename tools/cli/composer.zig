@@ -13,16 +13,20 @@ fn appendFmt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), comptime fmt
 }
 
 pub fn render(allocator: std.mem.Allocator, manifests: []const pkg.Manifest) !Generated {
-    return renderWithPins(allocator, manifests, &.{});
+    return renderWithPins(allocator, manifests, &.{}, false);
 }
 
-fn renderWithPins(allocator: std.mem.Allocator, manifests: []const pkg.Manifest, pins: []const catalog.LockEntry) !Generated {
+pub fn renderGame(allocator: std.mem.Allocator) !Generated {
+    return renderWithPins(allocator, &.{}, &.{}, true);
+}
+
+fn renderWithPins(allocator: std.mem.Allocator, manifests: []const pkg.Manifest, pins: []const catalog.LockEntry, gameplay: bool) !Generated {
     var build_src: std.ArrayList(u8) = .empty;
     var source: std.ArrayList(u8) = .empty;
     for (manifests, 0..) |manifest, index| {
         const integration = manifest.integration orelse return error.MissingIntegrationMetadata;
         const kind = integration.registration orelse return error.MissingIntegrationMetadata;
-        if (std.mem.eql(u8, integration.module, "zengy")) return error.ReservedPackageModule;
+        if (std.mem.eql(u8, integration.module, "zengy") or (gameplay and std.mem.eql(u8, integration.module, "zengy_game"))) return error.ReservedPackageModule;
         for (manifests[0..index]) |previous| {
             const other = previous.integration.?;
             if (std.mem.eql(u8, previous.name, manifest.name)) return error.DuplicatePackage;
@@ -45,6 +49,14 @@ fn renderWithPins(allocator: std.mem.Allocator, manifests: []const pkg.Manifest,
         \\    composition.addImport("zengy", sdk.module("zengy"));
         \\
     );
+    if (gameplay) try build_src.appendSlice(allocator,
+        \\    const game = b.createModule(.{ .root_source_file = b.path("src/game.zig"), .target = target, .optimize = optimize });
+        \\    game.addImport("zengy", sdk.module("zengy"));
+        \\    composition.addImport("zengy_game", game);
+        \\    const game_tests = b.addTest(.{ .root_module = game });
+        \\    b.step("test", "Run game unit tests").dependOn(&b.addRunArtifact(game_tests).step);
+        \\
+    );
     var static_count: usize = 0;
     for (manifests) |manifest| {
         if (manifest.integration.?.registration.? != .native_plugin) static_count += 1;
@@ -61,12 +73,14 @@ fn renderWithPins(allocator: std.mem.Allocator, manifests: []const pkg.Manifest,
             \\    composition.addImport("{s}", mod_{d});
             \\
         , .{ index, integration.module, index, integration.module, index, integration.module, index, integration.module, index });
+        if (gameplay) try appendFmt(allocator, &build_src, "    game.addImport(\"{s}\", mod_{d});\n", .{ integration.module, index });
     }
     try build_src.appendSlice(allocator,
         \\    const runtime = sdk_build.createRuntime(b, sdk, composition, target, optimize, std.mem.eql(u8, profile, "desktop"));
         \\    const install = b.addInstallArtifact(runtime, .{});
         \\    b.getInstallStep().dependOn(&install.step);
         \\    b.step("runtime", "Install the composed runtime").dependOn(&install.step);
+        \\    b.step("check", "Compile the composed runtime without installing it").dependOn(&runtime.step);
         \\}
         \\
     );
@@ -84,6 +98,10 @@ fn renderWithPins(allocator: std.mem.Allocator, manifests: []const pkg.Manifest,
         const integration = manifest.integration.?;
         if (integration.registration.? != .static_module) continue;
         try appendFmt(allocator, &source, "    try app.registerModule(@field(@import(\"{s}\"), \"{s}\")());\n", .{ integration.module, integration.entry });
+        registered += 1;
+    }
+    if (gameplay) {
+        try source.appendSlice(allocator, "    try @import(\"zengy_game\").register(app);\n");
         registered += 1;
     }
     if (registered == 0) try source.appendSlice(allocator, "    _ = app;\n");
@@ -136,6 +154,14 @@ fn writeAtomic(io: std.Io, path: []const u8, content: []const u8) !void {
 }
 
 pub fn renderLock(allocator: std.mem.Allocator, lock: catalog.Lock) !Generated {
+    return renderLockWithGameplay(allocator, lock, false);
+}
+
+pub fn renderLockForProject(allocator: std.mem.Allocator, io: std.Io, lock: catalog.Lock) !Generated {
+    return renderLockWithGameplay(allocator, lock, @import("process.zig").cwdFileExists(io, "src/game.zig"));
+}
+
+fn renderLockWithGameplay(allocator: std.mem.Allocator, lock: catalog.Lock, gameplay: bool) !Generated {
     var manifests: std.ArrayList(pkg.Manifest) = .empty;
     for (lock.packages, 0..) |entry, index| {
         if (entry.integration_manifest.len == 0) return error.MissingIntegrationMetadata;
@@ -171,7 +197,7 @@ pub fn renderLock(allocator: std.mem.Allocator, lock: catalog.Lock) !Generated {
         if (kind != .native_plugin and !std.mem.eql(u8, integration.module, entry.module)) return error.PackageIdentityMismatch;
         try manifests.append(allocator, manifest);
     }
-    return renderWithPins(allocator, manifests.items, lock.packages);
+    return renderWithPins(allocator, manifests.items, lock.packages, gameplay);
 }
 
 pub fn writeGenerated(io: std.Io, generated: Generated) !void {
@@ -192,7 +218,7 @@ pub fn composeLock(allocator: std.mem.Allocator, io: std.Io) !void {
             if (!std.mem.eql(u8, bytes, entry.integration_manifest)) return error.PackageIntegrationChanged;
         }
     }
-    try writeGenerated(io, try renderLock(a, lock));
+    try writeGenerated(io, try renderLockForProject(a, io, lock));
 }
 
 /// Explicit local manifests in dependency-first order. The user owns build.zig and build.zig.zon.
@@ -227,4 +253,14 @@ test "compose a new module and a UI frontend generically" {
     try std.testing.expectError(error.DuplicatePackage, render(a, &.{ weather, weather }));
     const empty = try render(a, &.{});
     try std.testing.expect(std.mem.indexOf(u8, empty.composition, "_ = app;") != null);
+}
+
+test "gameplay composition registers game and exposes tests" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const generated = try renderGame(arena.allocator());
+    try std.testing.expect(std.mem.indexOf(u8, generated.build, "src/game.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated.build, "b.step(\"test\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated.composition, "@import(\"zengy_game\").register(app)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated.composition, "_ = app;") == null);
 }
