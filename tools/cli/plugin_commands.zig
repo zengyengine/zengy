@@ -773,3 +773,13 @@ test "plugin scaffold creates metadata and source in a new directory" {
     defer std.testing.allocator.free(build_zon);
     try validateZon(std.testing.allocator, build_zon);
 }
+
+test "SDK root version ignores nested version declarations" {
+    const a = std.testing.allocator;
+    const source =
+        \\.{ .dependencies = .{ .other = .{ .version = "99.0.0" } }, .version = "0.3.0" }
+    ;
+    try std.testing.expect(try rootVersionMatches(a, source, "0.3.0"));
+    try std.testing.expect(!try rootVersionMatches(a, source, "99.0.0"));
+    try std.testing.expect(std.mem.startsWith(u8, try dependencyDeclaration(a, source, "other"), ".other ="));
+}

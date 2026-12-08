@@ -93,6 +93,10 @@ pub fn scaffoldProject(allocator: std.mem.Allocator, io: std.Io, name: []const u
         };
     }
     try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/.gitignore", .{name}), ".zengy/\n.zig-cache/\nzig-out/\n");
+    const catalog = @import("catalog.zig");
+    const initial_lock: catalog.Lock = .{};
+    const lock_bytes = try std.json.Stringify.valueAlloc(alloc, initial_lock, .{ .whitespace = .indent_2 });
+    try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/{s}", .{ name, catalog.lock_path }), lock_bytes);
     try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/{s}", .{ name, managed_marker }), profile);
     std.debug.print("Created managed project '{s}/' ({s}). Add packages explicitly.\n", .{ name, template });
 }
