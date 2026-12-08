@@ -39,10 +39,13 @@ pub fn scaffoldProject(allocator: std.mem.Allocator, io: std.Io, name: []const u
         std.debug.print("No SDK source configured. Set ZENGY_SDK_SOURCE to an immutable SDK archive or a local SDK checkout.\n", .{});
         return error.MissingSdkSource;
     }
-    if (std.Io.Dir.cwd().access(io, name, .{})) |_| return error.ProjectAlreadyExists else |err| {
-        if (err != error.FileNotFound) return err;
-    }
-    try std.Io.Dir.cwd().createDirPath(io, name);
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDir(io, name, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.ProjectAlreadyExists,
+        else => return err,
+    };
+    // Only remove a directory created exclusively by this invocation.
+    errdefer cwd.deleteTree(io, name) catch |err| std.debug.print("Could not remove incomplete scaffold: {s}\n", .{@errorName(err)});
     const process = @import("process.zig");
     try process.runArgvIn(allocator, io, &.{ "zig", "init" }, name);
     if (std.mem.startsWith(u8, sdk_source, "https://")) {

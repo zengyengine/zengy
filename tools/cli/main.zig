@@ -81,7 +81,7 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     if (std.mem.eql(u8, cmd, "new")) {
         const proj_name = args_it.next() orelse {
             std.debug.print("Usage: zengy new <project-name> [-T zeng|edge] [--ai]\n", .{});
-            return;
+            return error.MissingProjectName;
         };
         var template: []const u8 = "zeng";
         var template_seen = false;
@@ -114,8 +114,11 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
 
     if (std.mem.eql(u8, cmd, "install") or std.mem.eql(u8, cmd, "i")) {
         install.g_fork_path = init.environ_map.get("ZENGY_FORK");
+        var fork_seen = false;
         while (args_it.next()) |a| {
-            if (std.mem.startsWith(u8, a, "--fork=")) install.g_fork_path = a["--fork=".len..];
+            if (!std.mem.startsWith(u8, a, "--fork=") or fork_seen or a.len == "--fork=".len) return error.InvalidPackageArguments;
+            fork_seen = true;
+            install.g_fork_path = a["--fork=".len..];
         }
         try install.installFromGameToml(allocator, init.io);
         return;
@@ -227,7 +230,7 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
             return;
         }
         std.debug.print("Unknown plugin action '{s}'. Usage: zengy plugin <new|list|info|validate|build|test|add-engine|install|remove> [arguments]\n", .{action});
-        return;
+        return error.UnknownPluginAction;
     }
 
     if (std.mem.eql(u8, cmd, "update")) {
@@ -250,8 +253,11 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     if (std.mem.eql(u8, cmd, "add")) {
         install.g_fork_path = init.environ_map.get("ZENGY_FORK");
         var pkg_spec: ?[]const u8 = null;
+        var fork_seen = false;
         while (args_it.next()) |a| {
             if (std.mem.startsWith(u8, a, "--fork=")) {
+                if (fork_seen or a.len == "--fork=".len) return error.InvalidPackageArguments;
+                fork_seen = true;
                 install.g_fork_path = a["--fork=".len..];
             } else if (std.mem.startsWith(u8, a, "--ref=")) {
                 std.debug.print("Official package versions are pinned by the registry; --ref is no longer supported.\n", .{});
@@ -263,7 +269,7 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
         }
         const spec = pkg_spec orelse {
             std.debug.print("Usage: zengy add [--fork=<zengy-checkout>] <package | owner/repo[@tag] | github-url | ./local-path>\n", .{});
-            return;
+            return error.MissingPackageName;
         };
         try install.installPluginSpec(allocator, init.io, spec);
         return;

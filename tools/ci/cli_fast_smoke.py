@@ -25,8 +25,37 @@ def main():
         invoke(cli, root, env, "--version", expected="zengy ")
         invoke(cli, root, env, "unknown-command", failure=True)
         invoke(cli, root, env, "build", failure=True)
+        invoke(cli, root, env, "new", failure=True, expected="MissingProjectName")
+        invoke(cli, root, env, "new", "../outside", failure=True)
+        invoke(cli, root, env, "new", "invalid_template", "-T", "unknown", failure=True)
+        assert not (root / "invalid_template").exists()
+        broken_env = dict(env, ZENGY_SDK_SOURCE=str(root / "missing-sdk"))
+        invoke(cli, root, broken_env, "new", "failed_game", failure=True)
+        assert not (root / "failed_game").exists()
+        invoke(cli, root, broken_env, "package", "new", "failed-package", failure=True)
+        assert not (root / "failed-package").exists()
+        existing = root / "existing"
+        existing.mkdir()
+        (existing / "preserve.txt").write_text("do not overwrite")
+        invoke(cli, root, env, "new", "existing", failure=True, expected="ProjectAlreadyExists")
+        assert (existing / "preserve.txt").read_text() == "do not overwrite"
         invoke(cli, root, env, "new", "lifecycle_game", "-T", "zeng")
         game = root / "lifecycle_game"
+        before = (game / "build.zig.zon").read_bytes()
+        for arguments in [("install", "--unknown"), ("install", "--fork="), ("add",), ("add", "--fork=")]:
+            invoke(cli, game, env, *arguments, failure=True)
+            assert (game / "build.zig.zon").read_bytes() == before
+        if os.name != "nt":
+            original = game / ".zengy"
+            saved = game / "metadata-backup"
+            outside = root / "outside-metadata"
+            outside.mkdir()
+            original.rename(saved)
+            original.symlink_to(outside, target_is_directory=True)
+            invoke(cli, game, env, "info", failure=True)
+            assert not (outside / "operation.lock").exists()
+            original.unlink()
+            saved.rename(original)
         assert not (game / "AGENTS.md").exists()
         invoke(cli, game, env, "ai", "install")
         assert (game / "AGENTS.md").is_file()

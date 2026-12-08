@@ -115,9 +115,9 @@ def main():
         invoke(cli, package, env, "test")
         invoke(cli, package, env, "build", "--release")
         invoke(cli, game, env, "add", "../weather")
-        pinned = (game / "build.zig.zon").read_bytes()
-        invoke(cli, game, env, "sdk", "use", str(sdk), failure=True, expected="SdkSwitchRequiresEmptyPackageLock")
-        assert (game / "build.zig.zon").read_bytes() == pinned
+        pinned = (game / "zengy.lock.json").read_bytes()
+        invoke(cli, game, env, "sdk", "use", str(sdk), expected="SDK source selected and compile-checked")
+        assert (game / "zengy.lock.json").read_bytes() == pinned
         invoke(cli, game, env, "run", "--ticks", "1", expected="Package registered: weather")
         invoke(cli, game, env, "tree", expected="weather@0.1.0")
         invoke(cli, game, env, "remove", "weather")
@@ -125,6 +125,7 @@ def main():
         native = root / "native-weather"
         invoke(cli, native, env, "test")
         invoke(cli, game, env, "add", "../native-weather")
+        invoke(cli, game, env, "sdk", "use", str(sdk), failure=True, expected="SdkSwitchRequiresNativeMigration")
         invoke(cli, game, env, "run", "--ticks", "1", expected="Native package started: native-weather")
         # Exercise the real exported runtime, including the selected native library.
         (game / "assets").mkdir()

@@ -97,7 +97,9 @@ fn scaffold(allocator: std.mem.Allocator, io: std.Io, name: []const u8, kind: Ki
     else
         try std.fmt.allocPrint(a, "name = \"{s}\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"native\"\n", .{ name, catalog.engine_version });
     _ = try @import("pkg_manifest.zig").parse(a, metadata);
-    try std.Io.Dir.cwd().createDir(io, name, .default_dir);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDir(io, name, .default_dir);
+    errdefer cwd.deleteTree(io, name) catch |err| std.debug.print("Could not remove incomplete package scaffold: {s}\n", .{@errorName(err)});
     try std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ name, "src" }));
     try write(a, io, name, "zengy.toml", metadata);
     try write(a, io, name, "build.zig.zon", try commands.renderManagedBuildZon(a, name));

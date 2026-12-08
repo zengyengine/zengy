@@ -4,8 +4,13 @@ pub const path = ".zengy/operation.lock";
 
 pub fn acquire(io: std.Io) !void {
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, ".zengy");
-    const file = cwd.createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
+    cwd.createDir(io, ".zengy", .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    const metadata = try cwd.openDir(io, ".zengy", .{ .follow_symlinks = false });
+    defer metadata.close(io);
+    const file = metadata.createFile(io, "operation.lock", .{ .exclusive = true }) catch |err| switch (err) {
         error.PathAlreadyExists => {
             std.debug.print("Another Zengy operation is active (or was interrupted). Verify that no Zengy process is using this project before removing {s}; the next managed operation will recover any pending transaction.\n", .{path});
             return error.ProjectOperationBusy;
@@ -13,12 +18,17 @@ pub fn acquire(io: std.Io) !void {
         else => return err,
     };
     defer file.close(io);
-    errdefer cwd.deleteFile(io, path) catch {};
+    errdefer metadata.deleteFile(io, "operation.lock") catch {};
     try file.writeStreamingAll(io, "Managed by zengy. Remove only after confirming the previous operation has ended.\n");
 }
 
 pub fn release(io: std.Io) void {
-    std.Io.Dir.cwd().deleteFile(io, path) catch |err| {
+    const metadata = std.Io.Dir.cwd().openDir(io, ".zengy", .{ .follow_symlinks = false }) catch |err| {
+        std.debug.print("Could not open project metadata to release lock: {s}\n", .{@errorName(err)});
+        return;
+    };
+    defer metadata.close(io);
+    metadata.deleteFile(io, "operation.lock") catch |err| {
         std.debug.print("Could not release project operation lock: {s}\n", .{@errorName(err)});
     };
 }
@@ -106,6 +116,12 @@ pub fn recover(allocator: std.mem.Allocator, io: std.Io) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const journal = std.Io.Dir.cwd().openFile(io, journal_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer journal.close(io);
+    if ((try journal.stat(io)).kind != .file) return error.InvalidProjectTransaction;
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, journal_path, a, .limited(max_journal_size)) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
