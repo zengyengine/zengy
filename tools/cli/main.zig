@@ -7,7 +7,7 @@
 //! - `list-official`: points to the official GitHub organization; no central catalog is read.
 //! - `plugin new|list|info|validate|build|test|add-engine|install|remove`: plugin author and dependency workflows.
 //! - `new <name>`: scaffolds a minimal game.toml project; optional providers are selected explicitly.
-//! - `add <package>`: installs a registry, Git or local package. Native plugins are activated explicitly in game.toml.
+//! - `add <package>`: installs an official GitHub-convention package, a Git or a local package. Native plugins are activated explicitly in game.toml.
 //!
 //! Usage:
 //!   zig build run-cli
@@ -216,7 +216,7 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
             if (std.mem.startsWith(u8, a, "--fork=")) {
                 install.g_fork_path = a["--fork=".len..];
             } else if (std.mem.startsWith(u8, a, "--ref=")) {
-                std.debug.print("Official package versions are pinned by the registry; --ref is no longer supported.\n", .{});
+                std.debug.print("--ref is not supported. Use name@version for official packages or owner/repo@ref for GitHub sources.\n", .{});
                 return error.UnsupportedPackageRef;
             } else if (pkg_spec == null) {
                 if (std.mem.startsWith(u8, a, "-")) return error.InvalidPackageArguments;

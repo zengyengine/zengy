@@ -18,7 +18,7 @@ not individually installed through `zengy add`.
 
 - Commands:
   - `zengy new <name>` — scaffolds a minimal `game.toml` project.
-  - `zengy add <spec>` — installs an official plugin name, GitHub URL/`owner/repo[@tag]`, or local plugin path; the official installable plugin is currently `physics-jolt`. This compiles native plugins into `.zengy/plugins/` (`.dll` / `.so` / `.dylib`). Legacy SDK feature names resolve to the integrated `zengy.*` namespace and do not copy source files.
+  - `zengy add <spec>` — installs an official package (`name` or `name@version`, resolved to the GitHub repository `zengyengine/<name>`), a GitHub `owner/repo[@tag|@commit]`, or a local plugin path. The CLI reads no central registry. This compiles native plugins into `.zengy/plugins/` (`.dll` / `.so` / `.dylib`). Legacy SDK feature names resolve to the integrated `zengy.*` namespace and do not copy source files.
   - `zengy install` (`zengy i`) — reads shared-library plugin paths from `plugins = [...]` in `game.toml` and installs/builds them.
   - `zengy run` / `zengy-runtime [--headless --ticks N]` — runs `game.toml` visually or headlessly.
 - **No `build.zig.zon` hook edits**: `game.toml` projects skip `zengy.toml` `build.zig` provisioning because `zengy-runtime` ships runtime libraries.

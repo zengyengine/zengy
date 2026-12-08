@@ -49,7 +49,7 @@ pub const Integration = struct {
     format: []const u8 = "",
 };
 
-/// A managed package graph edge. An absent source selects the official registry.
+/// A managed package graph edge. An absent source selects `zengyengine/<name>` on GitHub at `version`.
 /// Explicit Git sources must identify a tag or commit; editable local sources
 /// are resolved relative to the declaring local package, never a Git archive.
 pub const PackageRequirement = struct {
