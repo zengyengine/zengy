@@ -246,13 +246,14 @@ def main():
 
         # Zig marks fetched package files read-only on Windows; clear those bits
         # before TemporaryDirectory attempts to remove the disposable graph.
-        for root, dirs, files in os.walk(work):
-            for name in [*dirs, *files]:
-                path = Path(root) / name
-                try:
-                    os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
-                except FileNotFoundError:
-                    pass
+        if os.name == "nt":
+            for root, dirs, files in os.walk(work):
+                for name in [*dirs, *files]:
+                    path = Path(root) / name
+                    try:
+                        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+                    except FileNotFoundError:
+                        pass
 
 
 if __name__ == "__main__":

@@ -186,7 +186,7 @@ def main():
             invoke(cli, game, env, "update", "remote", "example/remote@v0.1.0",
                    failure=True, expected="CommunityUpdateRepositoryMismatch")
             invoke(cli, game, env, "update", "remote", remote_new,
-                   failure=True, expected="CommunityVersionReused")
+                   failure=True, expected="PackageVersionReused")
             assert all((game / path).read_bytes() == data for path, data in pinned.items())
             invoke(cli, game, env, "remove", "remote")
         invoke(cli, root, env, "package", "new", "shared-author")
