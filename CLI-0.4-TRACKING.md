@@ -81,12 +81,19 @@ installer scripts. Immutable packages must already have exact pins compatible
 with the selected SDK; automatic package graph re-resolution during SDK migration
 is intentionally not implemented. No package was published.
 
-Validation performed on Windows 11 with Zig 0.17.1: CLI tests passed in Debug
-and ReleaseSafe; core Debug/ReleaseSafe targets passed; SDK docs
-and docs-check passed (1709 symbols); native community graph including external
+Local validation performed on Windows 11 with Zig 0.17.1: CLI tests passed in
+Debug and ReleaseSafe; core Debug/ReleaseSafe targets passed; SDK docs and
+docs-check passed (1709 symbols); native community graph including external
 artifact install, package licenses, export relocation and runtime activation
 passed; SDK same-version rebind, 0.3.0-to-0.3.1 local migration and induced
 compile-failure rollback smoke passed; installer offline smoke passed. The shared
-CLI lifecycle smoke passed, including Windows temp cleanup after clearing
-read-only attributes on fetched package files. Linux/macOS execution remains
-pending CI. No commit, PR, tag, release or publication has been created.
+CLI lifecycle smoke passed locally, including Windows temp cleanup after clearing
+read-only attributes on fetched package files.
+
+GitHub Actions run 48142262504, attempt 2, passed the full validation gate on
+2026-12-08. This includes CLI lifecycle on Ubuntu, Windows and macOS; Debug and
+ReleaseSafe tests on Windows/Linux/macOS arm64; official integration tests;
+distribution smokes on all three desktop platforms; wgpu-native compilation;
+native SDL3/lavapipe demos; ecosystem and community graph smokes; and API docs.
+The first attempt's queued macOS jobs were selectively rerun and passed. PR #20
+is open against `release/0.4`; no tag, release or package publication was made.
