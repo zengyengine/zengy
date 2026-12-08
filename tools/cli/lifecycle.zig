@@ -29,6 +29,7 @@ fn printHelp() void {
         \\  fmt [--check]               Format project src/ and build.zig
         \\  info | tree                 Inspect the project and managed game pins
         \\  run [--headless --ticks N]   Run the game
+        \\  package new <name> [--kind static|native]
         \\  plugin <action>             Existing plugin author tools
         \\  doctor | packages | list-official | test-scenario | compose
         \\  --version | --help
@@ -102,7 +103,10 @@ pub fn dispatch(init: std.process.Init, args: anytype, command: []const u8) !boo
         }
         try project.buildManaged(allocator, io, (try project.managedProfile(allocator, io)).?, if (test_suite) "test" else if (check) "check" else "runtime", optimize, init.environ_map.get("ZENGY_WGPU_ROOT"), init.environ_map.get("ZENGY_SDL3_ROOT"));
     } else {
-        if (check) return error.PackageCheckUnavailable;
+        if (check) {
+            try process.runArgv(allocator, io, &.{ "zig", "build", "check", optimize });
+            return true;
+        }
         if (test_suite) {
             try process.runArgv(allocator, io, &.{ "zig", "build", "test", optimize });
         } else try process.runArgv(allocator, io, &.{ "zig", "build", optimize });

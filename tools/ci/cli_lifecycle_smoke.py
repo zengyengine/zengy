@@ -47,6 +47,21 @@ def main():
         (game / ".zengy/operation.lock").write_text("fixture")
         invoke(cli, game, env, "build", failure=True, expected="ProjectOperationBusy")
         (game / ".zengy/operation.lock").unlink()
+        invoke(cli, root, env, "package", "new", "weather")
+        package = root / "weather"
+        invoke(cli, package, env, "check")
+        invoke(cli, package, env, "test")
+        invoke(cli, package, env, "build", "--release")
+        invoke(cli, game, env, "add", "../weather")
+        invoke(cli, game, env, "run", "--ticks", "1", expected="Package registered: weather")
+        invoke(cli, game, env, "tree", expected="weather@0.1.0")
+        invoke(cli, game, env, "remove", "weather")
+        invoke(cli, root, env, "package", "new", "native-weather", "--kind", "native")
+        native = root / "native-weather"
+        invoke(cli, native, env, "test")
+        invoke(cli, game, env, "add", "../native-weather")
+        invoke(cli, game, env, "run", "--ticks", "1", expected="Native package started: native-weather")
+        invoke(cli, game, env, "remove", "native-weather")
         print("Shared CLI lifecycle smoke passed.")
 
 if __name__ == "__main__":

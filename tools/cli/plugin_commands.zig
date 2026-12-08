@@ -530,7 +530,15 @@ fn renderBuildZig(allocator: std.mem.Allocator) ![]const u8 {
     );
 }
 
+pub fn renderManagedBuildZon(allocator: std.mem.Allocator, id: []const u8) ![]const u8 {
+    return renderBuildZonWithManifest(allocator, id, "zengy.toml");
+}
+
 fn renderBuildZon(allocator: std.mem.Allocator, id: []const u8) ![]const u8 {
+    return renderBuildZonWithManifest(allocator, id, "zengy.plugin.toml");
+}
+
+fn renderBuildZonWithManifest(allocator: std.mem.Allocator, id: []const u8, metadata: []const u8) ![]const u8 {
     const package_name = try allocator.alloc(u8, "plugin_".len + id.len);
     defer allocator.free(package_name);
     @memcpy(package_name[0.."plugin_".len], "plugin_");
@@ -546,10 +554,10 @@ fn renderBuildZon(allocator: std.mem.Allocator, id: []const u8) ![]const u8 {
         \\    .fingerprint = 0x{x},
         \\    .minimum_zig_version = "0.17.1",
         \\    .dependencies = .{{}},
-        \\    .paths = .{{ "build.zig", "build.zig.zon", "zengy.plugin.toml", "src" }},
+        \\    .paths = .{{ "build.zig", "build.zig.zon", "{s}", "src" }},
         \\}}
         \\
-    , .{ package_name, fingerprint });
+    , .{ package_name, fingerprint, metadata });
 }
 
 fn writeNewFile(io: std.Io, path: []const u8, contents: []const u8) !void {
