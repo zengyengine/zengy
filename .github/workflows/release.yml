@@ -75,8 +75,13 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Cache verified wgpu-native archives
+        uses: actions/cache@v4
+        with:
+          path: .deps/wgpu-downloads
+          key: wgpu-archives-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/wgpu/install_wgpu.py') }}-windows-x86_64-gnu
       - name: Install Windows wgpu-native SDK
-        run: python3 tools/wgpu/install_wgpu.py --target windows-x86_64-gnu --output .deps/wgpu-native
+        run: python3 tools/wgpu/install_wgpu.py --target windows-x86_64-gnu --output .deps/wgpu-native --cache-dir .deps/wgpu-downloads
       - name: Build Windows x64 (ReleaseSafe)
         run: zig build -Dzengy-profile=desktop -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe -Dsdk-source="https://github.com/${{ github.repository }}/archive/${{ needs.meta.outputs.commit }}.tar.gz"
       - name: Stage Windows release archive
@@ -134,8 +139,13 @@ jobs:
             -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=/opt/sdl3
           cmake --build /tmp/SDL/build -j4
           sudo cmake --install /tmp/SDL/build
+      - name: Cache verified wgpu-native archives
+        uses: actions/cache@v4
+        with:
+          path: .deps/wgpu-downloads
+          key: wgpu-archives-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/wgpu/install_wgpu.py') }}-linux-x86_64
       - name: Install Linux wgpu-native SDK
-        run: python3 tools/wgpu/install_wgpu.py --target linux-x86_64 --output .deps/wgpu-native
+        run: python3 tools/wgpu/install_wgpu.py --target linux-x86_64 --output .deps/wgpu-native --cache-dir .deps/wgpu-downloads
       - name: Run tests & build Linux x64 CLI and runtime (ReleaseSafe)
         run: |
           zig build test -Doptimize=ReleaseSafe
@@ -195,8 +205,13 @@ jobs:
           version: 0.17.1
       - name: Install SDL3 via Homebrew
         run: brew install sdl3
+      - name: Cache verified wgpu-native archives
+        uses: actions/cache@v4
+        with:
+          path: .deps/wgpu-downloads
+          key: wgpu-archives-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/wgpu/install_wgpu.py') }}-macos-aarch64
       - name: Install macOS arm64 wgpu-native SDK
-        run: python3 tools/wgpu/install_wgpu.py --target macos-aarch64 --output .deps/wgpu-native
+        run: python3 tools/wgpu/install_wgpu.py --target macos-aarch64 --output .deps/wgpu-native --cache-dir .deps/wgpu-downloads
       - name: Build macOS arm64 CLI & runtime (ReleaseSafe)
         run: zig build -Dzengy-profile=desktop -Doptimize=ReleaseSafe -Dsdk-source="https://github.com/${{ github.repository }}/archive/${{ needs.meta.outputs.commit }}.tar.gz"
       - name: Stage macOS release archive

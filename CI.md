@@ -55,9 +55,11 @@ and relevant focused tests; the fast path must remain a strict subset.
 
 ## Timing and caches
 
-Keep setup-zig's existing cache. Compare job and step duration for identical
+Keep setup-zig's existing cache. WGPU downloads are cached by runner, target and installer revision; every archive is checked against the pinned SHA-256 before extraction. Compare job and step duration for identical
 validation scope on each platform before changing caches or introducing
 artifact fan-out. Do not share incompatible targets, compiler versions or
 configuration caches. A cache hit never replaces execution of tests.
 The selector writes the chosen mode and matrix into the run summary.
 See [RELEASING.md](RELEASING.md) for publication gates.
+
+The CLI compiles once per matrix job and runs the focused Zig unit tests and selected smoke on that binary. The community workflow keeps its dedicated unit tests and runtime consumers; it no longer repeats the entire engine test aggregate, already covered by full CI. Cross-job artifact fan-out requires timing evidence before adoption.

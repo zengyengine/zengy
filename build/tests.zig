@@ -104,6 +104,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         }
     }.add;
 
+    addModuleTest(b, cli_tests_step, "tools/cli/project_operation.zig", target, optimize, false, &.{}, null);
+
     const pkg_manifest_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/cli/pkg_manifest.zig"),

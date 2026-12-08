@@ -77,8 +77,13 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Cache verified wgpu-native archives
+        uses: actions/cache@v4
+        with:
+          path: .deps/wgpu-downloads
+          key: wgpu-archives-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/wgpu/install_wgpu.py') }}-windows-x86_64-gnu
       - name: Install Windows wgpu SDK for cross compilation
-        run: python3 tools/wgpu/install_wgpu.py --target windows-x86_64-gnu --output .deps/wgpu-native
+        run: python3 tools/wgpu/install_wgpu.py --target windows-x86_64-gnu --output .deps/wgpu-native --cache-dir .deps/wgpu-downloads
       - name: Build all Windows x64 targets
         run: zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe --summary all
       - name: Require visual build targets
@@ -164,9 +169,14 @@ jobs:
             -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=/opt/sdl3
           cmake --build /tmp/SDL/build -j4
           cmake --install /tmp/SDL/build
+      - name: Cache verified wgpu-native archives
+        uses: actions/cache@v4
+        with:
+          path: .deps/wgpu-downloads
+          key: wgpu-archives-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/wgpu/install_wgpu.py') }}-host
       - name: Install the pinned wgpu-native SDK
         # wgpu-native is the only graphics foundation; shaders are checked-in WGSL, so no shader toolchain is needed.
-        run: python3 tools/wgpu/install_wgpu.py --output .deps/wgpu-native
+        run: python3 tools/wgpu/install_wgpu.py --output .deps/wgpu-native --cache-dir .deps/wgpu-downloads
       - name: Build all native targets
         # zig build finds SDL3 through its library search paths (not pkg-config), so point it at the prefix.
         run: zig build --search-prefix /opt/sdl3 --summary all -Doptimize=ReleaseSafe -Dzengy-profile=desktop -Dofficial-integrations=true

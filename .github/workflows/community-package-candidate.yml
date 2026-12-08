@@ -18,7 +18,6 @@ jobs:
       - run: zig test tools/cli/pkg_manifest.zig
       - run: zig test tools/cli/catalog.zig
       - run: zig test apps/runtime/src/plugin_paths.zig
-      - run: zig build test -Doptimize=ReleaseSafe --summary all
       - run: zig build cli -Doptimize=ReleaseSafe --summary all
       - name: Check managed project operation exclusion
         shell: bash

@@ -38,7 +38,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: zig build cli -Doptimize=ReleaseSafe
+      - name: Compile CLI and run its unit suites
+        run: zig build cli test-cli -Doptimize=ReleaseSafe
       - name: Fast CLI and AI smoke
         if: inputs.mode == 'fast'
         run: python tools/ci/cli_fast_smoke.py .
