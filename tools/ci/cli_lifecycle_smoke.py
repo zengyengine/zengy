@@ -42,6 +42,30 @@ def main():
         assert (game / "AGENTS.md").read_text() == "My existing project instructions"
         assert (game / "AGENTS.zengy.md").is_file()
         invoke(cli, game, env, "ai", "status", expected="zengy-physics-core: modified")
+        import hashlib
+        import json
+        receipt_path = game / ".zengy/ai-manifest.json"
+        receipt = json.loads(receipt_path.read_text())
+        assert receipt["schema_version"] == 1
+        untouched = game / ".agents/skills/zengy-sdk/SKILL.md"
+        expected = untouched.read_bytes()
+        old = b"previous bundled guidance"
+        untouched.write_bytes(old)
+        for entry in receipt["files"]:
+            if entry["path"] == ".agents/skills/zengy-sdk/SKILL.md":
+                entry["sha256"] = hashlib.sha256(old).hexdigest()
+        receipt_path.write_text(json.dumps(receipt))
+        invoke(cli, game, env, "ai", "update")
+        assert untouched.read_bytes() == expected
+        assert skill.read_text() == "Custom skill instructions"
+        assert (game / "AGENTS.md").read_text() == "My existing project instructions"
+        invoke(cli, root, env, "new", "subset_game")
+        subset = root / "subset_game"
+        invoke(cli, subset, env, "ai", "install", "--skill", "zengy-ecs")
+        assert len(list((subset / ".agents/skills").glob("*/SKILL.md"))) == 1
+        invoke(cli, subset, env, "ai", "update")
+        assert len(list((subset / ".agents/skills").glob("*/SKILL.md"))) == 1
+        invoke(cli, subset, env, "ai", "install", "--skill", "../invalid", failure=True)
         invoke(cli, root, env, "new", "ai_game", "--ai", "-T", "zeng")
         assert (root / "ai_game/AGENTS.md").is_file()
         invoke(cli, game, env, "info", expected="Project: game (headless)")
