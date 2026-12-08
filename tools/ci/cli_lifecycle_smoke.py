@@ -126,7 +126,25 @@ def main():
         invoke(cli, native, env, "test")
         invoke(cli, game, env, "add", "../native-weather")
         invoke(cli, game, env, "run", "--ticks", "1", expected="Native package started: native-weather")
+        # Exercise the real exported runtime, including the selected native library.
+        (game / "assets").mkdir()
+        (game / "assets/demo.txt").write_text("export asset")
+        invoke(cli, game, env, "export")
+        dist = game / "dist"
+        runtime = dist / ("zengy-runtime.exe" if os.name == "nt" else "zengy-runtime")
+        assert (dist / "assets/demo.txt").read_text() == "export asset"
+        assert not (dist / "build.zig.zon").exists()
+        assert not (dist / "AGENTS.md").exists()
+        assert not (dist / ".zengy/cache").exists()
+        result = subprocess.run([str(runtime), "--ticks", "1"], cwd=dist, env=env,
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        print(result.stdout, flush=True)
+        assert result.returncode == 0 and "Native package started: native-weather" in result.stdout
+        invoke(cli, game, env, "export", failure=True, expected="ExportDestinationExists")
+        invoke(cli, game, env, "export", "--output", "../escape", failure=True)
         invoke(cli, game, env, "remove", "native-weather")
+        invoke(cli, package, env, "package", "pack", failure=True, expected="PublishLocalZigDependency")
+        invoke(cli, package, env, "package", "publish", failure=True, expected="PublishExplicitModeRequired")
         invoke(cli, root, env, "package", "new", "plain-ui", "--kind", "ui-frontend")
         frontend = root / "plain-ui"
         invoke(cli, frontend, env, "test")
@@ -160,6 +178,27 @@ def main():
         assert (dependent / "zengy.toml").read_bytes() == before
         invoke(cli, dependent, env, "remove", "shared-author")
         assert "[[requires]]" not in (dependent / "zengy.toml").read_text()
+        # A package archive must contain the committed source, not fetched SDK caches.
+        import tarfile
+        release_env = dict(env, ZENGY_SDK_SOURCE="https://github.com/zengyengine/zengy/archive/d39aa951c4cb776d296d672432eaf4ae5215bd55.tar.gz")
+        invoke(cli, root, release_env, "package", "new", "pack-fixture")
+        packed = root / "pack-fixture"
+        subprocess.run(["git", "init"], cwd=packed, check=True)
+        subprocess.run(["git", "add", "."], cwd=packed, check=True)
+        tracked = subprocess.check_output(["git", "ls-files"], cwd=packed, text=True).splitlines()
+        assert not any(p.startswith(("zig-pkg/", ".zig-cache/", "zig-out/", ".zengy/")) for p in tracked), tracked
+        subprocess.run(["git", "-c", "user.name=Zengy CI", "-c", "user.email=ci@example.invalid", "commit", "-m", "Fixture"], cwd=packed, check=True)
+        invoke(cli, packed, env, "package", "pack", expected="Package source archive:")
+        archives = list((packed / ".zengy/package-dist").glob("*/*.tar.gz"))
+        assert len(archives) == 1
+        with tarfile.open(archives[0]) as tar:
+            names = tar.getnames()
+            assert "zengy.toml" in names and "src/root.zig" in names
+            assert not any(n.startswith(("zig-pkg/", ".zig-cache/", "zig-out/", ".zengy/")) for n in names)
+        assert not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=packed).strip()
+        assert not subprocess.check_output(["git", "tag"], cwd=packed).strip()
+        (packed / "src/root.zig").write_text("// dirty")
+        invoke(cli, packed, env, "package", "pack", failure=True, expected="PackageWorkingTreeDirty")
         print("Shared CLI lifecycle smoke passed.")
 
 if __name__ == "__main__":

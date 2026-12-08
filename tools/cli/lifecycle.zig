@@ -31,8 +31,11 @@ fn printHelp() void {
         \\  clean                       Remove project Zig build outputs and local Zig cache
         \\  sdk info|use <source>       Inspect or select a compatible managed game SDK
         \\  run [--headless --ticks N]   Run the game
+        \\  export [--output NAME]      Export a host-platform runtime directory
         \\  package new <name> [--kind static|native|ui-frontend] [--ai]
         \\  ai list|install|update|status  Manage offline AI guidance; install/update accept --skill NAME
+        \\  package pack               Archive clean committed package source
+        \\  package publish --repo OWNER/REPO --dry-run|--confirm
         \\  plugin <action>             Existing plugin author tools
         \\  doctor | packages | list-official | test-scenario | compose
         \\  --version | --help

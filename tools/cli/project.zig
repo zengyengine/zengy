@@ -92,7 +92,7 @@ pub fn scaffoldProject(allocator: std.mem.Allocator, io: std.Io, name: []const u
             else => return err,
         };
     }
-    try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/.gitignore", .{name}), ".zengy/\n.zig-cache/\nzig-out/\n");
+    try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/.gitignore", .{name}), ".zengy/\n.zig-cache/\nzig-pkg/\nzig-out/\ndist/\n");
     const catalog = @import("catalog.zig");
     const initial_lock: catalog.Lock = .{};
     const lock_bytes = try std.json.Stringify.valueAlloc(alloc, initial_lock, .{ .whitespace = .indent_2 });

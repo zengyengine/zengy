@@ -62,6 +62,10 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
         if (try @import("package_dependencies.zig").dispatch(init, args_it, cmd)) return;
     }
     if (try @import("lifecycle.zig").dispatch(init, args_it, cmd)) return;
+    if (std.mem.eql(u8, cmd, "export")) {
+        try @import("game_export.zig").dispatch(init, args_it);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "sdk")) {
         try @import("sdk_management.zig").dispatch(init, args_it);
         return;
