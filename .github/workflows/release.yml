@@ -1,70 +1,32 @@
-name: Release
+name: Release candidate
 on:
   workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish a new release from an existing version tag (false builds a candidate only)
-        type: boolean
-        default: false
-      tag:
-        description: Exact version tag (required for publication)
-        type: string
-        required: false
-      ci_run_id:
-        description: Successful full CI run ID for the exact commit (required for publication)
-        type: string
-        required: false
+  pull_request:
+    branches: [main, 'release/**']
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/publish-release.yml'
+      - 'tools/ci/release_artifacts.py'
 permissions:
   contents: read
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  group: release-candidate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   meta:
-    name: Resolve candidate or authorized tag
+    name: Resolve candidate
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      actions: read
     outputs:
       tag: ${{ steps.set.outputs.tag }}
-      prerelease: ${{ steps.set.outputs.prerelease }}
       commit: ${{ steps.set.outputs.commit }}
-      build: ${{ steps.set.outputs.build }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Test release metadata
-        run: python3 -m unittest tools/ci/test_release_metadata.py
       - id: set
-        name: Validate release request
-        env:
-          RELEASE_EVENT_NAME: ${{ github.event_name }}
-          RELEASE_REF: ${{ github.ref }}
-          RELEASE_REF_NAME: ${{ github.ref_name }}
-          RELEASE_INPUT_TAG: ${{ inputs.tag }}
-          PUBLISH: ${{ inputs.publish }}
-        run: |
-          set -euo pipefail
-          if [ "$PUBLISH" = "true" ]; then
-            python3 tools/ci/resolve_release.py >> "$GITHUB_OUTPUT"
-          else
-            printf 'tag=candidate-%s\nprerelease=true\ncommit=%s\n' "${GITHUB_SHA:0:12}" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          fi
-          echo 'build=true' >> "$GITHUB_OUTPUT"
-      - name: Verify full CI evidence and unused release
-        if: inputs.publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ inputs.ci_run_id }}
-          TARGET: ${{ steps.set.outputs.commit }}
-          TAG: ${{ steps.set.outputs.tag }}
-        run: python3 tools/ci/verify_release_ci.py
+        run: python3 tools/ci/release_artifacts.py metadata >> "$GITHUB_OUTPUT"
 
   build-windows:
-    if: needs.meta.outputs.build == 'true'
     name: Package Windows x64
     needs: meta
     runs-on: ubuntu-24.04
@@ -72,6 +34,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.meta.outputs.commit }}
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
@@ -113,7 +76,6 @@ jobs:
           path: dist/*.zip
 
   build-linux:
-    if: needs.meta.outputs.build == 'true'
     name: Package Linux x64
     needs: meta
     runs-on: ubuntu-24.04
@@ -121,6 +83,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.meta.outputs.commit }}
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
@@ -192,7 +155,6 @@ jobs:
           path: dist/*.tar.gz
 
   build-macos:
-    if: needs.meta.outputs.build == 'true'
     name: Package macOS arm64
     needs: meta
     runs-on: macos-15
@@ -200,6 +162,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.meta.outputs.commit }}
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
@@ -280,6 +243,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.meta.outputs.commit }}
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: '0.17.1'
@@ -298,12 +262,8 @@ jobs:
           $bundle = Get-ChildItem extracted -Directory | Select-Object -First 1
           python tools/ci/distribution_smoke.py $bundle.FullName "${{ needs.meta.outputs.commit }}" --desktop
 
-  publish-release:
-    if: inputs.publish && needs.meta.outputs.build == 'true'
-    permissions:
-      contents: write
-      actions: read
-    name: Publish new GitHub Release
+  seal:
+    name: Seal validated release artifacts
     needs: [meta, build-windows, build-linux, build-macos, smoke-windows]
     runs-on: ubuntu-24.04
     steps:
@@ -314,24 +274,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Recheck approved commit and release state
+      - name: Record exact archive digests
         env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ inputs.ci_run_id }}
           TARGET: ${{ needs.meta.outputs.commit }}
           TAG: ${{ needs.meta.outputs.tag }}
-        run: python3 tools/ci/verify_release_ci.py
-      - name: Publish without replacing an existing release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.meta.outputs.tag }}
-          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          args=()
-          if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${args[@]}" \
-            artifacts/windows-x64-bundle/*.zip \
-            artifacts/linux-x64-bundle/*.tar.gz \
-            artifacts/macos-arm64-bundle/*.tar.gz
+        run: python3 tools/ci/release_artifacts.py seal artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-evidence
+          path: artifacts/release-evidence/manifest.json
+          if-no-files-found: error

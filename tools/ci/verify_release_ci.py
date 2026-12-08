@@ -35,6 +35,9 @@ def verify_run(run, jobs, target):
         raise ValueError("Aggregate Gate is missing or did not pass")
     required = ("Full engine validation /", "CLI validation /", "WGPU validation /",
                 "independence /", "community /", "ecosystem /", "distribution /")
+    if not any(j["name"] == "Full engine validation / Explicit official package integration tests"
+               and j["conclusion"] == "success" for j in jobs):
+        raise ValueError("Official package integration tests missing or unsuccessful")
     for prefix in required:
         selected = [j for j in jobs if j["name"].startswith(prefix)]
         if not selected or any(j["conclusion"] != "success" for j in selected):

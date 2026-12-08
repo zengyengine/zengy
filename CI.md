@@ -63,3 +63,7 @@ The selector writes the chosen mode and matrix into the run summary.
 See [RELEASING.md](RELEASING.md) for publication gates.
 
 The CLI compiles once per matrix job and runs the focused Zig unit tests and selected smoke on that binary. The community workflow keeps its dedicated unit tests and runtime consumers; it no longer repeats the entire engine test aggregate, already covered by full CI. Cross-job artifact fan-out requires timing evidence before adoption.
+
+The explicit official integration aggregate runs once in Full engine validation. SDK independence retains the isolated archive test and its real external consumer fixtures; it no longer recompiles the identical official-integration aggregate.
+
+Release candidate archives are now built and smoke-tested once per platform. The separate manual publisher verifies the exact candidate run and sealed archive bytes without rebuilding. PR candidate builds are not publishable. See RELEASING.md.

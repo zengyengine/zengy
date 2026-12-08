@@ -155,7 +155,7 @@ to an obsolete revision.
 
 ## 6. Current workflow inventory and release automation migration
 
-**Important: the engine has a proposed manual, CI-gated release workflow.**
+**Important: candidate construction and publication are separate workflows.**
 The development workflow removes automatic publication. The remaining registry and official package automation still needs generalization and end-to-end validation.
 
 | Current entry point | Required review before the next release |
@@ -165,9 +165,10 @@ The development workflow removes automatic publication. The remaining registry a
 | [community-package-candidate.yml](.github/workflows/community-package-candidate.yml) | Preserve real consumer and recovery tests; generalize old candidate pins. |
 | [managed-ecosystem-candidate.yml](.github/workflows/managed-ecosystem-candidate.yml) | Refresh official pins and test exact candidate compatibility. |
 | [distribution-candidate.yml](.github/workflows/distribution-candidate.yml) | Currently headless bundle smoke with legacy branch filters; extend/reuse desktop packaging and smoke coverage for every advertised target. |
-| [release.yml](.github/workflows/release.yml) | Manual candidate builds default to no publication; publishing from a version tag requires a successful full main CI run ID for the exact tag commit. Existing releases cannot be replaced. |
+| [release.yml](.github/workflows/release.yml) | Read-only candidate build, smoke on all advertised platforms and SHA-256 seal. |
+| [publish-release.yml](.github/workflows/publish-release.yml) | Manual verification or publication using the sealed candidate artifacts and full main CI. |
 | [resolve_release.py](tools/ci/resolve_release.py) and [verify_release_ci.py](tools/ci/verify_release_ci.py) | Validate SemVer, exact reviewed tag commit, SDK version and complete CI evidence. |
-| [registry candidate workflow](https://github.com/zengyengine/registry/blob/main/.github/workflows/release-candidate.yml) | Currently tied to refac/release-candidate; its preparation script hardcodes SDK 0.3.0. Parameterize version, pins and candidate inputs while preserving old releases. |
+| [registry candidate workflow](https://github.com/zengyengine/registry/blob/main/.github/workflows/release-candidate.yml) | Reviewed version and commit pins; read-only candidate generation and consumer smoke. |
 | Official package workflows | Replace version-specific publish-v0.1.0 workflows with reusable, explicitly authorized publication. |
 
 Target architecture: candidate builds have read-only permissions, no stable
@@ -255,4 +256,16 @@ No release is complete merely because a tag exists or a pull request is merged.
 
 ## Manual engine release workflow
 
-After review and validation of this workflow, dispatch Release with publish=false on the candidate branch to build and smoke desktop artifacts without publication. Publishing requires an existing version tag, publish=true, the matching tag input, and the successful full main CI run ID. Do not dispatch publication without maintainer approval. Candidate and publisher currently rebuild artifacts rather than promoting the same candidate archive. The ecosystem publisher remains separate.
+Once the reusable workflows are reviewed and available on main, run **Release candidate**
+on the final main commit. It builds the three platform archives once, tests extracted
+bundles, and seals their SHA-256 digests and exact run/commit/version in manifest.json.
+Pull-request candidate runs are read-only tests and cannot be promoted.
+
+After the exact main commit has passed full CI, explicitly create the reviewed version
+tag and dispatch **Publish verified release** from that tag with tag, ci_run_id and
+candidate_run_id. First use publish=false to validate tag, full CI, candidate evidence
+and archived bytes without writes. Only after maintainer authorization use publish=true.
+The publisher downloads and verifies the same archives again; it does not rebuild.
+Expired artifacts require a new candidate. Existing releases are never overwritten.
+The registry and official packages still have separate publication gates; no automatic
+cross-repository writes occur.
