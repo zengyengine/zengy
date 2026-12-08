@@ -24,7 +24,7 @@ pub fn release(io: std.Io) void {
 }
 
 pub fn requiresLock(command: []const u8) bool {
-    for ([_][]const u8{ "add", "install", "i", "remove", "update", "compose", "run", "build", "check", "test", "fmt", "info", "tree" }) |candidate| {
+    for ([_][]const u8{ "add", "install", "i", "remove", "update", "compose", "run", "build", "check", "test", "fmt", "info", "tree", "clean" }) |candidate| {
         if (std.mem.eql(u8, command, candidate)) return true;
     }
     return false;
