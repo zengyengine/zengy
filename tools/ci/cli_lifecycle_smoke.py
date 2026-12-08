@@ -78,11 +78,14 @@ def main():
         (incompatible / "build.zig.zon").write_text('.{ .version = "99.0.0" }')
         invoke(cli, game, env, "sdk", "use", str(incompatible), failure=True, expected="InvalidSdkCheckout")
         assert (game / "build.zig.zon").read_bytes() == original_zon
-        # The development checkout is intentionally dirty while this smoke runs.
-        # SDK migration accepts only clean Git sources; the dedicated migration
-        # fixture below the workflow tests successful rebinding with clean clones.
-        invoke(cli, game, env, "sdk", "use", str(sdk), failure=True, expected="SdkCheckoutDirty")
-        assert (game / "build.zig.zon").read_bytes() == original_zon
+        sdk_dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=sdk).strip()
+        if sdk_dirty:
+            # Local development trees are dirty during implementation; successful
+            # rebinding with clean sources is covered by sdk_migration_smoke.py.
+            invoke(cli, game, env, "sdk", "use", str(sdk), failure=True, expected="SdkCheckoutDirty")
+            assert (game / "build.zig.zon").read_bytes() == original_zon
+        else:
+            invoke(cli, game, env, "sdk", "use", str(sdk), expected="SDK source selected and compile-checked")
         assert not (game / ".zengy/transaction.json").exists()
         invoke(cli, game, env, "build", "--unknown", failure=True)
         (game / "src/game.zig").write_text(
