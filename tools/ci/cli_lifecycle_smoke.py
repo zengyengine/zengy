@@ -268,12 +268,13 @@ def main():
         invoke(cli, packed, publish_env, "package", "publish", "--repo", "example/pack-fixture", "--dry-run", failure=True, expected="PublishTagCommitMismatch")
         print("Shared CLI lifecycle smoke passed.")
         # Zig package archives may mark fetched files read-only on Windows.
-        for directory, dirs, files in os.walk(root):
-            for name in [*dirs, *files]:
-                try:
-                    (Path(directory) / name).chmod(0o666)
-                except FileNotFoundError:
-                    pass
+        if os.name == "nt":
+            for directory, dirs, files in os.walk(root):
+                for name in [*dirs, *files]:
+                    try:
+                        (Path(directory) / name).chmod(0o666)
+                    except FileNotFoundError:
+                        pass
 
 if __name__ == "__main__":
     main()
