@@ -76,18 +76,22 @@ jobs:
     if: needs.plan.outputs.gpu == 'true'
     uses: ./.github/workflows/wgpu-foundation.yml
   independence:
+    name: independence
     needs: plan
     if: needs.plan.outputs.ecosystem == 'true'
     uses: ./.github/workflows/sdk-independence.yml
   community:
+    name: community
     needs: plan
     if: needs.plan.outputs.ecosystem == 'true'
     uses: ./.github/workflows/community-package-candidate.yml
   ecosystem:
+    name: ecosystem
     needs: plan
     if: needs.plan.outputs.ecosystem == 'true'
     uses: ./.github/workflows/managed-ecosystem-candidate.yml
   distribution:
+    name: distribution
     needs: plan
     if: needs.plan.outputs.distribution == 'true'
     uses: ./.github/workflows/distribution-candidate.yml

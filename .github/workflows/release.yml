@@ -1,33 +1,31 @@
 name: Release
-
 on:
-  push:
-    branches: [refac/local-package-sources]
-    tags:
-      - "v*"
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
+      publish:
+        description: Publish a new release from an existing version tag (false builds a candidate only)
+        type: boolean
+        default: false
       tag:
-        description: "Release tag (e.g. v0.1.0)"
-        required: true
-        default: "v0.3.0"
-
+        description: Exact version tag (required for publication)
+        type: string
+        required: false
+      ci_run_id:
+        description: Successful full CI run ID for the exact commit (required for publication)
+        type: string
+        required: false
 permissions:
   contents: read
-
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/refac/local-package-sources' }}
-
+  cancel-in-progress: false
 jobs:
   meta:
-    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository)
-    name: Resolve Release Tag
+    name: Resolve candidate or authorized tag
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       tag: ${{ steps.set.outputs.tag }}
       prerelease: ${{ steps.set.outputs.prerelease }}
@@ -36,32 +34,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
           fetch-depth: 0
+          persist-credentials: false
       - name: Test release metadata
         run: python3 -m unittest tools/ci/test_release_metadata.py
       - id: set
-        name: Validate tag and resolve commit
+        name: Validate release request
         env:
           RELEASE_EVENT_NAME: ${{ github.event_name }}
           RELEASE_REF: ${{ github.ref }}
           RELEASE_REF_NAME: ${{ github.ref_name }}
-          RELEASE_INPUT_TAG: ${{ github.event.inputs.tag }}
-          CI_HEAD: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_INPUT_TAG: ${{ inputs.tag }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
-          if [ "$RELEASE_EVENT_NAME" = "workflow_run" ]; then
-            # Only the exact successful main CI revision may be published.
-            test "$(git rev-parse HEAD)" = "$CI_HEAD"
-            test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$CI_HEAD"
-            python3 tools/ci/release_request.py >> "$GITHUB_OUTPUT"
-          elif [ "$RELEASE_REF" = "refs/heads/refac/local-package-sources" ] && [ "$RELEASE_EVENT_NAME" = "push" ]; then
-            printf 'tag=candidate-%s\nprerelease=true\ncommit=%s\n' "${GITHUB_SHA:0:12}" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          else
+          set -euo pipefail
+          if [ "$PUBLISH" = "true" ]; then
             python3 tools/ci/resolve_release.py >> "$GITHUB_OUTPUT"
+          else
+            printf 'tag=candidate-%s\nprerelease=true\ncommit=%s\n' "${GITHUB_SHA:0:12}" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           fi
-          if [ "$RELEASE_EVENT_NAME" != "workflow_run" ]; then
-            echo 'build=true' >> "$GITHUB_OUTPUT"
-          fi
+          echo 'build=true' >> "$GITHUB_OUTPUT"
+      - name: Verify full CI evidence and unused release
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.ci_run_id }}
+          TARGET: ${{ steps.set.outputs.commit }}
+          TAG: ${{ steps.set.outputs.tag }}
+        run: python3 tools/ci/verify_release_ci.py
 
   build-windows:
     if: needs.meta.outputs.build == 'true'
@@ -284,38 +284,39 @@ jobs:
           python tools/ci/distribution_smoke.py $bundle.FullName "${{ needs.meta.outputs.commit }}" --desktop
 
   publish-release:
-    if: needs.meta.outputs.build == 'true' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run')
+    if: inputs.publish && needs.meta.outputs.build == 'true'
     permissions:
       contents: write
-    name: Publish GitHub Release
-    needs: [ meta, build-windows, build-linux, build-macos, smoke-windows ]
+      actions: read
+    name: Publish new GitHub Release
+    needs: [meta, build-windows, build-linux, build-macos, smoke-windows]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.commit }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Verify automatic release still targets main
-        if: github.event_name == 'workflow_run'
+      - name: Recheck approved commit and release state
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.ci_run_id }}
           TARGET: ${{ needs.meta.outputs.commit }}
-          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: python3 tools/ci/verify_release_ci.py
+      - name: Publish without replacing an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        shell: bash
         run: |
           set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$TARGET"
-          refs="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')"
-          if printf '%s\n' "$refs" | grep -Fxq "refs/tags/$RELEASE_TAG"; then
-            echo "Refusing to overwrite an existing release tag"; exit 1
-          fi
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.meta.outputs.tag }}
-          target_commitish: ${{ needs.meta.outputs.commit }}
-          fail_on_unmatched_files: true
-          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
-          generate_release_notes: true
-          files: |
-            artifacts/windows-x64-bundle/*.zip
-            artifacts/linux-x64-bundle/*.tar.gz
+          args=()
+          if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${args[@]}" \
+            artifacts/windows-x64-bundle/*.zip \
+            artifacts/linux-x64-bundle/*.tar.gz \
             artifacts/macos-arm64-bundle/*.tar.gz

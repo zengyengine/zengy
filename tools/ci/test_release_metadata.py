@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from resolve_release import is_prerelease, resolve_release
+from verify_release_ci import verify_run
 
 
 class ReleaseMetadataTests(unittest.TestCase):
@@ -63,6 +64,28 @@ class ReleaseMetadataTests(unittest.TestCase):
     def test_rejects_non_tag_push_ref(self):
         with self.assertRaisesRegex(ValueError, "must run from a tag ref"):
             resolve_release("push", "refs/heads/main", "main", "", "abc123", "abc123")
+
+
+    def test_rejects_non_semver_tag(self):
+        with self.assertRaisesRegex(ValueError, "valid SemVer"):
+            resolve_release("push", "refs/tags/vnext", "vnext", "", "abc123", "abc123")
+
+    def test_full_release_evidence(self):
+        sha = "a" * 40
+        run = dict(path=".github/workflows/ci.yml", head_sha=sha, head_branch="main",
+                   event="push", status="completed", conclusion="success")
+        names = ["Gate", "Full engine validation / unit", "CLI validation / lifecycle",
+                 "WGPU validation / native", "independence / standalone",
+                 "community / validate", "ecosystem / smoke", "distribution / smoke"]
+        jobs = [dict(name=name, conclusion="success") for name in names]
+        verify_run(run, jobs, sha)
+        with self.assertRaises(ValueError):
+            verify_run(run, jobs[:1], sha)
+        with self.assertRaises(ValueError):
+            verify_run(run, jobs, "b" * 40)
+        jobs[-1]["conclusion"] = "skipped"
+        with self.assertRaises(ValueError):
+            verify_run(run, jobs, sha)
 
 
 if __name__ == "__main__":

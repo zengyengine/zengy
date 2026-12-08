@@ -155,10 +155,8 @@ to an obsolete revision.
 
 ## 6. Current workflow inventory and release automation migration
 
-**Important: the reusable 0.4 publisher is not implemented by this document.**
-The published 0.3 workflow contains one-time release machinery. Before the
-next stable release, migrate it through a reviewed infrastructure PR and test
-the new gates without publication.
+**Important: the engine has a proposed manual, CI-gated release workflow.**
+The development workflow removes automatic publication. The remaining registry and official package automation still needs generalization and end-to-end validation.
 
 | Current entry point | Required review before the next release |
 | --- | --- |
@@ -167,8 +165,8 @@ the new gates without publication.
 | [community-package-candidate.yml](.github/workflows/community-package-candidate.yml) | Preserve real consumer and recovery tests; generalize old candidate pins. |
 | [managed-ecosystem-candidate.yml](.github/workflows/managed-ecosystem-candidate.yml) | Refresh official pins and test exact candidate compatibility. |
 | [distribution-candidate.yml](.github/workflows/distribution-candidate.yml) | Currently headless bundle smoke with legacy branch filters; extend/reuse desktop packaging and smoke coverage for every advertised target. |
-| [release.yml](.github/workflows/release.yml) | Currently accepts v* tags and manual tag dispatch, plus a legacy branch candidate path and one-time successful-main-CI release request. Remove the legacy automatic publication path and require explicit authorization and exact approved evidence. |
-| [resolve_release.py](tools/ci/resolve_release.py) and [release_request.py](tools/ci/release_request.py) | Review version/ref validation and remove or replace the one-time 0.3 request mechanism. |
+| [release.yml](.github/workflows/release.yml) | Manual candidate builds default to no publication; publishing from a version tag requires a successful full main CI run ID for the exact tag commit. Existing releases cannot be replaced. |
+| [resolve_release.py](tools/ci/resolve_release.py) and [verify_release_ci.py](tools/ci/verify_release_ci.py) | Validate SemVer, exact reviewed tag commit, SDK version and complete CI evidence. |
 | [registry candidate workflow](https://github.com/zengyengine/registry/blob/main/.github/workflows/release-candidate.yml) | Currently tied to refac/release-candidate; its preparation script hardcodes SDK 0.3.0. Parameterize version, pins and candidate inputs while preserving old releases. |
 | Official package workflows | Replace version-specific publish-v0.1.0 workflows with reusable, explicitly authorized publication. |
 
@@ -254,3 +252,7 @@ as an existing machine-readable contract.
 - [ ] Remaining limitations and maintenance/rollback procedure documented.
 
 No release is complete merely because a tag exists or a pull request is merged.
+
+## Manual engine release workflow
+
+After review and validation of this workflow, dispatch Release with publish=false on the candidate branch to build and smoke desktop artifacts without publication. Publishing requires an existing version tag, publish=true, the matching tag input, and the successful full main CI run ID. Do not dispatch publication without maintainer approval. Candidate and publisher currently rebuild artifacts rather than promoting the same candidate archive. The ecosystem publisher remains separate.
