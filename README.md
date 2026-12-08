@@ -17,7 +17,7 @@ The default `zeng` template is headless; `edge` is desktop. Both start without o
 
 ## Managed projects
 
-Once the corresponding releases are available in the public registry:
+With a compatible published SDK and registry releases:
 
 ```sh
 zengy add navigation
@@ -71,6 +71,7 @@ zig build test -Dofficial-integrations=true -Doptimize=ReleaseSafe --summary all
 ```
 
 - [Contributing](CONTRIBUTING.md)
+- [Release process for maintainers](RELEASING.md)
 - [Learn Zengy](https://github.com/zengyengine/website/blob/main/content/docs/learn/README.md)
 - [CLI reference](https://github.com/zengyengine/website/blob/main/content/docs/cli/README.md)
 - [Packages](https://github.com/zengyengine/website/blob/main/content/docs/packages/README.md)
