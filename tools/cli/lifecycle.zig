@@ -22,7 +22,7 @@ fn printHelp() void {
         \\Zengy project CLI
         \\  new <name> [-T zeng|edge] [--ai]    Create a managed game
         \\  add <source> | remove <name> | update <name> [owner/repo@ref] | install
-        \\                              Manage game dependencies
+        \\                              Manage game and managed static/UI package dependencies
         \\  build [--release]           Build a game or package
         \\  check [--release]           Compile a managed game without installing
         \\  test [--release]            Run game or package Zig tests

@@ -8,6 +8,7 @@ const catalog = @import("catalog.zig");
 const Kind = enum { static, native, @"ui-frontend" };
 const static_build =
     \\const std = @import("std");
+    \\const dependencies = @import("src/zengy_dependencies.zig");
     \\
     \\pub fn build(b: *std.Build) void {
     \\    if (b.option(bool, "source-only", "Use the consumer SDK") orelse false) return;
@@ -17,6 +18,9 @@ const static_build =
     \\    const module = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
     \\    module.addImport("zengy", sdk.module("zengy"));
     \\    module.addImport("engine", sdk.module("engine"));
+    \\    var selected = dependencies.select(b, sdk, target, optimize);
+    \\    defer selected.deinit(b.allocator);
+    \\    dependencies.wire(module, &selected);
     \\    const tests = b.addTest(.{ .root_module = module });
     \\    b.getInstallStep().dependOn(&tests.step);
     \\    b.step("check", "Compile package tests").dependOn(&tests.step);
@@ -24,10 +28,10 @@ const static_build =
     \\}
     \\
     \\pub fn createZengyModule(b: *std.Build, package: *std.Build.Dependency, sdk: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, selected: *const std.StringHashMapUnmanaged(*std.Build.Module)) *std.Build.Module {
-    \\    _ = selected;
     \\    const module = b.createModule(.{ .root_source_file = package.path("src/root.zig"), .target = target, .optimize = optimize });
     \\    module.addImport("zengy", sdk.module("zengy"));
     \\    module.addImport("engine", sdk.module("engine"));
+    \\    dependencies.wire(module, selected);
     \\    return module;
     \\}
     \\
@@ -170,6 +174,10 @@ fn scaffold(allocator: std.mem.Allocator, io: std.Io, name: []const u8, kind: Ki
         try write(a, io, name, "src/plugin.c", source);
         try write(a, io, name, "src/plugin_test.c", native_test);
         try write(a, io, name, "build.zig", native_build);
+    }
+    if (kind != .native) {
+        try write(a, io, name, "src/zengy_dependencies.zig", try @import("package_dependencies.zig").render(a, .{}));
+        try write(a, io, name, "zengy.lock.json", try std.json.Stringify.valueAlloc(a, @as(catalog.Lock, .{}), .{ .whitespace = .indent_2 }));
     }
     if (std.mem.startsWith(u8, sdk_source, "https://")) {
         try process.runArgvIn(a, io, &.{ "zig", "fetch", "--save-exact=zengy", sdk_source }, name);

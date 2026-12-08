@@ -97,6 +97,24 @@ def main():
         invoke(cli, game, env, "remove", "plain-ui")
         invoke(cli, game, env, "update", "missing", "example/frontend@v0.2.0",
                failure=True, expected="PackageNotInstalled")
+        invoke(cli, root, env, "package", "new", "shared-author")
+        invoke(cli, root, env, "package", "new", "dependent-author")
+        dependent = root / "dependent-author"
+        invoke(cli, dependent, env, "add", "../shared-author")
+        invoke(cli, dependent, env, "tree", expected="shared-author@0.1.0 [direct]")
+        assert 'source = "../shared-author"' in (dependent / "zengy.toml").read_text()
+        with (dependent / "src/root.zig").open("a") as stream:
+            stream.write('\ntest "declared author dependency" { try std.testing.expectEqualStrings("shared-author", @import("pkg_shared_author").module().descriptor.id); }\n')
+        invoke(cli, dependent, env, "install")
+        invoke(cli, dependent, env, "test")
+        invoke(cli, game, env, "add", "../dependent-author")
+        invoke(cli, game, env, "run", "--ticks", "1", expected="Package registered: shared-author")
+        invoke(cli, game, env, "remove", "dependent-author")
+        before = (dependent / "zengy.toml").read_bytes()
+        invoke(cli, dependent, env, "add", "../dependent-author", failure=True)
+        assert (dependent / "zengy.toml").read_bytes() == before
+        invoke(cli, dependent, env, "remove", "shared-author")
+        assert "[[requires]]" not in (dependent / "zengy.toml").read_text()
         print("Shared CLI lifecycle smoke passed.")
 
 if __name__ == "__main__":

@@ -38,7 +38,9 @@ pub fn main(init: std.process.Init) !void {
     _ = args_it.next(); // skip executable name
     const cmd = args_it.next() orelse "doctor";
     const operation = @import("project_operation.zig");
-    const locked = operation.requiresLock(cmd) and (try project.managedProfile(allocator, init.io)) != null;
+    const is_managed = (try project.managedProfile(allocator, init.io)) != null;
+    const author = !is_managed and @import("package_dependencies.zig").isManaged(init.io);
+    const locked = operation.requiresLock(cmd) and (is_managed or author);
     if (locked) try operation.acquire(init.io);
     defer if (locked) operation.release(init.io);
     if (locked) try operation.recover(allocator, init.io);
@@ -55,6 +57,9 @@ pub fn main(init: std.process.Init) !void {
 
 fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     const allocator = init.gpa;
+    if (@import("package_dependencies.zig").isManaged(init.io) and (try project.managedProfile(allocator, init.io)) == null) {
+        if (try @import("package_dependencies.zig").dispatch(init, args_it, cmd)) return;
+    }
     if (try @import("lifecycle.zig").dispatch(init, args_it, cmd)) return;
     if (std.mem.eql(u8, cmd, "ai")) {
         try @import("ai_toolkit.zig").dispatch(init, args_it);

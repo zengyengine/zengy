@@ -287,6 +287,42 @@ const ManagedPlanner = struct {
     }
 };
 
+pub const AuthorPlan = struct {
+    lock: @import("catalog.zig").Lock,
+    root: OfficialPackageInfo,
+    selected: []const OfficialPackageInfo,
+};
+
+/// Resolve with the same planner used by managed games, but do not mutate the
+/// author's manifest, aliases or lock. Source acquisition may populate caches.
+pub fn planAuthorDependency(a: std.mem.Allocator, io: std.Io, before: @import("catalog.zig").Lock, spec: []const u8) !AuthorPlan {
+    const catalog = @import("catalog.zig");
+    var planner: ManagedPlanner = .{ .a = a, .io = io, .lock = before };
+    const local = std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../") or std.fs.path.isAbsolute(spec);
+    const git = !local and (std.mem.indexOfScalar(u8, spec, '/') != null or std.mem.startsWith(u8, spec, "https://"));
+    const root: OfficialPackageInfo = if (local or git)
+        try planner.visit(spec, local, 0, null)
+    else blk: {
+        const name = if (std.mem.indexOfScalar(u8, spec, '@')) |at| spec[0..at] else spec;
+        const plan = try catalog.fetchPlan(a, io, spec, before);
+        var selected: ?OfficialPackageInfo = null;
+        for (plan) |package| {
+            try verifyPackageArchive(a, io, package);
+            try planner.record(package, try integrationManifest(a, io, package));
+            if (std.mem.eql(u8, package.name, name)) selected = package;
+        }
+        break :blk selected orelse return error.PackageNotPublished;
+    };
+    return .{ .lock = try catalog.markDirect(a, planner.lock, root.name), .root = root, .selected = planner.selected.items };
+}
+
+pub fn installAuthorAliases(a: std.mem.Allocator, io: std.Io, before: @import("catalog.zig").Lock, plan: []const OfficialPackageInfo) !void {
+    for (plan) |package| if (package.kind == .native_plugin) return error.AuthorNativeDependencyUnsupported;
+    const zon = try snapshotZon(a, io) orelse return error.ZigProjectRequired;
+    try checkManagedAliases(a, zon, before, plan);
+    try installPlan(a, io, plan);
+}
+
 fn installManagedSource(allocator: std.mem.Allocator, io: std.Io, spec: []const u8, local: bool) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
