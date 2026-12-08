@@ -27,6 +27,23 @@ def main():
         invoke(cli, root, env, "build", failure=True)
         invoke(cli, root, env, "new", "lifecycle_game", "-T", "zeng")
         game = root / "lifecycle_game"
+        assert not (game / "AGENTS.md").exists()
+        invoke(cli, game, env, "ai", "install")
+        assert (game / "AGENTS.md").is_file()
+        skill = game / ".agents/skills/zengy-physics-core/SKILL.md"
+        assert "github.com/zengyengine/zengy/blob/main/src/physics/physics.zig" in skill.read_text()
+        assert len(list((game / ".agents/skills").glob("*/SKILL.md"))) == 17
+        invoke(cli, game, env, "ai", "install")
+        invoke(cli, game, env, "ai", "status", expected="zengy-physics-core: current")
+        skill.write_text("Custom skill instructions")
+        (game / "AGENTS.md").write_text("My existing project instructions")
+        invoke(cli, game, env, "ai", "install")
+        assert skill.read_text() == "Custom skill instructions"
+        assert (game / "AGENTS.md").read_text() == "My existing project instructions"
+        assert (game / "AGENTS.zengy.md").is_file()
+        invoke(cli, game, env, "ai", "status", expected="zengy-physics-core: modified")
+        invoke(cli, root, env, "new", "ai_game", "--ai", "-T", "zeng")
+        assert (root / "ai_game/AGENTS.md").is_file()
         invoke(cli, game, env, "info", expected="Project: game (headless)")
         invoke(cli, game, env, "tree", expected="Packages: 0")
         invoke(cli, game, env, "build", "--unknown", failure=True)
@@ -49,8 +66,9 @@ def main():
         (game / ".zengy/operation.lock").write_text("fixture")
         invoke(cli, game, env, "build", failure=True, expected="ProjectOperationBusy")
         (game / ".zengy/operation.lock").unlink()
-        invoke(cli, root, env, "package", "new", "weather")
+        invoke(cli, root, env, "package", "new", "weather", "--ai")
         package = root / "weather"
+        assert (package / "AGENTS.md").is_file()
         invoke(cli, package, env, "check")
         invoke(cli, package, env, "test")
         invoke(cli, package, env, "build", "--release")

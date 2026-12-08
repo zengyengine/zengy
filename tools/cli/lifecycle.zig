@@ -20,7 +20,7 @@ fn equals(left: []const u8, right: []const u8) bool {
 fn printHelp() void {
     std.debug.print(
         \\Zengy project CLI
-        \\  new <name> [-T zeng|edge]    Create a managed game
+        \\  new <name> [-T zeng|edge] [--ai]    Create a managed game
         \\  add <source> | remove <name> | update <name> | install
         \\                              Manage game dependencies
         \\  build [--release]           Build a game or package
@@ -29,7 +29,8 @@ fn printHelp() void {
         \\  fmt [--check]               Format project src/ and build.zig
         \\  info | tree                 Inspect the project and managed game pins
         \\  run [--headless --ticks N]   Run the game
-        \\  package new <name> [--kind static|native]
+        \\  package new <name> [--kind static|native] [--ai]
+        \\  ai list|install|status      Manage offline AI guidance
         \\  plugin <action>             Existing plugin author tools
         \\  doctor | packages | list-official | test-scenario | compose
         \\  --version | --help
