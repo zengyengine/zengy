@@ -105,6 +105,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }.add;
 
     addModuleTest(b, cli_tests_step, "tools/cli/project_operation.zig", target, optimize, false, &.{}, null);
+    addModuleTest(b, cli_tests_step, "tools/cli/game_export.zig", target, optimize, false, &.{.{ .name = "toml_format", .mod = mods.toml_format_mod }}, null);
 
     const pkg_manifest_tests = b.addTest(.{
         .root_module = b.createModule(.{

@@ -6,6 +6,11 @@ const catalog = @import("catalog.zig");
 const process = @import("process.zig");
 const toml = @import("toml_format").TomlService;
 
+const engine_license = @embedFile("embedded_licenses/LICENSE-Zengy.txt");
+const sdl3_license = @embedFile("embedded_licenses/LICENSE-SDL3.txt");
+const wgpu_mit_license = @embedFile("embedded_licenses/LICENSE-wgpu-native-MIT.txt");
+const wgpu_apache_license = @embedFile("embedded_licenses/LICENSE-wgpu-native-APACHE.txt");
+
 fn safePath(path: []const u8) bool {
     if (path.len == 0 or path.len > 4096 or std.fs.path.isAbsolute(path)) return false;
     for (path) |c| if (c < 32 or c == 127 or c == '\\' or c == ':' or c == '"') return false;
@@ -25,6 +30,17 @@ fn safeOutput(name: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(name, reserved)) return false;
     }
     return true;
+}
+
+test "export paths reject traversal and reserved project content" {
+    try std.testing.expect(safeOutput("release-build"));
+    try std.testing.expect(!safeOutput("../outside"));
+    try std.testing.expect(!safeOutput("assets"));
+    try std.testing.expect(!safeOutput(".hidden"));
+    try std.testing.expect(safePath("assets/sprites/player.png"));
+    try std.testing.expect(!safePath("../outside.txt"));
+    try std.testing.expect(!safePath("assets/.secret"));
+    try std.testing.expect(!safePath("assets/drive:name"));
 }
 
 /// Verify each component independently before copying. Do not follow links
@@ -91,6 +107,66 @@ fn copyNative(a: std.mem.Allocator, io: std.Io, dest: std.Io.Dir, entry: catalog
     try copyFile(io, cwd, path, dest, path);
 }
 
+fn writeBytes(io: std.Io, dest: std.Io.Dir, path: []const u8, bytes: []const u8) !void {
+    const file = try dest.createFile(io, path, .{ .exclusive = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, bytes);
+}
+
+fn copyDesktopLibraries(a: std.mem.Allocator, io: std.Io, dest: std.Io.Dir) !void {
+    const names = switch (builtin.os.tag) {
+        .windows => [_][]const u8{ "SDL3.dll", "wgpu_native.dll" },
+        .linux => [_][]const u8{ "libSDL3.so.0", "libwgpu_native.so" },
+        .macos => [_][]const u8{ "libSDL3.0.dylib", "libwgpu_native.dylib" },
+        else => return error.UnsupportedDesktopPlatform,
+    };
+    for (names) |name| {
+        try copyFile(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "zig-out/bin/{s}", .{name}), dest, name);
+    }
+}
+
+fn inspectMacDependency(a: std.mem.Allocator, io: std.Io, binary: []const u8, needle: []const u8, replacement: []const u8) !void {
+    const result = try std.process.run(a, io, .{ .argv = &.{ "otool", "-L", binary } });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code != 0) return error.ExportDependencyInspectionFailed,
+        else => return error.ExportDependencyInspectionFailed,
+    }
+    var found = false;
+    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    while (lines.next()) |line| {
+        const end = std.mem.indexOf(u8, line, " (compatibility version") orelse continue;
+        const dependency = std.mem.trim(u8, line[0..end], " \t\r\n");
+        if (std.mem.indexOf(u8, dependency, needle) == null) continue;
+        try process.runArgv(a, io, &.{ "install_name_tool", "-change", dependency, replacement, binary });
+        found = true;
+    }
+    if (!found) return error.ExportRuntimeDependencyMissing;
+}
+
+fn relocateMacRuntime(a: std.mem.Allocator, io: std.Io, output: []const u8) !void {
+    const runtime = try std.fmt.allocPrint(a, "{s}/zengy-runtime", .{output});
+    const sdl = try std.fmt.allocPrint(a, "{s}/libSDL3.0.dylib", .{output});
+    const wgpu = try std.fmt.allocPrint(a, "{s}/libwgpu_native.dylib", .{output});
+    try inspectMacDependency(a, io, runtime, "libSDL3", "@executable_path/libSDL3.0.dylib");
+    try inspectMacDependency(a, io, runtime, "libwgpu_native", "@executable_path/libwgpu_native.dylib");
+    try process.runArgv(a, io, &.{ "install_name_tool", "-id", "@rpath/libSDL3.0.dylib", sdl });
+    try process.runArgv(a, io, &.{ "install_name_tool", "-id", "@rpath/libwgpu_native.dylib", wgpu });
+    try process.runArgv(a, io, &.{ "codesign", "--force", "--sign", "-", sdl });
+    try process.runArgv(a, io, &.{ "codesign", "--force", "--sign", "-", wgpu });
+    try process.runArgv(a, io, &.{ "codesign", "--force", "--sign", "-", runtime });
+}
+
+fn writeLicenses(io: std.Io, dest: std.Io.Dir, desktop: bool) !void {
+    try writeBytes(io, dest, "LICENSE-Zengy.txt", engine_license);
+    if (desktop) {
+        try writeBytes(io, dest, "LICENSE-SDL3.txt", sdl3_license);
+        try writeBytes(io, dest, "LICENSE-wgpu-native-MIT.txt", wgpu_mit_license);
+        try writeBytes(io, dest, "LICENSE-wgpu-native-APACHE.txt", wgpu_apache_license);
+    }
+}
+
 pub fn dispatch(init: std.process.Init, args: anytype) !void {
     const a = init.gpa;
     const io = init.io;
@@ -118,9 +194,7 @@ pub fn dispatch(init: std.process.Init, args: anytype) !void {
         try verifyFile(io, cwd, path);
     }
     if (std.mem.eql(u8, profile, "headless") and !std.mem.eql(u8, manifest.mode, "headless")) return error.ExportProfileMismatch;
-    // Desktop distribution must prove relocatable loaders on each target before
-    // being advertised. Headless exports can include managed native plugins.
-    if (!std.mem.eql(u8, profile, "headless")) return error.DesktopExportNotYetSupported;
+    const desktop = std.mem.eql(u8, profile, "desktop");
     const lock = try catalog.readLock(alloc, io);
     try project.buildManaged(a, io, profile, "runtime", "-Doptimize=ReleaseSafe", init.environ_map.get("ZENGY_WGPU_ROOT"), init.environ_map.get("ZENGY_SDL3_ROOT"));
     try cwd.createDir(io, output, .default_dir);
@@ -130,6 +204,7 @@ pub fn dispatch(init: std.process.Init, args: anytype) !void {
     const binary = if (builtin.os.tag == .windows) "zengy-runtime.exe" else "zengy-runtime";
     const binary_path = try std.fmt.allocPrint(alloc, "zig-out/bin/{s}", .{binary});
     try copyFile(io, cwd, binary_path, dest, binary);
+    if (desktop) try copyDesktopLibraries(alloc, io, dest);
     try copyFile(io, cwd, "game.toml", dest, "game.toml");
     for ([_][]const u8{ "assets", "scripts", "ui", "licenses" }) |root| try copyContent(alloc, io, dest, root);
     for ([_][]const u8{ manifest.entry_script, manifest.ui }) |path| {
@@ -138,11 +213,17 @@ pub fn dispatch(init: std.process.Init, args: anytype) !void {
     for (lock.packages) |entry| {
         if (entry.kind == .native_plugin) try copyNative(alloc, io, dest, entry);
     }
+    try writeLicenses(io, dest, desktop);
+    if (builtin.os.tag == .macos and desktop) try relocateMacRuntime(alloc, io, output);
     const readme = try dest.createFile(io, "RUN.txt", .{ .exclusive = true });
     defer readme.close(io);
-    try readme.writeStreamingAll(io, if (builtin.os.tag == .windows)
+    const run_instructions = if (desktop) (if (builtin.os.tag == .windows)
+        "Launch zengy-runtime.exe. Zig and the Zengy CLI are not required.\n"
+    else
+        "Launch ./zengy-runtime. Zig and the Zengy CLI are not required.\n") else if (builtin.os.tag == .windows)
         "Open a terminal in this folder and run zengy-runtime.exe --ticks 60. Zig and the Zengy CLI are not required.\n"
     else
-        "Open a terminal in this folder and run ./zengy-runtime --ticks 60. Zig and the Zengy CLI are not required.\n");
-    std.debug.print("Exported host-platform headless game to {s}/. Run from that directory.\n", .{output});
+        "Open a terminal in this folder and run ./zengy-runtime --ticks 60. Zig and the Zengy CLI are not required.\n";
+    try readme.writeStreamingAll(io, run_instructions);
+    std.debug.print("Exported host-platform {s} game to {s}/. Run from that directory.\n", .{ if (desktop) "desktop" else "headless", output });
 }

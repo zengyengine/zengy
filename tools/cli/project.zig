@@ -115,6 +115,14 @@ fn copyDesktopLibrary(allocator: std.mem.Allocator, io: std.Io, root: []const u8
     try source.copyFile(name, output, name, io, .{});
 }
 
+fn copySiblingLibrary(allocator: std.mem.Allocator, io: std.Io, executable_dir: []const u8, name: []const u8) !void {
+    const source = try std.fs.path.join(allocator, &.{ executable_dir, name });
+    defer allocator.free(source);
+    var output = try std.Io.Dir.cwd().openDir(io, "zig-out/bin", .{});
+    defer output.close(io);
+    try std.Io.Dir.cwd().copyFile(source, output, name, io, .{});
+}
+
 /// Use development libraries from the distributed CLI bundle by default.
 /// Source checkouts may explicitly select their own compatible SDK roots.
 fn buildDesktop(allocator: std.mem.Allocator, io: std.Io, executable_dir: ?[]const u8, wgpu_override: ?[]const u8, sdl_override: ?[]const u8, step: []const u8, optimize: []const u8) !void {
@@ -157,7 +165,13 @@ fn buildDesktop(allocator: std.mem.Allocator, io: std.Io, executable_dir: ?[]con
             .linux => "libSDL3.so.0",
             else => unreachable,
         };
-        try copyDesktopLibrary(a, io, root, sdl_name);
+        if (builtin.os.tag == .windows) {
+            if (executable_dir) |dir| {
+                if (process.fileExists(a, io, dir, sdl_name)) {
+                    try copySiblingLibrary(a, io, dir, sdl_name);
+                } else try copyDesktopLibrary(a, io, root, sdl_name);
+            } else try copyDesktopLibrary(a, io, root, sdl_name);
+        } else try copyDesktopLibrary(a, io, root, sdl_name);
     }
 }
 
