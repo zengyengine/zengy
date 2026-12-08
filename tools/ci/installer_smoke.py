@@ -154,7 +154,8 @@ def main():
                     run_checked([shell, "-ExecutionPolicy", "Bypass", "-NoProfile", "-File", str(powershell_script)], env)
                     current = install_root / "Programs/Zengy/current"
                     assert (current / "zengy.exe").is_file()
-                    assert str(current).casefold() in user_path_file.read_text().casefold()
+                    recorded_user_path = user_path_file.read_text()
+                    assert str(current).casefold() in recorded_user_path.casefold(), (str(current), recorded_user_path)
                     fixture.bad_hash = True
                     prepare("windows-x64-bundle")
                     run_checked([shell, "-ExecutionPolicy", "Bypass", "-NoProfile", "-File", str(powershell_script), "-Action", "update"], env, expected=1)
@@ -210,7 +211,8 @@ def main():
                     run_checked([shell, str(source)], env)
                     current = home / ".local/share/zengy/current"
                     assert (current / "zengy").exists()
-                    assert str(current) in (home / ".profile").read_text()
+                    profile = (home / ".profile").read_text()
+                    assert '"$HOME/.local/share/zengy/current:$PATH"' in profile, profile
                     fixture.bad_hash = True
                     prepare(platform)
                     run_checked([shell, str(source), "update"], env, expected=1)
