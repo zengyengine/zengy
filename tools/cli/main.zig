@@ -75,10 +75,7 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "new")) {
-        const proj_name = args_it.next() orelse {
-            std.debug.print("Usage: zengy new <project-name> [-T zeng|edge] [--ai]\n", .{});
-            return;
-        };
+        const proj_name = args_it.next() orelse return error.MissingProjectName;
         var template: []const u8 = "zeng";
         var template_seen = false;
         var with_ai = false;
@@ -111,7 +108,9 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     if (std.mem.eql(u8, cmd, "install") or std.mem.eql(u8, cmd, "i")) {
         install.g_fork_path = init.environ_map.get("ZENGY_FORK");
         while (args_it.next()) |a| {
-            if (std.mem.startsWith(u8, a, "--fork=")) install.g_fork_path = a["--fork=".len..];
+            if (std.mem.startsWith(u8, a, "--fork=")) {
+                install.g_fork_path = a["--fork=".len..];
+            } else return error.InvalidPackageArguments;
         }
         try install.installFromGameToml(allocator, init.io);
         return;
@@ -255,10 +254,7 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
                 pkg_spec = a;
             } else return error.InvalidPackageArguments;
         }
-        const spec = pkg_spec orelse {
-            std.debug.print("Usage: zengy add [--fork=<zengy-checkout>] <package | owner/repo[@tag] | github-url | ./local-path>\n", .{});
-            return;
-        };
+        const spec = pkg_spec orelse return error.MissingPackageName;
         try install.installPluginSpec(allocator, init.io, spec);
         return;
     }

@@ -97,7 +97,7 @@ fn scaffold(allocator: std.mem.Allocator, io: std.Io, name: []const u8, kind: Ki
     try std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ name, "src" }));
     try write(a, io, name, "zengy.toml", metadata);
     try write(a, io, name, "build.zig.zon", try commands.renderManagedBuildZon(a, name));
-    try write(a, io, name, ".gitignore", ".zig-cache/\nzig-out/\n.zengy/\n");
+    try write(a, io, name, ".gitignore", ".zig-cache/\nzig-out/\n.zengy/\npackage-dist/\n");
     if (kind == .@"ui-frontend") {
         const source =
             \\//! Minimal frontend contract. Implement parsing for your own format.

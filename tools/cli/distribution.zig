@@ -83,7 +83,8 @@ pub fn exportGame(init: std.process.Init, args: anytype) !void {
     try copyFolder(alloc, io, dest, "assets");
     try copyFolder(alloc, io, dest, "scripts");
     // Verify the actual exported executable using a separate working directory.
-    const executable = if (builtin.os.tag == .windows) "zengy-runtime.exe" else "./zengy-runtime";
+    const executable_path = try std.fs.path.join(alloc, &.{ "dist", runtime });
+    const executable = try cwd.realPathFileAlloc(io, executable_path, alloc);
     try process.runArgvIn(a, io, &.{ executable, "--ticks", "1" }, "dist");
     std.debug.print("Exported host headless game to dist/. Run the runtime from that directory. No Zig compiler or CLI is needed by the player.\n", .{});
 }
@@ -104,16 +105,22 @@ pub fn pack(init: std.process.Init, dry_run: bool) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const io = init.io;
-    const manifest = try @import("author_dependencies.zig").readManifest(a, io);
+    _ = try @import("author_dependencies.zig").readManifest(a, io);
     try operation.acquire(io);
     defer operation.release(io);
     try operation.recover(a, io);
+    const manifest = try @import("author_dependencies.zig").readManifest(a, io);
     const prefix = try gitOutput(a, io, &.{ "git", "rev-parse", "--show-prefix" });
     if (std.mem.trim(u8, prefix, " \r\n\t").len != 0) return error.PackageRepositoryRootRequired;
     const status = try gitOutput(a, io, &.{ "git", "status", "--porcelain", "--untracked-files=all" });
     if (std.mem.trim(u8, status, " \r\n\t").len != 0) return error.PackageWorkingTreeDirty;
     const head = std.mem.trim(u8, try gitOutput(a, io, &.{ "git", "rev-parse", "HEAD" }), " \r\n\t");
     if (!@import("community_source.zig").isCommit(head)) return error.InvalidPackageCommit;
+    const tree = try gitOutput(a, io, &.{ "git", "ls-tree", "-r", "HEAD" });
+    var records = std.mem.tokenizeScalar(u8, tree, '\n');
+    while (records.next()) |record| {
+        if (std.mem.startsWith(u8, record, "120000 ") or std.mem.startsWith(u8, record, "160000 ")) return error.UnsupportedPackageSourceEntry;
+    }
     for (manifest.requires) |requirement| {
         if (std.mem.startsWith(u8, requirement.source, "./") or std.mem.startsWith(u8, requirement.source, "../")) return error.LocalRequirementNotPublishable;
     }

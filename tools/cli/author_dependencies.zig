@@ -37,6 +37,7 @@ pub fn declare(init: std.process.Init, source: []const u8) !void {
     defer operation.release(io);
     try operation.recover(a, io);
     const metadata = try readManifest(a, io);
+    if (std.mem.eql(u8, source, ".") or std.mem.eql(u8, source, "./")) return error.CannotInstallProjectIntoItself;
     const requirement = try @import("install.zig").resolveAuthorRequirement(a, io, source, metadata.name);
     for (metadata.requires) |existing| {
         if (!std.mem.eql(u8, existing.name, requirement.name)) continue;

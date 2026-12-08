@@ -24,6 +24,9 @@ def main():
         invoke(cli, root, env, "--help", expected="Build a game or package")
         invoke(cli, root, env, "--version", expected="zengy 0.3.0")
         invoke(cli, root, env, "unknown-command", failure=True)
+        invoke(cli, root, env, "new", failure=True)
+        invoke(cli, root, env, "add", failure=True)
+        invoke(cli, root, env, "install", "--unknown", failure=True)
         invoke(cli, root, env, "build", failure=True)
         invoke(cli, root, env, "new", "lifecycle_game", "-T", "zeng")
         game = root / "lifecycle_game"
@@ -115,9 +118,9 @@ def main():
         invoke(cli, package, env, "test")
         invoke(cli, package, env, "build", "--release")
         invoke(cli, game, env, "add", "../weather")
-        pinned = (game / "build.zig.zon").read_bytes()
+        pinned = (game / "zengy.lock.json").read_bytes()
         invoke(cli, game, env, "sdk", "use", str(sdk), expected="SDK source selected and compile-checked")
-        assert (game / "build.zig.zon").read_bytes() == pinned
+        assert (game / "zengy.lock.json").read_bytes() == pinned
         invoke(cli, game, env, "run", "--ticks", "1", expected="Package registered: weather")
         invoke(cli, game, env, "tree", expected="weather@0.1.0")
         invoke(cli, game, env, "remove", "weather")
@@ -160,6 +163,24 @@ def main():
         invoke(cli, game, env, "export", failure=True)
         assert (game / "dist/assets/fixture.txt").is_file()
         invoke(cli, frontend, env, "package", "publish", failure=True, expected="ExplicitDryRunRequired")
+        # Use a real released SDK archive, never an editable SDK path, for package packing.
+        import tarfile
+        release_env = dict(env, ZENGY_SDK_SOURCE="https://github.com/zengyengine/zengy/archive/d39aa951c4cb776d296d672432eaf4ae5215bd55.tar.gz")
+        invoke(cli, root, release_env, "package", "new", "pack-fixture")
+        packed = root / "pack-fixture"
+        subprocess.run(["git", "init"], cwd=packed, check=True)
+        subprocess.run(["git", "add", "."], cwd=packed, check=True)
+        subprocess.run(["git", "-c", "user.name=Zengy CI", "-c", "user.email=ci@example.invalid", "commit", "-m", "Fixture"], cwd=packed, check=True)
+        invoke(cli, packed, env, "package", "publish", "--dry-run", expected="No tag or release created")
+        invoke(cli, packed, env, "package", "pack", expected="Packed committed package source")
+        archive = packed / "package-dist/pack-fixture-0.1.0.tar.gz"
+        with tarfile.open(archive) as tar:
+            names = tar.getnames()
+            assert "zengy.toml" in names and "src/root.zig" in names
+            assert not any(n.startswith((".zengy/", ".zig-cache/", "zig-out/", "package-dist/")) for n in names)
+        assert not subprocess.check_output(["git", "tag"], cwd=packed).strip()
+        (packed / "src/root.zig").write_text("// dirty")
+        invoke(cli, packed, env, "package", "publish", "--dry-run", failure=True, expected="PackageWorkingTreeDirty")
         print("Shared CLI lifecycle smoke passed.")
 
 if __name__ == "__main__":
