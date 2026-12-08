@@ -116,7 +116,7 @@ def main():
         invoke(cli, package, env, "build", "--release")
         invoke(cli, game, env, "add", "../weather")
         pinned = (game / "build.zig.zon").read_bytes()
-        invoke(cli, game, env, "sdk", "use", str(sdk), failure=True, expected="SdkSwitchRequiresEmptyPackageLock")
+        invoke(cli, game, env, "sdk", "use", str(sdk), expected="SDK source selected and compile-checked")
         assert (game / "build.zig.zon").read_bytes() == pinned
         invoke(cli, game, env, "run", "--ticks", "1", expected="Package registered: weather")
         invoke(cli, game, env, "tree", expected="weather@0.1.0")
@@ -125,6 +125,8 @@ def main():
         native = root / "native-weather"
         invoke(cli, native, env, "test")
         invoke(cli, game, env, "add", "../native-weather")
+        invoke(cli, game, env, "sdk", "use", str(sdk), failure=True, expected="SdkSwitchRequiresNativeMigration")
+        invoke(cli, game, env, "export", failure=True, expected="NativeExportNotYetSupported")
         invoke(cli, game, env, "run", "--ticks", "1", expected="Native package started: native-weather")
         invoke(cli, game, env, "remove", "native-weather")
         invoke(cli, root, env, "package", "new", "custom-ui", "--kind", "ui-frontend")
@@ -135,6 +137,29 @@ def main():
         generated = (game / ".zengy/generated/composition.zig").read_text()
         assert 'manifest.ui_format, "custom-ui"' in generated
         invoke(cli, game, env, "remove", "custom-ui")
+        invoke(cli, frontend, env, "package", "validate")
+        invoke(cli, frontend, env, "package", "require", "../weather")
+        requirement = (frontend / "zengy.toml").read_bytes()
+        assert b'[[requires]]' in requirement and b'../weather' in requirement
+        invoke(cli, frontend, env, "package", "require", "../weather")
+        assert (frontend / "zengy.toml").read_bytes() == requirement
+        invoke(cli, frontend, env, "package", "require", ".", failure=True)
+        invoke(cli, game, env, "add", "../custom-ui")
+        invoke(cli, game, env, "check")
+        invoke(cli, game, env, "remove", "custom-ui")
+        (game / "assets").mkdir()
+        (game / "assets/fixture.txt").write_text("export content")
+        invoke(cli, game, env, "export", expected="Exported host headless game")
+        assert (game / "dist/assets/fixture.txt").read_text() == "export content"
+        assert not (game / "dist/AGENTS.md").exists()
+        assert not (game / "dist/build.zig").exists()
+        assert not (game / "dist/.zengy").exists()
+        runtime = game / "dist" / ("zengy-runtime.exe" if os.name == "nt" else "zengy-runtime")
+        result = subprocess.run([str(runtime), "--ticks", "1"], cwd=game / "dist", capture_output=True, text=True)
+        assert result.returncode == 0 and '"status":"ok"' in result.stderr + result.stdout
+        invoke(cli, game, env, "export", failure=True)
+        assert (game / "dist/assets/fixture.txt").is_file()
+        invoke(cli, frontend, env, "package", "publish", failure=True, expected="ExplicitDryRunRequired")
         print("Shared CLI lifecycle smoke passed.")
 
 if __name__ == "__main__":

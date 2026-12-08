@@ -171,6 +171,28 @@ fn scaffold(allocator: std.mem.Allocator, io: std.Io, name: []const u8, kind: Ki
 
 pub fn dispatch(init: std.process.Init, args: anytype) !void {
     const action = args.next() orelse return error.MissingPackageAction;
+    if (std.mem.eql(u8, action, "validate")) {
+        if (args.next() != null) return error.InvalidPackageArguments;
+        try @import("author_dependencies.zig").validate(init);
+        return;
+    }
+    if (std.mem.eql(u8, action, "require")) {
+        const source = args.next() orelse return error.MissingPackageSource;
+        if (args.next() != null) return error.InvalidPackageArguments;
+        try @import("author_dependencies.zig").declare(init, source);
+        return;
+    }
+    if (std.mem.eql(u8, action, "pack")) {
+        if (args.next() != null) return error.InvalidPackageArguments;
+        try @import("distribution.zig").pack(init, false);
+        return;
+    }
+    if (std.mem.eql(u8, action, "publish")) {
+        const flag = args.next() orelse return error.ExplicitDryRunRequired;
+        if (!std.mem.eql(u8, flag, "--dry-run") or args.next() != null) return error.ExplicitDryRunRequired;
+        try @import("distribution.zig").pack(init, true);
+        return;
+    }
     if (!std.mem.eql(u8, action, "new")) return error.UnknownPackageAction;
     const name = args.next() orelse return error.MissingPackageName;
     var kind: Kind = .static;

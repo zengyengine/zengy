@@ -287,6 +287,34 @@ const ManagedPlanner = struct {
     }
 };
 
+
+/// Resolve an authoring requirement through the same graph resolver as game
+/// consumers. This only returns metadata; it does not mutate a consumer lock.
+pub fn resolveAuthorRequirement(a: std.mem.Allocator, io: std.Io, spec: []const u8, owner: []const u8) !pkg_manifest.PackageRequirement {
+    const catalog = @import("catalog.zig");
+    const local = std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../");
+    if (local or std.mem.indexOfScalar(u8, spec, '/') != null) {
+        var planner: ManagedPlanner = .{ .a = a, .io = io, .lock = .{} };
+        const root = try planner.visit(spec, local, 0, null);
+        for (planner.lock.packages) |entry| {
+            if (std.mem.eql(u8, entry.name, owner)) return error.PackageDependencyCycle;
+        }
+        const source = if (root.local_path) |path| blk: {
+            if (std.mem.startsWith(u8, path, "../")) break :blk path;
+            break :blk try std.fmt.allocPrint(a, "./{s}", .{path});
+        } else try std.fmt.allocPrint(a, "{s}@{s}", .{ root.repository, root.commit });
+        return .{ .name = root.name, .version = root.version, .source = source };
+    }
+    const plan = try catalog.fetchPlan(a, io, spec, .{});
+    const name = if (std.mem.indexOfScalar(u8, spec, '@')) |at| spec[0..at] else spec;
+    var requirement: ?pkg_manifest.PackageRequirement = null;
+    for (plan) |entry| {
+        if (std.mem.eql(u8, entry.name, owner)) return error.PackageDependencyCycle;
+        if (std.mem.eql(u8, entry.name, name)) requirement = .{ .name = entry.name, .version = entry.version };
+    }
+    return requirement orelse error.PackageNotFound;
+}
+
 fn installManagedSource(allocator: std.mem.Allocator, io: std.Io, spec: []const u8, local: bool) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();

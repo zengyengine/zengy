@@ -58,6 +58,10 @@ pub fn main(init: std.process.Init) !void {
 fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     const allocator = init.gpa;
     if (try @import("lifecycle.zig").dispatch(init, args_it, cmd)) return;
+    if (std.mem.eql(u8, cmd, "export")) {
+        try @import("distribution.zig").exportGame(init, args_it);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "sdk")) {
         try @import("sdk_management.zig").dispatch(init, args_it);
         return;
