@@ -723,8 +723,33 @@ pub fn installPluginSpec(allocator: std.mem.Allocator, io: std.Io, spec: []const
         return;
     }
 
-    // 3. Official optional package catalog fallback
-    try installOfficialPackage(allocator, io, spec);
+    // 3. Official catalog. A name the catalog does not publish resolves to the GitHub organization
+    // convention (zengyengine/<name>@v<version>), which uses the same pinned community path.
+    installOfficialPackage(allocator, io, spec) catch |err| switch (err) {
+        error.PackageNotPublished => {
+            if ((try @import("project.zig").managedProfile(allocator, io)) == null) return err;
+            const github_spec = try githubOfficialSpec(allocator, io, spec);
+            defer allocator.free(github_spec);
+            try installCommunity(allocator, io, github_spec);
+        },
+        else => return err,
+    };
+}
+
+/// Maps `name` or `name@version` to `zengyengine/name@vVERSION`. Without a version, the newest stable
+/// `vX.Y.Z` tag of the repository is used.
+fn githubOfficialSpec(allocator: std.mem.Allocator, io: std.Io, spec: []const u8) ![]u8 {
+    const Sources = @import("community_source.zig");
+    const at = std.mem.indexOfScalar(u8, spec, '@');
+    const name = if (at) |index| spec[0..index] else spec;
+    const repository = try std.fmt.allocPrint(allocator, "https://github.com/zengyengine/{s}", .{name});
+    defer allocator.free(repository);
+    const tag = if (at) |index|
+        try std.fmt.allocPrint(allocator, "v{s}", .{spec[index + 1 ..]})
+    else
+        try Sources.latestVersionTag(allocator, io, repository);
+    defer allocator.free(tag);
+    return std.fmt.allocPrint(allocator, "zengyengine/{s}@{s}", .{ name, tag });
 }
 
 pub fn installFromGameToml(allocator: std.mem.Allocator, io: std.Io) !void {
