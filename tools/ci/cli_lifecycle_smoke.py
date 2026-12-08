@@ -81,6 +81,22 @@ def main():
         invoke(cli, native, env, "test")
         invoke(cli, game, env, "add", "../native-weather")
         invoke(cli, game, env, "run", "--ticks", "1", expected="Native package started: native-weather")
+        # Exercise the real exported runtime, including the selected native library.
+        (game / "assets").mkdir()
+        (game / "assets/demo.txt").write_text("export asset")
+        invoke(cli, game, env, "export")
+        dist = game / "dist"
+        runtime = dist / ("zengy-runtime.exe" if os.name == "nt" else "zengy-runtime")
+        assert (dist / "assets/demo.txt").read_text() == "export asset"
+        assert not (dist / "build.zig.zon").exists()
+        assert not (dist / "AGENTS.md").exists()
+        assert not (dist / ".zengy/cache").exists()
+        result = subprocess.run([str(runtime), "--ticks", "1"], cwd=dist, env=env,
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        print(result.stdout, flush=True)
+        assert result.returncode == 0 and "Native package started: native-weather" in result.stdout
+        invoke(cli, game, env, "export", failure=True, expected="ExportDestinationExists")
+        invoke(cli, game, env, "export", "--output", "../escape", failure=True)
         invoke(cli, game, env, "remove", "native-weather")
         print("Shared CLI lifecycle smoke passed.")
 

@@ -92,7 +92,7 @@ pub fn scaffoldProject(allocator: std.mem.Allocator, io: std.Io, name: []const u
             else => return err,
         };
     }
-    try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/.gitignore", .{name}), ".zengy/\n.zig-cache/\nzig-out/\n");
+    try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/.gitignore", .{name}), ".zengy/\n.zig-cache/\nzig-out/\ndist/\n");
     try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/{s}", .{ name, managed_marker }), profile);
     std.debug.print("Created managed project '{s}/' ({s}). Add packages explicitly.\n", .{ name, template });
 }

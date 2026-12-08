@@ -29,6 +29,7 @@ fn printHelp() void {
         \\  fmt [--check]               Format project src/ and build.zig
         \\  info | tree                 Inspect the project and managed game pins
         \\  run [--headless --ticks N]   Run the game
+        \\  export [--output NAME]      Export a host-platform runtime directory
         \\  package new <name> [--kind static|native] [--ai]
         \\  ai list|install|status      Manage offline AI guidance
         \\  plugin <action>             Existing plugin author tools
