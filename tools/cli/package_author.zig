@@ -150,12 +150,20 @@ pub fn dispatch(init: std.process.Init, args: anytype) !void {
     if (!std.mem.eql(u8, action, "new")) return error.UnknownPackageAction;
     const name = args.next() orelse return error.MissingPackageName;
     var kind: Kind = .static;
-    if (args.next()) |flag| {
-        if (!std.mem.eql(u8, flag, "--kind")) return error.UnknownPackageOption;
-        const value = args.next() orelse return error.MissingPackageKind;
-        kind = std.meta.stringToEnum(Kind, value) orelse return error.UnknownPackageKind;
-        if (args.next() != null) return error.UnknownPackageOption;
+    var kind_seen = false;
+    var with_ai = false;
+    while (args.next()) |flag| {
+        if (std.mem.eql(u8, flag, "--ai")) {
+            if (with_ai) return error.DuplicatePackageOption;
+            with_ai = true;
+        } else if (std.mem.eql(u8, flag, "--kind")) {
+            if (kind_seen) return error.DuplicatePackageOption;
+            kind_seen = true;
+            const value = args.next() orelse return error.MissingPackageKind;
+            kind = std.meta.stringToEnum(Kind, value) orelse return error.UnknownPackageKind;
+        } else return error.UnknownPackageOption;
     }
     const sdk_source = init.environ_map.get("ZENGY_SDK_SOURCE") orelse @import("cli_config").sdk_source;
     try scaffold(init.gpa, init.io, name, kind, sdk_source);
+    if (with_ai) try @import("ai_toolkit.zig").installAt(init.gpa, init.io, name);
 }

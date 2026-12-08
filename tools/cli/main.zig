@@ -56,23 +56,35 @@ pub fn main(init: std.process.Init) !void {
 fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     const allocator = init.gpa;
     if (try @import("lifecycle.zig").dispatch(init, args_it, cmd)) return;
+    if (std.mem.eql(u8, cmd, "ai")) {
+        try @import("ai_toolkit.zig").dispatch(init, args_it);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "package")) {
         try @import("package_author.zig").dispatch(init, args_it);
         return;
     }
     if (std.mem.eql(u8, cmd, "new")) {
         const proj_name = args_it.next() orelse {
-            std.debug.print("Usage: zengy new <project-name> [-T zeng|edge]\n", .{});
+            std.debug.print("Usage: zengy new <project-name> [-T zeng|edge] [--ai]\n", .{});
             return;
         };
         var template: []const u8 = "zeng";
-        if (args_it.next()) |flag| {
-            if (!std.mem.eql(u8, flag, "-T") and !std.mem.eql(u8, flag, "--template")) return error.UnknownProjectOption;
-            template = args_it.next() orelse return error.MissingProjectTemplate;
-            if (args_it.next() != null) return error.UnknownProjectOption;
+        var template_seen = false;
+        var with_ai = false;
+        while (args_it.next()) |flag| {
+            if (std.mem.eql(u8, flag, "--ai")) {
+                if (with_ai) return error.DuplicateProjectOption;
+                with_ai = true;
+            } else if (std.mem.eql(u8, flag, "-T") or std.mem.eql(u8, flag, "--template")) {
+                if (template_seen) return error.DuplicateProjectOption;
+                template_seen = true;
+                template = args_it.next() orelse return error.MissingProjectTemplate;
+            } else return error.UnknownProjectOption;
         }
         const sdk_source = init.environ_map.get("ZENGY_SDK_SOURCE") orelse @import("cli_config").sdk_source;
         try project.scaffoldProject(allocator, init.io, proj_name, sdk_source, template);
+        if (with_ai) try @import("ai_toolkit.zig").installAt(allocator, init.io, proj_name);
         return;
     }
 
