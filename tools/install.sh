@@ -45,14 +45,13 @@ EOF
 }
 
 is_owned_version() {
-    version_dir=$1
-    version_tag=${version_dir##*/}
+    version_tag=${1##*/}
     case "$version_tag" in v[0-9]*.[0-9]*.[0-9]*) ;; *) return 1 ;; esac
-    [ -d "$version_dir" ] && [ ! -L "$version_dir" ] || return 1
-    marker="$version_dir/$OWNERSHIP_MARKER"
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    marker="$1/$OWNERSHIP_MARKER"
     [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
     [ "$(cat "$marker")" = "zengy-installer-v1:$version_tag" ] || return 1
-    [ -z "$(find "$version_dir" -type l -print -quit)" ] || return 1
+    [ -z "$(find "$1" -type l -print -quit)" ] || return 1
     return 0
 }
 
