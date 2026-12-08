@@ -166,7 +166,16 @@ jobs:
           ZENGY_SDK_SOURCE="$sdk" "$sdk/zig-out/bin/zengy" new native_game
           cd native_game
           "$sdk/zig-out/bin/zengy" add ../native_provider
-          grep -F 'native-fixture@local' .zengy/generated/composition.zig
+          slot=$(python3 - <<'PY'
+          import hashlib, json, platform
+          lock = json.load(open("zengy.lock.json", encoding="utf-8"))
+          revision = next(item["artifact_revision"] for item in lock["packages"] if item["name"] == "native-fixture")
+          system = {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}[platform.system()]
+          machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(), platform.machine().lower())
+          print(hashlib.sha256(f"{revision}\0{system}\0{machine}".encode()).hexdigest()[:40])
+          PY
+          )
+          grep -F "native-fixture@$slot" .zengy/generated/composition.zig
           "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
           grep -F '"dynamic_plugins":1' output.log
           grep -F 'c-plugin: started' output.log
@@ -176,7 +185,7 @@ jobs:
           if grep -F 'c-plugin: started' output.log; then
             echo "Stale local native plugin executed"; exit 1
           fi
-          rm -rf .zengy/plugins/native-fixture/local
+          rm -rf ".zengy/plugins/native-fixture/$slot"
           "$sdk/zig-out/bin/zengy" install
           "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee output.log
           grep -F '"dynamic_plugins":1' output.log
