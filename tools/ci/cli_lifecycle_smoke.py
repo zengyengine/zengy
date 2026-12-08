@@ -225,6 +225,16 @@ def main():
         with tarfile.open(archives[0]) as tar:
             tar.extractall(unpacked, filter="data")
         invoke(cli, unpacked, env, "test")
+        # Reproduce Git's Windows line-ending conversion on every platform.
+        # This must not allow an actual modification to the generated source.
+        generated_path = unpacked / "src/zengy_dependencies.zig"
+        original_generated = generated_path.read_bytes()
+        crlf_generated = original_generated.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        generated_path.write_bytes(crlf_generated)
+        invoke(cli, unpacked, env, "test")
+        generated_path.write_bytes(crlf_generated + b"// unexpected change\r\n")
+        invoke(cli, unpacked, env, "test", failure=True, expected="AuthorGeneratedDependenciesChanged")
+        generated_path.write_bytes(original_generated)
         invoke(cli, game, env, "add", "../unpacked-package")
         invoke(cli, game, env, "run", "--ticks", "1", expected="Package registered: pack-fixture")
         invoke(cli, game, env, "remove", "pack-fixture")

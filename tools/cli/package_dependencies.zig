@@ -55,6 +55,29 @@ pub fn render(a: std.mem.Allocator, lock: catalog.Lock) ![]const u8 {
     return out.items;
 }
 
+/// Git can convert LF to CRLF when checking out or archiving text files.
+/// Accept only that representation change; preserve all other byte checks.
+fn matchesGenerated(actual: []const u8, expected: []const u8) bool {
+    var index: usize = 0;
+    for (expected) |byte| {
+        if (byte == '\n' and index < actual.len and actual[index] == '\r') index += 1;
+        if (index >= actual.len or actual[index] != byte) return false;
+        index += 1;
+    }
+    return index == actual.len;
+}
+
+test "generated author dependencies tolerate only CRLF conversion" {
+    const expected = "const value = 1;\n\n";
+    try std.testing.expect(matchesGenerated(expected, expected));
+    try std.testing.expect(matchesGenerated("const value = 1;\r\n\r\n", expected));
+    try std.testing.expect(matchesGenerated("const value = 1;\r\n\n", expected));
+    try std.testing.expect(!matchesGenerated("const value = 2;\r\n\r\n", expected));
+    try std.testing.expect(!matchesGenerated("const value = 1;\r\r\n\r\n", expected));
+    try std.testing.expect(!matchesGenerated("const value = 1;\n", expected));
+    try std.testing.expect(!matchesGenerated("const value = 1;\n\n\r", expected));
+}
+
 fn find(lock: catalog.Lock, name: []const u8) ?catalog.LockEntry {
     for (lock.packages) |entry| if (std.mem.eql(u8, entry.name, name)) return entry;
     return null;
@@ -140,7 +163,7 @@ pub fn dispatch(init: std.process.Init, args: anytype, cmd: []const u8) !bool {
     try verifyManifest(a, manifest, before);
     if (verify) {
         const generated = try cwd.readFileAlloc(io, path, a, .limited(4 * 1024 * 1024));
-        if (!std.mem.eql(u8, generated, try render(a, before))) return error.AuthorGeneratedDependenciesChanged;
+        if (!matchesGenerated(generated, try render(a, before))) return error.AuthorGeneratedDependenciesChanged;
         return false; // Shared lifecycle executes the real Zig build or test.
     }
     if (update) return error.AuthorUpdateRequiresRemoveAndAdd;
