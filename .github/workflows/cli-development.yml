@@ -1,30 +1,54 @@
 name: CLI development
 on:
-  push:
-    branches: [release/0.4, chore/v04-foundation, 'feat/cli-*']
-  pull_request:
-    branches: [release/0.4]
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        required: true
+      platforms:
+        type: string
+        required: true
   workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [full, fast]
+        default: full
+      platforms:
+        description: JSON array of runner labels
+        type: string
+        default: '["ubuntu-24.04","windows-2025","macos-15"]'
 permissions:
   contents: read
-concurrency:
-  group: cli-development-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   lifecycle:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        os: ${{ fromJSON(inputs.platforms) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: '0.17.1'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: zig build cli -Doptimize=ReleaseSafe
-      - run: python tools/ci/cli_lifecycle_smoke.py .
+      - name: Compile CLI once
+        run: zig build cli -Doptimize=ReleaseSafe
+      - name: Fast CLI and AI smoke
+        if: inputs.mode == 'fast' || (inputs.mode == 'full' && matrix.os == 'ubuntu-24.04')
+        run: python tools/ci/cli_fast_smoke.py .
+      - name: Run focused CLI unit suites
+        if: inputs.mode == 'full'
+        run: zig build test-cli -Doptimize=ReleaseSafe
+      - name: Complete consumer lifecycle
+        if: inputs.mode == 'full'
+        run: python tools/ci/cli_lifecycle_smoke.py .
+      - name: Reject unsupported validation mode
+        if: inputs.mode != 'fast' && inputs.mode != 'full'
+        run: exit 1

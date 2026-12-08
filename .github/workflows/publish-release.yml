@@ -1,0 +1,112 @@
+name: Publish verified release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag matching the checked-out ref
+        type: string
+        required: true
+      ci_run_id:
+        description: Successful full main CI run for this exact commit
+        type: string
+        required: true
+      candidate_run_id:
+        description: Successful manual Release candidate run for this exact main commit
+        type: string
+        required: true
+      publish:
+        description: Explicitly authorize publication (false verifies only)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: publish-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    name: Verify approved release evidence
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      commit: ${{ steps.meta.outputs.commit }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: meta
+        env:
+          RELEASE_EVENT_NAME: ${{ github.event_name }}
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_REF_NAME: ${{ github.ref_name }}
+          RELEASE_INPUT_TAG: ${{ inputs.tag }}
+        run: python3 tools/ci/resolve_release.py >> "$GITHUB_OUTPUT"
+      - name: Verify exact full CI and candidate run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.ci_run_id }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          TARGET: ${{ steps.meta.outputs.commit }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python3 tools/ci/verify_release_ci.py
+          python3 tools/ci/release_artifacts.py evidence
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ github.token }}
+          path: artifacts
+      - name: Verify archives against candidate seal
+        env:
+          TARGET: ${{ steps.meta.outputs.commit }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+        run: python3 tools/ci/release_artifacts.py verify artifacts
+
+  publish:
+    name: Publish sealed artifacts
+    if: inputs.publish
+    needs: verify
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ github.token }}
+          path: artifacts
+      - name: Recheck release evidence and archive digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.ci_run_id }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          TARGET: ${{ needs.verify.outputs.commit }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          python3 tools/ci/verify_release_ci.py
+          python3 tools/ci/release_artifacts.py evidence
+          python3 tools/ci/release_artifacts.py verify artifacts
+      - name: Publish exact tested archives without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${args[@]}" \
+            artifacts/windows-x64-bundle/*.zip \
+            artifacts/linux-x64-bundle/*.tar.gz \
+            artifacts/macos-arm64-bundle/*.tar.gz \
+            artifacts/release-evidence/manifest.json
