@@ -220,7 +220,7 @@ def main():
                     fixture.bad_hash = False
                     fixture.tag = "v0.4.1"
                     prepare(platform)
-                    run_checked([shell, str(source), "update"], env)
+                    run_checked([shell, "-x", str(source), "update"], env)
                     assert (current / "zengy").exists()
                     updated = home / ".local/share/zengy/versions/v0.4.1"
                     assert current.resolve() == updated.resolve(), (str(current.resolve()), [str(path) for path in (home / ".local/share/zengy/versions").iterdir()])
