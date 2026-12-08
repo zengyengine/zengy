@@ -5,7 +5,7 @@ const process = @import("process.zig");
 const commands = @import("plugin_commands.zig");
 const catalog = @import("catalog.zig");
 
-const Kind = enum { static, native };
+const Kind = enum { static, native, @"ui-frontend" };
 const static_build =
     \\const std = @import("std");
     \\
@@ -88,6 +88,8 @@ fn scaffold(allocator: std.mem.Allocator, io: std.Io, name: []const u8, kind: Ki
     for (module) |*c| if (c.* == '-') { c.* = '_'; };
     const metadata = if (kind == .static)
         try std.fmt.allocPrint(a, "name = \"{s}\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"static\"\nmodule = \"{s}\"\nentry = \"module\"\n", .{ name, catalog.engine_version, module })
+    else if (kind == .@"ui-frontend")
+        try std.fmt.allocPrint(a, "name = \"{s}\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"ui-frontend\"\nmodule = \"{s}\"\nentry = \"loadUi\"\nformat = \"{s}\"\n", .{ name, catalog.engine_version, module, name })
     else
         try std.fmt.allocPrint(a, "name = \"{s}\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"native\"\n", .{ name, catalog.engine_version });
     _ = try @import("pkg_manifest.zig").parse(a, metadata);
@@ -117,6 +119,36 @@ fn scaffold(allocator: std.mem.Allocator, io: std.Io, name: []const u8, kind: Ki
         , .{ name, name, name });
         try write(a, io, name, "src/root.zig", source);
         try write(a, io, name, "build.zig", static_build);
+    } else if (kind == .@"ui-frontend") {
+        const source =
+            \\//! Minimal plaintext frontend. Replace this parser with your own document format.
+            \\const std = @import("std");
+            \\const zengy = @import("zengy");
+            \\const UiTree = zengy.ui.core.UiTree;
+            \\
+            \\pub fn loadUi(allocator: std.mem.Allocator, input: []const u8, tree: *UiTree) !void {
+            \\    _ = allocator;
+            \\    const text = std.mem.trim(u8, input, " \\r\\n\\t");
+            \\    if (text.len == 0) return error.EmptyUiDocument;
+            \\    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+            \\    _ = try tree.createNode(null, .{ .id = "frontend-root", .kind = .label, .text = text });
+            \\}
+            \\
+            \\test "frontend creates an owned UI label" {
+            \\    var tree = UiTree.init(std.testing.allocator);
+            \\    defer tree.deinit();
+            \\    var document = [_]u8{ 'H', 'i' };
+            \\    try loadUi(std.testing.allocator, &document, &tree);
+            \\    document[0] = 'X';
+            \\    try std.testing.expectEqual(@as(usize, 1), tree.roots.items.len);
+            \\    try std.testing.expectEqualStrings("Hi", tree.nodes.items[tree.roots.items[0]].text);
+            \\    try std.testing.expectError(error.EmptyUiDocument, loadUi(std.testing.allocator, " ", &tree));
+            \\}
+            \\
+        ;
+        try write(a, io, name, "src/root.zig", source);
+        try write(a, io, name, "build.zig", static_build);
+        try write(a, io, name, "README.md", "Custom UI frontend. Install into a managed game, set ui_format to this package's format and use the UI document field in the SDK game manifest. The starter renders plaintext as a label. Run zengy test before extending the parser.\n");
     } else {
         const source = try std.fmt.allocPrint(a,
             \\#include "engine_extension.h"

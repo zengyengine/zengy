@@ -82,6 +82,21 @@ def main():
         invoke(cli, game, env, "add", "../native-weather")
         invoke(cli, game, env, "run", "--ticks", "1", expected="Native package started: native-weather")
         invoke(cli, game, env, "remove", "native-weather")
+        invoke(cli, root, env, "package", "new", "plain-ui", "--kind", "ui-frontend")
+        frontend = root / "plain-ui"
+        invoke(cli, frontend, env, "test")
+        invoke(cli, game, env, "add", "../plain-ui")
+        generated = (game / ".zengy/generated/composition.zig").read_text()
+        assert 'manifest.ui_format, "plain-ui"' in generated
+        assert '"loadUi"' in generated
+        invoke(cli, game, env, "check")
+        original = (game / "zengy.lock.json").read_bytes()
+        invoke(cli, game, env, "update", "plain-ui", "example/frontend@v0.2.0",
+               failure=True, expected="CommunityUpdateRequiresGitPackage")
+        assert (game / "zengy.lock.json").read_bytes() == original
+        invoke(cli, game, env, "remove", "plain-ui")
+        invoke(cli, game, env, "update", "missing", "example/frontend@v0.2.0",
+               failure=True, expected="PackageNotInstalled")
         print("Shared CLI lifecycle smoke passed.")
 
 if __name__ == "__main__":

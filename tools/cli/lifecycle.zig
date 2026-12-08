@@ -21,7 +21,7 @@ fn printHelp() void {
     std.debug.print(
         \\Zengy project CLI
         \\  new <name> [-T zeng|edge] [--ai]    Create a managed game
-        \\  add <source> | remove <name> | update <name> | install
+        \\  add <source> | remove <name> | update <name> [owner/repo@ref] | install
         \\                              Manage game dependencies
         \\  build [--release]           Build a game or package
         \\  check [--release]           Compile a managed game without installing
@@ -29,7 +29,7 @@ fn printHelp() void {
         \\  fmt [--check]               Format project src/ and build.zig
         \\  info | tree                 Inspect the project and managed game pins
         \\  run [--headless --ticks N]   Run the game
-        \\  package new <name> [--kind static|native] [--ai]
+        \\  package new <name> [--kind static|native|ui-frontend] [--ai]
         \\  ai list|install|status      Manage offline AI guidance
         \\  plugin <action>             Existing plugin author tools
         \\  doctor | packages | list-official | test-scenario | compose
