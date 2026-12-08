@@ -33,6 +33,8 @@ fn printHelp() void {
         \\  run [--headless --ticks N]   Run the game
         \\  package new <name> [--kind static|native] [--ai]
         \\  ai list|install|status      Manage offline AI guidance
+        \\  package pack               Archive clean committed package source
+        \\  package publish --repo OWNER/REPO --dry-run|--confirm
         \\  plugin <action>             Existing plugin author tools
         \\  doctor | packages | list-official | test-scenario | compose
         \\  --version | --help

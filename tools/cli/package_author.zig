@@ -147,6 +147,10 @@ fn scaffold(allocator: std.mem.Allocator, io: std.Io, name: []const u8, kind: Ki
 
 pub fn dispatch(init: std.process.Init, args: anytype) !void {
     const action = args.next() orelse return error.MissingPackageAction;
+    if (std.mem.eql(u8, action, "pack") or std.mem.eql(u8, action, "publish")) {
+        try @import("package_distribution.zig").dispatch(init, args, action);
+        return;
+    }
     if (!std.mem.eql(u8, action, "new")) return error.UnknownPackageAction;
     const name = args.next() orelse return error.MissingPackageName;
     var kind: Kind = .static;

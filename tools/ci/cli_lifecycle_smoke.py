@@ -103,6 +103,8 @@ def main():
         invoke(cli, game, env, "add", "../native-weather")
         invoke(cli, game, env, "run", "--ticks", "1", expected="Native package started: native-weather")
         invoke(cli, game, env, "remove", "native-weather")
+        invoke(cli, package, env, "package", "pack", failure=True, expected="PublishLocalZigDependency")
+        invoke(cli, package, env, "package", "publish", failure=True, expected="PublishExplicitModeRequired")
         print("Shared CLI lifecycle smoke passed.")
 
 if __name__ == "__main__":
