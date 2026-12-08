@@ -17,7 +17,9 @@ def main():
     sdk = Path(sys.argv[1]).resolve()
     cli = sdk / "zig-out/bin" / ("zengy.exe" if os.name == "nt" else "zengy")
     env = dict(os.environ, ZENGY_SDK_SOURCE=str(sdk))
-    with tempfile.TemporaryDirectory(prefix="zengy lifecycle ") as temporary:
+    # Zig path dependencies must remain relative, including on Windows runners
+    # where the system temp directory and checkout may be on different drives.
+    with tempfile.TemporaryDirectory(prefix="zengy lifecycle ", dir=sdk.parent) as temporary:
         root = Path(temporary)
         invoke(cli, root, env, "--help", expected="Build a game or package")
         invoke(cli, root, env, "--version", expected="zengy 0.3.0")
