@@ -40,7 +40,8 @@ pub fn main(init: std.process.Init) !void {
     const operation = @import("project_operation.zig");
     const is_managed = (try project.managedProfile(allocator, init.io)) != null;
     const package_clean = std.mem.eql(u8, cmd, "clean") and @import("process.zig").cwdFileExists(init.io, "zengy.toml");
-    const locked = operation.requiresLock(cmd) and (is_managed or package_clean);
+    const author = !is_managed and @import("package_dependencies.zig").isManaged(init.io);
+    const locked = operation.requiresLock(cmd) and (is_managed or author or package_clean);
     if (locked) try operation.acquire(init.io);
     defer if (locked) operation.release(init.io);
     if (locked) try operation.recover(allocator, init.io);
@@ -57,6 +58,9 @@ pub fn main(init: std.process.Init) !void {
 
 fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     const allocator = init.gpa;
+    if (@import("package_dependencies.zig").isManaged(init.io) and (try project.managedProfile(allocator, init.io)) == null) {
+        if (try @import("package_dependencies.zig").dispatch(init, args_it, cmd)) return;
+    }
     if (try @import("lifecycle.zig").dispatch(init, args_it, cmd)) return;
     if (std.mem.eql(u8, cmd, "sdk")) {
         try @import("sdk_management.zig").dispatch(init, args_it);
@@ -225,8 +229,10 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     if (std.mem.eql(u8, cmd, "update")) {
         install.g_fork_path = init.environ_map.get("ZENGY_FORK");
         const name = args_it.next() orelse return error.MissingPackageName;
-        if (args_it.next() != null) return error.InvalidPackageArguments;
-        try install.updateOfficial(allocator, init.io, name);
+        if (args_it.next()) |source| {
+            if (args_it.next() != null) return error.InvalidPackageArguments;
+            try install.updateCommunity(allocator, init.io, name, source);
+        } else try install.updateOfficial(allocator, init.io, name);
         return;
     }
 

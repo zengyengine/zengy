@@ -287,6 +287,42 @@ const ManagedPlanner = struct {
     }
 };
 
+pub const AuthorPlan = struct {
+    lock: @import("catalog.zig").Lock,
+    root: OfficialPackageInfo,
+    selected: []const OfficialPackageInfo,
+};
+
+/// Resolve with the same planner used by managed games, but do not mutate the
+/// author's manifest, aliases or lock. Source acquisition may populate caches.
+pub fn planAuthorDependency(a: std.mem.Allocator, io: std.Io, before: @import("catalog.zig").Lock, spec: []const u8) !AuthorPlan {
+    const catalog = @import("catalog.zig");
+    var planner: ManagedPlanner = .{ .a = a, .io = io, .lock = before };
+    const local = std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../") or std.fs.path.isAbsolute(spec);
+    const git = !local and (std.mem.indexOfScalar(u8, spec, '/') != null or std.mem.startsWith(u8, spec, "https://"));
+    const root: OfficialPackageInfo = if (local or git)
+        try planner.visit(spec, local, 0, null)
+    else blk: {
+        const name = if (std.mem.indexOfScalar(u8, spec, '@')) |at| spec[0..at] else spec;
+        const plan = try catalog.fetchPlan(a, io, spec, before);
+        var selected: ?OfficialPackageInfo = null;
+        for (plan) |package| {
+            try verifyPackageArchive(a, io, package);
+            try planner.record(package, try integrationManifest(a, io, package));
+            if (std.mem.eql(u8, package.name, name)) selected = package;
+        }
+        break :blk selected orelse return error.PackageNotPublished;
+    };
+    return .{ .lock = try catalog.markDirect(a, planner.lock, root.name), .root = root, .selected = planner.selected.items };
+}
+
+pub fn installAuthorAliases(a: std.mem.Allocator, io: std.Io, before: @import("catalog.zig").Lock, plan: []const OfficialPackageInfo) !void {
+    for (plan) |package| if (package.kind == .native_plugin) return error.AuthorNativeDependencyUnsupported;
+    const zon = try snapshotZon(a, io) orelse return error.ZigProjectRequired;
+    try checkManagedAliases(a, zon, before, plan);
+    try installPlan(a, io, plan);
+}
+
 fn installManagedSource(allocator: std.mem.Allocator, io: std.Io, spec: []const u8, local: bool) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -467,6 +503,43 @@ pub fn removeOfficial(allocator: std.mem.Allocator, io: std.Io, name: []const u8
         std.debug.print("Package removed; regenerate composition on next run ({s}).\n", .{@errorName(err)});
     };
     std.debug.print("Removed '{s}' and unneeded dependencies. Cached artifacts are retained but not activated.\n", .{name});
+}
+
+/// Update a direct community root from an explicit new tag/commit.
+/// The CLI holds the project operation lock and metadata journal throughout.
+pub fn updateCommunity(allocator: std.mem.Allocator, io: std.Io, name: []const u8, spec: []const u8) !void {
+    if ((try @import("project.zig").managedProfile(allocator, io)) == null) return error.ManagedProjectRequired;
+    const catalog = @import("catalog.zig");
+    const sources = @import("community_source.zig");
+    const composer = @import("composer.zig");
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = try catalog.readLock(a, io);
+    const previous = for (before.packages) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) break entry;
+    } else return error.PackageNotInstalled;
+    const repository = previous.repository orelse return error.CommunityUpdateRequiresGitPackage;
+    if (!previous.direct) return error.PackageStillRequired;
+    const source = try sources.parse(a, spec);
+    if (!std.mem.eql(u8, repository, source.repository)) return error.CommunityUpdateRepositoryMismatch;
+    const retained = try catalog.removeRoot(a, before, name);
+    var planner: ManagedPlanner = .{ .a = a, .io = io, .lock = retained };
+    const root = try planner.visit(spec, false, 0, null);
+    if (!std.mem.eql(u8, root.name, name)) return error.CommunityUpdateNameMismatch;
+    if (std.mem.eql(u8, root.version, previous.version) and !std.mem.eql(u8, root.commit, previous.commit)) return error.CommunityVersionReused;
+    const after = try catalog.markDirect(a, planner.lock, root.name);
+    const generated = try composer.renderLockForProject(a, io, after);
+    // Preflight completed without changing managed metadata. Remove the old root
+    // using the existing shared-dependency logic. The outer journal restores
+    // the old lock and aliases if any following installation fails.
+    try removeOfficial(a, io, name);
+    const zon = try snapshotZon(a, io) orelse return error.ZigProjectRequired;
+    try checkManagedAliases(a, zon, retained, planner.selected.items);
+    try installPlan(a, io, planner.selected.items);
+    try catalog.writeLock(a, io, after);
+    try composer.writeGenerated(io, generated);
+    std.debug.print("Updated community package '{s}' to {s} ({s}).\n", .{ name, root.version, root.commit });
 }
 
 /// Update one direct root while retaining the exact pins of all other roots.

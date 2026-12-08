@@ -41,6 +41,13 @@ const Snapshot = struct {
     package_lock: ?[]const u8,
     generated_build: ?[]const u8,
     generated_composition: ?[]const u8,
+    author_manifest: ?[]const u8 = null,
+    author_dependencies: ?[]const u8 = null,
+};
+
+const author_files = .{
+    .{ "author_manifest", "zengy.toml" },
+    .{ "author_dependencies", "src/zengy_dependencies.zig" },
 };
 
 const files = .{
@@ -79,7 +86,12 @@ pub fn begin(allocator: std.mem.Allocator, io: std.Io) !void {
     defer arena.deinit();
     const a = arena.allocator();
     var snapshot: Snapshot = undefined;
-    snapshot.version = 1;
+    snapshot.version = if ((@import("process.zig").cwdFileExists(io, "zengy.toml") and @import("process.zig").cwdFileExists(io, "src/zengy_dependencies.zig"))) 2 else 1;
+    snapshot.author_manifest = null;
+    snapshot.author_dependencies = null;
+    if (snapshot.version == 2) {
+        inline for (author_files) |entry| @field(snapshot, entry[0]) = try readOptional(a, io, entry[1]);
+    }
     inline for (files) |entry| {
         @field(snapshot, entry[0]) = try readOptional(a, io, entry[1]);
     }
@@ -99,12 +111,20 @@ pub fn recover(allocator: std.mem.Allocator, io: std.Io) !void {
         else => return err,
     };
     const snapshot = try std.json.parseFromSliceLeaky(Snapshot, a, bytes, .{ .allocate = .alloc_always });
-    if (snapshot.version != 1) return error.InvalidProjectTransaction;
+    if (snapshot.version != 1 and snapshot.version != 2) return error.InvalidProjectTransaction;
     inline for (files) |entry| {
         if (@field(snapshot, entry[0])) |content| {
             if (std.fs.path.dirname(entry[1])) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
             try writeAtomic(io, entry[1], content);
         } else try deleteIfPresent(io, entry[1]);
+    }
+    if (snapshot.version == 2) {
+        inline for (author_files) |entry| {
+            if (@field(snapshot, entry[0])) |content| {
+                if (std.fs.path.dirname(entry[1])) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
+                try writeAtomic(io, entry[1], content);
+            } else try deleteIfPresent(io, entry[1]);
+        }
     }
     try commit(io);
     std.debug.print("Recovered interrupted managed package transaction.\n", .{});
