@@ -5,7 +5,7 @@ const process = @import("process.zig");
 const commands = @import("plugin_commands.zig");
 const catalog = @import("catalog.zig");
 
-const Kind = enum { static, native };
+const Kind = enum { static, native, @"ui-frontend" };
 const static_build =
     \\const std = @import("std");
     \\
@@ -86,7 +86,9 @@ fn scaffold(allocator: std.mem.Allocator, io: std.Io, name: []const u8, kind: Ki
     const a = arena.allocator();
     const module = try std.fmt.allocPrint(a, "pkg_{s}", .{name});
     for (module) |*c| if (c.* == '-') { c.* = '_'; };
-    const metadata = if (kind == .static)
+    const metadata = if (kind == .@"ui-frontend")
+        try std.fmt.allocPrint(a, "name = \"{s}\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"ui-frontend\"\nmodule = \"{s}\"\nentry = \"parseIntoTree\"\nformat = \"{s}\"\n", .{ name, catalog.engine_version, module, name })
+    else if (kind == .static)
         try std.fmt.allocPrint(a, "name = \"{s}\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"static\"\nmodule = \"{s}\"\nentry = \"module\"\n", .{ name, catalog.engine_version, module })
     else
         try std.fmt.allocPrint(a, "name = \"{s}\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"native\"\n", .{ name, catalog.engine_version });
@@ -96,7 +98,32 @@ fn scaffold(allocator: std.mem.Allocator, io: std.Io, name: []const u8, kind: Ki
     try write(a, io, name, "zengy.toml", metadata);
     try write(a, io, name, "build.zig.zon", try commands.renderManagedBuildZon(a, name));
     try write(a, io, name, ".gitignore", ".zig-cache/\nzig-out/\n.zengy/\n");
-    if (kind == .static) {
+    if (kind == .@"ui-frontend") {
+        const source =
+            \\//! Minimal example frontend: one UTF-8 label. Extend with your own format.
+            \\const std = @import("std");
+            \\const zengy = @import("zengy");
+            \\const UiTree = zengy.ui.core.UiTree;
+            \\
+            \\pub fn parseIntoTree(allocator: std.mem.Allocator, input: []const u8, tree: *UiTree) !void {
+            \\    _ = allocator;
+            \\    if (input.len == 0 or !std.unicode.utf8ValidateSlice(input)) return error.InvalidUiDocument;
+            \\    _ = try tree.createNode(null, .{ .id = "root", .kind = .label, .text = input });
+            \\}
+            \\
+            \\test "frontend creates a label" {
+            \\    var tree = UiTree.init(std.testing.allocator);
+            \\    defer tree.deinit();
+            \\    try parseIntoTree(std.testing.allocator, "Hello", &tree);
+            \\    try std.testing.expectEqual(@as(usize, 1), tree.nodeCount());
+            \\    try std.testing.expectEqualStrings("Hello", tree.nodes.items[0].text);
+            \\    try std.testing.expectError(error.InvalidUiDocument, parseIntoTree(std.testing.allocator, "", &tree));
+            \\}
+            \\
+        ;
+        try write(a, io, name, "src/root.zig", source);
+        try write(a, io, name, "build.zig", static_build);
+    } else if (kind == .static) {
         const source = try std.fmt.allocPrint(a,
             \\const std = @import("std");
             \\const engine = @import("engine");
@@ -147,6 +174,8 @@ fn scaffold(allocator: std.mem.Allocator, io: std.Io, name: []const u8, kind: Ki
 
 pub fn dispatch(init: std.process.Init, args: anytype) !void {
     const action = args.next() orelse return error.MissingPackageAction;
+    if (std.mem.eql(u8, action, "require")) return @import("package_requirements.zig").dispatch(init, args);
+    if (std.mem.eql(u8, action, "pack") or std.mem.eql(u8, action, "publish")) return @import("package_distribution.zig").dispatch(init, args, action);
     if (!std.mem.eql(u8, action, "new")) return error.UnknownPackageAction;
     const name = args.next() orelse return error.MissingPackageName;
     var kind: Kind = .static;

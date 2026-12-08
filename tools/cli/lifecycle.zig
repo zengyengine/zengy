@@ -23,6 +23,10 @@ fn printHelp() void {
         \\  new <name> [-T zeng|edge] [--ai]    Create a managed game
         \\  add <source> | remove <name> | update <name> | install
         \\                              Manage game dependencies
+        \\  package require <name> <version> [source]
+        \\  package pack | publish --dry-run
+        \\  update <name> <owner/repo@tag-or-commit>
+        \\  export                      Export a headless game to dist/
         \\  build [--release]           Build a game or package
         \\  check [--release]           Compile a managed game without installing
         \\  test [--release]            Run game or package Zig tests
@@ -31,7 +35,7 @@ fn printHelp() void {
         \\  clean                       Remove project Zig build outputs and local Zig cache
         \\  sdk info|use <source>       Inspect or select a compatible managed game SDK
         \\  run [--headless --ticks N]   Run the game
-        \\  package new <name> [--kind static|native] [--ai]
+        \\  package new <name> [--kind static|native|ui-frontend] [--ai]
         \\  ai list|install|update|status  Manage offline AI guidance; install/update accept --skill NAME
         \\  plugin <action>             Existing plugin author tools
         \\  doctor | packages | list-official | test-scenario | compose

@@ -58,6 +58,10 @@ pub fn main(init: std.process.Init) !void {
 fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     const allocator = init.gpa;
     if (try @import("lifecycle.zig").dispatch(init, args_it, cmd)) return;
+    if (std.mem.eql(u8, cmd, "export")) {
+        try @import("game_export.zig").dispatch(init, args_it);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "sdk")) {
         try @import("sdk_management.zig").dispatch(init, args_it);
         return;
@@ -225,8 +229,11 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     if (std.mem.eql(u8, cmd, "update")) {
         install.g_fork_path = init.environ_map.get("ZENGY_FORK");
         const name = args_it.next() orelse return error.MissingPackageName;
+        const source = args_it.next();
         if (args_it.next() != null) return error.InvalidPackageArguments;
-        try install.updateOfficial(allocator, init.io, name);
+        if (source) |explicit| {
+            try install.updateCommunity(allocator, init.io, name, explicit);
+        } else try install.updateOfficial(allocator, init.io, name);
         return;
     }
 

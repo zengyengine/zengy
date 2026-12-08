@@ -287,6 +287,23 @@ const ManagedPlanner = struct {
     }
 };
 
+/// Resolve a declared requirement against the same graph rules used by games.
+pub fn validateRequirements(a: std.mem.Allocator, io: std.Io, requirements: []const pkg_manifest.PackageRequirement, owner: []const u8) !void {
+    var planner: ManagedPlanner = .{ .a = a, .io = io, .lock = .{} };
+    for (requirements) |requirement| {
+        if (requirement.source.len == 0) {
+            try planner.visitRegistry(requirement);
+        } else {
+            const local = std.mem.startsWith(u8, requirement.source, "./") or std.mem.startsWith(u8, requirement.source, "../");
+            _ = try planner.visit(requirement.source, local, 0, requirement);
+        }
+    }
+    for (planner.lock.packages) |entry| {
+        if (std.mem.eql(u8, entry.name, owner)) return error.PackageDependencyCycle;
+    }
+    _ = try @import("composer.zig").renderLock(a, planner.lock);
+}
+
 fn installManagedSource(allocator: std.mem.Allocator, io: std.Io, spec: []const u8, local: bool) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -471,6 +488,15 @@ pub fn removeOfficial(allocator: std.mem.Allocator, io: std.Io, name: []const u8
 
 /// Update one direct root while retaining the exact pins of all other roots.
 pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8) !void {
+    return updateRoot(allocator, io, spec, null);
+}
+
+/// Update a community root only through an explicit source from the same repository.
+pub fn updateCommunity(allocator: std.mem.Allocator, io: std.Io, name: []const u8, source: []const u8) !void {
+    return updateRoot(allocator, io, name, source);
+}
+
+fn updateRoot(allocator: std.mem.Allocator, io: std.Io, spec: []const u8, replacement_source: ?[]const u8) !void {
     if ((try @import("project.zig").managedProfile(allocator, io)) == null) return error.ManagedProjectRequired;
     const catalog = @import("catalog.zig");
     const commands = @import("plugin_commands.zig");
@@ -479,14 +505,27 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
     const a = arena.allocator();
     const name = if (std.mem.indexOfScalar(u8, spec, '@')) |at| spec[0..at] else spec;
     const before = try catalog.readLock(a, io);
+    var previous_root: ?catalog.LockEntry = null;
     for (before.packages) |entry| {
-        if (std.mem.eql(u8, entry.name, name) and (entry.repository != null or entry.local_path != null)) return error.CommunityUpdateRequiresExplicitSource;
+        if (std.mem.eql(u8, entry.name, name) and entry.direct) previous_root = entry;
     }
+    const root_before = previous_root orelse return error.PackageNotInstalled;
     const retained = try catalog.removeRoot(a, before, name);
-    const plan = try catalog.fetchPlan(a, io, spec, retained);
-    var after = try catalog.markDirect(a, try catalog.mergeLock(a, retained, plan), name);
+    var planner: ManagedPlanner = .{ .a = a, .io = io, .lock = retained };
+    const plan = if (replacement_source) |explicit| blk: {
+        const repository = root_before.repository orelse return error.CommunityUpdateRequiresGitRoot;
+        const parsed = try @import("community_source.zig").parse(a, explicit);
+        if (!std.mem.eql(u8, repository, parsed.repository)) return error.PackageSourceMismatch;
+        const root = try planner.visit(explicit, false, 0, null);
+        if (!std.mem.eql(u8, root.name, name)) return error.PackageIdentityMismatch;
+        break :blk planner.selected.items;
+    } else blk: {
+        if (root_before.repository != null or root_before.local_path != null) return error.CommunityUpdateRequiresExplicitSource;
+        break :blk try catalog.fetchPlan(a, io, spec, retained);
+    };
+    var after = try catalog.markDirect(a, if (replacement_source != null) planner.lock else try catalog.mergeLock(a, retained, plan), name);
     const entries = try a.dupe(catalog.LockEntry, after.packages);
-    for (plan) |package| try verifyPackageArchive(allocator, io, package);
+    for (plan) |package| if (package.local_path == null) try verifyPackageArchive(allocator, io, package);
     for (entries) |*entry| {
         if (entry.integration_manifest.len != 0) continue;
         for (plan) |package| {

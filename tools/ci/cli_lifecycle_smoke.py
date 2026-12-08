@@ -115,9 +115,8 @@ def main():
         invoke(cli, package, env, "test")
         invoke(cli, package, env, "build", "--release")
         invoke(cli, game, env, "add", "../weather")
-        pinned = (game / "build.zig.zon").read_bytes()
-        invoke(cli, game, env, "sdk", "use", str(sdk), failure=True, expected="SdkSwitchRequiresEmptyPackageLock")
-        assert (game / "build.zig.zon").read_bytes() == pinned
+        invoke(cli, game, env, "sdk", "use", str(sdk), expected="SDK source selected and compile-checked")
+        invoke(cli, game, env, "update", "weather", "someone/weather@v0.2.0", failure=True, expected="CommunityUpdateRequiresGitRoot")
         invoke(cli, game, env, "run", "--ticks", "1", expected="Package registered: weather")
         invoke(cli, game, env, "tree", expected="weather@0.1.0")
         invoke(cli, game, env, "remove", "weather")

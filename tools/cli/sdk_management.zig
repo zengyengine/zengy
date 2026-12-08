@@ -27,11 +27,10 @@ fn switchSource(init: std.process.Init, profile: []const u8, requested: []const 
     defer arena.deinit();
     const alloc = arena.allocator();
     const lock = try catalog.readLock(alloc, io);
-    // Until dependency re-resolution and native rebuild are integrated, never
-    // silently keep old package SDK pins across an SDK source switch.
-    if (lock.packages.len != 0) {
-        std.debug.print("SDK source switching currently requires an empty package lock. Remove/re-add packages explicitly after switching.\n", .{});
-        return error.SdkSwitchRequiresEmptyPackageLock;
+    // Static providers share the consumer SDK module graph; native libraries
+    // have separate build-time pins and must not silently survive a switch.
+    for (lock.packages) |entry| {
+        if (entry.kind == .native_plugin) return error.SdkSwitchRequiresNativeRebind;
     }
     const current = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", alloc, .limited(2 * 1024 * 1024));
     const official = std.mem.eql(u8, requested, catalog.engine_version) or std.mem.eql(u8, requested, "bundled");
