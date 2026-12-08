@@ -25,7 +25,7 @@ fn printHelp() void {
         \\                              Manage game dependencies
         \\  build [--release]           Build a game or package
         \\  check [--release]           Compile a managed game without installing
-        \\  test [--release]            Run a package's Zig tests
+        \\  test [--release]            Run game or package Zig tests
         \\  fmt [--check]               Format project src/ and build.zig
         \\  info | tree                 Inspect the project and managed game pins
         \\  run [--headless --ticks N]   Run the game
@@ -96,11 +96,11 @@ pub fn dispatch(init: std.process.Init, args: anytype, command: []const u8) !boo
         optimize = "-Doptimize=ReleaseSafe";
     }
     if (ctx == .game) {
-        if (test_suite) {
-            std.debug.print("Managed game unit tests require the upcoming gameplay test entrypoint; use run --headless --ticks N for a runtime smoke test.\n", .{});
+        if (test_suite and !process.cwdFileExists(io, "src/game.zig")) {
+            std.debug.print("Create src/game.zig with a register(app: *zengy.App) !void entrypoint to enable Zig game tests.\n", .{});
             return error.ManagedGameTestsUnavailable;
         }
-        try project.buildManaged(allocator, io, (try project.managedProfile(allocator, io)).?, if (check) "check" else "runtime", optimize, init.environ_map.get("ZENGY_WGPU_ROOT"), init.environ_map.get("ZENGY_SDL3_ROOT"));
+        try project.buildManaged(allocator, io, (try project.managedProfile(allocator, io)).?, if (test_suite) "test" else if (check) "check" else "runtime", optimize, init.environ_map.get("ZENGY_WGPU_ROOT"), init.environ_map.get("ZENGY_SDL3_ROOT"));
     } else {
         if (check) return error.PackageCheckUnavailable;
         if (test_suite) {

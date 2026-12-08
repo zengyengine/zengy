@@ -28,11 +28,22 @@ def main():
         invoke(cli, game, env, "info", expected="Project: game (headless)")
         invoke(cli, game, env, "tree", expected="Packages: 0")
         invoke(cli, game, env, "build", "--unknown", failure=True)
+        (game / "src/game.zig").write_text(
+            'const std = @import("std");\nconst zengy = @import("zengy");\n'
+            'pub fn register(app: *zengy.App) !void { _ = app; std.debug.print("game registered\\n", .{}); }\n'
+            'test "game logic" { try std.testing.expectEqual(@as(u32, 4), 2 + 2); }\n'
+        )
         invoke(cli, game, env, "fmt")
         invoke(cli, game, env, "fmt", "--check")
         invoke(cli, game, env, "check")
+        invoke(cli, game, env, "test")
+        invoke(cli, game, env, "test", "--release")
         invoke(cli, game, env, "build", "--release")
+        invoke(cli, game, env, "run", "--ticks", "1", expected="game registered")
+        # Removing a game entrypoint preserves the script-only v0.3 project path.
+        (game / "src/game.zig").unlink()
         invoke(cli, game, env, "run", "--ticks", "1", expected='"status":"ok"')
+        invoke(cli, game, env, "test", failure=True)
         (game / ".zengy/operation.lock").write_text("fixture")
         invoke(cli, game, env, "build", failure=True, expected="ProjectOperationBusy")
         (game / ".zengy/operation.lock").unlink()

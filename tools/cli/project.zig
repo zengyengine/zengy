@@ -53,7 +53,7 @@ pub fn scaffoldProject(allocator: std.mem.Allocator, io: std.Io, name: []const u
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const generated = try @import("composer.zig").render(alloc, &.{});
+    const generated = try @import("composer.zig").renderGame(alloc);
     const dir = try std.fmt.allocPrint(alloc, "{s}/.zengy/generated", .{name});
     try std.Io.Dir.cwd().createDirPath(io, dir);
     try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/build.zig", .{name}), managed_build);
@@ -69,6 +69,29 @@ pub fn scaffoldProject(allocator: std.mem.Allocator, io: std.Io, name: []const u
         \\
     , .{ name, if (std.mem.eql(u8, profile, "desktop")) "2d" else "headless" });
     try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/game.toml", .{name}), toml_src);
+    const game_source =
+        \\//! Game-owned Zig entrypoint. Register modules before the runtime initializes.
+        \\const std = @import("std");
+        \\const zengy = @import("zengy");
+        \\
+        \\pub fn register(app: *zengy.App) !void {
+        \\    _ = app;
+        \\}
+        \\
+        \\test "game starter" {
+        \\    try std.testing.expect(true);
+        \\}
+        \\
+    ;
+    try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/src/game.zig", .{name}), game_source);
+    // Remove the unused sources created by zig init in this fresh project.
+    for ([_][]const u8{ "src/main.zig", "src/root.zig" }) |unused| {
+        const path = try std.fs.path.join(alloc, &.{ name, unused });
+        std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
     try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/.gitignore", .{name}), ".zengy/\n.zig-cache/\nzig-out/\n");
     try writeFileRelative(io, try std.fmt.allocPrint(alloc, "{s}/{s}", .{ name, managed_marker }), profile);
     std.debug.print("Created managed project '{s}/' ({s}). Add packages explicitly.\n", .{ name, template });
