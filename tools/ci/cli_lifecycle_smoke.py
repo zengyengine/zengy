@@ -161,6 +161,21 @@ def main():
         invoke(cli, game, env, "remove", "plain-ui")
         invoke(cli, game, env, "update", "missing", "example/frontend@v0.2.0",
                failure=True, expected="PackageNotInstalled")
+        if sys.platform.startswith("linux"):
+            # Real immutable GitHub revisions of the same package version.
+            # The published catalog currently has no second remote version.
+            remote_old = "zengyengine/remote@4d769a9e849ddbe50c9123d10c252076e42237a6"
+            remote_new = "zengyengine/remote@ddb1c9790c493b847c50aed9a99a400264b3ccf6"
+            invoke(cli, game, env, "add", remote_old)
+            managed_paths = ["zengy.lock.json", "build.zig.zon", ".zengy/generated/composition.zig"]
+            pinned = {path: (game / path).read_bytes() for path in managed_paths}
+            invoke(cli, game, env, "update", "remote", remote_old, expected="already pinned")
+            invoke(cli, game, env, "update", "remote", "example/remote@v0.1.0",
+                   failure=True, expected="CommunityUpdateRepositoryMismatch")
+            invoke(cli, game, env, "update", "remote", remote_new,
+                   failure=True, expected="CommunityVersionReused")
+            assert all((game / path).read_bytes() == data for path, data in pinned.items())
+            invoke(cli, game, env, "remove", "remote")
         invoke(cli, root, env, "package", "new", "shared-author")
         invoke(cli, root, env, "package", "new", "dependent-author")
         dependent = root / "dependent-author"
