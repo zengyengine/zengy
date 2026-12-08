@@ -52,5 +52,15 @@ pub fn createRuntime(b: *std.Build, sdk: *std.Build.Dependency, composition: *st
     runtime_mod.addImport("runtime_composition", composition);
     if (target.result.os.tag == .linux) runtime_mod.addRPathSpecial("$ORIGIN");
     if (target.result.os.tag == .macos) runtime_mod.addRPathSpecial("@loader_path");
-    return b.addExecutable(.{ .name = "zengy-runtime", .root_module = runtime_mod });
+    const runtime = b.addExecutable(.{ .name = "zengy-runtime", .root_module = runtime_mod });
+    if (desktop and target.result.os.tag == .windows) {
+        // Windows resolves SDL beside the executable. Reuse the SDK's pinned
+        // SDL package instead of asking the consumer to locate a DLL manually.
+        if (sdk.builder.lazyDependency("sdl3_win64", .{})) |sdl3| {
+            const install_sdl = b.addInstallBinFile(sdl3.path("SDL3.dll"), "SDL3.dll");
+            runtime.step.dependOn(&install_sdl.step);
+            b.getInstallStep().dependOn(&install_sdl.step);
+        }
+    }
+    return runtime;
 }
