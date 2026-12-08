@@ -124,8 +124,56 @@ def main():
         native = root / "native-weather"
         invoke(cli, native, env, "test")
         invoke(cli, game, env, "add", "../native-weather")
+        invoke(cli, game, env, "sdk", "use", str(sdk), failure=True, expected="SdkSwitchRequiresNativeRebind")
         invoke(cli, game, env, "run", "--ticks", "1", expected="Native package started: native-weather")
         invoke(cli, game, env, "remove", "native-weather")
+        # Real frontend compile/test and managed consumer composition.
+        invoke(cli, root, env, "package", "new", "text-ui", "--kind", "ui-frontend")
+        frontend = root / "text-ui"
+        invoke(cli, frontend, env, "test")
+        invoke(cli, game, env, "add", "../text-ui")
+        invoke(cli, game, env, "check")
+        invoke(cli, game, env, "remove", "text-ui")
+        # A local declared dependency is verified against the same consumer graph.
+        invoke(cli, root, env, "package", "new", "weather-client")
+        client = root / "weather-client"
+        invoke(cli, client, env, "package", "require", "weather", "0.1.0", "../weather")
+        metadata = (client / "zengy.toml").read_bytes()
+        invoke(cli, client, env, "package", "require", "weather", "0.1.0", "../weather", failure=True)
+        assert (client / "zengy.toml").read_bytes() == metadata
+        invoke(cli, game, env, "add", "../weather-client")
+        invoke(cli, game, env, "run", "--ticks", "1", expected="Package registered: weather-client")
+        invoke(cli, game, env, "tree", expected="weather@0.1.0 [transitive]")
+        invoke(cli, game, env, "remove", "weather-client")
+        # Exported runtime is executed directly, not through Zig or the CLI.
+        (game / "assets").mkdir()
+        (game / "assets/data.txt").write_text("export fixture")
+        invoke(cli, game, env, "export")
+        dist = game / "dist"
+        assert (dist / "assets/data.txt").read_text() == "export fixture"
+        assert not (dist / "src").exists()
+        assert not (dist / "AGENTS.md").exists()
+        runtime = dist / ("zengy-runtime.exe" if os.name == "nt" else "zengy-runtime")
+        result = subprocess.run([str(runtime), "--ticks", "1"], cwd=dist, env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        assert '"status":"ok"' in result.stdout + result.stderr
+        invoke(cli, game, env, "export", failure=True)
+        # Package archive contains tracked source from a clean Git commit.
+        import tarfile
+        for command in [
+            ["git", "init"], ["git", "config", "user.email", "ci@example.invalid"],
+            ["git", "config", "user.name", "CI Fixture"], ["git", "add", "."],
+            ["git", "commit", "-m", "Package fixture"],
+        ]:
+            subprocess.run(command, cwd=package, env=env, check=True)
+        invoke(cli, package, env, "package", "pack", expected="Packed tracked source")
+        archives = list((package / ".zengy/pack").glob("*.tar.gz"))
+        assert len(archives) == 1
+        with tarfile.open(archives[0]) as archive:
+            assert "zengy.toml" in archive.getnames()
+            assert "src/root.zig" in archive.getnames()
+            assert not any(".zig-cache" in path for path in archive.getnames())
+        invoke(cli, package, env, "package", "publish", "--dry-run", failure=True, expected="PackageSdkMustBePortable")
         print("Shared CLI lifecycle smoke passed.")
 
 if __name__ == "__main__":
