@@ -103,6 +103,16 @@ def main():
         assert lock(game) == saved
         run([cli, "remove", "root-git"], game, env)
         assert lock(game) == []
+        # Promote a transitive Git source to a direct root, then update explicitly.
+        source = "zengyengine/remote@4d769a9e849ddbe50c9123d10c252076e42237a6"
+        run([cli, "add", source], game, env)
+        pinned = lock(game)
+        run([cli, "update", "remote"], game, env, error="CommunityUpdateRequiresExplicitSource")
+        run([cli, "update", "remote@missing-test-tag-do-not-create"], game, env, error="CommunityTagNotFound")
+        assert lock(game) == pinned
+        run([cli, "update", "remote@4d769a9e849ddbe50c9123d10c252076e42237a6"], game, env)
+        assert lock(game) == pinned
+        run([cli, "remove", "remote"], game, env)
         print("Community dependency graph smoke passed.", flush=True)
 
 

@@ -127,6 +127,14 @@ def main():
         invoke(cli, game, env, "add", "../native-weather")
         invoke(cli, game, env, "run", "--ticks", "1", expected="Native package started: native-weather")
         invoke(cli, game, env, "remove", "native-weather")
+        invoke(cli, root, env, "package", "new", "custom-ui", "--kind", "ui-frontend")
+        frontend = root / "custom-ui"
+        invoke(cli, frontend, env, "test")
+        invoke(cli, game, env, "add", "../custom-ui")
+        invoke(cli, game, env, "check")
+        generated = (game / ".zengy/generated/composition.zig").read_text()
+        assert 'manifest.ui_format, "custom-ui"' in generated
+        invoke(cli, game, env, "remove", "custom-ui")
         print("Shared CLI lifecycle smoke passed.")
 
 if __name__ == "__main__":

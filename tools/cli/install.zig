@@ -473,14 +473,25 @@ pub fn removeOfficial(allocator: std.mem.Allocator, io: std.Io, name: []const u8
 pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8) !void {
     if ((try @import("project.zig").managedProfile(allocator, io)) == null) return error.ManagedProjectRequired;
     const catalog = @import("catalog.zig");
-    const commands = @import("plugin_commands.zig");
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const name = if (std.mem.indexOfScalar(u8, spec, '@')) |at| spec[0..at] else spec;
     const before = try catalog.readLock(a, io);
     for (before.packages) |entry| {
-        if (std.mem.eql(u8, entry.name, name) and (entry.repository != null or entry.local_path != null)) return error.CommunityUpdateRequiresExplicitSource;
+        if (!std.mem.eql(u8, entry.name, name)) continue;
+        if (entry.local_path != null) return error.LocalUpdateRequiresRemoveAdd;
+        if (entry.repository) |repository| {
+            const at = std.mem.indexOfScalar(u8, spec, '@') orelse return error.CommunityUpdateRequiresExplicitSource;
+            const source = try std.fmt.allocPrint(a, "{s}@{s}", .{ repository, spec[at + 1 ..] });
+            const retained = try catalog.removeRoot(a, before, name);
+            var planner: ManagedPlanner = .{ .a = a, .io = io, .lock = retained };
+            const root = try planner.visit(source, false, 0, null);
+            if (!std.mem.eql(u8, root.name, name) or !std.mem.eql(u8, root.repository, repository)) return error.PackageIdentityChanged;
+            const after = try catalog.markDirect(a, planner.lock, name);
+            try applyUpdate(a, io, before, after, planner.selected.items, name);
+            return;
+        }
     }
     const retained = try catalog.removeRoot(a, before, name);
     const plan = try catalog.fetchPlan(a, io, spec, retained);
@@ -497,6 +508,11 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
         }
     }
     after.packages = entries;
+    try applyUpdate(a, io, before, after, plan, name);
+}
+
+fn applyUpdate(a: std.mem.Allocator, io: std.Io, before: @import("catalog.zig").Lock, after: @import("catalog.zig").Lock, plan: []const OfficialPackageInfo, name: []const u8) !void {
+    const commands = @import("plugin_commands.zig");
     const generated = try @import("composer.zig").renderLockForProject(a, io, after);
     const source = try std.Io.Dir.cwd().readFileAlloc(io, "game.toml", a, .limited(4 * 1024 * 1024));
     const manifest = try toml_format.TomlService.parseGameManifest(a, source);
@@ -521,8 +537,8 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
     try commands.validateZon(a, updated_zon);
     try commands.writeZonAtomically(io, "build.zig.zon", updated_zon);
     errdefer commands.writeZonAtomically(io, "build.zig.zon", original_zon) catch {};
-    try installPlan(allocator, io, plan);
-    try catalog.writeLock(a, io, after);
+    try installPlan(a, io, plan);
+    try @import("catalog.zig").writeLock(a, io, after);
     @import("composer.zig").writeGenerated(io, generated) catch |err| {
         std.debug.print("Package updated; composition will regenerate on next run ({s}).\n", .{@errorName(err)});
     };
