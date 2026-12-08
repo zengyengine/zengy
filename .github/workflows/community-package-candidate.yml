@@ -1,13 +1,10 @@
 name: Community package candidate
 on:
-  push:
-    branches: [refac/optional-official-packages, refac/local-package-sources]
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: community-package-candidate-${{ github.ref }}
-  cancel-in-progress: true
+
 jobs:
   validate:
     runs-on: ubuntu-24.04

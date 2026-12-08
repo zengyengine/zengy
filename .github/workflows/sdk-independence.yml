@@ -1,15 +1,9 @@
 name: SDK independence
 on:
-  push:
-    branches: [main, staging, refac/local-package-sources]
-  pull_request:
-    branches: [main, staging]
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   standalone:

@@ -1,13 +1,10 @@
 name: Distribution candidate
 on:
-  push:
-    branches: [refac/optional-official-packages, refac/local-package-sources]
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: distribution-candidate-${{ github.ref }}
-  cancel-in-progress: true
+
 jobs:
   smoke:
     strategy:

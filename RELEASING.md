@@ -162,8 +162,8 @@ the new gates without publication.
 
 | Current entry point | Required review before the next release |
 | --- | --- |
-| [ci.yml](.github/workflows/ci.yml) | Current branch filters include main/staging, not the new release line. Generalize integration PR validation. |
-| [sdk-independence.yml](.github/workflows/sdk-independence.yml) | Review branch filters and run against the final SHA. |
+| [ci.yml](.github/workflows/ci.yml) | Selects validation by impact, with full CI on main, manual runs and weekly schedule. See [CI.md](CI.md). |
+| [sdk-independence.yml](.github/workflows/sdk-independence.yml) | Reusable full-CI job; validate the final SHA. |
 | [community-package-candidate.yml](.github/workflows/community-package-candidate.yml) | Preserve real consumer and recovery tests; generalize old candidate pins. |
 | [managed-ecosystem-candidate.yml](.github/workflows/managed-ecosystem-candidate.yml) | Refresh official pins and test exact candidate compatibility. |
 | [distribution-candidate.yml](.github/workflows/distribution-candidate.yml) | Currently headless bundle smoke with legacy branch filters; extend/reuse desktop packaging and smoke coverage for every advertised target. |
