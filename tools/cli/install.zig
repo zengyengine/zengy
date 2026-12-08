@@ -208,14 +208,11 @@ const ManagedPlanner = struct {
         try self.selected.append(self.a, package);
     }
 
-    fn visitRegistry(self: *ManagedPlanner, requirement: pkg_manifest.PackageRequirement) !void {
+    /// Resolves a requirement with no explicit source through the GitHub organization convention.
+    fn visitGitHub(self: *ManagedPlanner, requirement: pkg_manifest.PackageRequirement, depth: usize) !void {
         const spec = try std.fmt.allocPrint(self.a, "{s}@{s}", .{ requirement.name, requirement.version });
-        const plan = try Catalog.fetchPlan(self.a, self.io, spec, self.lock);
-        for (plan) |package| {
-            if (self.visiting.contains(package.name)) return error.PackageDependencyCycle;
-            try verifyPackageArchive(self.a, self.io, package);
-            try self.record(package, try integrationManifest(self.a, self.io, package));
-        }
+        const github_spec = try githubOfficialSpec(self.a, self.io, spec);
+        _ = try self.visit(github_spec, false, depth, requirement);
     }
 
     fn visit(self: *ManagedPlanner, spec: []const u8, local: bool, depth: usize, expected: ?pkg_manifest.PackageRequirement) anyerror!OfficialPackageInfo {
@@ -266,7 +263,7 @@ const ManagedPlanner = struct {
         const edges = try a.alloc(Catalog.Requirement, metadata.requires.len);
         for (metadata.requires, 0..) |requirement, i| {
             if (requirement.source.len == 0) {
-                try self.visitRegistry(requirement);
+                try self.visitGitHub(requirement, depth + 1);
             } else if (std.mem.startsWith(u8, requirement.source, "./") or std.mem.startsWith(u8, requirement.source, "../")) {
                 // Remote manifests cannot select a path on the consumer's machine.
                 const directory = package.local_path orelse return error.RemoteLocalDependencyUnsupported;
@@ -329,48 +326,6 @@ fn snapshotZon(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
 fn restoreZonOnFailure(io: std.Io, snapshot: ?[]const u8) void {
     if (snapshot) |source| @import("plugin_commands.zig").writeZonAtomically(io, "build.zig.zon", source) catch |err| {
         std.debug.print("Failed to restore build.zig.zon: {s}. Restore it from version control before retrying.\n", .{@errorName(err)});
-    };
-}
-
-pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const catalog = @import("catalog.zig");
-    const locked = try catalog.readLock(arena.allocator(), io);
-    const plan = try catalog.fetchPlan(arena.allocator(), io, name, locked);
-    var updated_lock = try catalog.markDirect(arena.allocator(), try catalog.mergeLock(arena.allocator(), locked, plan), plan[plan.len - 1].name);
-    const managed = (try @import("project.zig").managedProfile(allocator, io)) != null;
-    // Check the complete graph before modifying the project or executing package build scripts.
-    for (plan) |pkg| {
-        if (pkg.kind != .native_plugin and !cwdFileExists(io, "build.zig.zon")) {
-            std.debug.print("'{s}' is a Zig source module and requires a Zig project.\n", .{pkg.name});
-            return error.ZigProjectRequired;
-        }
-        try verifyPackageArchive(allocator, io, pkg);
-    }
-    var generated: ?@import("composer.zig").Generated = null;
-    if (managed) {
-        const entries = try arena.allocator().dupe(catalog.LockEntry, updated_lock.packages);
-        for (entries) |*entry| {
-            if (entry.integration_manifest.len != 0) continue;
-            for (plan) |pkg| {
-                if (std.mem.eql(u8, entry.name, pkg.name)) {
-                    entry.integration_manifest = try integrationManifest(arena.allocator(), io, pkg);
-                    break;
-                }
-            }
-        }
-        updated_lock.packages = entries;
-        generated = try @import("composer.zig").renderLock(arena.allocator(), updated_lock);
-    }
-    const original_zon = try snapshotZon(arena.allocator(), io);
-    if (managed) try checkManagedAliases(arena.allocator(), original_zon orelse return error.ZigProjectRequired, locked, plan);
-    errdefer restoreZonOnFailure(io, original_zon);
-    try installPlan(allocator, io, plan);
-    // Persist source pins only after every package in this request installed successfully.
-    try catalog.writeLock(arena.allocator(), io, updated_lock);
-    if (generated) |files| @import("composer.zig").writeGenerated(io, files) catch |err| {
-        std.debug.print("Package installed; composition will regenerate on next run ({s}).\n", .{@errorName(err)});
     };
 }
 
@@ -475,7 +430,9 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
         if (std.mem.eql(u8, entry.name, name) and (entry.repository != null or entry.local_path != null)) return error.CommunityUpdateRequiresExplicitSource;
     }
     const retained = try catalog.removeRoot(a, before, name);
-    const plan = try catalog.fetchPlan(a, io, spec, retained);
+    var planner: ManagedPlanner = .{ .a = a, .io = io, .lock = retained };
+    _ = try planner.visit(try githubOfficialSpec(a, io, spec), false, 0, null);
+    const plan = planner.selected.items;
     var after = try catalog.markDirect(a, try catalog.mergeLock(a, retained, plan), name);
     const entries = try a.dupe(catalog.LockEntry, after.packages);
     for (plan) |package| try verifyPackageArchive(allocator, io, package);
@@ -723,17 +680,11 @@ pub fn installPluginSpec(allocator: std.mem.Allocator, io: std.Io, spec: []const
         return;
     }
 
-    // 3. Official catalog. A name the catalog does not publish resolves to the GitHub organization
-    // convention (zengyengine/<name>@v<version>), which uses the same pinned community path.
-    installOfficialPackage(allocator, io, spec) catch |err| switch (err) {
-        error.PackageNotPublished => {
-            if ((try @import("project.zig").managedProfile(allocator, io)) == null) return err;
-            const github_spec = try githubOfficialSpec(allocator, io, spec);
-            defer allocator.free(github_spec);
-            try installCommunity(allocator, io, github_spec);
-        },
-        else => return err,
-    };
+    // 3. Official packages resolve by the GitHub organization convention (zengyengine/<name>[@version])
+    // and install through the same pinned path as community sources. No central catalog is read.
+    const github_spec = try githubOfficialSpec(allocator, io, spec);
+    defer allocator.free(github_spec);
+    try installCommunity(allocator, io, github_spec);
 }
 
 /// Maps `name` or `name@version` to `zengyengine/name@vVERSION`. Without a version, the newest stable
