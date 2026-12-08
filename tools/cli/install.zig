@@ -83,7 +83,11 @@ fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: Official
     defer allocator.free(revision_receipt);
     try writeFileRelative(io, revision_receipt, value);
     try writeFileRelative(io, receipt, value);
-    std.debug.print("[zengy] Installed '{s}'. Select it explicitly in game.toml plugins to activate it.\n", .{pkg.name});
+    if ((try @import("project.zig").managedProfile(allocator, io)) != null) {
+        std.debug.print("[zengy] Installed '{s}'. Managed composition selects this provider automatically.\n", .{pkg.name});
+    } else {
+        std.debug.print("[zengy] Installed '{s}'. Select it explicitly in game.toml plugins to activate it.\n", .{pkg.name});
+    }
 }
 
 /// Build editable native sources into an isolated local cache. No Git pin or
@@ -386,7 +390,11 @@ fn installPlan(allocator: std.mem.Allocator, io: std.Io, plan: []const OfficialP
                 const save_flag = try std.fmt.allocPrint(allocator, "--save-exact={s}", .{pkg.module});
                 defer allocator.free(save_flag);
                 try runArgv(allocator, io, &.{ "zig", "fetch", save_flag, pkg.url });
-                std.debug.print("Added pinned dependency '{s}' ({s}). Import and register it in your project composition.\n", .{ pkg.name, pkg.version });
+                if ((try @import("project.zig").managedProfile(allocator, io)) != null) {
+                    std.debug.print("Added pinned dependency '{s}' ({s}). Managed composition registers it automatically.\n", .{ pkg.name, pkg.version });
+                } else {
+                    std.debug.print("Added pinned dependency '{s}' ({s}). Import and register it in your project composition.\n", .{ pkg.name, pkg.version });
+                }
             },
         }
     }

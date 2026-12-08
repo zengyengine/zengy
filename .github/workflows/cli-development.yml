@@ -1,0 +1,30 @@
+name: CLI development
+on:
+  push:
+    branches: [release/0.4, chore/v04-foundation, 'feat/cli-*']
+  pull_request:
+    branches: [release/0.4]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cli-development-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  lifecycle:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: zig build cli -Doptimize=ReleaseSafe
+      - run: python tools/ci/cli_lifecycle_smoke.py .

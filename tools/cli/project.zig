@@ -87,7 +87,7 @@ fn copyDesktopLibrary(allocator: std.mem.Allocator, io: std.Io, root: []const u8
 
 /// Use development libraries from the distributed CLI bundle by default.
 /// Source checkouts may explicitly select their own compatible SDK roots.
-fn buildDesktop(allocator: std.mem.Allocator, io: std.Io, executable_dir: ?[]const u8, wgpu_override: ?[]const u8, sdl_override: ?[]const u8) !void {
+fn buildDesktop(allocator: std.mem.Allocator, io: std.Io, executable_dir: ?[]const u8, wgpu_override: ?[]const u8, sdl_override: ?[]const u8, step: []const u8, optimize: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -109,9 +109,10 @@ fn buildDesktop(allocator: std.mem.Allocator, io: std.Io, executable_dir: ?[]con
         break :blk null;
     } else null;
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(a, &.{ "zig", "build", "runtime", "-Doptimize=ReleaseSafe", "-Dzengy-profile=desktop", try std.fmt.allocPrint(a, "-Dwgpu-root={s}", .{wgpu_root}) });
+    try argv.appendSlice(a, &.{ "zig", "build", step, optimize, "-Dzengy-profile=desktop", try std.fmt.allocPrint(a, "-Dwgpu-root={s}", .{wgpu_root}) });
     if (sdl_root) |root| try argv.appendSlice(a, &.{ "--search-prefix", root });
     try process.runArgv(a, io, argv.items);
+    if (!std.mem.eql(u8, step, "runtime")) return;
     const wgpu_name = switch (builtin.os.tag) {
         .windows => "wgpu_native.dll",
         .macos => "libwgpu_native.dylib",
@@ -127,6 +128,21 @@ fn buildDesktop(allocator: std.mem.Allocator, io: std.Io, executable_dir: ?[]con
             else => unreachable,
         };
         try copyDesktopLibrary(a, io, root, sdl_name);
+    }
+}
+
+/// Regenerate the managed composition and execute an explicit build step.
+pub fn buildManaged(allocator: std.mem.Allocator, io: std.Io, profile: []const u8, step: []const u8, optimize: []const u8, wgpu_override: ?[]const u8, sdl_override: ?[]const u8) !void {
+    const process = @import("process.zig");
+    if (!process.cwdFileExists(io, "build.zig") or !process.cwdFileExists(io, "build.zig.zon")) return error.ZigProjectRequired;
+    try @import("composer.zig").composeLock(allocator, io);
+    if (std.mem.eql(u8, step, "runtime")) try @import("install.zig").refreshLocalNative(allocator, io);
+    if (std.mem.eql(u8, profile, "desktop")) {
+        const executable_dir = std.process.executableDirPathAlloc(io, allocator) catch null;
+        defer if (executable_dir) |path| allocator.free(path);
+        try buildDesktop(allocator, io, executable_dir, wgpu_override, sdl_override, step, optimize);
+    } else {
+        try process.runArgv(allocator, io, &.{ "zig", "build", step, optimize, "-Dzengy-profile=headless" });
     }
 }
 
@@ -152,20 +168,12 @@ pub fn runProject(allocator: std.mem.Allocator, io: std.Io, args_it: anytype, wg
     const profile = try managedProfile(allocator, io);
     const explicit_runtime = first_arg != null and std.mem.eql(u8, first_arg.?, "--project-runtime");
     if (profile != null or explicit_runtime) {
-        if (profile != null) {
-            try @import("composer.zig").composeLock(allocator, io);
-            try @import("install.zig").refreshLocalNative(allocator, io);
-        }
         if (!@import("process.zig").cwdFileExists(io, "build.zig") or !@import("process.zig").cwdFileExists(io, "build.zig.zon")) {
             std.debug.print("[zengy] --project-runtime requires a Zig project with a run build step.\n", .{});
             return error.ZigProjectRequired;
         }
         if (profile) |p| {
-            if (std.mem.eql(u8, p, "desktop")) {
-                try buildDesktop(allocator, io, executable_dir, wgpu_override, sdl_override);
-            } else {
-                try @import("process.zig").runArgv(allocator, io, &.{ "zig", "build", "runtime", "-Doptimize=ReleaseSafe", "-Dzengy-profile=headless" });
-            }
+            try buildManaged(allocator, io, p, "runtime", "-Doptimize=ReleaseSafe", wgpu_override, sdl_override);
         } else try @import("process.zig").runArgv(allocator, io, &.{ "zig", "build", "runtime", "-Doptimize=ReleaseSafe" });
         // Run the installed artifact directly; Zig 0.17 no longer exposes b.args.
         try argv_list.append(allocator, if (builtin.os.tag == .windows) "zig-out/bin/zengy-runtime.exe" else "./zig-out/bin/zengy-runtime");

@@ -67,6 +67,7 @@ fn renderWithPins(allocator: std.mem.Allocator, manifests: []const pkg.Manifest,
         \\    const install = b.addInstallArtifact(runtime, .{});
         \\    b.getInstallStep().dependOn(&install.step);
         \\    b.step("runtime", "Install the composed runtime").dependOn(&install.step);
+        \\    b.step("check", "Compile the composed runtime without installing it").dependOn(&runtime.step);
         \\}
         \\
     );
