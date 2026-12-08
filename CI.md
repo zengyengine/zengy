@@ -67,3 +67,9 @@ The CLI compiles once per matrix job and runs the focused Zig unit tests and sel
 The explicit official integration aggregate runs once in Full engine validation. SDK independence retains the isolated archive test and its real external consumer fixtures; it no longer recompiles the identical official-integration aggregate.
 
 Release candidate archives are now built and smoke-tested once per platform. The separate manual publisher verifies the exact candidate run and sealed archive bytes without rebuilding. PR candidate builds are not publishable. See RELEASING.md.
+
+Template-only validation compiles the CLI but does not compile its entire unit-test graph. It compares every installed skill and AGENTS.md with the embedded source templates and checks preservation of custom files. Full validation separately measures CLI compilation, fast smoke (Linux only), focused unit suites and complete consumer lifecycle, so the expensive steps are visible in Actions timings. The Linux fast smoke reuses the already built CLI; its short scaffold checks intentionally overlap with the complete smoke for timing and coverage comparability.
+
+## Measured baseline (2026-12-08)
+
+Run 47991331109: previous full CLI job durations were 246 s Linux, 424 s Windows and 429 s macOS. Run 47995619168: new full CLI jobs were 567 s Linux, 546 s Windows and 302 s macOS; these include additional focused unit tests and are not an equal-scope speed comparison. Validation plan took 6 s. The identical official integration jobs took 853 s and 787 s; removing the former eliminates that duplicated runner work, not necessarily the critical-path wall time. The new fast smoke timing must be measured before claiming a speedup. Do not equate reduced runner count with identical coverage or lower wall time on all platforms.

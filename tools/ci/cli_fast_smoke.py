@@ -32,7 +32,12 @@ def main():
         assert (game / "AGENTS.md").is_file()
         skill = game / ".agents/skills/zengy-physics-core/SKILL.md"
         assert "github.com/zengyengine/zengy/blob/main/src/physics/physics.zig" in skill.read_text()
-        assert len(list((game / ".agents/skills").glob("*/SKILL.md"))) == 17
+        installed = list((game / ".agents/skills").glob("*/SKILL.md"))
+        templates = sdk / "tools/cli/ai_templates"
+        assert len(installed) == 17
+        for path in installed:
+            assert path.read_bytes() == (templates / (path.parent.name + ".md")).read_bytes()
+        assert (game / "AGENTS.md").read_bytes() == (templates / "AGENTS.md").read_bytes()
         invoke(cli, game, env, "ai", "install")
         invoke(cli, game, env, "ai", "status", expected="zengy-physics-core: current")
         skill.write_text("Custom skill instructions")
