@@ -38,7 +38,9 @@ pub fn main(init: std.process.Init) !void {
     _ = args_it.next(); // skip executable name
     const cmd = args_it.next() orelse "doctor";
     const operation = @import("project_operation.zig");
-    const locked = operation.requiresLock(cmd) and (try project.managedProfile(allocator, init.io)) != null;
+    const is_managed = (try project.managedProfile(allocator, init.io)) != null;
+    const package_clean = std.mem.eql(u8, cmd, "clean") and @import("process.zig").cwdFileExists(init.io, "zengy.toml");
+    const locked = operation.requiresLock(cmd) and (is_managed or package_clean);
     if (locked) try operation.acquire(init.io);
     defer if (locked) operation.release(init.io);
     if (locked) try operation.recover(allocator, init.io);
@@ -56,6 +58,10 @@ pub fn main(init: std.process.Init) !void {
 fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     const allocator = init.gpa;
     if (try @import("lifecycle.zig").dispatch(init, args_it, cmd)) return;
+    if (std.mem.eql(u8, cmd, "sdk")) {
+        try @import("sdk_management.zig").dispatch(init, args_it);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "ai")) {
         try @import("ai_toolkit.zig").dispatch(init, args_it);
         return;

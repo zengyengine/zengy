@@ -70,6 +70,15 @@ def main():
         assert (root / "ai_game/AGENTS.md").is_file()
         invoke(cli, game, env, "info", expected="Project: game (headless)")
         invoke(cli, game, env, "tree", expected="Packages: 0")
+        invoke(cli, game, env, "sdk", "info", expected="Selected Zig dependency:")
+        original_zon = (game / "build.zig.zon").read_bytes()
+        incompatible = root / "wrong-sdk"
+        incompatible.mkdir()
+        (incompatible / "build.zig.zon").write_text('.{ .version = "99.0.0" }')
+        invoke(cli, game, env, "sdk", "use", str(incompatible), failure=True, expected="IncompatibleSdkVersion")
+        assert (game / "build.zig.zon").read_bytes() == original_zon
+        invoke(cli, game, env, "sdk", "use", str(sdk), expected="SDK source selected and compile-checked")
+        assert not (game / ".zengy/transaction.json").exists()
         invoke(cli, game, env, "build", "--unknown", failure=True)
         (game / "src/game.zig").write_text(
             'const std = @import("std");\nconst zengy = @import("zengy");\n'
@@ -82,6 +91,15 @@ def main():
         invoke(cli, game, env, "test")
         invoke(cli, game, env, "test", "--release")
         invoke(cli, game, env, "build", "--release")
+        invoke(cli, game, env, "run", "--ticks", "1", expected="game registered")
+        assert (game / "zig-out").is_dir()
+        lock_before_clean = (game / "zengy.lock.json").read_bytes()
+        invoke(cli, game, env, "clean")
+        assert not (game / "zig-out").exists()
+        assert (game / "zengy.lock.json").read_bytes() == lock_before_clean
+        assert (game / "src/game.zig").is_file()
+        assert (game / "AGENTS.md").is_file()
+        invoke(cli, game, env, "clean")
         invoke(cli, game, env, "run", "--ticks", "1", expected="game registered")
         # Removing a game entrypoint preserves the script-only v0.3 project path.
         (game / "src/game.zig").unlink()
@@ -97,6 +115,9 @@ def main():
         invoke(cli, package, env, "test")
         invoke(cli, package, env, "build", "--release")
         invoke(cli, game, env, "add", "../weather")
+        pinned = (game / "build.zig.zon").read_bytes()
+        invoke(cli, game, env, "sdk", "use", str(sdk), failure=True, expected="SdkSwitchRequiresEmptyPackageLock")
+        assert (game / "build.zig.zon").read_bytes() == pinned
         invoke(cli, game, env, "run", "--ticks", "1", expected="Package registered: weather")
         invoke(cli, game, env, "tree", expected="weather@0.1.0")
         invoke(cli, game, env, "remove", "weather")

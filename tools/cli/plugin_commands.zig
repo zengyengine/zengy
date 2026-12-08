@@ -207,6 +207,40 @@ pub fn hasDependency(allocator: std.mem.Allocator, source: []const u8, name: []c
     return (try dependencyFieldSpan(allocator, source, name)) != null;
 }
 
+/// Return the existing direct dependency declaration without changing the manifest.
+pub fn dependencyDeclaration(allocator: std.mem.Allocator, source: []const u8, name: []const u8) ![]const u8 {
+    try validateZon(allocator, source);
+    const span = (try dependencyFieldSpan(allocator, source, name)) orelse return error.PluginDependencyNotFound;
+    return source[span.start..span.end];
+}
+
+/// Read the root SDK version using Zig tokens rather than matching nested dependency text.
+pub fn rootVersionMatches(allocator: std.mem.Allocator, source: []const u8, version: []const u8) !bool {
+    try validateZon(allocator, source);
+    const terminated = try allocator.dupeSentinel(u8, source, 0);
+    defer allocator.free(terminated);
+    var tokenizer = std.zig.Tokenizer.init(terminated);
+    var depth: i32 = 0;
+    while (true) {
+        const token = tokenizer.next();
+        if (token.tag == .eof) return false;
+        if (token.tag == .l_brace) depth += 1;
+        if (token.tag == .r_brace) depth -= 1;
+        if (depth != 1 or token.tag != .period) continue;
+        const name_token = tokenizer.next();
+        if (name_token.tag != .identifier or !std.mem.eql(u8, tokenText(source, name_token), "version")) {
+            if (name_token.tag == .l_brace) depth += 1;
+            if (name_token.tag == .r_brace) depth -= 1;
+            continue;
+        }
+        if (tokenizer.next().tag != .equal) return false;
+        const value = tokenizer.next();
+        if (value.tag != .string_literal) return false;
+        const literal = tokenText(source, value);
+        return literal.len >= 2 and std.mem.eql(u8, literal[1 .. literal.len - 1], version);
+    }
+}
+
 pub fn removeDependencyField(allocator: std.mem.Allocator, source: []const u8, name: []const u8) ![]u8 {
     try validateZon(allocator, source);
     const span = (try dependencyFieldSpan(allocator, source, name)) orelse return error.PluginDependencyNotFound;
@@ -738,4 +772,14 @@ test "plugin scaffold creates metadata and source in a new directory" {
     const build_zon = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, zon_path, std.testing.allocator, .limited(4096));
     defer std.testing.allocator.free(build_zon);
     try validateZon(std.testing.allocator, build_zon);
+}
+
+test "SDK root version ignores nested version declarations" {
+    const a = std.testing.allocator;
+    const source =
+        \\.{ .dependencies = .{ .other = .{ .version = "99.0.0" } }, .version = "0.3.0" }
+    ;
+    try std.testing.expect(try rootVersionMatches(a, source, "0.3.0"));
+    try std.testing.expect(!try rootVersionMatches(a, source, "99.0.0"));
+    try std.testing.expect(std.mem.startsWith(u8, try dependencyDeclaration(a, source, "other"), ".other ="));
 }

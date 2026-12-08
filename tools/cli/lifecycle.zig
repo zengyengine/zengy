@@ -28,6 +28,8 @@ fn printHelp() void {
         \\  test [--release]            Run game or package Zig tests
         \\  fmt [--check]               Format project src/ and build.zig
         \\  info | tree                 Inspect the project and managed game pins
+        \\  clean                       Remove project Zig build outputs and local Zig cache
+        \\  sdk info|use <source>       Inspect or select a compatible managed game SDK
         \\  run [--headless --ticks N]   Run the game
         \\  package new <name> [--kind static|native] [--ai]
         \\  ai list|install|update|status  Manage offline AI guidance; install/update accept --skill NAME
@@ -56,11 +58,27 @@ pub fn dispatch(init: std.process.Init, args: anytype, command: []const u8) !boo
     const fmt = equals(command, "fmt");
     const info = equals(command, "info");
     const tree = equals(command, "tree");
-    if (!(build or check or test_suite or fmt or info or tree)) return false;
+    const clean = equals(command, "clean");
+    if (!(build or check or test_suite or fmt or info or tree or clean)) return false;
     const allocator = init.gpa;
     const io = init.io;
     const ctx = try context(allocator, io);
     if (ctx == .none) return error.ZengyProjectRequired;
+    if (clean) {
+        if (args.next() != null) return error.InvalidCommandArguments;
+        // Only fixed build paths are eligible; preserve lockfiles, source, plugins and user guidance.
+        const cwd = std.Io.Dir.cwd();
+        for ([_][]const u8{ "zig-out", ".zig-cache" }) |path| {
+            const dir = cwd.openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            dir.close(io);
+            try cwd.deleteTree(io, path);
+        }
+        std.debug.print("Removed Zig build outputs; project metadata and package caches preserved.\n", .{});
+        return true;
+    }
     if (info or tree) {
         if (args.next() != null) return error.InvalidCommandArguments;
         if (ctx != .game) {
