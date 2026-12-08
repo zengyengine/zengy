@@ -155,7 +155,7 @@ def main():
                     current = install_root / "Programs/Zengy/current"
                     assert (current / "zengy.exe").is_file()
                     recorded_user_path = user_path_file.read_text()
-                    assert str(current).casefold() in recorded_user_path.casefold(), (str(current), recorded_user_path)
+                    assert any(os.path.samefile(str(current), path) for path in recorded_user_path.split(";") if path), (str(current), recorded_user_path)
                     fixture.bad_hash = True
                     prepare("windows-x64-bundle")
                     run_checked([shell, "-ExecutionPolicy", "Bypass", "-NoProfile", "-File", str(powershell_script), "-Action", "update"], env, expected=1)
@@ -222,7 +222,9 @@ def main():
                     prepare(platform)
                     run_checked([shell, str(source), "update"], env)
                     assert (current / "zengy").exists()
-                    assert (home / ".local/share/zengy/versions/v0.4.1/zengy").exists()
+                    updated = home / ".local/share/zengy/versions/v0.4.1"
+                    assert current.resolve() == updated.resolve(), (str(current.resolve()), [str(path) for path in (home / ".local/share/zengy/versions").iterdir()])
+                    assert (updated / "zengy").is_file()
                     current_marker = home / ".local/share/zengy/versions/v0.4.1/.zengy-installer-owned"
                     marker_contents = current_marker.read_text()
                     current_marker.write_text("not-owned\n")
