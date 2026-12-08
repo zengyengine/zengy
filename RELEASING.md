@@ -155,21 +155,20 @@ to an obsolete revision.
 
 ## 6. Current workflow inventory and release automation migration
 
-**Important: the reusable 0.4 publisher is not implemented by this document.**
-The published 0.3 workflow contains one-time release machinery. Before the
-next stable release, migrate it through a reviewed infrastructure PR and test
-the new gates without publication.
+**Important: candidate construction and publication are separate workflows.**
+The development workflow removes automatic publication. The remaining registry and official package automation still needs generalization and end-to-end validation.
 
 | Current entry point | Required review before the next release |
 | --- | --- |
-| [ci.yml](.github/workflows/ci.yml) | Current branch filters include main/staging, not the new release line. Generalize integration PR validation. |
-| [sdk-independence.yml](.github/workflows/sdk-independence.yml) | Review branch filters and run against the final SHA. |
+| [ci.yml](.github/workflows/ci.yml) | Selects validation by impact, with full CI on main, manual runs and weekly schedule. See [CI.md](CI.md). |
+| [sdk-independence.yml](.github/workflows/sdk-independence.yml) | Reusable full-CI job; validate the final SHA. |
 | [community-package-candidate.yml](.github/workflows/community-package-candidate.yml) | Preserve real consumer and recovery tests; generalize old candidate pins. |
 | [managed-ecosystem-candidate.yml](.github/workflows/managed-ecosystem-candidate.yml) | Refresh official pins and test exact candidate compatibility. |
 | [distribution-candidate.yml](.github/workflows/distribution-candidate.yml) | Currently headless bundle smoke with legacy branch filters; extend/reuse desktop packaging and smoke coverage for every advertised target. |
-| [release.yml](.github/workflows/release.yml) | Currently accepts v* tags and manual tag dispatch, plus a legacy branch candidate path and one-time successful-main-CI release request. Remove the legacy automatic publication path and require explicit authorization and exact approved evidence. |
-| [resolve_release.py](tools/ci/resolve_release.py) and [release_request.py](tools/ci/release_request.py) | Review version/ref validation and remove or replace the one-time 0.3 request mechanism. |
-| [registry candidate workflow](https://github.com/zengyengine/registry/blob/main/.github/workflows/release-candidate.yml) | Currently tied to refac/release-candidate; its preparation script hardcodes SDK 0.3.0. Parameterize version, pins and candidate inputs while preserving old releases. |
+| [release.yml](.github/workflows/release.yml) | Read-only candidate build, smoke on all advertised platforms and SHA-256 seal. |
+| [publish-release.yml](.github/workflows/publish-release.yml) | Manual verification or publication using the sealed candidate artifacts and full main CI. |
+| [resolve_release.py](tools/ci/resolve_release.py) and [verify_release_ci.py](tools/ci/verify_release_ci.py) | Validate SemVer, exact reviewed tag commit, SDK version and complete CI evidence. |
+| [registry candidate workflow](https://github.com/zengyengine/registry/blob/main/.github/workflows/release-candidate.yml) | Reviewed version and commit pins; read-only candidate generation and consumer smoke. |
 | Official package workflows | Replace version-specific publish-v0.1.0 workflows with reusable, explicitly authorized publication. |
 
 Target architecture: candidate builds have read-only permissions, no stable
@@ -254,3 +253,19 @@ as an existing machine-readable contract.
 - [ ] Remaining limitations and maintenance/rollback procedure documented.
 
 No release is complete merely because a tag exists or a pull request is merged.
+
+## Manual engine release workflow
+
+Once the reusable workflows are reviewed and available on main, run **Release candidate**
+on the final main commit. It builds the three platform archives once, tests extracted
+bundles, and seals their SHA-256 digests and exact run/commit/version in manifest.json.
+Pull-request candidate runs are read-only tests and cannot be promoted.
+
+After the exact main commit has passed full CI, explicitly create the reviewed version
+tag and dispatch **Publish verified release** from that tag with tag, ci_run_id and
+candidate_run_id. First use publish=false to validate tag, full CI, candidate evidence
+and archived bytes without writes. Only after maintainer authorization use publish=true.
+The publisher downloads and verifies the same archives again; it does not rebuild.
+Expired artifacts require a new candidate. Existing releases are never overwritten.
+The registry and official packages still have separate publication gates; no automatic
+cross-repository writes occur.

@@ -1,13 +1,10 @@
 name: Community package candidate
 on:
-  push:
-    branches: [refac/optional-official-packages, refac/local-package-sources]
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: community-package-candidate-${{ github.ref }}
-  cancel-in-progress: true
+
 jobs:
   validate:
     runs-on: ubuntu-24.04
@@ -21,7 +18,6 @@ jobs:
       - run: zig test tools/cli/pkg_manifest.zig
       - run: zig test tools/cli/catalog.zig
       - run: zig test apps/runtime/src/plugin_paths.zig
-      - run: zig build test -Doptimize=ReleaseSafe --summary all
       - run: zig build cli -Doptimize=ReleaseSafe --summary all
       - name: Check managed project operation exclusion
         shell: bash

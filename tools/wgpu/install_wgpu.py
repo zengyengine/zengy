@@ -21,19 +21,25 @@ def main():
     parser.add_argument('--target',choices=ASSETS,default=host())
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--archive',type=Path,help='Verify a previously downloaded archive instead of using the network')
+    parser.add_argument('--cache-dir',type=Path,help='Reuse pinned downloads; verify SHA256 before every extraction')
     args=parser.parse_args(); out=args.output.resolve()
     if args.target not in ASSETS:parser.error('Unsupported host; choose --target explicitly')
     if out.exists():raise FileExistsError(out)
     out.parent.mkdir(parents=True,exist_ok=True)
     name=f'wgpu-{args.target}-release.zip'
     with tempfile.TemporaryDirectory(dir=out.parent,prefix='wgpu-install-') as tmp:
-        tmp=Path(tmp); source=args.archive or tmp/name
-        if not args.archive:
+        tmp=Path(tmp)
+        cached = args.cache_dir / (VERSION + '-' + name) if args.cache_dir else None
+        source = args.archive or (cached if cached and cached.is_file() else tmp/name)
+        if not args.archive and not source.is_file():
             url=f'https://github.com/gfx-rs/wgpu-native/releases/download/{VERSION}/{name}'
             print(url)
             with urllib.request.urlopen(url,timeout=120) as response,source.open('wb') as dest:shutil.copyfileobj(response,dest)
         with source.open('rb') as stream:actual=hashlib.file_digest(stream,'sha256').hexdigest()
         if actual!=ASSETS[args.target]:raise ValueError(f'Archive SHA256 mismatch: {actual}')
+        if cached and not args.archive and source != cached:
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, cached)
         stage=tmp/'sdk';stage.mkdir()
         with zipfile.ZipFile(source) as archive:
             if archive.testzip():raise ValueError('Corrupt SDK archive')
