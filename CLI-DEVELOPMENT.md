@@ -19,3 +19,12 @@ Use the [CI](CI.md) fast and full modes; a PR passing on Linux alone is not
 proof of all three platform contracts. Run actual end-to-end tests of exported
 and installed consumers. No production release or registry publication is
 authorized by a test. Record exact revisions, run IDs and limitations.
+
+## Consolidated CLI follow-up
+
+The integration in PR #17 passed its Linux consumer lifecycle, including native
+headless export and clean source packing. Cross-platform CI remains required.
+Publication dry runs must test the exact clean commit and recheck the tag after
+the build; repeated packing reserves separate output directories. The lifecycle
+fixture uses a local Git URL rewrite for dry-run tag checks, never a real release.
+An extracted package archive must compile and install into a clean consumer.

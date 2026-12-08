@@ -76,14 +76,33 @@ fn plan(a: std.mem.Allocator, io: std.Io) !Plan {
     return .{ .name = manifest.name, .version = manifest.version, .commit = commit };
 }
 
-fn pack(a: std.mem.Allocator, io: std.Io, selected: Plan) ![]const u8 {
+fn validateBuild(a: std.mem.Allocator, io: std.Io, selected: Plan) !void {
     try process.runArgv(a, io, &.{ "zig", "build", "test", "-Doptimize=ReleaseSafe" });
     const checked = try plan(a, io);
     if (!std.mem.eql(u8, checked.commit, selected.commit)) return error.PackageRevisionChanged;
+}
+
+fn pack(a: std.mem.Allocator, io: std.Io, selected: Plan) ![]const u8 {
+    try validateBuild(a, io, selected);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, ".zengy/package-dist");
-    const folder = try std.fmt.allocPrint(a, ".zengy/package-dist/{s}-{s}-{s}", .{ selected.name, selected.version, selected.commit[0..12] });
-    try cwd.createDir(io, folder, .default_dir);
+    const archive_root = try cwd.openDir(io, ".zengy/package-dist", .{ .follow_symlinks = false });
+    defer archive_root.close(io);
+    const stem = try std.fmt.allocPrint(a, "{s}-{s}-{s}", .{ selected.name, selected.version, selected.commit[0..12] });
+    // Packing before publishing is a normal workflow. Reserve a new output
+    // directory rather than overwriting or trusting an earlier archive.
+    const folder = blk: {
+        var index: usize = 0;
+        while (index < 1000) : (index += 1) {
+            const name = if (index == 0) stem else try std.fmt.allocPrint(a, "{s}-{d}", .{ stem, index });
+            archive_root.createDir(io, name, .default_dir) catch |err| switch (err) {
+                error.PathAlreadyExists => continue,
+                else => return err,
+            };
+            break :blk try std.fmt.allocPrint(a, ".zengy/package-dist/{s}", .{name});
+        }
+        return error.PackageArchiveSlotsExhausted;
+    };
     errdefer cwd.deleteTree(io, folder) catch {};
     const path = try std.fmt.allocPrint(a, "{s}/{s}-{s}.tar.gz", .{ folder, selected.name, selected.version });
     try process.runArgv(a, io, &.{ "git", "archive", "--format=tar.gz", try std.fmt.allocPrint(a, "--output={s}", .{path}), selected.commit });
@@ -126,7 +145,9 @@ pub fn dispatch(init: std.process.Init, args: anytype, action: []const u8) !void
     const repo = source.repository["https://github.com/".len..];
     std.debug.print("Publication plan: {s} {s} -> {s}\n", .{ repo, tag, selected.commit });
     if (dry) {
-        std.debug.print("Dry run passed local and remote tag checks. No release created.\n", .{});
+        try validateBuild(a, io, selected);
+        if (!std.mem.eql(u8, selected.commit, try sources.resolveCommit(a, io, source))) return error.PublishTagCommitMismatch;
+        std.debug.print("Dry run passed local, build and remote tag checks. No release created.\n", .{});
         return;
     }
     const path = try pack(a, io, selected);

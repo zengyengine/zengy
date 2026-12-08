@@ -198,8 +198,36 @@ def main():
             assert not any(n.startswith(("zig-pkg/", ".zig-cache/", "zig-out/", ".zengy/")) for n in names)
         assert not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=packed).strip()
         assert not subprocess.check_output(["git", "tag"], cwd=packed).strip()
-        (packed / "src/root.zig").write_text("// dirty")
+        # A second archive must not overwrite the first, including when a
+        # developer packs before invoking the explicit publication command.
+        first_archive = archives[0].read_bytes()
+        invoke(cli, packed, env, "package", "pack", expected="Package source archive:")
+        assert len(list((packed / ".zengy/package-dist").glob("*/*.tar.gz"))) == 2
+        assert archives[0].read_bytes() == first_archive
+        # Extract and consume the published source layout independently.
+        unpacked = root / "unpacked-package"
+        unpacked.mkdir()
+        with tarfile.open(archives[0]) as tar:
+            tar.extractall(unpacked, filter="data")
+        invoke(cli, unpacked, env, "test")
+        invoke(cli, game, env, "add", "../unpacked-package")
+        invoke(cli, game, env, "run", "--ticks", "1", expected="Package registered: pack-fixture")
+        invoke(cli, game, env, "remove", "pack-fixture")
+        # Exercise real git tag resolution without publishing anything to GitHub.
+        subprocess.run(["git", "tag", "v0.1.0"], cwd=packed, check=True)
+        publish_env = dict(env)
+        config_index = int(publish_env.get("GIT_CONFIG_COUNT", "0"))
+        publish_env["GIT_CONFIG_COUNT"] = str(config_index + 1)
+        publish_env[f"GIT_CONFIG_KEY_{config_index}"] = f"url.{packed.as_uri()}.insteadOf"
+        publish_env[f"GIT_CONFIG_VALUE_{config_index}"] = "https://github.com/example/pack-fixture"
+        invoke(cli, packed, publish_env, "package", "publish", "--repo", "example/pack-fixture", "--dry-run", expected="No release created.")
+        assert len(list((packed / ".zengy/package-dist").glob("*/*.tar.gz"))) == 2
+        with (packed / "src/root.zig").open("a") as stream:
+            stream.write("\n// dirty fixture\n")
         invoke(cli, packed, env, "package", "pack", failure=True, expected="PackageWorkingTreeDirty")
+        subprocess.run(["git", "add", "src/root.zig"], cwd=packed, check=True)
+        subprocess.run(["git", "-c", "user.name=Zengy CI", "-c", "user.email=ci@example.invalid", "commit", "-m", "Changed fixture"], cwd=packed, check=True)
+        invoke(cli, packed, publish_env, "package", "publish", "--repo", "example/pack-fixture", "--dry-run", failure=True, expected="PublishTagCommitMismatch")
         print("Shared CLI lifecycle smoke passed.")
 
 if __name__ == "__main__":
