@@ -82,3 +82,7 @@ Load the relevant skill before making changes in these areas:
 ## Official package boundary
 
 The core SDK and default runtime must not import official package implementations. The SDK manifest must not resolve official package repositories in a normal or SDK-only build. Maintainer integration fixtures declare their own explicit dependencies under `tests/integration/official`; do not restore package namespaces to the public SDK facade. Project-owned runtime composition is the extension boundary for static providers. Registry package names are data, never a compiled-in allowlist.
+
+## Release lifecycle
+
+Read [RELEASING.md](RELEASING.md) before planning or changing release infrastructure, version pins, official package compatibility, or public distributions. Follow its branch, validation and cross-repository publication gates. Do not publish tags, releases or registry entries without explicit maintainer authorization; current one-time 0.3 automation is not the reusable 0.4 release process. Record exact revisions and real validation results.
