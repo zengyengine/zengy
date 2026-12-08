@@ -5,3 +5,7 @@ Thank you for helping improve the engine. Start with [the contribution guide](ht
 Keep public APIs compatible where practical, add regression tests for fixes, and distinguish a core contract from a feature implemented by a provider. Use focused changes, identify the platform and Zig version tested, and describe remaining limitations in your pull request. Do not edit vendored code or generated files without a reason.
 
 Package authors can work independently using [Creating packages](https://github.com/zengyengine/website/blob/main/content/docs/packages/creating/README.md). Documentation changes should follow [the documentation guide](https://github.com/zengyengine/website/blob/main/content/docs/contributing/documentation.md).
+
+## Release lifecycle
+
+For the engine's integration branches, candidate validation, package compatibility and coordinated publication procedure, see [RELEASING.md](RELEASING.md). Feature contributions target the active integration branch when a release line exists. Publishing a stable release is a separate, explicitly authorized maintainer operation.

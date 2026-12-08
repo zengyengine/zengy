@@ -2,17 +2,16 @@
 
 `zengy` is a headless-first, modular 2D/3D game engine written in **Zig `0.17.1`** (pinned in `build.zig.zon`).
 
-## Breaking Consolidation Directive (active on `refac/integrated-engine-architecture`)
+## Current architecture and compatibility
 
-- **Backward compatibility is intentionally not required** for old SDK namespace layout, package paths, or internal package boundaries.
-- **Do not add aliases, wrappers, forwarding modules, or duplicated implementations** to preserve the previous architecture.
-- **Migrate consumers to the new integrated structure** under `src/` (apps, examples, tests, benchmarks, tools, docs) instead of preserving legacy paths.
-- Keep all independently distributable official integrations in their own zengyengine repositories. Do not restore an in-tree packages directory.
-- Preserve behavior, determinism, lifecycle ordering, and plugin ABI compatibility where applicable; breaking architecture is authorized, silent functional regressions are not.
+- The SDK is integrated under `src/`; independently distributable official integrations live in separate zengyengine repositories.
+- Do not recreate retired in-tree package roots, old namespaces or duplicate implementation layers.
+- Preserve supported released contracts and behavior unless an explicitly reviewed migration changes them. Document breaking changes and test consumers.
+- The old consolidation branch directive no longer applies to current development.
 
 ## Core Architecture Rules
 
-- **Strict unidirectional dependency**: `src/core/` (`@import("engine")`) **never** imports anything from `packages/`, SDL, GPU drivers, UI, or scripting VMs.
+- **Strict unidirectional dependency**: `src/core/` (`@import("engine")`) **never** imports official provider implementations, SDL, GPU drivers, UI, or scripting VMs.
 - **Capabilities before implementations**: Core defines `App`, `World`, `Scheduler`, `EventBus`, `ResourceRegistry`, `ServiceRegistry`, and `ModuleGraph`. Contracts (`window`, `graphics`, `physics`, `scripting-host`, `ui-core`) define interfaces/vtables; providers (`window-sdl3`, `graphics-wgpu`, `physics-jolt`, `scripting-python`) implement them without leaking backend internals.
 - **Agnostic & community-extensible by design**: Every new feature must be designed as an open, extensible contract (capability/vtable, service/resource registry, or C ABI hook) rather than a closed monolith—just like `scripting-host` lets the community plug in any scripting language or `ui-core`/`ui-widgets` lets them build custom UI frontends—so third-party packages can extend, replace, and compose features without modifying core or official providers.
 - **Reference ecosystem (`zig-gamedev`)**: When implementing specific Zig gamedev systems, math, audio, physics, or native bindings, consult [`zig-gamedev`](https://github.com/zig-gamedev) packages as a reference before reinventing low-level bindings, while wrapping any chosen dependency behind `zengy`'s agnostic capability contracts.
@@ -21,7 +20,7 @@
 ## Repository Layers
 
 - `src/` is the integrated engine; official integrations live in separate repositories; `apps/runtime/` is the manifest-driven runtime; `tools/` contains developer automation (`cli`, `ci`); `examples/`, `benchmarks/`, and `tests/` contain demonstrations, performance workloads, fixtures, and integration sandboxes under `tests/projects/`. The integrated `@import("zengy")` facade and `zengy.bootstrap` are the recommended path for new Zig apps; `@import("engine")` remains available for custom composition. See the repository structure guide in the official website.
-- **Forbidden reverse dependencies**: core never imports packages; packages never import `apps/`, `tools/`, `examples/` or tests; apps and tools never import each other's sources (launching an executable is fine). Application-specific UI, documents, selection and workflow stay in the application until a concrete reuse need exists; do not create a package just to split a file.
+- **Forbidden reverse dependencies**: core never imports external provider implementations; packages never import `apps/`, `tools/`, `examples/` or tests; apps and tools never import each other's sources (launching an executable is fine). Application-specific UI, documents, selection and workflow stay in the application until a concrete reuse need exists; do not create a package just to split a file.
 - Run `python3 tools/ci/check_architecture.py` after moving files or changing module wiring in `build.zig`.
 
 ## Code & Documentation Style
@@ -73,8 +72,8 @@
 Load the relevant skill before making changes in these areas:
 
 - `.agents/skills/sdl3-cross-platform/SKILL.md` — SDL3 linking, `third_party/sdl3/zengy.toml`, and macOS/Windows/Linux release bundling.
-- `.agents/skills/zengy-architecture-and-packages/SKILL.md` — Module boundaries, `packages/` layout, and adding new official packages.
-- `.agents/skills/zengy-cli-and-plugins/SKILL.md` — `zengy` CLI (`game.toml` and `build.zig.zon` hooks), `--fork`, and sandbox tests.
+- `.agents/skills/zengy-architecture-and-packages/SKILL.md` — Module boundaries, external official packages, and consumer composition.
+- `.agents/skills/zengy-cli-and-plugins/SKILL.md` — `zengy` CLI, managed projects, lockfiles, provider composition and advanced legacy tooling.
 - `.agents/skills/zengy-c-abi-and-ffi/SKILL.md` — `include/engine_extension.h` contract and `c_plugin` verification.
 - `.agents/skills/zengy-build-ci-and-release/SKILL.md` — Build steps, CI workflows, and `v*` release tagging.
 - `.agents/skills/zengy-package-versioning/SKILL.md` — SemVer rules for `engine.Module` versions, `zengy.toml`, and capability `/N` bumps.
@@ -82,3 +81,7 @@ Load the relevant skill before making changes in these areas:
 ## Official package boundary
 
 The core SDK and default runtime must not import official package implementations. The SDK manifest must not resolve official package repositories in a normal or SDK-only build. Maintainer integration fixtures declare their own explicit dependencies under `tests/integration/official`; do not restore package namespaces to the public SDK facade. Project-owned runtime composition is the extension boundary for static providers. Registry package names are data, never a compiled-in allowlist.
+
+## Release lifecycle
+
+Read [RELEASING.md](RELEASING.md) before planning or changing release infrastructure, version pins, official package compatibility, or public distributions. Follow its branch, validation and cross-repository publication gates. Do not publish tags, releases or registry entries without explicit maintainer authorization; current one-time 0.3 automation is not the reusable 0.4 release process. Record exact revisions and real validation results.
