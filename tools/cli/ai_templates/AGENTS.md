@@ -10,6 +10,8 @@ Canonical repository: https://github.com/zengyengine/zengy . Start with the SDK 
 
 ## Load relevant skills on demand
 
+Some skills may not be installed when a project selects a subset. Install the relevant bundled skill or consult the exact SDK source directly.
+
 - [zengy-sdk](.agents/skills/zengy-sdk/SKILL.md) — Public facades, App lifecycle and bootstrap.
 - [zengy-cli](.agents/skills/zengy-cli/SKILL.md) — CLI commands, templates, dependency operations and project composition.
 - [zengy-packages](.agents/skills/zengy-packages/SKILL.md) — Static modules, native plugins, UI frontends and dependency graphs.

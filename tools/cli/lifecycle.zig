@@ -32,7 +32,7 @@ fn printHelp() void {
         \\  sdk info|use <source>       Inspect or select a compatible managed game SDK
         \\  run [--headless --ticks N]   Run the game
         \\  package new <name> [--kind static|native] [--ai]
-        \\  ai list|install|status      Manage offline AI guidance
+        \\  ai list|install|update|status  Manage offline AI guidance; install/update accept --skill NAME
         \\  plugin <action>             Existing plugin author tools
         \\  doctor | packages | list-official | test-scenario | compose
         \\  --version | --help
