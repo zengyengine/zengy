@@ -161,6 +161,21 @@ def main():
         invoke(cli, game, env, "remove", "plain-ui")
         invoke(cli, game, env, "update", "missing", "example/frontend@v0.2.0",
                failure=True, expected="PackageNotInstalled")
+        if sys.platform.startswith("linux"):
+            # Real immutable GitHub revisions of the same package version.
+            # The published catalog currently has no second remote version.
+            remote_old = "zengyengine/remote@4d769a9e849ddbe50c9123d10c252076e42237a6"
+            remote_new = "zengyengine/remote@ddb1c9790c493b847c50aed9a99a400264b3ccf6"
+            invoke(cli, game, env, "add", remote_old)
+            managed_paths = ["zengy.lock.json", "build.zig.zon", ".zengy/generated/composition.zig"]
+            pinned = {path: (game / path).read_bytes() for path in managed_paths}
+            invoke(cli, game, env, "update", "remote", remote_old, expected="already pinned")
+            invoke(cli, game, env, "update", "remote", "example/remote@v0.1.0",
+                   failure=True, expected="CommunityUpdateRepositoryMismatch")
+            invoke(cli, game, env, "update", "remote", remote_new,
+                   failure=True, expected="CommunityVersionReused")
+            assert all((game / path).read_bytes() == data for path, data in pinned.items())
+            invoke(cli, game, env, "remove", "remote")
         invoke(cli, root, env, "package", "new", "shared-author")
         invoke(cli, root, env, "package", "new", "dependent-author")
         dependent = root / "dependent-author"
@@ -198,8 +213,46 @@ def main():
             assert not any(n.startswith(("zig-pkg/", ".zig-cache/", "zig-out/", ".zengy/")) for n in names)
         assert not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=packed).strip()
         assert not subprocess.check_output(["git", "tag"], cwd=packed).strip()
-        (packed / "src/root.zig").write_text("// dirty")
+        # A second archive must not overwrite the first, including when a
+        # developer packs before invoking the explicit publication command.
+        first_archive = archives[0].read_bytes()
+        invoke(cli, packed, env, "package", "pack", expected="Package source archive:")
+        assert len(list((packed / ".zengy/package-dist").glob("*/*.tar.gz"))) == 2
+        assert archives[0].read_bytes() == first_archive
+        # Extract and consume the published source layout independently.
+        unpacked = root / "unpacked-package"
+        unpacked.mkdir()
+        with tarfile.open(archives[0]) as tar:
+            tar.extractall(unpacked, filter="data")
+        invoke(cli, unpacked, env, "test")
+        # Reproduce Git's Windows line-ending conversion on every platform.
+        # This must not allow an actual modification to the generated source.
+        generated_path = unpacked / "src/zengy_dependencies.zig"
+        original_generated = generated_path.read_bytes()
+        crlf_generated = original_generated.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        generated_path.write_bytes(crlf_generated)
+        invoke(cli, unpacked, env, "test")
+        generated_path.write_bytes(crlf_generated + b"// unexpected change\r\n")
+        invoke(cli, unpacked, env, "test", failure=True, expected="AuthorGeneratedDependenciesChanged")
+        generated_path.write_bytes(original_generated)
+        invoke(cli, game, env, "add", "../unpacked-package")
+        invoke(cli, game, env, "run", "--ticks", "1", expected="Package registered: pack-fixture")
+        invoke(cli, game, env, "remove", "pack-fixture")
+        # Exercise real git tag resolution without publishing anything to GitHub.
+        subprocess.run(["git", "tag", "v0.1.0"], cwd=packed, check=True)
+        publish_env = dict(env)
+        config_index = int(publish_env.get("GIT_CONFIG_COUNT", "0"))
+        publish_env["GIT_CONFIG_COUNT"] = str(config_index + 1)
+        publish_env[f"GIT_CONFIG_KEY_{config_index}"] = f"url.{packed.as_uri()}.insteadOf"
+        publish_env[f"GIT_CONFIG_VALUE_{config_index}"] = "https://github.com/example/pack-fixture"
+        invoke(cli, packed, publish_env, "package", "publish", "--repo", "example/pack-fixture", "--dry-run", expected="No release created.")
+        assert len(list((packed / ".zengy/package-dist").glob("*/*.tar.gz"))) == 2
+        with (packed / "src/root.zig").open("a") as stream:
+            stream.write("\n// dirty fixture\n")
         invoke(cli, packed, env, "package", "pack", failure=True, expected="PackageWorkingTreeDirty")
+        subprocess.run(["git", "add", "src/root.zig"], cwd=packed, check=True)
+        subprocess.run(["git", "-c", "user.name=Zengy CI", "-c", "user.email=ci@example.invalid", "commit", "-m", "Changed fixture"], cwd=packed, check=True)
+        invoke(cli, packed, publish_env, "package", "publish", "--repo", "example/pack-fixture", "--dry-run", failure=True, expected="PublishTagCommitMismatch")
         print("Shared CLI lifecycle smoke passed.")
 
 if __name__ == "__main__":

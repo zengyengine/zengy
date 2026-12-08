@@ -523,9 +523,17 @@ pub fn updateCommunity(allocator: std.mem.Allocator, io: std.Io, name: []const u
     if (!previous.direct) return error.PackageStillRequired;
     const source = try sources.parse(a, spec);
     if (!std.mem.eql(u8, repository, source.repository)) return error.CommunityUpdateRepositoryMismatch;
+    const selected_commit = try sources.resolveCommit(a, io, source);
+    if (std.mem.eql(u8, previous.commit, selected_commit)) {
+        std.debug.print("Community package '{s}' is already pinned to {s}.\n", .{ name, selected_commit });
+        return;
+    }
+    // Resolve a mutable tag exactly once and pass only the immutable commit
+    // to the dependency planner. An unchanged pin must not remove a shared root.
+    const pinned_spec = try std.fmt.allocPrint(a, "{s}@{s}", .{ repository, selected_commit });
     const retained = try catalog.removeRoot(a, before, name);
     var planner: ManagedPlanner = .{ .a = a, .io = io, .lock = retained };
-    const root = try planner.visit(spec, false, 0, null);
+    const root = try planner.visit(pinned_spec, false, 0, null);
     if (!std.mem.eql(u8, root.name, name)) return error.CommunityUpdateNameMismatch;
     if (std.mem.eql(u8, root.version, previous.version) and !std.mem.eql(u8, root.commit, previous.commit)) return error.CommunityVersionReused;
     const after = try catalog.markDirect(a, planner.lock, root.name);
