@@ -11,7 +11,7 @@
 //! - Resolves and builds registered modules in topological order.
 //! - Rolls back already-initialized modules in reverse order if startup fails.
 //! - Drives the headless simulation loop (`run`, `tick`) or delegates stepping to an external loop.
-//! - Tears down modules and native plugins deterministically in reverse order on `shutdown()`.
+//! - Stops modules before unloading dynamic native providers so borrowed services remain valid.
 
 const std = @import("std");
 const world_mod = @import("world.zig");
@@ -277,12 +277,11 @@ pub const App = struct {
         }
     }
 
-    fn deinitPluginHostBeforeModuleRollback(raw_app: *anyopaque) void {
+    fn destroyEntitiesBeforeModuleRollback(raw_app: *anyopaque) void {
         const app: *App = @ptrCast(@alignCast(raw_app));
-        // ModuleRegistry invokes this while every module service is still active, before its
-        // failing module's rollback hook or any already-built module's stop hook.
+        // Keep entities alive until module rollback/stop hooks have finished, while leaving
+        // dynamic providers loaded for any modules that consume their services.
         app.world.destroyEntities();
-        app.deinitPluginHost();
     }
 
     fn clearPendingSystemOverrides(self: *App) void {
@@ -758,8 +757,9 @@ pub const App = struct {
         };
     }
 
-    /// Resolves and builds all modules, starts them, compiles schedules, and runs `.startup`.
-    pub fn initialize(self: *App) !void {
+    /// Resolves/builds modules, invokes an optional extension hook, then starts modules and schedules.
+    /// The hook runs after module build callbacks register their services and before module start callbacks.
+    pub fn initializeWithPreStart(self: *App, hook: ?*const fn (*App, *anyopaque) anyerror!void, context: ?*anyopaque) !void {
         if (self.state == .stopped or self.state == .stopping) return error.InvalidAppState;
         if (self.state == .initializing) return error.InitializationInProgress;
         if (self.state == .initialized or self.state == .running) return;
@@ -775,14 +775,20 @@ pub const App = struct {
         defer sched_checkpoint.deinit();
         errdefer self.scheduler.rollbackTo(&sched_checkpoint);
 
-        try self.modules.buildAllWithRollbackHook(self, deinitPluginHostBeforeModuleRollback);
+        self.modules.buildAllWithRollbackHook(self, destroyEntitiesBeforeModuleRollback) catch |err| {
+            // ModuleRegistry has already rolled back built modules. Providers can now be unloaded.
+            self.deinitPluginHost();
+            return err;
+        };
+        // Register provider cleanup before module teardown so error defers run modules first.
+        errdefer self.deinitPluginHost();
         // Cover failures while applying user overrides as well as later start/schedule failures.
         errdefer self.modules.stopAll(self);
-        // Dynamic plugins may depend on services or resources owned by modules being stopped.
-        errdefer self.deinitPluginHost();
         // Startup/build callbacks may have created entities. Their destruction hooks must run
         // while plugin/module services are still registered, including rollback after startup.
         errdefer self.world.destroyEntities();
+
+        if (hook) |callback| try callback(self, context orelse return error.MissingInitializationHookContext);
 
         for (self.pending_system_overrides.items) |pending| {
             switch (pending.operation) {
@@ -798,7 +804,11 @@ pub const App = struct {
         self.clearPendingSystemOverrides();
 
         self.system_registration_closed = true;
-        try self.modules.startAllWithRollbackHook(self, deinitPluginHostBeforeModuleRollback);
+        self.modules.startAllWithRollbackHook(self, destroyEntitiesBeforeModuleRollback) catch |err| {
+            // The registry has stopped modules in reverse order; release their providers afterward.
+            self.deinitPluginHost();
+            return err;
+        };
 
         if (self.config.enable_parallel and self.parallel_io == null) {
             const pio = try self.allocator.create(std.Io.Threaded);
@@ -827,6 +837,11 @@ pub const App = struct {
         _ = self.events.drain();
 
         self.state = .initialized;
+    }
+
+    /// Resolves and builds all modules, starts them, compiles schedules, and runs `.startup`.
+    pub fn initialize(self: *App) !void {
+        return self.initializeWithPreStart(null, null);
     }
 
     /// Advances the application by one frame of duration `frame_dt` seconds.
@@ -933,7 +948,7 @@ pub const App = struct {
         self.should_quit = true;
     }
 
-    /// Executes `.shutdown` systems, destroys entities, drains events, and stops modules in reverse order.
+    /// Executes `.shutdown` systems, destroys entities, stops modules, then unloads native providers.
     pub fn shutdown(self: *App) void {
         self.shutdownInternal(true);
     }
@@ -948,10 +963,9 @@ pub const App = struct {
 
         if (cleanup_world) self.world.destroyEntities();
 
-        // Unload external C ABI plugins before stopping modules and unregistering their services.
-        self.deinitPluginHost();
-
+        // Static modules may retain borrowed service pointers from native providers until stop.
         self.modules.stopAll(self);
+        self.deinitPluginHost();
         self.state = .stopped;
     }
 };

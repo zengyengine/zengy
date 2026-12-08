@@ -66,39 +66,66 @@ pub fn loadDynamicPlugins(allocator: std.mem.Allocator, io: std.Io, app: *engine
 
     var selected: std.ArrayList([]const u8) = .empty;
     const composed_plugins: []const []const u8 = if (comptime @hasDecl(composition, "native_plugins")) composition.native_plugins else &.{};
-    for ([_][]const []const u8{ manifest_plugins, composed_plugins }) |specs| {
+    // Lock-derived selections are already dependency-first. Process them before
+    // manual manifest entries so a duplicate explicit selection cannot move a
+    // provider ahead of its transitive native dependencies.
+    for ([_][]const []const u8{ composed_plugins, manifest_plugins }) |specs| {
         for (specs) |spec| {
-        const path = if (plugin_paths.isSharedLibName(spec))
-            spec
-        else blk: {
-            const package = try plugin_paths.parsePackageSelection(spec);
-            const receipt_path = if (package.revision) |revision|
-                try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/{s}/entry.txt", .{ package.name, revision })
-            else
-                try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/entry.txt", .{package.name});
-            const bytes = std.Io.Dir.cwd().readFileAlloc(io, receipt_path, arena, .limited(1024)) catch |err| {
-                std.debug.print("[zengy-runtime] package '{s}' is not installed or its entry is unreadable: {s}\n", .{ spec, @errorName(err) });
-                return error.PluginPackageNotInstalled;
+            const path = if (plugin_paths.isSharedLibName(spec))
+                spec
+            else blk: {
+                const package = try plugin_paths.parsePackageSelection(spec);
+                const receipt_path = if (package.revision) |revision|
+                    try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/{s}/entry.txt", .{ package.name, revision })
+                else
+                    try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/entry.txt", .{package.name});
+                const bytes = std.Io.Dir.cwd().readFileAlloc(io, receipt_path, arena, .limited(1024)) catch |err| {
+                    std.debug.print("[zengy-runtime] package '{s}' is not installed or its entry is unreadable: {s}\n", .{ spec, @errorName(err) });
+                    return error.PluginPackageNotInstalled;
+                };
+                const entry = std.mem.trim(u8, bytes, " \r\n\t");
+                if (!plugin_paths.isInstalledEntry(entry)) return error.InvalidPluginEntry;
+                if (package.revision) |revision| {
+                    const separator = std.mem.indexOfScalar(u8, entry, '/') orelse return error.InvalidPluginEntry;
+                    if (!std.mem.eql(u8, entry[0..separator], revision)) return error.InvalidPluginEntry;
+                }
+                break :blk try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/{s}", .{ package.name, entry });
             };
-            const entry = std.mem.trim(u8, bytes, " \r\n\t");
-            if (!plugin_paths.isInstalledEntry(entry)) return error.InvalidPluginEntry;
-            if (package.revision) |revision| {
-                const separator = std.mem.indexOfScalar(u8, entry, '/') orelse return error.InvalidPluginEntry;
-                if (!std.mem.eql(u8, entry[0..separator], revision)) return error.InvalidPluginEntry;
-            }
-            break :blk try std.fmt.allocPrint(arena, ".zengy/plugins/{s}/{s}", .{ package.name, entry });
-        };
-        const canonical = try std.Io.Dir.cwd().realPathFileAlloc(io, path, arena);
-        try selected.append(arena, canonical);
-    }
+            const canonical = try std.Io.Dir.cwd().realPathFileAlloc(io, path, arena);
+            try selected.append(arena, canonical);
+        }
     }
     const plan = try plugin_paths.planLoadOrder(arena, selected.items);
     for (plan) |path| {
         const host = try app.ensurePluginHost();
         const handle = try host.loadSharedLibrary(path);
-        if (host.startPlugin(handle) != .ok) return error.PluginStartFailed;
+        const status = host.startPlugin(handle);
+        if (status == .missing_service) {
+            const plugin = host.getPluginMut(handle).?;
+            std.debug.print("[zengy-runtime] native plugin '{s}' could not start because a required service is unavailable. Check its package requirements and provider order.\n", .{plugin.plugin_id});
+            return error.PluginMissingService;
+        }
+        if (status != .ok) return error.PluginStartFailed;
     }
     return plan.len;
+}
+
+const PluginLoadContext = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    plugins: []const []const u8,
+    loaded: usize = 0,
+};
+
+fn loadPluginsBeforeModuleStart(app: *engine.App, raw: *anyopaque) anyerror!void {
+    const context: *PluginLoadContext = @ptrCast(@alignCast(raw));
+    context.loaded = try loadDynamicPlugins(context.allocator, context.io, app, context.plugins);
+}
+
+pub fn initializeWithDynamicPlugins(app: *engine.App, allocator: std.mem.Allocator, io: std.Io, plugins: []const []const u8) !usize {
+    var context = PluginLoadContext{ .allocator = allocator, .io = io, .plugins = plugins };
+    try app.initializeWithPreStart(loadPluginsBeforeModuleStart, &context);
+    return context.loaded;
 }
 
 /// Runs the shared headless runtime path from either compiled entrypoint.
@@ -112,8 +139,7 @@ pub fn runHeadless(allocator: std.mem.Allocator, io: std.Io, manifest: *toml_for
     try app.scheduler.addSystem(.{ .name = "runtime.headless_fixed_update", .stage = .fixed_update, .run = headlessFixedUpdateSystem });
     try app.scheduler.addSystem(.{ .name = "runtime.headless_update", .stage = .update, .run = headlessUpdateSystem });
     try app.scheduler.addSystem(.{ .name = "runtime.headless_destroy", .stage = .shutdown, .run = headlessDestroySystem });
-    try app.initialize();
-    const dynamic_loaded = try loadDynamicPlugins(allocator, io, &app, manifest.plugins);
+    const dynamic_loaded = try initializeWithDynamicPlugins(&app, allocator, io, manifest.plugins);
 
     var loaded_script: ?scripting_host.ScriptModuleHandle = null;
     if (entry_script) |path| {

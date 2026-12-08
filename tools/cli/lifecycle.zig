@@ -125,6 +125,11 @@ pub fn dispatch(init: std.process.Init, args: anytype, command: []const u8) !boo
         }
         try project.buildManaged(allocator, io, (try project.managedProfile(allocator, io)).?, if (test_suite) "test" else if (check) "check" else "runtime", optimize, init.environ_map.get("ZENGY_WGPU_ROOT"), init.environ_map.get("ZENGY_SDL3_ROOT"));
     } else {
+        if (test_suite and ctx == .package and @import("package_dependencies.zig").isManaged(io)) {
+            // Native requirements are runtime artifacts, not Zig imports. Restore the
+            // lock before tests so their exact plugin revisions are available locally.
+            try @import("install.zig").restoreLocked(allocator, io);
+        }
         if (check) {
             try process.runArgv(allocator, io, &.{ "zig", "build", "check", optimize });
             return true;

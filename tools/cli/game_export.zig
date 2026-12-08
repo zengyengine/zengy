@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const project = @import("project.zig");
 const catalog = @import("catalog.zig");
 const process = @import("process.zig");
+const package_manifest = @import("pkg_manifest.zig");
 const toml = @import("toml_format").TomlService;
 
 const engine_license = @embedFile("embedded_licenses/LICENSE-Zengy.txt");
@@ -91,7 +92,9 @@ fn copyContent(a: std.mem.Allocator, io: std.Io, dest: std.Io.Dir, root: []const
 }
 
 fn copyNative(a: std.mem.Allocator, io: std.Io, dest: std.Io.Dir, entry: catalog.LockEntry) !void {
-    const revision = if (entry.local_path != null) "local" else entry.commit;
+    const revision = if (entry.artifact_revision.len != 0)
+        try catalog.hostArtifactRevision(a, entry.artifact_revision, @tagName(builtin.os.tag), @tagName(builtin.cpu.arch))
+    else if (entry.local_path != null) "local" else entry.commit;
     const cwd = std.Io.Dir.cwd();
     const root = try std.fmt.allocPrint(a, ".zengy/plugins/{s}/{s}", .{ entry.name, revision });
     const receipt = try std.fmt.allocPrint(a, "{s}/entry.txt", .{root});
@@ -122,6 +125,20 @@ fn copyDesktopLibraries(a: std.mem.Allocator, io: std.Io, dest: std.Io.Dir) !voi
     };
     for (names) |name| {
         try copyFile(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "zig-out/bin/{s}", .{name}), dest, name);
+    }
+}
+
+fn copyExternalRuntimeArtifacts(a: std.mem.Allocator, io: std.Io, dest: std.Io.Dir, lock: catalog.Lock) !void {
+    for (lock.packages) |entry| {
+        if (entry.integration_manifest.len == 0) continue;
+        const manifest = try package_manifest.parse(a, entry.integration_manifest);
+        for (manifest.installs) |install| {
+            if (!package_manifest.platformMatches(install.platforms, package_manifest.host_platform)) continue;
+            const basename = std.fs.path.basename(install.path);
+            if (!safePath(basename)) return error.InvalidExternalRuntimePath;
+            const source = try std.fmt.allocPrint(a, "zig-out/bin/{s}", .{basename});
+            try copyFile(io, std.Io.Dir.cwd(), source, dest, basename);
+        }
     }
 }
 
@@ -167,6 +184,61 @@ fn writeLicenses(io: std.Io, dest: std.Io.Dir, desktop: bool) !void {
     }
 }
 
+fn validatePackageLicenseRequirements(a: std.mem.Allocator, lock: catalog.Lock) !void {
+    for (lock.packages) |entry| {
+        if (entry.integration_manifest.len == 0) continue;
+        const manifest = try package_manifest.parse(a, entry.integration_manifest);
+        var installs_runtime_artifacts = false;
+        for (manifest.installs) |install| {
+            if (package_manifest.platformMatches(install.platforms, package_manifest.host_platform)) installs_runtime_artifacts = true;
+        }
+        if (installs_runtime_artifacts and manifest.license_files.len == 0) return error.PackageLicenseFilesRequired;
+    }
+}
+
+fn copyPackageLicenses(a: std.mem.Allocator, io: std.Io, dest: std.Io.Dir, lock: catalog.Lock) !void {
+    const cwd = std.Io.Dir.cwd();
+    for (lock.packages) |entry| {
+        if (entry.integration_manifest.len == 0) continue;
+        const manifest = try package_manifest.parse(a, entry.integration_manifest);
+        if (manifest.license_files.len == 0) continue;
+        if (!safePath(entry.name)) return error.InvalidPackageLicenseName;
+        const source_path = try @import("install.zig").materializeLockedPackageSource(a, io, entry);
+        const source = try cwd.openDir(io, source_path, .{ .follow_symlinks = false });
+        defer source.close(io);
+        for (manifest.license_files) |license_path| {
+            if (!safePath(license_path)) return error.InvalidPackageLicensePath;
+            const output_path = try std.fmt.allocPrint(a, "licenses/packages/{s}/{s}", .{ entry.name, license_path });
+            copyFile(io, source, license_path, dest, output_path) catch |err| switch (err) {
+                error.FileNotFound => return error.PackageLicenseFileMissing,
+                else => return err,
+            };
+        }
+    }
+}
+
+test "package export requires licenses for host runtime artifacts" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const artifact = try std.fmt.allocPrint(
+        a,
+        "name = \"external-runtime\"\nlicense_files = [\"LICENSE\"]\n[[dependency]]\nname = \"runtime\"\nurl = \"https://example.invalid/runtime.zip\"\nplatforms = [\"{s}\"]\n[[install]]\ndependency = \"runtime\"\npath = \"bin/runtime.dll\"\nplatforms = [\"{s}\"]\n",
+        .{ package_manifest.host_platform, package_manifest.host_platform },
+    );
+    defer a.free(artifact);
+    const missing = try std.fmt.allocPrint(
+        a,
+        "name = \"external-runtime\"\n[[dependency]]\nname = \"runtime\"\nurl = \"https://example.invalid/runtime.zip\"\nplatforms = [\"{s}\"]\n[[install]]\ndependency = \"runtime\"\npath = \"bin/runtime.dll\"\nplatforms = [\"{s}\"]\n",
+        .{ package_manifest.host_platform, package_manifest.host_platform },
+    );
+    defer a.free(missing);
+    const valid_lock = catalog.Lock{ .packages = &.{.{ .name = "external-runtime", .version = "1.0.0", .module = "external_runtime", .kind = .zig_module, .commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .zig_hash = "runtime-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .integration_manifest = artifact }} };
+    try validatePackageLicenseRequirements(a, valid_lock);
+    const invalid_lock = catalog.Lock{ .packages = &.{.{ .name = "external-runtime", .version = "1.0.0", .module = "external_runtime", .kind = .zig_module, .commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .zig_hash = "runtime-1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .integration_manifest = missing }} };
+    try std.testing.expectError(error.PackageLicenseFilesRequired, validatePackageLicenseRequirements(a, invalid_lock));
+}
+
 pub fn dispatch(init: std.process.Init, args: anytype) !void {
     const a = init.gpa;
     const io = init.io;
@@ -196,6 +268,7 @@ pub fn dispatch(init: std.process.Init, args: anytype) !void {
     if (std.mem.eql(u8, profile, "headless") and !std.mem.eql(u8, manifest.mode, "headless")) return error.ExportProfileMismatch;
     const desktop = std.mem.eql(u8, profile, "desktop");
     const lock = try catalog.readLock(alloc, io);
+    try validatePackageLicenseRequirements(alloc, lock);
     try project.buildManaged(a, io, profile, "runtime", "-Doptimize=ReleaseSafe", init.environ_map.get("ZENGY_WGPU_ROOT"), init.environ_map.get("ZENGY_SDL3_ROOT"));
     try cwd.createDir(io, output, .default_dir);
     errdefer cwd.deleteTree(io, output) catch {};
@@ -213,6 +286,8 @@ pub fn dispatch(init: std.process.Init, args: anytype) !void {
     for (lock.packages) |entry| {
         if (entry.kind == .native_plugin) try copyNative(alloc, io, dest, entry);
     }
+    try copyPackageLicenses(alloc, io, dest, lock);
+    try copyExternalRuntimeArtifacts(alloc, io, dest, lock);
     try writeLicenses(io, dest, desktop);
     if (builtin.os.tag == .macos and desktop) try relocateMacRuntime(alloc, io, output);
     const readme = try dest.createFile(io, "RUN.txt", .{ .exclusive = true });

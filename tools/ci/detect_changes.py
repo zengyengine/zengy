@@ -12,7 +12,11 @@ import subprocess
 PLATFORMS = ["ubuntu-24.04", "windows-2025", "macos-15"]
 DOC_FILES = {"README.md", "CONTRIBUTING.md", "AGENTS.md", "RELEASING.md",
              "CI.md", "SECURITY.md", "CODE_OF_CONDUCT.md"}
-CLI_TESTS = {"tools/ci/cli_lifecycle_smoke.py", "tools/ci/cli_fast_smoke.py"}
+CLI_TESTS = {
+    "tools/ci/cli_lifecycle_smoke.py",
+    "tools/ci/cli_fast_smoke.py",
+    "tools/ci/sdk_migration_smoke.py",
+}
 
 def classify(paths, event, ref, force_full=False):
     # Manual, nightly and stable main pushes always exercise the full matrix.

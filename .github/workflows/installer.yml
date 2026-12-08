@@ -1,0 +1,36 @@
+name: Installer smoke
+on:
+  pull_request:
+    branches: [main, 'release/**']
+    paths:
+      - '.github/workflows/installer.yml'
+      - 'tools/install.ps1'
+      - 'tools/install.sh'
+      - 'tools/ci/installer_smoke.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/installer.yml'
+      - 'tools/install.ps1'
+      - 'tools/install.sh'
+      - 'tools/ci/installer_smoke.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    name: Smoke ${{ matrix.os }} installer
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exercise install, checksum rejection, update and uninstall
+        run: python tools/ci/installer_smoke.py

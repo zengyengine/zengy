@@ -215,7 +215,7 @@ pub fn dependencyDeclaration(allocator: std.mem.Allocator, source: []const u8, n
 }
 
 /// Read the root SDK version using Zig tokens rather than matching nested dependency text.
-pub fn rootVersionMatches(allocator: std.mem.Allocator, source: []const u8, version: []const u8) !bool {
+pub fn rootVersion(allocator: std.mem.Allocator, source: []const u8) ![]const u8 {
     try validateZon(allocator, source);
     const terminated = try allocator.dupeSentinel(u8, source, 0);
     defer allocator.free(terminated);
@@ -223,7 +223,7 @@ pub fn rootVersionMatches(allocator: std.mem.Allocator, source: []const u8, vers
     var depth: i32 = 0;
     while (true) {
         const token = tokenizer.next();
-        if (token.tag == .eof) return false;
+        if (token.tag == .eof) return error.MissingRootVersion;
         if (token.tag == .l_brace) depth += 1;
         if (token.tag == .r_brace) depth -= 1;
         if (depth != 1 or token.tag != .period) continue;
@@ -233,12 +233,19 @@ pub fn rootVersionMatches(allocator: std.mem.Allocator, source: []const u8, vers
             if (name_token.tag == .r_brace) depth -= 1;
             continue;
         }
-        if (tokenizer.next().tag != .equal) return false;
+        if (tokenizer.next().tag != .equal) return error.InvalidRootVersion;
         const value = tokenizer.next();
-        if (value.tag != .string_literal) return false;
+        if (value.tag != .string_literal) return error.InvalidRootVersion;
         const literal = tokenText(source, value);
-        return literal.len >= 2 and std.mem.eql(u8, literal[1 .. literal.len - 1], version);
+        if (literal.len < 2) return error.InvalidRootVersion;
+        return allocator.dupe(u8, literal[1 .. literal.len - 1]);
     }
+}
+
+pub fn rootVersionMatches(allocator: std.mem.Allocator, source: []const u8, version: []const u8) !bool {
+    const actual = try rootVersion(allocator, source);
+    defer allocator.free(actual);
+    return std.mem.eql(u8, actual, version);
 }
 
 pub fn removeDependencyField(allocator: std.mem.Allocator, source: []const u8, name: []const u8) ![]u8 {

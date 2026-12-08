@@ -63,6 +63,7 @@ pub const Manifest = struct {
     version: []const u8 = "",
     engine: []const u8 = "",
     entry: []const u8 = "",
+    license_files: []const []const u8 = &.{},
     dependencies: []const Dependency = &.{},
     installs: []const Install = &.{},
     integration: ?Integration = null,
@@ -79,6 +80,10 @@ pub const Error = error{
     InvalidPath,
     InvalidPlatform,
     UnknownDependency,
+    DuplicateDependency,
+    DuplicateInstallDestination,
+    DuplicateLicenseFile,
+    InstallPlatformUnavailable,
     InvalidIntegration,
     DuplicateIntegrationField,
     NoAnchor,
@@ -104,6 +109,7 @@ pub fn parse(arena: std.mem.Allocator, src: []const u8) Error!Manifest {
     var deps: std.ArrayList(Dependency) = .empty;
     var installs: std.ArrayList(Install) = .empty;
     var required: std.ArrayList(PackageRequirement) = .empty;
+    var license_files_declared = false;
     var section: Section = .top;
 
     var lines = std.mem.splitScalar(u8, src, '\n');
@@ -146,6 +152,10 @@ pub fn parse(arena: std.mem.Allocator, src: []const u8) Error!Manifest {
                     m.engine = try parseString(value);
                 } else if (std.mem.eql(u8, key, "entry")) {
                     m.entry = try parseString(value);
+                } else if (std.mem.eql(u8, key, "license_files")) {
+                    if (license_files_declared) return error.DuplicateLicenseFile;
+                    license_files_declared = true;
+                    m.license_files = try parseStringArray(arena, value);
                 } else return error.UnknownKey;
             },
             .integration => {
@@ -307,6 +317,12 @@ fn validate(m: Manifest) Error!void {
     }
     if (m.name.len != 0 and !isPackageName(m.name)) return error.InvalidName;
     if (m.entry.len != 0 and !isSafePath(m.entry)) return error.InvalidPath;
+    for (m.license_files, 0..) |path, index| {
+        if (!isSafePath(path)) return error.InvalidPath;
+        for (m.license_files[0..index]) |previous| {
+            if (std.mem.eql(u8, previous, path)) return error.DuplicateLicenseFile;
+        }
+    }
 
     if (m.requires.len != 0 and m.integration == null) return error.InvalidIntegration;
     for (m.requires, 0..) |requirement, index| {
@@ -319,20 +335,40 @@ fn validate(m: Manifest) Error!void {
             if (std.mem.eql(u8, previous.name, requirement.name)) return error.InvalidValue;
         }
     }
-    for (m.dependencies) |d| {
+    for (m.dependencies, 0..) |d, index| {
         if (!isIdent(d.name)) return error.InvalidName;
         if (!std.mem.startsWith(u8, d.url, "https://")) return error.InvalidUrl;
         for (d.url) |c| if (c <= 0x20 or c == 0x7f or c == '"' or c == '\\' or c == '\'') return error.InvalidUrl;
         for (d.platforms) |p| if (!isPlatform(p)) return error.InvalidPlatform;
+        for (m.dependencies[0..index]) |previous| if (std.mem.eql(u8, previous.name, d.name)) return error.DuplicateDependency;
     }
-    for (m.installs) |i| {
+    for (m.installs, 0..) |i, index| {
         if (!isSafePath(i.path)) return error.InvalidPath;
         for (i.platforms) |p| if (!isPlatform(p)) return error.InvalidPlatform;
-        var known = false;
+        var known: ?Dependency = null;
         for (m.dependencies) |d| {
-            if (std.mem.eql(u8, d.name, i.dependency)) known = true;
+            if (std.mem.eql(u8, d.name, i.dependency)) known = d;
         }
-        if (!known) return error.UnknownDependency;
+        const dependency = known orelse return error.UnknownDependency;
+        if (dependency.platforms.len != 0) {
+            if (i.platforms.len == 0) return error.InstallPlatformUnavailable;
+            for (i.platforms) |platform| {
+                var available = false;
+                for (dependency.platforms) |candidate| if (std.mem.eql(u8, candidate, platform)) {
+                    available = true;
+                };
+                if (!available) return error.InstallPlatformUnavailable;
+            }
+        }
+        for (m.installs[0..index]) |previous| {
+            const left = basename(previous.path);
+            const right = basename(i.path);
+            if (!std.mem.eql(u8, left, right)) continue;
+            if (previous.platforms.len == 0 or i.platforms.len == 0) return error.DuplicateInstallDestination;
+            for (previous.platforms) |left_platform| for (i.platforms) |right_platform| {
+                if (std.mem.eql(u8, left_platform, right_platform)) return error.DuplicateInstallDestination;
+            };
+        }
     }
 }
 
@@ -352,6 +388,12 @@ fn endMarker(arena: std.mem.Allocator, pkg: []const u8) Error![]u8 {
 /// Renders the marker-delimited hook block (no trailing newline). Requires `b` and `target`
 /// in scope at the anchor; platform gating happens at build time so cross-compiling works.
 pub fn renderBlock(arena: std.mem.Allocator, pkg: []const u8, m: Manifest) Error![]u8 {
+    return renderBlockForStep(arena, pkg, m, "b.getInstallStep()");
+}
+
+/// Render managed-game runtime artifact hooks onto a caller-owned build step.
+/// The managed `runtime` step does not run Zig's default `install` step.
+pub fn renderBlockForStep(arena: std.mem.Allocator, pkg: []const u8, m: Manifest, step: []const u8) Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, try std.fmt.allocPrint(arena, "    {s}\n", .{try beginMarker(arena, pkg)}));
     for (m.installs) |i| {
@@ -370,12 +412,12 @@ pub fn renderBlock(arena: std.mem.Allocator, pkg: []const u8, m: Manifest) Error
             arena,
             \\    if ({s}) {{
             \\        if (b.lazyDependency("{s}", .{{}})) |zengy_dep| {{
-            \\            b.getInstallStep().dependOn(&b.addInstallBinFile(zengy_dep.path("{s}"), "{s}").step);
+            \\            {s}.dependOn(&b.addInstallBinFile(zengy_dep.path("{s}"), "{s}").step);
             \\        }}
             \\    }}
             \\
         ,
-            .{ cond.items, i.dependency, i.path, basename(i.path) },
+            .{ cond.items, i.dependency, step, i.path, basename(i.path) },
         ));
     }
     try out.appendSlice(arena, try std.fmt.allocPrint(arena, "    {s}", .{try endMarker(arena, pkg)}));
@@ -429,6 +471,39 @@ pub fn applyBlock(arena: std.mem.Allocator, build_zig: []const u8, pkg: []const 
     return out.items;
 }
 
+/// Removes one package-owned hook block without disturbing user code or other packages.
+/// Missing blocks are treated as already removed; malformed or duplicate markers fail closed.
+pub fn removeBlock(arena: std.mem.Allocator, build_zig: []const u8, pkg: []const u8) Error![]u8 {
+    const begin = try beginMarker(arena, pkg);
+    const end = try endMarker(arena, pkg);
+    var out: std.ArrayList(u8) = .empty;
+    var in_block = false;
+    var removed = false;
+    var lines = std.mem.splitScalar(u8, build_zig, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.eql(u8, trimmed, begin)) {
+            if (in_block or removed) return error.DuplicateIntegrationField;
+            in_block = true;
+            removed = true;
+            continue;
+        }
+        if (std.mem.eql(u8, trimmed, end)) {
+            if (!in_block) return error.InvalidIntegration;
+            in_block = false;
+            continue;
+        }
+        if (in_block) continue;
+        if (out.items.len != 0) try out.append(arena, '\n');
+        try out.appendSlice(arena, line);
+    }
+    if (in_block) return error.UnterminatedBlock;
+    if (!removed) return arena.dupe(u8, build_zig);
+    // splitScalar omits the final empty segment, so retain the original newline convention.
+    if (std.mem.endsWith(u8, build_zig, "\n")) try out.append(arena, '\n');
+    return out.items;
+}
+
 test "parse sdl3-style manifest" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -470,6 +545,28 @@ test "parse rejects unsafe manifests" {
     try std.testing.expectError(error.UnknownSection, parse(a, "[run]\n"));
 }
 
+test "license file declarations require unique safe relative paths" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const manifest = try parse(a,
+        \\name = "sample"
+        \\license_files = ["LICENSE", "licenses/THIRD-PARTY.txt"]
+    );
+    try std.testing.expectEqual(@as(usize, 2), manifest.license_files.len);
+    try std.testing.expectEqualStrings("LICENSE", manifest.license_files[0]);
+    try std.testing.expectEqualStrings("licenses/THIRD-PARTY.txt", manifest.license_files[1]);
+
+    try std.testing.expectError(error.InvalidPath, parse(a, "license_files = [\"../LICENSE\"]\n"));
+    try std.testing.expectError(error.InvalidPath, parse(a, "license_files = [\"/LICENSE\"]\n"));
+    try std.testing.expectError(error.InvalidPath, parse(a, "license_files = [\"C:/LICENSE\"]\n"));
+    try std.testing.expectError(error.InvalidValue, parse(a, "license_files = [\"licenses\\\\LICENSE\"]\n"));
+    try std.testing.expectError(error.InvalidPath, parse(a, "license_files = [\"licenses//LICENSE\"]\n"));
+    try std.testing.expectError(error.DuplicateLicenseFile, parse(a, "license_files = [\"LICENSE\", \"LICENSE\"]\n"));
+    try std.testing.expectError(error.DuplicateLicenseFile, parse(a, "license_files = []\nlicense_files = []\n"));
+}
+
 test "block render and idempotent apply" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -496,6 +593,14 @@ test "block render and idempotent apply" {
 
     const changed = try applyBlock(a, once, "sdl3", "    // zengy:begin sdl3\n    // zengy:end sdl3");
     try std.testing.expect(std.mem.indexOf(u8, changed, "lazyDependency") == null);
+
+    const other = try applyBlock(a, once, "physics-jolt", "    // zengy:begin physics-jolt\n    // zengy:end physics-jolt");
+    const without_sdl = try removeBlock(a, other, "sdl3");
+    try std.testing.expect(std.mem.indexOf(u8, without_sdl, "zengy:begin sdl3") == null);
+    try std.testing.expect(std.mem.indexOf(u8, without_sdl, "zengy:begin physics-jolt") != null);
+    const twice_removed = try removeBlock(a, without_sdl, "sdl3");
+    try std.testing.expectEqualStrings(without_sdl, twice_removed);
+    try std.testing.expectError(error.UnterminatedBlock, removeBlock(a, "// zengy:begin sdl3\n", "sdl3"));
 
     try std.testing.expectError(error.NoAnchor, applyBlock(a, "pub fn build() void {}\n", "sdl3", block));
     try std.testing.expectError(error.UnterminatedBlock, applyBlock(a, "// zengy:begin sdl3\n", "sdl3", block));
@@ -553,4 +658,52 @@ test "managed package requirements use explicit exact versions and sources" {
     try std.testing.expectEqualStrings("../wind", parsed.requires[1].source);
     try std.testing.expectError(error.InvalidValue, parse(a, base ++ "[[requires]]\nname = \"wind\"\nversion = \"^1.2.3\"\n"));
     try std.testing.expectError(error.InvalidValue, parse(a, base ++ "[[requires]]\nname = \"wind\"\nversion = \"1.2.3\"\n[[requires]]\nname = \"wind\"\nversion = \"1.2.3\"\n"));
+}
+
+test "external dependency names and runtime destinations cannot collide" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const base = "name = \"sample\"\nversion = \"0.1.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"sample\"\nentry = \"module\"\n";
+    try std.testing.expectError(error.DuplicateDependency, parse(a, base ++
+        \\[[dependency]]
+        \\name = "runtime"
+        \\url = "https://example.com/a.zip"
+        \\[[dependency]]
+        \\name = "runtime"
+        \\url = "https://example.com/b.zip"
+    ));
+    try std.testing.expectError(error.DuplicateInstallDestination, parse(a, base ++
+        \\[[dependency]]
+        \\name = "runtime"
+        \\url = "https://example.com/a.zip"
+        \\[[install]]
+        \\dependency = "runtime"
+        \\path = "x64/runtime.dll"
+        \\platforms = ["windows-x86_64"]
+        \\[[install]]
+        \\dependency = "runtime"
+        \\path = "arm64/runtime.dll"
+        \\platforms = ["windows-x86_64"]
+    ));
+}
+
+test "runtime install platform filters must be covered by their artifact dependency" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectError(error.InstallPlatformUnavailable, parse(a,
+        \\name = "sample"
+        \\version = "0.1.0"
+        \\engine = "0.3.0"
+        \\[integration]
+        \\registration = "native"
+        \\[[dependency]]
+        \\name = "win_sdk"
+        \\url = "https://example.com/runtime.zip"
+        \\platforms = ["windows-x86_64"]
+        \\[[install]]
+        \\dependency = "win_sdk"
+        \\path = "bin/runtime.dll"
+    ));
 }

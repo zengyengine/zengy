@@ -13,6 +13,58 @@ const cwdFileExists = @import("process.zig").cwdFileExists;
 const runArgvIn = @import("process.zig").runArgvIn;
 const writeFileRelative = @import("project.zig").writeFileRelative;
 
+fn excludedArtifactSource(path: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".git") or std.mem.eql(u8, part, ".zig-cache") or std.mem.eql(u8, part, "zig-out") or std.mem.eql(u8, part, "target") or std.mem.eql(u8, part, "zig-pkg") or std.mem.eql(u8, part, ".zengy")) return true;
+    }
+    return false;
+}
+
+fn pathLessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+    return std.mem.lessThan(u8, lhs, rhs);
+}
+
+fn updateDirectoryDigest(allocator: std.mem.Allocator, io: std.Io, hasher: *std.crypto.hash.sha2.Sha256, root_path: []const u8) !void {
+    var root = try std.Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true, .follow_symlinks = false });
+    defer root.close(io);
+    var walker = try root.walk(allocator);
+    defer walker.deinit();
+    var paths: std.ArrayList([]const u8) = .empty;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or excludedArtifactSource(entry.path)) continue;
+        try paths.append(allocator, try allocator.dupe(u8, entry.path));
+    }
+    defer for (paths.items) |path| allocator.free(path);
+    std.mem.sort([]const u8, paths.items, {}, pathLessThan);
+    for (paths.items) |path| {
+        const bytes = try root.readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024));
+        defer allocator.free(bytes);
+        hasher.update(path);
+        hasher.update("\x00");
+        hasher.update(bytes);
+        hasher.update("\x00");
+    }
+}
+
+/// Compute a stable host-specific native build slot from SDK and package source identity.
+pub fn nativeArtifactRevision(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo, sdk_revision: []const u8) ![]const u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(if (sdk_revision.len == 0) @import("catalog.zig").engine_version else sdk_revision);
+    hasher.update("\x00");
+    hasher.update(pkg.name);
+    hasher.update("\x00");
+    if (pkg.local_path) |path| {
+        try updateDirectoryDigest(allocator, io, &hasher, path);
+    } else {
+        hasher.update(pkg.commit);
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return allocator.dupe(u8, hex[0..40]);
+}
+
 fn fetchArchiveHash(allocator: std.mem.Allocator, io: std.Io, url: []const u8) ![]u8 {
     const result = try std.process.run(allocator, io, .{ .argv = &.{ "zig", "fetch", url } });
     defer allocator.free(result.stdout);
@@ -37,6 +89,68 @@ fn verifyPackageArchive(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialP
     }
 }
 
+fn findNativeLibrary(allocator: std.mem.Allocator, io: std.Io, directory: []const u8) ![]const u8 {
+    var installed = try std.Io.Dir.cwd().openDir(io, directory, .{ .iterate = true });
+    defer installed.close(io);
+    var iter = installed.iterate();
+    var library: ?[]u8 = null;
+    defer if (library) |name| allocator.free(name);
+    while (try iter.next(io)) |entry| {
+        if (entry.kind != .file or !isPluginLib(entry.name)) continue;
+        if (library != null) return error.AmbiguousNativePluginEntry;
+        for (entry.name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return error.InvalidPluginEntry;
+        library = try allocator.dupe(u8, entry.name);
+    }
+    return allocator.dupe(u8, library orelse return error.PluginBuildOutputMissing);
+}
+
+fn existingNativeLibrary(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, revision: []const u8) !?[]const u8 {
+    const receipt = try std.fmt.allocPrint(allocator, "{s}/entry.txt", .{directory});
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, receipt, allocator, .limited(4096)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer allocator.free(bytes);
+    const value = std.mem.trim(u8, bytes, " \r\n\t");
+    const separator = std.mem.indexOfScalar(u8, value, '/') orelse return error.InvalidPluginEntry;
+    const name = value[separator + 1 ..];
+    if (!std.mem.eql(u8, value[0..separator], revision) or !isPluginLib(name)) return error.ArtifactRevisionCollision;
+    const library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ directory, name });
+    if (!fileExists(allocator, io, ".", library)) return error.PluginBuildOutputMissing;
+    return @as(?[]const u8, try allocator.dupe(u8, name));
+}
+
+/// Capture immutable Zig content hashes for every artifact declared by a package.
+/// Hash all platforms so the lock remains portable when restored on another host.
+fn pinExternalDependencies(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo, manifest_bytes: []const u8) !OfficialPackageInfo {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const manifest = try pkg_manifest.parse(a, manifest_bytes);
+    const pins = try a.alloc(@import("catalog.zig").ExternalDependency, manifest.dependencies.len);
+    for (manifest.dependencies, 0..) |dependency, index| {
+        pins[index] = .{
+            .name = dependency.name,
+            .url = dependency.url,
+            .zig_hash = try fetchArchiveHash(a, io, dependency.url),
+            .platforms = dependency.platforms,
+        };
+    }
+    var result = pkg;
+    const copied_pins = try allocator.dupe(@import("catalog.zig").ExternalDependency, pins);
+    // The pin fields point into the temporary parse arena; duplicate their nested slices too.
+    for (copied_pins, pins) |*pin, original| {
+        pin.name = try allocator.dupe(u8, original.name);
+        pin.url = try allocator.dupe(u8, original.url);
+        pin.zig_hash = try allocator.dupe(u8, original.zig_hash);
+        const platforms = try allocator.alloc([]const u8, original.platforms.len);
+        for (original.platforms, 0..) |platform, i| platforms[i] = try allocator.dupe(u8, platform);
+        pin.platforms = platforms;
+    }
+    result.external_dependencies = copied_pins;
+    return result;
+}
+
 /// Materialize the verified native plugin revision in an isolated, commit-addressed cache.
 fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) !void {
     const cache_dir = try std.fmt.allocPrint(allocator, ".zengy/cache/official/{s}/{s}", .{ pkg.name, pkg.commit });
@@ -59,29 +173,42 @@ fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: Official
     }
     try runArgvIn(allocator, io, &.{ "git", "fetch", "--depth=1", pkg.repository, pkg.commit }, cache_dir);
     try runArgvIn(allocator, io, &.{ "git", "checkout", "--detach", pkg.commit }, cache_dir);
-    const destination = try std.fmt.allocPrint(allocator, ".zengy/plugins/{s}/{s}", .{ pkg.name, pkg.commit });
+    const revision = if (pkg.artifact_revision.len != 0)
+        try @import("catalog.zig").hostArtifactRevision(allocator, pkg.artifact_revision, @tagName(builtin.os.tag), @tagName(builtin.cpu.arch))
+    else
+        pkg.commit;
+    const destination = try std.fmt.allocPrint(allocator, ".zengy/plugins/{s}/{s}", .{ pkg.name, revision });
     defer allocator.free(destination);
-    try compileAndInstallPluginDirTo(allocator, io, cache_dir, pkg.name, destination);
-    var installed = try std.Io.Dir.cwd().openDir(io, destination, .{ .iterate = true });
-    defer installed.close(io);
-    var iter = installed.iterate();
-    var library: ?[]u8 = null;
+    const staging = try std.fmt.allocPrint(allocator, ".zengy/plugins/{s}/.stage-{s}", .{ pkg.name, revision });
+    defer std.Io.Dir.cwd().deleteTree(io, staging) catch {};
+    var library = try existingNativeLibrary(allocator, io, destination, revision);
     defer if (library) |name| allocator.free(name);
-    while (try iter.next(io)) |entry| {
-        if (entry.kind != .file or !isPluginLib(entry.name)) continue;
-        if (library != null) return error.AmbiguousNativePluginEntry;
-        for (entry.name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return error.InvalidPluginEntry;
-        library = try allocator.dupe(u8, entry.name);
+    if (library == null) {
+        try std.Io.Dir.cwd().deleteTree(io, staging);
+        if (std.Io.Dir.cwd().access(io, destination, .{})) |_| {
+            return error.ArtifactRevisionCollision;
+        } else |err| if (err != error.FileNotFound) return err;
+        try compileAndInstallPluginDirTo(allocator, io, cache_dir, pkg.name, staging);
+        library = try findNativeLibrary(allocator, io, staging);
+        const receipt = try std.fmt.allocPrint(allocator, "{s}/entry.txt", .{staging});
+        const value = try std.fmt.allocPrint(allocator, "{s}/{s}\n", .{ revision, library.? });
+        try writeFileRelative(io, receipt, value);
     }
-    const name = library orelse return error.PluginBuildOutputMissing;
-    try provisionPackageDir(allocator, io, cache_dir);
-    const receipt = try std.fmt.allocPrint(allocator, ".zengy/plugins/{s}/entry.txt", .{pkg.name});
-    defer allocator.free(receipt);
-    const value = try std.fmt.allocPrint(allocator, "{s}/{s}\n", .{ pkg.commit, name });
-    defer allocator.free(value);
+    const name = library.?;
+    try provisionPackageDirWithPins(allocator, io, cache_dir, pkg.external_dependencies);
     const revision_receipt = try std.fmt.allocPrint(allocator, "{s}/entry.txt", .{destination});
     defer allocator.free(revision_receipt);
-    try writeFileRelative(io, revision_receipt, value);
+    if (!fileExists(allocator, io, ".", revision_receipt)) {
+        try std.Io.Dir.cwd().rename(staging, std.Io.Dir.cwd(), destination, io);
+    }
+    const receipt = try std.fmt.allocPrint(allocator, ".zengy/plugins/{s}/entry.txt", .{pkg.name});
+    defer allocator.free(receipt);
+    const value = try std.fmt.allocPrint(allocator, "{s}/{s}\n", .{ revision, name });
+    defer allocator.free(value);
+    if (fileExists(allocator, io, ".", revision_receipt)) {
+        const verified = try existingNativeLibrary(allocator, io, destination, revision);
+        if (verified) |verified_name| allocator.free(verified_name) else return error.PluginBuildOutputMissing;
+    } else try writeFileRelative(io, revision_receipt, value);
     try writeFileRelative(io, receipt, value);
     if ((try @import("project.zig").managedProfile(allocator, io)) != null) {
         std.debug.print("[zengy] Installed '{s}'. Managed composition selects this provider automatically.\n", .{pkg.name});
@@ -90,41 +217,69 @@ fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: Official
     }
 }
 
+/// Materialize a verified package commit in a CLI-owned source cache for declarative provisioning.
+fn materializePackageSource(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) ![]const u8 {
+    if (pkg.repository.len == 0 or pkg.commit.len != 40) return error.InvalidCommunityPackageIdentity;
+    const dir = try std.fmt.allocPrint(allocator, ".zengy/cache/community/{s}/{s}", .{ pkg.name, pkg.commit });
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    if (!fileExists(allocator, io, dir, ".git")) {
+        try runArgvIn(allocator, io, &.{ "git", "init", "." }, dir);
+    } else {
+        const status = try std.process.run(allocator, io, .{ .argv = &.{ "git", "status", "--porcelain", "--untracked-files=all" }, .cwd = .{ .path = dir } });
+        defer allocator.free(status.stdout);
+        defer allocator.free(status.stderr);
+        switch (status.term) {
+            .exited => |code| if (code != 0 or status.stdout.len != 0) return error.PackageCacheModified,
+            else => return error.PackageCacheInvalid,
+        }
+    }
+    try runArgvIn(allocator, io, &.{ "git", "fetch", "--depth=1", pkg.repository, pkg.commit }, dir);
+    try runArgvIn(allocator, io, &.{ "git", "checkout", "--detach", pkg.commit }, dir);
+    const result = try std.process.run(allocator, io, .{ .argv = &.{ "git", "rev-parse", "HEAD" }, .cwd = .{ .path = dir } });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code != 0 or !std.mem.eql(u8, std.mem.trim(u8, result.stdout, " \r\n\t"), pkg.commit)) return error.PackageCacheInvalid,
+        else => return error.PackageCacheInvalid,
+    }
+    return dir;
+}
+
+/// Resolve a locked package to its editable directory or exact immutable commit cache.
+pub fn materializeLockedPackageSource(allocator: std.mem.Allocator, io: std.Io, entry: @import("catalog.zig").LockEntry) ![]const u8 {
+    if (entry.local_path) |path| return path;
+    const package = try @import("catalog.zig").packageFromLock(allocator, entry);
+    return materializePackageSource(allocator, io, package);
+}
+
 /// Build editable native sources into an isolated local cache. No Git pin or
 /// immutable receipt is fabricated for a local directory.
-fn installNativeLocal(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) !void {
+fn installNativeLocal(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo, provision: bool) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const source = pkg.local_path orelse return error.InvalidLocalPackagePath;
-    const staging = try std.fmt.allocPrint(a, ".zengy/plugins/{s}/local-stage", .{pkg.name});
-    const destination = try std.fmt.allocPrint(a, ".zengy/plugins/{s}/local", .{pkg.name});
+    const source_revision = if (pkg.artifact_revision.len != 0) pkg.artifact_revision else try nativeArtifactRevision(a, io, pkg, "");
+    const revision = try @import("catalog.zig").hostArtifactRevision(a, source_revision, @tagName(builtin.os.tag), @tagName(builtin.cpu.arch));
+    const staging = try std.fmt.allocPrint(a, ".zengy/plugins/{s}/.stage-{s}", .{ pkg.name, revision });
+    const destination = try std.fmt.allocPrint(a, ".zengy/plugins/{s}/{s}", .{ pkg.name, revision });
     const cwd = std.Io.Dir.cwd();
-    // The staging directory is owned by this package installer, never the source checkout.
     try cwd.deleteTree(io, staging);
     defer cwd.deleteTree(io, staging) catch {};
-    try compileAndInstallPluginDirTo(a, io, source, pkg.name, staging);
-    var staged = try cwd.openDir(io, staging, .{ .iterate = true });
-    defer staged.close(io);
-    var iter = staged.iterate();
-    var library: ?[]const u8 = null;
-    while (try iter.next(io)) |entry| {
-        if (entry.kind != .file or !isPluginLib(entry.name)) continue;
-        if (library != null) return error.AmbiguousNativePluginEntry;
-        for (entry.name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return error.InvalidPluginEntry;
-        library = try a.dupe(u8, entry.name);
+    if (try existingNativeLibrary(a, io, destination, revision)) |existing| {
+        defer a.free(existing);
+        if (provision) try provisionPackageDirWithPins(a, io, source, pkg.external_dependencies);
+        return;
     }
-    const name = library orelse return error.PluginBuildOutputMissing;
-    try cwd.createDirPath(io, destination);
-    var installed = try cwd.openDir(io, destination, .{});
-    defer installed.close(io);
-    try staged.copyFile(name, installed, name, io, .{});
-    const receipt = try std.fmt.allocPrint(a, "{s}/entry.txt", .{destination});
-    const value = try std.fmt.allocPrint(a, "local/{s}\n", .{name});
-    var file = try cwd.createFileAtomic(io, receipt, .{ .replace = true });
-    defer file.deinit(io);
-    try file.file.writeStreamingAll(io, value);
-    try file.replace(io);
+    if (cwd.access(io, destination, .{})) |_| return error.ArtifactRevisionCollision else |err| if (err != error.FileNotFound) return err;
+    try compileAndInstallPluginDirTo(a, io, source, pkg.name, staging);
+    const name = try findNativeLibrary(a, io, staging);
+    defer a.free(name);
+    const receipt = try std.fmt.allocPrint(a, "{s}/entry.txt", .{staging});
+    const value = try std.fmt.allocPrint(a, "{s}/{s}\n", .{ revision, name });
+    try writeFileRelative(io, receipt, value);
+    if (provision) try provisionPackageDirWithPins(a, io, source, pkg.external_dependencies);
+    try cwd.rename(staging, cwd, destination, io);
 }
 
 /// Rebuild local native packages before each managed run, after the composer
@@ -134,27 +289,91 @@ pub fn refreshLocalNative(allocator: std.mem.Allocator, io: std.Io) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const catalog = @import("catalog.zig");
-    const lock = try catalog.readLock(a, io);
-    for (lock.packages) |entry| {
-        if (entry.local_path != null and entry.kind == .native_plugin) {
-            try installNativeLocal(a, io, try catalog.packageFromLock(a, entry));
+    var lock = try catalog.readLock(a, io);
+    const entries = try a.dupe(catalog.LockEntry, lock.packages);
+    var changed = false;
+    for (entries) |*entry| {
+        if (entry.local_path == null or entry.kind != .native_plugin) continue;
+        var package = try catalog.packageFromLock(a, entry.*);
+        const source_revision = try nativeArtifactRevision(a, io, package, lock.sdk_revision);
+        const slot = try catalog.hostArtifactRevision(a, source_revision, @tagName(builtin.os.tag), @tagName(builtin.cpu.arch));
+        const directory = try std.fmt.allocPrint(a, ".zengy/plugins/{s}/{s}", .{ entry.name, slot });
+        const present = try existingNativeLibrary(a, io, directory, slot);
+        if (present) |name| a.free(name);
+        if (std.mem.eql(u8, entry.artifact_revision, source_revision) and present != null) continue;
+        package.artifact_revision = source_revision;
+        try installNativeLocal(a, io, package, false);
+        entry.artifact_revision = source_revision;
+        changed = true;
+    }
+    if (changed) {
+        lock.packages = entries;
+        try catalog.writeLock(a, io, lock);
+        const generated = try @import("composer.zig").renderLockForProject(a, io, lock);
+        try @import("composer.zig").writeGenerated(io, generated);
+    }
+}
+
+/// Rebuild locked native packages against a clean local SDK checkout. The lock
+/// caller publishes the returned artifact revisions only after all builds pass.
+pub fn rebindNativePackages(allocator: std.mem.Allocator, io: std.Io, lock: *@import("catalog.zig").Lock, sdk_path: []const u8, sdk_revision: []const u8) !void {
+    const catalog = @import("catalog.zig");
+    const entries = try allocator.dupe(catalog.LockEntry, lock.packages);
+    const previous_fork = g_fork_path;
+    g_fork_path = sdk_path;
+    defer g_fork_path = previous_fork;
+    for (entries) |*entry| {
+        if (entry.kind != .native_plugin) continue;
+        const pkg = try catalog.packageFromLock(allocator, entry.*);
+        const revision = try nativeArtifactRevision(allocator, io, pkg, sdk_revision);
+        entry.artifact_revision = revision;
+        const slot = try catalog.hostArtifactRevision(allocator, revision, @tagName(builtin.os.tag), @tagName(builtin.cpu.arch));
+        const stage = try std.fmt.allocPrint(allocator, ".zengy/plugins/{s}/{s}", .{ entry.name, slot });
+        const receipt = try std.fmt.allocPrint(allocator, "{s}/entry.txt", .{stage});
+        if (fileExists(allocator, io, ".", receipt)) {
+            entry.artifact_revision = revision;
+            continue;
+        }
+        // This revision is not selected by the current lock. Remove a partial
+        // remnant from a prior failed attempt before building into its slot.
+        try std.Io.Dir.cwd().deleteTree(io, stage);
+        var bound = pkg;
+        bound.artifact_revision = revision;
+        if (bound.local_path != null) {
+            try installNativeLocal(allocator, io, bound, false);
+        } else {
+            try installNativeOfficial(allocator, io, bound);
         }
     }
+    lock.packages = entries;
+    lock.sdk_revision = sdk_revision;
 }
 
 /// Read metadata from the exact verified source commit, not a mutable branch.
 fn integrationManifest(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) ![]const u8 {
     const dir = try std.fmt.allocPrint(allocator, ".zengy/cache/metadata/{s}/{s}", .{ pkg.name, pkg.commit });
+    defer allocator.free(dir);
     try std.Io.Dir.cwd().createDirPath(io, dir);
     if (!fileExists(allocator, io, dir, "HEAD")) try runArgvIn(allocator, io, &.{ "git", "init", "--bare", "." }, dir);
     try runArgvIn(allocator, io, &.{ "git", "fetch", "--depth=1", pkg.repository, pkg.commit }, dir);
     const object = try std.fmt.allocPrint(allocator, "{s}:zengy.toml", .{pkg.commit});
+    defer allocator.free(object);
     const result = try std.process.run(allocator, io, .{ .argv = &.{ "git", "show", object }, .cwd = .{ .path = dir } });
+    defer allocator.free(result.stderr);
     switch (result.term) {
-        .exited => |code| if (code != 0) return error.MissingIntegrationMetadata,
-        else => return error.MissingIntegrationMetadata,
+        .exited => |code| if (code != 0) {
+            allocator.free(result.stdout);
+            return error.MissingIntegrationMetadata;
+        },
+        else => {
+            allocator.free(result.stdout);
+            return error.MissingIntegrationMetadata;
+        },
     }
-    if (result.stdout.len > 1024 * 1024) return error.PackageManifestTooLarge;
+    if (result.stdout.len > 1024 * 1024) {
+        allocator.free(result.stdout);
+        return error.PackageManifestTooLarge;
+    }
     return result.stdout;
 }
 
@@ -180,6 +399,7 @@ fn installLocalAlias(a: std.mem.Allocator, io: std.Io, package: OfficialPackageI
     defer a.free(updated);
     try commands.validateZon(a, updated);
     try commands.writeZonAtomically(io, "build.zig.zon", updated);
+    try provisionPackageDirWithPins(a, io, path, package.external_dependencies);
 }
 
 /// Add a pinned GitHub package and its complete declared graph.
@@ -218,7 +438,10 @@ const ManagedPlanner = struct {
         for (plan) |package| {
             if (self.visiting.contains(package.name)) return error.PackageDependencyCycle;
             try verifyPackageArchive(self.a, self.io, package);
-            try self.record(package, try integrationManifest(self.a, self.io, package));
+            const manifest = try integrationManifest(self.a, self.io, package);
+            var pinned = try pinExternalDependencies(self.a, self.io, package, manifest);
+            if (pinned.kind == .native_plugin) pinned.artifact_revision = try nativeArtifactRevision(self.a, self.io, pinned, self.lock.sdk_revision);
+            try self.record(pinned, manifest);
         }
     }
 
@@ -233,7 +456,9 @@ const ManagedPlanner = struct {
             const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, spec, a);
             if (std.mem.eql(u8, root, absolute)) return error.CannotInstallProjectIntoItself;
             const relative = try std.fs.path.relativeAlloc(a, root, null, root, absolute);
-            for (relative) |*c| if (c.* == '\\') { c.* = '/'; };
+            for (relative) |*c| if (c.* == '\\') {
+                c.* = '/';
+            };
             if (!Catalog.validLocalPath(relative)) return error.InvalidLocalPackagePath;
             package.local_path = relative;
             const metadata_path = try std.fs.path.join(a, &.{ relative, "zengy.toml" });
@@ -249,9 +474,8 @@ const ManagedPlanner = struct {
         };
         const metadata = try pkg_manifest.parse(a, bytes);
         const integration = metadata.integration orelse return error.MissingIntegrationMetadata;
-        if (!std.mem.eql(u8, metadata.engine, Catalog.engine_version)) return error.IncompatibleCommunitySdk;
+        if (!std.mem.eql(u8, metadata.engine, self.lock.sdk_version)) return error.IncompatibleCommunitySdk;
         _ = std.SemanticVersion.parse(metadata.version) catch return error.InvalidPackageVersion;
-        if (metadata.dependencies.len != 0 or metadata.installs.len != 0) return error.CommunityProvisioningUnsupported;
         package.name = metadata.name;
         package.version = metadata.version;
         if (expected) |requirement| {
@@ -260,7 +484,9 @@ const ManagedPlanner = struct {
         if (integration.registration == .native_plugin) {
             package.kind = .native_plugin;
             const alias = try a.dupe(u8, metadata.name);
-            for (alias) |*c| if (c.* == '-') { c.* = '_'; };
+            for (alias) |*c| if (c.* == '-') {
+                c.* = '_';
+            };
             package.module = alias;
         } else package.module = integration.module;
         if (self.visiting.contains(package.name)) return error.PackageDependencyCycle;
@@ -282,6 +508,8 @@ const ManagedPlanner = struct {
             edges[i] = .{ .name = requirement.name, .version = requirement.version };
         }
         package.dependencies = edges;
+        package = try pinExternalDependencies(a, io, package, bytes);
+        if (package.kind == .native_plugin) package.artifact_revision = try nativeArtifactRevision(a, io, package, self.lock.sdk_revision);
         try self.record(package, bytes);
         return package;
     }
@@ -308,7 +536,8 @@ pub fn planAuthorDependency(a: std.mem.Allocator, io: std.Io, before: @import("c
         var selected: ?OfficialPackageInfo = null;
         for (plan) |package| {
             try verifyPackageArchive(a, io, package);
-            try planner.record(package, try integrationManifest(a, io, package));
+            const manifest = try integrationManifest(a, io, package);
+            try planner.record(try pinExternalDependencies(a, io, package, manifest), manifest);
             if (std.mem.eql(u8, package.name, name)) selected = package;
         }
         break :blk selected orelse return error.PackageNotPublished;
@@ -317,10 +546,9 @@ pub fn planAuthorDependency(a: std.mem.Allocator, io: std.Io, before: @import("c
 }
 
 pub fn installAuthorAliases(a: std.mem.Allocator, io: std.Io, before: @import("catalog.zig").Lock, plan: []const OfficialPackageInfo) !void {
-    for (plan) |package| if (package.kind == .native_plugin) return error.AuthorNativeDependencyUnsupported;
     const zon = try snapshotZon(a, io) orelse return error.ZigProjectRequired;
     try checkManagedAliases(a, zon, before, plan);
-    try installPlan(a, io, plan);
+    try installPlanForLock(a, io, plan, before);
 }
 
 fn installManagedSource(allocator: std.mem.Allocator, io: std.Io, spec: []const u8, local: bool) !void {
@@ -337,7 +565,7 @@ fn installManagedSource(allocator: std.mem.Allocator, io: std.Io, spec: []const 
     const original_zon = try snapshotZon(a, io) orelse return error.ZigProjectRequired;
     try checkManagedAliases(a, original_zon, before, planner.selected.items);
     errdefer restoreZonOnFailure(io, original_zon);
-    try installPlan(a, io, planner.selected.items);
+    try installPlanForLock(a, io, planner.selected.items, before);
     try catalog.writeLock(a, io, after);
     composer.writeGenerated(io, generated) catch |err| {
         std.debug.print("Package installed; composition will regenerate on next run ({s}).\n", .{@errorName(err)});
@@ -356,7 +584,50 @@ fn checkManagedAliases(allocator: std.mem.Allocator, source: []const u8, before:
             if (std.mem.eql(u8, entry.name, package.name) and std.mem.eql(u8, entry.module, package.module)) owned = true;
         }
         if (!owned and try commands.hasDependency(allocator, source, package.module)) return error.PackageModuleConflict;
+        for (package.external_dependencies) |external| if (std.mem.eql(u8, package.module, external.name)) return error.PackageAliasConflict;
     }
+    for (plan) |package| {
+        for (package.external_dependencies) |external| {
+            if (!(try commands.hasDependency(allocator, source, external.name))) continue;
+            var managed = false;
+            for (before.packages) |previous| {
+                for (previous.external_dependencies) |pin| {
+                    if (std.mem.eql(u8, pin.name, external.name)) managed = true;
+                }
+            }
+            if (!managed) return error.ExternalDependencyAliasConflict;
+        }
+    }
+}
+
+fn externalAliasUsed(lock: @import("catalog.zig").Lock, name: []const u8) bool {
+    for (lock.packages) |entry| for (entry.external_dependencies) |pin| {
+        if (std.mem.eql(u8, pin.name, name)) return true;
+    };
+    return false;
+}
+
+fn declarationMatchesExternalPin(allocator: std.mem.Allocator, declaration: []const u8, pin: @import("catalog.zig").ExternalDependency) !bool {
+    const url_field = try std.fmt.allocPrint(allocator, ".url = \"{s}\"", .{pin.url});
+    defer allocator.free(url_field);
+    const hash_field = try std.fmt.allocPrint(allocator, ".hash = \"{s}\"", .{pin.zig_hash});
+    defer allocator.free(hash_field);
+    return std.mem.indexOf(u8, declaration, url_field) != null and std.mem.indexOf(u8, declaration, hash_field) != null;
+}
+
+/// Remove package-owned external aliases only after the new graph proves no
+/// remaining package uses them. Preserve a declaration changed by the user.
+pub fn pruneExternalAliases(allocator: std.mem.Allocator, source: []const u8, before: @import("catalog.zig").Lock, after: @import("catalog.zig").Lock) ![]const u8 {
+    const commands = @import("plugin_commands.zig");
+    var updated = source;
+    for (before.packages) |entry| for (entry.external_dependencies) |pin| {
+        if (externalAliasUsed(after, pin.name)) continue;
+        if (!(try commands.hasDependency(allocator, updated, pin.name))) continue;
+        const declaration = try commands.dependencyDeclaration(allocator, updated, pin.name);
+        if (!try declarationMatchesExternalPin(allocator, declaration, pin)) continue;
+        updated = try commands.removeDependencyField(allocator, updated, pin.name);
+    };
+    return updated;
 }
 
 fn snapshotZon(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
@@ -377,9 +648,17 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
     defer arena.deinit();
     const catalog = @import("catalog.zig");
     const locked = try catalog.readLock(arena.allocator(), io);
-    const plan = try catalog.fetchPlan(arena.allocator(), io, name, locked);
-    var updated_lock = try catalog.markDirect(arena.allocator(), try catalog.mergeLock(arena.allocator(), locked, plan), plan[plan.len - 1].name);
+    const resolved = try catalog.fetchPlan(arena.allocator(), io, name, locked);
+    const plan = try arena.allocator().alloc(OfficialPackageInfo, resolved.len);
+    for (resolved, 0..) |pkg, index| {
+        const manifest = try integrationManifest(arena.allocator(), io, pkg);
+        plan[index] = try pinExternalDependencies(arena.allocator(), io, pkg, manifest);
+    }
     const managed = (try @import("project.zig").managedProfile(allocator, io)) != null;
+    if (managed) for (plan) |*pkg| {
+        if (pkg.kind == .native_plugin) pkg.artifact_revision = try nativeArtifactRevision(arena.allocator(), io, pkg.*, locked.sdk_revision);
+    };
+    var updated_lock = try catalog.markDirect(arena.allocator(), try catalog.mergeLock(arena.allocator(), locked, plan), plan[plan.len - 1].name);
     // Check the complete graph before modifying the project or executing package build scripts.
     for (plan) |pkg| {
         if (pkg.kind != .native_plugin and !cwdFileExists(io, "build.zig.zon")) {
@@ -406,7 +685,7 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
     const original_zon = try snapshotZon(arena.allocator(), io);
     if (managed) try checkManagedAliases(arena.allocator(), original_zon orelse return error.ZigProjectRequired, locked, plan);
     errdefer restoreZonOnFailure(io, original_zon);
-    try installPlan(allocator, io, plan);
+    try installPlanForLock(allocator, io, plan, locked);
     // Persist source pins only after every package in this request installed successfully.
     try catalog.writeLock(arena.allocator(), io, updated_lock);
     if (generated) |files| @import("composer.zig").writeGenerated(io, files) catch |err| {
@@ -417,7 +696,7 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
 fn installPlan(allocator: std.mem.Allocator, io: std.Io, plan: []const OfficialPackageInfo) !void {
     for (plan) |pkg| {
         if (pkg.local_path != null) {
-            if (pkg.kind == .native_plugin) try installNativeLocal(allocator, io, pkg) else try installLocalAlias(allocator, io, pkg);
+            if (pkg.kind == .native_plugin) try installNativeLocal(allocator, io, pkg, true) else try installLocalAlias(allocator, io, pkg);
             continue;
         }
         switch (pkg.kind) {
@@ -426,6 +705,16 @@ fn installPlan(allocator: std.mem.Allocator, io: std.Io, plan: []const OfficialP
                 const save_flag = try std.fmt.allocPrint(allocator, "--save-exact={s}", .{pkg.module});
                 defer allocator.free(save_flag);
                 try runArgv(allocator, io, &.{ "zig", "fetch", save_flag, pkg.url });
+                if (pkg.local_path == null) {
+                    const manifest_bytes = try integrationManifest(allocator, io, pkg);
+                    defer allocator.free(manifest_bytes);
+                    const metadata = try pkg_manifest.parse(allocator, manifest_bytes);
+                    if (metadata.dependencies.len != 0 or metadata.installs.len != 0) {
+                        const source_dir = try materializePackageSource(allocator, io, pkg);
+                        defer allocator.free(source_dir);
+                        try provisionPackageDirWithPins(allocator, io, source_dir, pkg.external_dependencies);
+                    }
+                }
                 if ((try @import("project.zig").managedProfile(allocator, io)) != null) {
                     std.debug.print("Added pinned dependency '{s}' ({s}). Managed composition registers it automatically.\n", .{ pkg.name, pkg.version });
                 } else {
@@ -436,6 +725,32 @@ fn installPlan(allocator: std.mem.Allocator, io: std.Io, plan: []const OfficialP
     }
 }
 
+fn installPlanForLock(allocator: std.mem.Allocator, io: std.Io, plan: []const OfficialPackageInfo, lock: @import("catalog.zig").Lock) !void {
+    const previous = g_fork_path;
+    defer g_fork_path = previous;
+    if (lock.sdk_source_path.len != 0) {
+        if (lock.sdk_revision.len == 0) return error.InvalidSdkBinding;
+        const cwd = std.Io.Dir.cwd();
+        const sdk_path = try cwd.realPathFileAlloc(io, lock.sdk_source_path, allocator);
+        const head = try std.process.run(allocator, io, .{ .argv = &.{ "git", "rev-parse", "HEAD" }, .cwd = .{ .path = sdk_path } });
+        defer allocator.free(head.stdout);
+        defer allocator.free(head.stderr);
+        switch (head.term) {
+            .exited => |code| if (code != 0 or !std.mem.eql(u8, std.mem.trim(u8, head.stdout, " \r\n\t"), lock.sdk_revision)) return error.SdkCheckoutChanged,
+            else => return error.SdkCheckoutChanged,
+        }
+        const status = try std.process.run(allocator, io, .{ .argv = &.{ "git", "status", "--porcelain", "--untracked-files=all" }, .cwd = .{ .path = sdk_path } });
+        defer allocator.free(status.stdout);
+        defer allocator.free(status.stderr);
+        switch (status.term) {
+            .exited => |code| if (code != 0 or status.stdout.len != 0) return error.SdkCheckoutChanged,
+            else => return error.SdkCheckoutChanged,
+        }
+        g_fork_path = sdk_path;
+    }
+    try installPlan(allocator, io, plan);
+}
+
 pub fn restoreLocked(allocator: std.mem.Allocator, io: std.Io) !void {
     const catalog = @import("catalog.zig");
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -443,17 +758,27 @@ pub fn restoreLocked(allocator: std.mem.Allocator, io: std.Io) !void {
     const a = arena.allocator();
     var lock = try catalog.readLock(a, io);
     const managed = (try @import("project.zig").managedProfile(allocator, io)) != null;
+    const managed_author = @import("package_dependencies.zig").isManaged(io);
     const entries = try a.dupe(catalog.LockEntry, lock.packages);
     var plan: std.ArrayList(OfficialPackageInfo) = .empty;
     for (entries) |*entry| {
-        const package = try catalog.packageFromLock(a, entry.*);
+        var package = try catalog.packageFromLock(a, entry.*);
         if (package.local_path == null) try verifyPackageArchive(allocator, io, package);
-        if (managed) {
+        if (managed or managed_author) {
             const source = if (package.local_path) |path|
                 try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ path, "zengy.toml" }), a, .limited(1024 * 1024))
-            else try integrationManifest(a, io, package);
+            else
+                try integrationManifest(a, io, package);
             if (entry.integration_manifest.len != 0 and !std.mem.eql(u8, source, entry.integration_manifest)) return error.PackageIntegrationChanged;
             entry.integration_manifest = source;
+            const pinned = try pinExternalDependencies(a, io, package, source);
+            if (entry.external_dependencies.len == 0) {
+                // Migrate older lock entries from the package's immutable manifest snapshot.
+                entry.external_dependencies = pinned.external_dependencies;
+                package.external_dependencies = pinned.external_dependencies;
+            } else if (!catalog.sameExternalDependencyPins(entry.external_dependencies, pinned.external_dependencies)) {
+                return error.PackageExternalDependencyChanged;
+            }
         }
         try plan.append(a, package);
     }
@@ -461,11 +786,65 @@ pub fn restoreLocked(allocator: std.mem.Allocator, io: std.Io) !void {
     const generated = if (managed) try @import("composer.zig").renderLockForProject(a, io, lock) else null;
     const original_zon = try snapshotZon(a, io);
     errdefer restoreZonOnFailure(io, original_zon);
-    try installPlan(allocator, io, plan.items);
+    try installPlanForLock(allocator, io, plan.items, lock);
     if (entries.len != 0) try catalog.writeLock(a, io, lock);
     if (generated) |files| @import("composer.zig").writeGenerated(io, files) catch |err| {
         std.debug.print("Packages restored; composition will regenerate on next run ({s}).\n", .{@errorName(err)});
     };
+}
+
+/// Deactivate native package receipts removed from the selected lock while keeping cached revisions.
+pub fn deactivateRemovedNative(allocator: std.mem.Allocator, io: std.Io, before: @import("catalog.zig").Lock, after: @import("catalog.zig").Lock) !void {
+    for (before.packages) |entry| {
+        if (entry.kind != .native_plugin) continue;
+        var retained = false;
+        for (after.packages) |remaining| if (std.mem.eql(u8, entry.name, remaining.name)) {
+            retained = true;
+        };
+        if (retained) continue;
+        const root_path = try std.fmt.allocPrint(allocator, ".zengy/plugins/{s}", .{entry.name});
+        defer allocator.free(root_path);
+        var root = std.Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer root.close(io);
+        var walker = try root.walk(allocator);
+        defer walker.deinit();
+        var receipts: std.ArrayList([]const u8) = .empty;
+        while (try walker.next(io)) |item| {
+            if (item.kind != .file or !std.mem.eql(u8, std.fs.path.basename(item.path), "entry.txt")) continue;
+            try receipts.append(allocator, try std.fs.path.join(allocator, &.{ root_path, item.path }));
+        }
+        for (receipts.items) |receipt| {
+            defer allocator.free(receipt);
+            std.Io.Dir.cwd().deleteFile(io, receipt) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+        }
+        receipts.deinit(allocator);
+    }
+}
+
+fn removeDroppedPackageHooks(a: std.mem.Allocator, before: @import("catalog.zig").Lock, after: @import("catalog.zig").Lock, build: []const u8) ![]const u8 {
+    var updated = build;
+    for (before.packages) |entry| {
+        var retained = false;
+        for (after.packages) |remaining| if (std.mem.eql(u8, entry.name, remaining.name)) {
+            retained = true;
+        };
+        if (retained) continue;
+        updated = try pkg_manifest.removeBlock(a, updated, entry.name);
+    }
+    return updated;
+}
+
+fn writeBuildAtomically(io: std.Io, source: []const u8) !void {
+    var file = try std.Io.Dir.cwd().createFileAtomic(io, "build.zig", .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, source);
+    try file.replace(io);
 }
 
 pub fn removeOfficial(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void {
@@ -481,6 +860,10 @@ pub fn removeOfficial(allocator: std.mem.Allocator, io: std.Io, name: []const u8
     const source = try std.Io.Dir.cwd().readFileAlloc(io, "game.toml", a, .limited(4 * 1024 * 1024));
     const manifest = try toml_format.TomlService.parseGameManifest(a, source);
     const original_zon = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", a, .limited(2 * 1024 * 1024));
+    const original_build = std.Io.Dir.cwd().readFileAlloc(io, "build.zig", a, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
     var updated_zon: []const u8 = original_zon;
     for (before.packages) |entry| {
         var retained = false;
@@ -493,11 +876,18 @@ pub fn removeOfficial(allocator: std.mem.Allocator, io: std.Io, name: []const u8
         }
         if (entry.kind != .native_plugin) updated_zon = try commands.removeDependencyField(a, updated_zon, entry.module);
     }
+    updated_zon = try pruneExternalAliases(a, updated_zon, before, after);
     // Publish the updated manifest once. Restore it if committing the lock fails.
     try commands.validateZon(a, updated_zon);
+    const updated_build = if (original_build) |build| try removeDroppedPackageHooks(a, before, after, build) else null;
     try commands.writeZonAtomically(io, "build.zig.zon", updated_zon);
     errdefer commands.writeZonAtomically(io, "build.zig.zon", original_zon) catch {};
+    if (updated_build) |build| if (!std.mem.eql(u8, original_build.?, build)) {
+        try writeBuildAtomically(io, build);
+        errdefer writeBuildAtomically(io, original_build.?) catch {};
+    };
     try catalog.writeLock(a, io, after);
+    try deactivateRemovedNative(a, io, before, after);
     // The lock is now authoritative; run regenerates this cache if writing fails.
     @import("composer.zig").writeGenerated(io, generated) catch |err| {
         std.debug.print("Package removed; regenerate composition on next run ({s}).\n", .{@errorName(err)});
@@ -535,8 +925,15 @@ pub fn updateCommunity(allocator: std.mem.Allocator, io: std.Io, name: []const u
     var planner: ManagedPlanner = .{ .a = a, .io = io, .lock = retained };
     const root = try planner.visit(pinned_spec, false, 0, null);
     if (!std.mem.eql(u8, root.name, name)) return error.CommunityUpdateNameMismatch;
-    if (std.mem.eql(u8, root.version, previous.version) and !std.mem.eql(u8, root.commit, previous.commit)) return error.CommunityVersionReused;
-    const after = try catalog.markDirect(a, planner.lock, root.name);
+    var after = try catalog.replaceDirectRoot(a, before, name, planner.selected.items);
+    const entries = try a.dupe(catalog.LockEntry, after.packages);
+    for (entries) |*entry| {
+        for (planner.lock.packages) |resolved| if (std.mem.eql(u8, entry.name, resolved.name)) {
+            entry.integration_manifest = resolved.integration_manifest;
+            break;
+        };
+    }
+    after.packages = entries;
     const generated = try composer.renderLockForProject(a, io, after);
     // Preflight completed without changing managed metadata. Remove the old root
     // using the existing shared-dependency logic. The outer journal restores
@@ -544,7 +941,7 @@ pub fn updateCommunity(allocator: std.mem.Allocator, io: std.Io, name: []const u
     try removeOfficial(a, io, name);
     const zon = try snapshotZon(a, io) orelse return error.ZigProjectRequired;
     try checkManagedAliases(a, zon, retained, planner.selected.items);
-    try installPlan(a, io, planner.selected.items);
+    try installPlanForLock(a, io, planner.selected.items, retained);
     try catalog.writeLock(a, io, after);
     try composer.writeGenerated(io, generated);
     std.debug.print("Updated community package '{s}' to {s} ({s}).\n", .{ name, root.version, root.commit });
@@ -564,7 +961,12 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
         if (std.mem.eql(u8, entry.name, name) and (entry.repository != null or entry.local_path != null)) return error.CommunityUpdateRequiresExplicitSource;
     }
     const retained = try catalog.removeRoot(a, before, name);
-    const plan = try catalog.fetchPlan(a, io, spec, retained);
+    const resolved = try catalog.fetchPlan(a, io, spec, retained);
+    const plan = try a.alloc(OfficialPackageInfo, resolved.len);
+    for (resolved, 0..) |package, index| {
+        const manifest = try integrationManifest(a, io, package);
+        plan[index] = try pinExternalDependencies(a, io, package, manifest);
+    }
     var after = try catalog.markDirect(a, try catalog.mergeLock(a, retained, plan), name);
     const entries = try a.dupe(catalog.LockEntry, after.packages);
     for (plan) |package| try verifyPackageArchive(allocator, io, package);
@@ -582,6 +984,10 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
     const source = try std.Io.Dir.cwd().readFileAlloc(io, "game.toml", a, .limited(4 * 1024 * 1024));
     const manifest = try toml_format.TomlService.parseGameManifest(a, source);
     const original_zon = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", a, .limited(2 * 1024 * 1024));
+    const original_build = std.Io.Dir.cwd().readFileAlloc(io, "build.zig", a, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
     try checkManagedAliases(a, original_zon, before, plan);
     var updated_zon: []const u8 = original_zon;
     for (before.packages) |previous| {
@@ -599,10 +1005,16 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
         }
         if (previous.kind != .native_plugin and !same_module) updated_zon = try commands.removeDependencyField(a, updated_zon, previous.module);
     }
+    updated_zon = try pruneExternalAliases(a, updated_zon, before, after);
     try commands.validateZon(a, updated_zon);
+    const updated_build = if (original_build) |build| try removeDroppedPackageHooks(a, before, after, build) else null;
     try commands.writeZonAtomically(io, "build.zig.zon", updated_zon);
     errdefer commands.writeZonAtomically(io, "build.zig.zon", original_zon) catch {};
-    try installPlan(allocator, io, plan);
+    if (updated_build) |build| if (!std.mem.eql(u8, original_build.?, build)) {
+        try writeBuildAtomically(io, build);
+        errdefer writeBuildAtomically(io, original_build.?) catch {};
+    };
+    try installPlanForLock(allocator, io, plan, before);
     try catalog.writeLock(a, io, after);
     @import("composer.zig").writeGenerated(io, generated) catch |err| {
         std.debug.print("Package updated; composition will regenerate on next run ({s}).\n", .{@errorName(err)});
@@ -616,6 +1028,10 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
 /// Projects without `build.zig.zon` (plain `game.toml` projects) skip this: `zengy-runtime` ships
 /// its runtime libraries.
 pub fn provisionPackageDir(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
+    return provisionPackageDirWithPins(allocator, io, dir, &.{});
+}
+
+fn provisionPackageDirWithPins(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, pins: []const @import("catalog.zig").ExternalDependency) !void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -627,42 +1043,70 @@ pub fn provisionPackageDir(allocator: std.mem.Allocator, io: std.Io, dir: []cons
         std.debug.print("[zengy] Invalid {s}: {s}. Skipping package provisioning.\n", .{ manifest_path, @errorName(err) });
         return error.InvalidPackageManifest;
     };
-    if (manifest.dependencies.len == 0 and manifest.installs.len == 0) return;
     const pkg_name = if (manifest.name.len != 0) manifest.name else std.fs.path.basename(dir);
+    const managed_game = (try @import("project.zig").managedProfile(allocator, io)) != null;
+
+    if (manifest.installs.len == 0 and !managed_game and cwdFileExists(io, "build.zig")) {
+        const build = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig", arena, .limited(4 * 1024 * 1024));
+        const without_block = try pkg_manifest.removeBlock(arena, build, pkg_name);
+        if (!std.mem.eql(u8, build, without_block)) try writeBuildAtomically(io, without_block);
+    }
+    if (manifest.dependencies.len == 0 and manifest.installs.len == 0) return;
 
     if (!cwdFileExists(io, "build.zig.zon")) {
         std.debug.print("[zengy] '{s}': no build.zig.zon here (game.toml project); runtime libraries come with zengy-runtime.\n", .{pkg_name});
         return;
     }
 
+    // Managed game builds are generated from the package lock by composer.zig.
+    // Their external runtime install steps are generated there, so do not edit
+    // the managed build entrypoint or require a user-owned anchor.
+    var original_build: ?[]u8 = null;
+    var updated_build: ?[]const u8 = null;
+    var has_host_install = false;
+    for (manifest.installs) |item| if (pkg_manifest.platformMatches(item.platforms, pkg_manifest.host_platform)) {
+        has_host_install = true;
+    };
+    if (has_host_install and !managed_game) {
+        if (!cwdFileExists(io, "build.zig")) return error.ZigBuildFileRequiredForInstall;
+        const block = try pkg_manifest.renderBlock(arena, pkg_name, manifest);
+        original_build = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig", arena, .limited(4 * 1024 * 1024));
+        updated_build = pkg_manifest.applyBlock(arena, original_build.?, pkg_name, block) catch |err| switch (err) {
+            error.NoAnchor => {
+                std.debug.print("[zengy] '{s}' needs the '{s}' anchor in build.zig before fetching external dependencies.\n", .{ pkg_name, pkg_manifest.ANCHOR });
+                return error.NoAnchor;
+            },
+            else => return err,
+        };
+    }
+
     for (manifest.dependencies) |d| {
         if (!pkg_manifest.platformMatches(d.platforms, pkg_manifest.host_platform)) continue;
+        var expected_hash: ?[]const u8 = null;
+        for (pins) |pin| {
+            if (std.mem.eql(u8, pin.name, d.name) and std.mem.eql(u8, pin.url, d.url)) {
+                expected_hash = pin.zig_hash;
+                break;
+            }
+        }
+        if (pins.len != 0 and expected_hash == null) return error.PackageExternalDependencyChanged;
+        if (expected_hash) |expected| {
+            const actual = try fetchArchiveHash(arena, io, d.url);
+            if (!std.mem.eql(u8, actual, expected)) return error.PackageExternalDependencyHashMismatch;
+        }
         std.debug.print("[zengy] Fetching '{s}' for '{s}' (hash verified by zig)...\n", .{ d.name, pkg_name });
         const save_flag = try std.fmt.allocPrint(arena, "--save={s}", .{d.name});
         try runArgv(allocator, io, &.{ "zig", "fetch", save_flag, d.url });
+        if (expected_hash) |expected| {
+            const actual = try fetchArchiveHash(arena, io, d.url);
+            if (!std.mem.eql(u8, actual, expected)) return error.PackageExternalDependencyHashMismatch;
+        }
     }
 
-    if (manifest.installs.len == 0) return;
-    if (!cwdFileExists(io, "build.zig")) {
-        std.debug.print("[zengy] '{s}': no build.zig found; cannot install runtime files.\n", .{pkg_name});
-        return;
-    }
-    const block = try pkg_manifest.renderBlock(arena, pkg_name, manifest);
-    const build_src = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig", arena, .limited(4 * 1024 * 1024));
-    const updated = pkg_manifest.applyBlock(arena, build_src, pkg_name, block) catch |err| switch (err) {
-        error.NoAnchor => {
-            std.debug.print(
-                "[zengy] build.zig has no '{s}' anchor. Add that line inside build() after `const target = ...`, then re-run, or paste this block manually:\n\n{s}\n",
-                .{ pkg_manifest.ANCHOR, block },
-            );
-            return;
-        },
-        else => return err,
-    };
-    if (!std.mem.eql(u8, build_src, updated)) {
+    if (updated_build) |updated| if (!std.mem.eql(u8, original_build.?, updated)) {
         try writeFileRelative(io, "build.zig", updated);
         std.debug.print("[zengy] Updated build.zig hooks for '{s}' (zig-out/bin install of runtime files).\n", .{pkg_name});
-    }
+    };
 }
 
 /// Runs `argv` inside `cwd` without a shell (no quoting or path-separator pitfalls) and echoes its output.
@@ -742,7 +1186,7 @@ pub fn installPluginDirAndProvision(allocator: std.mem.Allocator, io: std.Io, di
     const has_build = fileExists(allocator, io, dir_path, "build.zig") or fileExists(allocator, io, dir_path, "Cargo.toml");
     const has_manifest = fileExists(allocator, io, dir_path, "zengy.toml");
     if (has_build or !has_manifest) try compileAndInstallPluginDirTo(allocator, io, dir_path, label, ".zengy/plugins");
-    try provisionPackageDir(allocator, io, dir_path);
+    try provisionPackageDirWithPins(allocator, io, dir_path, &.{});
 }
 
 pub fn installPluginSpec(allocator: std.mem.Allocator, io: std.Io, spec: []const u8) !void {
@@ -843,4 +1287,62 @@ pub fn installFromGameToml(allocator: std.mem.Allocator, io: std.Io) !void {
         try installPluginSpec(allocator, io, p);
     }
     std.debug.print("[zengy] All plugins installed.\n", .{});
+}
+
+test "external aliases are pruned only when no remaining lock package references them" {
+    const catalog = @import("catalog.zig");
+    const shared_pin: catalog.ExternalDependency = .{ .name = "shared_archive", .url = "https://example.com/shared.tar.gz", .zig_hash = "shared-artifact-content-hash-0123456789" };
+    const stale_pin: catalog.ExternalDependency = .{ .name = "stale_archive", .url = "https://example.com/stale.tar.gz", .zig_hash = "stale-artifact-content-hash-0123456789" };
+    const shared_package: catalog.LockEntry = .{ .name = "shared-provider", .version = "1.0.0", .module = "shared_provider", .kind = .zig_module, .commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .zig_hash = "shared-provider-content-hash-0123456789", .external_dependencies = &.{shared_pin} };
+    var removed_package = shared_package;
+    removed_package.name = "removed-provider";
+    removed_package.module = "removed_provider";
+    removed_package.external_dependencies = &.{ stale_pin, shared_pin };
+    const before: catalog.Lock = .{ .packages = &.{ shared_package, removed_package } };
+    const after: catalog.Lock = .{ .packages = &.{shared_package} };
+    const zon = ".{ .name = .game, .version = \"0.1.0\", .fingerprint = 0x1234, .dependencies = .{ .shared_archive = .{ .url = \"https://example.com/shared.tar.gz\", .hash = \"shared-artifact-content-hash-0123456789\" }, .stale_archive = .{ .url = \"https://example.com/stale.tar.gz\", .hash = \"stale-artifact-content-hash-0123456789\" }, }, }";
+    const pruned = try pruneExternalAliases(std.testing.allocator, zon, before, after);
+    defer std.testing.allocator.free(@constCast(pruned));
+    try std.testing.expect(std.mem.indexOf(u8, pruned, ".shared_archive") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pruned, ".stale_archive") == null);
+}
+
+test "external alias pruning leaves a user-modified declaration untouched" {
+    const catalog = @import("catalog.zig");
+    const stale_pin: catalog.ExternalDependency = .{ .name = "archive_alias", .url = "https://example.com/old.tar.gz", .zig_hash = "old-artifact-content-hash-0123456789" };
+    const old_package: catalog.LockEntry = .{ .name = "removed-provider", .version = "1.0.0", .module = "removed_provider", .kind = .zig_module, .commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .zig_hash = "removed-provider-content-hash-0123456789", .external_dependencies = &.{stale_pin} };
+    const before: catalog.Lock = .{ .packages = &.{old_package} };
+    const zon = ".{ .name = .game, .version = \"0.1.0\", .fingerprint = 0x1234, .dependencies = .{ .archive_alias = .{ .url = \"https://example.com/user.tar.gz\", .hash = \"user-artifact-content-hash-0123456789\" }, }, }";
+    const unchanged = try pruneExternalAliases(std.testing.allocator, zon, before, .{});
+    defer std.testing.allocator.free(@constCast(unchanged));
+    try std.testing.expectEqualStrings(zon, unchanged);
+}
+
+test "native source revisions are unique across SDK and package commits" {
+    const a = std.testing.allocator;
+    const package: OfficialPackageInfo = .{
+        .name = "native-provider",
+        .module = "native_provider",
+        .summary = "",
+        .repository = "https://github.com/zengyengine/native-provider",
+        .kind = .native_plugin,
+        .version = "1.0.0",
+        .commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        .zig_hash = "native-provider-content-hash-0123456789",
+    };
+    const sdk_a = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const sdk_b = "cccccccccccccccccccccccccccccccccccccccc";
+    const revision_a = try nativeArtifactRevision(a, std.testing.io, package, sdk_a);
+    defer a.free(revision_a);
+    const same_revision = try nativeArtifactRevision(a, std.testing.io, package, sdk_a);
+    defer a.free(same_revision);
+    try std.testing.expectEqualStrings(revision_a, same_revision);
+    const other_sdk = try nativeArtifactRevision(a, std.testing.io, package, sdk_b);
+    defer a.free(other_sdk);
+    try std.testing.expect(!std.mem.eql(u8, revision_a, other_sdk));
+    var other_package = package;
+    other_package.commit = "dddddddddddddddddddddddddddddddddddddddd";
+    const other_source = try nativeArtifactRevision(a, std.testing.io, other_package, sdk_a);
+    defer a.free(other_source);
+    try std.testing.expect(!std.mem.eql(u8, revision_a, other_source));
 }
