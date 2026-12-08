@@ -27,7 +27,7 @@ extern "C" {
 /** Current major ABI version. Mismatches are rejected before invoking any plugin callback. */
 #define AE_ABI_MAJOR 1u
 /** Current minor ABI version. Backward-compatible additions only. */
-#define AE_ABI_MINOR 0u
+#define AE_ABI_MINOR 1u
 
 /** Opaque generational handle used across the C ABI boundary. */
 typedef uint64_t AEHandle;
@@ -150,6 +150,16 @@ typedef struct AEHostApi {
         const void **out_service_api,
         uint32_t *out_api_size
     );
+    /** Registers a service owned by this plugin. Valid only while this plugin's start() runs. */
+    AEStatus (*register_service)(
+        void *host_context,
+        AEStringView service_id,
+        uint32_t major_version,
+        uint32_t minor_version,
+        const void *service_api,
+        uint32_t service_api_size,
+        uint32_t exclusive
+    );
 } AEHostApi;
 
 /**
@@ -161,6 +171,7 @@ typedef struct AEPluginApi {
     uint32_t abi_major;
     uint32_t abi_minor;
     AEStringView plugin_id;
+    /** On failure, unload() is called with out_state to release any partial state. */
     AEStatus (*load)(const AEHostApi *host, void **out_state);
     AEStatus (*start)(void *state);
     void (*stop)(void *state);

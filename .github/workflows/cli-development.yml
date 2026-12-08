@@ -49,6 +49,9 @@ jobs:
       - name: Complete consumer lifecycle
         if: inputs.mode == 'full'
         run: python tools/ci/cli_lifecycle_smoke.py .
+      - name: SDK native rebind and migration transaction smoke
+        if: inputs.mode == 'full'
+        run: python tools/ci/sdk_migration_smoke.py .
       - name: Reject unsupported validation mode
         if: inputs.mode != 'fast' && inputs.mode != 'full'
         run: exit 1

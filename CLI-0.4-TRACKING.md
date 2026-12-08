@@ -62,3 +62,38 @@ Phase 1: Desktop Game Export, host-platform first.
 - The Windows release-style distribution smoke passed using a temporary bundle containing the CLI, pinned SDK artifacts, SDL3 and wgpu-native. It created Zeng and Edge projects, exported Edge, checked runtime/content/license files, destination collision and failure cleanup, moved the bundle, and executed it directly.
 - The three-platform release distribution smoke has not yet run on Linux or macOS. macOS install-name rewriting and signing remain host-unverified on Windows.
 - Failure cleanup after unsupported hidden content was verified locally: export failed with `ExportUnsupportedContent` and left no incomplete destination.
+
+
+## Phase 2 implementation status (2026-12-08)
+
+The native dependency integration, package author graph, runtime lifecycle, external
+runtime provisioning/export, transactional SDK rebinding, package publication
+hardening, documentation and user installer are implemented on
+`feat/cli-native-dependency-integration`. SDK native service registration uses
+append-only ABI 1.1; the published 0.3.0/ABI 1.0 baseline remains unchanged until
+a release is explicitly approved.
+
+The implementation includes source-revision/host-qualified native artifact slots,
+transactional receipts and refresh, provider-before-consumer startup and reverse
+shutdown, hash-pinned platform provisioning, export license manifests, local SDK
+rebinding/migration with compile-failure rollback, and Windows/macOS/Linux
+installer scripts. Immutable packages must already have exact pins compatible
+with the selected SDK; automatic package graph re-resolution during SDK migration
+is intentionally not implemented. No package was published.
+
+Local validation performed on Windows 11 with Zig 0.17.1: CLI tests passed in
+Debug and ReleaseSafe; core Debug/ReleaseSafe targets passed; SDK docs and
+docs-check passed (1709 symbols); native community graph including external
+artifact install, package licenses, export relocation and runtime activation
+passed; SDK same-version rebind, 0.3.0-to-0.3.1 local migration and induced
+compile-failure rollback smoke passed; installer offline smoke passed. The shared
+CLI lifecycle smoke passed locally, including Windows temp cleanup after clearing
+read-only attributes on fetched package files.
+
+GitHub Actions run 48142262504, attempt 2, passed the full validation gate on
+2026-12-08. This includes CLI lifecycle on Ubuntu, Windows and macOS; Debug and
+ReleaseSafe tests on Windows/Linux/macOS arm64; official integration tests;
+distribution smokes on all three desktop platforms; wgpu-native compilation;
+native SDL3/lavapipe demos; ecosystem and community graph smokes; and API docs.
+The first attempt's queued macOS jobs were selectively rerun and passed. PR #20
+is open against `release/0.4`; no tag, release or package publication was made.

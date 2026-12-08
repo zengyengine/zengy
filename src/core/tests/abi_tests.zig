@@ -121,3 +121,185 @@ test "ZE-004: PluginHost unloads plugin state on OOM during registration and map
     try testing.expectEqual(engine.abi.AEStatus.ok, host.unloadPlugin(h));
     try testing.expect(DummyPlugin.unloaded);
 }
+
+test "PluginHost unloads a plugin whose start callback fails without calling stop" {
+    const FailingPlugin = struct {
+        var stop_calls: usize = 0;
+        var unload_calls: usize = 0;
+        var host: ?*const engine.abi.AEHostApi = null;
+        var service_api: u32 = 7;
+
+        fn load(host_api: *const engine.abi.AEHostApi, out_state: *?*anyopaque) callconv(.c) i32 {
+            host = host_api;
+            out_state.* = null;
+            return @backingInt(engine.abi.AEStatus.ok);
+        }
+        fn start(_: ?*anyopaque) callconv(.c) i32 {
+            const host_api = host.?;
+            _ = host_api.register_service.?(
+                host_api.host_context,
+                engine.abi.AEStringView.fromSlice("tests.failed_service"),
+                1,
+                0,
+                &service_api,
+                @sizeOf(u32),
+                1,
+            );
+            return @backingInt(engine.abi.AEStatus.err);
+        }
+        fn stop(_: ?*anyopaque) callconv(.c) void {
+            stop_calls += 1;
+        }
+        fn unload(_: ?*anyopaque) callconv(.c) void {
+            unload_calls += 1;
+        }
+    };
+
+    FailingPlugin.stop_calls = 0;
+    FailingPlugin.unload_calls = 0;
+    FailingPlugin.host = null;
+    const api = engine.abi.AEPluginApi{
+        .struct_size = @sizeOf(engine.abi.AEPluginApi),
+        .abi_major = engine.abi.ABI_MAJOR,
+        .abi_minor = engine.abi.ABI_MINOR,
+        .plugin_id = engine.abi.AEStringView.fromSlice("tests.start_failure"),
+        .load = FailingPlugin.load,
+        .start = FailingPlugin.start,
+        .stop = FailingPlugin.stop,
+        .unload = FailingPlugin.unload,
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    const host = try app.ensurePluginHost();
+    _ = try host.loadFromApi(&api, null);
+    // The host owns the loaded state even if start fails; app teardown must release it.
+    try testing.expectEqual(engine.abi.AEStatus.err, host.startPlugin(.{ .index = 0, .generation = 1 }));
+    try testing.expect(!app.services.hasService("tests.failed_service", 1));
+    app.deinit();
+
+    try testing.expectEqual(@as(usize, 0), FailingPlugin.stop_calls);
+    try testing.expectEqual(@as(usize, 1), FailingPlugin.unload_calls);
+}
+
+test "native services are owned by their plugin and revoked before stop" {
+    const Provider = struct {
+        var host: ?*const engine.abi.AEHostApi = null;
+        var register_status: i32 = -1;
+        var lookup_status: i32 = -1;
+        var stop_lookup_status: i32 = -1;
+        var api_value: u32 = 42;
+
+        fn load(host_api: *const engine.abi.AEHostApi, out_state: *?*anyopaque) callconv(.c) i32 {
+            host = host_api;
+            out_state.* = null;
+            return @backingInt(engine.abi.AEStatus.ok);
+        }
+        fn start(_: ?*anyopaque) callconv(.c) i32 {
+            const host_api = host.?;
+            register_status = host_api.register_service.?(
+                host_api.host_context,
+                engine.abi.AEStringView.fromSlice("tests.native_service"),
+                1,
+                0,
+                &api_value,
+                @sizeOf(u32),
+                1,
+            );
+            var api: ?*const anyopaque = null;
+            var size: u32 = 0;
+            lookup_status = host_api.get_service.?(
+                host_api.host_context,
+                engine.abi.AEStringView.fromSlice("tests.native_service"),
+                1,
+                &api,
+                &size,
+            );
+            if (api == null or size != @sizeOf(u32)) return @backingInt(engine.abi.AEStatus.err);
+            return @backingInt(engine.abi.AEStatus.ok);
+        }
+        fn stop(_: ?*anyopaque) callconv(.c) void {
+            const host_api = host.?;
+            var api: ?*const anyopaque = null;
+            var size: u32 = 0;
+            stop_lookup_status = host_api.get_service.?(
+                host_api.host_context,
+                engine.abi.AEStringView.fromSlice("tests.native_service"),
+                1,
+                &api,
+                &size,
+            );
+        }
+        fn unload(_: ?*anyopaque) callconv(.c) void {}
+    };
+
+    Provider.host = null;
+    Provider.register_status = -1;
+    Provider.lookup_status = -1;
+    Provider.stop_lookup_status = -1;
+    const api = engine.abi.AEPluginApi{
+        .struct_size = @sizeOf(engine.abi.AEPluginApi),
+        .abi_major = engine.abi.ABI_MAJOR,
+        .abi_minor = engine.abi.ABI_MINOR,
+        .plugin_id = engine.abi.AEStringView.fromSlice("tests.native_provider"),
+        .load = Provider.load,
+        .start = Provider.start,
+        .stop = Provider.stop,
+        .unload = Provider.unload,
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    const host = try app.ensurePluginHost();
+    const handle = try host.loadFromApi(&api, null);
+    try testing.expectEqual(@as(i32, @backingInt(engine.abi.AEStatus.permission_denied)), Provider.host.?.register_service.?(
+        Provider.host.?.host_context,
+        engine.abi.AEStringView.fromSlice("tests.outside_start"),
+        1,
+        0,
+        &Provider.api_value,
+        @sizeOf(u32),
+        1,
+    ));
+    try testing.expectEqual(engine.abi.AEStatus.ok, host.startPlugin(handle));
+    try testing.expectEqual(@as(i32, @backingInt(engine.abi.AEStatus.ok)), Provider.register_status);
+    try testing.expectEqual(@as(i32, @backingInt(engine.abi.AEStatus.ok)), Provider.lookup_status);
+    try testing.expect(app.services.hasService("tests.native_service", 1));
+    try testing.expectEqual(engine.abi.AEStatus.ok, host.unloadPlugin(handle));
+    try testing.expectEqual(@as(i32, @backingInt(engine.abi.AEStatus.missing_service)), Provider.stop_lookup_status);
+    try testing.expect(!app.services.hasService("tests.native_service", 1));
+    app.deinit();
+}
+
+test "PluginHost cleans partial load state and reports a missing service" {
+    const MissingServicePlugin = struct {
+        var unload_calls: usize = 0;
+        var partial_state: u32 = 1;
+
+        fn load(_: *const engine.abi.AEHostApi, out_state: *?*anyopaque) callconv(.c) i32 {
+            out_state.* = &partial_state;
+            return @backingInt(engine.abi.AEStatus.missing_service);
+        }
+        fn start(_: ?*anyopaque) callconv(.c) i32 {
+            return @backingInt(engine.abi.AEStatus.ok);
+        }
+        fn stop(_: ?*anyopaque) callconv(.c) void {}
+        fn unload(state: ?*anyopaque) callconv(.c) void {
+            if (state != null) unload_calls += 1;
+        }
+    };
+
+    MissingServicePlugin.unload_calls = 0;
+    const api = engine.abi.AEPluginApi{
+        .struct_size = @sizeOf(engine.abi.AEPluginApi),
+        .abi_major = engine.abi.ABI_MAJOR,
+        .abi_minor = engine.abi.ABI_MINOR,
+        .plugin_id = engine.abi.AEStringView.fromSlice("tests.missing_service"),
+        .load = MissingServicePlugin.load,
+        .start = MissingServicePlugin.start,
+        .stop = MissingServicePlugin.stop,
+        .unload = MissingServicePlugin.unload,
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    const host = try app.ensurePluginHost();
+    try testing.expectError(error.PluginMissingService, host.loadFromApi(&api, null));
+    try testing.expectEqual(@as(usize, 1), MissingServicePlugin.unload_calls);
+    app.deinit();
+}

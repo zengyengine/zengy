@@ -1,6 +1,7 @@
 //! Authoring-time requirements share the game resolver and consumer SDK graph.
 //! The generated source is committed alongside zengy.toml and the author lock.
 const std = @import("std");
+const builtin = @import("builtin");
 const catalog = @import("catalog.zig");
 const commands = @import("plugin_commands.zig");
 const install = @import("install.zig");
@@ -17,7 +18,7 @@ fn append(a: std.mem.Allocator, out: *std.ArrayList(u8), comptime format: []cons
 }
 
 /// Used by the standalone build and by the consumer's source-only factory.
-/// Only direct declared requirements are imported into the authored module.
+/// Native requirements remain runtime selections; they are never Zig imports.
 pub fn render(a: std.mem.Allocator, lock: catalog.Lock) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a,
@@ -29,9 +30,17 @@ pub fn render(a: std.mem.Allocator, lock: catalog.Lock) ![]const u8 {
     if (lock.packages.len == 0) {
         try out.appendSlice(a, "    _ = b; _ = sdk; _ = target; _ = optimize;\n    return .empty;\n");
     } else {
-        try out.appendSlice(a, "    var selected: std.StringHashMapUnmanaged(*std.Build.Module) = .empty;\n");
+        var static_count: usize = 0;
+        for (lock.packages) |entry| if (entry.kind != .native_plugin) {
+            static_count += 1;
+        };
+        if (static_count == 0) {
+            try out.appendSlice(a, "    _ = b; _ = sdk; _ = target; _ = optimize;\n    return .empty;\n");
+        } else {
+            try out.appendSlice(a, "    var selected: std.StringHashMapUnmanaged(*std.Build.Module) = .empty;\n");
+        }
         for (lock.packages, 0..) |entry, index| {
-            if (entry.kind == .native_plugin) return error.AuthorNativeDependencyUnsupported;
+            if (entry.kind == .native_plugin) continue;
             // Catalog validates module aliases; never interpolate arbitrary expressions.
             _ = try catalog.packageFromLock(a, entry);
             try append(a, &out,
@@ -41,17 +50,25 @@ pub fn render(a: std.mem.Allocator, lock: catalog.Lock) ![]const u8 {
                 \\
             , .{ index, entry.module, index, entry.module, index, entry.module, index });
         }
-        try out.appendSlice(a, "    return selected;\n");
+        if (static_count != 0) try out.appendSlice(a, "    return selected;\n");
     }
     try out.appendSlice(a, "}\npub fn wire(module: *std.Build.Module, selected: *const std.StringHashMapUnmanaged(*std.Build.Module)) void {\n");
     var count: usize = 0;
     for (lock.packages) |entry| {
-        if (!entry.direct) continue;
+        if (!entry.direct or entry.kind == .native_plugin) continue;
         try append(a, &out, "    module.addImport(\"{s}\", selected.get(\"{s}\") orelse @panic(\"Missing declared requirement: {s}\"));\n", .{ entry.module, entry.module, entry.name });
         count += 1;
     }
     if (count == 0) try out.appendSlice(a, "    _ = module; _ = selected;\n");
-    try out.appendSlice(a, "}\n");
+    try out.appendSlice(a, "}\npub const native_plugins: []const []const u8 = &.{\n");
+    for (lock.packages) |entry| {
+        if (entry.kind != .native_plugin) continue;
+        const revision = if (entry.artifact_revision.len != 0)
+            try catalog.hostArtifactRevision(a, entry.artifact_revision, @tagName(builtin.os.tag), @tagName(builtin.cpu.arch))
+        else if (entry.local_path != null) "local" else entry.commit;
+        try append(a, &out, "    \"{s}@{s}\",\n", .{ entry.name, revision });
+    }
+    try out.appendSlice(a, "};\n");
     return out.items;
 }
 
@@ -78,6 +95,26 @@ test "generated author dependencies tolerate only CRLF conversion" {
     try std.testing.expect(!matchesGenerated("const value = 1;\n\n\r", expected));
 }
 
+test "native requirements are runtime selections and never Zig imports" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const lock: catalog.Lock = .{ .packages = &.{
+        .{ .name = "static-base", .version = "1.0.0", .module = "static_base", .kind = .zig_module, .commit = "", .zig_hash = "", .local_path = "../static-base", .direct = true, .dependencies = &.{} },
+        .{ .name = "native-provider", .version = "2.0.0", .module = "native_provider", .kind = .native_plugin, .commit = "", .zig_hash = "", .local_path = "../native-provider", .direct = true, .dependencies = &.{} },
+    } };
+    const generated = try render(arena, lock);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "b.dependency(\"static_base\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "b.dependency(\"native_provider\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "module.addImport(\"static_base\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "module.addImport(\"native_provider\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "\"native-provider@local\"") != null);
+
+    const native_only = try render(arena, .{ .packages = lock.packages[1..] });
+    try std.testing.expect(std.mem.indexOf(u8, native_only, "return .empty;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, native_only, "var selected") == null);
+}
+
 fn find(lock: catalog.Lock, name: []const u8) ?catalog.LockEntry {
     for (lock.packages) |entry| if (std.mem.eql(u8, entry.name, name)) return entry;
     return null;
@@ -93,12 +130,11 @@ fn requirementSource(a: std.mem.Allocator, entry: catalog.LockEntry) ![]const u8
 }
 
 fn verifyManifest(a: std.mem.Allocator, manifest: pkg.Manifest, lock: catalog.Lock) !void {
-    if (manifest.integration == null or manifest.integration.?.registration == .native_plugin) return error.AuthorStaticPackageRequired;
+    if (manifest.integration == null) return error.AuthorStaticPackageRequired;
     if (!std.mem.eql(u8, manifest.engine, lock.sdk_version)) return error.IncompatibleCommunitySdk;
     var count: usize = 0;
     for (lock.packages) |entry| {
         if (std.mem.eql(u8, entry.name, manifest.name) or std.mem.eql(u8, entry.module, manifest.integration.?.module)) return error.AuthorDependencyCycle;
-        if (entry.kind == .native_plugin) return error.AuthorNativeDependencyUnsupported;
         if (entry.direct) count += 1;
     }
     if (count != manifest.requires.len) return error.AuthorRequirementLockMismatch;
@@ -115,7 +151,9 @@ fn removeRequirement(a: std.mem.Allocator, source: []const u8, manifest: pkg.Man
     // The parsed order matches the order of [[requires]] sections. Retain all
     // other text, including unrelated comments and provisioning sections.
     var target: ?usize = null;
-    for (manifest.requires, 0..) |requirement, i| if (std.mem.eql(u8, requirement.name, name)) { target = i; };
+    for (manifest.requires, 0..) |requirement, i| if (std.mem.eql(u8, requirement.name, name)) {
+        target = i;
+    };
     const wanted = target orelse return error.PackageNotInstalled;
     var lines = std.mem.splitScalar(u8, source, '\n');
     var offset: usize = 0;
@@ -125,8 +163,11 @@ fn removeRequirement(a: std.mem.Allocator, source: []const u8, manifest: pkg.Man
     while (lines.next()) |raw| {
         const trimmed = std.mem.trim(u8, raw, " \r\t");
         if (std.mem.startsWith(u8, trimmed, "[")) {
-            if (begin != null) { end = offset; break; }
-            const header = std.mem.trim(u8, trimmed[0..std.mem.indexOfScalar(u8, trimmed, '#') orelse trimmed.len], " \t");
+            if (begin != null) {
+                end = offset;
+                break;
+            }
+            const header = std.mem.trim(u8, trimmed[0 .. std.mem.indexOfScalar(u8, trimmed, '#') orelse trimmed.len], " \t");
             if (std.mem.eql(u8, header, "[[requires]]")) {
                 if (count == wanted) begin = offset;
                 count += 1;
@@ -134,7 +175,7 @@ fn removeRequirement(a: std.mem.Allocator, source: []const u8, manifest: pkg.Man
         }
         offset += raw.len + 1;
     }
-    return std.mem.concat(a, u8, &.{ source[0..begin orelse return error.AuthorRequirementLockMismatch], source[end..] });
+    return std.mem.concat(a, u8, &.{ source[0 .. begin orelse return error.AuthorRequirementLockMismatch], source[end..] });
 }
 
 fn save(a: std.mem.Allocator, io: std.Io, source: []const u8, lock: catalog.Lock) !void {
@@ -169,13 +210,13 @@ pub fn dispatch(init: std.process.Init, args: anytype, cmd: []const u8) !bool {
     if (update) return error.AuthorUpdateRequiresRemoveAndAdd;
     if (tree) {
         if (args.next() != null) return error.InvalidPackageArguments;
-        for (before.packages) |entry| std.debug.print("{s}@{s} [{s}] import {s}\n", .{ entry.name, entry.version, if (entry.direct) "direct" else "transitive", entry.module });
+        for (before.packages) |entry| std.debug.print("{s}@{s} [{s}] {s} {s}\n", .{ entry.name, entry.version, if (entry.direct) "direct" else "transitive", if (entry.kind == .native_plugin) "runtime" else "build", entry.module });
         return true;
     }
     if (restore) {
         if (args.next() != null) return error.InvalidPackageArguments;
         try install.restoreLocked(a, io);
-        try save(a, io, source, before);
+        try save(a, io, source, try catalog.readLock(a, io));
         return true;
     }
     const spec = args.next() orelse return error.MissingPackageName;
@@ -190,7 +231,7 @@ pub fn dispatch(init: std.process.Init, args: anytype, cmd: []const u8) !bool {
         try verifyManifest(a, try pkg.parse(a, updated), plan.lock);
         try install.installAuthorAliases(a, io, before, plan.selected);
         try save(a, io, updated, plan.lock);
-        std.debug.print("Added author requirement {s}@{s}; import {s}.\n", .{ root.name, root.version, root.module });
+        std.debug.print("Added author requirement {s}@{s} ({s}).\n", .{ root.name, root.version, if (root.kind == .native_plugin) "runtime plugin" else "Zig module" });
     } else {
         const after = try catalog.removeRoot(a, before, spec);
         const updated = try removeRequirement(a, source, manifest, spec);
@@ -198,10 +239,12 @@ pub fn dispatch(init: std.process.Init, args: anytype, cmd: []const u8) !bool {
         const zon = try cwd.readFileAlloc(io, "build.zig.zon", a, .limited(2 * 1024 * 1024));
         var changed: []const u8 = zon;
         for (before.packages) |entry| if (find(after, entry.name) == null) {
-            changed = try commands.removeDependencyField(a, changed, entry.module);
+            if (entry.kind != .native_plugin) changed = try commands.removeDependencyField(a, changed, entry.module);
         };
+        changed = try install.pruneExternalAliases(a, changed, before, after);
         try commands.validateZon(a, changed);
         try commands.writeZonAtomically(io, "build.zig.zon", changed);
+        try install.deactivateRemovedNative(a, io, before, after);
         try save(a, io, updated, after);
         std.debug.print("Removed author requirement {s}.\n", .{spec});
     }

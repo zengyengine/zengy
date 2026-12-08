@@ -208,8 +208,7 @@ pub fn main(init: std.process.Init) !void {
     try app.scheduler.addSystem(.{ .name = "runtime.render", .stage = .render_extract, .run = runtimeRenderSystem });
     try app.scheduler.addSystem(.{ .name = "runtime.destroy", .stage = .shutdown, .run = runtimeDestroySystem });
 
-    try app.initialize();
-    _ = try runtime_shared.loadDynamicPlugins(allocator, io, &app, manifest.plugins);
+    _ = try runtime_shared.initializeWithDynamicPlugins(&app, allocator, io, manifest.plugins);
 
     const i_entry = try app.services.getService("engine.input", 1);
     const input: *window.InputService = @ptrCast(@alignCast(@constCast(i_entry.api_ptr)));

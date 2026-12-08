@@ -13,6 +13,7 @@ const static_build =
     \\pub fn build(b: *std.Build) void {
     \\    if (b.option(bool, "source-only", "Use the consumer SDK") orelse false) return;
     \\    const target = b.standardTargetOptions(.{});
+    \\    // zengy:install-hooks
     \\    const optimize = b.standardOptimizeOption(.{});
     \\    const sdk = b.dependency("zengy", .{ .target = target, .optimize = optimize, .@"sdk-only" = true, .@"zengy-profile" = "headless" });
     \\    const module = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
@@ -41,6 +42,7 @@ const native_build =
     \\
     \\pub fn build(b: *std.Build) void {
     \\    const target = b.standardTargetOptions(.{});
+    \\    // zengy:install-hooks
     \\    const optimize = b.standardOptimizeOption(.{});
     \\    const sdk = b.dependency("zengy", .{ .target = target, .optimize = optimize, .@"sdk-only" = true, .@"zengy-profile" = "headless" });
     \\    const module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
@@ -88,14 +90,17 @@ fn scaffold(allocator: std.mem.Allocator, io: std.Io, name: []const u8, kind: Ki
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const sdk_version = (try catalog.readLock(a, io)).sdk_version;
     const module = try std.fmt.allocPrint(a, "pkg_{s}", .{name});
-    for (module) |*c| if (c.* == '-') { c.* = '_'; };
+    for (module) |*c| if (c.* == '-') {
+        c.* = '_';
+    };
     const metadata = if (kind == .static)
-        try std.fmt.allocPrint(a, "name = \"{s}\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"static\"\nmodule = \"{s}\"\nentry = \"module\"\n", .{ name, catalog.engine_version, module })
+        try std.fmt.allocPrint(a, "name = \"{s}\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"static\"\nmodule = \"{s}\"\nentry = \"module\"\n", .{ name, sdk_version, module })
     else if (kind == .@"ui-frontend")
-        try std.fmt.allocPrint(a, "name = \"{s}\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"ui-frontend\"\nmodule = \"{s}\"\nentry = \"loadUi\"\nformat = \"{s}\"\n", .{ name, catalog.engine_version, module, name })
+        try std.fmt.allocPrint(a, "name = \"{s}\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"ui-frontend\"\nmodule = \"{s}\"\nentry = \"loadUi\"\nformat = \"{s}\"\n", .{ name, sdk_version, module, name })
     else
-        try std.fmt.allocPrint(a, "name = \"{s}\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"native\"\n", .{ name, catalog.engine_version });
+        try std.fmt.allocPrint(a, "name = \"{s}\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"native\"\n", .{ name, sdk_version });
     _ = try @import("pkg_manifest.zig").parse(a, metadata);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDir(io, name, .default_dir);
@@ -177,10 +182,8 @@ fn scaffold(allocator: std.mem.Allocator, io: std.Io, name: []const u8, kind: Ki
         try write(a, io, name, "src/plugin_test.c", native_test);
         try write(a, io, name, "build.zig", native_build);
     }
-    if (kind != .native) {
-        try write(a, io, name, "src/zengy_dependencies.zig", try @import("package_dependencies.zig").render(a, .{}));
-        try write(a, io, name, "zengy.lock.json", try std.json.Stringify.valueAlloc(a, @as(catalog.Lock, .{}), .{ .whitespace = .indent_2 }));
-    }
+    try write(a, io, name, "src/zengy_dependencies.zig", try @import("package_dependencies.zig").render(a, .{}));
+    try write(a, io, name, "zengy.lock.json", try std.json.Stringify.valueAlloc(a, @as(catalog.Lock, .{}), .{ .whitespace = .indent_2 }));
     if (std.mem.startsWith(u8, sdk_source, "https://")) {
         try process.runArgvIn(a, io, &.{ "zig", "fetch", "--save-exact=zengy", sdk_source }, name);
     } else try commands.installEngineDependency(a, io, sdk_source, name);
