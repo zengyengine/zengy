@@ -73,6 +73,10 @@ fn installZigDependency(allocator: std.mem.Allocator, io: std.Io, name: []const 
         if (std.mem.eql(u8, absolute_path, project_absolute)) return error.CannotInstallProjectIntoItself;
         const relative_path = try std.fs.path.relativeAlloc(allocator, project_absolute, null, project_absolute, absolute_path);
         defer allocator.free(relative_path);
+        if (std.fs.path.isAbsolute(relative_path)) {
+            std.debug.print("Local SDK or plugin and consumer must share a filesystem volume for a Zig relative dependency. Move one checkout or use an immutable archive.\n", .{});
+            return error.LocalSdkDifferentVolume;
+        }
         const updated = try addPathDependencyField(allocator, before, name, relative_path);
         defer allocator.free(updated);
         try validateZon(allocator, updated);
@@ -214,6 +218,7 @@ pub fn removeDependencyField(allocator: std.mem.Allocator, source: []const u8, n
 
 pub fn addPathDependencyField(allocator: std.mem.Allocator, source: []const u8, name: []const u8, path: []const u8) ![]u8 {
     if (!isZigIdentifier(name)) return error.InvalidDependencyName;
+    if (std.fs.path.isAbsolute(path)) return error.LocalSdkDifferentVolume;
     try validateZon(allocator, source);
     if (try hasDependency(allocator, source, name)) return error.PluginDependencyAlreadyExists;
     const insertion = (try dependenciesOpenBraceEnd(allocator, source)) orelse return error.InvalidBuildManifest;
@@ -696,6 +701,8 @@ test "local path dependency insertion rejects duplicate and invalid names" {
     ;
     try std.testing.expectError(error.PluginDependencyAlreadyExists, addPathDependencyField(std.testing.allocator, source, "existing", "../plugin"));
     try std.testing.expectError(error.InvalidDependencyName, addPathDependencyField(std.testing.allocator, source, "bad.name", "../plugin"));
+    const absolute = if (@import("builtin").os.tag == .windows) "C:/absolute/sdk" else "/absolute/sdk";
+    try std.testing.expectError(error.LocalSdkDifferentVolume, addPathDependencyField(std.testing.allocator, source, "sdk", absolute));
 }
 
 test "plugin scaffold creates metadata and source in a new directory" {

@@ -66,15 +66,15 @@ fn writeMissing(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name:
 
 /// Install bundled guidance into a game/package root. No network or agent execution.
 pub fn installAt(allocator: std.mem.Allocator, io: std.Io, root: []const u8) !void {
-    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
+    const dir = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
     defer dir.close(io);
-    var agents = (try openOrCreate(io, dir, ".agents", true)).?;
+    const agents = (try openOrCreate(io, dir, ".agents", true)).?;
     defer agents.close(io);
-    var skill_dir = (try openOrCreate(io, agents, "skills", true)).?;
+    const skill_dir = (try openOrCreate(io, agents, "skills", true)).?;
     defer skill_dir.close(io);
     var conflicts: usize = 0;
     for (skills) |skill| {
-        var target = (try openOrCreate(io, skill_dir, skill.name, true)).?;
+        const target = (try openOrCreate(io, skill_dir, skill.name, true)).?;
         defer target.close(io);
         if (!try writeMissing(allocator, io, target, "SKILL.md", skill.bytes)) {
             std.debug.print("Skill requires manual merge: {s}\n", .{skill.name});
