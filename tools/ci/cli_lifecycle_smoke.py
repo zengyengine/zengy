@@ -170,14 +170,17 @@ def main():
         packed = root / "pack-fixture"
         subprocess.run(["git", "init"], cwd=packed, check=True)
         subprocess.run(["git", "add", "."], cwd=packed, check=True)
+        tracked = subprocess.check_output(["git", "ls-files"], cwd=packed, text=True).splitlines()
+        assert not any(p.startswith(("zig-pkg/", ".zig-cache/", "zig-out/", ".zengy/")) for p in tracked), tracked
         subprocess.run(["git", "-c", "user.name=Zengy CI", "-c", "user.email=ci@example.invalid", "commit", "-m", "Fixture"], cwd=packed, check=True)
         invoke(cli, packed, env, "package", "publish", "--dry-run", expected="No tag or release created")
+        assert not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=packed).strip()
         invoke(cli, packed, env, "package", "pack", expected="Packed committed package source")
         archive = packed / "package-dist/pack-fixture-0.1.0.tar.gz"
         with tarfile.open(archive) as tar:
             names = tar.getnames()
             assert "zengy.toml" in names and "src/root.zig" in names
-            assert not any(n.startswith((".zengy/", ".zig-cache/", "zig-out/", "package-dist/")) for n in names)
+            assert not any(n.startswith((".zengy/", ".zig-cache/", "zig-pkg/", "zig-out/", "package-dist/")) for n in names)
         assert not subprocess.check_output(["git", "tag"], cwd=packed).strip()
         (packed / "src/root.zig").write_text("// dirty")
         invoke(cli, packed, env, "package", "publish", "--dry-run", failure=True, expected="PackageWorkingTreeDirty")

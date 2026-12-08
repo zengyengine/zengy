@@ -113,13 +113,21 @@ pub fn pack(init: std.process.Init, dry_run: bool) !void {
     const prefix = try gitOutput(a, io, &.{ "git", "rev-parse", "--show-prefix" });
     if (std.mem.trim(u8, prefix, " \r\n\t").len != 0) return error.PackageRepositoryRootRequired;
     const status = try gitOutput(a, io, &.{ "git", "status", "--porcelain", "--untracked-files=all" });
-    if (std.mem.trim(u8, status, " \r\n\t").len != 0) return error.PackageWorkingTreeDirty;
+    if (std.mem.trim(u8, status, " \r\n\t").len != 0) {
+        std.debug.print("Uncommitted package files:\n{s}\n", .{status});
+        return error.PackageWorkingTreeDirty;
+    }
     const head = std.mem.trim(u8, try gitOutput(a, io, &.{ "git", "rev-parse", "HEAD" }), " \r\n\t");
     if (!@import("community_source.zig").isCommit(head)) return error.InvalidPackageCommit;
     const tree = try gitOutput(a, io, &.{ "git", "ls-tree", "-r", "HEAD" });
     var records = std.mem.tokenizeScalar(u8, tree, '\n');
     while (records.next()) |record| {
         if (std.mem.startsWith(u8, record, "120000 ") or std.mem.startsWith(u8, record, "160000 ")) return error.UnsupportedPackageSourceEntry;
+        const separator = std.mem.indexOfScalar(u8, record, '\t') orelse return error.UnsupportedPackageSourceEntry;
+        const tracked_path = record[separator + 1 ..];
+        for ([_][]const u8{ "zig-pkg/", ".zig-cache/", "zig-out/", ".zengy/", "package-dist/" }) |prefix| {
+            if (std.mem.startsWith(u8, tracked_path, prefix)) return error.TrackedPackageBuildArtifact;
+        }
     }
     for (manifest.requires) |requirement| {
         if (std.mem.startsWith(u8, requirement.source, "./") or std.mem.startsWith(u8, requirement.source, "../")) return error.LocalRequirementNotPublishable;
@@ -129,6 +137,13 @@ pub fn pack(init: std.process.Init, dry_run: bool) !void {
     if (std.mem.indexOf(u8, sdk_decl, ".path") != null or std.mem.indexOf(u8, sdk_decl, ".hash") == null) return error.LocalSdkNotPublishable;
     // This preflight does not claim remote tag availability or authorize a release.
     try process.runArgv(a, io, &.{ "zig", "build", "test", "-Doptimize=ReleaseSafe" });
+    const after_status = try gitOutput(a, io, &.{ "git", "status", "--porcelain", "--untracked-files=all" });
+    if (std.mem.trim(u8, after_status, " \r\n\t").len != 0) {
+        std.debug.print("Package tests modified versioned source or produced unignored files:\n{s}\n", .{after_status});
+        return error.PackageWorkingTreeDirty;
+    }
+    const after_head = std.mem.trim(u8, try gitOutput(a, io, &.{ "git", "rev-parse", "HEAD" }), " \r\n\t");
+    if (!std.mem.eql(u8, head, after_head)) return error.PackageRevisionChanged;
     if (dry_run) {
         std.debug.print("Package publication preflight: {s}@{s}, commit {s}. No tag or release created.\n", .{ manifest.name, manifest.version, head });
         return;
