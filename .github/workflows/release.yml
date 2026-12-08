@@ -1,70 +1,32 @@
-name: Release
-
+name: Release candidate
 on:
-  push:
-    branches: [refac/local-package-sources]
-    tags:
-      - "v*"
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag (e.g. v0.1.0)"
-        required: true
-        default: "v0.3.0"
-
+  pull_request:
+    branches: [main, 'release/**']
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/publish-release.yml'
+      - 'tools/ci/release_artifacts.py'
 permissions:
   contents: read
-
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/refac/local-package-sources' }}
-
+  group: release-candidate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   meta:
-    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository)
-    name: Resolve Release Tag
+    name: Resolve candidate
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.set.outputs.tag }}
-      prerelease: ${{ steps.set.outputs.prerelease }}
       commit: ${{ steps.set.outputs.commit }}
-      build: ${{ steps.set.outputs.build }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
-          fetch-depth: 0
-      - name: Test release metadata
-        run: python3 -m unittest tools/ci/test_release_metadata.py
+          persist-credentials: false
       - id: set
-        name: Validate tag and resolve commit
-        env:
-          RELEASE_EVENT_NAME: ${{ github.event_name }}
-          RELEASE_REF: ${{ github.ref }}
-          RELEASE_REF_NAME: ${{ github.ref_name }}
-          RELEASE_INPUT_TAG: ${{ github.event.inputs.tag }}
-          CI_HEAD: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          if [ "$RELEASE_EVENT_NAME" = "workflow_run" ]; then
-            # Only the exact successful main CI revision may be published.
-            test "$(git rev-parse HEAD)" = "$CI_HEAD"
-            test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$CI_HEAD"
-            python3 tools/ci/release_request.py >> "$GITHUB_OUTPUT"
-          elif [ "$RELEASE_REF" = "refs/heads/refac/local-package-sources" ] && [ "$RELEASE_EVENT_NAME" = "push" ]; then
-            printf 'tag=candidate-%s\nprerelease=true\ncommit=%s\n' "${GITHUB_SHA:0:12}" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          else
-            python3 tools/ci/resolve_release.py >> "$GITHUB_OUTPUT"
-          fi
-          if [ "$RELEASE_EVENT_NAME" != "workflow_run" ]; then
-            echo 'build=true' >> "$GITHUB_OUTPUT"
-          fi
+        run: python3 tools/ci/release_artifacts.py metadata >> "$GITHUB_OUTPUT"
 
   build-windows:
-    if: needs.meta.outputs.build == 'true'
     name: Package Windows x64
     needs: meta
     runs-on: ubuntu-24.04
@@ -72,11 +34,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.meta.outputs.commit }}
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Cache verified wgpu-native archives
+        uses: actions/cache@v4
+        with:
+          path: .deps/wgpu-downloads
+          key: wgpu-archives-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/wgpu/install_wgpu.py') }}-windows-x86_64-gnu
       - name: Install Windows wgpu-native SDK
-        run: python3 tools/wgpu/install_wgpu.py --target windows-x86_64-gnu --output .deps/wgpu-native
+        run: python3 tools/wgpu/install_wgpu.py --target windows-x86_64-gnu --output .deps/wgpu-native --cache-dir .deps/wgpu-downloads
       - name: Build Windows x64 (ReleaseSafe)
         run: zig build -Dzengy-profile=desktop -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe -Dsdk-source="https://github.com/${{ github.repository }}/archive/${{ needs.meta.outputs.commit }}.tar.gz"
       - name: Stage Windows release archive
@@ -108,7 +76,6 @@ jobs:
           path: dist/*.zip
 
   build-linux:
-    if: needs.meta.outputs.build == 'true'
     name: Package Linux x64
     needs: meta
     runs-on: ubuntu-24.04
@@ -116,6 +83,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.meta.outputs.commit }}
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
@@ -134,8 +102,13 @@ jobs:
             -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=/opt/sdl3
           cmake --build /tmp/SDL/build -j4
           sudo cmake --install /tmp/SDL/build
+      - name: Cache verified wgpu-native archives
+        uses: actions/cache@v4
+        with:
+          path: .deps/wgpu-downloads
+          key: wgpu-archives-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/wgpu/install_wgpu.py') }}-linux-x86_64
       - name: Install Linux wgpu-native SDK
-        run: python3 tools/wgpu/install_wgpu.py --target linux-x86_64 --output .deps/wgpu-native
+        run: python3 tools/wgpu/install_wgpu.py --target linux-x86_64 --output .deps/wgpu-native --cache-dir .deps/wgpu-downloads
       - name: Run tests & build Linux x64 CLI and runtime (ReleaseSafe)
         run: |
           zig build test -Doptimize=ReleaseSafe
@@ -182,7 +155,6 @@ jobs:
           path: dist/*.tar.gz
 
   build-macos:
-    if: needs.meta.outputs.build == 'true'
     name: Package macOS arm64
     needs: meta
     runs-on: macos-15
@@ -190,13 +162,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.meta.outputs.commit }}
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
       - name: Install SDL3 via Homebrew
         run: brew install sdl3
+      - name: Cache verified wgpu-native archives
+        uses: actions/cache@v4
+        with:
+          path: .deps/wgpu-downloads
+          key: wgpu-archives-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/wgpu/install_wgpu.py') }}-macos-aarch64
       - name: Install macOS arm64 wgpu-native SDK
-        run: python3 tools/wgpu/install_wgpu.py --target macos-aarch64 --output .deps/wgpu-native
+        run: python3 tools/wgpu/install_wgpu.py --target macos-aarch64 --output .deps/wgpu-native --cache-dir .deps/wgpu-downloads
       - name: Build macOS arm64 CLI & runtime (ReleaseSafe)
         run: zig build -Dzengy-profile=desktop -Doptimize=ReleaseSafe -Dsdk-source="https://github.com/${{ github.repository }}/archive/${{ needs.meta.outputs.commit }}.tar.gz"
       - name: Stage macOS release archive
@@ -265,6 +243,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.meta.outputs.commit }}
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: '0.17.1'
@@ -283,39 +262,25 @@ jobs:
           $bundle = Get-ChildItem extracted -Directory | Select-Object -First 1
           python tools/ci/distribution_smoke.py $bundle.FullName "${{ needs.meta.outputs.commit }}" --desktop
 
-  publish-release:
-    if: needs.meta.outputs.build == 'true' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run')
-    permissions:
-      contents: write
-    name: Publish GitHub Release
-    needs: [ meta, build-windows, build-linux, build-macos, smoke-windows ]
+  seal:
+    name: Seal validated release artifacts
+    needs: [meta, build-windows, build-linux, build-macos, smoke-windows]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.commit }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Verify automatic release still targets main
-        if: github.event_name == 'workflow_run'
+      - name: Record exact archive digests
         env:
-          GH_TOKEN: ${{ github.token }}
           TARGET: ${{ needs.meta.outputs.commit }}
-          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
-        run: |
-          set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$TARGET"
-          refs="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')"
-          if printf '%s\n' "$refs" | grep -Fxq "refs/tags/$RELEASE_TAG"; then
-            echo "Refusing to overwrite an existing release tag"; exit 1
-          fi
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: python3 tools/ci/release_artifacts.py seal artifacts
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ needs.meta.outputs.tag }}
-          target_commitish: ${{ needs.meta.outputs.commit }}
-          fail_on_unmatched_files: true
-          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
-          generate_release_notes: true
-          files: |
-            artifacts/windows-x64-bundle/*.zip
-            artifacts/linux-x64-bundle/*.tar.gz
-            artifacts/macos-arm64-bundle/*.tar.gz
+          name: release-evidence
+          path: artifacts/release-evidence/manifest.json
+          if-no-files-found: error

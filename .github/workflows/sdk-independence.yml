@@ -1,15 +1,9 @@
 name: SDK independence
 on:
-  push:
-    branches: [main, staging, refac/local-package-sources]
-  pull_request:
-    branches: [main, staging]
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   standalone:
@@ -134,13 +128,3 @@ jobs:
           "$sdk/zig-out/bin/zengy" run --ticks 1 2>&1 | tee result.log
           grep -F '"status":"ok"' result.log
           grep -F '"dynamic_plugins":0' result.log
-  integrations:
-    name: Explicit maintainer integration build
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: '0.17.1'
-      - run: zig build test -Dofficial-integrations=true -Doptimize=ReleaseSafe --summary all
-      - run: zig build run-village -Dofficial-integrations=true -Doptimize=ReleaseSafe
