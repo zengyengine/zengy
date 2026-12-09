@@ -26,7 +26,7 @@ the lock; do not edit them by hand. Static modules, native providers and UI
 frontends are selected by project-owned composition. Explicit game.toml
 plugin entries remain supported for manually selected libraries.
 
-The resolver pins registry/Git sources and handles exact transitive requirements.
+The resolver pins GitHub/Git sources and handles exact transitive requirements.
 Local packages are editable and use relative paths. Windows local SDK and
 consumer must share a volume for Zig path dependencies. Inspect the local
 manifest before changing dependencies. A changed integration manifest may

@@ -82,6 +82,50 @@ pub fn resolveCommit(allocator: std.mem.Allocator, io: std.Io, source: Source) !
     return allocator.dupe(u8, try resolveTagOutput(result.stdout, source.reference));
 }
 
+/// Returns the newest `v<MAJOR>.<MINOR>.<PATCH>` tag published by a GitHub repository.
+pub fn latestVersionTag(allocator: std.mem.Allocator, io: std.Io, repository: []const u8) ![]const u8 {
+    const result = try std.process.run(allocator, io, .{ .argv = &.{ "git", "ls-remote", "--tags", repository } });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code != 0) return error.CommunityRepositoryUnavailable,
+        else => return error.CommunityRepositoryUnavailable,
+    }
+    return newestVersionTag(allocator, result.stdout);
+}
+
+/// Picks the highest stable `vX.Y.Z` tag from `git ls-remote --tags` output. Prereleases, peeled
+/// `^{}` entries and tags that are not versions are ignored.
+pub fn newestVersionTag(allocator: std.mem.Allocator, output: []const u8) ![]const u8 {
+    var best: ?std.SemanticVersion = null;
+    var lines = std.mem.tokenizeAny(u8, output, "\r\n");
+    while (lines.next()) |line| {
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+        const ref = line[tab + 1 ..];
+        if (!std.mem.startsWith(u8, ref, "refs/tags/v")) continue;
+        const suffix = ref["refs/tags/v".len..];
+        if (std.mem.endsWith(u8, suffix, "^{}")) continue;
+        const version = std.SemanticVersion.parse(suffix) catch continue;
+        if (version.pre != null or version.build != null) continue;
+        if (best == null or std.SemanticVersion.order(version, best.?) == .gt) best = version;
+    }
+    const chosen = best orelse return error.CommunityTagNotFound;
+    return std.fmt.allocPrint(allocator, "v{f}", .{chosen});
+}
+
+test "newest version tag ignores prereleases, peeled entries and non-version tags" {
+    const output =
+        "1111111111111111111111111111111111111111\trefs/tags/v0.1.0\n" ++
+        "2222222222222222222222222222222222222222\trefs/tags/v0.1.0^{}\n" ++
+        "3333333333333333333333333333333333333333\trefs/tags/v0.2.0\n" ++
+        "4444444444444444444444444444444444444444\trefs/tags/v1.0.0-rc.1\n" ++
+        "5555555555555555555555555555555555555555\trefs/tags/release-9\n";
+    const tag = try newestVersionTag(std.testing.allocator, output);
+    defer std.testing.allocator.free(tag);
+    try std.testing.expectEqualStrings("v0.2.0", tag);
+    try std.testing.expectError(error.CommunityTagNotFound, newestVersionTag(std.testing.allocator, "5555\trefs/tags/release-9\n"));
+}
+
 test "community source accepts only explicit GitHub tags or commits" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

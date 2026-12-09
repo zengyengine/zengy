@@ -432,17 +432,11 @@ const ManagedPlanner = struct {
         try self.selected.append(self.a, package);
     }
 
-    fn visitRegistry(self: *ManagedPlanner, requirement: pkg_manifest.PackageRequirement) !void {
+    /// Resolves a requirement with no explicit source through the GitHub organization convention.
+    fn visitGitHub(self: *ManagedPlanner, requirement: pkg_manifest.PackageRequirement, depth: usize) !void {
         const spec = try std.fmt.allocPrint(self.a, "{s}@{s}", .{ requirement.name, requirement.version });
-        const plan = try Catalog.fetchPlan(self.a, self.io, spec, self.lock);
-        for (plan) |package| {
-            if (self.visiting.contains(package.name)) return error.PackageDependencyCycle;
-            try verifyPackageArchive(self.a, self.io, package);
-            const manifest = try integrationManifest(self.a, self.io, package);
-            var pinned = try pinExternalDependencies(self.a, self.io, package, manifest);
-            if (pinned.kind == .native_plugin) pinned.artifact_revision = try nativeArtifactRevision(self.a, self.io, pinned, self.lock.sdk_revision);
-            try self.record(pinned, manifest);
-        }
+        const github_spec = try githubOfficialSpec(self.a, self.io, spec);
+        _ = try self.visit(github_spec, false, depth, requirement);
     }
 
     fn visit(self: *ManagedPlanner, spec: []const u8, local: bool, depth: usize, expected: ?pkg_manifest.PackageRequirement) anyerror!OfficialPackageInfo {
@@ -496,7 +490,7 @@ const ManagedPlanner = struct {
         const edges = try a.alloc(Catalog.Requirement, metadata.requires.len);
         for (metadata.requires, 0..) |requirement, i| {
             if (requirement.source.len == 0) {
-                try self.visitRegistry(requirement);
+                try self.visitGitHub(requirement, depth + 1);
             } else if (std.mem.startsWith(u8, requirement.source, "./") or std.mem.startsWith(u8, requirement.source, "../")) {
                 // Remote manifests cannot select a path on the consumer's machine.
                 const directory = package.local_path orelse return error.RemoteLocalDependencyUnsupported;
@@ -530,18 +524,8 @@ pub fn planAuthorDependency(a: std.mem.Allocator, io: std.Io, before: @import("c
     const git = !local and (std.mem.indexOfScalar(u8, spec, '/') != null or std.mem.startsWith(u8, spec, "https://"));
     const root: OfficialPackageInfo = if (local or git)
         try planner.visit(spec, local, 0, null)
-    else blk: {
-        const name = if (std.mem.indexOfScalar(u8, spec, '@')) |at| spec[0..at] else spec;
-        const plan = try catalog.fetchPlan(a, io, spec, before);
-        var selected: ?OfficialPackageInfo = null;
-        for (plan) |package| {
-            try verifyPackageArchive(a, io, package);
-            const manifest = try integrationManifest(a, io, package);
-            try planner.record(try pinExternalDependencies(a, io, package, manifest), manifest);
-            if (std.mem.eql(u8, package.name, name)) selected = package;
-        }
-        break :blk selected orelse return error.PackageNotPublished;
-    };
+    else
+        try planner.visit(try githubOfficialSpec(a, io, spec), false, 0, null);
     return .{ .lock = try catalog.markDirect(a, planner.lock, root.name), .root = root, .selected = planner.selected.items };
 }
 
@@ -648,12 +632,9 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
     defer arena.deinit();
     const catalog = @import("catalog.zig");
     const locked = try catalog.readLock(arena.allocator(), io);
-    const resolved = try catalog.fetchPlan(arena.allocator(), io, name, locked);
-    const plan = try arena.allocator().alloc(OfficialPackageInfo, resolved.len);
-    for (resolved, 0..) |pkg, index| {
-        const manifest = try integrationManifest(arena.allocator(), io, pkg);
-        plan[index] = try pinExternalDependencies(arena.allocator(), io, pkg, manifest);
-    }
+    var planner: ManagedPlanner = .{ .a = arena.allocator(), .io = io, .lock = locked };
+    _ = try planner.visit(try githubOfficialSpec(arena.allocator(), io, name), false, 0, null);
+    const plan = planner.selected.items;
     const managed = (try @import("project.zig").managedProfile(allocator, io)) != null;
     if (managed) for (plan) |*pkg| {
         if (pkg.kind == .native_plugin) pkg.artifact_revision = try nativeArtifactRevision(arena.allocator(), io, pkg.*, locked.sdk_revision);
@@ -961,12 +942,9 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
         if (std.mem.eql(u8, entry.name, name) and (entry.repository != null or entry.local_path != null)) return error.CommunityUpdateRequiresExplicitSource;
     }
     const retained = try catalog.removeRoot(a, before, name);
-    const resolved = try catalog.fetchPlan(a, io, spec, retained);
-    const plan = try a.alloc(OfficialPackageInfo, resolved.len);
-    for (resolved, 0..) |package, index| {
-        const manifest = try integrationManifest(a, io, package);
-        plan[index] = try pinExternalDependencies(a, io, package, manifest);
-    }
+    var planner: ManagedPlanner = .{ .a = a, .io = io, .lock = retained };
+    _ = try planner.visit(try githubOfficialSpec(a, io, spec), false, 0, null);
+    const plan = planner.selected.items;
     var after = try catalog.markDirect(a, try catalog.mergeLock(a, retained, plan), name);
     const entries = try a.dupe(catalog.LockEntry, after.packages);
     for (plan) |package| try verifyPackageArchive(allocator, io, package);
@@ -1256,8 +1234,27 @@ pub fn installPluginSpec(allocator: std.mem.Allocator, io: std.Io, spec: []const
         return;
     }
 
-    // 3. Official optional package catalog fallback
-    try installOfficialPackage(allocator, io, spec);
+    // 3. Official packages resolve by the GitHub organization convention (zengyengine/<name>[@version])
+    // and install through the same pinned path as community sources. No central catalog is read.
+    const github_spec = try githubOfficialSpec(allocator, io, spec);
+    defer allocator.free(github_spec);
+    try installCommunity(allocator, io, github_spec);
+}
+
+/// Maps `name` or `name@version` to `zengyengine/name@vVERSION`. Without a version, the newest stable
+/// `vX.Y.Z` tag of the repository is used.
+fn githubOfficialSpec(allocator: std.mem.Allocator, io: std.Io, spec: []const u8) ![]u8 {
+    const Sources = @import("community_source.zig");
+    const at = std.mem.indexOfScalar(u8, spec, '@');
+    const name = if (at) |index| spec[0..index] else spec;
+    const repository = try std.fmt.allocPrint(allocator, "https://github.com/zengyengine/{s}", .{name});
+    defer allocator.free(repository);
+    const tag = if (at) |index|
+        try std.fmt.allocPrint(allocator, "v{s}", .{spec[index + 1 ..]})
+    else
+        try Sources.latestVersionTag(allocator, io, repository);
+    defer allocator.free(tag);
+    return std.fmt.allocPrint(allocator, "zengyengine/{s}@{s}", .{ name, tag });
 }
 
 pub fn installFromGameToml(allocator: std.mem.Allocator, io: std.Io) !void {

@@ -4,10 +4,10 @@
 //! - `doctor`: validates ABI version, module graph resolution, and service count.
 //! - `packages`: prints resolved topological module order and registered providers.
 //! - `test-scenario`: runs a deterministic TOML scenario and outputs a structured JSON report.
-//! - `list-official`: lists packages declared in the official registry.
+//! - `list-official`: points to the official GitHub organization; no central catalog is read.
 //! - `plugin new|list|info|validate|build|test|add-engine|install|remove`: plugin author and dependency workflows.
 //! - `new <name>`: scaffolds a minimal game.toml project; optional providers are selected explicitly.
-//! - `add <package>`: installs a registry, Git or local package. Native plugins are activated explicitly in game.toml.
+//! - `add <package>`: installs an official GitHub-convention package, a Git or a local package. Native plugins are activated explicitly in game.toml.
 //!
 //! Usage:
 //!   zig build run-cli
@@ -25,7 +25,6 @@ const scripting_host = @import("scripting_host");
 const assets = @import("assets");
 const testing_sdk = @import("testing_sdk");
 const install = @import("install.zig");
-const catalog = @import("catalog.zig");
 const project = @import("project.zig");
 const plugin_manifest = @import("plugin_manifest.zig");
 const plugin_commands = @import("plugin_commands.zig");
@@ -125,13 +124,9 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     }
 
     if (std.mem.eql(u8, cmd, "list-official")) {
-        std.debug.print("Official packages from the registry (zengy add <name>):\n", .{});
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        const registry = try catalog.fetchRegistry(arena.allocator(), init.io);
-        for (registry.packages) |pkg| {
-            std.debug.print("  - {s:<18} {s} [{s}, {s}]\n", .{ pkg.name, pkg.description, pkg.kind, pkg.status });
-        }
+        std.debug.print("Official packages are GitHub repositories in the zengyengine organization.\n", .{});
+        std.debug.print("Install one with: zengy add zengyengine/<name>@<version>  (or zengy add <name>)\n", .{});
+        std.debug.print("Browse them at: https://github.com/zengyengine\n", .{});
         return;
     }
 
@@ -260,7 +255,7 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
                 fork_seen = true;
                 install.g_fork_path = a["--fork=".len..];
             } else if (std.mem.startsWith(u8, a, "--ref=")) {
-                std.debug.print("Official package versions are pinned by the registry; --ref is no longer supported.\n", .{});
+                std.debug.print("--ref is not supported. Use name@version for official packages or owner/repo@ref for GitHub sources.\n", .{});
                 return error.UnsupportedPackageRef;
             } else if (pkg_spec == null) {
                 if (std.mem.startsWith(u8, a, "-")) return error.InvalidPackageArguments;

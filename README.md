@@ -17,7 +17,7 @@ The default `zeng` template is headless; `edge` is desktop. Both start without o
 
 ## Managed projects
 
-With a compatible published SDK and registry releases:
+With a compatible published SDK and the GitHub releases of the official packages (`zengy add <name>` resolves to `zengyengine/<name>`):
 
 ```sh
 zengy add navigation
@@ -55,7 +55,7 @@ version = "1.2.0"
 source = "developer/wind@v1.2.0"
 ```
 
-Omitting the source selects the official registry. Local requirements are relative to the declaring editable package; remote packages cannot declare local requirements.
+Omitting the source selects `zengyengine/<name>` on GitHub at the given version. Local requirements are relative to the declaring editable package; remote packages cannot declare local requirements.
 
 Managed operations are serialized. If a process is interrupted, remove a stale `.zengy/operation.lock` only after confirming that no operation is running; the next managed operation can restore metadata from `.zengy/transaction.json`. Recovery does not undo arbitrary build-script side effects or guarantee power-loss durability.
 
@@ -76,7 +76,7 @@ zig build test -Dofficial-integrations=true -Doptimize=ReleaseSafe --summary all
 - [CLI reference](https://github.com/zengyengine/website/blob/main/content/docs/cli/README.md)
 - [Packages](https://github.com/zengyengine/website/blob/main/content/docs/packages/README.md)
 
-The current SDK version is 0.3.0. A version in the manifest is not proof of a published release; consult GitHub Releases and the registry. Hosted graphics tests are distinct from physical GPU validation.
+The current SDK version is 0.3.0. A version in the manifest is not proof of a published release; consult the GitHub release tags of each repository. Hosted graphics tests are distinct from physical GPU validation.
 
 ## License
 

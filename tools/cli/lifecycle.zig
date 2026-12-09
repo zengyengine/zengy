@@ -95,7 +95,7 @@ pub fn dispatch(init: std.process.Init, args: anytype, command: []const u8) !boo
         const profile = (try project.managedProfile(allocator, io)).?;
         std.debug.print("Project: game ({s})\nSDK: {s}\nPackages: {d}\n", .{ profile, lock.sdk_version, lock.packages.len });
         for (lock.packages) |entry| {
-            std.debug.print("  {s}@{s} [{s}] {s}\n", .{ entry.name, entry.version, if (entry.direct) "direct" else "transitive", entry.local_path orelse entry.repository orelse "official registry" });
+            std.debug.print("  {s}@{s} [{s}] {s}\n", .{ entry.name, entry.version, if (entry.direct) "direct" else "transitive", entry.local_path orelse entry.repository orelse "zengyengine (official)" });
             if (tree) {
                 if (entry.local_path == null) std.debug.print("    commit: {s}\n    hash: {s}\n", .{ entry.commit, entry.zig_hash });
                 for (entry.dependencies orelse &.{}) |dependency| {
