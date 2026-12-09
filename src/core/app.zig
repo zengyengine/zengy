@@ -17,6 +17,7 @@ const std = @import("std");
 const world_mod = @import("world.zig");
 const scheduler_mod = @import("scheduler.zig");
 const system_params_mod = @import("system_params.zig");
+const messages_mod = @import("messages.zig");
 const commands_mod = @import("commands.zig");
 const events_mod = @import("events.zig");
 const observers_mod = @import("observers.zig");
@@ -175,6 +176,19 @@ fn freeStringList(allocator: std.mem.Allocator, items: []const []const u8) void 
     allocator.free(items);
 }
 
+/// Ends one message channel's frame; see `messages.Messages.advanceFrame`.
+const MessageAdvancer = *const fn (resources: *resources_mod.ResourceRegistry) void;
+
+/// Builds the advancer for channel `T`. A missing channel is a no-op, so removing one is harmless.
+fn advanceMessageChannel(comptime T: type) MessageAdvancer {
+    const Advance = struct {
+        fn run(resources: *resources_mod.ResourceRegistry) void {
+            if (resources.get(messages_mod.Messages(T))) |channel| channel.advanceFrame();
+        }
+    };
+    return &Advance.run;
+}
+
 /// Root application container composing all core subsystems.
 pub const App = struct {
     allocator: std.mem.Allocator,
@@ -196,6 +210,8 @@ pub const App = struct {
     plugin_cleanups: std.ArrayList(PluginCleanup) = .empty,
     pending_system_overrides: std.ArrayList(PendingSystemOverride) = .empty,
     plugin_registrations: std.ArrayList(PluginRegistration) = .empty,
+    /// One entry per registered message channel type, advanced after every `tick`.
+    message_advancers: std.ArrayList(MessageAdvancer) = .empty,
     plugin_registration_depth: u32 = 0,
     system_registration_closed: bool = false,
     parallel_io: ?*std.Io.Threaded = null,
@@ -240,6 +256,7 @@ pub const App = struct {
         self.clearPendingSystemOverrides();
         self.pending_system_overrides.deinit(self.allocator);
         self.plugin_registrations.deinit(self.allocator);
+        self.message_advancers.deinit(self.allocator);
         self.services.deinit();
         self.types.deinit();
         self.observers.deinit();
@@ -635,6 +652,19 @@ pub const App = struct {
         try self.addSystem(system_params_mod.descriptor(func, options));
     }
 
+    /// Registers the message channel for `T` (see `core/messages.zig`) so that
+    /// `system_params.MessageReader(T)` and `MessageWriter(T)` can be used. Channels advance once per
+    /// `tick`, after all stages; `tickFixed` does not advance them. Calling this again does nothing.
+    pub fn addMessageChannel(self: *App, comptime T: type) !void {
+        const Channel = messages_mod.Messages(T);
+        const advance = advanceMessageChannel(T);
+        if (std.mem.indexOfScalar(MessageAdvancer, self.message_advancers.items, advance) == null) {
+            try self.message_advancers.append(self.allocator, advance);
+        }
+        if (self.resources.contains(Channel)) return;
+        try self.resources.insert(Channel, Channel.init(self.allocator));
+    }
+
     /// Registers a typed observer owned by the active plugin lifecycle hook, if any.
     pub fn addObserver(
         self: *App,
@@ -916,6 +946,8 @@ pub const App = struct {
         }
         var ctx = self.makeSystemContext(@floatCast(frame_dt));
         _ = try self.scheduler.stepFrame(frame_dt, &ctx);
+        // Advance after every stage so the window does not depend on the order of systems.
+        for (self.message_advancers.items) |advance| advance(&self.resources);
         self.diagnostics.frame_count += 1;
         if (std.math.isFinite(frame_dt) and frame_dt >= 0.0) {
             self.diagnostics.last_frame_ns = @intFromFloat(frame_dt * 1_000_000_000.0);

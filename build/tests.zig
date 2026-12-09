@@ -232,6 +232,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, core_tests_step, "src/core/tests/system_params_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
+    addModuleTest(b, core_tests_step, "src/core/tests/messages_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
     const arch_gameplay_fixture_mod = b.createModule(.{
         .root_source_file = b.path("tests/integration/architecture-consumer/package/src/root.zig"),
         .target = target,

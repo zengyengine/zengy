@@ -20,6 +20,9 @@
 //! - `Query(spec)` or `*Query(spec)`: component query. Take the pointer form to call `next()`.
 //! - `Commands`: deferred structural edits, applied at the stage barrier.
 //! - `Local(T)`: per-instance state that persists across runs. Each registration gets its own value.
+//! - `MessageReader(T)`: reads messages of channel `T` with a cursor private to the system instance.
+//! - `MessageWriter(T)`: appends messages to channel `T`. Register channels with
+//!   `App.addMessageChannel(T)`; see `core/messages.zig` for retention.
 //! - `*SystemContext`: raw escape hatch for delta time and diagnostics. It declares no access, so
 //!   the scheduler cannot reason about what it touches.
 //!
@@ -31,6 +34,7 @@ const world_mod = @import("world.zig");
 const commands_mod = @import("commands.zig");
 const scheduler_mod = @import("scheduler.zig");
 const access_mod = @import("access.zig");
+const messages_mod = @import("messages.zig");
 
 const SystemContext = scheduler_mod.SystemContext;
 
@@ -225,6 +229,68 @@ pub const Commands = struct {
         return self.buffer.remove(entity, T);
     }
 };
+
+/// Channel resource type for messages of `T` (see `core/messages.zig`).
+pub const Messages = messages_mod.Messages;
+
+/// Per-instance read position of a `MessageReader`, stored in the system's local state block.
+const ReaderCursor = struct { next: u64 = 0 };
+
+/// Reads messages of `T` from its channel. The cursor belongs to this system instance, so each
+/// reader receives every message once. Requires `App.addMessageChannel(T)`. A reader and a writer
+/// of the same `T` in one signature are a compile error, like `Res` next to `ResMut`.
+pub fn MessageReader(comptime T: type) type {
+    const Channel = messages_mod.Messages(T);
+    return struct {
+        const Self = @This();
+        pub const system_access: Access = .{ .reads = access_mod.resources(.{Channel}) };
+        /// Exposes the cursor type to the adapter, which places it inside the system's local block.
+        pub const local_state_type = ReaderCursor;
+
+        channel: *const Channel,
+        cursor: *u64,
+
+        /// Binds the channel and this instance's cursor. Called by the adapter, not by users.
+        pub fn fetchAt(ctx: *SystemContext, offset: usize) ParamError!Self {
+            const state = try Local(ReaderCursor).fetchAt(ctx, offset);
+            const channel = ctx.resources.getConst(Channel) orelse return error.MissingSystemResource;
+            return .{ .channel = channel, .cursor = &state.ptr.next };
+        }
+
+        /// Returns the next message this reader has not seen, or null when it is caught up. A cursor
+        /// behind the retained window moves forward to the oldest retained message. Scheduler rollback
+        /// restores the cursor but not the channel, so a rolled-back reader may see messages again.
+        pub fn next(self: Self) ?T {
+            if (self.cursor.* < self.channel.first_id) self.cursor.* = self.channel.first_id;
+            if (self.cursor.* >= self.channel.next_id) return null;
+            const index: usize = @intCast(self.cursor.* - self.channel.first_id);
+            self.cursor.* += 1;
+            return self.channel.buffer.items[index];
+        }
+    };
+}
+
+/// Appends messages of `T` to its channel. Writers hold exclusive access, so writes to one channel
+/// never run concurrently. Requires `App.addMessageChannel(T)`.
+pub fn MessageWriter(comptime T: type) type {
+    const Channel = messages_mod.Messages(T);
+    return struct {
+        const Self = @This();
+        pub const system_access: Access = .{ .writes = access_mod.resources(.{Channel}) };
+
+        channel: *Channel,
+
+        pub fn fetch(ctx: *SystemContext) ParamError!Self {
+            const channel = ctx.resources.get(Channel) orelse return error.MissingSystemResource;
+            return .{ .channel = channel };
+        }
+
+        /// Queues `value` for readers. Fails with `error.OutOfMemory` when the channel cannot grow.
+        pub fn write(self: Self, value: T) !void {
+            return self.channel.write(value);
+        }
+    };
+}
 
 fn isWrapper(comptime T: type) bool {
     return switch (@typeInfo(T)) {
