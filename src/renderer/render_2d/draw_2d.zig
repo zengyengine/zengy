@@ -18,7 +18,7 @@ pub const NdcVertex = renderer.NdcVertex;
 pub const TexturedQuad = tessellate.TexturedQuad;
 pub const ScissorRect = tessellate.ScissorRect;
 
-pub const MODULE_OWNER_ID: u64 = 2014;
+pub const MODULE_OWNER_ID: u64 = 2029;
 pub const PROVIDER_ID = "official.render.2d.draw";
 
 fn graphicsService(app: *engine.App) !*graphics.GraphicsDeviceService {
