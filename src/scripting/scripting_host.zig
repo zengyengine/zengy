@@ -12,6 +12,11 @@
 const std = @import("std");
 const engine = @import("engine");
 
+/// Language-neutral API registry (descriptors, values, validated invocation, events).
+pub const api = @import("script_api.zig");
+pub const ApiRegistry = api.ApiRegistry;
+const builtin_api = @import("script_api_builtin.zig");
+
 pub const MODULE_OWNER_ID: u64 = 2005;
 
 pub const RuntimeDescriptor = struct {
@@ -74,6 +79,24 @@ pub const ScriptInputState = struct {
 pub const ScriptEngineBridge = struct {
     app: *engine.App,
     owner_id: u64,
+    /// Shared language-neutral API registry.
+    api: *ApiRegistry,
+    /// Owner id of the script currently loading or running (0 outside script execution). Event
+    /// subscriptions made through the API are tied to it and revoked on unload/reload.
+    active_owner: u64 = 0,
+
+    /// Invokes a registered API function by stable id. `arena` owns temporary allocations and the
+    /// returned value; reset it after copying the result. Never raises Zig errors.
+    pub fn callApi(self: *ScriptEngineBridge, arena: std.mem.Allocator, id: u64, args: []const api.Value, phase: api.Phase) api.CallOutcome {
+        return self.api.call(arena, .{ .thread = .main, .phase = phase, .caller_owner = self.active_owner }, id, args);
+    }
+
+    /// Subscribes to a registered API event for the active script (or the runtime when no script
+    /// is active). The sink receives a copied payload valid only during the call.
+    pub fn subscribeApiEvent(self: *ScriptEngineBridge, qualified: []const u8, sink: api.EventSink, user_data: ?*anyopaque) !api.SubscriptionHandle {
+        const owner = if (self.active_owner != 0) self.active_owner else self.owner_id;
+        return self.api.subscribe(owner, qualified, sink, user_data);
+    }
 
     pub fn spawnEntity(self: *ScriptEngineBridge) !u64 {
         const e = try self.app.world.spawn();
@@ -148,6 +171,38 @@ pub const RuntimeProviderVTable = struct {
     invoke: *const fn (runtime_state: *anyopaque, script_id: u64, fn_name: []const u8, arg: []const u8) ScriptResult,
     unload: *const fn (runtime_state: *anyopaque, script_id: u64) void,
     destroy: *const fn (runtime_state: *anyopaque, allocator: std.mem.Allocator) void,
+    /// Optional: true when the loaded script defines callable `fn_name`. Needed for reload
+    /// entry-point validation.
+    has_function: ?*const fn (runtime_state: *anyopaque, script_id: u64, fn_name: []const u8) bool = null,
+    /// Optional: serializes explicitly declared script state; the result is allocator-owned.
+    export_state: ?*const fn (runtime_state: *anyopaque, script_id: u64, allocator: std.mem.Allocator) anyerror!?[]u8 = null,
+    /// Optional: restores `bytes` of `schema` into a freshly loaded script. Must fail on a schema
+    /// mismatch instead of restoring arbitrary VM objects.
+    import_state: ?*const fn (runtime_state: *anyopaque, script_id: u64, schema: []const u8, bytes: []const u8) anyerror!void = null,
+};
+
+/// What the host does when a script invocation fails.
+pub const ErrorPolicy = enum {
+    /// Return the failure to the caller and keep the script active (default).
+    propagate,
+    /// Return the failure and disable the script until it is reloaded.
+    disable_script,
+};
+
+pub const ReloadStage = enum { stale_handle, load, entry_point, state, state_schema, unsupported };
+
+pub const ReloadOptions = struct {
+    /// Functions that must exist in the new module before it replaces the old one.
+    entry_points: []const []const u8 = &.{},
+    /// Schema id of the state carried across the reload; null discards state.
+    state_schema: ?[]const u8 = null,
+};
+
+pub const ReloadResult = union(enum) {
+    /// New handle; the previous handle is now stale.
+    ok: ScriptModuleHandle,
+    /// The previous module is still live and unchanged.
+    failed: struct { stage: ReloadStage, message: []const u8 },
 };
 
 const RegisteredRuntime = struct {
@@ -162,8 +217,22 @@ const RegisteredRuntime = struct {
 const LoadedScript = struct {
     runtime_idx: u16,
     internal_id: u64,
+    /// Slot generation; monotonic across reuse so stale handles never become valid again.
     generation: u32,
+    /// Runtime generation at load time; a destroyed runtime invalidates the script.
+    runtime_generation: u32,
+    /// Owner id for API event subscriptions made by this script.
+    owner_id: u64,
     active: bool,
+    disabled: bool = false,
+};
+
+const PendingReload = struct {
+    handle: ScriptModuleHandle,
+    source_name: []u8,
+    source: []u8,
+    options_entry_points: [][]u8,
+    options_schema: ?[]u8,
 };
 
 pub const ScriptingHost = struct {
@@ -172,6 +241,15 @@ pub const ScriptingHost = struct {
     runtimes: std.ArrayList(RegisteredRuntime),
     scripts: std.ArrayList(LoadedScript),
     next_owner_id: u64,
+    /// Shared API registry; resolved from the app resources (or created and owned by the host)
+    /// when the first runtime registers.
+    api_registry: ?*ApiRegistry = null,
+    owned_registry: ?*ApiRegistry = null,
+    error_policy: ErrorPolicy = .propagate,
+    pending_reloads: std.ArrayList(PendingReload) = .empty,
+    /// Reports each applied reload (handle requested, outcome); optional.
+    reload_sink: ?*const fn (user_data: ?*anyopaque, requested: ScriptModuleHandle, result: ReloadResult) void = null,
+    reload_sink_data: ?*anyopaque = null,
 
     pub fn init(allocator: std.mem.Allocator, app: *engine.App) ScriptingHost {
         return .{
@@ -191,6 +269,32 @@ pub const ScriptingHost = struct {
         }
         self.runtimes.deinit(self.allocator);
         self.scripts.deinit(self.allocator);
+        for (self.pending_reloads.items) |*pending| freePending(self.allocator, pending);
+        self.pending_reloads.deinit(self.allocator);
+        if (self.owned_registry) |registry| {
+            registry.deinit();
+            self.app.allocator.destroy(registry);
+        }
+    }
+
+    /// Returns the shared API registry, creating a host-owned one when no module provided it.
+    pub fn apiRegistry(self: *ScriptingHost) !*ApiRegistry {
+        if (self.api_registry) |existing| return existing;
+        if (self.app.resources.get(ApiRegistry)) |existing| {
+            self.api_registry = existing;
+            return existing;
+        }
+        const created = try self.app.allocator.create(ApiRegistry);
+        errdefer self.app.allocator.destroy(created);
+        created.* = ApiRegistry.init(self.app.allocator, self.app);
+        try builtin_api.register(created);
+        self.owned_registry = created;
+        self.api_registry = created;
+        return created;
+    }
+
+    fn dropSubscriptions(self: *ScriptingHost, owner: u64) void {
+        if (self.api_registry) |registry| _ = registry.unsubscribeOwner(owner);
     }
 
     pub fn registerRuntime(
@@ -201,9 +305,10 @@ pub const ScriptingHost = struct {
         const owner_id = self.next_owner_id;
         self.next_owner_id += 1;
 
+        const api_registry = try self.apiRegistry();
         const bridge = try self.allocator.create(ScriptEngineBridge);
         errdefer self.allocator.destroy(bridge);
-        bridge.* = .{ .app = self.app, .owner_id = owner_id };
+        bridge.* = .{ .app = self.app, .owner_id = owner_id, .api = api_registry };
 
         const state = try vtable.create(self.allocator, bridge);
         errdefer vtable.destroy(state, self.allocator);
@@ -230,72 +335,209 @@ pub const ScriptingHost = struct {
         return null;
     }
 
+    fn allocateOwner(self: *ScriptingHost) u64 {
+        const owner = self.next_owner_id;
+        self.next_owner_id += 1;
+        return owner;
+    }
+
+    fn slotFor(self: *ScriptingHost, runtime_idx: u16) !usize {
+        for (self.scripts.items, 0..) |slot, i| {
+            if (!slot.active) return i;
+        }
+        if (self.scripts.items.len >= std.math.maxInt(u16)) return error.TooManyScripts;
+        try self.scripts.append(self.allocator, .{
+            .runtime_idx = runtime_idx,
+            .internal_id = 0,
+            .generation = 0,
+            .runtime_generation = 0,
+            .owner_id = 0,
+            .active = false,
+        });
+        return self.scripts.items.len - 1;
+    }
+
     pub fn loadScript(self: *ScriptingHost, runtime_idx: u16, source_name: []const u8, source: []const u8) !ScriptModuleHandle {
         if (runtime_idx >= self.runtimes.items.len or !self.runtimes.items[runtime_idx].active) {
             return error.InvalidRuntime;
         }
         const rt = &self.runtimes.items[runtime_idx];
-        const internal_id = try rt.vtable.load(rt.state, source_name, source);
-        errdefer rt.vtable.unload(rt.state, internal_id);
+        const owner = self.allocateOwner();
 
-        for (self.scripts.items, 0..) |*slot, i| {
-            if (!slot.active) {
-                slot.* = .{
-                    .runtime_idx = runtime_idx,
-                    .internal_id = internal_id,
-                    .generation = rt.generation,
-                    .active = true,
-                };
-                return .{
-                    .runtime_idx = runtime_idx,
-                    .module_idx = @intCast(i),
-                    .generation = rt.generation,
-                };
-            }
+        const previous_owner = rt.bridge.active_owner;
+        rt.bridge.active_owner = owner;
+        defer rt.bridge.active_owner = previous_owner;
+        const internal_id = rt.vtable.load(rt.state, source_name, source) catch |err| {
+            self.dropSubscriptions(owner);
+            return err;
+        };
+        errdefer {
+            rt.vtable.unload(rt.state, internal_id);
+            self.dropSubscriptions(owner);
         }
+        const slot_idx = try self.slotFor(runtime_idx);
 
-        if (self.scripts.items.len >= std.math.maxInt(u16)) return error.TooManyScripts;
-        const mod_idx: u16 = @intCast(self.scripts.items.len);
-        try self.scripts.append(self.allocator, .{
+        const slot = &self.scripts.items[slot_idx];
+        // A fresh slot starts at generation 0; a reused one keeps its bumped generation, so a
+        // handle from a previous occupant can never validate again.
+        slot.generation +%= 1;
+        slot.* = .{
             .runtime_idx = runtime_idx,
             .internal_id = internal_id,
-            .generation = rt.generation,
+            .generation = slot.generation,
+            .runtime_generation = rt.generation,
+            .owner_id = owner,
             .active = true,
-        });
-        return .{
-            .runtime_idx = runtime_idx,
-            .module_idx = mod_idx,
-            .generation = rt.generation,
         };
+        return .{ .runtime_idx = runtime_idx, .module_idx = @intCast(slot_idx), .generation = slot.generation };
+    }
+
+    fn liveScript(self: *ScriptingHost, handle: ScriptModuleHandle) ?*LoadedScript {
+        if (handle.module_idx >= self.scripts.items.len) return null;
+        const script = &self.scripts.items[handle.module_idx];
+        if (!script.active or script.generation != handle.generation) return null;
+        return script;
     }
 
     pub fn invokeScript(self: *ScriptingHost, handle: ScriptModuleHandle, fn_name: []const u8, arg: []const u8) ScriptResult {
         if (handle.module_idx >= self.scripts.items.len) {
             return .{ .ok = false, .error_message = "invalid script module handle" };
         }
-        const script = &self.scripts.items[handle.module_idx];
-        if (!script.active or script.generation != handle.generation) {
-            return .{ .ok = false, .error_message = "stale script module handle" };
-        }
+        const script = self.liveScript(handle) orelse return .{ .ok = false, .error_message = "stale script module handle" };
         const rt = &self.runtimes.items[script.runtime_idx];
-        if (!rt.active or rt.generation != handle.generation) {
+        if (!rt.active or rt.generation != script.runtime_generation) {
             return .{ .ok = false, .error_message = "runtime destroyed" };
         }
-        return rt.vtable.invoke(rt.state, script.internal_id, fn_name, arg);
+        if (script.disabled) return .{ .ok = false, .error_message = "script disabled after a previous error; reload it" };
+
+        const previous_owner = rt.bridge.active_owner;
+        rt.bridge.active_owner = script.owner_id;
+        defer rt.bridge.active_owner = previous_owner;
+        const result = rt.vtable.invoke(rt.state, script.internal_id, fn_name, arg);
+        if (!result.ok and !result.missing_function and self.error_policy == .disable_script) {
+            script.disabled = true;
+            self.dropSubscriptions(script.owner_id);
+        }
+        return result;
     }
 
     pub fn unloadScript(self: *ScriptingHost, handle: ScriptModuleHandle) bool {
-        if (handle.module_idx >= self.scripts.items.len) return false;
-        const script = &self.scripts.items[handle.module_idx];
-        if (!script.active or script.generation != handle.generation) return false;
-
+        const script = self.liveScript(handle) orelse return false;
         const rt = &self.runtimes.items[script.runtime_idx];
         if (rt.active) {
             rt.vtable.unload(rt.state, script.internal_id);
         }
+        self.dropSubscriptions(script.owner_id);
         script.active = false;
         script.generation +%= 1;
         return true;
+    }
+
+    /// Replaces a loaded script transactionally and immediately. Call at a scheduler boundary (or
+    /// use `requestReload`). The new module is prepared and validated first; on any failure the
+    /// previous module, its subscriptions and its handle stay untouched.
+    pub fn reloadScript(self: *ScriptingHost, handle: ScriptModuleHandle, source_name: []const u8, source: []const u8, options: ReloadOptions) ReloadResult {
+        const old = self.liveScript(handle) orelse return .{ .failed = .{ .stage = .stale_handle, .message = "stale script module handle" } };
+        const rt = &self.runtimes.items[old.runtime_idx];
+        if (!rt.active or rt.generation != old.runtime_generation) return .{ .failed = .{ .stage = .stale_handle, .message = "runtime destroyed" } };
+
+        const new_owner = self.allocateOwner();
+        const previous_owner = rt.bridge.active_owner;
+        rt.bridge.active_owner = new_owner;
+        defer rt.bridge.active_owner = previous_owner;
+
+        // 1. Prepare the new module. Subscriptions it makes while loading belong to `new_owner`.
+        const new_id = rt.vtable.load(rt.state, source_name, source) catch {
+            self.dropSubscriptions(new_owner);
+            return .{ .failed = .{ .stage = .load, .message = "new module failed to load; previous module kept" } };
+        };
+
+        // 2. Validate entry points before touching the live module.
+        if (options.entry_points.len > 0) {
+            const has_function = rt.vtable.has_function orelse return self.abortReload(rt, new_id, new_owner, .unsupported, "provider cannot verify entry points");
+            for (options.entry_points) |name| {
+                if (!has_function(rt.state, new_id, name)) return self.abortReload(rt, new_id, new_owner, .entry_point, "required entry point is missing from the new module");
+            }
+        }
+
+        // 3. Carry explicitly declared state; a schema mismatch aborts the reload.
+        if (options.state_schema) |schema| {
+            const exporter = rt.vtable.export_state orelse return self.abortReload(rt, new_id, new_owner, .unsupported, "provider cannot export script state");
+            const importer = rt.vtable.import_state orelse return self.abortReload(rt, new_id, new_owner, .unsupported, "provider cannot import script state");
+            const maybe_bytes = exporter(rt.state, old.internal_id, self.allocator) catch
+                return self.abortReload(rt, new_id, new_owner, .state, "exporting the previous state failed");
+            if (maybe_bytes) |bytes| {
+                defer self.allocator.free(bytes);
+                importer(rt.state, new_id, schema, bytes) catch
+                    return self.abortReload(rt, new_id, new_owner, .state_schema, "state schema mismatch; previous module kept");
+            }
+        }
+
+        // 4. Swap: retire the old module and its subscriptions, then publish the new handle.
+        rt.vtable.unload(rt.state, old.internal_id);
+        self.dropSubscriptions(old.owner_id);
+        old.generation +%= 1;
+        old.internal_id = new_id;
+        old.owner_id = new_owner;
+        old.disabled = false;
+        return .{ .ok = .{ .runtime_idx = handle.runtime_idx, .module_idx = handle.module_idx, .generation = old.generation } };
+    }
+
+    fn abortReload(self: *ScriptingHost, rt: *RegisteredRuntime, new_id: u64, new_owner: u64, stage: ReloadStage, message: []const u8) ReloadResult {
+        rt.vtable.unload(rt.state, new_id);
+        self.dropSubscriptions(new_owner);
+        return .{ .failed = .{ .stage = stage, .message = message } };
+    }
+
+    /// Queues a reload applied by `applyPendingReloads` (the module runs it at a scheduler
+    /// boundary). Source and options are copied.
+    pub fn requestReload(self: *ScriptingHost, handle: ScriptModuleHandle, source_name: []const u8, source: []const u8, options: ReloadOptions) !void {
+        var pending = PendingReload{
+            .handle = handle,
+            .source_name = try self.allocator.dupe(u8, source_name),
+            .source = undefined,
+            .options_entry_points = &.{},
+            .options_schema = null,
+        };
+        errdefer self.allocator.free(pending.source_name);
+        pending.source = try self.allocator.dupe(u8, source);
+        errdefer self.allocator.free(pending.source);
+        const entry_points = try self.allocator.alloc([]u8, options.entry_points.len);
+        var made: usize = 0;
+        errdefer {
+            for (entry_points[0..made]) |e| self.allocator.free(e);
+            self.allocator.free(entry_points);
+        }
+        for (options.entry_points, 0..) |name, i| {
+            entry_points[i] = try self.allocator.dupe(u8, name);
+            made += 1;
+        }
+        pending.options_entry_points = entry_points;
+        errdefer for (entry_points) |e| self.allocator.free(e);
+        if (options.state_schema) |schema| pending.options_schema = try self.allocator.dupe(u8, schema);
+        errdefer if (pending.options_schema) |schema| self.allocator.free(schema);
+        try self.pending_reloads.append(self.allocator, pending);
+    }
+
+    /// Applies queued reloads in request order and returns how many ran. Failures leave the old
+    /// module live and are reported through `reload_sink` and diagnostics.
+    pub fn applyPendingReloads(self: *ScriptingHost) usize {
+        const count = self.pending_reloads.items.len;
+        var i: usize = 0;
+        while (i < self.pending_reloads.items.len) : (i += 1) {
+            var pending = self.pending_reloads.items[i];
+            defer freePending(self.allocator, &pending);
+            const result = self.reloadScript(pending.handle, pending.source_name, pending.source, .{
+                .entry_points = @ptrCast(pending.options_entry_points),
+                .state_schema = pending.options_schema,
+            });
+            if (result == .failed) {
+                self.app.diagnostics.log(.warn, "script", result.failed.message) catch {};
+            }
+            if (self.reload_sink) |sink| sink(self.reload_sink_data, pending.handle, result);
+        }
+        self.pending_reloads.clearRetainingCapacity();
+        return count;
     }
 
     pub fn destroyRuntime(self: *ScriptingHost, runtime_idx: u16) void {
@@ -305,10 +547,12 @@ pub const ScriptingHost = struct {
 
         // Cancel all subscriptions owned by this runtime
         _ = self.app.events.unsubscribeByOwner(rt.bridge.owner_id);
+        self.dropSubscriptions(rt.bridge.owner_id);
 
         for (self.scripts.items) |*s| {
             if (s.active and s.runtime_idx == runtime_idx) {
                 rt.vtable.unload(rt.state, s.internal_id);
+                self.dropSubscriptions(s.owner_id);
                 s.active = false;
                 s.generation +%= 1;
             }
@@ -321,12 +565,40 @@ pub const ScriptingHost = struct {
     }
 };
 
+fn freePending(allocator: std.mem.Allocator, pending: *PendingReload) void {
+    allocator.free(pending.source_name);
+    allocator.free(pending.source);
+    for (pending.options_entry_points) |e| allocator.free(e);
+    allocator.free(pending.options_entry_points);
+    if (pending.options_schema) |schema| allocator.free(schema);
+}
+
+fn reloadSystem(ctx: *engine.SystemContext) anyerror!void {
+    const host = ctx.resources.get(ScriptingHost) orelse return;
+    _ = host.applyPendingReloads();
+}
+
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     try app.resources.insert(ScriptInputState, .{});
     try app.resources.insert(ScriptDrawQueue, ScriptDrawQueue.init(app.allocator));
+    try app.resources.insert(ApiRegistry, ApiRegistry.init(app.allocator, app));
+    const registry = app.resources.get(ApiRegistry).?;
+    try builtin_api.register(registry);
     try app.resources.insert(ScriptingHost, ScriptingHost.init(app.allocator, app));
     const host = app.resources.get(ScriptingHost).?;
+    host.api_registry = registry;
+    try app.scheduler.addSystem(.{ .name = "script.apply_reloads", .owner_id = MODULE_OWNER_ID, .stage = .pre_update, .run = reloadSystem });
+
+    try app.services.register(.{
+        .capability = "engine.script.api",
+        .major_version = 1,
+        .provider_id = "official.script.host",
+        .owner_id = MODULE_OWNER_ID,
+        .exclusive = true,
+        .api_ptr = registry,
+        .api_size = @sizeOf(ApiRegistry),
+    });
 
     try app.services.register(.{
         .capability = "engine.script.host",
@@ -342,7 +614,9 @@ fn buildModule(raw_app: *anyopaque) !void {
 fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
+    _ = app.scheduler.removeSystemsByOwner(MODULE_OWNER_ID);
     _ = app.resources.remove(ScriptingHost);
+    _ = app.resources.remove(ApiRegistry);
     _ = app.resources.remove(ScriptDrawQueue);
     _ = app.resources.remove(ScriptInputState);
 }
@@ -351,8 +625,8 @@ pub fn module() engine.Module {
     return .{
         .descriptor = .{
             .id = "official.script.host",
-            .version = "0.1.0",
-            .provides_capabilities = &.{"engine.script.host/1"},
+            .version = "0.2.0",
+            .provides_capabilities = &.{ "engine.script.host/1", "engine.script.api/1" },
         },
         .build = buildModule,
         .stop = stopModule,
