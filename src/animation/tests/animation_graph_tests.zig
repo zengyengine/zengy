@@ -1,0 +1,551 @@
+//! Animation graph framework tests (A08.1 compilation, A08.2 registry and evaluator, A05 references).
+//!
+//! Covers valid evaluation, cycle / unknown type / pin type / missing input / structural rejection,
+//! deterministic plans, allocation-free evaluator reuse, and clip references to missing or loaded
+//! assets, including lease release on failure and at teardown.
+
+const std = @import("std");
+const animation = @import("animation");
+const assets = @import("assets");
+
+const testing = std.testing;
+const builtins = animation.graph_builtins;
+const Clip = animation.AnimationClip;
+const owner: u64 = 4242;
+
+const clip_uri = "project://anim/hand.bin";
+const missing_uri = "project://anim/missing.bin";
+
+fn poseAt(x: f32) animation.BonePose {
+    return .{ .translation = .{ x, 0, 0 } };
+}
+
+fn dummyEvaluate(_: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+    return null;
+}
+
+fn builtinRegistry() !animation.NodeRegistry {
+    var registry = animation.NodeRegistry.init(testing.allocator);
+    errdefer registry.deinit();
+    try builtins.registerBuiltins(&registry);
+    return registry;
+}
+
+fn addConstPose(b: *animation.GraphBuilder, name: []const u8, x: f32) !void {
+    try b.addNode(name, builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = poseAt(x) } }});
+}
+
+/// Two constant poses (x = 0 and x = 10) blended by `default_weight`, then the result node.
+fn buildBlendGraph(b: *animation.GraphBuilder, weight: f32) !void {
+    try addConstPose(b, "pose_a", 0);
+    try addConstPose(b, "pose_b", 10);
+    try b.addNode("blend", builtins.BLEND_ID, &.{.{ .name = "default_weight", .value = .{ .scalar = weight } }});
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("pose_a", "out", "blend", "a");
+    try b.connect("pose_b", "out", "blend", "b");
+    try b.connect("blend", "out", "result", "in");
+    try b.setOutput("result");
+}
+
+/// Clip sampler on `uri` (target "Hand") feeding the result node.
+fn buildClipGraph(b: *animation.GraphBuilder, uri: []const u8) !void {
+    try b.addNode("clip", builtins.CLIP_SAMPLE_ID, &.{
+        .{ .name = "clip", .value = .{ .clip = assets.AssetRef(Clip).init(uri) } },
+        .{ .name = "target", .value = .{ .target = animation.targetIdFromName("Hand") } },
+    });
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("clip", "out", "result", "in");
+    try b.setOutput("result");
+}
+
+test "blend of two constant poses evaluates to the expected value" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildBlendGraph(&b, 0.25);
+    var asset = b.finish();
+    defer asset.deinit();
+
+    var plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    defer plan.deinit();
+    var eval = animation.GraphEvaluator.init(testing.allocator);
+    defer eval.deinit();
+    try eval.prepare(&plan);
+
+    const value = try eval.evaluate(&plan, &.{}, 1.0 / 60.0, 0.0);
+    try testing.expectApproxEqAbs(@as(f32, 2.5), value.pose.translation[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), value.pose.translation[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), value.pose.scale[0], 1e-5);
+}
+
+test "scalar weight pin overrides the default_weight parameter" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildBlendGraph(&b, 0.25);
+    try b.addNode("weight", builtins.CONSTANT_SCALAR_ID, &.{.{ .name = "value", .value = .{ .scalar = 0.75 } }});
+    try b.connect("weight", "out", "blend", "weight");
+    var asset = b.finish();
+    defer asset.deinit();
+
+    var plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    defer plan.deinit();
+    var eval = animation.GraphEvaluator.init(testing.allocator);
+    defer eval.deinit();
+    try eval.prepare(&plan);
+
+    const value = try eval.evaluate(&plan, &.{}, 1.0 / 60.0, 0.0);
+    try testing.expectApproxEqAbs(@as(f32, 7.5), value.pose.translation[0], 1e-5);
+}
+
+test "compiling the same graph twice gives identical plans" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildBlendGraph(&b, 0.25);
+    var asset = b.finish();
+    defer asset.deinit();
+
+    var first = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    defer first.deinit();
+    var second = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    defer second.deinit();
+
+    try testing.expectEqual(first.fingerprint(), second.fingerprint());
+    try testing.expectEqual(first.steps.len, second.steps.len);
+    try testing.expectEqual(first.slot_count, second.slot_count);
+    try testing.expectEqual(first.output_slot, second.output_slot);
+    for (first.steps, second.steps) |a, c| {
+        try testing.expectEqual(a.node_index, c.node_index);
+        try testing.expectEqual(a.descriptor_index, c.descriptor_index);
+        try testing.expectEqual(a.output_slot, c.output_slot);
+        try testing.expectEqualSlices(u32, a.input_slots, c.input_slots);
+        try testing.expectEqual(a.params.len, c.params.len);
+    }
+
+    // Declaration order breaks ties between ready nodes: both sources come before the blend.
+    try testing.expectEqual(@as(u32, 0), first.steps[0].node_index);
+    try testing.expectEqual(@as(u32, 1), first.steps[1].node_index);
+    try testing.expectEqual(@as(u32, 2), first.steps[2].node_index);
+    try testing.expect(first.slot_count <= first.steps.len);
+
+    // A changed parameter changes the plan.
+    var other_b = animation.GraphBuilder.init(testing.allocator);
+    defer other_b.deinit();
+    try buildBlendGraph(&other_b, 0.5);
+    var other_asset = other_b.finish();
+    defer other_asset.deinit();
+    var other = try animation.compileGraph(testing.allocator, &registry, &other_asset, null);
+    defer other.deinit();
+    try testing.expect(first.fingerprint() != other.fingerprint());
+}
+
+test "cycles in the dataflow are rejected, including self-loops" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try addConstPose(&b, "src", 0);
+    try b.addNode("loop_a", builtins.BLEND_ID, &.{});
+    try b.addNode("loop_b", builtins.BLEND_ID, &.{});
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("src", "out", "loop_a", "b");
+    try b.connect("src", "out", "loop_b", "b");
+    try b.connect("loop_b", "out", "loop_a", "a");
+    try b.connect("loop_a", "out", "loop_b", "a");
+    try b.connect("loop_a", "out", "result", "in");
+    try b.setOutput("result");
+    var asset = b.finish();
+    defer asset.deinit();
+
+    var diag: animation.graph.Diagnostics = .{};
+    try testing.expectError(error.CycleDetected, animation.compileGraph(testing.allocator, &registry, &asset, &diag));
+    try testing.expectEqualStrings("loop_a", diag.node);
+
+    var s = animation.GraphBuilder.init(testing.allocator);
+    defer s.deinit();
+    try addConstPose(&s, "src", 0);
+    try s.addNode("self", builtins.BLEND_ID, &.{});
+    try s.addNode("result", builtins.OUTPUT_ID, &.{});
+    try s.connect("src", "out", "self", "b");
+    try s.connect("self", "out", "self", "a");
+    try s.connect("self", "out", "result", "in");
+    try s.setOutput("result");
+    var self_asset = s.finish();
+    defer self_asset.deinit();
+    try testing.expectError(error.CycleDetected, animation.compileGraph(testing.allocator, &registry, &self_asset, null));
+}
+
+test "unknown node types are rejected at compile time with the node named" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try b.addNode("mystery", "builtin.does_not_exist", &.{});
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.setOutput("result");
+    var asset = b.finish();
+    defer asset.deinit();
+
+    var diag: animation.graph.Diagnostics = .{};
+    try testing.expectError(error.UnknownNodeType, animation.compileGraph(testing.allocator, &registry, &asset, &diag));
+    try testing.expectEqualStrings("mystery", diag.node);
+}
+
+test "registry rejects invalid, duplicate and malformed descriptors and keeps its state" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    const before = registry.count();
+
+    try testing.expectError(error.InvalidNodeId, registry.register(.{ .id = "has space", .evaluate = dummyEvaluate }));
+    try testing.expectError(error.InvalidNodeVersion, registry.register(.{ .id = "test.v0", .version = 0, .evaluate = dummyEvaluate }));
+    try testing.expectError(error.DuplicateNodeType, registry.register(.{ .id = builtins.BLEND_ID, .evaluate = dummyEvaluate }));
+    try testing.expectError(error.DuplicatePinName, registry.register(.{
+        .id = "test.pins",
+        .inputs = &.{ .{ .name = "a", .pin_type = .pose }, .{ .name = "a", .pin_type = .pose } },
+        .evaluate = dummyEvaluate,
+    }));
+    try testing.expectError(error.ParamTypeMismatch, registry.register(.{
+        .id = "test.param",
+        .params = &.{.{ .name = "p", .kind = .scalar, .default = .{ .pose = .{} } }},
+        .evaluate = dummyEvaluate,
+    }));
+    try testing.expectError(error.TooManyClipParams, registry.register(.{
+        .id = "test.clips",
+        .params = &.{ .{ .name = "a", .kind = .clip }, .{ .name = "b", .kind = .clip } },
+        .evaluate = dummyEvaluate,
+    }));
+    try testing.expectEqual(before, registry.count());
+
+    const index = try registry.register(.{ .id = "test.ok", .evaluate = dummyEvaluate });
+    try testing.expectEqual(@as(?u32, index), registry.find("test.ok"));
+    try testing.expectEqual(@as(?u32, null), registry.find("test.missing"));
+}
+
+test "pin type mismatch is rejected with the destination pin named" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try b.addNode("weight", builtins.CONSTANT_SCALAR_ID, &.{});
+    try addConstPose(&b, "src", 0);
+    try b.addNode("blend", builtins.BLEND_ID, &.{});
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("weight", "out", "blend", "a");
+    try b.connect("src", "out", "blend", "b");
+    try b.connect("blend", "out", "result", "in");
+    try b.setOutput("result");
+    var asset = b.finish();
+    defer asset.deinit();
+
+    var diag: animation.graph.Diagnostics = .{};
+    try testing.expectError(error.PinTypeMismatch, animation.compileGraph(testing.allocator, &registry, &asset, &diag));
+    try testing.expectEqualStrings("blend", diag.node);
+    try testing.expectEqualStrings("a", diag.pin);
+}
+
+test "missing required input is rejected with the pin named" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try addConstPose(&b, "src", 0);
+    try b.addNode("blend", builtins.BLEND_ID, &.{});
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("src", "out", "blend", "a");
+    try b.connect("blend", "out", "result", "in");
+    try b.setOutput("result");
+    var asset = b.finish();
+    defer asset.deinit();
+
+    var diag: animation.graph.Diagnostics = .{};
+    try testing.expectError(error.MissingRequiredInput, animation.compileGraph(testing.allocator, &registry, &asset, &diag));
+    try testing.expectEqualStrings("blend", diag.node);
+    try testing.expectEqualStrings("b", diag.pin);
+}
+
+test "structural graph errors are reported with their specific error" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    {
+        var b = animation.GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try addConstPose(&b, "src", 0);
+        try addConstPose(&b, "src", 1);
+        try b.addNode("result", builtins.OUTPUT_ID, &.{});
+        try b.connect("src", "out", "result", "in");
+        try b.setOutput("result");
+        var asset = b.finish();
+        defer asset.deinit();
+        var diag: animation.graph.Diagnostics = .{};
+        try testing.expectError(error.DuplicateNodeName, animation.compileGraph(testing.allocator, &registry, &asset, &diag));
+        try testing.expectEqualStrings("src", diag.node);
+    }
+    {
+        var b = animation.GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try addConstPose(&b, "src", 0);
+        try b.addNode("result", builtins.OUTPUT_ID, &.{});
+        try b.connect("ghost", "out", "result", "in");
+        try b.setOutput("result");
+        var asset = b.finish();
+        defer asset.deinit();
+        try testing.expectError(error.UnknownNode, animation.compileGraph(testing.allocator, &registry, &asset, null));
+    }
+    {
+        var b = animation.GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try addConstPose(&b, "src", 0);
+        try b.addNode("result", builtins.OUTPUT_ID, &.{});
+        try b.connect("src", "nope", "result", "in");
+        try b.setOutput("result");
+        var asset = b.finish();
+        defer asset.deinit();
+        try testing.expectError(error.UnknownPin, animation.compileGraph(testing.allocator, &registry, &asset, null));
+    }
+    {
+        var b = animation.GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try addConstPose(&b, "src", 0);
+        try addConstPose(&b, "other", 1);
+        try b.addNode("blend", builtins.BLEND_ID, &.{});
+        try b.addNode("result", builtins.OUTPUT_ID, &.{});
+        try b.connect("src", "out", "blend", "a");
+        try b.connect("other", "out", "blend", "a");
+        try b.connect("src", "out", "blend", "b");
+        try b.connect("blend", "out", "result", "in");
+        try b.setOutput("result");
+        var asset = b.finish();
+        defer asset.deinit();
+        try testing.expectError(error.DuplicateInputEdge, animation.compileGraph(testing.allocator, &registry, &asset, null));
+    }
+    {
+        var b = animation.GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try addConstPose(&b, "src", 0);
+        try b.addNode("result", builtins.OUTPUT_ID, &.{});
+        try b.connect("src", "out", "result", "in");
+        var asset = b.finish();
+        defer asset.deinit();
+        try testing.expectError(error.MissingOutput, animation.compileGraph(testing.allocator, &registry, &asset, null));
+    }
+    {
+        var b = animation.GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try addConstPose(&b, "src", 0);
+        try b.addNode("result", builtins.OUTPUT_ID, &.{});
+        try b.connect("src", "out", "result", "in");
+        try b.setOutput("src");
+        var asset = b.finish();
+        defer asset.deinit();
+        try testing.expectError(error.InvalidOutputNode, animation.compileGraph(testing.allocator, &registry, &asset, null));
+    }
+    {
+        var b = animation.GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try b.addNode("src", builtins.CONSTANT_POSE_ID, &.{.{ .name = "nope", .value = .{ .pose = poseAt(0) } }});
+        try b.addNode("result", builtins.OUTPUT_ID, &.{});
+        try b.connect("src", "out", "result", "in");
+        try b.setOutput("result");
+        var asset = b.finish();
+        defer asset.deinit();
+        try testing.expectError(error.UnknownParam, animation.compileGraph(testing.allocator, &registry, &asset, null));
+    }
+    {
+        var b = animation.GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try b.addNode("src", builtins.CONSTANT_SCALAR_ID, &.{.{ .name = "value", .value = .{ .pose = poseAt(0) } }});
+        try b.addNode("result", builtins.OUTPUT_ID, &.{});
+        try b.connect("src", "out", "result", "in");
+        try b.setOutput("result");
+        var asset = b.finish();
+        defer asset.deinit();
+        try testing.expectError(error.ParamTypeMismatch, animation.compileGraph(testing.allocator, &registry, &asset, null));
+    }
+    {
+        var b = animation.GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try b.addNode("clip", builtins.CLIP_SAMPLE_ID, &.{.{ .name = "target", .value = .{ .target = 1 } }});
+        try b.addNode("result", builtins.OUTPUT_ID, &.{});
+        try b.connect("clip", "out", "result", "in");
+        try b.setOutput("result");
+        var asset = b.finish();
+        defer asset.deinit();
+        try testing.expectError(error.MissingRequiredParam, animation.compileGraph(testing.allocator, &registry, &asset, null));
+    }
+    {
+        var b = animation.GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try addConstPose(&b, "bad name", 0);
+        try b.addNode("result", builtins.OUTPUT_ID, &.{});
+        try b.setOutput("result");
+        var asset = b.finish();
+        defer asset.deinit();
+        try testing.expectError(error.InvalidNodeName, animation.compileGraph(testing.allocator, &registry, &asset, null));
+    }
+    {
+        var b = animation.GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try buildBlendGraph(&b, 0.5);
+        var asset = b.finish();
+        defer asset.deinit();
+        asset.schema_version = 2;
+        try testing.expectError(error.UnsupportedSchemaVersion, animation.compileGraph(testing.allocator, &registry, &asset, null));
+    }
+    {
+        var b = animation.GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try b.addNode("clip", builtins.CLIP_SAMPLE_ID, &.{
+            .{ .name = "clip", .value = .{ .clip = assets.AssetRef(Clip).init("project://") } },
+            .{ .name = "target", .value = .{ .target = 1 } },
+        });
+        try b.addNode("result", builtins.OUTPUT_ID, &.{});
+        try b.connect("clip", "out", "result", "in");
+        try b.setOutput("result");
+        var asset = b.finish();
+        defer asset.deinit();
+        var diag: animation.graph.Diagnostics = .{};
+        try testing.expectError(error.InvalidAssetUri, animation.compileGraph(testing.allocator, &registry, &asset, &diag));
+        try testing.expectEqualStrings("clip", diag.node);
+    }
+}
+
+test "evaluator reuses its slots: no allocation per frame after prepare" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildBlendGraph(&b, 0.25);
+    var asset = b.finish();
+    defer asset.deinit();
+
+    var plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    defer plan.deinit();
+
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var eval = animation.GraphEvaluator.init(failing.allocator());
+    defer eval.deinit();
+    try eval.prepare(&plan);
+    const allocations_after_prepare = failing.alloc_index;
+    try eval.prepare(&plan);
+    try testing.expectEqual(allocations_after_prepare, failing.alloc_index);
+
+    var frame: usize = 0;
+    while (frame < 1000) : (frame += 1) {
+        const time_s: f64 = @as(f64, @floatFromInt(frame)) / 60.0;
+        const value = try eval.evaluate(&plan, &.{}, 1.0 / 60.0, time_s);
+        try testing.expectApproxEqAbs(@as(f32, 2.5), value.pose.translation[0], 1e-5);
+    }
+    try testing.expectEqual(allocations_after_prepare, failing.alloc_index);
+}
+
+test "clip reference to a missing asset reports UnknownAsset and compile accepts the syntax" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildClipGraph(&b, missing_uri);
+    var asset = b.finish();
+    defer asset.deinit();
+
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    // On error the instance frees the plan itself, so `plan` must not be deinitialized here.
+    try testing.expectError(error.UnknownAsset, animation.GraphInstance.init(testing.allocator, &svc, owner, plan));
+}
+
+test "missing clip releases the leases already acquired by the same instance" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerImporter(.{ .id = "test-raw", .extension = ".bin", .import_fn = rawImport });
+    const handle = try svc.loadTypedFromBytes(Clip, clip_uri, "clip-bytes", decodeHandClip, destroyHandClip);
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try b.addNode("present", builtins.CLIP_SAMPLE_ID, &.{
+        .{ .name = "clip", .value = .{ .clip = assets.AssetRef(Clip).init(clip_uri) } },
+        .{ .name = "target", .value = .{ .target = animation.targetIdFromName("Hand") } },
+    });
+    try b.addNode("absent", builtins.CLIP_SAMPLE_ID, &.{
+        .{ .name = "clip", .value = .{ .clip = assets.AssetRef(Clip).init(missing_uri) } },
+        .{ .name = "target", .value = .{ .target = animation.targetIdFromName("Hand") } },
+    });
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("present", "out", "result", "in");
+    try b.setOutput("result");
+    var asset = b.finish();
+    defer asset.deinit();
+
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    try testing.expectError(error.UnknownAsset, animation.GraphInstance.init(testing.allocator, &svc, owner, plan));
+    // The lease for "present" was acquired before the failure and must have been released.
+    try testing.expectEqual(@as(u32, 0), svc.refCount(handle.raw));
+}
+
+test "clip sample reads a leased clip and releases it on deinit" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerImporter(.{ .id = "test-raw", .extension = ".bin", .import_fn = rawImport });
+    const handle = try svc.loadTypedFromBytes(Clip, clip_uri, "clip-bytes", decodeHandClip, destroyHandClip);
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildClipGraph(&b, clip_uri);
+    var asset = b.finish();
+    defer asset.deinit();
+
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var instance = try animation.GraphInstance.init(testing.allocator, &svc, owner, plan);
+    try testing.expectEqual(@as(usize, 1), instance.table.liveCount());
+    try testing.expectEqual(@as(u32, 1), svc.refCount(handle.raw));
+
+    // The clip goes from x = 0 at t = 0 to x = 4 at t = 2, linearly.
+    const first = try instance.evaluate(1.0);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), first.pose.translation[0], 1e-5);
+    const second = try instance.evaluate(1.0);
+    try testing.expectApproxEqAbs(@as(f32, 4.0), second.pose.translation[0], 1e-5);
+    try testing.expectError(error.InvalidDelta, instance.evaluate(-1.0));
+
+    try testing.expectEqual(@as(usize, 0), instance.deinit());
+    try testing.expectEqual(@as(u32, 0), svc.refCount(handle.raw));
+    try testing.expect(handle.get(&svc) != null);
+}
+
+fn rawImport(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+    return .{
+        .kind = try allocator.dupe(u8, "test/raw"),
+        .bytes = try allocator.dupe(u8, raw),
+    };
+}
+
+fn decodeHandClip(allocator: std.mem.Allocator, _: []const u8) anyerror!Clip {
+    var clip = try Clip.init(allocator, 2.0, "anim://hand");
+    errdefer clip.deinit();
+    try clip.addVec3Track(animation.targetIdFromName("Hand"), .translation, &.{ 0.0, 2.0 }, &.{ .{ 0, 0, 0 }, .{ 4, 0, 0 } }, .linear);
+    return clip;
+}
+
+fn destroyHandClip(_: std.mem.Allocator, clip: *Clip) void {
+    clip.deinit();
+}
