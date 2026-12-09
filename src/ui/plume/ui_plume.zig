@@ -30,7 +30,7 @@ pub const UiTheme = theme.UiTheme;
 pub const SurfaceLevel = theme.SurfaceLevel;
 pub const RoundedCorners = rounded_corners.RoundedCorners;
 
-pub const MODULE_OWNER_ID: u64 = 2015;
+pub const MODULE_OWNER_ID: u64 = 2026;
 
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));

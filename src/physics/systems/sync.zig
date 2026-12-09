@@ -25,7 +25,7 @@ pub const SetEvents = engine.scheduler.SystemSet("physics.events");
 pub const SetAfterStep = engine.scheduler.SystemSet("physics.after_step");
 pub const SetInterpolate = engine.scheduler.SystemSet("physics.interpolate");
 
-const PHYSICS_PRESENTATION_OWNER_ID: u64 = 2012;
+const PHYSICS_PRESENTATION_OWNER_ID: u64 = 2023;
 
 fn buildColliderDesc(world: *const engine.World, entity: engine.EntityHandle, col: components.Collider) interface.ColliderDesc {
     const mat = if (world.getConst(entity, components.PhysicsMaterial)) |m| m.* else components.PhysicsMaterial{};

@@ -8,7 +8,7 @@ const std = @import("std");
 const engine = @import("engine");
 const lookout = @import("lookout");
 
-pub const MODULE_OWNER_ID: u64 = 2012;
+pub const MODULE_OWNER_ID: u64 = 2022;
 
 /// Recorded file metadata snapshot used by `DirectoryWatcher`.
 pub const WatchedFileState = struct {

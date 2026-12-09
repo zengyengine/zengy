@@ -14,7 +14,7 @@ pub const color = @import("color.zig");
 pub const events = @import("events.zig");
 pub const text_edit = @import("text_edit.zig");
 
-pub const MODULE_OWNER_ID: u64 = 2014;
+pub const MODULE_OWNER_ID: u64 = 2025;
 
 /// Discriminated headless widget behavior attached to a `UiNodeId`.
 pub const BehaviorKind = union(enum) {

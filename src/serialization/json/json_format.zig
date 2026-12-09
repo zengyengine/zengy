@@ -9,7 +9,7 @@ const std = @import("std");
 const engine = @import("engine");
 const yyjson_c = @import("yyjson_c");
 
-pub const MODULE_OWNER_ID: u64 = 2011;
+pub const MODULE_OWNER_ID: u64 = 2020;
 
 pub const JsonBackend = enum {
     std_json,

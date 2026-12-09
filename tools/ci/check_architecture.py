@@ -286,6 +286,40 @@ def check_catalog(root, errors):
             errors.append(f"tools/cli/catalog.zig: official package '{name}' maps to missing file {f}")
 
 
+OWNER_ID_DECL = re.compile(r'\b([A-Za-z_]*OWNER_ID)\s*(?::\s*u64)?\s*=\s*(\d+)\s*;')
+SDK_OWNER_ID_FLOOR = 2000  # SDK module owner IDs start here; smaller literals are not module owners.
+OWNER_ID_SKIP_DIRS = {".git", ".deps", ".zig-cache", "zig-out", "third_party"}
+
+
+def check_owner_ids(root, errors):
+    """Module owner IDs must be unique across the SDK tree.
+
+    Owner-scoped unregistration (`unregisterByOwner`, `removeSystemsByOwner`) removes every
+    registration carrying an ID, so two modules sharing one ID would revoke each other's systems,
+    services and schemas. Official packages in external repositories are checked by their own CI.
+    """
+    owners = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in OWNER_ID_SKIP_DIRS]
+        for name in filenames:
+            if not name.endswith(".zig"):
+                continue
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
+            with open(path, encoding="utf-8") as handle:
+                for lineno, line in enumerate(handle, 1):
+                    match = OWNER_ID_DECL.search(line)
+                    if match is None:
+                        continue
+                    value = int(match.group(2))
+                    if value < SDK_OWNER_ID_FLOOR:
+                        continue
+                    owners.setdefault(value, []).append(f"{rel}:{lineno} ({match.group(1)})")
+    for value, places in sorted(owners.items()):
+        if len(places) > 1:
+            errors.append(f"module owner id {value} is declared more than once: " + ", ".join(places))
+
+
 def check(root):
     errors, notes = [], []
     text = read_build(root)
@@ -336,6 +370,7 @@ def check(root):
             errors.append("build: module dependency cycle: " + " -> ".join(cyc))
     check_sources(root, errors)
     check_catalog(root, errors)
+    check_owner_ids(root, errors)
     check_package_layout(root, errors)
     if os.path.isfile(os.path.join(root, "build/module-classification.md")) and os.path.isdir(os.path.join(root, "packages")):
         errors.append("Official package sources must live in external repositories")
