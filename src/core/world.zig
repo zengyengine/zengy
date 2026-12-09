@@ -1479,7 +1479,9 @@ pub const World = struct {
     /// Clones `plan.roots`, and their descendants when requested, with the components and relationships the plan
     /// selects. Returns the old -> new mapping, which the caller owns and frees with `CloneResult.deinit`; the cloned
     /// entities stay alive. Source entities are not changed. A failed clone creates no entities. Hidden entities are
-    /// cloned like visible ones, and each copy shares its source's visibility gate. See `core/entity_clone.zig` for
+    /// cloned like visible ones, and each copy shares its source's visibility gate. A stored reference to an entity
+    /// that is no longer alive is never copied: the clone writes `EntityHandle.invalid` for it under `.keep_external`
+    /// and `.clear`, and fails with `error.StaleExternalReference` under `.error`. See `core/entity_clone.zig` for
     /// the component rules, external-reference policy and rollback guarantees.
     pub fn cloneEntities(self: *World, allocator: std.mem.Allocator, plan: entity_clone.EntityClonePlan) !entity_clone.CloneResult {
         return entity_clone.clone(self, allocator, plan);

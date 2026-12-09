@@ -351,18 +351,28 @@ fn typeKey(comptime T: type) usize {
 }
 
 /// What a remap does with a reference whose target lies outside the remapped entity set.
+///
+/// A reference is external when it names a live entity outside the set. A handle whose entity is no longer alive is
+/// stale, and `World.cloneEntities` never copies a stale stored handle: it is not a live external target, so no
+/// policy keeps it. Under `.keep_external` and `.clear` it is written as `EntityHandle.invalid`, the same no-reference
+/// value that `.clear` writes, so the clone holds no dangling handle. Under `.error` it fails with
+/// `error.StaleExternalReference`. Relation edges never hold a stale endpoint, because an attached set removes the
+/// edges of a despawned entity.
 pub const ExternalRefPolicy = enum {
-    /// The copy keeps the original external target.
+    /// The copy keeps a live external target unchanged. A stale target is not copied: it becomes `EntityHandle.invalid`.
     keep_external,
-    /// The copy drops the reference: no edge is created, and a stored handle becomes `EntityHandle.invalid`.
+    /// The copy drops every external reference, live or stale: no edge is created, and a stored handle becomes `EntityHandle.invalid`.
     clear,
-    /// The remap fails with `error.ExternalReference` and produces nothing.
+    /// The remap fails and produces nothing: `error.ExternalReference` for a live external target and
+    /// `error.StaleExternalReference` for a stale one.
     @"error",
 };
 
-/// Remap failures: `error.ExternalReference` for policy `.error`, `error.RelationshipCardinalityConflict`
-/// when keeping an external target would give a `.one` target a second source, and `error.OutOfMemory`.
-pub const RemapError = std.mem.Allocator.Error || error{ ExternalReference, RelationshipCardinalityConflict };
+/// Remap failures: `error.ExternalReference` and `error.StaleExternalReference` for policy `.error` (a live or a stale
+/// external target), `error.RelationshipCardinalityConflict` when keeping an external target would give a `.one`
+/// target a second source, and `error.OutOfMemory`. `StaleExternalReference` is produced by the World-aware clone,
+/// which is the only caller that can tell a stale handle from a live one.
+pub const RemapError = std.mem.Allocator.Error || error{ ExternalReference, StaleExternalReference, RelationshipCardinalityConflict };
 
 /// Failures of connecting one edge: invalid endpoints, a full edge index, or allocation failure.
 pub const ConnectError = error{ InvalidEntity, RelationshipCapacityExceeded, OutOfMemory };
@@ -401,7 +411,8 @@ pub const EntityRemap = struct {
 /// Maps one stored entity reference through `map`. The invalid handle is a null reference and passes through
 /// unchanged, so it is never an external reference. A mapped handle returns its replacement. Any other handle
 /// is external: `keep_external` returns it, `clear` returns `EntityHandle.invalid`, and `.error` fails with
-/// `error.ExternalReference`.
+/// `error.ExternalReference`. This function does not check liveness. `entity_clone` applies the stale rule of
+/// `ExternalRefPolicy` to stored component handles before it calls this function.
 pub fn remapHandle(map: *const EntityRemap, handle: EntityHandle, policy: ExternalRefPolicy) RemapError!EntityHandle {
     if (!handle.isValid()) return handle;
     if (map.get(handle)) |replacement| return replacement;

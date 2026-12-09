@@ -13,6 +13,11 @@
 //! cloned, and every copy shares its source's gate, so it stays hidden until that gate opens. The hierarchy walk
 //! (`childrenOf`) and the edge planner see hidden entities too. Gates only filter ECS queries.
 //!
+//! Stale references: a stored handle whose target is no longer alive is never copied. It is not a live external
+//! target, so it becomes `EntityHandle.invalid` (the no-reference value that `.clear` writes) under `.keep_external`
+//! and `.clear`. Under `.error` it fails the clone with `error.StaleExternalReference`. A clone therefore never holds a
+//! dangling handle. See `relationships.ExternalRefPolicy`.
+//!
 //! Atomicity: a successful clone creates every entity, component and edge of the plan; a failed clone creates
 //! none of them. Every allocation the component writes need is reserved before the first spawn. Failures after
 //! that point despawn the clones, which removes their components and edges. Despawn observers and component
@@ -39,16 +44,20 @@ pub const CustomCloneContext = struct {
     source: []const u8,
     /// Destination bytes, zero-filled and `elem_size` long. The callback must write the complete value.
     dest: []u8,
+    /// Read-only view of the source world. Used to tell live external targets from stale ones; it cannot be mutated here.
+    world: *const World,
     /// Old -> new mapping of the clone, complete when the callback runs.
     remap: *const EntityRemap,
     /// Policy applied to references outside the clone set.
     external_refs: ExternalRefPolicy,
 
-    /// Maps one handle stored in the component through the clone mapping and the external-reference policy.
-    /// Returns `EntityHandle.invalid` for a reference that the policy clears, and fails with
-    /// `error.ExternalReference` for policy `.error`.
+    /// Maps one handle stored in the component through the clone mapping and the external-reference policy, with the
+    /// stale rule of `ExternalRefPolicy`. Returns `EntityHandle.invalid` for a live external reference that the policy
+    /// clears, and for a stale reference under `.keep_external` or `.clear`. Fails with `error.ExternalReference`
+    /// (live target) or `error.StaleExternalReference` (stale target) for policy `.error`. Allocates nothing. The
+    /// returned handle is a plain value that the callback writes into `dest`.
     pub fn mapEntity(self: *const CustomCloneContext, handle: EntityHandle) relationships.RemapError!EntityHandle {
-        return relationships.remapHandle(self.remap, handle, self.external_refs);
+        return mapStoredHandle(self.world, self.remap, handle, self.external_refs);
     }
 };
 
@@ -60,7 +69,8 @@ pub const CustomCloneFn = *const fn (ctx: *CustomCloneContext) anyerror!void;
 /// a rule; otherwise the clone fails with `error.UnclonableComponent`.
 pub const ComponentClone = union(enum) {
     /// Copies the bytes verbatim, then remaps the `EntityHandle` stored at each byte offset in the slice
-    /// (use `@offsetOf`) through the clone mapping and the external-reference policy. Use only for plain data:
+    /// (use `@offsetOf`) through the clone mapping and the external-reference policy. A stored handle to an entity that
+    /// is no longer alive is never copied (see `ExternalRefPolicy`). Use only for plain data:
     /// every other byte must be value data, with no pointers, slices, allocator-owned memory, or OS/GPU handles.
     copy: []const usize,
     /// The clone does not receive this component.
@@ -116,7 +126,8 @@ pub const EntityClonePlan = struct {
     include_descendants: bool = false,
     /// Required when `include_descendants` is true (`error.HierarchyRequired` otherwise).
     hierarchy: ?Hierarchy = null,
-    /// Treatment of references whose target is outside the clone set. Required, so the caller always chooses it.
+    /// Treatment of references whose target is a live entity outside the clone set. A stale reference, whose target is
+    /// no longer alive, is never copied under any policy (see `ExternalRefPolicy`). Required, so the caller always chooses it.
     external_refs: ExternalRefPolicy,
     /// Component rules. A cloned entity holding a component without a rule fails the clone.
     components: []const ComponentRule = &.{},
@@ -244,7 +255,7 @@ pub fn clone(world: *World, allocator: std.mem.Allocator, plan: EntityClonePlan)
                 @memcpy(dest, source_bytes);
                 for (offsets) |offset| {
                     const handle = std.mem.bytesToValue(EntityHandle, dest[offset..][0..@sizeOf(EntityHandle)]);
-                    const mapped = try relationships.remapHandle(&remap, handle, plan.external_refs);
+                    const mapped = try mapStoredHandle(world, &remap, handle, plan.external_refs);
                     @memcpy(dest[offset..][0..@sizeOf(EntityHandle)], std.mem.asBytes(&mapped));
                 }
             },
@@ -252,6 +263,7 @@ pub fn clone(world: *World, allocator: std.mem.Allocator, plan: EntityClonePlan)
                 var ctx: CustomCloneContext = .{
                     .source = source_bytes,
                     .dest = dest,
+                    .world = world,
                     .remap = &remap,
                     .external_refs = plan.external_refs,
                 };
@@ -260,6 +272,8 @@ pub fn clone(world: *World, allocator: std.mem.Allocator, plan: EntityClonePlan)
         }
     }
 
+    // Edges get no stale check: an attached relation set removes the edges of a despawned entity, so every stored
+    // endpoint is alive, and only component handles can be stale.
     var planned: std.ArrayList(relationships.PlannedEdge) = .empty;
     defer planned.deinit(allocator);
     if (plan.relations) |registry| try registry.planRemap(allocator, &remap, plan.external_refs, &planned);
@@ -302,6 +316,20 @@ fn collectSources(
             try sources.append(allocator, child);
         }
     }
+}
+
+/// Maps one handle stored in a cloned component. A stale handle is valid, is not in the clone set, and names an entity
+/// that is no longer alive. It is never copied: `.keep_external` and `.clear` write `EntityHandle.invalid`, and `.error`
+/// fails with `error.StaleExternalReference`. Every other handle goes through `relationships.remapHandle`, so a live
+/// external target keeps the usual policy behaviour. Reads the world only; allocates nothing.
+fn mapStoredHandle(world: *const World, remap: *const EntityRemap, handle: EntityHandle, policy: ExternalRefPolicy) relationships.RemapError!EntityHandle {
+    if (handle.isValid() and !remap.contains(handle) and !world.isAlive(handle)) {
+        return switch (policy) {
+            .keep_external, .clear => EntityHandle.invalid,
+            .@"error" => error.StaleExternalReference,
+        };
+    }
+    return relationships.remapHandle(remap, handle, policy);
 }
 
 fn findRule(rules: []const ComponentRule, type_id: ComponentTypeId) ?ComponentClone {

@@ -14,6 +14,8 @@ const Ammo = struct { count: u32 };
 const Stamp = struct { seed: u32 };
 /// One entity handle at offset 0, remapped on clone; the weight is plain data.
 const Aim = struct { target: EntityHandle, weight: u32 };
+/// One entity handle, cloned by a custom callback that maps the handle through `CustomCloneContext.mapEntity`.
+const Beacon = struct { target: EntityHandle };
 /// Counts insert hooks, to observe that clones fire them like ordinary inserts.
 const Tracked = struct {
     value: u32,
@@ -48,6 +50,41 @@ fn rejectStamp(ctx: *engine.entity_clone.CustomCloneContext) anyerror!void {
     _ = ctx;
     return error.StampRejected;
 }
+
+fn mapBeacon(ctx: *engine.entity_clone.CustomCloneContext) anyerror!void {
+    const source = std.mem.bytesToValue(Beacon, ctx.source);
+    const next = Beacon{ .target = try ctx.mapEntity(source.target) };
+    @memcpy(ctx.dest, std.mem.asBytes(&next));
+}
+
+/// Checks that a stored target is a live entity or the no-reference value. A dangling handle fails this check.
+fn expectNoDanglingTarget(world: *const engine.World, target: EntityHandle) !void {
+    if (target.isValid()) try testing.expect(world.isAlive(target));
+}
+
+/// Two `Aim` holders: `live_holder` points at an entity that stays alive, `stale_holder` at one that was despawned.
+const LiveAndStale = struct {
+    live_holder: EntityHandle,
+    stale_holder: EntityHandle,
+    live_target: EntityHandle,
+    stale_target: EntityHandle,
+
+    fn build(app: *engine.App) !LiveAndStale {
+        const live_target = try app.world.spawn();
+        const stale_target = try app.world.spawn();
+        const live_holder = try app.world.spawn();
+        const stale_holder = try app.world.spawn();
+        try app.world.set(live_holder, Aim, .{ .target = live_target, .weight = 1 });
+        try app.world.set(stale_holder, Aim, .{ .target = stale_target, .weight = 2 });
+        try testing.expect(try app.world.despawn(stale_target));
+        return .{
+            .live_holder = live_holder,
+            .stale_holder = stale_holder,
+            .live_target = live_target,
+            .stale_target = stale_target,
+        };
+    }
+};
 
 const aim_rules = [_]ComponentRule{
     rule(Aim, .{ .copy = &.{@offsetOf(Aim, "target")} }),
@@ -595,7 +632,7 @@ test "a child reached from two parents, or listed twice by one parent, is cloned
     try testing.expect(result.remap.contains(shared));
 }
 
-test "a component reference to a despawned entity follows the external policy, like any outside target" {
+test "a stale component reference is never copied: keep_external and clear write the no-reference value" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
     const holder = try app.world.spawn();
@@ -605,9 +642,8 @@ test "a component reference to a despawned entity follows the external policy, l
     try testing.expect(!app.world.isAlive(target));
     const entities_before = app.world.entity_count;
 
-    // `keep_external` copies the handle exactly as the source holds it. The copy repeats the source's dangling handle
-    // and does not invent a target; whether a clone should ever hold a dangling handle is a policy question, not a
-    // change made here.
+    // The dangling handle names no live entity, so it is not an external reference. Both policies write the
+    // no-reference value instead of copying it, and the clone never holds a dangling handle.
     var kept = try app.world.cloneEntities(testing.allocator, .{
         .roots = &.{holder},
         .external_refs = .keep_external,
@@ -615,8 +651,8 @@ test "a component reference to a despawned entity follows the external policy, l
     });
     defer kept.deinit(testing.allocator);
     const kept_target = app.world.getConst(kept.remap.get(holder).?, Aim).?.target;
-    try testing.expectEqual(target.toU64(), kept_target.toU64());
-    try testing.expect(!app.world.isAlive(kept_target));
+    try testing.expectEqual(EntityHandle.invalid.toU64(), kept_target.toU64());
+    try expectNoDanglingTarget(&app.world, kept_target);
 
     var cleared = try app.world.cloneEntities(testing.allocator, .{
         .roots = &.{holder},
@@ -624,14 +660,115 @@ test "a component reference to a despawned entity follows the external policy, l
         .components = &aim_rules,
     });
     defer cleared.deinit(testing.allocator);
-    try testing.expect(!app.world.getConst(cleared.remap.get(holder).?, Aim).?.target.isValid());
+    try testing.expectEqual(EntityHandle.invalid.toU64(), app.world.getConst(cleared.remap.get(holder).?, Aim).?.target.toU64());
+    try testing.expectEqual(@as(u32, 5), app.world.getConst(cleared.remap.get(holder).?, Aim).?.weight);
 
-    try testing.expectError(error.ExternalReference, app.world.cloneEntities(testing.allocator, .{
+    // The source is only read: it still holds the dangling handle it held before.
+    try testing.expectEqual(target.toU64(), app.world.getConst(holder, Aim).?.target.toU64());
+
+    try testing.expectError(error.StaleExternalReference, app.world.cloneEntities(testing.allocator, .{
         .roots = &.{holder},
         .external_refs = .@"error",
         .components = &aim_rules,
     }));
     try testing.expectEqual(entities_before + 2, app.world.entity_count);
+}
+
+test "keep_external keeps a live external target and writes the no-reference value for a stale one" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const fixture = try LiveAndStale.build(&app);
+    const entities_before = app.world.entity_count;
+
+    var result = try app.world.cloneEntities(testing.allocator, .{
+        .roots = &.{ fixture.live_holder, fixture.stale_holder },
+        .external_refs = .keep_external,
+        .components = &aim_rules,
+    });
+    defer result.deinit(testing.allocator);
+    const live_copy = result.remap.get(fixture.live_holder).?;
+    const stale_copy = result.remap.get(fixture.stale_holder).?;
+    try testing.expectEqual(entities_before + 2, app.world.entity_count);
+    try testing.expectEqual(fixture.live_target.toU64(), app.world.getConst(live_copy, Aim).?.target.toU64());
+    try testing.expectEqual(EntityHandle.invalid.toU64(), app.world.getConst(stale_copy, Aim).?.target.toU64());
+    try testing.expectEqual(@as(u32, 2), app.world.getConst(stale_copy, Aim).?.weight);
+    try expectNoDanglingTarget(&app.world, app.world.getConst(live_copy, Aim).?.target);
+    try expectNoDanglingTarget(&app.world, app.world.getConst(stale_copy, Aim).?.target);
+
+    // The sources are unchanged: the live one still points at its target, the stale one at its dangling handle.
+    try testing.expectEqual(fixture.live_target.toU64(), app.world.getConst(fixture.live_holder, Aim).?.target.toU64());
+    try testing.expectEqual(fixture.stale_target.toU64(), app.world.getConst(fixture.stale_holder, Aim).?.target.toU64());
+}
+
+test "clear writes the no-reference value for live and stale external targets alike" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const fixture = try LiveAndStale.build(&app);
+    const entities_before = app.world.entity_count;
+
+    var result = try app.world.cloneEntities(testing.allocator, .{
+        .roots = &.{ fixture.live_holder, fixture.stale_holder },
+        .external_refs = .clear,
+        .components = &aim_rules,
+    });
+    defer result.deinit(testing.allocator);
+    const live_copy = result.remap.get(fixture.live_holder).?;
+    const stale_copy = result.remap.get(fixture.stale_holder).?;
+    try testing.expectEqual(entities_before + 2, app.world.entity_count);
+    try testing.expectEqual(EntityHandle.invalid.toU64(), app.world.getConst(live_copy, Aim).?.target.toU64());
+    try testing.expectEqual(EntityHandle.invalid.toU64(), app.world.getConst(stale_copy, Aim).?.target.toU64());
+    try testing.expectEqual(@as(u32, 1), app.world.getConst(live_copy, Aim).?.weight);
+    try testing.expectEqual(fixture.live_target.toU64(), app.world.getConst(fixture.live_holder, Aim).?.target.toU64());
+}
+
+test "error policy fails on a stale target with StaleExternalReference and on a live one with ExternalReference, leaving nothing behind" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const fixture = try LiveAndStale.build(&app);
+    const plain = try app.world.spawn();
+    try app.world.set(plain, Health, .{ .current = 4, .max = 4 });
+    const entities_before = app.world.entity_count;
+
+    // `plain` comes first, so its clone is spawned before the reference fails the clone. The rollback must remove it.
+    try testing.expectError(error.StaleExternalReference, app.world.cloneEntities(testing.allocator, .{
+        .roots = &.{ plain, fixture.stale_holder },
+        .external_refs = .@"error",
+        .components = &full_rules,
+    }));
+    try testing.expectEqual(entities_before, app.world.entity_count);
+
+    try testing.expectError(error.ExternalReference, app.world.cloneEntities(testing.allocator, .{
+        .roots = &.{ plain, fixture.live_holder },
+        .external_refs = .@"error",
+        .components = &full_rules,
+    }));
+    try testing.expectEqual(entities_before, app.world.entity_count);
+    try testing.expectEqual(@as(u32, 4), app.world.getConst(plain, Health).?.current);
+    try testing.expectEqual(fixture.stale_target.toU64(), app.world.getConst(fixture.stale_holder, Aim).?.target.toU64());
+}
+
+test "a custom callback maps a stale target through the same rule as copied references" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const stale = try app.world.spawn();
+    const holder = try app.world.spawn();
+    try app.world.set(holder, Beacon, .{ .target = stale });
+    try testing.expect(try app.world.despawn(stale));
+    const beacon_rules = [_]ComponentRule{rule(Beacon, .{ .custom = mapBeacon })};
+
+    var kept = try app.world.cloneEntities(testing.allocator, .{
+        .roots = &.{holder},
+        .external_refs = .keep_external,
+        .components = &beacon_rules,
+    });
+    defer kept.deinit(testing.allocator);
+    try testing.expectEqual(EntityHandle.invalid.toU64(), app.world.getConst(kept.remap.get(holder).?, Beacon).?.target.toU64());
+
+    try testing.expectError(error.StaleExternalReference, app.world.cloneEntities(testing.allocator, .{
+        .roots = &.{holder},
+        .external_refs = .@"error",
+        .components = &beacon_rules,
+    }));
 }
 
 test "a clone of a gated source shares its gate: hidden until the gate opens, and ungated sources stay visible" {
