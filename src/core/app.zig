@@ -17,6 +17,7 @@ const std = @import("std");
 const world_mod = @import("world.zig");
 const scheduler_mod = @import("scheduler.zig");
 const system_params_mod = @import("system_params.zig");
+const relationships_mod = @import("relationships.zig");
 const messages_mod = @import("messages.zig");
 const commands_mod = @import("commands.zig");
 const events_mod = @import("events.zig");
@@ -203,6 +204,8 @@ pub const App = struct {
     services: service_mod.ServiceRegistry,
     modules: module_mod.ModuleRegistry,
     types: reflection_mod.TypeRegistry,
+    /// Relationship sets, one per type registered with `registerRelationship`. Attached to `world`.
+    relationships: relationships_mod.Registry,
     diagnostics: diagnostics_mod.Diagnostics,
     plugin_host: ?*abi_mod.PluginHost,
     active_plugin_owner_id: u64 = 0,
@@ -237,6 +240,7 @@ pub const App = struct {
             .services = service_mod.ServiceRegistry.init(allocator),
             .modules = module_mod.ModuleRegistry.init(allocator),
             .types = reflection_mod.TypeRegistry.init(allocator),
+            .relationships = relationships_mod.Registry.init(allocator),
             .diagnostics = diagnostics_mod.Diagnostics.init(allocator, config.log_capacity),
             .plugin_host = null,
             .should_quit = false,
@@ -264,6 +268,8 @@ pub const App = struct {
         self.events.deinit();
         self.commands.deinit();
         self.scheduler.deinit();
+        // Sets detach from the world on free, so they must go before `world.deinit`.
+        self.relationships.deinit();
         if (self.parallel_io) |pio| {
             pio.deinit();
             self.allocator.destroy(pio);
@@ -650,6 +656,13 @@ pub const App = struct {
     /// signature; `options` supplies only scheduling metadata. Owned like `addSystem`.
     pub fn addTypedSystem(self: *App, options: system_params_mod.Options, comptime func: anytype) !void {
         try self.addSystem(system_params_mod.descriptor(func, options));
+    }
+
+    /// Registers relationship type `T` (`pub const relationship = .{ ... }`) with this App's relationship
+    /// registry, attaching its edges to the App's world. Registering again does nothing. The App must
+    /// stay at this address after registration, because the sets keep a pointer to its world.
+    pub fn registerRelationship(self: *App, comptime T: type) !void {
+        try self.relationships.register(T, &self.world);
     }
 
     /// Registers the message channel for `T` (see `core/messages.zig`) so that

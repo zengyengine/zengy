@@ -235,6 +235,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, core_tests_step, "src/core/tests/messages_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
+    addModuleTest(b, core_tests_step, "src/core/tests/relationship_contract_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
     // The typed-systems example is a test root too, so its assertions run with the core suite.
     addModuleTest(b, core_tests_step, "examples/typed-systems/main.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
@@ -254,6 +257,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .file = "invalid_callback.zig", .expected = "typed system must be a function, found comptime_int" },
         .{ .file = "group_conflict.zig", .expected = "conflicting access to resource:group_conflict.Score" },
         .{ .file = "group_pointer_member.zig", .expected = "must be a value parameter, not a pointer" },
+        .{ .file = "relationship_cascade.zig", .expected = "is not implemented yet; use .detach" },
     };
     for (compile_fail_cases) |case| {
         const case_mod = b.createModule(.{

@@ -280,3 +280,191 @@ pub fn RelationshipSet(comptime Relation: type) type {
         }
     };
 }
+
+/// Cardinality of one end of a relationship. `.one` allows a single edge at that end; `.many` allows any number.
+pub const Cardinality = enum { one, many };
+
+/// What happens to a relationship's edges when their target is despawned. Only `.detach` is
+/// implemented; the other values are rejected at compile time until their semantics are complete.
+pub const TargetDespawnPolicy = enum { detach, cascade, reject };
+
+/// Options a relationship type declares in `pub const relationship = .{ ... }`. Missing fields use these defaults.
+pub const Options = struct {
+    /// Edges per source. `.one` makes a new target replace the source's previous target.
+    source: Cardinality = .many,
+    /// Edges per target. `.one` makes a new source replace the target's previous source.
+    target: Cardinality = .many,
+    on_target_despawn: TargetDespawnPolicy = .detach,
+    /// When false, `connect` rejects an edge that would close a cycle, including a self edge.
+    allow_cycles: bool = true,
+};
+
+/// Reads and validates `T.relationship`. Unknown options and unsupported policies are compile errors.
+pub fn optionsOf(comptime T: type) Options {
+    if (!@hasDecl(T, "relationship")) {
+        @compileError(@typeName(T) ++ " must declare `pub const relationship = .{ ... }`");
+    }
+    const decl = T.relationship;
+    const Decl = @TypeOf(decl);
+    inline for (@typeInfo(Decl).@"struct".field_names) |name| {
+        if (!@hasField(Options, name)) {
+            @compileError(@typeName(T) ++ ": unknown relationship option '" ++ name ++ "'");
+        }
+    }
+    var out: Options = .{};
+    if (@hasField(Decl, "source")) out.source = decl.source;
+    if (@hasField(Decl, "target")) out.target = decl.target;
+    if (@hasField(Decl, "on_target_despawn")) out.on_target_despawn = decl.on_target_despawn;
+    if (@hasField(Decl, "allow_cycles")) out.allow_cycles = decl.allow_cycles;
+    if (out.on_target_despawn != .detach) {
+        @compileError(@typeName(T) ++ ": on_target_despawn = ." ++ @tagName(out.on_target_despawn) ++ " is not implemented yet; use .detach");
+    }
+    return out;
+}
+
+/// Unique address per relationship type, used as the registry key.
+fn TypeKeyAnchor(comptime T: type) type {
+    return struct {
+        // Naming `T` makes every relationship type's anchor a distinct declaration, so keys never collide.
+        const Subject = T;
+        var anchor: u8 = 0;
+    };
+}
+
+fn typeKey(comptime T: type) usize {
+    return @intFromPtr(&TypeKeyAnchor(T).anchor);
+}
+
+fn destroyFor(comptime T: type) *const fn (std.mem.Allocator, *anyopaque) void {
+    return struct {
+        fn destroy(allocator: std.mem.Allocator, raw: *anyopaque) void {
+            const set: *RelationshipSet(T) = @ptrCast(@alignCast(raw));
+            set.deinit();
+            allocator.destroy(set);
+        }
+    }.destroy;
+}
+
+/// First entity related to `entity`: a target when `reverse` is false, a source when it is true.
+fn firstRelated(set: anytype, entity: EntityHandle, comptime reverse: bool) ?EntityHandle {
+    var it = if (reverse) set.relatedFrom(entity) else set.relatedTo(entity);
+    return it.next();
+}
+
+/// Whether `to` is reachable from `from` along existing edges. Iterative, so long chains do not recurse.
+fn reaches(allocator: std.mem.Allocator, set: anytype, from: EntityHandle, to: EntityHandle) !bool {
+    if (from.toU64() == to.toU64()) return true;
+    var stack: std.ArrayList(EntityHandle) = .empty;
+    defer stack.deinit(allocator);
+    var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer visited.deinit(allocator);
+    try visited.put(allocator, from.toU64(), {});
+    try stack.append(allocator, from);
+    while (stack.pop()) |node| {
+        var it = set.relatedTo(node);
+        while (it.next()) |next| {
+            if (next.toU64() == to.toU64()) return true;
+            const found = try visited.getOrPut(allocator, next.toU64());
+            if (!found.found_existing) try stack.append(allocator, next);
+        }
+    }
+    return false;
+}
+
+/// Relationship sets of one `App`, one per relationship type. Each set is attached to the App's world,
+/// so despawning an entity removes its edges. Methods take the relationship type, so one registry
+/// holds any number of kinds.
+pub const Registry = struct {
+    allocator: std.mem.Allocator,
+    entries: std.AutoHashMapUnmanaged(usize, Entry) = .empty,
+
+    const Entry = struct {
+        set: *anyopaque,
+        destroy: *const fn (std.mem.Allocator, *anyopaque) void,
+    };
+
+    /// Creates an empty registry whose sets allocate with `allocator`.
+    pub fn init(allocator: std.mem.Allocator) Registry {
+        return .{ .allocator = allocator };
+    }
+
+    /// Detaches and frees every set. The world the sets are attached to must still be alive.
+    pub fn deinit(self: *Registry) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| entry.destroy(self.allocator, entry.set);
+        self.entries.deinit(self.allocator);
+    }
+
+    /// Registers relationship `T` and attaches it to `world`. Registering the same type again does nothing.
+    /// Fails with `error.OutOfMemory` when the set cannot be allocated; nothing is left registered then.
+    pub fn register(self: *Registry, comptime T: type, world: *world_mod.World) !void {
+        _ = comptime optionsOf(T);
+        const key = typeKey(T);
+        if (self.entries.contains(key)) return;
+
+        const Set = RelationshipSet(T);
+        const set = try self.allocator.create(Set);
+        errdefer self.allocator.destroy(set);
+        set.* = Set.init(self.allocator);
+        errdefer set.deinit();
+        try set.attach(world);
+        try self.entries.put(self.allocator, key, .{ .set = set, .destroy = destroyFor(T) });
+    }
+
+    /// Whether relationship `T` has been registered.
+    pub fn isRegistered(self: *const Registry, comptime T: type) bool {
+        return self.entries.contains(typeKey(T));
+    }
+
+    fn setOf(self: *const Registry, comptime T: type) error{RelationshipNotRegistered}!*RelationshipSet(T) {
+        const entry = self.entries.get(typeKey(T)) orelse return error.RelationshipNotRegistered;
+        return @ptrCast(@alignCast(entry.set));
+    }
+
+    /// Adds the edge `source -> target` for relationship `T`. Returns false when it already exists.
+    ///
+    /// Handles are checked first, and cycles too when `allow_cycles` is false. A `.one` end then
+    /// replaces its previous edge: the new edge is stored before the old one is removed, so a failure
+    /// leaves the graph unchanged. Fails with `error.RelationshipNotRegistered` for unknown `T`.
+    pub fn connect(self: *Registry, comptime T: type, source: EntityHandle, target: EntityHandle) !bool {
+        const options = comptime optionsOf(T);
+        const set = try self.setOf(T);
+        if (set.contains(source, target)) return false;
+        if (!options.allow_cycles) {
+            if (try reaches(self.allocator, set, target, source)) return error.RelationshipCycle;
+        }
+        const old_target: ?EntityHandle = if (options.source == .one) firstRelated(set, source, false) else null;
+        const old_source: ?EntityHandle = if (options.target == .one) firstRelated(set, target, true) else null;
+        _ = try set.connect(source, target);
+        if (old_target) |old| _ = set.disconnect(source, old);
+        if (old_source) |old| _ = set.disconnect(old, target);
+        return true;
+    }
+
+    /// Removes the edge `source -> target` for relationship `T`, returning whether it existed.
+    pub fn disconnect(self: *Registry, comptime T: type, source: EntityHandle, target: EntityHandle) !bool {
+        return (try self.setOf(T)).disconnect(source, target);
+    }
+
+    /// Whether the edge `source -> target` exists for relationship `T`.
+    pub fn contains(self: *const Registry, comptime T: type, source: EntityHandle, target: EntityHandle) !bool {
+        return (try self.setOf(T)).contains(source, target);
+    }
+
+    /// Number of edges stored for relationship `T`.
+    pub fn count(self: *const Registry, comptime T: type) !usize {
+        return (try self.setOf(T)).count();
+    }
+
+    /// Iterates the targets of `source` for relationship `T`. Panics when `T` is not registered.
+    pub fn relatedTo(self: *const Registry, comptime T: type, source: EntityHandle) RelationshipSet(T).Iterator {
+        const set = self.setOf(T) catch std.debug.panic("relationship {s} is not registered", .{@typeName(T)});
+        return set.relatedTo(source);
+    }
+
+    /// Iterates the sources of `target` for relationship `T`. Panics when `T` is not registered.
+    pub fn relatedFrom(self: *const Registry, comptime T: type, target: EntityHandle) RelationshipSet(T).Iterator {
+        const set = self.setOf(T) catch std.debug.panic("relationship {s} is not registered", .{@typeName(T)});
+        return set.relatedFrom(target);
+    }
+};
