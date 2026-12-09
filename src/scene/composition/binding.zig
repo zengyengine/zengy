@@ -21,6 +21,30 @@ const relationships = engine.relationships;
 /// Versioned identity of a component or relation kind.
 pub const TypeRef = definition.TypeRef;
 
+/// Managed operations of a component that holds asset leases (a managed reflection leaf). Such a component is
+/// never written with a raw World write: a raw write would store pending leases that nothing acquires or
+/// releases. The operations work on the bytes that `ComponentBinding.decode` writes, so they stay type-erased.
+/// They need the asset scope of the `LoadContext`, which owns every lease they acquire or release.
+pub const ManagedOps = struct {
+    /// Number of `AssetLease` fields of the component. `bind` writes at most this many tokens.
+    lease_count: usize,
+    /// Acquires, through `scope`, every asset field of `bytes` that names a URI without a lease, and writes the
+    /// bound leases into `bytes`. A field whose URI equals the lease `entity` already holds keeps that lease, so
+    /// an unchanged URI is not acquired twice. The leases this call acquires are written to the start of `tokens`,
+    /// and their count is returned; they are owned by the caller until `commit` adopts them. On error the leases
+    /// acquired by this call are released and `bytes` is unchanged. Errors: the lease errors of
+    /// `EntityAssetBindings.bind` (`UnknownAsset`, `UriTooLong`, `AssetTypeMismatch`, loader errors), `OutOfMemory`.
+    bind: *const fn (scope: *assets.EntityAssetBindings, entity: engine.EntityHandle, bytes: []u8, tokens: []assets.LeaseToken) anyerror!usize,
+    /// Stores the value in `bytes` as the component of `entity` through `scope`. The scope adopts the leases of
+    /// the value and releases the leases of the previous value that the new one drops, so each lease is released
+    /// once. On error the component is unchanged, and the leases `bind` acquired stay owned by the caller.
+    /// Errors: those of `EntityAssetBindings.setComponent`, such as `InvalidEntity` or `LeaseAlreadyBound`.
+    commit: *const fn (scope: *assets.EntityAssetBindings, entity: engine.EntityHandle, bytes: []const u8) anyerror!void,
+    /// Removes the component from `entity` through `scope`, releasing its leases. Returns whether it was present.
+    /// Errors: those of `EntityAssetBindings.removeComponent`.
+    remove: *const fn (scope: *assets.EntityAssetBindings, entity: engine.EntityHandle) anyerror!bool,
+};
+
 /// Binding of one native component type `T`. Build it with `componentBinding`.
 pub const ComponentBinding = struct {
     /// Identity taken from `T.reflection` (namespace, name, version).
@@ -28,16 +52,21 @@ pub const ComponentBinding = struct {
     /// `@sizeOf(T)`: the length of the buffer `decode` writes.
     size: usize,
     /// Converts a reflected value into the bytes of `T`. Absent fields take declared defaults,
-    /// explicit values are kept, and unknown fields or out-of-bounds values are rejected.
+    /// explicit values are kept, and unknown fields or out-of-bounds values are rejected. For a managed
+    /// component the asset fields hold pending leases (URI only) until `managed.bind` acquires them.
     decode: *const fn (value: *const ReflectValue, out: []u8) anyerror!void,
     /// Returns the canonical reflected form: decode, then encode every field. Caller owns the result.
     normalize: *const fn (allocator: std.mem.Allocator, value: *const ReflectValue) anyerror!ReflectValue,
     /// Registers the component pool with `world` and returns its type id. Idempotent.
     register: *const fn (world: *World) anyerror!engine.ComponentTypeId,
+    /// Non-null when the component holds asset leases. Lowering and patching then write it only through the
+    /// asset scope of the `LoadContext`, and a load or patch without one fails with `MissingAssetScope`.
+    managed: ?ManagedOps = null,
 };
 
 /// Builds the binding of native component type `T`, whose identity comes from its `reflection`
-/// metadata. Compile error when `T` declares no reflection metadata.
+/// metadata. Compile error when `T` declares no reflection metadata, or when a managed component nests
+/// an asset lease below a field that is not itself an `AssetLease`.
 pub fn componentBinding(comptime T: type) ComponentBinding {
     const identity = comptime native.identityOf(T);
     return .{
@@ -63,6 +92,67 @@ pub fn componentBinding(comptime T: type) ComponentBinding {
                 return world.registerComponent(T);
             }
         }.register,
+        .managed = comptime managedOpsOf(T),
+    };
+}
+
+/// Managed operations of `T`, or null when `T` has no managed leaf. The leases are the direct `AssetLease`
+/// fields of `T`, which is what the scope's managed writes handle.
+fn managedOpsOf(comptime T: type) ?ManagedOps {
+    if (comptime !native.containsManaged(T)) return null;
+    comptime {
+        if (@typeInfo(T) != .@"struct") @compileError("managed component must be a struct: " ++ @typeName(T));
+        for (@typeInfo(T).@"struct".field_types) |F| {
+            if (!assets.reference.isAssetLease(F) and native.containsManaged(F)) {
+                @compileError("managed component " ++ @typeName(T) ++ " nests an asset lease in " ++ @typeName(F) ++ "; leases must be direct fields");
+            }
+        }
+    }
+    return .{
+        .lease_count = assets.reference.leaseFieldCount(T),
+        .bind = struct {
+            fn bind(scope: *assets.EntityAssetBindings, entity: engine.EntityHandle, bytes: []u8, tokens: []assets.LeaseToken) anyerror!usize {
+                std.debug.assert(bytes.len == @sizeOf(T));
+                var value: T = undefined;
+                @memcpy(std.mem.asBytes(&value), bytes);
+                const held: ?*const T = scope.world.getConst(entity, T);
+                var count: usize = 0;
+                errdefer _ = assets.bindings.releaseTokens(scope.service, scope.leases, tokens[0..count]);
+                inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, F| {
+                    if (comptime assets.reference.isAssetLease(F)) {
+                        const lease: *F = &@field(value, field_name);
+                        if (!lease.isBound() and lease.uri.len != 0) {
+                            const reused: ?F = if (held) |old| blk: {
+                                const kept: F = @field(old.*, field_name);
+                                break :blk if (kept.isBound() and std.mem.eql(u8, kept.assetUri(), lease.assetUri())) kept else null;
+                            } else null;
+                            if (reused) |kept| {
+                                lease.* = kept;
+                            } else {
+                                const acquired = try scope.bind(F.Asset, lease.assetUri());
+                                tokens[count] = acquired.token;
+                                count += 1;
+                                lease.* = acquired;
+                            }
+                        }
+                    }
+                }
+                @memcpy(bytes, std.mem.asBytes(&value));
+                return count;
+            }
+        }.bind,
+        .commit = struct {
+            fn commit(scope: *assets.EntityAssetBindings, entity: engine.EntityHandle, bytes: []const u8) anyerror!void {
+                var value: T = undefined;
+                @memcpy(std.mem.asBytes(&value), bytes);
+                try scope.setComponent(entity, T, value);
+            }
+        }.commit,
+        .remove = struct {
+            fn remove(scope: *assets.EntityAssetBindings, entity: engine.EntityHandle) anyerror!bool {
+                return scope.removeComponent(entity, T);
+            }
+        }.remove,
     };
 }
 

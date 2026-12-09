@@ -6,8 +6,11 @@
 //! only during the call. Use `add_component` to give an existing node a new component, or `add_child`
 //! with its components.
 //!
-//! Absence and null are different. `reset` removes a field, so lowering applies its default.
-//! `set` with `ReflectValue.null` stores an explicit null. Explicit zero is also kept as written.
+//! Every component value of a result is canonical, as `zsn.parse` makes it. Each value is normalized through
+//! the catalog after the batch, so `reset` leaves the declared default in place, a `set` of `ReflectValue.null`
+//! on an optional field stores the optional's empty form, and explicit values are kept as written. Component
+//! values therefore match the same scene parsed from its canonical ZSN text. Asset dependencies are not
+//! recomputed: a patch that changes an asset URI or removes its last use keeps the dependency list as it was.
 //!
 //! Undo: each operation records its inverse from the state it sees before it runs. The batch undo
 //! applies those inverses in reverse operation order. Within one operation, nodes come back before
@@ -101,6 +104,10 @@ pub const Patch = union(enum) {
 
 /// Input of `variant`.
 pub const VariantOptions = struct {
+    /// Catalog that normalizes every component value of the result, exactly as `zsn.parse` and
+    /// `Builder.componentFromValue` do. Absent fields take their defaults and optional nulls take their
+    /// canonical form. Borrowed for the call only.
+    catalog: *const binding.Catalog,
     /// Patches applied in order to a copy of the base.
     patches: []const Patch = &.{},
 };
@@ -129,19 +136,21 @@ pub const Applied = struct {
     undo: Undo,
 };
 
-/// Returns a new canonical definition: `base` with `options.patches` applied. `base` is unchanged.
-/// The caller owns the result and releases it with `deinit`. Errors: every error listed on `Patch`,
-/// every structural error in `definition.Error` for the result, and `OutOfMemory`.
+/// Returns a new canonical definition: `base` with `options.patches` applied, and every component value
+/// normalized through `options.catalog`. `base` is unchanged. The caller owns the result and releases it with
+/// `deinit`. Errors: every error listed on `Patch`, `UnknownComponentType`, `InvalidComponentValue` for a value
+/// the schema rejects (such as an overlong asset URI), every structural error in `definition.Error` for the
+/// result, and `OutOfMemory`.
 pub fn variant(allocator: std.mem.Allocator, base: *const Definition, options: VariantOptions) Error!Definition {
-    var applied = try applyBatch(allocator, base, options.patches, false);
+    var applied = try applyBatch(allocator, base, options.catalog, options.patches, false);
     applied.undo.deinit();
     return applied.definition;
 }
 
-/// Applies `patches` to a copy of `base` like `variant`, and also returns the `Undo` that reverts the
-/// batch. Nothing is changed when an error is returned. Errors: those of `variant`.
-pub fn applyWithUndo(allocator: std.mem.Allocator, base: *const Definition, patches: []const Patch) Error!Applied {
-    return applyBatch(allocator, base, patches, true);
+/// Applies `patches` to a copy of `base` like `variant` (values are normalized through `catalog`), and also
+/// returns the `Undo` that reverts the batch. Nothing is changed when an error is returned. Errors: those of `variant`.
+pub fn applyWithUndo(allocator: std.mem.Allocator, base: *const Definition, catalog: *const binding.Catalog, patches: []const Patch) Error!Applied {
+    return applyBatch(allocator, base, catalog, patches, true);
 }
 
 /// Returns a copy of `base` whose component values are in canonical reflected form: each value is
@@ -155,20 +164,26 @@ pub fn canonicalize(allocator: std.mem.Allocator, base: *const Definition, catal
     const alloc = arena.allocator();
 
     var draft = try Draft.fromStructure(alloc, base.structure());
+    try normalizeDraft(alloc, &draft, catalog);
+    return draft.finish(alloc, &arena);
+}
+
+/// Replaces every component value of `draft` by its canonical reflected form, allocated in `alloc`.
+/// Errors: `UnknownComponentType`, `InvalidComponentValue`, `OutOfMemory`.
+fn normalizeDraft(alloc: std.mem.Allocator, draft: *Draft, catalog: *const binding.Catalog) Error!void {
     for (draft.nodes.items) |*node| {
         for (node.components.items) |*component| {
             const bound = catalog.component(component.type_ref) orelse return error.UnknownComponentType;
             component.value = bound.normalize(alloc, &component.value) catch |err| return normalizeError(err);
         }
     }
-    return draft.finish(alloc, &arena);
 }
 
 fn normalizeError(err: anyerror) Error {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidComponentValue;
 }
 
-fn applyBatch(allocator: std.mem.Allocator, base: *const Definition, patches: []const Patch, want_undo: bool) Error!Applied {
+fn applyBatch(allocator: std.mem.Allocator, base: *const Definition, catalog: *const binding.Catalog, patches: []const Patch, want_undo: bool) Error!Applied {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     const alloc = arena.allocator();
@@ -203,6 +218,8 @@ fn applyBatch(allocator: std.mem.Allocator, base: *const Definition, patches: []
         undo_patches = flat;
     }
 
+    // Canonical values: a reset field takes its default, and a patched null takes the optional's empty form.
+    try normalizeDraft(alloc, &draft, catalog);
     const next = try draft.finish(alloc, &arena);
     return .{
         .definition = next,

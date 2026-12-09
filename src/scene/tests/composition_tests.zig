@@ -309,12 +309,22 @@ test "relation cardinality conflicts are rejected" {
     );
 }
 
-test "an invalid component value fails lowering before any entity is spawned" {
+test "an invalid component value is rejected by the patch, and lowering rejects it before any entity is spawned" {
     var base = try buildEnemy(testing.allocator, 100);
     defer base.deinit();
-    var broken = try composition.variant(testing.allocator, &base, .{ .patches = &.{
+    // A patch normalizes the value it stores, so an out-of-bounds value fails the batch itself.
+    try testing.expectError(error.InvalidComponentValue, composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .set = .{ .node = "enemy", .component = health_ref, .path = "current", .value = .{ .float = -5 } } },
-    } });
+    } }));
+
+    // A definition that was not normalized, here written by hand, is still rejected by lowering.
+    var fields = [_]engine.ReflectValue.ObjectField{
+        .{ .name = @constCast("current"), .value = .{ .float = -5 } },
+        .{ .name = @constCast("maximum"), .value = .{ .float = 100 } },
+    };
+    var components = [_]composition.Component{.{ .type_ref = health_ref, .value = .{ .object = &fields } }};
+    var nodes = [_]composition.Node{.{ .id = "enemy", .components = &components }};
+    var broken: Definition = .{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .name = "Enemy", .nodes = &nodes };
     defer broken.deinit();
 
     var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
@@ -364,7 +374,7 @@ test "variant applies granular patches to a copy and leaves the base unchanged" 
     defer base.deinit();
     const base_print = try base.fingerprint(testing.allocator);
 
-    var elite = try composition.variant(testing.allocator, &base, .{ .patches = &.{
+    var elite = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .set = .{ .node = "enemy", .component = health_ref, .path = "current", .value = .{ .float = 500 } } },
         .{ .set = .{ .node = "enemy", .component = health_ref, .path = "maximum", .value = .{ .float = 500 } } },
     } });
@@ -388,19 +398,19 @@ test "variant applies granular patches to a copy and leaves the base unchanged" 
 test "reset, explicit null and explicit zero stay distinct through lowering" {
     var base = try buildLabel(testing.allocator);
     defer base.deinit();
-    var reset_tint = try composition.variant(testing.allocator, &base, .{ .patches = &.{
+    var reset_tint = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .reset = .{ .node = "label", .component = label_ref, .path = "tint" } },
     } });
     defer reset_tint.deinit();
-    var nulled = try composition.variant(testing.allocator, &base, .{ .patches = &.{
+    var nulled = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .set = .{ .node = "label", .component = label_ref, .path = "tint", .value = .null } },
     } });
     defer nulled.deinit();
-    var zeroed = try composition.variant(testing.allocator, &base, .{ .patches = &.{
+    var zeroed = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .set = .{ .node = "label", .component = label_ref, .path = "layer", .value = .{ .signed = 0 } } },
     } });
     defer zeroed.deinit();
-    var reset_layer = try composition.variant(testing.allocator, &base, .{ .patches = &.{
+    var reset_layer = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .reset = .{ .node = "label", .component = label_ref, .path = "layer" } },
     } });
     defer reset_layer.deinit();
@@ -414,7 +424,8 @@ test "reset, explicit null and explicit zero stay distinct through lowering" {
     const base_print = try base.fingerprint(testing.allocator);
     const reset_print = try reset_tint.fingerprint(testing.allocator);
     const null_print = try nulled.fingerprint(testing.allocator);
-    try testing.expect(!std.mem.eql(u8, &base_print, &reset_print));
+    // A reset puts the declared default back, so the variant is the same scene as the base (canonical form).
+    try testing.expectEqualSlices(u8, &base_print, &reset_print);
     try testing.expect(!std.mem.eql(u8, &reset_print, &null_print));
 }
 
@@ -422,7 +433,7 @@ test "add_child, remove_child, remove_component and set_relation reshape a varia
     var base = try buildEnemy(testing.allocator, 100);
     defer base.deinit();
 
-    var reshaped = try composition.variant(testing.allocator, &base, .{ .patches = &.{
+    var reshaped = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .add_child = .{ .parent = "enemy", .id = "shield" } },
         .{ .remove_child = "weapon" },
         .{ .remove_component = .{ .node = "enemy", .component = health_ref } },
@@ -448,13 +459,13 @@ test "patches that address missing targets or fields fail explicitly" {
     var base = try buildEnemy(testing.allocator, 100);
     defer base.deinit();
 
-    try testing.expectError(error.ComponentNotFound, composition.variant(testing.allocator, &base, .{ .patches = &.{
+    try testing.expectError(error.ComponentNotFound, composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .set = .{ .node = "enemy", .component = label_ref, .path = "tint", .value = .null } },
     } }));
-    try testing.expectError(error.UnknownNodeReference, composition.variant(testing.allocator, &base, .{ .patches = &.{
+    try testing.expectError(error.UnknownNodeReference, composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .set = .{ .node = "ghost", .component = health_ref, .path = "current", .value = .{ .float = 1 } } },
     } }));
-    try testing.expectError(error.PropertyNotFound, composition.variant(testing.allocator, &base, .{ .patches = &.{
+    try testing.expectError(error.PropertyNotFound, composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .reset = .{ .node = "enemy", .component = health_ref, .path = "missing" } },
     } }));
 }
@@ -463,7 +474,7 @@ test "a patch that closes a required loop is rejected by the variant's structura
     var base = try buildEnemy(testing.allocator, 100);
     defer base.deinit();
 
-    try testing.expectError(error.RequiredRelationCycle, composition.variant(testing.allocator, &base, .{ .patches = &.{
+    try testing.expectError(error.RequiredRelationCycle, composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .set_relation = .{ .relation = owned_by_ref, .source = "enemy", .target = "weapon", .required = true } },
     } }));
 }
