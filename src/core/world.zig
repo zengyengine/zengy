@@ -27,6 +27,7 @@
 const std = @import("std");
 const tasks_mod = @import("tasks.zig");
 const resources = @import("resources.zig");
+const entity_clone = @import("entity_clone.zig");
 
 /// Generational identifier distinguishing separate `World` instances.
 pub const WorldId = packed struct(u64) {
@@ -826,6 +827,8 @@ pub const World = struct {
     /// Pre-allocates bookkeeping so `n` future despawns cannot hit OutOfMemory.
     pub fn reserveDespawns(self: *World, n: usize) !void {
         try self.checkMutable();
+        // Rebuild first: a later spawn would otherwise rebuild the list and could drop the reserved capacity.
+        try self.rebuildFreeIndicesIfNeeded();
         try self.free_indices.ensureUnusedCapacity(self.allocator, n);
         for (self.pool_list.items) |pool| {
             if (pool.tracked) try pool.removed_log.ensureUnusedCapacity(self.allocator, n);
@@ -1005,6 +1008,12 @@ pub const World = struct {
         try self.checkMutable();
         if (!self.isAlive(entity)) return error.InvalidEntity;
         self.visibility_gates.items[entity.index] = gate;
+    }
+
+    /// Returns the visibility gate a live entity is assigned to, or null when it has none or is dead.
+    pub fn visibilityGateOf(self: *const World, entity: EntityHandle) ?*VisibilityGate {
+        if (!self.isAlive(entity)) return null;
+        return self.visibility_gates.items[entity.index];
     }
 
     /// Returns the persistent `EntityGuid` of a live entity, or `null` if dead or invalid.
@@ -1404,6 +1413,35 @@ pub const World = struct {
         return pool.has(entity);
     }
 
+    /// Iterates the component type ids stored on one entity, in pool registration order.
+    pub const ComponentTypeIterator = struct {
+        world: *const World,
+        row: []const u64,
+        word: usize = 0,
+        bits: u64,
+
+        /// Returns the next stored component type id, or null when the entity has no more components.
+        pub fn next(self: *ComponentTypeIterator) ?ComponentTypeId {
+            while (self.bits == 0) {
+                self.word += 1;
+                if (self.word >= self.row.len) return null;
+                self.bits = self.row[self.word];
+            }
+            const bit = @ctz(self.bits);
+            self.bits &= self.bits - 1;
+            return self.world.pool_list.items[self.word * 64 + bit].type_id;
+        }
+    };
+
+    /// Iterates the component type ids currently stored on `entity`. A dead entity yields nothing. The iterator
+    /// reads the membership bitset, so it is invalidated by any structural mutation.
+    pub fn componentTypesOf(self: *const World, entity: EntityHandle) ComponentTypeIterator {
+        if (!self.isAlive(entity)) return .{ .world = self, .row = &.{}, .bits = 0 };
+        const start = @as(usize, entity.index) * self.membership_words;
+        const row = self.membership.items[start..][0..self.membership_words];
+        return .{ .world = self, .row = row, .bits = row[0] };
+    }
+
     /// Removes component `T` from `entity`, firing `onRemove` and logging tracked removals; returns `false` if absent.
     pub fn remove(self: *World, entity: EntityHandle, comptime T: type) !bool {
         try self.checkMutable();
@@ -1434,6 +1472,14 @@ pub const World = struct {
     pub fn query(self: *World, comptime spec: anytype) !Query(spec) {
         if (self.despawn_observer_dispatch_depth > 0) return error.QueryDuringDespawnObserver;
         return Query(spec).init(self);
+    }
+
+    /// Clones `plan.roots`, and their descendants when requested, with the components and relationships the plan
+    /// selects. Returns the old -> new mapping, which the caller owns and frees with `CloneResult.deinit`; the cloned
+    /// entities stay alive. Source entities are not changed. A failed clone creates no entities. See
+    /// `core/entity_clone.zig` for the component rules, external-reference policy and rollback guarantees.
+    pub fn cloneEntities(self: *World, allocator: std.mem.Allocator, plan: entity_clone.EntityClonePlan) !entity_clone.CloneResult {
+        return entity_clone.clone(self, allocator, plan);
     }
 };
 

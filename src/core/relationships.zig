@@ -335,14 +335,190 @@ fn typeKey(comptime T: type) usize {
     return @intFromPtr(&TypeKeyAnchor(T).anchor);
 }
 
-fn destroyFor(comptime T: type) *const fn (std.mem.Allocator, *anyopaque) void {
-    return struct {
+/// What a remap does with a reference whose target lies outside the remapped entity set.
+pub const ExternalRefPolicy = enum {
+    /// The copy keeps the original external target.
+    keep_external,
+    /// The copy drops the reference: no edge is created, and a stored handle becomes `EntityHandle.invalid`.
+    clear,
+    /// The remap fails with `error.ExternalReference` and produces nothing.
+    @"error",
+};
+
+/// Remap failures: `error.ExternalReference` for policy `.error`, `error.RelationshipCardinalityConflict`
+/// when keeping an external target would give a `.one` target a second source, and `error.OutOfMemory`.
+pub const RemapError = std.mem.Allocator.Error || error{ ExternalReference, RelationshipCardinalityConflict };
+
+/// Failures of connecting one edge: invalid endpoints, a full edge index, or allocation failure.
+pub const ConnectError = error{ InvalidEntity, RelationshipCapacityExceeded, OutOfMemory };
+
+/// Old -> new entity map for one remap or clone. Keys are source handles and values are their replacements.
+/// The map owns no entities: `deinit` only frees the table.
+pub const EntityRemap = struct {
+    entries: std.AutoHashMapUnmanaged(u64, EntityHandle) = .empty,
+
+    /// Frees the table. Mapped entities are not affected.
+    pub fn deinit(self: *EntityRemap, allocator: std.mem.Allocator) void {
+        self.entries.deinit(allocator);
+    }
+
+    /// Number of mapped source entities.
+    pub fn count(self: *const EntityRemap) usize {
+        return @as(usize, self.entries.count());
+    }
+
+    /// Replacement handle for `old`, or null when `old` is not mapped.
+    pub fn get(self: *const EntityRemap, old: EntityHandle) ?EntityHandle {
+        return self.entries.get(old.toU64());
+    }
+
+    /// Whether `old` has a mapping.
+    pub fn contains(self: *const EntityRemap, old: EntityHandle) bool {
+        return self.entries.contains(old.toU64());
+    }
+
+    /// Adds or replaces the mapping `old -> new`. On `error.OutOfMemory` the map is unchanged.
+    pub fn put(self: *EntityRemap, allocator: std.mem.Allocator, old: EntityHandle, new: EntityHandle) std.mem.Allocator.Error!void {
+        try self.entries.put(allocator, old.toU64(), new);
+    }
+};
+
+/// Maps one stored entity reference through `map`. The invalid handle is a null reference and passes through
+/// unchanged, so it is never an external reference. A mapped handle returns its replacement. Any other handle
+/// is external: `keep_external` returns it, `clear` returns `EntityHandle.invalid`, and `.error` fails with
+/// `error.ExternalReference`.
+pub fn remapHandle(map: *const EntityRemap, handle: EntityHandle, policy: ExternalRefPolicy) RemapError!EntityHandle {
+    if (!handle.isValid()) return handle;
+    if (map.get(handle)) |replacement| return replacement;
+    return switch (policy) {
+        .keep_external => handle,
+        .clear => EntityHandle.invalid,
+        .@"error" => error.ExternalReference,
+    };
+}
+
+/// Source and target of one directed edge, without the dense positions stored by `RelationshipSet.Edge`.
+pub const EdgeEndpoints = struct {
+    source: EntityHandle,
+    target: EntityHandle,
+};
+
+/// Pure remap of one relation: appends to `out` the endpoints of every edge in `set` whose source is in `map`,
+/// rewritten through `map`. External targets follow `policy`, and an edge whose target is cleared is skipped.
+/// `set` is not modified. Output follows the set's dense edge order, so it is deterministic. On error `out` is
+/// restored to its previous length.
+///
+/// The copy keeps the original cardinality and acyclicity. The map is injective, so each mapped source and target
+/// keeps its degree. A kept external target cannot lead back into the mapped set, so no cycle can form.
+/// A `.one` target that is external and already has a source is rejected with `error.RelationshipCardinalityConflict`,
+/// because keeping the edge would give that target a second source.
+pub fn remapEdges(
+    comptime Relation: type,
+    allocator: std.mem.Allocator,
+    set: *const RelationshipSet(Relation),
+    map: *const EntityRemap,
+    policy: ExternalRefPolicy,
+    out: *std.ArrayList(EdgeEndpoints),
+) RemapError!void {
+    const options = comptime optionsOf(Relation);
+    const start = out.items.len;
+    errdefer out.shrinkRetainingCapacity(start);
+    for (set.edges.items) |edge| {
+        const source = map.get(edge.source) orelse continue;
+        const target_is_mapped = map.contains(edge.target);
+        const target = try remapHandle(map, edge.target, policy);
+        if (!target.isValid()) continue;
+        if (!target_is_mapped and options.target == .one) {
+            var incoming = set.relatedFrom(edge.target);
+            if (incoming.next() != null) return error.RelationshipCardinalityConflict;
+        }
+        try out.append(allocator, .{ .source = source, .target = target });
+    }
+}
+
+/// Type-erased operations of one registered relationship, generated per type by `opsFor`.
+const EntryOps = struct {
+    destroy: *const fn (std.mem.Allocator, *anyopaque) void,
+    plan: *const fn (std.mem.Allocator, *anyopaque, *const EntryOps, *const EntityRemap, ExternalRefPolicy, *std.ArrayList(PlannedEdge)) RemapError!void,
+    connect: *const fn (*anyopaque, EntityHandle, EntityHandle) ConnectError!bool,
+    disconnect: *const fn (*anyopaque, EntityHandle, EntityHandle) bool,
+};
+
+/// One edge produced by `Registry.planRemap`: the relation it belongs to and its endpoints.
+/// Connect planned edges with `connectPlanned`; they stay valid while the registry is alive.
+pub const PlannedEdge = struct {
+    ops: *const EntryOps,
+    set: *anyopaque,
+    endpoints: EdgeEndpoints,
+};
+
+fn opsFor(comptime T: type) *const EntryOps {
+    return &struct {
+        const table: EntryOps = .{
+            .destroy = destroy,
+            .plan = plan,
+            .connect = connect,
+            .disconnect = disconnect,
+        };
+
         fn destroy(allocator: std.mem.Allocator, raw: *anyopaque) void {
             const set: *RelationshipSet(T) = @ptrCast(@alignCast(raw));
             set.deinit();
             allocator.destroy(set);
         }
-    }.destroy;
+
+        fn plan(
+            allocator: std.mem.Allocator,
+            raw: *anyopaque,
+            ops: *const EntryOps,
+            map: *const EntityRemap,
+            policy: ExternalRefPolicy,
+            out: *std.ArrayList(PlannedEdge),
+        ) RemapError!void {
+            const set: *const RelationshipSet(T) = @ptrCast(@alignCast(raw));
+            var local: std.ArrayList(EdgeEndpoints) = .empty;
+            defer local.deinit(allocator);
+            try remapEdges(T, allocator, set, map, policy, &local);
+            try out.ensureUnusedCapacity(allocator, local.items.len);
+            for (local.items) |endpoints| out.appendAssumeCapacity(.{ .ops = ops, .set = raw, .endpoints = endpoints });
+        }
+
+        fn connect(raw: *anyopaque, source: EntityHandle, target: EntityHandle) ConnectError!bool {
+            const set: *RelationshipSet(T) = @ptrCast(@alignCast(raw));
+            return set.connect(source, target);
+        }
+
+        fn disconnect(raw: *anyopaque, source: EntityHandle, target: EntityHandle) bool {
+            const set: *RelationshipSet(T) = @ptrCast(@alignCast(raw));
+            return set.disconnect(source, target);
+        }
+    }.table;
+}
+
+/// Connects planned edges in order. If one fails, the edges this call already connected are removed again, so
+/// the relationships are unchanged on error. An edge that already exists fails with `error.RelationshipDuplicate`.
+pub fn connectPlanned(planned: []const PlannedEdge) (ConnectError || error{RelationshipDuplicate})!void {
+    for (planned, 0..) |edge, index| {
+        const added = edge.ops.connect(edge.set, edge.endpoints.source, edge.endpoints.target) catch |err| {
+            disconnectPlanned(planned[0..index]);
+            return err;
+        };
+        if (!added) {
+            disconnectPlanned(planned[0..index]);
+            return error.RelationshipDuplicate;
+        }
+    }
+}
+
+/// Removes planned edges in reverse order. Pass only edges that were connected by `connectPlanned` (or a prefix of
+/// them after its failure); edges that were not connected by this call must not be passed.
+pub fn disconnectPlanned(planned: []const PlannedEdge) void {
+    var index = planned.len;
+    while (index > 0) {
+        index -= 1;
+        const edge = planned[index];
+        _ = edge.ops.disconnect(edge.set, edge.endpoints.source, edge.endpoints.target);
+    }
 }
 
 /// First entity related to `entity`: a target when `reverse` is false, a source when it is true.
@@ -380,7 +556,7 @@ pub const Registry = struct {
 
     const Entry = struct {
         set: *anyopaque,
-        destroy: *const fn (std.mem.Allocator, *anyopaque) void,
+        ops: *const EntryOps,
     };
 
     /// Creates an empty registry whose sets allocate with `allocator`.
@@ -391,7 +567,7 @@ pub const Registry = struct {
     /// Detaches and frees every set. The world the sets are attached to must still be alive.
     pub fn deinit(self: *Registry) void {
         var it = self.entries.valueIterator();
-        while (it.next()) |entry| entry.destroy(self.allocator, entry.set);
+        while (it.next()) |entry| entry.ops.destroy(self.allocator, entry.set);
         self.entries.deinit(self.allocator);
     }
 
@@ -408,7 +584,7 @@ pub const Registry = struct {
         set.* = Set.init(self.allocator);
         errdefer set.deinit();
         try set.attach(world);
-        try self.entries.put(self.allocator, key, .{ .set = set, .destroy = destroyFor(T) });
+        try self.entries.put(self.allocator, key, .{ .set = set, .ops = opsFor(T) });
     }
 
     /// Whether relationship `T` has been registered.
@@ -466,5 +642,19 @@ pub const Registry = struct {
     pub fn relatedFrom(self: *const Registry, comptime T: type, target: EntityHandle) RelationshipSet(T).Iterator {
         const set = self.setOf(T) catch std.debug.panic("relationship {s} is not registered", .{@typeName(T)});
         return set.relatedFrom(target);
+    }
+
+    /// Plans the remapped copies of every registered relationship's edges whose source is in `map`, for all
+    /// relation types (see `remapEdges`), and appends them to `out`. Pure: no set is modified. Connect the result with
+    /// `connectPlanned`. On error `out` may hold partial output from earlier relations; discard it.
+    pub fn planRemap(
+        self: *const Registry,
+        allocator: std.mem.Allocator,
+        map: *const EntityRemap,
+        policy: ExternalRefPolicy,
+        out: *std.ArrayList(PlannedEdge),
+    ) RemapError!void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| try entry.ops.plan(allocator, entry.set, entry.ops, map, policy, out);
     }
 };
