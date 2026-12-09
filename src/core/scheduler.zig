@@ -46,6 +46,12 @@ pub const ThreadAffinity = enum {
     any,
 };
 
+/// Alignment of every per-instance `Local` state block. `system_params.Local` rejects larger types.
+pub const local_state_alignment = 16;
+
+/// Zero-initialised per-instance storage shared by one system's `Local` parameters.
+pub const LocalState = []align(local_state_alignment) u8;
+
 /// Per-invocation view passed to every system function, exposing world, commands, events,
 /// resources, diagnostics, and current/fixed delta time.
 pub const SystemContext = struct {
@@ -63,6 +69,8 @@ pub const SystemContext = struct {
     tick: u64 = 0,
     /// `.added`/`.changed` threshold: the tick at which this system last ran.
     query_since: u64 = 0,
+    /// Per-instance `Local` state of the system being run; null when the system declares none.
+    local_state: ?LocalState = null,
 
     /// Returns the step's delta time in seconds (`fixed_dt` during `.fixed_update`).
     pub fn deltaSeconds(self: *const SystemContext) f32 {
@@ -181,6 +189,10 @@ pub const SystemDescriptor = struct {
     /// Set when this system synchronously triggers observers and must stay on the host thread.
     triggers_observers: bool = false,
     thread_affinity: ThreadAffinity = .main,
+    /// Bytes of zero-initialised per-instance state for `Local` parameters, or null when the system
+    /// has none. The scheduler owns the storage: it is allocated when the system is added and
+    /// freed when it is removed. Set by `system_params.descriptor`.
+    local_state_size: ?usize = null,
 };
 
 const StoredSystem = struct {
@@ -202,6 +214,8 @@ const StoredSystem = struct {
     enabled: bool = true,
     /// World tick at which this system last ran; drives `.added`/`.changed` query filters.
     last_run_tick: u64 = 0,
+    /// Owned per-instance `Local` storage; freed with the system.
+    local_state: ?LocalState = null,
 };
 
 /// Errors returned when adding systems, resolving stage schedules, or stepping frames.
@@ -289,16 +303,7 @@ pub const Scheduler = struct {
             p.* = null;
         }
         for (0..Stage.count) |i| {
-            for (self.stages[i].items) |sys| {
-                self.allocator.free(sys.name);
-                freeStringSlice(self.allocator, sys.sets);
-                freeStringSlice(self.allocator, sys.after_sets);
-                freeStringSlice(self.allocator, sys.before_sets);
-                freeStringSlice(self.allocator, sys.reads);
-                freeStringSlice(self.allocator, sys.writes);
-                freeStringSlice(self.allocator, sys.before);
-                freeStringSlice(self.allocator, sys.after);
-            }
+            for (self.stages[i].items) |sys| freeStoredSystem(self.allocator, sys);
             self.stages[i].deinit(self.allocator);
             self.execution_order[i].deinit(self.allocator);
         }
@@ -309,42 +314,9 @@ pub const Scheduler = struct {
     pub fn addSystem(self: *Scheduler, desc: SystemDescriptor) !void {
         if (self.hasSystem(desc.name)) return error.DuplicateSystem;
         const s_idx = @backingInt(desc.stage);
-        const name_copy = try self.allocator.dupe(u8, desc.name);
-        errdefer self.allocator.free(name_copy);
-
-        const sets_copy = try dupeStringSlice(self.allocator, desc.sets);
-        errdefer freeStringSlice(self.allocator, sets_copy);
-        const after_sets_copy = try dupeStringSlice(self.allocator, desc.after_sets);
-        errdefer freeStringSlice(self.allocator, after_sets_copy);
-        const before_sets_copy = try dupeStringSlice(self.allocator, desc.before_sets);
-        errdefer freeStringSlice(self.allocator, before_sets_copy);
-
-        const reads_copy = try dupeStringSlice(self.allocator, desc.reads);
-        errdefer freeStringSlice(self.allocator, reads_copy);
-        const writes_copy = try dupeStringSlice(self.allocator, desc.writes);
-        errdefer freeStringSlice(self.allocator, writes_copy);
-        const before_copy = try dupeStringSlice(self.allocator, desc.before);
-        errdefer freeStringSlice(self.allocator, before_copy);
-        const after_copy = try dupeStringSlice(self.allocator, desc.after);
-        errdefer freeStringSlice(self.allocator, after_copy);
-
-        try self.stages[s_idx].append(self.allocator, .{
-            .name = name_copy,
-            .sets = sets_copy,
-            .after_sets = after_sets_copy,
-            .before_sets = before_sets_copy,
-            .owner_id = desc.owner_id,
-            .stage = desc.stage,
-            .run = desc.run,
-            .run_if = desc.run_if,
-            .reads = reads_copy,
-            .writes = writes_copy,
-            .before = before_copy,
-            .after = after_copy,
-            .exclusive = desc.exclusive,
-            .triggers_observers = desc.triggers_observers,
-            .thread_affinity = desc.thread_affinity,
-        });
+        const stored = try self.copySystem(desc);
+        errdefer self.freeSystem(stored);
+        try self.stages[s_idx].append(self.allocator, stored);
         self.dirty[s_idx] = true;
         self.dropBatchPlan(s_idx);
     }
@@ -441,6 +413,10 @@ pub const Scheduler = struct {
         errdefer freeStringSlice(self.allocator, before_copy);
         const after_copy = try dupeStringSlice(self.allocator, desc.after);
         errdefer freeStringSlice(self.allocator, after_copy);
+        // Every stored copy starts from zeroed state. `replaceSystem` therefore resets `Local` state,
+        // while `replaceSystemCallback` keeps the existing block.
+        const local_state: ?LocalState = if (desc.local_state_size) |size| try allocLocalState(self.allocator, size) else null;
+        errdefer if (local_state) |bytes| self.allocator.free(bytes);
         return .{
             .name = name_copy,
             .sets = sets_copy,
@@ -459,6 +435,7 @@ pub const Scheduler = struct {
             .thread_affinity = desc.thread_affinity,
             .enabled = true,
             .last_run_tick = 0,
+            .local_state = local_state,
         };
     }
 
@@ -712,6 +689,7 @@ pub const Scheduler = struct {
             .exclusive = sys.exclusive,
             .triggers_observers = sys.triggers_observers,
             .thread_affinity = sys.thread_affinity,
+            .local_state_size = if (sys.local_state) |bytes| bytes.len else null,
         };
     }
 
@@ -773,7 +751,8 @@ pub const Scheduler = struct {
         }
     };
 
-    /// Captures a deep snapshot of all stage systems, enabled flags, and `last_run_tick` cursors.
+    /// Captures a deep snapshot of all stage systems, enabled flags, `last_run_tick` cursors, and
+    /// per-instance `Local` state.
     pub fn checkpoint(self: *const Scheduler) !Checkpoint {
         var cp = Checkpoint{ .allocator = self.allocator, .stages = undefined };
         for (&cp.stages) |*stage| stage.* = .empty;
@@ -784,6 +763,7 @@ pub const Scheduler = struct {
                 var copy = try self.copySystem(asDescriptor(system));
                 copy.enabled = system.enabled;
                 copy.last_run_tick = system.last_run_tick;
+                if (system.local_state) |src| @memcpy(copy.local_state.?, src);
                 cp.stages[i].appendAssumeCapacity(copy);
             }
         }
@@ -856,6 +836,9 @@ pub const Scheduler = struct {
         const run_tick = ctx.world.tick;
         ctx.tick = run_tick;
         ctx.query_since = sys.last_run_tick;
+        // The block belongs to the stored system; never leave a pointer to it in the shared context.
+        ctx.local_state = sys.local_state;
+        defer ctx.local_state = null;
         try sys.run(ctx);
         sys.last_run_tick = run_tick;
     }
@@ -959,6 +942,8 @@ pub const Scheduler = struct {
             ctxs[k].events = &event_views[k];
             ctxs[k].tick = ticks[k];
             ctxs[k].query_since = systems[sys_idx].last_run_tick;
+            // Each system owns its state block, so parallel runs never share `Local` storage.
+            ctxs[k].local_state = systems[sys_idx].local_state;
         }
 
         @atomicStore(bool, &ctx.world.parallel_phase, true, .release);
@@ -1097,4 +1082,12 @@ fn freeStoredSystem(allocator: std.mem.Allocator, system: StoredSystem) void {
     Scheduler.freeStringSlice(allocator, system.writes);
     Scheduler.freeStringSlice(allocator, system.before);
     Scheduler.freeStringSlice(allocator, system.after);
+    if (system.local_state) |bytes| allocator.free(bytes);
+}
+
+/// Allocates zero-filled `Local` state for one system instance.
+fn allocLocalState(allocator: std.mem.Allocator, size: usize) !LocalState {
+    const bytes = try allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(local_state_alignment), size);
+    @memset(bytes, 0);
+    return bytes;
 }

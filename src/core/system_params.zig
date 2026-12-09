@@ -19,6 +19,7 @@
 //! - `OptionalRes(T)`: resource that may be absent (`get()` returns null).
 //! - `Query(spec)` or `*Query(spec)`: component query. Take the pointer form to call `next()`.
 //! - `Commands`: deferred structural edits, applied at the stage barrier.
+//! - `Local(T)`: per-instance state that persists across runs. Each registration gets its own value.
 //! - `*SystemContext`: raw escape hatch for delta time and diagnostics. It declares no access, so
 //!   the scheduler cannot reason about what it touches.
 //!
@@ -40,7 +41,9 @@ pub const Access = struct {
 };
 
 /// Failure a parameter can report while it is fetched, before the system body runs.
-pub const ParamError = error{MissingSystemResource};
+/// `MissingLocalState` means the system was registered without a state block, for example through
+/// a raw `runner` instead of `descriptor`.
+pub const ParamError = error{ MissingSystemResource, MissingLocalState };
 
 /// Scheduling metadata for a typed system. Access keys come from the signature, not from here.
 pub const Options = struct {
@@ -159,6 +162,39 @@ pub fn Query(comptime spec: anytype) type {
     };
 }
 
+/// Per-instance state of type `T`, zero-initialised when the system is registered and kept across
+/// runs. Each registration owns separate storage, so one function registered twice gets two
+/// independent values. `T` must be plain data: all-zero bytes are its initial value, and the storage
+/// is freed without running destructors. Alignment is limited to `scheduler.local_state_alignment`.
+pub fn Local(comptime T: type) type {
+    if (@alignOf(T) > scheduler_mod.local_state_alignment) {
+        @compileError(std.fmt.comptimePrint(
+            "Local({s}) is over-aligned: {d} bytes exceeds the {d}-byte limit",
+            .{ @typeName(T), @alignOf(T), scheduler_mod.local_state_alignment },
+        ));
+    }
+    return struct {
+        const Self = @This();
+        pub const system_access: Access = .{};
+        /// Exposes the state type to the adapter, which places each `Local` inside the system's block.
+        pub const local_state_type = T;
+
+        ptr: *T,
+
+        /// Binds the state at `offset` inside the system's block. Called by the adapter, not by users.
+        pub fn fetchAt(ctx: *SystemContext, offset: usize) ParamError!Self {
+            const bytes = ctx.local_state orelse return error.MissingLocalState;
+            const base: [*]u8 = bytes.ptr;
+            return .{ .ptr = @ptrCast(@alignCast(base + offset)) };
+        }
+
+        /// Returns the state for reading and writing. The value persists between runs of this system.
+        pub fn get(self: Self) *T {
+            return self.ptr;
+        }
+    };
+}
+
 /// Deferred structural edits. Changes are applied when the stage's command barrier runs.
 pub const Commands = struct {
     pub const system_access: Access = .{};
@@ -192,7 +228,7 @@ pub const Commands = struct {
 
 fn isWrapper(comptime T: type) bool {
     return switch (@typeInfo(T)) {
-        .@"struct" => @hasDecl(T, "system_access") and @hasDecl(T, "fetch"),
+        .@"struct" => @hasDecl(T, "system_access") and (@hasDecl(T, "fetch") or @hasDecl(T, "fetchAt")),
         else => false,
     };
 }
@@ -271,6 +307,43 @@ fn heldTypes(comptime func: anytype) []const type {
     return out;
 }
 
+fn isLocalParam(comptime P: type) bool {
+    if (P == *SystemContext) return false;
+    return @hasDecl(Held(P), "local_state_type");
+}
+
+fn alignUp(n: usize, alignment: usize) usize {
+    return (n + alignment - 1) / alignment * alignment;
+}
+
+/// Byte offset of each parameter's `Local` state inside the system's block, in signature order.
+/// Parameters that are not `Local` get offset 0 and never read it.
+fn localOffsets(comptime params: []const type) [params.len]usize {
+    var offsets: [params.len]usize = @splat(0);
+    var used: usize = 0;
+    for (params, 0..) |P, i| {
+        if (!isLocalParam(P)) continue;
+        const T = Held(P).local_state_type;
+        used = alignUp(used, @alignOf(T));
+        offsets[i] = used;
+        used += @sizeOf(T);
+    }
+    return offsets;
+}
+
+/// Size of the state block a system with `params` needs, or null when it has no `Local` parameter.
+fn localBlockSize(comptime params: []const type) ?usize {
+    var used: usize = 0;
+    var found = false;
+    for (params) |P| {
+        if (!isLocalParam(P)) continue;
+        const T = Held(P).local_state_type;
+        used = alignUp(used, @alignOf(T)) + @sizeOf(T);
+        found = true;
+    }
+    return if (found) used else null;
+}
+
 fn releaseHeld(comptime H: type, slot: *H) void {
     switch (@typeInfo(H)) {
         .@"struct" => if (@hasDecl(H, "release")) H.release(slot),
@@ -287,6 +360,7 @@ fn Adapter(comptime func: anytype) type {
     }
     const count = info.param_types.len;
     const Stored = @Tuple(heldTypes(func));
+    const local_offsets = comptime localOffsets(paramTypes(func));
 
     return struct {
         fn run(ctx: *SystemContext) anyerror!void {
@@ -302,6 +376,8 @@ fn Adapter(comptime func: anytype) type {
                 const P = info.param_types[i].?;
                 if (comptime P == *SystemContext) {
                     stored[i] = ctx;
+                } else if (comptime isLocalParam(P)) {
+                    stored[i] = try Held(P).fetchAt(ctx, local_offsets[i]);
                 } else {
                     stored[i] = try Held(P).fetch(ctx);
                 }
@@ -351,5 +427,6 @@ pub fn descriptor(comptime func: anytype, options: Options) scheduler_mod.System
         .exclusive = options.exclusive,
         .triggers_observers = options.triggers_observers,
         .thread_affinity = options.thread_affinity,
+        .local_state_size = comptime localBlockSize(paramTypes(func)),
     };
 }

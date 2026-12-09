@@ -9,6 +9,27 @@ const Marker = struct { tag: u8 = 0 };
 const Step = struct { dt: f32 = 0 };
 const Score = struct { points: u32 = 0 };
 const Bonus = struct { value: u32 = 0 };
+const Counter = struct { value: u32 = 0 };
+const Log = struct { total: u32 = 0 };
+const Seen = struct { value: u32 = 0 };
+const Snapshot = struct { a: u8 = 0, b: u64 = 0, c: u16 = 0 };
+
+fn bumpLocal(counter: sp.Local(Counter), log: sp.ResMut(Log)) void {
+    counter.get().value += 1;
+    log.get().total += counter.get().value;
+}
+
+fn observeCounter(counter: sp.Local(Counter), seen: sp.ResMut(Seen)) void {
+    counter.get().value += 1;
+    seen.get().value = counter.get().value;
+}
+
+fn sampleLocals(a: sp.Local(u8), b: sp.Local(u64), c: sp.Local(u16), snapshot: sp.ResMut(Snapshot)) void {
+    a.get().* +%= 1;
+    b.get().* += 10;
+    c.get().* += 100;
+    snapshot.get().* = .{ .a = a.get().*, .b = b.get().*, .c = c.get().* };
+}
 
 var observed_dt: f32 = 0;
 
@@ -142,4 +163,114 @@ test "declared access is derived from the signature" {
     try testing.expectEqual(@as(usize, 2), desc.reads.len);
     try testing.expect(containsKey(desc.reads, engine.access.components(.{Velocity})[0]));
     try testing.expect(containsKey(desc.reads, engine.access.resources(.{Step})[0]));
+}
+
+test "local state is owned per registration, not per function" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(Log, .{});
+    try app.addTypedSystem(.{ .name = "local.a" }, bumpLocal);
+    try app.addTypedSystem(.{ .name = "local.b" }, bumpLocal);
+
+    // Shared storage would give 1 + 2 + 3 + 4 = 10. Independent counters give (1 + 2) * 2 = 6.
+    try app.tick(1.0 / 60.0);
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 6), app.resources.getConst(Log).?.total);
+}
+
+test "several local parameters get non-overlapping aligned storage" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(Snapshot, .{});
+    try app.addTypedSystem(.{ .name = "local.layout" }, sampleLocals);
+
+    try app.tick(1.0 / 60.0);
+    try app.tick(1.0 / 60.0);
+    const snapshot = app.resources.getConst(Snapshot).?.*;
+    try testing.expectEqual(@as(u8, 2), snapshot.a);
+    try testing.expectEqual(@as(u64, 20), snapshot.b);
+    try testing.expectEqual(@as(u16, 200), snapshot.c);
+
+    // u8 at 0, u64 aligned to 8, u16 after it: 18 bytes in total.
+    const desc = sp.descriptor(sampleLocals, .{ .name = "local.layout" });
+    try testing.expectEqual(@as(?usize, 18), desc.local_state_size);
+}
+
+test "scheduler rollback restores local state" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(Seen, .{});
+    try app.addTypedSystem(.{ .name = "local.observe" }, observeCounter);
+
+    try app.tick(1.0 / 60.0);
+    var checkpoint = try app.scheduler.checkpoint();
+    defer checkpoint.deinit();
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 2), app.resources.getConst(Seen).?.value);
+
+    app.scheduler.rollbackTo(&checkpoint);
+    // The restored counter is 1, so the next run observes 2 again.
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 2), app.resources.getConst(Seen).?.value);
+}
+
+test "local parameter fails when the system was registered without state" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(Seen, .{});
+    // A raw runner carries no state block, so the adapter cannot find its `Local` storage.
+    try app.addSystem(.{ .name = "local.raw", .run = sp.runner(observeCounter) });
+
+    try testing.expectError(error.MissingLocalState, app.tick(1.0 / 60.0));
+}
+
+const Stamp = struct { value: u32 = 0 };
+
+fn stampLocal(counter: sp.Local(Counter), commands: sp.Commands) !void {
+    counter.get().value += 1;
+    const entity = try commands.spawn();
+    try commands.set(entity, Stamp, .{ .value = counter.get().value });
+}
+
+fn addStampers(app: *engine.App) !void {
+    for ([_][]const u8{ "stamp.a", "stamp.b", "stamp.c" }) |name| {
+        try app.addTypedSystem(.{ .name = name, .thread_affinity = .worker }, stampLocal);
+    }
+}
+
+fn countStamps(app: *engine.App, value: u32) !usize {
+    var query = try app.world.query(.{ .read = .{Stamp} });
+    defer query.deinit();
+    var count: usize = 0;
+    while (query.next()) |row| {
+        if (row.read(Stamp).value == value) count += 1;
+    }
+    return count;
+}
+
+test "local state matches between serial and parallel execution" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
+    defer threaded.deinit();
+
+    var serial = engine.App.init(testing.allocator, .{});
+    defer serial.deinit();
+    try addStampers(&serial);
+    var parallel = engine.App.init(testing.allocator, .{});
+    defer parallel.deinit();
+    try addStampers(&parallel);
+    parallel.scheduler.setParallel(threaded.io());
+
+    for (0..5) |_| {
+        try serial.tick(1.0 / 60.0);
+        try parallel.tick(1.0 / 60.0);
+    }
+    try testing.expectEqual(@as(usize, 15), serial.world.entity_count);
+    try testing.expectEqual(@as(usize, 15), parallel.world.entity_count);
+    // Three instances of one function each count 1..5 on their own, so every value appears three
+    // times. Shared storage would instead produce the values 1..15 once each.
+    for (1..6) |value| {
+        const v: u32 = @intCast(value);
+        try testing.expectEqual(@as(usize, 3), try countStamps(&serial, v));
+        try testing.expectEqual(@as(usize, 3), try countStamps(&parallel, v));
+    }
 }
