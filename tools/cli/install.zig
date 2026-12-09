@@ -418,6 +418,11 @@ const ManagedPlanner = struct {
     visits: usize = 0,
 
     fn record(self: *ManagedPlanner, package: OfficialPackageInfo, bytes: []const u8) !void {
+        for (self.selected.items) |existing| {
+            if (!std.mem.eql(u8, existing.name, package.name)) continue;
+            if (!std.mem.eql(u8, existing.version, package.version)) return error.PackageVersionConflict;
+            return;
+        }
         self.lock = try Catalog.mergeLock(self.a, self.lock, &.{package});
         const entries = try self.a.dupe(Catalog.LockEntry, self.lock.packages);
         for (entries) |*entry| {
@@ -426,17 +431,23 @@ const ManagedPlanner = struct {
             entry.integration_manifest = bytes;
         }
         self.lock.packages = entries;
-        for (self.selected.items) |existing| {
-            if (std.mem.eql(u8, existing.name, package.name)) return;
-        }
         try self.selected.append(self.a, package);
     }
 
     /// Resolves a requirement with no explicit source through the GitHub organization convention.
     fn visitGitHub(self: *ManagedPlanner, requirement: pkg_manifest.PackageRequirement, depth: usize) !void {
         const spec = try std.fmt.allocPrint(self.a, "{s}@{s}", .{ requirement.name, requirement.version });
-        const github_spec = try githubOfficialSpec(self.a, self.io, spec);
-        _ = try self.visit(github_spec, false, depth, requirement);
+        _ = try self.visitOfficial(spec, depth, requirement);
+    }
+
+    /// Resolves an official `name` or `name@version` and applies the lock pin, if any.
+    fn visitOfficial(self: *ManagedPlanner, spec: []const u8, depth: usize, expected: ?pkg_manifest.PackageRequirement) !OfficialPackageInfo {
+        const request = try officialRequest(self.a, self.io, self.lock, spec);
+        const package = try self.visit(request.source, false, depth, expected);
+        if (request.locked_commit) |commit| {
+            if (!std.mem.eql(u8, package.commit, commit)) return error.PackageLockConflict;
+        }
+        return package;
     }
 
     fn visit(self: *ManagedPlanner, spec: []const u8, local: bool, depth: usize, expected: ?pkg_manifest.PackageRequirement) anyerror!OfficialPackageInfo {
@@ -525,7 +536,7 @@ pub fn planAuthorDependency(a: std.mem.Allocator, io: std.Io, before: @import("c
     const root: OfficialPackageInfo = if (local or git)
         try planner.visit(spec, local, 0, null)
     else
-        try planner.visit(try githubOfficialSpec(a, io, spec), false, 0, null);
+        try planner.visitOfficial(spec, 0, null);
     return .{ .lock = try catalog.markDirect(a, planner.lock, root.name), .root = root, .selected = planner.selected.items };
 }
 
@@ -633,7 +644,7 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
     const catalog = @import("catalog.zig");
     const locked = try catalog.readLock(arena.allocator(), io);
     var planner: ManagedPlanner = .{ .a = arena.allocator(), .io = io, .lock = locked };
-    _ = try planner.visit(try githubOfficialSpec(arena.allocator(), io, name), false, 0, null);
+    _ = try planner.visitOfficial(name, 0, null);
     const plan = planner.selected.items;
     const managed = (try @import("project.zig").managedProfile(allocator, io)) != null;
     if (managed) for (plan) |*pkg| {
@@ -943,7 +954,7 @@ pub fn updateOfficial(allocator: std.mem.Allocator, io: std.Io, spec: []const u8
     }
     const retained = try catalog.removeRoot(a, before, name);
     var planner: ManagedPlanner = .{ .a = a, .io = io, .lock = retained };
-    _ = try planner.visit(try githubOfficialSpec(a, io, spec), false, 0, null);
+    _ = try planner.visitOfficial(spec, 0, null);
     const plan = planner.selected.items;
     var after = try catalog.markDirect(a, try catalog.mergeLock(a, retained, plan), name);
     const entries = try a.dupe(catalog.LockEntry, after.packages);
@@ -1234,11 +1245,33 @@ pub fn installPluginSpec(allocator: std.mem.Allocator, io: std.Io, spec: []const
         return;
     }
 
-    // 3. Official packages resolve by the GitHub organization convention (zengyengine/<name>[@version])
-    // and install through the same pinned path as community sources. No central catalog is read.
-    const github_spec = try githubOfficialSpec(allocator, io, spec);
-    defer allocator.free(github_spec);
-    try installCommunity(allocator, io, github_spec);
+    // 3. Official packages resolve by the GitHub organization convention (zengyengine/<name>[@version]).
+    try installOfficialPackage(allocator, io, spec);
+}
+
+const OfficialRequest = struct {
+    /// `zengyengine/<name>@v<version>`, ready for `ManagedPlanner.visit`.
+    source: []u8,
+    /// Commit recorded by the lock for this name, when the package is already pinned.
+    locked_commit: ?[]const u8 = null,
+};
+
+/// Applies lock pins to an official request. A locked name keeps its version; a request for a different
+/// version fails explicitly instead of silently upgrading the pin.
+fn officialRequest(allocator: std.mem.Allocator, io: std.Io, lock: @import("catalog.zig").Lock, spec: []const u8) !OfficialRequest {
+    const at = std.mem.indexOfScalar(u8, spec, '@');
+    const name = if (at) |index| spec[0..index] else spec;
+    const requested: ?[]const u8 = if (at) |index| spec[index + 1 ..] else null;
+    for (lock.packages) |entry| {
+        if (!std.mem.eql(u8, entry.name, name)) continue;
+        if (requested) |version| {
+            if (!std.mem.eql(u8, version, entry.version)) return error.PackageLockConflict;
+        }
+        const pinned = try std.fmt.allocPrint(allocator, "{s}@{s}", .{ name, entry.version });
+        defer allocator.free(pinned);
+        return .{ .source = try githubOfficialSpec(allocator, io, pinned), .locked_commit = entry.commit };
+    }
+    return .{ .source = try githubOfficialSpec(allocator, io, spec) };
 }
 
 /// Maps `name` or `name@version` to `zengyengine/name@vVERSION`. Without a version, the newest stable
@@ -1342,4 +1375,50 @@ test "native source revisions are unique across SDK and package commits" {
     const other_source = try nativeArtifactRevision(a, std.testing.io, other_package, sdk_a);
     defer a.free(other_source);
     try std.testing.expect(!std.mem.eql(u8, revision_a, other_source));
+}
+
+fn testOfficialPackage(version: []const u8) OfficialPackageInfo {
+    return .{
+        .name = "gameplay-tags",
+        .module = "gameplay_tags",
+        .summary = "",
+        .repository = "https://github.com/zengyengine/gameplay-tags",
+        .kind = .zig_module,
+        .version = version,
+        .commit = "d9e0eb97312d9c3fc6cf0466539203dc67b2c48f",
+        .zig_hash = "gameplay_tags-0.1.0-cWqrsu_mAACms3bq0mvyb0HXHocfQAkPNtCJdxr0fque",
+        .url = "https://github.com/zengyengine/gameplay-tags/archive/d9e0eb97312d9c3fc6cf0466539203dc67b2c48f.tar.gz",
+    };
+}
+
+test "planner rejects two versions of one package and accepts the same one twice" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var planner: ManagedPlanner = .{ .a = a, .io = std.testing.io, .lock = .{} };
+    try planner.record(testOfficialPackage("0.1.0"), "");
+    try std.testing.expectError(error.PackageVersionConflict, planner.record(testOfficialPackage("0.2.0"), ""));
+    try planner.record(testOfficialPackage("0.1.0"), "");
+    try std.testing.expectEqual(@as(usize, 1), planner.selected.items.len);
+}
+
+test "official requests keep a locked version and reject a different one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const catalog = @import("catalog.zig");
+    const lock: catalog.Lock = .{ .packages = &.{.{
+        .name = "gameplay-tags",
+        .version = "0.1.0",
+        .module = "gameplay_tags",
+        .kind = .zig_module,
+        .commit = "d9e0eb97312d9c3fc6cf0466539203dc67b2c48f",
+        .zig_hash = "gameplay_tags-0.1.0-cWqrsu_mAACms3bq0mvyb0HXHocfQAkPNtCJdxr0fque",
+    }} };
+    const bare = try officialRequest(a, std.testing.io, lock, "gameplay-tags");
+    try std.testing.expectEqualStrings("zengyengine/gameplay-tags@v0.1.0", bare.source);
+    try std.testing.expectEqualStrings("d9e0eb97312d9c3fc6cf0466539203dc67b2c48f", bare.locked_commit.?);
+    const same = try officialRequest(a, std.testing.io, lock, "gameplay-tags@0.1.0");
+    try std.testing.expectEqualStrings("zengyengine/gameplay-tags@v0.1.0", same.source);
+    try std.testing.expectError(error.PackageLockConflict, officialRequest(a, std.testing.io, lock, "gameplay-tags@0.2.0"));
 }
