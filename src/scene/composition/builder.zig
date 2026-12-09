@@ -10,9 +10,11 @@
 const std = @import("std");
 const engine = @import("engine");
 const definition = @import("definition.zig");
+const binding = @import("binding.zig");
 const validate = @import("validate.zig");
 
 const native = engine.reflection.native;
+const ReflectValue = engine.ReflectValue;
 const Definition = definition.Definition;
 const Error = definition.Error;
 const TypeRef = definition.TypeRef;
@@ -121,6 +123,41 @@ pub const Builder = struct {
             error.DepthExceeded => return error.InvalidComponentValue,
         };
         try target.components.append(alloc, .{ .type_ref = type_ref, .value = reflected });
+    }
+
+    /// Adds a component whose kind is only known at runtime, such as one read from ZSN text. The
+    /// kind is looked up in `catalog`, and `value` is normalized through its binding (absent fields
+    /// take their defaults, explicit values are kept), so the stored value equals the one `component`
+    /// stores for the same data. The caller keeps ownership of `value`. Errors: `InvalidNodeRef`,
+    /// `UnknownComponentType`, `DuplicateComponent`, `InvalidComponentValue` (schema mismatch, unknown
+    /// or missing field, out of bounds), `BuilderFinished`, `OutOfMemory`.
+    pub fn componentFromValue(
+        self: *Builder,
+        node: NodeRef,
+        catalog: *const binding.Catalog,
+        type_ref: TypeRef,
+        value: *const ReflectValue,
+    ) Error!void {
+        try self.checkOpen();
+        const index = try self.resolve(node);
+        const bound = catalog.component(type_ref) orelse return error.UnknownComponentType;
+
+        const target = &self.nodes.items[index];
+        for (target.components.items) |existing| {
+            if (existing.type_ref.eql(type_ref)) return error.DuplicateComponent;
+        }
+        const alloc = self.arena.allocator();
+        const normalized = bound.normalize(alloc, value) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidComponentValue,
+        };
+        // Copy the kind into the arena: the caller may free the text it passed in.
+        const owned_type: TypeRef = .{
+            .namespace = try alloc.dupe(u8, type_ref.namespace),
+            .name = try alloc.dupe(u8, type_ref.name),
+            .version = type_ref.version,
+        };
+        try target.components.append(alloc, .{ .type_ref = owned_type, .value = normalized });
     }
 
     /// Links `source -> target` with relation kind `kind`. Errors: `InvalidNodeRef`,
