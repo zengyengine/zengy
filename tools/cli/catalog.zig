@@ -98,8 +98,16 @@ pub fn hostArtifactRevision(allocator: std.mem.Allocator, source_revision: []con
     return allocator.dupe(u8, hex[0..40]);
 }
 
+/// Official packages resolve from `zengyengine/<name>`, so the lock stores no repository for them.
+/// Only a non-official Git source is recorded, which keeps `update` and `requires` identity checks consistent.
+fn isOfficialRepository(package: OfficialPackageInfo) bool {
+    var buffer: [256]u8 = undefined;
+    const expected = std.fmt.bufPrint(&buffer, "https://github.com/zengyengine/{s}", .{package.name}) catch return false;
+    return std.mem.eql(u8, package.repository, expected);
+}
+
 fn lockEntry(package: OfficialPackageInfo) LockEntry {
-    return .{ .name = package.name, .version = package.version, .module = package.module, .kind = package.kind, .commit = package.commit, .zig_hash = package.zig_hash, .direct = false, .dependencies = package.dependencies, .repository = if (package.community) package.repository else null, .local_path = package.local_path, .external_dependencies = package.external_dependencies, .artifact_revision = package.artifact_revision };
+    return .{ .name = package.name, .version = package.version, .module = package.module, .kind = package.kind, .commit = package.commit, .zig_hash = package.zig_hash, .direct = false, .dependencies = package.dependencies, .repository = if (package.community and !isOfficialRepository(package)) package.repository else null, .local_path = package.local_path, .external_dependencies = package.external_dependencies, .artifact_revision = package.artifact_revision };
 }
 
 pub fn sameExternalDependencyPins(a: []const ExternalDependency, b: []const ExternalDependency) bool {
@@ -561,4 +569,26 @@ test "native artifact lock identities stay portable while host slots differ" {
     try std.testing.expectEqual(@as(usize, 40), linux.len);
     try std.testing.expect(!std.mem.eql(u8, windows, linux));
     try std.testing.expectError(error.InvalidArtifactRevision, hostArtifactRevision(std.testing.allocator, "local", "windows", "x86_64"));
+}
+
+test "official GitHub packages are stored without a repository pin, community sources keep theirs" {
+    const official: OfficialPackageInfo = .{
+        .name = "character",
+        .module = "character",
+        .summary = "",
+        .repository = "https://github.com/zengyengine/character",
+        .kind = .zig_module,
+        .version = "0.1.0",
+        .commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        .zig_hash = "character-0.1.0-nz3rAUQAAgB62d8rK2w2fthYVGBs44po71nyMlhfB3zN",
+        .community = true,
+    };
+    try std.testing.expect(lockEntry(official).repository == null);
+    var community = official;
+    community.name = "weather-system";
+    community.repository = "https://github.com/developer/weather-system";
+    try std.testing.expectEqualStrings("https://github.com/developer/weather-system", lockEntry(community).repository.?);
+    var local = official;
+    local.community = false;
+    try std.testing.expect(lockEntry(local).repository == null);
 }
