@@ -28,6 +28,7 @@ const service_mod = @import("service_registry.zig");
 const module_mod = @import("module_registry.zig");
 const reflection_mod = @import("reflection.zig");
 const diagnostics_mod = @import("diagnostics.zig");
+const sub_app_mod = @import("sub_app.zig");
 const time_mod = @import("time.zig");
 const abi_mod = @import("abi.zig");
 
@@ -66,6 +67,13 @@ pub const AppConfig = struct {
     /// Maximum inline event-buffer storage used by one parallel system batch before it falls back
     /// to serial execution. Dynamically allocated event payload bytes are excluded from this budget.
     parallel_event_buffer_budget_bytes: usize = scheduler_mod.Scheduler.default_parallel_event_buffer_budget_bytes,
+};
+
+/// Options for `App.runSchedule`.
+pub const ScheduleRunOptions = struct {
+    /// Delta time in seconds, reported to the schedule's systems through `SystemContext.deltaSeconds`.
+    /// Must be finite and non-negative.
+    delta_seconds: f64 = 1.0 / 60.0,
 };
 
 const PluginCleanup = struct {
@@ -207,6 +215,8 @@ pub const App = struct {
     types: reflection_mod.TypeRegistry,
     /// Relationship sets, one per type registered with `registerRelationship`. Attached to `world`.
     relationships: relationships_mod.Registry,
+    /// Child containers created with `createSubApp`. Destroyed first in `deinit`.
+    sub_apps: sub_app_mod.Registry,
     diagnostics: diagnostics_mod.Diagnostics,
     plugin_host: ?*abi_mod.PluginHost,
     active_plugin_owner_id: u64 = 0,
@@ -242,6 +252,7 @@ pub const App = struct {
             .modules = module_mod.ModuleRegistry.init(allocator),
             .types = reflection_mod.TypeRegistry.init(allocator),
             .relationships = relationships_mod.Registry.init(allocator),
+            .sub_apps = sub_app_mod.Registry.init(allocator),
             .diagnostics = diagnostics_mod.Diagnostics.init(allocator, config.log_capacity),
             .plugin_host = null,
             .should_quit = false,
@@ -253,6 +264,8 @@ pub const App = struct {
         if (self.state == .initialized or self.state == .running) {
             self.shutdownInternal(true);
         }
+        // Children created before initialization are still alive here; they go before the world and host.
+        self.sub_apps.deinit();
         self.world.destroyEntities();
         // Unload external C ABI plugins if shutdown() was not called (e.g. failed startup).
         self.deinitPluginHost();
@@ -558,6 +571,17 @@ pub const App = struct {
 
     fn cleanupPluginOwnedRegistrations(self: *App, owner_id: u64) void {
         _ = self.scheduler.removeSystemsByOwner(owner_id);
+        const sub_apps = self.sub_apps.removeOwnedBy(owner_id);
+        if (sub_apps.busy > 0) {
+            self.diagnostics.log(.warn, "sub_app", "a sub app of an unloading plugin is still running and was kept") catch {};
+        }
+        if (self.scheduler.removeSchedulesByOwner(owner_id)) |removal| {
+            if (removal.foreign_edges > 0) {
+                self.diagnostics.log(.warn, "schedule", "placement edges of another owner were dropped with a removed schedule") catch {};
+            }
+        } else |err| {
+            self.reportScheduleError(null, err);
+        }
         _ = self.events.unsubscribeByOwner(owner_id);
         _ = self.observers.unsubscribeByOwner(owner_id);
         _ = self.types.unregisterByOwner(owner_id);
@@ -671,9 +695,180 @@ pub const App = struct {
         return schedule_inspect_mod.capture(allocator, &self.scheduler, stage);
     }
 
+    /// Copies custom schedule `id` (serial order, parallel batches, declared access, edges, owners and counters)
+    /// into a snapshot owned by the caller; free it with its `deinit`. Read-only. Fails with `UnknownSchedule` or
+    /// `StaleScheduleId` for an id that is not live. See `core/schedule_inspect.zig`.
+    pub fn customScheduleSnapshot(
+        self: *const App,
+        allocator: std.mem.Allocator,
+        id: scheduler_mod.ScheduleId,
+    ) !schedule_inspect_mod.ScheduleSnapshot {
+        return schedule_inspect_mod.captureCustom(allocator, &self.scheduler, id);
+    }
+
+    /// Registers a custom schedule (`scheduler.ScheduleDescriptor`) owned by the active plugin lifecycle hook, or by
+    /// the application when no hook is active. A `manual` schedule runs only through `runSchedule`. An `automatic`
+    /// schedule runs from `tick` or `tickFixed` once it is placed with `insertScheduleBefore` or `insertScheduleAfter`.
+    /// The name must be unique among live schedules and must not equal a `Stage` name. Fails with `DuplicateSchedule`,
+    /// `ScheduleIdCollision`, `ReservedScheduleName`, `InvalidScheduleName`, `InvalidScheduleDescriptor`,
+    /// `InvalidAppState` after shutdown, `PluginTeardownInProgress`, or `ScheduleMutationDuringRun` during a run.
+    pub fn registerSchedule(self: *App, desc: scheduler_mod.ScheduleDescriptor) !scheduler_mod.ScheduleId {
+        try self.validateScheduleMutation();
+        return self.scheduler.registerSchedule(desc, self.active_plugin_owner_id) catch |err| {
+            self.reportScheduleError(null, err);
+            return err;
+        };
+    }
+
+    /// Adds the system described by `desc` to custom schedule `id`. Names are unique across every schedule, and the
+    /// owner defaults to the active plugin, as for `addSystem`. The `stage` field is ignored. Systems in a custom
+    /// schedule take the same `sets`, `before`/`after`, `run_if`, `Local` state and parallel batching as stage systems.
+    pub fn addSystemToSchedule(self: *App, id: scheduler_mod.ScheduleId, desc: scheduler_mod.SystemDescriptor) !void {
+        try self.validateScheduleMutation();
+        var owned_desc = desc;
+        if (owned_desc.owner_id == 0) owned_desc.owner_id = self.active_plugin_owner_id;
+        self.scheduler.addSystemToSchedule(id, owned_desc) catch |err| {
+            self.reportScheduleError(id, err);
+            return err;
+        };
+    }
+
+    /// Adds a typed system (see `core/system_params.zig`) to custom schedule `id`, as `addTypedSystem` does for stages.
+    pub fn addTypedSystemToSchedule(
+        self: *App,
+        id: scheduler_mod.ScheduleId,
+        comptime func: anytype,
+        options: system_params_mod.Options,
+    ) !void {
+        try self.addSystemToSchedule(id, system_params_mod.descriptor(func, options));
+    }
+
+    /// Removes custom schedule `id` with its systems. Fails with `ScheduleInUse` while an ordering edge still names it;
+    /// remove those edges first with `removeScheduleEdge`.
+    pub fn removeSchedule(self: *App, id: scheduler_mod.ScheduleId) !void {
+        try self.validateScheduleMutation();
+        self.scheduler.removeSchedule(id) catch |err| {
+            self.reportScheduleError(id, err);
+            return err;
+        };
+    }
+
+    /// Places automatic schedule `id` before `anchor` in the frame plan, adding the edge `id -> anchor`. `anchor` is
+    /// a frame stage (`scheduler.stageId(.update)`, ...) or another automatic schedule. A `fixed` schedule joins the
+    /// fixed block and runs once per fixed tick. Fails with `ScheduleOrderCycle` when the edge would close a cycle; the
+    /// registry is then unchanged and a diagnostic is logged. Fails with `InvalidScheduleEdge` for a manual schedule or
+    /// a stage-to-stage edge, and with `DuplicateScheduleEdge` for an existing edge.
+    pub fn insertScheduleBefore(self: *App, id: scheduler_mod.ScheduleId, anchor: scheduler_mod.ScheduleId) !void {
+        try self.addScheduleEdge(id, id, anchor);
+    }
+
+    /// Places automatic schedule `id` after `anchor`, adding the edge `anchor -> id`. See `insertScheduleBefore`.
+    pub fn insertScheduleAfter(self: *App, id: scheduler_mod.ScheduleId, anchor: scheduler_mod.ScheduleId) !void {
+        try self.addScheduleEdge(id, anchor, id);
+    }
+
+    /// Removes the ordering edge `before -> after`. Fails with `UnknownScheduleEdge` when no such edge exists.
+    pub fn removeScheduleEdge(self: *App, before: scheduler_mod.ScheduleId, after: scheduler_mod.ScheduleId) !void {
+        try self.validateScheduleMutation();
+        self.scheduler.removeScheduleEdge(before, after) catch |err| {
+            self.reportScheduleError(before, err);
+            return err;
+        };
+    }
+
+    /// Runs manual schedule `id` once, outside the automatic frame loop, with `options.delta_seconds` as its delta.
+    /// It uses the same executor as the default stages: sets, `run_if`, typed parameters, parallel batches and the
+    /// command barrier. Message channels are not advanced here; they advance once per `tick`. Fails with
+    /// `InvalidAppState` unless the app is initialized or running, `InvalidDeltaTime` for a bad delta, `UnknownSchedule`
+    /// or `StaleScheduleId` for an id that is not live, `AutomaticScheduleRunNotAllowed` for an automatic schedule, and
+    /// `ReentrantScheduleRun` when called from a running system or from inside another run. Failures are logged.
+    pub fn runSchedule(self: *App, id: scheduler_mod.ScheduleId, options: ScheduleRunOptions) !void {
+        if (self.state != .initialized and self.state != .running) return error.InvalidAppState;
+        if (!std.math.isFinite(options.delta_seconds) or options.delta_seconds < 0.0) return error.InvalidDeltaTime;
+        if (self.scheduler.executing) return error.ReentrantScheduleRun;
+        if (@atomicLoad(bool, &self.world.parallel_phase, .acquire)) return error.ReentrantScheduleRun;
+        var ctx = self.makeSystemContext(@floatCast(options.delta_seconds));
+        self.scheduler.runManualSchedule(id, &ctx) catch |err| {
+            self.reportScheduleError(id, err);
+            return err;
+        };
+        _ = self.events.drain();
+    }
+
+    fn addScheduleEdge(self: *App, subject: scheduler_mod.ScheduleId, before: scheduler_mod.ScheduleId, after: scheduler_mod.ScheduleId) !void {
+        try self.validateScheduleMutation();
+        self.scheduler.addScheduleEdge(self.active_plugin_owner_id, before, after) catch |err| {
+            self.reportScheduleError(subject, err);
+            return err;
+        };
+    }
+
+    /// Schedule mutations are closed while the app is stopping, during plugin teardown and during a parallel phase.
+    /// The scheduler separately rejects mutation while any lane runs.
+    fn validateScheduleMutation(self: *const App) !void {
+        switch (self.state) {
+            .created, .configured, .initializing, .initialized, .running => {},
+            .stopping, .stopped => return error.InvalidAppState,
+        }
+        switch (self.active_plugin_hook_phase) {
+            .rollback, .stop, .cleanup => return error.PluginTeardownInProgress,
+            .none, .build, .start => {},
+        }
+        if (@atomicLoad(bool, &self.world.parallel_phase, .acquire)) return error.ScheduleMutationDuringRun;
+    }
+
+    /// Logs a schedule failure to the diagnostics under the `schedule` subsystem. It names the schedule when `id`
+    /// is known, and otherwise the schedule that made the frame plan fail, when one was recorded.
+    fn reportScheduleError(self: *App, id: ?scheduler_mod.ScheduleId, err: anyerror) void {
+        var buffer: [256]u8 = undefined;
+        const name: []const u8 = blk: {
+            const subject = id orelse self.scheduler.plan_issue orelse break :blk "";
+            const record = self.scheduler.schedules.find(subject) orelse break :blk "";
+            break :blk record.name;
+        };
+        const message = std.fmt.bufPrint(&buffer, "schedule '{s}' failed: {s}", .{ name, @errorName(err) }) catch return;
+        self.diagnostics.log(.err, "schedule", message) catch {};
+    }
+
     /// Registers relationship type `T` (`pub const relationship = .{ ... }`) with this App's relationship
     /// registry, attaching its edges to the App's world. Registering again does nothing. The App must
     /// stay at this address after registration, because the sets keep a pointer to its world.
+    /// Creates a child `SubApp` with its own world, resources, scheduler and buffers. Nothing is shared
+    /// with the parent. The child runs only through `tickSubApp`.
+    pub fn createSubApp(self: *App, options: sub_app_mod.SubAppOptions) !sub_app_mod.SubAppId {
+        return self.sub_apps.create(options, self.active_plugin_owner_id);
+    }
+
+    /// Returns the live child for `id`, or null when the id is stale or was never issued.
+    pub fn subApp(self: *App, id: sub_app_mod.SubAppId) ?*sub_app_mod.SubApp {
+        return self.sub_apps.find(id);
+    }
+
+    /// Sets the extractor that `extractSubApp` runs for `id`.
+    pub fn setSubAppExtractor(self: *App, id: sub_app_mod.SubAppId, extractor: sub_app_mod.Extractor) !void {
+        const child = self.sub_apps.find(id) orelse return error.StaleSubAppId;
+        if (child.busy) return error.SubAppBusy;
+        child.extractor = extractor;
+    }
+
+    /// Runs the child's extractor against this app's world. Staged writes are applied to the child only
+    /// if the extractor succeeds, so a failed extract leaves the previous child state in place.
+    pub fn extractSubApp(self: *App, id: sub_app_mod.SubAppId) !void {
+        const child = self.sub_apps.find(id) orelse return error.StaleSubAppId;
+        try child.extract(.{ .world = &self.world });
+    }
+
+    /// Advances the child by one frame of `frame_dt` seconds. Host-driven: parent frames never tick children.
+    pub fn tickSubApp(self: *App, id: sub_app_mod.SubAppId, frame_dt: f64) !void {
+        const child = self.sub_apps.find(id) orelse return error.StaleSubAppId;
+        try child.tick(frame_dt);
+    }
+
+    /// Destroys the child and retires `id`. Refused while the child is running or extracting.
+    pub fn removeSubApp(self: *App, id: sub_app_mod.SubAppId) !void {
+        try self.sub_apps.remove(id);
+    }
+
     pub fn registerRelationship(self: *App, comptime T: type) !void {
         try self.relationships.register(T, &self.world);
     }
@@ -939,7 +1134,10 @@ pub const App = struct {
             try self.resources.insert(time_mod.ClockRegistry, time_mod.ClockRegistry.init(self.allocator));
         }
 
-        try self.scheduler.buildAll();
+        self.scheduler.buildAll() catch |err| {
+            self.reportScheduleError(null, err);
+            return err;
+        };
 
         var ctx = self.makeSystemContext(0.0);
         try self.scheduler.runStage(.startup, &ctx);
@@ -998,7 +1196,7 @@ pub const App = struct {
             clocks.setFixedDelta(@floatCast(self.scheduler.fixed_dt));
         }
         var ctx = self.makeSystemContext(@floatCast(self.scheduler.fixed_dt));
-        try self.scheduler.runStage(.pre_update, &ctx);
+        try self.scheduler.runFramePre(&ctx);
         try self.scheduler.stepFixedTick(&ctx);
         self.diagnostics.frame_count += 1;
     }
@@ -1076,6 +1274,8 @@ pub const App = struct {
 
         // Static modules may retain borrowed service pointers from native providers until stop.
         self.modules.stopAll(self);
+        // Plugin cleanup above may still need the children. They go before native providers unload.
+        self.sub_apps.destroyAll();
         self.deinitPluginHost();
         self.state = .stopped;
     }

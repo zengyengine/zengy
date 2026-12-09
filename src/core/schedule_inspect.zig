@@ -1,11 +1,12 @@
 //! Read-only schedule inspection (`core/schedule_inspect`).
 //!
-//! `ScheduleSnapshot` describes one stage as the scheduler resolves it: serial order, parallel batch
+//! `ScheduleSnapshot` describes one schedule as the scheduler resolves it: serial order, parallel batch
 //! boundaries, declared access keys, ordering declarations and resolved edges, owner ids, and the
-//! execution counters. Everything is copied into memory the snapshot owns, so it keeps no pointers
+//! execution counters. A snapshot describes either a stage (`capture`) or a custom schedule
+//! (`captureCustom`). Everything is copied into memory the snapshot owns, so it keeps no pointers
 //! into scheduler or world storage and stays valid after systems change or the `App` is destroyed.
 //!
-//! The snapshot is computed from the current registrations, so it is accurate even before the stage
+//! The snapshot is computed from the current registrations, so it is accurate even before the schedule
 //! has been built. Taking one never builds, reorders or otherwise changes the scheduler.
 //!
 //! ```zig
@@ -55,11 +56,13 @@ pub const SystemInfo = struct {
     writes: []const []const u8,
 };
 
-/// Copied schedule graph and counters of one stage. Free it with `deinit`.
+/// Copied schedule graph and counters of one stage or custom schedule. Free it with `deinit`.
 pub const ScheduleSnapshot = struct {
     arena: std.heap.ArenaAllocator,
-    /// Stage this snapshot describes.
-    stage: scheduler_mod.Stage,
+    /// Id of the schedule this snapshot describes: the reserved id of a stage, or a custom schedule id.
+    schedule: scheduler_mod.ScheduleId,
+    /// Stage this snapshot describes; null for a custom schedule.
+    stage: ?scheduler_mod.Stage,
     /// Whether a parallel executor was configured (`Scheduler.setParallel`) when the snapshot was taken.
     parallel: bool,
     /// Copy of `Scheduler.stats` at snapshot time. It does not change afterwards.
@@ -99,11 +102,33 @@ pub fn capture(
     scheduler: *const scheduler_mod.Scheduler,
     stage: scheduler_mod.Stage,
 ) !ScheduleSnapshot {
+    return captureLane(allocator, scheduler, scheduler.stages[@backingInt(stage)].items, scheduler_mod.stageId(stage), stage);
+}
+
+/// Copies custom schedule `id` out of `scheduler` into a snapshot that uses `allocator`. Fails with
+/// `UnknownSchedule` or `StaleScheduleId` for an id that is not live, and with the graph errors of
+/// `capture`. Free the result with `ScheduleSnapshot.deinit`.
+pub fn captureCustom(
+    allocator: std.mem.Allocator,
+    scheduler: *const scheduler_mod.Scheduler,
+    id: scheduler_mod.ScheduleId,
+) !ScheduleSnapshot {
+    const index = try scheduler.schedules.indexOf(id);
+    return captureLane(allocator, scheduler, scheduler.custom.items[index].systems.items, id, null);
+}
+
+/// Shared capture path for stages and custom schedules. `registered` is the schedule's system list.
+fn captureLane(
+    allocator: std.mem.Allocator,
+    scheduler: *const scheduler_mod.Scheduler,
+    registered: anytype,
+    schedule: scheduler_mod.ScheduleId,
+    stage: ?scheduler_mod.Stage,
+) !ScheduleSnapshot {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    const registered = scheduler.stages[@backingInt(stage)].items;
     const systems = try a.alloc(SystemInfo, registered.len);
     for (registered, systems) |sys, *info| {
         info.* = .{
@@ -124,9 +149,10 @@ pub fn capture(
     }
 
     // The graph is resolved into the arena too, so the snapshot owns every slice it returns.
-    const graph = try scheduler.computeStageGraph(stage, a);
+    const graph = try scheduler.computeLaneGraph(registered, a);
     return .{
         .arena = arena,
+        .schedule = schedule,
         .stage = stage,
         .parallel = scheduler.io != null,
         .stats = scheduler.stats,

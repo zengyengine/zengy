@@ -15,6 +15,10 @@
 //!   thread pool. Each gets its own change-detection tick and `CommandBuffer`; buffers merge in
 //!   schedule order, so results equal serial execution. While a parallel run is active the world
 //!   rejects structural mutation (`error.MutationDuringParallelPhase`).
+//! - Custom schedules (A04): named schedules registered beside the stages. A `manual` schedule runs only
+//!   through `runManualSchedule`. An `automatic` schedule is placed in the frame plan
+//!   (`schedule/plan.zig`) by edges and runs from `stepFrame` or `stepFixedTick`. Custom schedules use the
+//!   same lane executor as the stages, so sets, `run_if`, parallel batches and command barriers behave alike.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -24,6 +28,19 @@ const events_mod = @import("events.zig");
 const resources_mod = @import("resources.zig");
 const diagnostics_mod = @import("diagnostics.zig");
 const observers_mod = @import("observers.zig");
+const registry_mod = @import("schedule/registry.zig");
+const plan_mod = @import("schedule/plan.zig");
+
+/// Stable identifier of a schedule: a reserved stage or a custom schedule (see `schedule/registry.zig`).
+pub const ScheduleId = registry_mod.ScheduleId;
+/// Registration request for a custom schedule (see `App.registerSchedule`).
+pub const ScheduleDescriptor = registry_mod.ScheduleDescriptor;
+/// Whether a custom schedule runs manually or is placed in the frame plan.
+pub const ScheduleExecution = registry_mod.ScheduleExecution;
+/// Timing domain of an automatic custom schedule: once per frame, or once per fixed tick.
+pub const ScheduleDomain = registry_mod.ScheduleDomain;
+/// Compiled order of the frame pipeline (see `schedule/plan.zig`).
+pub const SchedulePlan = plan_mod.SchedulePlan;
 
 /// Execution phase within a single frame or lifecycle transition.
 pub const Stage = enum(usize) {
@@ -37,6 +54,29 @@ pub const Stage = enum(usize) {
 
     /// Total number of `Stage` variants.
     pub const count = 7;
+};
+
+/// Returns the reserved schedule id of `stage`. The `Stage` enum itself does not change.
+pub fn stageId(stage: Stage) ScheduleId {
+    return ScheduleId.reserved(@backingInt(stage));
+}
+
+/// Returns the stage a reserved id names, or null for a custom schedule.
+pub fn stageFromId(id: ScheduleId) ?Stage {
+    if (!id.isReserved()) return null;
+    const index: usize = id.key - 1;
+    if (index >= Stage.count) return null;
+    return @fromBackingInt(index);
+}
+
+/// Frame pipeline that the default loop runs, in order. `fixed_update` is the only fixed-domain node.
+/// The frame plan starts from this chain and adds automatic custom schedules.
+const frame_chain = [_]registry_mod.ChainNode{
+    .{ .id = ScheduleId.reserved(@backingInt(Stage.pre_update)), .domain = .frame },
+    .{ .id = ScheduleId.reserved(@backingInt(Stage.fixed_update)), .domain = .fixed },
+    .{ .id = ScheduleId.reserved(@backingInt(Stage.update)), .domain = .frame },
+    .{ .id = ScheduleId.reserved(@backingInt(Stage.post_update)), .domain = .frame },
+    .{ .id = ScheduleId.reserved(@backingInt(Stage.render_extract)), .domain = .frame },
 };
 
 /// Execution thread affinity hint for future parallel stage scheduling.
@@ -169,6 +209,7 @@ pub fn SystemSet(comptime id: []const u8) type {
 pub const RunConditionFn = *const fn (ctx: *const SystemContext) bool;
 
 /// Registration metadata controlling stage placement, ordering constraints, and access hints.
+/// For a system added to a custom schedule (`App.addSystemToSchedule`), `stage` is ignored.
 pub const SystemDescriptor = struct {
     name: []const u8,
     /// Named sets this system belongs to. Set IDs are stable within the application.
@@ -278,11 +319,41 @@ pub const StageGraph = struct {
     }
 };
 
+/// Counts of what `Scheduler.removeSchedulesByOwner` removed.
+pub const OwnerRemoval = struct {
+    /// Systems removed from stages and custom schedules.
+    systems: usize = 0,
+    /// Custom schedules removed.
+    schedules: usize = 0,
+    /// Ordering edges the owner registered and that were removed.
+    edges: usize = 0,
+    /// Edges that other owners registered around a removed schedule. They are dropped with it.
+    foreign_edges: usize = 0,
+};
+
 /// Deterministic stage-based system scheduler with fixed-timestep accumulator.
 pub const Scheduler = struct {
     /// Default budget for inline event storage and growth headroom in one parallel system batch.
     /// Batches that exceed it use serial execution, preserving EventBus semantics without buffers.
     pub const default_parallel_event_buffer_budget_bytes = 16 * 1024 * 1024;
+
+    /// Storage of one custom schedule. Lane `i` belongs to registry record `i`.
+    const CustomLane = struct {
+        systems: std.ArrayList(StoredSystem) = .empty,
+        order: std.ArrayList(usize) = .empty,
+        /// Starts true so the first run builds the order.
+        dirty: bool = true,
+        batch_plan: ?BatchPlan = null,
+    };
+
+    /// Mutable view of one schedule's arrays. The executor works on this view, so stages and custom schedules
+    /// run through the same code.
+    const LaneRef = struct {
+        systems: *std.ArrayList(StoredSystem),
+        order: *std.ArrayList(usize),
+        dirty: *bool,
+        batch_plan: *?BatchPlan,
+    };
 
     allocator: std.mem.Allocator,
     stages: [Stage.count]std.ArrayList(StoredSystem),
@@ -300,6 +371,16 @@ pub const Scheduler = struct {
     batch_plans: [Stage.count]?BatchPlan = @splat(null),
     /// Execution counters; see `Stats`. Read them directly, and call `resetStats` to clear them.
     stats: Stats = .{},
+    /// Registry of custom schedules and their ordering edges. `custom[i]` is the lane of record `i`.
+    schedules: registry_mod.ScheduleRegistry,
+    custom: std.ArrayList(CustomLane) = .empty,
+    /// Compiled frame plan. It is valid while `frame_plan_revision` equals `schedules.revision`.
+    frame_plan: ?SchedulePlan = null,
+    frame_plan_revision: u64 = 0,
+    /// The custom schedule that made the last `buildAll` (lane or frame-plan) fail, when one can be named.
+    plan_issue: ?ScheduleId = null,
+    /// True while a lane runs. A nested run, or a registry change during a run, fails.
+    executing: bool = false,
 
     /// Initializes a `Scheduler` with `fixed_dt = 1/60` s, `max_fixed_steps = 8`, and serial execution.
     pub fn init(allocator: std.mem.Allocator) Scheduler {
@@ -315,6 +396,7 @@ pub const Scheduler = struct {
             .parallel_event_buffer_budget_bytes = default_parallel_event_buffer_budget_bytes,
             .io = null,
             .batch_plans = @splat(null),
+            .schedules = registry_mod.ScheduleRegistry.init(allocator, &frame_chain),
         };
         for (&self.stages) |*s| s.* = .empty;
         for (&self.execution_order) |*o| o.* = .empty;
@@ -343,7 +425,7 @@ pub const Scheduler = struct {
         allocator.free(slice);
     }
 
-    /// Frees all cached batch plans, execution orders, and copied system metadata.
+    /// Frees all cached batch plans, execution orders, the frame plan, the custom schedules, and copied system metadata.
     pub fn deinit(self: *Scheduler) void {
         for (&self.batch_plans) |*p| {
             if (p.*) |*plan| plan.deinit();
@@ -354,6 +436,10 @@ pub const Scheduler = struct {
             self.stages[i].deinit(self.allocator);
             self.execution_order[i].deinit(self.allocator);
         }
+        for (self.custom.items) |*lane| freeCustomLane(self.allocator, lane);
+        self.custom.deinit(self.allocator);
+        self.dropFramePlan();
+        self.schedules.deinit();
     }
 
     /// Registers a system in `desc.stage` (copying all slices) and marks that stage dirty.
@@ -408,21 +494,30 @@ pub const Scheduler = struct {
         return true;
     }
 
-    /// Removes every system registered by `owner_id`, returning the number removed.
+    /// Removes every system registered by `owner_id` in stages and custom schedules, returning the number removed.
     pub fn removeSystemsByOwner(self: *Scheduler, owner_id: u64) usize {
         if (owner_id == 0) return 0;
         var removed_count: usize = 0;
         for (0..Stage.count) |stage_index| {
-            var index = self.stages[stage_index].items.len;
-            while (index > 0) {
-                index -= 1;
-                if (self.stages[stage_index].items[index].owner_id != owner_id) continue;
-                const removed = self.stages[stage_index].orderedRemove(index);
-                self.freeSystem(removed);
-                removed_count += 1;
-                self.dirty[stage_index] = true;
-                self.dropBatchPlan(stage_index);
-            }
+            removed_count += self.removeOwnedFromLane(self.stageLaneAt(stage_index), owner_id);
+        }
+        for (0..self.custom.items.len) |index| {
+            removed_count += self.removeOwnedFromLane(self.customLaneAt(index), owner_id);
+        }
+        return removed_count;
+    }
+
+    fn removeOwnedFromLane(self: *Scheduler, lane: LaneRef, owner_id: u64) usize {
+        var removed_count: usize = 0;
+        var index = lane.systems.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (lane.systems.items[index].owner_id != owner_id) continue;
+            const removed = lane.systems.orderedRemove(index);
+            self.freeSystem(removed);
+            removed_count += 1;
+            lane.dirty.* = true;
+            dropLaneBatchPlan(lane);
         }
         return removed_count;
     }
@@ -490,10 +585,16 @@ pub const Scheduler = struct {
         freeStoredSystem(self.allocator, system);
     }
 
-    /// Returns whether a system with this identifier is registered in any stage.
+    /// Returns whether a system with this identifier is registered in any stage or custom schedule.
+    /// System names are unique across all schedules of one scheduler.
     pub fn hasSystem(self: *const Scheduler, name: []const u8) bool {
         for (self.stages) |stage| {
             for (stage.items) |system| {
+                if (std.mem.eql(u8, system.name, name)) return true;
+            }
+        }
+        for (self.custom.items) |lane| {
+            for (lane.systems.items) |system| {
                 if (std.mem.eql(u8, system.name, name)) return true;
             }
         }
@@ -538,12 +639,7 @@ pub const Scheduler = struct {
     /// Topologically sorts `stage` systems using Kahn's algorithm (preserving insertion order on ties).
     /// Rejects self, cross-stage, unknown, or cyclic dependencies (`error.DependencyCycle`).
     pub fn buildStageSchedule(self: *Scheduler, stage: Stage) !void {
-        const s_idx = @backingInt(stage);
-        self.execution_order[s_idx].clearRetainingCapacity();
-        var graph = try self.computeStageGraph(stage, self.allocator);
-        defer graph.deinit();
-        try self.execution_order[s_idx].appendSlice(self.allocator, graph.order);
-        self.dirty[s_idx] = false;
+        try self.buildLane(self.stageLaneAt(@backingInt(stage)));
     }
 
     /// Resolves the serial order, batch boundaries and ordering edges of `stage` from its current
@@ -551,8 +647,13 @@ pub const Scheduler = struct {
     /// what `buildStageSchedule` and `parallelBatches` use. Fails with the same errors as
     /// `buildStageSchedule` when the constraints are invalid. Result slices use `allocator`.
     pub fn computeStageGraph(self: *const Scheduler, stage: Stage, allocator: std.mem.Allocator) !StageGraph {
-        const s_idx = @backingInt(stage);
-        const systems = self.stages[s_idx].items;
+        return self.computeLaneGraph(self.stages[@backingInt(stage)].items, allocator);
+    }
+
+    /// Resolves the serial order, batch boundaries and ordering edges of one schedule's `systems`. The
+    /// constraints may name only systems of the same schedule: a name that exists in another schedule
+    /// fails with `InvalidCrossStageDependency`. Result slices use `allocator`.
+    pub fn computeLaneGraph(self: *const Scheduler, systems: []const StoredSystem, allocator: std.mem.Allocator) !StageGraph {
         const n = systems.len;
 
         // Adjacency matrix / edges: u -> v means u runs before v
@@ -579,14 +680,7 @@ pub const Scheduler = struct {
                     }
                 }
                 if (!found) {
-                    for (0..Stage.count) |other_stage| {
-                        if (other_stage == s_idx) continue;
-                        for (self.stages[other_stage].items) |other| {
-                            if (std.mem.eql(u8, other.name, target_name)) {
-                                return error.InvalidCrossStageDependency;
-                            }
-                        }
-                    }
+                    if (self.nameElsewhere(systems, target_name)) return error.InvalidCrossStageDependency;
                     return error.UnknownSystemDependency;
                 }
             }
@@ -601,14 +695,7 @@ pub const Scheduler = struct {
                     }
                 }
                 if (!found) {
-                    for (0..Stage.count) |other_stage| {
-                        if (other_stage == s_idx) continue;
-                        for (self.stages[other_stage].items) |other| {
-                            if (std.mem.eql(u8, other.name, dep_name)) {
-                                return error.InvalidCrossStageDependency;
-                            }
-                        }
-                    }
+                    if (self.nameElsewhere(systems, dep_name)) return error.InvalidCrossStageDependency;
                     return error.UnknownSystemDependency;
                 }
             }
@@ -620,7 +707,10 @@ pub const Scheduler = struct {
                         found = true;
                     }
                 }
-                if (!found) try self.validateSetStage(set_id, s_idx);
+                if (!found) {
+                    if (self.setElsewhere(systems, set_id)) return error.InvalidCrossStageDependency;
+                    return error.UnknownSystemSet;
+                }
             }
             for (sys.before_sets) |set_id| {
                 var found = false;
@@ -630,7 +720,10 @@ pub const Scheduler = struct {
                         found = true;
                     }
                 }
-                if (!found) try self.validateSetStage(set_id, s_idx);
+                if (!found) {
+                    if (self.setElsewhere(systems, set_id)) return error.InvalidCrossStageDependency;
+                    return error.UnknownSystemSet;
+                }
             }
         }
 
@@ -669,7 +762,7 @@ pub const Scheduler = struct {
 
         const owned_order = try order.toOwnedSlice(allocator);
         errdefer allocator.free(owned_order);
-        const batch_ends = try self.batchEnds(stage, owned_order, allocator);
+        const batch_ends = try batchEndsOf(systems, owned_order, allocator);
         errdefer allocator.free(batch_ends);
         return .{
             .allocator = allocator,
@@ -684,21 +777,50 @@ pub const Scheduler = struct {
         return a.to < b.to;
     }
 
-    fn validateSetStage(self: *const Scheduler, set_id: []const u8, stage_index: usize) !void {
-        for (self.stages, 0..) |other_stage, other_index| {
-            if (other_index == stage_index) continue;
-            for (other_stage.items) |other| {
-                if (containsName(other.sets, set_id)) return error.InvalidCrossStageDependency;
-            }
-        }
-        return error.UnknownSystemSet;
+    /// Two slices name the same lane when they point at the same buffer with the same length.
+    fn sameLane(a: []const StoredSystem, b: []const StoredSystem) bool {
+        return a.ptr == b.ptr and a.len == b.len;
     }
 
-    /// Builds sorted execution schedules for all stages.
+    /// Whether `name` is a system of any schedule other than the one holding `own`.
+    fn nameElsewhere(self: *const Scheduler, own: []const StoredSystem, name: []const u8) bool {
+        for (self.stages) |lane| {
+            if (sameLane(lane.items, own)) continue;
+            for (lane.items) |sys| if (std.mem.eql(u8, sys.name, name)) return true;
+        }
+        for (self.custom.items) |lane| {
+            if (sameLane(lane.systems.items, own)) continue;
+            for (lane.systems.items) |sys| if (std.mem.eql(u8, sys.name, name)) return true;
+        }
+        return false;
+    }
+
+    /// Whether a system of any schedule other than the one holding `own` belongs to `set_id`.
+    fn setElsewhere(self: *const Scheduler, own: []const StoredSystem, set_id: []const u8) bool {
+        for (self.stages) |lane| {
+            if (sameLane(lane.items, own)) continue;
+            for (lane.items) |sys| if (containsName(sys.sets, set_id)) return true;
+        }
+        for (self.custom.items) |lane| {
+            if (sameLane(lane.systems.items, own)) continue;
+            for (lane.systems.items) |sys| if (containsName(sys.sets, set_id)) return true;
+        }
+        return false;
+    }
+
+    /// Builds sorted execution schedules for all stages and custom schedules, then compiles the frame plan.
+    /// A frame plan that cannot be compiled fails here, so `App.initialize` reports it before the first frame.
     pub fn buildAll(self: *Scheduler) !void {
         for (0..Stage.count) |i| {
             try self.buildStageSchedule(@fromBackingInt(@intCast(i)));
         }
+        for (0..self.custom.items.len) |index| {
+            self.buildLane(self.customLaneAt(index)) catch |err| {
+                self.plan_issue = self.schedules.records.items[index].id;
+                return err;
+            };
+        }
+        _ = try self.framePlan();
     }
 
     /// Returns `true` if `a` and `b` cannot run concurrently due to exclusivity, observers, or read/write key overlap.
@@ -785,19 +907,22 @@ pub const Scheduler = struct {
     /// Plans safe concurrency for `stage` (building the schedule first if needed). This is analysis
     /// only: `runStage` still executes serially until a worker pool consumes the plan.
     pub fn parallelBatches(self: *Scheduler, stage: Stage) !BatchPlan {
-        const s_idx = @backingInt(stage);
-        if (self.dirty[s_idx]) try self.buildStageSchedule(stage);
-        const order = try self.allocator.dupe(usize, self.execution_order[s_idx].items);
+        return self.laneBatchPlan(self.stageLaneAt(@backingInt(stage)));
+    }
+
+    /// Batch plan of one lane, building its order first when it is dirty. The result uses the scheduler's allocator.
+    fn laneBatchPlan(self: *Scheduler, lane: LaneRef) !BatchPlan {
+        if (lane.dirty.*) try self.buildLane(lane);
+        const order = try self.allocator.dupe(usize, lane.order.items);
         errdefer self.allocator.free(order);
-        const batch_ends = try self.batchEnds(stage, order, self.allocator);
+        const batch_ends = try batchEndsOf(lane.systems.items, order, self.allocator);
         return .{ .allocator = self.allocator, .order = order, .batch_ends = batch_ends };
     }
 
-    /// Exclusive end offset of each parallel batch of `order`, which is the serial order of `stage`.
+    /// Exclusive end offset of each parallel batch of `order`, the serial order of the lane holding `systems`.
     /// Batches are greedy and contiguous: a system joins the open batch only when it conflicts with no
     /// member and has no ordering edge to or from one. The result uses `allocator`.
-    fn batchEnds(self: *const Scheduler, stage: Stage, order: []const usize, allocator: std.mem.Allocator) ![]usize {
-        const systems = self.stages[@backingInt(stage)].items;
+    fn batchEndsOf(systems: []const StoredSystem, order: []const usize, allocator: std.mem.Allocator) ![]usize {
         var ends: std.ArrayList(usize) = .empty;
         errdefer ends.deinit(allocator);
 
@@ -825,37 +950,58 @@ pub const Scheduler = struct {
     pub const Checkpoint = struct {
         allocator: std.mem.Allocator,
         stages: [Stage.count]std.ArrayList(StoredSystem),
+        /// Deep copy of the custom schedule registry, taken together with `custom`.
+        schedules: registry_mod.ScheduleRegistry,
+        custom: std.ArrayList(CustomLane),
 
-        /// Frees all cloned system descriptors stored in this checkpoint.
+        /// Frees all cloned system descriptors, custom lanes and registry names stored in this checkpoint.
         pub fn deinit(self: *Checkpoint) void {
             for (&self.stages) |*stage| {
                 for (stage.items) |system| freeStoredSystem(self.allocator, system);
                 stage.deinit(self.allocator);
                 stage.* = .empty;
             }
+            for (self.custom.items) |*lane| freeCustomLane(self.allocator, lane);
+            self.custom.deinit(self.allocator);
+            self.custom = .empty;
+            self.schedules.deinit();
         }
     };
 
-    /// Captures a deep snapshot of all stage systems, enabled flags, `last_run_tick` cursors, and
-    /// per-instance `Local` state.
+    /// Captures a deep snapshot of all stage and custom-schedule systems, enabled flags, `last_run_tick`
+    /// cursors, per-instance `Local` state, and the custom schedule registry.
     pub fn checkpoint(self: *const Scheduler) !Checkpoint {
-        var cp = Checkpoint{ .allocator = self.allocator, .stages = undefined };
+        var cp = Checkpoint{
+            .allocator = self.allocator,
+            .stages = undefined,
+            .schedules = registry_mod.ScheduleRegistry.init(self.allocator, self.schedules.chain),
+            .custom = .empty,
+        };
         for (&cp.stages) |*stage| stage.* = .empty;
         errdefer cp.deinit();
-        for (0..Stage.count) |i| {
-            try cp.stages[i].ensureTotalCapacity(self.allocator, self.stages[i].items.len);
-            for (self.stages[i].items) |system| {
-                var copy = try self.copySystem(asDescriptor(system));
-                copy.enabled = system.enabled;
-                copy.last_run_tick = system.last_run_tick;
-                if (system.local_state) |src| @memcpy(copy.local_state.?, src);
-                cp.stages[i].appendAssumeCapacity(copy);
-            }
+        cp.schedules = try self.schedules.clone();
+        for (0..Stage.count) |i| try self.copyLaneSystems(self.stages[i].items, &cp.stages[i]);
+        for (self.custom.items) |lane| {
+            try cp.custom.append(self.allocator, .{});
+            try self.copyLaneSystems(lane.systems.items, &cp.custom.items[cp.custom.items.len - 1].systems);
         }
         return cp;
     }
 
-    /// Restores every system descriptor and its change-detection state from `cp`.
+    /// Appends a copy of each system in `src` to `dst`, keeping enabled flags, change cursors and `Local` state.
+    fn copyLaneSystems(self: *const Scheduler, src: []const StoredSystem, dst: *std.ArrayList(StoredSystem)) !void {
+        try dst.ensureTotalCapacity(self.allocator, src.len);
+        for (src) |system| {
+            var copy = try self.copySystem(asDescriptor(system));
+            copy.enabled = system.enabled;
+            copy.last_run_tick = system.last_run_tick;
+            if (system.local_state) |bytes| @memcpy(copy.local_state.?, bytes);
+            dst.appendAssumeCapacity(copy);
+        }
+    }
+
+    /// Restores every system descriptor, custom schedule and change-detection state from `cp`.
+    /// The checkpoint gives its lists and registry away; it must not be used again except for `deinit`.
     pub fn rollbackTo(self: *Scheduler, cp: *Checkpoint) void {
         for (0..Stage.count) |i| {
             for (self.stages[i].items) |system| self.freeSystem(system);
@@ -866,6 +1012,15 @@ pub const Scheduler = struct {
             self.dirty[i] = true;
             self.dropBatchPlan(i);
         }
+        for (self.custom.items) |*lane| freeCustomLane(self.allocator, lane);
+        self.custom.deinit(self.allocator);
+        self.custom = cp.custom;
+        cp.custom = .empty;
+        self.schedules.deinit();
+        self.schedules = cp.schedules;
+        cp.schedules = registry_mod.ScheduleRegistry.init(self.allocator, self.schedules.chain);
+        self.schedules.revision +%= 1;
+        self.dropFramePlan();
     }
 
     /// Rejects non-finite or non-positive fixed timesteps before they can poison the accumulator.
@@ -890,16 +1045,52 @@ pub const Scheduler = struct {
     }
 
     fn dropBatchPlan(self: *Scheduler, s_idx: usize) void {
-        if (self.batch_plans[s_idx]) |*p| p.deinit();
-        self.batch_plans[s_idx] = null;
+        dropLaneBatchPlan(self.stageLaneAt(s_idx));
+    }
+
+    /// Drops the cached batch plan of a lane so the next parallel run recomputes it.
+    fn dropLaneBatchPlan(lane: LaneRef) void {
+        if (lane.batch_plan.*) |*p| p.deinit();
+        lane.batch_plan.* = null;
+    }
+
+    /// View of stage `index` (the `Stage` enum value).
+    fn stageLaneAt(self: *Scheduler, index: usize) LaneRef {
+        return .{
+            .systems = &self.stages[index],
+            .order = &self.execution_order[index],
+            .dirty = &self.dirty[index],
+            .batch_plan = &self.batch_plans[index],
+        };
+    }
+
+    /// View of custom schedule `index` (the registry record index).
+    fn customLaneAt(self: *Scheduler, index: usize) LaneRef {
+        const lane = &self.custom.items[index];
+        return .{
+            .systems = &lane.systems,
+            .order = &lane.order,
+            .dirty = &lane.dirty,
+            .batch_plan = &lane.batch_plan,
+        };
+    }
+
+    /// Rebuilds the serial order of one lane from its systems and clears its dirty flag.
+    fn buildLane(self: *Scheduler, lane: LaneRef) !void {
+        lane.order.clearRetainingCapacity();
+        var graph = try self.computeLaneGraph(lane.systems.items, self.allocator);
+        defer graph.deinit();
+        try lane.order.appendSlice(self.allocator, graph.order);
+        lane.dirty.* = false;
     }
 
     fn isParallelEligible(sys: StoredSystem) bool {
         return sys.enabled and !sys.exclusive and !sys.triggers_observers and (sys.thread_affinity == .worker or sys.thread_affinity == .any);
     }
 
-    fn advanceSkippedStage(self: *Scheduler, stage: Stage, tick: u64) void {
-        for (self.stages[@backingInt(stage)].items) |*sys| sys.last_run_tick = tick;
+    /// Sets the change cursor of every system in `lane` to `tick`, so the lane's next run does not replay the gap.
+    fn advanceLane(lane: LaneRef, tick: u64) void {
+        for (lane.systems.items) |*sys| sys.last_run_tick = tick;
     }
 
     /// Runs one system serially with its own change-detection tick.
@@ -942,13 +1133,12 @@ pub const Scheduler = struct {
         };
     }
 
-    /// Walks the stage's batches; consecutive eligible systems inside a batch run concurrently, all
+    /// Walks the lane's batches; consecutive eligible systems inside a batch run concurrently, all
     /// others run serially in their original position.
-    fn runStageParallel(self: *Scheduler, stage: Stage, ctx: *SystemContext) !void {
-        const s_idx = @backingInt(stage);
-        if (self.batch_plans[s_idx] == null) self.batch_plans[s_idx] = try self.parallelBatches(stage);
-        const plan = &self.batch_plans[s_idx].?;
-        const systems = self.stages[s_idx].items;
+    fn runLaneParallel(self: *Scheduler, lane: LaneRef, ctx: *SystemContext) !void {
+        if (lane.batch_plan.* == null) lane.batch_plan.* = try self.laneBatchPlan(lane);
+        const plan = &lane.batch_plan.*.?;
+        const systems = lane.systems.items;
         for (0..plan.batchCount()) |b| {
             const members = plan.batch(b);
             var i: usize = 0;
@@ -1063,20 +1253,16 @@ pub const Scheduler = struct {
         for (0..n) |k| try ctx.events.mergePostBuffer(&event_buffers[k]);
     }
 
-    /// Rebuilds `stage` if dirty, runs enabled systems (serially or via `io`), applies `ctx.commands`,
-    /// advances world ticks, and prunes stale removal records.
-    pub fn runStage(self: *Scheduler, stage: Stage, ctx: *SystemContext) !void {
-        if (stage == .render_extract and !self.render_extract_enabled) {
-            self.advanceSkippedStage(stage, ctx.world.tick);
-            return;
-        }
+    /// Runs one lane once: rebuilds its order when dirty, runs its enabled systems (serially or on `io`),
+    /// applies `ctx.commands`, advances world ticks and prunes stale removal records. Every stage and every
+    /// custom schedule runs through here. Fails with `error.ReentrantScheduleRun` when another lane is running.
+    fn runLane(self: *Scheduler, lane: LaneRef, ctx: *SystemContext) !void {
+        if (self.executing) return error.ReentrantScheduleRun;
+        self.executing = true;
+        defer self.executing = false;
 
-        const s_idx = @backingInt(stage);
-        const was_dirty = self.dirty[s_idx];
-        if (was_dirty) {
-            try self.buildStageSchedule(stage);
-        }
-
+        const was_dirty = lane.dirty.*;
+        if (was_dirty) try self.buildLane(lane);
         {
             errdefer ctx.commands.clear();
             // Outside systems, queries see every change.
@@ -1085,19 +1271,23 @@ pub const Scheduler = struct {
                 ctx.tick = 0;
                 ctx.query_since = 0;
             }
-            if (was_dirty) self.dropBatchPlan(s_idx);
+            if (was_dirty) dropLaneBatchPlan(lane);
             if (self.io != null) {
-                try self.runStageParallel(stage, ctx);
+                try self.runLaneParallel(lane, ctx);
             } else {
-                const systems = self.stages[s_idx].items;
-                for (self.execution_order[s_idx].items) |sys_idx| try self.runOne(ctx, &systems[sys_idx]);
+                for (lane.order.items) |sys_idx| try self.runOne(ctx, &lane.systems.items[sys_idx]);
             }
         }
         // Give out-of-system writes and the command flush fresh ticks of their own.
         ctx.world.advanceTick();
         try ctx.commands.apply(ctx.world, ctx.events);
         ctx.world.advanceTick();
-        // Removal events older than every system's last run can no longer be observed.
+        self.pruneRemovedRecords(ctx.world);
+    }
+
+    /// Drops removal records that every system has already observed. Stage `startup` and `shutdown` systems
+    /// are excluded, as they run once. A custom schedule that has never run keeps every record alive.
+    fn pruneRemovedRecords(self: *const Scheduler, world: *world_mod.World) void {
         var oldest: u64 = std.math.maxInt(u64);
         var any = false;
         for (self.stages, 0..) |stage_systems, stage_index| {
@@ -1107,26 +1297,156 @@ pub const Scheduler = struct {
                 any = true;
             }
         }
-        ctx.world.pruneRemoved(if (any) oldest else std.math.maxInt(u64));
+        for (self.custom.items) |lane| {
+            for (lane.systems.items) |sys| {
+                oldest = @min(oldest, sys.last_run_tick);
+                any = true;
+            }
+        }
+        world.pruneRemoved(if (any) oldest else std.math.maxInt(u64));
     }
 
-    /// Executes exactly one `.fixed_update` tick deterministically (no accumulator)
-    /// and drains any events emitted during the tick.
-    pub fn stepFixedTick(self: *Scheduler, ctx: *SystemContext) !void {
-        try self.validateFixedTimestep();
-        ctx.dt = @floatCast(self.fixed_dt);
-        ctx.fixed_dt = @floatCast(self.fixed_dt);
-        ctx.fixed_alpha = 1.0;
-        self.advanceSkippedStage(.pre_update, ctx.world.tick);
-        self.advanceSkippedStage(.update, ctx.world.tick);
-        self.advanceSkippedStage(.post_update, ctx.world.tick);
-        self.advanceSkippedStage(.render_extract, ctx.world.tick);
-        try self.runStage(.fixed_update, ctx);
-        _ = ctx.events.drain();
+    /// Rebuilds `stage` if dirty, runs enabled systems (serially or via `io`), applies `ctx.commands`,
+    /// advances world ticks, and prunes stale removal records.
+    pub fn runStage(self: *Scheduler, stage: Stage, ctx: *SystemContext) !void {
+        if (stage == .render_extract and !self.render_extract_enabled) {
+            advanceLane(self.stageLaneAt(@backingInt(stage)), ctx.world.tick);
+            return;
+        }
+        try self.runLane(self.stageLaneAt(@backingInt(stage)), ctx);
     }
 
-    /// Advances one frame (`pre_update`, clamped `.fixed_update` ticks from `frame_dt`, `update`,
-    /// `post_update`, optional `render_extract`), drains `ctx.events`, and returns the fixed step count.
+    /// Runs the manual custom schedule `id` once with `ctx`. Fails with `UnknownSchedule` or `StaleScheduleId`
+    /// for an id that does not name a live custom schedule, with `AutomaticScheduleRunNotAllowed` for an
+    /// automatic schedule (it runs from the frame), and with `ReentrantScheduleRun` when a run is in progress.
+    pub fn runManualSchedule(self: *Scheduler, id: ScheduleId, ctx: *SystemContext) !void {
+        if (self.executing) return error.ReentrantScheduleRun;
+        const index = try self.schedules.indexOf(id);
+        if (self.schedules.records.items[index].execution != .manual) return error.AutomaticScheduleRunNotAllowed;
+        try self.runLane(self.customLaneAt(index), ctx);
+    }
+
+    /// Runs each entry of a frame-plan slice in order: a stage through `runStage`, a custom schedule through its lane.
+    fn runEntries(self: *Scheduler, ids: []const ScheduleId, ctx: *SystemContext) !void {
+        for (ids) |id| {
+            if (stageFromId(id)) |stage| {
+                try self.runStage(stage, ctx);
+            } else {
+                const index = try self.schedules.indexOf(id);
+                try self.runLane(self.customLaneAt(index), ctx);
+            }
+        }
+    }
+
+    /// Sets the change cursors of the frame-plan entries in `ids` to `tick` without running them.
+    fn advanceEntries(self: *Scheduler, ids: []const ScheduleId, tick: u64) void {
+        for (ids) |id| {
+            if (stageFromId(id)) |stage| {
+                advanceLane(self.stageLaneAt(@backingInt(stage)), tick);
+            } else if (self.schedules.indexOf(id)) |index| {
+                advanceLane(self.customLaneAt(index), tick);
+            } else |_| {}
+        }
+    }
+
+    /// Returns the compiled frame plan. It is compiled when none is cached or the schedule topology changed
+    /// since the last compile. Fails with the plan's error (`UnplacedSchedule`, `FixedDomainNotContiguous`, ...);
+    /// `plan_issue` then names the schedule when one can be named.
+    pub fn framePlan(self: *Scheduler) !*const SchedulePlan {
+        if (self.frame_plan != null and self.frame_plan_revision == self.schedules.revision) return &self.frame_plan.?;
+        self.dropFramePlan();
+        self.frame_plan = try plan_mod.compile(self.allocator, &self.schedules, &self.plan_issue);
+        self.frame_plan_revision = self.schedules.revision;
+        return &self.frame_plan.?;
+    }
+
+    fn dropFramePlan(self: *Scheduler) void {
+        if (self.frame_plan) |*plan| plan.deinit();
+        self.frame_plan = null;
+    }
+
+    /// Runs the frame entries that come before the fixed block (`pre_update` in the default pipeline).
+    pub fn runFramePre(self: *Scheduler, ctx: *SystemContext) !void {
+        const plan = try self.framePlan();
+        try self.runEntries(plan.pre(), ctx);
+    }
+
+    /// Registers custom schedule `desc` for `owner_id` (0 = application). The name must not equal a `Stage`
+    /// name. Fails with `ScheduleMutationDuringRun` while a lane runs.
+    pub fn registerSchedule(self: *Scheduler, desc: ScheduleDescriptor, owner_id: u64) !ScheduleId {
+        if (self.executing) return error.ScheduleMutationDuringRun;
+        if (std.meta.stringToEnum(Stage, desc.name) != null) return error.ReservedScheduleName;
+        const id = try self.schedules.register(desc, owner_id);
+        errdefer self.schedules.removeAt(self.schedules.records.items.len - 1);
+        try self.custom.append(self.allocator, .{});
+        return id;
+    }
+
+    /// Registers `desc` in the custom schedule `id`. System names are unique across every schedule. The
+    /// `stage` field is ignored. Fails with `DuplicateSystem` for a name in use anywhere in the scheduler.
+    pub fn addSystemToSchedule(self: *Scheduler, id: ScheduleId, desc: SystemDescriptor) !void {
+        if (self.executing) return error.ScheduleMutationDuringRun;
+        const index = try self.schedules.indexOf(id);
+        if (self.hasSystem(desc.name)) return error.DuplicateSystem;
+        const stored = try self.copySystem(desc);
+        errdefer self.freeSystem(stored);
+        const lane = &self.custom.items[index];
+        try lane.systems.append(self.allocator, stored);
+        lane.dirty = true;
+        dropLaneBatchPlan(self.customLaneAt(index));
+    }
+
+    /// Removes custom schedule `id` with its systems. Fails with `ScheduleInUse` while an edge still names it.
+    pub fn removeSchedule(self: *Scheduler, id: ScheduleId) !void {
+        if (self.executing) return error.ScheduleMutationDuringRun;
+        const index = try self.schedules.indexOf(id);
+        if (self.schedules.isReferenced(id)) return error.ScheduleInUse;
+        self.destroyCustomLane(index);
+        self.schedules.removeAt(index);
+    }
+
+    fn destroyCustomLane(self: *Scheduler, index: usize) void {
+        var lane = self.custom.orderedRemove(index);
+        freeCustomLane(self.allocator, &lane);
+    }
+
+    /// Removes every custom schedule owned by `owner_id`, with its systems and the edges that owner registered.
+    /// Edges that other owners placed around an owned schedule are dropped too, and `foreign_edges` counts them,
+    /// so the caller can report the change. Owner 0 removes nothing.
+    pub fn removeSchedulesByOwner(self: *Scheduler, owner_id: u64) !OwnerRemoval {
+        if (owner_id == 0) return .{};
+        if (self.executing) return error.ScheduleMutationDuringRun;
+        var removal: OwnerRemoval = .{};
+        removal.systems = self.removeSystemsByOwner(owner_id);
+        removal.edges = self.schedules.removeEdgesByOwner(owner_id);
+        var index = self.schedules.records.items.len;
+        while (index > 0) {
+            index -= 1;
+            const owned_id = self.schedules.records.items[index].id;
+            if (self.schedules.records.items[index].owner_id != owner_id) continue;
+            removal.foreign_edges += self.schedules.dropEdgesReferencing(owned_id);
+            self.destroyCustomLane(index);
+            self.schedules.removeAt(index);
+            removal.schedules += 1;
+        }
+        return removal;
+    }
+
+    /// Adds the ordering edge `before -> after` between schedules. See `ScheduleRegistry.addEdge` for the rules.
+    pub fn addScheduleEdge(self: *Scheduler, owner_id: u64, before: ScheduleId, after: ScheduleId) !void {
+        if (self.executing) return error.ScheduleMutationDuringRun;
+        try self.schedules.addEdge(owner_id, before, after);
+    }
+
+    /// Removes the ordering edge `before -> after`.
+    pub fn removeScheduleEdge(self: *Scheduler, before: ScheduleId, after: ScheduleId) !void {
+        if (self.executing) return error.ScheduleMutationDuringRun;
+        try self.schedules.removeEdge(before, after);
+    }
+
+    /// Advances the frame by one step (`pre_update`, clamped `.fixed_update` ticks from `frame_dt`, `update`,
+    /// `post_update`, optional `render_extract`), drains `ctx.events`, and returns the fixed step count. Frame
+    /// entries run from the compiled frame plan; `.fixed` schedules run once per fixed tick.
     pub fn stepFrame(self: *Scheduler, frame_dt: f64, ctx: *SystemContext) !u32 {
         if (!std.math.isFinite(frame_dt) or frame_dt < 0.0) {
             return error.InvalidDeltaTime;
@@ -1137,13 +1457,14 @@ pub const Scheduler = struct {
 
         // A failing stage aborts the frame; drop accumulated time so a retry cannot replay it.
         errdefer self.accumulator = 0.0;
-        try self.runStage(.pre_update, ctx);
+        const plan = try self.framePlan();
+        try self.runEntries(plan.pre(), ctx);
 
         self.accumulator += frame_dt;
         var fixed_steps: u32 = 0;
         ctx.dt = @floatCast(self.fixed_dt);
         while (self.accumulator >= self.fixed_dt and fixed_steps < self.max_fixed_steps) {
-            try self.runStage(.fixed_update, ctx);
+            try self.runEntries(plan.fixed(), ctx);
             self.accumulator -= self.fixed_dt;
             fixed_steps += 1;
         }
@@ -1157,17 +1478,35 @@ pub const Scheduler = struct {
         else
             0.0;
         ctx.dt = @floatCast(frame_dt);
-        try self.runStage(.update, ctx);
-        try self.runStage(.post_update, ctx);
-        if (self.render_extract_enabled) {
-            try self.runStage(.render_extract, ctx);
-        } else {
-            self.advanceSkippedStage(.render_extract, ctx.world.tick);
-        }
+        try self.runEntries(plan.post(), ctx);
         _ = ctx.events.drain();
         return fixed_steps;
     }
+
+    /// Executes exactly one fixed-domain tick deterministically (no accumulator): the `.fixed_update` block of
+    /// the frame plan, including fixed-domain custom schedules. Frame-domain entries keep their change cursors
+    /// current but do not run. Drains any events emitted during the tick.
+    pub fn stepFixedTick(self: *Scheduler, ctx: *SystemContext) !void {
+        try self.validateFixedTimestep();
+        ctx.dt = @floatCast(self.fixed_dt);
+        ctx.fixed_dt = @floatCast(self.fixed_dt);
+        ctx.fixed_alpha = 1.0;
+        const plan = try self.framePlan();
+        self.advanceEntries(plan.pre(), ctx.world.tick);
+        self.advanceEntries(plan.post(), ctx.world.tick);
+        try self.runEntries(plan.fixed(), ctx);
+        _ = ctx.events.drain();
+    }
 };
+
+/// Frees a custom lane's systems, order and batch plan. The lane must not be used afterwards.
+fn freeCustomLane(allocator: std.mem.Allocator, lane: *Scheduler.CustomLane) void {
+    for (lane.systems.items) |system| freeStoredSystem(allocator, system);
+    lane.systems.deinit(allocator);
+    lane.order.deinit(allocator);
+    if (lane.batch_plan) |*plan| plan.deinit();
+    lane.batch_plan = null;
+}
 
 fn freeStoredSystem(allocator: std.mem.Allocator, system: StoredSystem) void {
     allocator.free(system.name);
