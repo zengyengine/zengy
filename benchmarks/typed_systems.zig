@@ -1,7 +1,8 @@
 //! Typed system benchmarks (`benchmarks/typed_systems.zig`), run by `zig build run-bench`.
 //!
 //! 1. Dispatch cost per system call: no-op systems registered as raw `SystemContext` functions,
-//!    as typed functions taking the context, and as typed functions taking `Res`.
+//!    as typed functions taking the context, as typed functions taking `Res`, and a two-parameter
+//!    signature written directly or bundled in a `Group`.
 //! 2. Query workload: the same integration written raw and typed over 10,000 entities.
 //! 3. Parallel dispatch: four independent typed systems over 100,000 entities, serial vs workers.
 //!
@@ -28,7 +29,7 @@ const parallel_entities = 100_000;
 const parallel_frames = 10;
 const samples = 5;
 
-const Variant = enum { raw, typed_context, typed_resource };
+const Variant = enum { raw, typed_context, typed_resource, typed_direct_pair, typed_group_pair };
 
 fn elapsedNs(io: std.Io, start: std.Io.Timestamp) i96 {
     const end = std.Io.Clock.now(.awake, io);
@@ -55,6 +56,23 @@ fn typedResourceNoop(counter: sp.Res(Counter)) void {
     std.mem.doNotOptimizeAway(counter.get().value);
 }
 
+/// Two parameters written out in the signature.
+fn typedDirectPair(counter: sp.Res(Counter), query: *sp.Query(.{ .write = .{Position} })) void {
+    std.mem.doNotOptimizeAway(counter.get().value);
+    _ = query.next();
+}
+
+/// The same two parameters bundled in a `Group`.
+const PairGroup = engine.system_params.Group(struct {
+    counter: sp.Res(Counter),
+    query: sp.Query(.{ .write = .{Position} }),
+});
+
+fn typedGroupPair(group: *PairGroup) void {
+    std.mem.doNotOptimizeAway(group.members.counter.get().value);
+    _ = group.members.query.next();
+}
+
 /// Mean nanoseconds per system call with `dispatch_systems` no-op systems in `variant` style.
 fn dispatchNsPerCall(allocator: std.mem.Allocator, io: std.Io, comptime variant: Variant) !f64 {
     // Unrolling 256 registrations with comptime names exceeds the default branch quota.
@@ -70,6 +88,8 @@ fn dispatchNsPerCall(allocator: std.mem.Allocator, io: std.Io, comptime variant:
                 .raw => try app.addSystem(.{ .name = name, .run = rawNoop }),
                 .typed_context => try app.addTypedSystem(.{ .name = name }, typedContextNoop),
                 .typed_resource => try app.addTypedSystem(.{ .name = name }, typedResourceNoop),
+                .typed_direct_pair => try app.addTypedSystem(.{ .name = name }, typedDirectPair),
+                .typed_group_pair => try app.addTypedSystem(.{ .name = name }, typedGroupPair),
             }
         }
         try app.tick(1.0 / 60.0); // warm-up builds the schedule and plan
@@ -201,5 +221,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !void {
     std.debug.print(
         "13c. Parallel typed systems (4 x 100k entities): serial {d:.2} ms/frame, parallel {d:.2} ms/frame ({d:.2}x), results match\n",
         .{ par.serial_ms, par.parallel_ms, par.serial_ms / par.parallel_ms },
+    );
+
+    const direct_pair = try dispatchNsPerCall(allocator, io, .typed_direct_pair);
+    const group_pair = try dispatchNsPerCall(allocator, io, .typed_group_pair);
+    std.debug.print(
+        "13d. Dispatch per system call, two parameters ({d} no-op systems): direct {d:.1} ns, Group {d:.1} ns ({d:.2}x)\n",
+        .{ dispatch_systems, direct_pair, group_pair, group_pair / direct_pair },
     );
 }

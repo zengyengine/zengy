@@ -234,6 +234,17 @@ pub const SchedulerError = error{
 };
 
 /// Deterministic stage-based system scheduler with fixed-timestep accumulator.
+/// Counters of how systems were executed. They accumulate across frames until `resetStats`.
+/// A system is counted only when it actually runs: skipped or gated systems are not counted.
+pub const Stats = struct {
+    /// Systems run one at a time on the calling thread.
+    serial_systems: u64 = 0,
+    /// Concurrent runs: groups of two or more systems dispatched to workers together.
+    parallel_runs: u64 = 0,
+    /// Systems that ran inside a concurrent run. Together with `serial_systems`, this totals every run.
+    parallel_systems: u64 = 0,
+};
+
 pub const Scheduler = struct {
     /// Default budget for inline event storage and growth headroom in one parallel system batch.
     /// Batches that exceed it use serial execution, preserving EventBus semantics without buffers.
@@ -253,6 +264,8 @@ pub const Scheduler = struct {
     io: ?std.Io = null,
     /// Cached `parallelBatches` plan per stage, rebuilt whenever the stage's schedule changes.
     batch_plans: [Stage.count]?BatchPlan = @splat(null),
+    /// Execution counters; see `Stats`. Read them directly, and call `resetStats` to clear them.
+    stats: Stats = .{},
 
     /// Initializes a `Scheduler` with `fixed_dt = 1/60` s, `max_fixed_steps = 8`, and serial execution.
     pub fn init(allocator: std.mem.Allocator) Scheduler {
@@ -795,6 +808,11 @@ pub const Scheduler = struct {
     /// during a parallel phase fails with `error.MutationDuringParallelPhase`). Event posts are
     /// buffered per system and merged by schedule order; diagnostics and resources are not
     /// synchronized, so parallel systems must not mutate shared diagnostics or resources.
+    /// Clears `stats` so the next counts start from zero.
+    pub fn resetStats(self: *Scheduler) void {
+        self.stats = .{};
+    }
+
     pub fn setParallel(self: *Scheduler, io: ?std.Io) void {
         self.io = io;
     }
@@ -813,7 +831,7 @@ pub const Scheduler = struct {
     }
 
     /// Runs one system serially with its own change-detection tick.
-    fn runOne(ctx: *SystemContext, sys: *StoredSystem) !void {
+    fn runOne(self: *Scheduler, ctx: *SystemContext, sys: *StoredSystem) !void {
         // Skipped systems observe the current cursor: re-enabling them does not replay removals
         // from the time they were disabled or gated off.
         if (!sys.enabled) {
@@ -829,6 +847,7 @@ pub const Scheduler = struct {
                 return;
             }
         }
+        self.stats.serial_systems += 1;
         // Each system gets its own tick so it sees changes made by others since it last ran,
         // but not its own writes from that run.
         ctx.world.advanceTick();
@@ -866,11 +885,11 @@ pub const Scheduler = struct {
                     if (self.canBufferParallelEvents(j - i, ctx.events.max_queue_len)) {
                         try self.runParallelRun(members[i..j], systems, ctx);
                     } else {
-                        for (members[i..j]) |sys_idx| try runOne(ctx, &systems[sys_idx]);
+                        for (members[i..j]) |sys_idx| try self.runOne(ctx, &systems[sys_idx]);
                     }
                     i = j;
                 } else {
-                    try runOne(ctx, &systems[members[i]]);
+                    try self.runOne(ctx, &systems[members[i]]);
                     i += 1;
                 }
             }
@@ -885,6 +904,8 @@ pub const Scheduler = struct {
 
     fn runParallelRun(self: *Scheduler, idxs: []const usize, systems: []StoredSystem, ctx: *SystemContext) !void {
         const io = self.io.?;
+        self.stats.parallel_runs += 1;
+        self.stats.parallel_systems += idxs.len;
         const n = idxs.len;
         const ctxs = try self.allocator.alloc(SystemContext, n);
         defer self.allocator.free(ctxs);
@@ -994,7 +1015,7 @@ pub const Scheduler = struct {
                 try self.runStageParallel(stage, ctx);
             } else {
                 const systems = self.stages[s_idx].items;
-                for (self.execution_order[s_idx].items) |sys_idx| try runOne(ctx, &systems[sys_idx]);
+                for (self.execution_order[s_idx].items) |sys_idx| try self.runOne(ctx, &systems[sys_idx]);
             }
         }
         // Give out-of-system writes and the command flush fresh ticks of their own.

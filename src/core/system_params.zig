@@ -25,6 +25,9 @@
 //!   `App.addMessageChannel(T)`; see `core/messages.zig` for retention.
 //! - `*SystemContext`: raw escape hatch for delta time and diagnostics. It declares no access, so
 //!   the scheduler cannot reason about what it touches.
+//! - `Group(struct { ... })`: a struct of parameters passed as one argument, read through
+//!   `group.members.<field>`. Its access and local state are those of its members, and conflicts
+//!   between members are compile errors. Zero-cost: the group is expanded at compile time.
 //!
 //! Within one signature, a write that overlaps another parameter's read or write is a compile
 //! error (for example `ResMut(T)` next to `Res(T)`). Conflicts inside one `Query` spec are allowed.
@@ -292,6 +295,90 @@ pub fn MessageWriter(comptime T: type) type {
     };
 }
 
+/// A struct of parameters passed as one argument. Members are fetched in declaration order and
+/// released in reverse, as if they were written out in the signature. Read a member through
+/// `group.members.<field>`; take `*Group` when a member is a `Query`, so `next()` can advance it.
+///
+/// Members are stored inside the group, so they are declared by value. A `*SystemContext` member
+/// is the one pointer allowed, because the context outlives the system. A member that is a pointer
+/// to a parameter is a compile error.
+pub fn Group(comptime Members: type) type {
+    const info = switch (@typeInfo(Members)) {
+        .@"struct" => |s| s,
+        else => @compileError("params.Group expects a struct of parameter types, found " ++ @typeName(Members)),
+    };
+    const names = info.field_names;
+    const member_types = comptime blk: {
+        var out: []const type = &.{};
+        for (info.field_types) |T| out = out ++ &[_]type{T};
+        break :blk out;
+    };
+    comptime {
+        for (member_types, names) |T, name| {
+            if (T == *SystemContext) continue;
+            if (isWrapperPointer(T)) {
+                @compileError("params.Group member '" ++ name ++ "' must be a value parameter, not a pointer");
+            }
+            if (!isWrapper(T)) {
+                @compileError("params.Group member '" ++ name ++ "' is not a system parameter: " ++ @typeName(T));
+            }
+        }
+    }
+    const block = comptime localBlock(member_types);
+
+    return struct {
+        const Self = @This();
+        /// Member parameter types in declaration order. Nested groups read this to lay out their state.
+        pub const group_members: []const type = member_types;
+        /// Union of the members' access. A conflict between members is a compile error.
+        pub const system_access: Access = accessOf(member_types);
+
+        /// The members, each bound for the current run.
+        members: Members,
+
+        /// Fetches every member in declaration order, with local state starting at `offset` in the
+        /// system's block. If a member fails, the members fetched before it are released.
+        pub fn fetchAt(ctx: *SystemContext, offset: usize) anyerror!Self {
+            var out: Self = undefined;
+            var acquired: usize = 0;
+            errdefer out.releaseFirst(acquired);
+            inline for (0..names.len) |i| {
+                const M = member_types[i];
+                const slot = &@field(out.members, names[i]);
+                if (comptime M == *SystemContext) {
+                    slot.* = ctx;
+                } else if (comptime isLocalParam(M)) {
+                    slot.* = try Held(M).fetchAt(ctx, offset + block.offsets[i]);
+                } else {
+                    slot.* = try Held(M).fetch(ctx);
+                }
+                acquired += 1;
+            }
+            return out;
+        }
+
+        /// Fetches a group without local state. A group with local state is fetched by the adapter through `fetchAt`.
+        pub fn fetch(ctx: *SystemContext) anyerror!Self {
+            if (block.present) @compileError("params.Group with local state must be fetched with fetchAt");
+            return fetchAt(ctx, 0);
+        }
+
+        /// Releases the first `count` members in reverse declaration order.
+        fn releaseFirst(self: *Self, count: usize) void {
+            comptime var k: usize = names.len;
+            inline while (k > 0) {
+                k -= 1;
+                if (k < count) releaseHeld(member_types[k], &@field(self.members, names[k]));
+            }
+        }
+
+        /// Releases every member. Called by the adapter after the system returns.
+        pub fn release(self: *Self) void {
+            self.releaseFirst(names.len);
+        }
+    };
+}
+
 fn isWrapper(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct" => @hasDecl(T, "system_access") and (@hasDecl(T, "fetch") or @hasDecl(T, "fetchAt")),
@@ -381,41 +468,75 @@ fn heldTypes(comptime func: anytype) []const type {
     return out;
 }
 
+/// Bytes and alignment a parameter needs inside the system's state block.
+const LocalNeed = struct { size: usize, alignment: usize };
+
+/// State a parameter needs, or null when it has none. A `Group` needs the block of its members.
+fn localNeed(comptime P: type) ?LocalNeed {
+    if (P == *SystemContext) return null;
+    const H = Held(P);
+    if (@hasDecl(H, "group_members")) {
+        const inner = localBlock(H.group_members);
+        if (!inner.present) return null;
+        return .{ .size = inner.size, .alignment = inner.alignment };
+    }
+    if (@hasDecl(H, "local_state_type")) {
+        const T = H.local_state_type;
+        return .{ .size = @sizeOf(T), .alignment = @alignOf(T) };
+    }
+    return null;
+}
+
 fn isLocalParam(comptime P: type) bool {
-    if (P == *SystemContext) return false;
-    return @hasDecl(Held(P), "local_state_type");
+    return localNeed(P) != null;
 }
 
 fn alignUp(n: usize, alignment: usize) usize {
     return (n + alignment - 1) / alignment * alignment;
 }
 
-/// Byte offset of each parameter's `Local` state inside the system's block, in signature order.
-/// Parameters that are not `Local` get offset 0 and never read it.
-fn localOffsets(comptime params: []const type) [params.len]usize {
-    var offsets: [params.len]usize = @splat(0);
-    var used: usize = 0;
-    for (params, 0..) |P, i| {
-        if (!isLocalParam(P)) continue;
-        const T = Held(P).local_state_type;
-        used = alignUp(used, @alignOf(T));
-        offsets[i] = used;
-        used += @sizeOf(T);
+/// Layout of the state block for a list of parameters, in signature order.
+const LocalBlock = struct {
+    /// Total bytes, including padding between states.
+    size: usize,
+    /// Largest alignment of any state in the block.
+    alignment: usize,
+    /// Whether any parameter needs state. A system without state gets no block.
+    present: bool,
+    /// Offset of each parameter's state inside the block. Parameters without state get 0 and never read it.
+    offsets: []const usize,
+};
+
+fn localBlock(comptime params: []const type) LocalBlock {
+    comptime {
+        var size: usize = 0;
+        var alignment: usize = 1;
+        var present = false;
+        var offsets: []const usize = &.{};
+        for (params) |P| {
+            const need = localNeed(P) orelse {
+                offsets = offsets ++ &[_]usize{0};
+                continue;
+            };
+            size = alignUp(size, need.alignment);
+            offsets = offsets ++ &[_]usize{size};
+            size += need.size;
+            alignment = @max(alignment, need.alignment);
+            present = true;
+        }
+        return .{ .size = size, .alignment = alignment, .present = present, .offsets = offsets };
     }
-    return offsets;
 }
 
-/// Size of the state block a system with `params` needs, or null when it has no `Local` parameter.
+/// Byte offset of each parameter's state inside the system's block, in signature order.
+fn localOffsets(comptime params: []const type) []const usize {
+    return localBlock(params).offsets;
+}
+
+/// Size of the state block a system with `params` needs, or null when it has no local state.
 fn localBlockSize(comptime params: []const type) ?usize {
-    var used: usize = 0;
-    var found = false;
-    for (params) |P| {
-        if (!isLocalParam(P)) continue;
-        const T = Held(P).local_state_type;
-        used = alignUp(used, @alignOf(T)) + @sizeOf(T);
-        found = true;
-    }
-    return if (found) used else null;
+    const block = localBlock(params);
+    return if (block.present) block.size else null;
 }
 
 fn releaseHeld(comptime H: type, slot: *H) void {

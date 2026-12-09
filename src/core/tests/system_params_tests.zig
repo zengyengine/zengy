@@ -274,3 +274,138 @@ test "local state matches between serial and parallel execution" {
         try testing.expectEqual(@as(usize, 3), try countStamps(&parallel, v));
     }
 }
+
+const Health = struct { hp: u32 = 0 };
+const Hits = struct { total: u32 = 0 };
+const Missing = struct { value: u32 = 0 };
+
+const CombatParams = sp.Group(struct {
+    clock: sp.Res(Step),
+    health: sp.Query(.{ .write = .{Health} }),
+    hits: sp.ResMut(Hits),
+});
+
+fn applyDamage(group: *CombatParams) void {
+    const amount: u32 = @intFromFloat(group.members.clock.get().dt);
+    while (group.members.health.next()) |row| row.write(Health).hp += amount;
+    group.members.hits.get().total += 1;
+}
+
+test "group members are bound by name and access is the union of the members" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(Step, .{ .dt = 2.0 });
+    try app.resources.insert(Hits, .{});
+    for (0..3) |i| {
+        const e = try app.world.spawn();
+        try app.world.set(e, Health, .{ .hp = @intCast(i) });
+    }
+    try app.addTypedSystem(.{ .name = "group.damage" }, applyDamage);
+    try app.tick(1.0 / 60.0);
+
+    var query = try app.world.query(.{ .read = .{Health} });
+    defer query.deinit();
+    var sum: u32 = 0;
+    while (query.next()) |row| sum += row.read(Health).hp;
+    try testing.expectEqual(@as(u32, 3 + 6), sum);
+    try testing.expectEqual(@as(u32, 1), app.resources.getConst(Hits).?.total);
+
+    // One shared read (Step) and two writes (Health, Hits), gathered from the three members.
+    const desc = sp.descriptor(applyDamage, .{ .name = "group.damage" });
+    try testing.expectEqual(@as(usize, 1), desc.reads.len);
+    try testing.expectEqual(@as(usize, 2), desc.writes.len);
+}
+
+const CountingParams = sp.Group(struct {
+    counter: sp.Local(Counter),
+    seen: sp.ResMut(Seen),
+});
+
+fn groupCount(bias: sp.Local(u8), group: *CountingParams) void {
+    group.members.counter.get().value += 1;
+    group.members.seen.get().value = group.members.counter.get().value;
+    bias.get().* +%= 1;
+}
+
+test "group local state is one block per registration, laid out after top-level locals" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(Seen, .{});
+    try app.addTypedSystem(.{ .name = "group.count.a" }, groupCount);
+    try app.addTypedSystem(.{ .name = "group.count.b" }, groupCount);
+
+    // The u8 local takes byte 0; the group's u32 counter is aligned to byte 4, so the block is 8 bytes.
+    const desc = sp.descriptor(groupCount, .{ .name = "group.count.a" });
+    try testing.expectEqual(@as(?usize, 8), desc.local_state_size);
+
+    // Each registration keeps its own counter. A shared counter would advance twice per tick and
+    // leave `seen` at 6 instead of 3.
+    for (0..3) |_| try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 3), app.resources.getConst(Seen).?.value);
+}
+
+const Probe = struct {
+    pub const system_access: sp.Access = .{};
+
+    pub fn fetch(ctx: *engine.SystemContext) sp.ParamError!Probe {
+        _ = ctx;
+        probe_live += 1;
+        return .{};
+    }
+
+    pub fn release(self: *Probe) void {
+        _ = self;
+        probe_live -= 1;
+    }
+};
+var probe_live: u32 = 0;
+
+const PartialParams = sp.Group(struct {
+    probe: Probe,
+    missing: sp.Res(Missing),
+});
+
+fn needsPartial(group: *PartialParams) void {
+    _ = group;
+}
+
+test "a group whose member fails to fetch releases the members fetched before it" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addTypedSystem(.{ .name = "group.partial" }, needsPartial);
+    try testing.expectError(error.MissingSystemResource, app.tick(1.0 / 60.0));
+    try testing.expectEqual(@as(u32, 0), probe_live);
+}
+
+fn touchPosition(query: *sp.Query(.{ .write = .{Position} })) void {
+    _ = query.next();
+}
+
+fn touchVelocity(query: *sp.Query(.{ .write = .{Velocity} })) void {
+    _ = query.next();
+}
+
+test "scheduler stats count serial and concurrent runs" {
+    var serial = engine.App.init(testing.allocator, .{});
+    defer serial.deinit();
+    try serial.addTypedSystem(.{ .name = "stats.position" }, touchPosition);
+    try serial.addTypedSystem(.{ .name = "stats.velocity" }, touchVelocity);
+    try serial.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u64, 2), serial.scheduler.stats.serial_systems);
+    try testing.expectEqual(@as(u64, 0), serial.scheduler.stats.parallel_runs);
+
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
+    defer threaded.deinit();
+    var parallel = engine.App.init(testing.allocator, .{});
+    defer parallel.deinit();
+    try parallel.addTypedSystem(.{ .name = "stats.position", .thread_affinity = .worker }, touchPosition);
+    try parallel.addTypedSystem(.{ .name = "stats.velocity", .thread_affinity = .worker }, touchVelocity);
+    parallel.scheduler.setParallel(threaded.io());
+    try parallel.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u64, 1), parallel.scheduler.stats.parallel_runs);
+    try testing.expectEqual(@as(u64, 2), parallel.scheduler.stats.parallel_systems);
+    try testing.expectEqual(@as(u64, 0), parallel.scheduler.stats.serial_systems);
+
+    parallel.scheduler.resetStats();
+    try testing.expectEqual(@as(u64, 0), parallel.scheduler.stats.parallel_runs);
+}

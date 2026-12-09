@@ -252,6 +252,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .file = "bad_return.zig", .expected = "must return void or an error union, found u32" },
         .{ .file = "overaligned_local.zig", .expected = "exceeds the 16-byte limit" },
         .{ .file = "invalid_callback.zig", .expected = "typed system must be a function, found comptime_int" },
+        .{ .file = "group_conflict.zig", .expected = "conflicting access to resource:group_conflict.Score" },
+        .{ .file = "group_pointer_member.zig", .expected = "must be a value parameter, not a pointer" },
     };
     for (compile_fail_cases) |case| {
         const case_mod = b.createModule(.{
