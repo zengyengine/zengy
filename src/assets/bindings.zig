@@ -1,12 +1,24 @@
-//! Entity-scoped asset leases (A05.2, core slice).
+//! Entity-scoped asset leases and managed component writes (A05.2).
 //!
-//! Component fields hold `AssetLease(T)` values. `EntityAssetBindings` records which lease tokens
-//! each entity owns and releases them exactly once: when the entity despawns (World despawn
-//! observer), when `releaseEntity` is called, or when the scope is torn down. Tokens already
-//! released or revoked are skipped, so an owner revocation followed by a despawn is safe.
+//! Component fields hold `AssetLease(T)` values. `EntityAssetBindings` records which lease tokens each
+//! entity owns and releases each of them exactly once: when the entity despawns (World despawn observer),
+//! when a component holding it is replaced or removed through this scope, when `releaseEntity` is called,
+//! or when the scope is torn down. Tokens already released or revoked are skipped, so an owner revocation
+//! followed by a despawn is safe.
 //!
-//! Not covered here: replacing or removing a component value by hand does not release its lease.
-//! Callers that overwrite an `AssetLease(T)` field must release the old token first.
+//! Managed writes (`setComponent`, `removeComponent`, `cloneEntities`) follow one protocol:
+//! - Prepare is fallible and changes nothing observable. It validates every new lease against the table and
+//!   reserves every allocation the commit needs. A failed prepare leaves the old component and its leases in place.
+//! - Commit performs the World write, which is also fallible. If it fails, the old component and its leases
+//!   remain and the prepared write stays pending until `abort`. After a successful write the scope swaps its
+//!   token list and releases the leases the new value dropped. That bookkeeping cannot fail.
+//!
+//! Lifecycle hooks are deliberately not used for release: they are non-fallible and run before the write,
+//! so a release from a hook could drop a lease whose write then fails.
+//!
+//! Not covered: a raw `World.set` or `World.remove` of a lease-holding component bypasses this protocol.
+//! The scope then neither adopts the new leases nor drops the old ones before despawn, so route managed
+//! writes through the scope.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -18,6 +30,16 @@ const LeaseTable = reference.LeaseTable;
 const LeaseToken = reference.LeaseToken;
 const AssetLease = reference.AssetLease;
 const AssetRef = reference.AssetRef;
+
+/// Errors specific to managed writes. Lease errors (`InvalidLease`, `LeaseReleased`, `LeaseRevoked`,
+/// `ReleasedAsset`) and World errors (`InvalidEntity`, `MutationDuringActiveQuery`, ...) pass through.
+pub const BindingError = error{
+    /// A new lease is already owned by this scope: by another component of the same entity, or twice in the same value.
+    LeaseAlreadyBound,
+    /// The prepared write was committed after the scope changed since it was prepared, or it was already
+    /// committed or aborted.
+    StalePreparedWrite,
+};
 
 /// Scope that ties leases to the entities that hold them, for one owner.
 ///
@@ -32,9 +54,12 @@ pub const EntityAssetBindings = struct {
     leases: *LeaseTable,
     /// Owner id passed to `LeaseTable.acquire` for every lease this scope creates.
     owner: u64,
-    /// Entity bits mapped to the tokens that entity owns. Each slice is allocated by `allocator`.
+    /// Entity bits mapped to the tokens that entity owns. Each slice is allocated by `allocator`, is never
+    /// empty, and holds only tokens this scope adopted.
     entries: std.AutoHashMapUnmanaged(u64, []LeaseToken) = .empty,
     observer: ?engine.World.DespawnObserverId = null,
+    /// Incremented by every change to `entries`. A prepared write made under an older revision is rejected.
+    revision: u64 = 0,
 
     /// Creates an unattached scope. Call `attach` once the value is at its final address.
     pub fn init(
@@ -76,7 +101,8 @@ pub const EntityAssetBindings = struct {
         self.* = undefined;
     }
 
-    /// Acquires a lease on `uri` for this scope's owner, typed as `T`.
+    /// Acquires a lease on `uri` for this scope's owner, typed as `T`. The lease is not adopted by any
+    /// entity until it is written through `setComponent`, `prepareSet` or a template instance.
     /// Errors: `UnknownAsset`, `AssetTypeMismatch`, loader errors, `error.OutOfMemory`.
     pub fn bind(self: *EntityAssetBindings, comptime T: type, uri: []const u8) !AssetLease(T) {
         return self.leases.acquire(self.service, self.owner, AssetRef(T).init(uri));
@@ -86,6 +112,7 @@ pub const EntityAssetBindings = struct {
     /// were already released or revoked are skipped without error.
     pub fn releaseEntity(self: *EntityAssetBindings, entity: engine.EntityHandle) usize {
         const removed = self.entries.fetchRemove(entity.toU64()) orelse return 0;
+        self.revision += 1;
         const released = releaseTokens(self.service, self.leases, removed.value);
         self.allocator.free(removed.value);
         return released;
@@ -96,6 +123,13 @@ pub const EntityAssetBindings = struct {
         return self.entries.count();
     }
 
+    /// Number of tokens this scope currently owns for `entity`, including stale ones not yet despawned.
+    /// Returns zero for entities the scope does not know.
+    pub fn leaseCount(self: *const EntityAssetBindings, entity: engine.EntityHandle) usize {
+        const tokens = self.entries.get(entity.toU64()) orelse return 0;
+        return tokens.len;
+    }
+
     /// Reserves room for one more entity entry. Must succeed before a template acquires leases,
     /// because `adopt` cannot fail.
     pub fn reserve(self: *EntityAssetBindings) !void {
@@ -103,10 +137,286 @@ pub const EntityAssetBindings = struct {
     }
 
     /// Takes ownership of `tokens` for `entity`. Requires a prior successful `reserve`. The slice
-    /// must have been allocated with `allocator`.
+    /// must be non-empty, must have been allocated with `allocator`, and `entity` must not be known yet.
     pub fn adopt(self: *EntityAssetBindings, entity: engine.EntityHandle, tokens: []LeaseToken) void {
-        std.debug.assert(!self.entries.contains(entity.toU64()));
+        std.debug.assert(tokens.len > 0 and !self.entries.contains(entity.toU64()));
         self.entries.putAssumeCapacity(entity.toU64(), tokens);
+        self.revision += 1;
+    }
+
+    /// Prepares `world.set(entity, T, value)` under the lease protocol. Validates every lease in `value` and
+    /// reserves storage; nothing changes until `commit`. The returned write must be committed or aborted.
+    /// Errors: `InvalidEntity`, World mutation guards (`MutationDuringActiveQuery`, ...), `InvalidLease`,
+    /// `LeaseReleased`, `LeaseRevoked`, `ReleasedAsset` for a lease that is not live, `LeaseAlreadyBound`,
+    /// `error.OutOfMemory`.
+    pub fn prepareSet(self: *EntityAssetBindings, entity: engine.EntityHandle, comptime T: type, value: T) !PreparedWrite(T) {
+        comptime requireStruct(T);
+        try self.world.checkMutable();
+        if (!self.world.isAlive(entity)) return error.InvalidEntity;
+
+        var fresh: [reference.leaseFieldCount(T)]LeaseToken = undefined;
+        const fresh_count = collectTokens(T, &value, &fresh);
+        for (fresh[0..fresh_count], 0..) |token, index| {
+            try self.leases.checkToken(self.service, token);
+            if (containsToken(fresh[0..index], token)) return error.LeaseAlreadyBound;
+        }
+
+        var previous: [reference.leaseFieldCount(T)]LeaseToken = undefined;
+        const previous_count = if (self.world.getConst(entity, T)) |old| collectTokens(T, old, &previous) else 0;
+        return self.planWrite(T, entity, value, previous[0..previous_count], fresh[0..fresh_count]);
+    }
+
+    /// Prepares the removal of component `T` from `entity` under the lease protocol. Commit releases the
+    /// leases this scope owned in that component. Errors: `InvalidEntity`, World mutation guards, `error.OutOfMemory`.
+    pub fn prepareRemove(self: *EntityAssetBindings, entity: engine.EntityHandle, comptime T: type) !PreparedWrite(T) {
+        comptime requireStruct(T);
+        try self.world.checkMutable();
+        if (!self.world.isAlive(entity)) return error.InvalidEntity;
+
+        var previous: [reference.leaseFieldCount(T)]LeaseToken = undefined;
+        const previous_count = if (self.world.getConst(entity, T)) |old| collectTokens(T, old, &previous) else 0;
+        return self.planWrite(T, entity, null, previous[0..previous_count], &.{});
+    }
+
+    /// Replaces component `T` of `entity` with `value`. Leases in `value` are adopted; leases the old
+    /// component owned and `value` does not keep are released exactly once. On any error nothing changes:
+    /// the old component and its leases remain, and leases in `value` stay owned by the caller.
+    /// Errors: those of `prepareSet`, `PreparedWrite.commit`, and `error.OutOfMemory`.
+    pub fn setComponent(self: *EntityAssetBindings, entity: engine.EntityHandle, comptime T: type, value: T) !void {
+        var write = try self.prepareSet(entity, T, value);
+        defer write.abort();
+        _ = try write.commit();
+    }
+
+    /// Removes component `T` from `entity` and releases the scope's leases that it held. Returns whether the
+    /// component was present. Errors: those of `prepareRemove`, `PreparedWrite.commit`.
+    pub fn removeComponent(self: *EntityAssetBindings, entity: engine.EntityHandle, comptime T: type) !bool {
+        var write = try self.prepareRemove(entity, T);
+        defer write.abort();
+        return write.commit();
+    }
+
+    /// Clones `plan.roots` (and descendants, as `World.cloneEntities` does) and gives every clone its own leases.
+    ///
+    /// `lease_types` is a tuple of component structs that hold `AssetLease` fields. Those components are cloned
+    /// with every lease field reset to `none`; each clone then retains each source lease once more, for the same
+    /// owner, so a clone holds an independent lease that its own despawn releases. Other components follow
+    /// `plan.components` exactly as in `World.cloneEntities`. A lease-holding component must not contain
+    /// `EntityHandle` fields, because those are copied without remapping.
+    ///
+    /// Errors: `InvalidLease`, `LeaseReleased`, `LeaseRevoked`, `ReleasedAsset` when a source lease is not live,
+    /// World clone errors (`UnclonableComponent`, `InvalidEntity`, ...), `error.OutOfMemory`,
+    /// `error.RefCountOverflow`. On error every clone is despawned, every lease it took is released, and no
+    /// entity or retention remains.
+    pub fn cloneEntities(self: *EntityAssetBindings, plan: engine.EntityClonePlan, comptime lease_types: anytype) !engine.CloneResult {
+        try self.world.checkMutable();
+        const rules = try self.allocator.alloc(engine.ComponentRule, plan.components.len + lease_types.len);
+        defer self.allocator.free(rules);
+        @memcpy(rules[0..plan.components.len], plan.components);
+        inline for (lease_types, 0..) |T, index| {
+            comptime requireStruct(T);
+            rules[plan.components.len + index] = engine.entity_clone.rule(T, resetLeasesClone(T));
+        }
+        var scoped = plan;
+        scoped.components = rules;
+
+        var result = try self.world.cloneEntities(self.allocator, scoped);
+        errdefer self.discardClones(&result);
+        try self.bindClones(&result, lease_types);
+        return result;
+    }
+
+    /// Computes the prepared state of a write that changes the component from `previous` to `fresh`
+    /// (`value` null for a removal). Allocates the next token list and the dropped list, and reserves the
+    /// entry capacity that `installTokens` needs. Errors: `LeaseAlreadyBound`, `error.OutOfMemory`.
+    fn planWrite(
+        self: *EntityAssetBindings,
+        comptime T: type,
+        entity: engine.EntityHandle,
+        value: ?T,
+        previous: []const LeaseToken,
+        fresh: []const LeaseToken,
+    ) !PreparedWrite(T) {
+        const held: []const LeaseToken = self.entries.get(entity.toU64()) orelse &.{};
+        // A fresh lease that the old component did not hold must not already be owned by this scope, whether by
+        // another component of this entity or by another entity. Two owners would release the same lease twice.
+        for (fresh) |token| {
+            if (!containsToken(previous, token) and self.ownsToken(token)) return error.LeaseAlreadyBound;
+        }
+
+        var dropped_count: usize = 0;
+        for (held) |token| {
+            if (dropsToken(previous, fresh, token)) dropped_count += 1;
+        }
+        var next_count: usize = held.len - dropped_count;
+        for (fresh) |token| {
+            if (!containsToken(previous, token)) next_count += 1;
+        }
+
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        const dropped = try self.allocator.alloc(LeaseToken, dropped_count);
+        errdefer self.allocator.free(dropped);
+        const next: ?[]LeaseToken = if (next_count == 0) null else try self.allocator.alloc(LeaseToken, next_count);
+        errdefer if (next) |tokens| self.allocator.free(tokens);
+
+        var dropped_index: usize = 0;
+        for (held) |token| {
+            if (dropsToken(previous, fresh, token)) {
+                dropped[dropped_index] = token;
+                dropped_index += 1;
+            }
+        }
+        if (next) |tokens| {
+            var index: usize = 0;
+            for (held) |token| {
+                if (!dropsToken(previous, fresh, token)) {
+                    tokens[index] = token;
+                    index += 1;
+                }
+            }
+            for (fresh) |token| {
+                if (!containsToken(previous, token)) {
+                    tokens[index] = token;
+                    index += 1;
+                }
+            }
+            std.debug.assert(index == tokens.len);
+        }
+
+        return .{
+            .scope = self,
+            .entity = entity,
+            .value = value,
+            .next = next,
+            .dropped = dropped,
+            .revision = self.revision,
+            .pending = true,
+        };
+    }
+
+    /// Whether any entity of this scope owns `token`. Linear in the number of owned tokens.
+    fn ownsToken(self: *const EntityAssetBindings, token: LeaseToken) bool {
+        var it = self.entries.valueIterator();
+        while (it.next()) |tokens| {
+            if (containsToken(tokens.*, token)) return true;
+        }
+        return false;
+    }
+
+    /// Installs `tokens` as the token list of `entity`; `null` removes the entry. Infallible because
+    /// `planWrite` reserved the map capacity, and the revision check rules out an interleaved change.
+    fn installTokens(self: *EntityAssetBindings, entity: engine.EntityHandle, tokens: ?[]LeaseToken) void {
+        const key = entity.toU64();
+        if (tokens) |fresh_tokens| {
+            if (self.entries.getPtr(key)) |slot| {
+                self.allocator.free(slot.*);
+                slot.* = fresh_tokens;
+            } else {
+                self.entries.putAssumeCapacity(key, fresh_tokens);
+            }
+        } else if (self.entries.fetchRemove(key)) |removed| {
+            self.allocator.free(removed.value);
+        }
+        self.revision += 1;
+    }
+
+    /// Validates the source leases of one clone, then records zero-filled slots for the clone. Each slot is
+    /// filled by `bindClones` as leases are retained. Zero tokens are skipped on release, so a partly filled
+    /// clone can still be discarded through the scope.
+    fn bindClones(self: *EntityAssetBindings, result: *const engine.CloneResult, comptime lease_types: anytype) !void {
+        var total: usize = 0;
+        var holders: usize = 0;
+        var pairs = result.remap.entries.iterator();
+        while (pairs.next()) |pair| {
+            const source = engine.EntityHandle.fromU64(pair.key_ptr.*);
+            try self.validateSourceLeases(source, lease_types);
+            const count = self.sourceLeaseCount(source, lease_types);
+            total += count;
+            if (count > 0) holders += 1;
+        }
+
+        try self.leases.reserve(total);
+        const holder_count = std.math.cast(u32, holders) orelse return error.OutOfMemory;
+        try self.entries.ensureUnusedCapacity(self.allocator, holder_count);
+        pairs = result.remap.entries.iterator();
+        while (pairs.next()) |pair| {
+            const source = engine.EntityHandle.fromU64(pair.key_ptr.*);
+            const clone = pair.value_ptr.*;
+            const count = self.sourceLeaseCount(source, lease_types);
+            if (count == 0) continue;
+            const slots = try self.allocator.alloc(LeaseToken, count);
+            @memset(slots, LeaseToken{});
+            self.entries.putAssumeCapacity(clone.toU64(), slots);
+        }
+        self.revision += 1;
+
+        pairs = result.remap.entries.iterator();
+        while (pairs.next()) |pair| {
+            const source = engine.EntityHandle.fromU64(pair.key_ptr.*);
+            const clone = pair.value_ptr.*;
+            const slots = self.entries.get(clone.toU64()) orelse continue;
+            var index: usize = 0;
+            inline for (lease_types) |T| {
+                if (self.world.getConst(source, T)) |source_value| {
+                    const copy = source_value.*;
+                    const target = self.world.get(clone, T).?;
+                    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, F| {
+                        if (comptime reference.isAssetLease(F)) {
+                            const lease: F = @field(copy, field_name);
+                            if (lease.isBound()) {
+                                const retained = try self.leases.cloneRetained(self.service, lease);
+                                @field(target.*, field_name) = retained;
+                                slots[index] = retained.token;
+                                index += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            std.debug.assert(index == slots.len);
+        }
+        self.revision += 1;
+    }
+
+    /// Checks that every bound lease of `source` in `lease_types` is live. Does not change anything.
+    fn validateSourceLeases(self: *const EntityAssetBindings, source: engine.EntityHandle, comptime lease_types: anytype) !void {
+        inline for (lease_types) |T| {
+            if (self.world.getConst(source, T)) |value| {
+                inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, F| {
+                    if (comptime reference.isAssetLease(F)) {
+                        const lease: F = @field(value.*, field_name);
+                        if (lease.isBound()) try self.leases.checkToken(self.service, lease.token);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Number of bound lease fields of `source` across `lease_types`.
+    fn sourceLeaseCount(self: *const EntityAssetBindings, source: engine.EntityHandle, comptime lease_types: anytype) usize {
+        var count: usize = 0;
+        inline for (lease_types) |T| {
+            if (self.world.getConst(source, T)) |value| {
+                inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, F| {
+                    if (comptime reference.isAssetLease(F)) {
+                        const lease: F = @field(value.*, field_name);
+                        if (lease.isBound()) count += 1;
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    /// Undoes a clone that did not commit: releases the leases recorded for each clone, despawns the clone
+    /// and frees the remap. Never fails.
+    fn discardClones(self: *EntityAssetBindings, result: *engine.CloneResult) void {
+        var clones = result.remap.entries.valueIterator();
+        while (clones.next()) |clone| {
+            _ = self.releaseEntity(clone.*);
+            _ = self.world.despawn(clone.*) catch false;
+        }
+        result.deinit(self.allocator);
     }
 
     fn onDespawn(user_data: ?*anyopaque, entity: engine.EntityHandle) void {
@@ -114,6 +424,58 @@ pub const EntityAssetBindings = struct {
         _ = self.releaseEntity(entity);
     }
 };
+
+/// A managed component write between `prepareSet`/`prepareRemove` and its commit. It holds scope-allocated
+/// storage until it is committed or aborted. Owner thread only; it must not outlive its scope.
+///
+/// Pattern: `var write = try scope.prepareSet(entity, T, value); defer write.abort(); _ = try write.commit();`
+pub fn PreparedWrite(comptime T: type) type {
+    return struct {
+        scope: *EntityAssetBindings,
+        entity: engine.EntityHandle,
+        /// New component value, or `null` for a removal.
+        value: ?T,
+        /// Tokens the entity owns after the commit, or `null` when it owns none. Allocated by the scope.
+        next: ?[]LeaseToken,
+        /// Scope-owned tokens that the commit releases. Allocated by the scope.
+        dropped: []LeaseToken,
+        /// Scope revision observed when the write was prepared.
+        revision: u64,
+        pending: bool,
+
+        const Self = @This();
+
+        /// Performs the World write, then installs the new token list and releases the dropped leases.
+        /// Returns `true` when the World changed: always for a set, and whether the component was present for a removal.
+        /// Errors: `BindingError.StalePreparedWrite`, and World errors such as `InvalidEntity` or
+        /// `MutationDuringActiveQuery`. On error the scope's bookkeeping is unchanged, the old lease is still
+        /// held, and the write stays pending, so the caller may retry or `abort`. A World error raised after
+        /// a partial write is the World's own guarantee, not the scope's.
+        pub fn commit(self: *Self) !bool {
+            if (!self.pending or self.scope.revision != self.revision) return error.StalePreparedWrite;
+            const scope = self.scope;
+            const changed = if (self.value) |value| blk: {
+                try scope.world.set(self.entity, T, value);
+                break :blk true;
+            } else try scope.world.remove(self.entity, T);
+
+            scope.installTokens(self.entity, self.next);
+            self.next = null;
+            _ = releaseTokens(scope.service, scope.leases, self.dropped);
+            scope.allocator.free(self.dropped);
+            self.pending = false;
+            return changed;
+        }
+
+        /// Discards a pending write and frees its storage. Idempotent, and a no-op after a successful commit.
+        pub fn abort(self: *Self) void {
+            if (!self.pending) return;
+            self.pending = false;
+            if (self.next) |tokens| self.scope.allocator.free(tokens);
+            self.scope.allocator.free(self.dropped);
+        }
+    };
+}
 
 /// Releases each token, skipping stale ones. Returns the number actually released.
 pub fn releaseTokens(service: *AssetService, leases: *LeaseTable, tokens: []const LeaseToken) usize {
@@ -123,4 +485,53 @@ pub fn releaseTokens(service: *AssetService, leases: *LeaseTable, tokens: []cons
         released += 1;
     }
     return released;
+}
+
+/// Whether `tokens` contains `token` (same table, serial and owner).
+fn containsToken(tokens: []const LeaseToken, token: LeaseToken) bool {
+    for (tokens) |entry| {
+        if (std.meta.eql(entry, token)) return true;
+    }
+    return false;
+}
+
+/// Whether a write that changes a component from `previous` to `fresh` drops `token`: the old value held
+/// it and the new value does not keep it.
+fn dropsToken(previous: []const LeaseToken, fresh: []const LeaseToken, token: LeaseToken) bool {
+    return containsToken(previous, token) and !containsToken(fresh, token);
+}
+
+/// Writes the bound lease tokens of `value` into `out` and returns how many were written. `out` must have
+/// room for `reference.leaseFieldCount(T)` tokens.
+fn collectTokens(comptime T: type, value: *const T, out: []LeaseToken) usize {
+    var count: usize = 0;
+    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, F| {
+        if (comptime reference.isAssetLease(F)) {
+            const lease: F = @field(value.*, field_name);
+            if (lease.isBound()) {
+                out[count] = lease.token;
+                count += 1;
+            }
+        }
+    }
+    return count;
+}
+
+/// Clone rule for a lease-holding component: copies the bytes and resets every lease field to `none`.
+/// The scope retains the clone's leases afterwards (see `EntityAssetBindings.cloneEntities`).
+fn resetLeasesClone(comptime T: type) engine.ComponentClone {
+    return .{ .custom = struct {
+        fn clone(ctx: *engine.entity_clone.CustomCloneContext) anyerror!void {
+            var value: T = undefined;
+            @memcpy(std.mem.asBytes(&value), ctx.source);
+            inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, F| {
+                if (comptime reference.isAssetLease(F)) @field(value, field_name) = F.none;
+            }
+            @memcpy(ctx.dest, std.mem.asBytes(&value));
+        }
+    }.clone };
+}
+
+fn requireStruct(comptime T: type) void {
+    if (@typeInfo(T) != .@"struct") @compileError("managed components must be structs, found " ++ @typeName(T));
 }

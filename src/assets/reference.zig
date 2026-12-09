@@ -134,6 +134,27 @@ pub fn AssetLease(comptime T: type) type {
     };
 }
 
+/// Returns `true` when `F` is an `AssetLease(U)` for some `U`. Used by component reflection in the
+/// binding, template and clone paths, so it accepts only the exact generated lease type.
+pub fn isAssetLease(comptime F: type) bool {
+    if (@typeInfo(F) != .@"struct") return false;
+    if (!@hasDecl(F, "Asset")) return false;
+    if (@TypeOf(F.Asset) != type) return false;
+    return F == AssetLease(F.Asset);
+}
+
+/// Number of `AssetLease` fields declared by component struct `T`. Zero for other types.
+pub fn leaseFieldCount(comptime T: type) usize {
+    comptime {
+        if (@typeInfo(T) != .@"struct") return 0;
+        var count: usize = 0;
+        for (@typeInfo(T).@"struct".field_types) |F| {
+            if (isAssetLease(F)) count += 1;
+        }
+        return count;
+    }
+}
+
 /// Retention ledger for asset leases. Each live lease holds exactly one `AssetService.retain`
 /// on its handle. Owners are plain `u64` ids chosen by the module or package that acquires.
 ///
@@ -185,6 +206,46 @@ pub const LeaseTable = struct {
         if (token.serial == 0 or token.table != self.id) return false;
         const entry = self.live.get(token.serial) orelse return false;
         return entry.owner == token.owner;
+    }
+
+    /// Validates `token` without changing anything. Returns normally when the lease is live and its
+    /// asset is still loaded. Errors match what `releaseToken` would report before it changes state:
+    /// `InvalidLease`, `LeaseReleased`, `LeaseRevoked`, `ReleasedAsset`.
+    pub fn checkToken(self: *const LeaseTable, service: *const AssetService, token: LeaseToken) ReferenceError!void {
+        if (token.serial == 0 or token.table != self.id) return error.InvalidLease;
+        const entry = self.live.get(token.serial) orelse return self.staleError(token);
+        if (entry.owner != token.owner) return error.InvalidLease;
+        if (service.getLoadState(entry.handle) == null) return error.ReleasedAsset;
+    }
+
+    /// Reserves room for `additional` more live leases, so that later `cloneRetained` calls cannot fail
+    /// on table storage. Errors: `error.OutOfMemory`.
+    pub fn reserve(self: *LeaseTable, additional: usize) !void {
+        const count = std.math.cast(u32, additional) orelse return error.OutOfMemory;
+        try self.live.ensureUnusedCapacity(self.allocator, count);
+    }
+
+    /// Issues a second, independent lease on the asset held by `lease`, for the same owner, and
+    /// retains the asset once more. Each lease must then be released exactly once. Returns a value of
+    /// the same type as `lease`. Errors: the `checkToken` errors, `error.OutOfMemory`,
+    /// `error.RefCountOverflow`, `error.InvalidAssetHandle`. Nothing is retained when an error is returned.
+    pub fn cloneRetained(self: *LeaseTable, service: *AssetService, lease: anytype) !@TypeOf(lease) {
+        comptime {
+            if (!isAssetLease(@TypeOf(lease))) {
+                @compileError("LeaseTable.cloneRetained expects an AssetLease(T), found " ++ @typeName(@TypeOf(lease)));
+            }
+        }
+        try self.checkToken(service, lease.token);
+        try self.live.ensureUnusedCapacity(self.allocator, 1);
+        try service.retain(lease.handle.raw);
+
+        const serial = self.next_serial;
+        self.next_serial += 1;
+        self.live.putAssumeCapacity(serial, .{ .owner = lease.token.owner, .handle = lease.handle.raw });
+        return .{
+            .token = .{ .table = self.id, .serial = serial, .owner = lease.token.owner },
+            .handle = lease.handle,
+        };
     }
 
     /// Resolves `ref` (loading it when needed), retains it on `service` for `owner`, and records

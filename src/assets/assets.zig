@@ -62,8 +62,14 @@ pub const ReferenceError = reference.ReferenceError;
 pub const AssetTemplate = template.AssetTemplate;
 /// Errors for template authoring and instancing; see `template.AssetTemplateError`.
 pub const AssetTemplateError = template.AssetTemplateError;
+/// Caller-supplied name-to-URI bindings used when instancing a template; see `template.BindingTable`.
+pub const BindingTable = template.BindingTable;
 /// Entity-scoped lease registry tied to a World; see `bindings.EntityAssetBindings`.
 pub const EntityAssetBindings = bindings.EntityAssetBindings;
+/// Managed component write between prepare and commit; see `bindings.PreparedWrite`.
+pub const PreparedWrite = bindings.PreparedWrite;
+/// Errors for managed component writes; see `bindings.BindingError`.
+pub const BindingError = bindings.BindingError;
 
 /// Owner ID used when registering asset services and default importers.
 pub const MODULE_OWNER_ID: u64 = 2006;

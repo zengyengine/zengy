@@ -253,16 +253,16 @@ test "teardown reports leaked leases and releases them" {
     try testing.expectEqual(@as(usize, 0), svc.liveCount());
 }
 
-test "template authoring rejects unknown, non-asset and duplicate bindings" {
+test "template declaration rejects unknown, non-asset, invalid and duplicate references" {
     var tpl = try assets.AssetTemplate(Prop).init(testing.allocator, "crate", .{ .hp = 7 });
     defer tpl.deinit();
 
-    try testing.expectError(error.UnknownTemplateField, tpl.bindField("nope", mesh_uri));
-    try testing.expectError(error.NotAnAssetField, tpl.bindField("hp", mesh_uri));
-    try testing.expectError(error.InvalidAssetUri, tpl.bindField("mesh", "project://"));
-    try tpl.bindField("mesh", mesh_uri);
-    try testing.expectError(error.DuplicateTemplateBinding, tpl.bindField("mesh", texture_uri));
-    try testing.expectEqual(@as(usize, 1), tpl.bindingCount());
+    try testing.expectError(error.UnknownTemplateField, tpl.declareRef("nope", .{}));
+    try testing.expectError(error.NotAnAssetField, tpl.declareRef("hp", .{}));
+    try testing.expectError(error.InvalidAssetUri, tpl.declareRef("mesh", .{ .uri = "project://" }));
+    try tpl.declareRef("mesh", .{ .uri = mesh_uri });
+    try testing.expectError(error.DuplicateTemplateRef, tpl.declareRef("mesh", .{ .required = false }));
+    try testing.expectEqual(@as(usize, 1), tpl.slotCount());
 }
 
 test "template instanced twice gives independent entities that share asset references" {
@@ -277,8 +277,8 @@ test "template instanced twice gives independent entities that share asset refer
 
     var tpl = try assets.AssetTemplate(Prop).init(testing.allocator, "crate", .{ .hp = 7 });
     defer tpl.deinit();
-    try tpl.bindField("mesh", mesh_uri);
-    try tpl.bindField("texture", texture_uri);
+    try tpl.declareRef("mesh", .{ .uri = mesh_uri });
+    try tpl.declareRef("texture", .{ .uri = texture_uri });
 
     var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
     defer world.deinit();
@@ -286,8 +286,8 @@ test "template instanced twice gives independent entities that share asset refer
     defer scope.deinit();
     try scope.attach();
 
-    const a = try tpl.instantiate(&scope);
-    const b = try tpl.instantiate(&scope);
+    const a = try tpl.instantiate(&scope, .empty);
+    const b = try tpl.instantiate(&scope, .empty);
     try testing.expect(a.toU64() != b.toU64());
 
     const pa = world.getConst(a, Prop).?;
@@ -334,7 +334,8 @@ test "instancing refuses missing bindings and rolls back partial acquisitions" {
 
     var tpl = try assets.AssetTemplate(Prop).init(testing.allocator, "crate", .{});
     defer tpl.deinit();
-    try tpl.bindField("mesh", mesh_uri);
+    try tpl.declareRef("mesh", .{ .uri = mesh_uri });
+    try tpl.declareRef("texture", .{});
 
     var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
     defer world.deinit();
@@ -342,15 +343,18 @@ test "instancing refuses missing bindings and rolls back partial acquisitions" {
     defer scope.deinit();
     try scope.attach();
 
-    try testing.expectError(error.MissingAssetBinding, tpl.instantiate(&scope));
+    // The required texture slot has no binding: refused before the mesh is acquired.
+    try testing.expectError(error.MissingAssetBinding, tpl.instantiate(&scope, .empty));
     try testing.expectEqual(@as(u32, 0), svc.refCount(mesh.raw));
+    try testing.expectEqual(@as(usize, 0), table.liveCount());
 
-    // The mesh binding is acquired first, then the texture binding fails. The mesh must be released again.
-    try tpl.bindField("texture", mesh_uri);
-    try testing.expectError(error.AssetTypeMismatch, tpl.instantiate(&scope));
+    // The mesh binding is acquired first, then the texture binding is a wrong type. The mesh must be released again.
+    const wrong_type = [_]assets.BindingTable.Entry{.{ .field = "texture", .uri = mesh_uri }};
+    try testing.expectError(error.AssetTypeMismatch, tpl.instantiate(&scope, .{ .entries = &wrong_type }));
     try testing.expectEqual(@as(u32, 0), svc.refCount(mesh.raw));
     try testing.expectEqual(@as(usize, 0), table.liveCount());
     try testing.expectEqual(@as(usize, 0), scope.boundEntityCount());
+    try testing.expectEqual(@as(usize, 0), world.entity_count);
 }
 
 test "despawn releases each instance lease exactly once and teardown leaves nothing behind" {
@@ -365,16 +369,16 @@ test "despawn releases each instance lease exactly once and teardown leaves noth
 
     var tpl = try assets.AssetTemplate(Prop).init(testing.allocator, "crate", .{});
     defer tpl.deinit();
-    try tpl.bindField("mesh", mesh_uri);
-    try tpl.bindField("texture", texture_uri);
+    try tpl.declareRef("mesh", .{ .uri = mesh_uri });
+    try tpl.declareRef("texture", .{ .uri = texture_uri });
 
     var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
     defer world.deinit();
     var scope = assets.EntityAssetBindings.init(testing.allocator, &world, &svc, &table, owner);
     try scope.attach();
 
-    const a = try tpl.instantiate(&scope);
-    const b = try tpl.instantiate(&scope);
+    const a = try tpl.instantiate(&scope, .empty);
+    const b = try tpl.instantiate(&scope, .empty);
     try testing.expect(try world.despawn(a));
     try testing.expectEqual(@as(u32, 1), svc.refCount(mesh.raw));
     try testing.expectEqual(@as(usize, 0), scope.releaseEntity(a));
@@ -402,14 +406,14 @@ test "scope teardown releases leases of live entities without despawning them" {
 
     var tpl = try assets.AssetTemplate(Prop).init(testing.allocator, "crate", .{});
     defer tpl.deinit();
-    try tpl.bindField("mesh", mesh_uri);
-    try tpl.bindField("texture", texture_uri);
+    try tpl.declareRef("mesh", .{ .uri = mesh_uri });
+    try tpl.declareRef("texture", .{ .uri = texture_uri });
 
     var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
     defer world.deinit();
     var scope = assets.EntityAssetBindings.init(testing.allocator, &world, &svc, &table, owner);
     try scope.attach();
-    const a = try tpl.instantiate(&scope);
+    const a = try tpl.instantiate(&scope, .empty);
 
     scope.deinit();
     try testing.expect(world.isAlive(a));
@@ -435,15 +439,15 @@ test "owner revocation followed by despawn does not release twice" {
 
     var tpl = try assets.AssetTemplate(Prop).init(testing.allocator, "crate", .{});
     defer tpl.deinit();
-    try tpl.bindField("mesh", mesh_uri);
-    try tpl.bindField("texture", texture_uri);
+    try tpl.declareRef("mesh", .{ .uri = mesh_uri });
+    try tpl.declareRef("texture", .{ .uri = texture_uri });
 
     var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
     defer world.deinit();
     var scope = assets.EntityAssetBindings.init(testing.allocator, &world, &svc, &table, owner);
     defer scope.deinit();
     try scope.attach();
-    const a = try tpl.instantiate(&scope);
+    const a = try tpl.instantiate(&scope, .empty);
 
     try testing.expectEqual(@as(usize, 2), try table.revokeOwner(&svc, owner, true));
     try testing.expect(world.getConst(a, Prop).?.mesh.get(&svc) == null);
