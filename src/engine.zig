@@ -24,6 +24,10 @@ pub const access = @import("core/access.zig");
 pub const scheduler = @import("core/scheduler.zig");
 /// Typed system parameters (`Res`, `ResMut`, `Query`, `Commands`) for `App.addTypedSystem`.
 pub const system_params = @import("core/system_params.zig");
+/// Read-only schedule graph inspection; see `App.scheduleSnapshot`.
+pub const schedule_inspect = @import("core/schedule_inspect.zig");
+/// Copied schedule graph and counters of one stage, returned by `App.scheduleSnapshot`.
+pub const ScheduleSnapshot = schedule_inspect.ScheduleSnapshot;
 pub const commands = @import("core/commands.zig");
 pub const events = @import("core/events.zig");
 pub const observers = @import("core/observers.zig");

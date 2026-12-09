@@ -17,6 +17,7 @@ const std = @import("std");
 const world_mod = @import("world.zig");
 const scheduler_mod = @import("scheduler.zig");
 const system_params_mod = @import("system_params.zig");
+const schedule_inspect_mod = @import("schedule_inspect.zig");
 const relationships_mod = @import("relationships.zig");
 const messages_mod = @import("messages.zig");
 const commands_mod = @import("commands.zig");
@@ -656,6 +657,18 @@ pub const App = struct {
     /// signature; `options` supplies only scheduling metadata. Owned like `addSystem`.
     pub fn addTypedSystem(self: *App, options: system_params_mod.Options, comptime func: anytype) !void {
         try self.addSystem(system_params_mod.descriptor(func, options));
+    }
+
+    /// Copies the schedule of `stage` (serial order, parallel batches, declared access, ordering edges,
+    /// owner ids and counters) into a snapshot owned by the caller; free it with its `deinit`. Read-only:
+    /// it does not build or change the scheduler, and it fails with the scheduler's graph errors when
+    /// the stage's constraints are invalid. See `core/schedule_inspect.zig`.
+    pub fn scheduleSnapshot(
+        self: *const App,
+        allocator: std.mem.Allocator,
+        stage: scheduler_mod.Stage,
+    ) !schedule_inspect_mod.ScheduleSnapshot {
+        return schedule_inspect_mod.capture(allocator, &self.scheduler, stage);
     }
 
     /// Registers relationship type `T` (`pub const relationship = .{ ... }`) with this App's relationship

@@ -31,6 +31,10 @@
 //!
 //! Within one signature, a write that overlaps another parameter's read or write is a compile
 //! error (for example `ResMut(T)` next to `Res(T)`). Conflicts inside one `Query` spec are allowed.
+//!
+//! A parameter that cannot be fetched fails the run with `error.MissingSystemResource` or
+//! `error.MissingLocalState`. Debug builds also log one line naming the system and the parameter
+//! type; release builds log nothing and keep no extra state.
 
 const std = @import("std");
 const world_mod = @import("world.zig");
@@ -347,10 +351,8 @@ pub fn Group(comptime Members: type) type {
                 const slot = &@field(out.members, names[i]);
                 if (comptime M == *SystemContext) {
                     slot.* = ctx;
-                } else if (comptime isLocalParam(M)) {
-                    slot.* = try Held(M).fetchAt(ctx, offset + block.offsets[i]);
                 } else {
-                    slot.* = try Held(M).fetch(ctx);
+                    slot.* = try fetchParam(ctx, M, offset + block.offsets[i]);
                 }
                 acquired += 1;
             }
@@ -539,6 +541,36 @@ fn localBlockSize(comptime params: []const type) ?usize {
     return if (block.present) block.size else null;
 }
 
+/// Logger for typed-parameter diagnostics. Only Debug builds emit lines (see `reportUnfetched`).
+const log = std.log.scoped(.system_params);
+
+/// Fetches parameter `P` for one run, binding its local state at `offset` in the system's block. A
+/// leaf parameter that cannot be fetched is reported in Debug builds. A group is not reported: its
+/// members report their own failures, so the group only passes the error on.
+fn fetchParam(ctx: *SystemContext, comptime P: type, offset: usize) anyerror!Held(P) {
+    const H = Held(P);
+    const fetched = if (comptime isLocalParam(P)) H.fetchAt(ctx, offset) else H.fetch(ctx);
+    return fetched catch |err| {
+        if (comptime !@hasDecl(H, "group_members")) reportUnfetched(ctx, P, err);
+        return err;
+    };
+}
+
+/// Debug-only diagnostic: one log line naming the system and the parameter type that could not be
+/// fetched. Only the two parameter failures are reported; other errors pass through silently. Release
+/// builds compile this to nothing.
+fn reportUnfetched(ctx: *const SystemContext, comptime P: type, err: anyerror) void {
+    if (comptime scheduler_mod.DebugSystemName != void) {
+        if (err == error.MissingSystemResource or err == error.MissingLocalState) {
+            log.debug("typed system '{s}': parameter {s} cannot be fetched ({s})", .{
+                ctx.debug_system_name,
+                @typeName(P),
+                @errorName(err),
+            });
+        }
+    }
+}
+
 fn releaseHeld(comptime H: type, slot: *H) void {
     switch (@typeInfo(H)) {
         .@"struct" => if (@hasDecl(H, "release")) H.release(slot),
@@ -571,10 +603,8 @@ fn Adapter(comptime func: anytype) type {
                 const P = info.param_types[i].?;
                 if (comptime P == *SystemContext) {
                     stored[i] = ctx;
-                } else if (comptime isLocalParam(P)) {
-                    stored[i] = try Held(P).fetchAt(ctx, local_offsets[i]);
                 } else {
-                    stored[i] = try Held(P).fetch(ctx);
+                    stored[i] = try fetchParam(ctx, P, local_offsets[i]);
                 }
                 acquired[i] = true;
             }
