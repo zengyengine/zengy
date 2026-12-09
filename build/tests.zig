@@ -354,6 +354,22 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "graphics", .mod = graphics_mod },
         .{ .name = "ui_core", .mod = ui_core_mod },
     }, null);
+    const composition_bridge_mod = b.createModule(.{
+        .root_source_file = b.path("src/ui/composition_bridge.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    composition_bridge_mod.addImport("engine", engine_mod);
+    composition_bridge_mod.addImport("graphics", graphics_mod);
+    composition_bridge_mod.addImport("scene", scene_mod);
+    composition_bridge_mod.addImport("ui_core", ui_core_mod);
+    addModuleTest(b, ui_tests_step, "src/ui/tests/composition_bridge_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
+        .{ .name = "scene", .mod = scene_mod },
+        .{ .name = "ui_core", .mod = ui_core_mod },
+        .{ .name = "composition_bridge", .mod = composition_bridge_mod },
+    }, null);
 
     if (integrations) |ext| {
         addModuleTest(b, ui_tests_step, ext.markup_dep.path("tests/ui_frontends_tests.zig"), target, optimize, false, &.{
