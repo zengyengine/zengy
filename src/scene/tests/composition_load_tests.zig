@@ -872,3 +872,187 @@ test "a managed asset change that fails at any allocation leaves the old lease b
     }
     try testing.expect(succeeded);
 }
+
+/// Writes `definition` as ZSN, parses the text back, and checks that both have the same fingerprint. The writer
+/// fails with `UnsupportedFeature` when a dependency is not named by a value, so this also checks that.
+fn expectTextRoundTrip(definition_under_test: *const Definition) !void {
+    const text = try composition.zsn_writer.writeAlloc(testing.allocator, &model_catalog, definition_under_test, .{});
+    defer testing.allocator.free(text);
+    var parsed = try composition.zsn.parse(testing.allocator, text, &model_catalog, .{}, null);
+    defer parsed.deinit();
+    const written_print = try definition_under_test.fingerprint(testing.allocator);
+    const parsed_print = try parsed.fingerprint(testing.allocator);
+    try testing.expectEqualSlices(u8, &written_print, &parsed_print);
+}
+
+test "a patch that changes a managed asset URI recomputes the dependency list, and the ZSN writer round-trips the result" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    _ = try loadMesh(&env.svc, mesh_uri);
+    _ = try loadMeshAt(&env.svc, other_uri);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+    var definition = try buildModel(testing.allocator, mesh_uri);
+    defer definition.deinit();
+    var instance = try composition.load(testing.allocator, ctx, &definition);
+    defer instance.deinit();
+    try expectTextRoundTrip(&instance.definition);
+
+    var applied = try instance.apply(ctx, .{}, &.{
+        .{ .set = .{ .node = "body", .component = model_ref, .path = "mesh", .value = .{ .string = @constCast(other_uri) } } },
+    });
+    defer applied.deinit();
+    // The old URI has no use left, so it is gone; the new one is the only dependency.
+    try testing.expectEqual(@as(usize, 1), instance.definition.asset_dependencies.len);
+    try testing.expectEqualStrings(other_uri, instance.definition.asset_dependencies[0].uri);
+    try expectTextRoundTrip(&instance.definition);
+    try instance.despawn(&env.world);
+}
+
+test "a patch that removes the last use of an asset URI removes its dependency and releases its lease once" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    const mesh_before = env.svc.refCount(mesh.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+    var definition = try buildModel(testing.allocator, mesh_uri);
+    defer definition.deinit();
+    var instance = try composition.load(testing.allocator, ctx, &definition);
+    defer instance.deinit();
+    try testing.expectEqual(mesh_before + 1, env.svc.refCount(mesh.raw));
+
+    // An empty URI is a `none` lease: the only use of mesh_uri goes away.
+    var cleared = try instance.apply(ctx, .{}, &.{
+        .{ .set = .{ .node = "body", .component = model_ref, .path = "mesh", .value = .{ .string = @constCast("") } } },
+    });
+    defer cleared.deinit();
+    try testing.expectEqual(@as(usize, 0), instance.definition.asset_dependencies.len);
+    try testing.expectEqual(mesh_before, env.svc.refCount(mesh.raw));
+    try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+    try expectTextRoundTrip(&instance.definition);
+    try instance.despawn(&env.world);
+}
+
+test "a patch that adds a new asset URI adds its dependency and acquires one lease, keeping the existing lease" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    const other = try loadMeshAt(&env.svc, other_uri);
+    const mesh_before = env.svc.refCount(mesh.raw);
+    const other_before = env.svc.refCount(other.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+    var definition = try buildModel(testing.allocator, mesh_uri);
+    defer definition.deinit();
+    var instance = try composition.load(testing.allocator, ctx, &definition);
+    defer instance.deinit();
+
+    var fields = [_]engine.ReflectValue.ObjectField{
+        .{ .name = @constCast("mesh"), .value = .{ .string = @constCast(other_uri) } },
+        .{ .name = @constCast("tag"), .value = .{ .unsigned = 2 } },
+    };
+    const components = [_]composition.Component{.{ .type_ref = model_ref, .value = .{ .object = &fields } }};
+    var applied = try instance.apply(ctx, .{}, &.{
+        .{ .add_child = .{ .parent = "body", .id = "extra", .components = &components } },
+    });
+    defer applied.deinit();
+    const extra = instance.find("extra").?;
+
+    try testing.expectEqual(@as(usize, 2), instance.definition.asset_dependencies.len);
+    try testing.expectEqualStrings(mesh_uri, instance.definition.asset_dependencies[0].uri);
+    try testing.expectEqualStrings(other_uri, instance.definition.asset_dependencies[1].uri);
+    try testing.expectEqual(@as(usize, 1), env.scope.leaseCount(extra));
+    try testing.expectEqual(other_before + 1, env.svc.refCount(other.raw));
+    try testing.expectEqual(mesh_before + 1, env.svc.refCount(mesh.raw));
+    try testing.expectEqual(@as(usize, 2), env.table.liveCount());
+    try expectTextRoundTrip(&instance.definition);
+
+    try instance.despawn(&env.world);
+    try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+}
+
+test "a batch that would leave a declared asset dependency unnamed is rejected before any change" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    const other = try loadMeshAt(&env.svc, other_uri);
+    const mesh_before = env.svc.refCount(mesh.raw);
+    const other_before = env.svc.refCount(other.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+    // The scene declares `declared_uri`, but no value names it, so it cannot be written as ZSN.
+    const declared_uri = "project://models/declared.bin";
+    var builder = try composition.Builder.init(testing.allocator, "Model");
+    defer builder.deinit();
+    const body_ref = try builder.entity("body", null);
+    try builder.component(body_ref, Model{ .mesh = .{ .uri = try assets.FixedUri.normalized(mesh_uri) }, .tag = 4 });
+    try builder.assetDependency(mesh_uri);
+    try builder.assetDependency(declared_uri);
+    var definition = try builder.finish();
+    defer definition.deinit();
+    var instance = try composition.load(testing.allocator, ctx, &definition);
+    defer instance.deinit();
+    const body = instance.find("body").?;
+
+    // Changing the managed URI would acquire `other_uri` first, so this checks that nothing is acquired either.
+    try testing.expectError(error.UnnamedAssetDependency, instance.apply(ctx, .{}, &.{
+        .{ .set = .{ .node = "body", .component = model_ref, .path = "mesh", .value = .{ .string = @constCast(other_uri) } } },
+    }));
+    try testing.expectError(error.UnnamedAssetDependency, instance.apply(ctx, .{}, &.{
+        .{ .set = .{ .node = "body", .component = model_ref, .path = "tag", .value = .{ .unsigned = 9 } } },
+    }));
+    try testing.expectEqual(@as(u64, 0), instance.revision);
+    try testing.expectEqualStrings(mesh_uri, env.world.getConst(body, Model).?.mesh.assetUri());
+    try testing.expectEqual(@as(u32, 4), env.world.getConst(body, Model).?.tag);
+    try testing.expectEqual(@as(usize, 2), instance.definition.asset_dependencies.len);
+    try testing.expectEqual(mesh_before + 1, env.svc.refCount(mesh.raw));
+    try testing.expectEqual(other_before, env.svc.refCount(other.raw));
+    try testing.expectEqual(@as(usize, 1), env.table.liveCount());
+
+    try instance.despawn(&env.world);
+    try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+}
+
+test "undo of a patch that changed an asset URI restores its dependency list and its leases" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    const other = try loadMeshAt(&env.svc, other_uri);
+    const mesh_before = env.svc.refCount(mesh.raw);
+    const other_before = env.svc.refCount(other.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+    var definition = try buildModel(testing.allocator, mesh_uri);
+    defer definition.deinit();
+    var instance = try composition.load(testing.allocator, ctx, &definition);
+    defer instance.deinit();
+    const body = instance.find("body").?;
+
+    var applied = try instance.apply(ctx, .{}, &.{
+        .{ .set = .{ .node = "body", .component = model_ref, .path = "mesh", .value = .{ .string = @constCast(other_uri) } } },
+    });
+    defer applied.deinit();
+    try testing.expectEqual(@as(usize, 1), instance.definition.asset_dependencies.len);
+    try testing.expectEqualStrings(other_uri, instance.definition.asset_dependencies[0].uri);
+    try testing.expectEqual(other_before + 1, env.svc.refCount(other.raw));
+
+    var undone = try instance.apply(ctx, .{ .expected_revision = 1 }, applied.patches);
+    defer undone.deinit();
+    try testing.expectEqual(@as(u64, 2), instance.revision);
+    try testing.expectEqual(@as(usize, 1), instance.definition.asset_dependencies.len);
+    try testing.expectEqualStrings(mesh_uri, instance.definition.asset_dependencies[0].uri);
+    try testing.expectEqual(mesh_before + 1, env.svc.refCount(mesh.raw));
+    try testing.expectEqual(other_before, env.svc.refCount(other.raw));
+    try testing.expectEqual(@as(usize, 1), env.table.liveCount());
+    try testing.expectEqual(@as(usize, 1), env.scope.leaseCount(body));
+    try expectTextRoundTrip(&instance.definition);
+
+    try instance.despawn(&env.world);
+    try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+}

@@ -9,8 +9,13 @@
 //! Every component value of a result is canonical, as `zsn.parse` makes it. Each value is normalized through
 //! the catalog after the batch, so `reset` leaves the declared default in place, a `set` of `ReflectValue.null`
 //! on an optional field stores the optional's empty form, and explicit values are kept as written. Component
-//! values therefore match the same scene parsed from its canonical ZSN text. Asset dependencies are not
-//! recomputed: a patch that changes an asset URI or removes its last use keeps the dependency list as it was.
+//! values therefore match the same scene parsed from its canonical ZSN text.
+//!
+//! Asset dependencies follow the values of a batch that has patches. The result lists exactly the normalized URIs
+//! that its `AssetLease` fields name, sorted by URI, plus each declared dependency that a value still names by its
+//! exact URI. A dependency whose last use the batch removes is dropped. A declared dependency that no value names
+//! before or after the batch makes the batch fail with `UnnamedAssetDependency`. The check runs before any World
+//! change, so a batch that would produce an unwritable dependency list changes nothing.
 //!
 //! Undo: each operation records its inverse from the state it sees before it runs. The batch undo
 //! applies those inverses in reverse operation order. Within one operation, nodes come back before
@@ -18,6 +23,7 @@
 
 const std = @import("std");
 const engine = @import("engine");
+const assets = @import("assets");
 const definition = @import("definition.zig");
 const binding = @import("binding.zig");
 const validate = @import("validate.zig");
@@ -137,10 +143,11 @@ pub const Applied = struct {
 };
 
 /// Returns a new canonical definition: `base` with `options.patches` applied, and every component value
-/// normalized through `options.catalog`. `base` is unchanged. The caller owns the result and releases it with
+/// normalized through `options.catalog`. Its asset dependencies are recomputed from the result (see the module
+/// doc), unless `patches` is empty. `base` is unchanged. The caller owns the result and releases it with
 /// `deinit`. Errors: every error listed on `Patch`, `UnknownComponentType`, `InvalidComponentValue` for a value
-/// the schema rejects (such as an overlong asset URI), every structural error in `definition.Error` for the
-/// result, and `OutOfMemory`.
+/// the schema rejects (such as an overlong asset URI), `UnnamedAssetDependency`, every structural error in
+/// `definition.Error` for the result, and `OutOfMemory`.
 pub fn variant(allocator: std.mem.Allocator, base: *const Definition, options: VariantOptions) Error!Definition {
     var applied = try applyBatch(allocator, base, options.catalog, options.patches, false);
     applied.undo.deinit();
@@ -183,6 +190,103 @@ fn normalizeError(err: anyerror) Error {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidComponentValue;
 }
 
+/// Returns the asset dependencies of `draft` after a batch, which must already be normalized. They are the URIs
+/// that its lease fields name, plus each dependency of `base` that some value still names by its exact URI. A
+/// dependency that only `base` named is dropped, because the batch removed its last use. A dependency that no
+/// value named, before or after, is an error, so the batch fails before the World changes. The result is sorted
+/// by URI, without repeats, as `Definition.fingerprint` orders it. Allocates only in `alloc`. Errors:
+/// `UnknownComponentType`, `InvalidComponentValue`, `UnnamedAssetDependency`, `OutOfMemory`.
+fn recomputeDependencies(alloc: std.mem.Allocator, catalog: *const binding.Catalog, base: Structure, draft: *const Draft) Error![]AssetReference {
+    var uris: std.ArrayList([]const u8) = .empty;
+    for (draft.nodes.items) |node| {
+        for (node.components.items) |*component| try appendLeasedUris(alloc, catalog, component, &uris);
+    }
+    for (base.asset_dependencies) |dependency| {
+        if (contains(uris.items, dependency.uri)) continue;
+        if (draftNames(draft, dependency.uri)) {
+            try uris.append(alloc, try alloc.dupe(u8, dependency.uri));
+        } else if (!baseNames(base.nodes, dependency.uri)) {
+            return error.UnnamedAssetDependency;
+        }
+    }
+
+    std.mem.sort([]const u8, uris.items, {}, uriLessThan);
+    var unique: usize = 0;
+    for (uris.items) |uri| {
+        if (unique > 0 and std.mem.eql(u8, uri, uris.items[unique - 1])) continue;
+        uris.items[unique] = uri;
+        unique += 1;
+    }
+    const references = try alloc.alloc(AssetReference, unique);
+    for (references, uris.items[0..unique]) |*slot, uri| slot.* = AssetReference.init(uri);
+    return references;
+}
+
+/// Appends a copy of each asset lease URI that `component` holds to `out`. The value is normalized, so `decode`
+/// accepts it. Errors: `UnknownComponentType`, `InvalidComponentValue`, `OutOfMemory`.
+fn appendLeasedUris(alloc: std.mem.Allocator, catalog: *const binding.Catalog, component: *const Component, out: *std.ArrayList([]const u8)) Error!void {
+    const bound = catalog.component(component.type_ref) orelse return error.UnknownComponentType;
+    const ops = bound.managed orelse return;
+    const bytes = try alloc.alloc(u8, bound.size);
+    bound.decode(&component.value, bytes) catch return error.InvalidComponentValue;
+    const leases = try alloc.alloc(assets.FixedUri, ops.lease_count);
+    const count = ops.uris(bytes, leases);
+    for (leases[0..count]) |lease| try out.append(alloc, try alloc.dupe(u8, lease.text()));
+}
+
+fn uriLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+/// Returns whether some string of any component of `draft` equals `uri`.
+fn draftNames(draft: *const Draft, uri: []const u8) bool {
+    for (draft.nodes.items) |node| {
+        if (componentsName(node.components.items, uri)) return true;
+    }
+    return false;
+}
+
+/// Returns whether some string of any component of `nodes` equals `uri`.
+fn baseNames(nodes: []const Node, uri: []const u8) bool {
+    for (nodes) |node| {
+        if (componentsName(node.components, uri)) return true;
+    }
+    return false;
+}
+
+fn componentsName(components: []const Component, uri: []const u8) bool {
+    for (components) |*component| {
+        if (valueNames(&component.value, uri)) return true;
+    }
+    return false;
+}
+
+/// Returns whether a string inside `value` equals `uri`. This is the test the ZSN writer applies when it looks
+/// for the use of a dependency, so a dependency that passes here is written and read back.
+fn valueNames(value: *const ReflectValue, uri: []const u8) bool {
+    switch (value.*) {
+        .string => |text| return std.mem.eql(u8, text, uri),
+        .array => |items| {
+            for (items) |*item| {
+                if (valueNames(item, uri)) return true;
+            }
+        },
+        .object => |fields| {
+            for (fields) |*field| {
+                if (valueNames(&field.value, uri)) return true;
+            }
+        },
+        .optional => |maybe| {
+            if (maybe) |inner| return valueNames(inner, uri);
+        },
+        .tagged => |tagged| {
+            if (tagged.value) |inner| return valueNames(inner, uri);
+        },
+        else => {},
+    }
+    return false;
+}
+
 fn applyBatch(allocator: std.mem.Allocator, base: *const Definition, catalog: *const binding.Catalog, patches: []const Patch, want_undo: bool) Error!Applied {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
@@ -220,6 +324,9 @@ fn applyBatch(allocator: std.mem.Allocator, base: *const Definition, catalog: *c
 
     // Canonical values: a reset field takes its default, and a patched null takes the optional's empty form.
     try normalizeDraft(alloc, &draft, catalog);
+    // The dependencies follow the normalized values, so `finish` checks the recomputed list before anything is applied.
+    // A batch without patches changes no value and keeps the list it started from.
+    if (patches.len > 0) draft.asset_dependencies = try recomputeDependencies(alloc, catalog, base.structure(), &draft);
     const next = try draft.finish(alloc, &arena);
     return .{
         .definition = next,

@@ -157,6 +157,10 @@ pub const Error = error{
     InvalidTemplateSlot,
     /// A patch removes a relation edge that does not exist.
     RelationNotFound,
+    /// A patch batch would leave a declared asset dependency that no component value names, neither before nor
+    /// after the batch. Such a dependency cannot be written to ZSN, and the batch cannot repair it, so the batch
+    /// is rejected before anything changes. Dependencies that a batch stops using are removed instead.
+    UnnamedAssetDependency,
     /// `ApplyOptions.expected_revision` names a revision the instance no longer has.
     StaleRevision,
     /// The instance was despawned and accepts no more patches.
@@ -183,7 +187,9 @@ pub const Definition = struct {
     name: []const u8,
     nodes: []const Node = &.{},
     relations: []const Relation = &.{},
-    /// Assets the scene needs, checked for URI syntax.
+    /// Assets the scene needs, checked for URI syntax. Each URI is named by a component value, and every
+    /// patch batch that changes values recomputes this list (see `patch.variant`). The slice and its strings
+    /// belong to `arena`.
     asset_dependencies: []const AssetReference = &.{},
     /// Templates instanced by nodes of the scene. Every `Node.template` URI must appear here.
     template_refs: []const AssetReference = &.{},

@@ -43,6 +43,10 @@ pub const ManagedOps = struct {
     /// Removes the component from `entity` through `scope`, releasing its leases. Returns whether it was present.
     /// Errors: those of `EntityAssetBindings.removeComponent`.
     remove: *const fn (scope: *assets.EntityAssetBindings, entity: engine.EntityHandle) anyerror!bool,
+    /// Copies the normalized URI of every non-empty `AssetLease` field of `bytes` (a value `ComponentBinding.decode`
+    /// wrote) into the start of `out`, in declaration order, and returns their count. `out` needs `lease_count`
+    /// entries. The copies do not borrow `bytes`. Pure: it touches no World, lease or asset state and cannot fail.
+    uris: *const fn (bytes: []const u8, out: []assets.FixedUri) usize,
 };
 
 /// Binding of one native component type `T`. Build it with `componentBinding`.
@@ -153,6 +157,24 @@ fn managedOpsOf(comptime T: type) ?ManagedOps {
                 return scope.removeComponent(entity, T);
             }
         }.remove,
+        .uris = struct {
+            fn uris(bytes: []const u8, out: []assets.FixedUri) usize {
+                std.debug.assert(bytes.len == @sizeOf(T));
+                var value: T = undefined;
+                @memcpy(std.mem.asBytes(&value), bytes);
+                var count: usize = 0;
+                inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, F| {
+                    if (comptime assets.reference.isAssetLease(F)) {
+                        const lease: *const F = &@field(value, field_name);
+                        if (lease.uri.len != 0) {
+                            out[count] = lease.uri;
+                            count += 1;
+                        }
+                    }
+                }
+                return count;
+            }
+        }.uris,
     };
 }
 
