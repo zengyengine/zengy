@@ -213,6 +213,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "animation", .mod = animation_mod },
         .{ .name = "assets", .mod = assets_mod },
     }, null);
+    addModuleTest(b, animation_tests_step, "src/animation/tests/animation_graph_format_tests.zig", target, optimize, false, &.{
+        .{ .name = "animation", .mod = animation_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
     if (integrations) |ext| {
         addModuleTest(b, animation_tests_step, ext.character_dep.path("tests/character_tests.zig"), target, optimize, false, &.{
             .{ .name = "engine", .mod = engine_mod },
