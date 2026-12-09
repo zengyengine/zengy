@@ -244,6 +244,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, core_tests_step, "src/core/tests/schedule_inspect_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
+    addModuleTest(b, core_tests_step, "src/core/schedule/registry.zig", target, optimize, false, &.{}, null);
+    addModuleTest(b, core_tests_step, "src/core/schedule/plan.zig", target, optimize, false, &.{}, null);
+    addModuleTest(b, core_tests_step, "src/core/tests/schedule_registry_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
+    addModuleTest(b, core_tests_step, "src/core/tests/sub_app_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
     addModuleTest(b, core_tests_step, "src/core/tests/system_params_diagnostics_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);

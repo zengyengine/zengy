@@ -28,6 +28,38 @@ pub const system_params = @import("core/system_params.zig");
 pub const schedule_inspect = @import("core/schedule_inspect.zig");
 /// Copied schedule graph and counters of one stage, returned by `App.scheduleSnapshot`.
 pub const ScheduleSnapshot = schedule_inspect.ScheduleSnapshot;
+/// Custom schedule identity and registry: ids, descriptors and ordering edges (A04).
+pub const schedule_registry = @import("core/schedule/registry.zig");
+/// Compiled frame plan of automatic schedules (A04).
+pub const schedule_plan = @import("core/schedule/plan.zig");
+/// Stable in-process schedule identifier. Stage values map to reserved ids; see `App.registerSchedule`.
+pub const ScheduleId = schedule_registry.ScheduleId;
+/// Registration request for a custom schedule passed to `App.registerSchedule`.
+pub const ScheduleDescriptor = schedule_registry.ScheduleDescriptor;
+/// `manual` (runs through `App.runSchedule`) or `automatic` (placed in the frame plan).
+pub const ScheduleExecution = schedule_registry.ScheduleExecution;
+/// `frame` (once per frame) or `fixed` (once per fixed tick) timing of an automatic schedule.
+pub const ScheduleDomain = schedule_registry.ScheduleDomain;
+/// Compiled order of the frame pipeline; see `Scheduler.framePlan`.
+pub const SchedulePlan = schedule_plan.SchedulePlan;
+/// Options of `App.runSchedule`, mainly the delta time of a manual run.
+pub const ScheduleRunOptions = app.ScheduleRunOptions;
+/// Counts returned by owner-scoped schedule removal (`Scheduler.removeSchedulesByOwner`).
+pub const ScheduleOwnerRemoval = scheduler.OwnerRemoval;
+/// Minimal isolated child containers owned by an `App` (A04.3). See `App.createSubApp`.
+pub const sub_app = @import("core/sub_app.zig");
+/// Stable handle of a child `SubApp`; stale after `App.removeSubApp`.
+pub const SubAppId = sub_app.SubAppId;
+/// Configuration passed to `App.createSubApp`.
+pub const SubAppOptions = sub_app.SubAppOptions;
+/// Execution policy of a child `SubApp`; `manual` is the only one in 0.4.
+pub const SubAppRunMode = sub_app.SubAppRunMode;
+/// Read-only parent view handed to a `SubAppExtractor`.
+pub const SubAppParentView = sub_app.ParentView;
+/// Copies parent data into a child through staged commands; see `App.setSubAppExtractor`.
+pub const SubAppExtractor = sub_app.Extractor;
+/// One isolated child container with its own world, resources and scheduler.
+pub const SubApp = sub_app.SubApp;
 pub const commands = @import("core/commands.zig");
 pub const events = @import("core/events.zig");
 pub const observers = @import("core/observers.zig");
