@@ -42,6 +42,29 @@ pub const AssetCodec = processor.AssetCodec;
 pub const CookedAsset = processor.CookedAsset;
 pub const normalizeUri = sources.AssetUri.normalize;
 
+/// A05 persistable references, leases, entity bindings and templates (see `reference.zig`).
+pub const reference = @import("reference.zig");
+/// A05 asset templates instanced into a World (see `template.zig`).
+pub const template = @import("template.zig");
+/// A05 entity-scoped lease release on despawn (see `bindings.zig`).
+pub const bindings = @import("bindings.zig");
+/// Persistable URI reference of asset type `T`; see `reference.AssetRef`.
+pub const AssetRef = reference.AssetRef;
+/// Retained lease on an asset of type `T`; see `reference.AssetLease`.
+pub const AssetLease = reference.AssetLease;
+/// Validation token carried by a lease; see `reference.LeaseToken`.
+pub const LeaseToken = reference.LeaseToken;
+/// Retention ledger for leases, with owner revocation; see `reference.LeaseTable`.
+pub const LeaseTable = reference.LeaseTable;
+/// Errors for reference resolution and lease bookkeeping; see `reference.ReferenceError`.
+pub const ReferenceError = reference.ReferenceError;
+/// Component description with named asset bindings; see `template.AssetTemplate`.
+pub const AssetTemplate = template.AssetTemplate;
+/// Errors for template authoring and instancing; see `template.AssetTemplateError`.
+pub const AssetTemplateError = template.AssetTemplateError;
+/// Entity-scoped lease registry tied to a World; see `bindings.EntityAssetBindings`.
+pub const EntityAssetBindings = bindings.EntityAssetBindings;
+
 /// Owner ID used when registering asset services and default importers.
 pub const MODULE_OWNER_ID: u64 = 2006;
 
@@ -2141,6 +2164,36 @@ pub const AssetService = struct {
         const slot = &self.assets.items[handle.index];
         if (!slot.alive or slot.generation != handle.generation) return 0;
         return slot.ref_count;
+    }
+
+    /// Returns the live handle cached for `uri`, normalized internally, or `null` when no live asset
+    /// uses that URI. Does not load. Errors: normalization errors (`InvalidAssetUri`,
+    /// `PathTraversalRejected`, `OutOfMemory`).
+    pub fn findByUri(self: *const AssetService, uri: []const u8) !?AssetHandle {
+        const normalized = try normalizeUri(self.allocator, uri);
+        defer self.allocator.free(normalized);
+        const idx = self.uri_to_index.get(normalized) orelse return null;
+        const slot = &self.assets.items[idx];
+        if (!slot.alive) return null;
+        return .{ .index = idx, .generation = slot.generation };
+    }
+
+    /// Returns the type name of the typed payload stored for `handle`, or `null` if the handle is
+    /// stale or the asset has no typed payload. The returned slice is borrowed from the slot.
+    pub fn typedName(self: *const AssetService, handle: AssetHandle) ?[]const u8 {
+        if (handle.index >= self.assets.items.len) return null;
+        const slot = &self.assets.items[handle.index];
+        if (!slot.alive or slot.generation != handle.generation) return null;
+        return slot.typed_name;
+    }
+
+    /// Number of live asset slots, including sub-assets. Returns zero once everything is unloaded.
+    pub fn liveCount(self: *const AssetService) usize {
+        var count: usize = 0;
+        for (self.assets.items) |slot| {
+            if (slot.alive) count += 1;
+        }
+        return count;
     }
 
     // -------------------------------------------------------------------------
