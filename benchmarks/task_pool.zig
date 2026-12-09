@@ -62,6 +62,7 @@ fn runCase(allocator: std.mem.Allocator, io: std.Io, task_count: usize, iteratio
     var pool = try engine.TaskPool.init(allocator, task_io, .{
         .worker_count = worker_count,
         .queue_capacity = task_count,
+        .task_capacity = task_count,
     });
     defer pool.deinit();
     try pool.startWorkers();

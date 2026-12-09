@@ -32,7 +32,7 @@ def classify(paths, event, ref, force_full=False):
         if path.startswith("tools/cli/ai_templates/") and path.endswith(".md"):
             kinds.add("ai")
         elif path in DOC_FILES or (
-            path.startswith((".agents/skills/", "docs/")) and path.endswith(".md")
+            path.startswith((".agents/skills/", "architecture/")) and path.endswith(".md")
         ):
             kinds.add("docs")
         elif path.startswith("tools/cli/") or path in CLI_TESTS:

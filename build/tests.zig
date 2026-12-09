@@ -226,6 +226,17 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, core_tests_step, "src/core/tests/scheduler_plugin_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
+    const arch_gameplay_fixture_mod = b.createModule(.{
+        .root_source_file = b.path("tests/integration/architecture-consumer/package/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    arch_gameplay_fixture_mod.addImport("engine", engine_mod);
+    addModuleTest(b, core_tests_step, "tests/integration/architecture-consumer/src/main.zig", target, optimize, false, &.{
+        .{ .name = "zengy", .mod = zengy_mod },
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "arch_gameplay", .mod = arch_gameplay_fixture_mod },
+    }, null);
 
     addModuleTest(b, abi_tests_step, "src/core/tests/abi_tests.zig", target, optimize, true, &.{
         .{ .name = "engine", .mod = engine_mod },

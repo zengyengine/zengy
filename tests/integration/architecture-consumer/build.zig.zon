@@ -1,0 +1,15 @@
+.{
+    .name = .architecture_consumer,
+    .version = "0.1.0",
+    .fingerprint = 0xf70ca68f5abc4913,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zengy = .{
+            .path = "../../..",
+        },
+        .arch_gameplay = .{
+            .path = "package",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}

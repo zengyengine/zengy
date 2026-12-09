@@ -9,7 +9,7 @@ REF = "refs/pull/1/merge"
 
 class SelectionTests(unittest.TestCase):
     def test_docs_only(self):
-        self.assertEqual(classify(["README.md", "INSTALL.md", "CLI-DEVELOPMENT.md", "docs/guide.md", ".agents/skills/sdk/SKILL.md"], PR, REF), "docs")
+        self.assertEqual(classify(["README.md", "INSTALL.md", "CLI-DEVELOPMENT.md", "architecture/README.md", "architecture/decisions/ADR-0001-type-identity-and-reflection.md", ".agents/skills/sdk/SKILL.md"], PR, REF), "docs")
     def test_ai_templates_are_embedded_code(self):
         self.assertEqual(classify(["tools/cli/ai_templates/AGENTS.md"], PR, REF), "ai")
         self.assertTrue(plan(["tools/cli/ai_templates/AGENTS.md"], PR, REF)["cli"])
