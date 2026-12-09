@@ -468,11 +468,31 @@ test "a patch that closes a required loop is rejected by the variant's structura
     } }));
 }
 
-test "template references are recorded and lowering rejects them until A06.5" {
-    var builder = try composition.Builder.init(testing.allocator, "Instanced");
+test "a declared template reference is recorded and lowering does not instance it" {
+    var builder = try composition.Builder.init(testing.allocator, "Declared");
     defer builder.deinit();
     _ = try builder.entity("root", null);
     try builder.template("project://scenes/enemy.zsn#Enemy");
+    try builder.template("project://scenes/enemy.zsn#Enemy");
+    var definition = try builder.finish();
+    defer definition.deinit();
+    try testing.expectEqual(@as(usize, 1), definition.template_refs.len);
+
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var relations = engine.relationships.Registry.init(testing.allocator);
+    defer relations.deinit();
+
+    var instance = try composition.instantiate(testing.allocator, &world, &relations, &catalog, &definition);
+    defer instance.deinit();
+    try testing.expectEqual(@as(usize, 1), world.entity_count);
+}
+
+test "a node that instances a template fails lowering without an asset scope and leaves the world unchanged" {
+    var builder = try composition.Builder.init(testing.allocator, "Instanced");
+    defer builder.deinit();
+    _ = try builder.templateEntity("root", null, "project://templates/crate.tpl", &.{});
+    _ = try builder.entity("other", null);
     var definition = try builder.finish();
     defer definition.deinit();
 
@@ -486,6 +506,38 @@ test "template references are recorded and lowering rejects them until A06.5" {
         composition.instantiate(testing.allocator, &world, &relations, &catalog, &definition),
     );
     try testing.expectEqual(@as(usize, 0), world.entity_count);
+}
+
+test "builder rejects invalid template slots and records the template once" {
+    var builder = try composition.Builder.init(testing.allocator, "Slots");
+    defer builder.deinit();
+    try testing.expectError(error.InvalidTemplateSlot, builder.templateEntity("a", null, "project://t/x.tpl", &.{
+        .{ .field = "", .uri = "project://models/a.bin" },
+    }));
+    try testing.expectError(error.InvalidTemplateSlot, builder.templateEntity("a", null, "project://t/x.tpl", &.{
+        .{ .field = "mesh", .uri = "project://models/a.bin" },
+        .{ .field = "mesh", .uri = "project://models/b.bin" },
+    }));
+    try testing.expectError(error.InvalidUri, builder.templateEntity("a", null, "project://t/x.tpl", &.{
+        .{ .field = "mesh", .uri = "" },
+    }));
+    _ = try builder.templateEntity("a", null, "project://t/x.tpl", &.{.{ .field = "mesh", .uri = "project://models/a.bin" }});
+    _ = try builder.templateEntity("b", null, "project://t/x.tpl", &.{});
+    var definition = try builder.finish();
+    defer definition.deinit();
+    try testing.expectEqual(@as(usize, 1), definition.template_refs.len);
+    try testing.expectEqual(@as(usize, 1), definition.nodes[0].template.?.slots.len);
+}
+
+test "a template use that the definition does not declare fails validation" {
+    const slots = [_]composition.SlotBinding{};
+    const nodes = [_]composition.Node{.{ .id = "a", .template = .{ .uri = "project://t/x.tpl", .slots = &slots } }};
+    var undeclared = manual(testing.allocator, &nodes, &.{});
+    defer undeclared.deinit();
+    try testing.expectError(
+        error.UndeclaredTemplateRef,
+        composition.validateDefinition(testing.allocator, &undeclared, &catalog, null),
+    );
 }
 
 test "canonicalize fills omitted defaults so a partial value matches builder output by fingerprint" {

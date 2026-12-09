@@ -76,6 +76,18 @@ pub fn checkStructure(allocator: std.mem.Allocator, s: Structure, diagnostic: ?*
         reference.validate() catch return fail(diagnostic, reference.uri, error.InvalidUri);
     }
 
+    for (s.nodes) |node| {
+        const use = node.template orelse continue;
+        if (!definition.declaresTemplate(s.template_refs, use.uri)) return fail(diagnostic, use.uri, error.UndeclaredTemplateRef);
+        for (use.slots, 0..) |slot, k| {
+            if (slot.field.len == 0) return fail(diagnostic, node.id, error.InvalidTemplateSlot);
+            for (use.slots[0..k]) |earlier| {
+                if (std.mem.eql(u8, earlier.field, slot.field)) return fail(diagnostic, slot.field, error.InvalidTemplateSlot);
+            }
+            definition.AssetReference.init(slot.uri).validate() catch return fail(diagnostic, slot.uri, error.InvalidUri);
+        }
+    }
+
     try checkRequiredCycles(allocator, s, index, diagnostic);
 }
 

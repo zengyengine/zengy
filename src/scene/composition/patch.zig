@@ -1,12 +1,17 @@
-//! Granular patches over a scene definition (A06.2), and `variant` (A06.3).
+//! Granular patches over a scene definition (A06.2), `variant` (A06.3), and reversible batches (A06.5).
 //!
 //! `variant` deep-clones the base definition, applies each patch in order to the clone, puts the
-//! result in canonical order and revalidates its structure. The base is never modified, and the
-//! patch data is read only during the call. Patches do not add components to a node that lacks
-//! them: add the node with `add_child` and its components, or build a new definition.
+//! result in canonical order and revalidates its structure. `applyWithUndo` does the same and also
+//! returns an `Undo` that reverts the batch. The base is never modified, and the patch data is read
+//! only during the call. Use `add_component` to give an existing node a new component, or `add_child`
+//! with its components.
 //!
 //! Absence and null are different. `reset` removes a field, so lowering applies its default.
 //! `set` with `ReflectValue.null` stores an explicit null. Explicit zero is also kept as written.
+//!
+//! Undo: each operation records its inverse from the state it sees before it runs. The batch undo
+//! applies those inverses in reverse operation order. Within one operation, nodes come back before
+//! the relations that reference them.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -24,6 +29,8 @@ const Component = definition.Component;
 const Relation = definition.Relation;
 const AssetReference = definition.AssetReference;
 const Structure = definition.Structure;
+const TemplateUse = definition.TemplateUse;
+const SlotBinding = definition.SlotBinding;
 
 /// Replaces the field at `path` (dot-separated) inside component `component` of `node`. A missing
 /// object field is inserted. Array indexes and tagged payloads must already exist.
@@ -47,11 +54,27 @@ pub const ComponentSelector = struct {
     component: TypeRef,
 };
 
-/// Adds the node `id` with the given components under `parent`.
+/// Adds `component` to `node`, which must not have that kind yet. Errors: `UnknownNodeReference`,
+/// `DuplicateComponent`.
+pub const ComponentAdd = struct {
+    node: NodeId,
+    component: Component,
+};
+
+/// Adds the node `id` with the given components and optional template. A null `parent` adds a root.
+/// Errors: `UnknownNodeReference`, `DuplicateNodeId`, `InvalidNodeId`.
 pub const AddChild = struct {
-    parent: NodeId,
+    parent: ?NodeId,
     id: NodeId,
     components: []const Component = &.{},
+    template: ?TemplateUse = null,
+};
+
+/// Identifies one relation edge by kind and ordered endpoints.
+pub const RelationKey = struct {
+    relation: TypeRef,
+    source: NodeId,
+    target: NodeId,
 };
 
 /// One granular change. Operations apply in order.
@@ -63,12 +86,17 @@ pub const Patch = union(enum) {
     reset: Reset,
     /// Removes a component from a node. Errors: `UnknownNodeReference`, `ComponentNotFound`.
     remove_component: ComponentSelector,
-    /// Adds a node under an existing parent. Errors: `UnknownNodeReference`, `DuplicateNodeId`, `InvalidNodeId`.
+    /// Adds a component to an existing node. Errors: `UnknownNodeReference`, `DuplicateComponent`.
+    add_component: ComponentAdd,
+    /// Adds a node under an existing parent, or as a root. Errors: `UnknownNodeReference`, `DuplicateNodeId`,
+    /// `InvalidNodeId`.
     add_child: AddChild,
     /// Removes a node, all its descendants, and every relation that touches a removed node.
     remove_child: NodeId,
     /// Adds the edge, or updates its `required` flag when the same edge exists. Both endpoints must exist.
     set_relation: Relation,
+    /// Removes one relation edge. Error: `RelationNotFound`.
+    remove_relation: RelationKey,
 };
 
 /// Input of `variant`.
@@ -77,17 +105,43 @@ pub const VariantOptions = struct {
     patches: []const Patch = &.{},
 };
 
+/// Patches that revert one applied batch. Applying `patches` to the definition that the batch produced
+/// restores the base's nodes, components, relations and template uses. Object field order inside a
+/// component may differ, which does not change lowering or the fingerprint. Owns every string and value
+/// it references, so it stays valid after the base is replaced. Release with `deinit`.
+pub const Undo = struct {
+    arena: std.heap.ArenaAllocator,
+    /// Inverse patches in the order they must be applied.
+    patches: []const Patch = &.{},
+
+    /// Releases the undo and every string and value it owns. Invalidates `patches`.
+    pub fn deinit(self: *Undo) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Result of `applyWithUndo`: the patched canonical definition and the undo of the batch.
+pub const Applied = struct {
+    /// The patched definition, owned by the caller.
+    definition: Definition,
+    /// Reverts the batch. Owned by the caller.
+    undo: Undo,
+};
+
 /// Returns a new canonical definition: `base` with `options.patches` applied. `base` is unchanged.
 /// The caller owns the result and releases it with `deinit`. Errors: every error listed on `Patch`,
 /// every structural error in `definition.Error` for the result, and `OutOfMemory`.
 pub fn variant(allocator: std.mem.Allocator, base: *const Definition, options: VariantOptions) Error!Definition {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    errdefer arena.deinit();
-    const alloc = arena.allocator();
+    var applied = try applyBatch(allocator, base, options.patches, false);
+    applied.undo.deinit();
+    return applied.definition;
+}
 
-    var draft = try Draft.fromStructure(alloc, base.structure());
-    for (options.patches) |patch| try draft.apply(alloc, patch);
-    return draft.finish(alloc, &arena);
+/// Applies `patches` to a copy of `base` like `variant`, and also returns the `Undo` that reverts the
+/// batch. Nothing is changed when an error is returned. Errors: those of `variant`.
+pub fn applyWithUndo(allocator: std.mem.Allocator, base: *const Definition, patches: []const Patch) Error!Applied {
+    return applyBatch(allocator, base, patches, true);
 }
 
 /// Returns a copy of `base` whose component values are in canonical reflected form: each value is
@@ -114,10 +168,53 @@ fn normalizeError(err: anyerror) Error {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidComponentValue;
 }
 
+fn applyBatch(allocator: std.mem.Allocator, base: *const Definition, patches: []const Patch, want_undo: bool) Error!Applied {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const alloc = arena.allocator();
+    var undo_arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer undo_arena.deinit();
+    const undo_alloc = undo_arena.allocator();
+
+    // Inverse group of each operation, in application order. Empty when no undo is wanted.
+    var inverses: std.ArrayList([]const Patch) = .empty;
+    defer inverses.deinit(allocator);
+
+    var draft = try Draft.fromStructure(alloc, base.structure());
+    for (patches) |patch| {
+        if (want_undo) try inverses.append(allocator, try inverseOf(undo_alloc, &draft, patch));
+        try draft.apply(alloc, patch);
+    }
+
+    var undo_patches: []const Patch = &.{};
+    if (want_undo) {
+        var total: usize = 0;
+        for (inverses.items) |group| total += group.len;
+        const flat = try undo_alloc.alloc(Patch, total);
+        var at: usize = 0;
+        var group_index = inverses.items.len;
+        while (group_index > 0) {
+            group_index -= 1;
+            for (inverses.items[group_index]) |inverse| {
+                flat[at] = inverse;
+                at += 1;
+            }
+        }
+        undo_patches = flat;
+    }
+
+    const next = try draft.finish(alloc, &arena);
+    return .{
+        .definition = next,
+        .undo = .{ .arena = undo_arena, .patches = undo_patches },
+    };
+}
+
 const DraftNode = struct {
     id: NodeId,
     parent: ?NodeId,
     components: std.ArrayList(Component) = .empty,
+    template: ?TemplateUse = null,
 };
 
 /// Mutable copy of a definition, owned by the variant's arena.
@@ -138,6 +235,7 @@ const Draft = struct {
             var copy: DraftNode = .{
                 .id = try alloc.dupe(u8, node.id),
                 .parent = if (node.parent) |parent| try alloc.dupe(u8, parent) else null,
+                .template = try cloneTemplateUse(alloc, node.template),
             };
             for (node.components) |component| {
                 try copy.components.append(alloc, try cloneComponent(alloc, component));
@@ -171,9 +269,20 @@ const Draft = struct {
                 }
                 return error.ComponentNotFound;
             },
+            .add_component => |op| {
+                const node = try self.nodeOf(op.node);
+                for (node.components.items) |existing| {
+                    if (existing.type_ref.eql(op.component.type_ref)) return error.DuplicateComponent;
+                }
+                try node.components.append(alloc, try cloneComponent(alloc, op.component));
+            },
             .add_child => |op| try self.addChild(alloc, op),
             .remove_child => |id| try self.removeSubtree(alloc, id),
             .set_relation => |relation| try self.setRelation(alloc, relation),
+            .remove_relation => |key| {
+                const index = self.relationIndex(key.relation, key.source, key.target) orelse return error.RelationNotFound;
+                _ = self.relations.orderedRemove(index);
+            },
         }
     }
 
@@ -185,6 +294,7 @@ const Draft = struct {
                 .id = draft_node.id,
                 .parent = draft_node.parent,
                 .components = draft_node.components.items,
+                .template = draft_node.template,
             };
         }
         definition.sortNodes(nodes);
@@ -224,15 +334,25 @@ const Draft = struct {
         return error.ComponentNotFound;
     }
 
+    fn relationIndex(self: *const Draft, kind: TypeRef, source: NodeId, target: NodeId) ?usize {
+        for (self.relations.items, 0..) |existing, i| {
+            if (existing.relation.eql(kind) and std.mem.eql(u8, existing.source, source) and std.mem.eql(u8, existing.target, target)) {
+                return i;
+            }
+        }
+        return null;
+    }
+
     fn addChild(self: *Draft, alloc: std.mem.Allocator, op: AddChild) Error!void {
-        const parent = try self.nodeOf(op.parent);
+        if (op.parent) |parent_id| _ = try self.nodeOf(parent_id);
         if (!definition.isValidNodeId(op.id)) return error.InvalidNodeId;
         for (self.nodes.items) |node| {
             if (std.mem.eql(u8, node.id, op.id)) return error.DuplicateNodeId;
         }
         var node: DraftNode = .{
             .id = try alloc.dupe(u8, op.id),
-            .parent = try alloc.dupe(u8, parent.id),
+            .parent = if (op.parent) |parent_id| try alloc.dupe(u8, parent_id) else null,
+            .template = try cloneTemplateUse(alloc, op.template),
         };
         for (op.components) |component| {
             try node.components.append(alloc, try cloneComponent(alloc, component));
@@ -240,8 +360,8 @@ const Draft = struct {
         try self.nodes.append(alloc, node);
     }
 
-    /// Removes `id` and every node below it, then every relation that touches a removed node.
-    fn removeSubtree(self: *Draft, alloc: std.mem.Allocator, id: NodeId) Error!void {
+    /// Returns `id` and every node below it, parent before child. Borrows the ids of the draft.
+    fn subtreeOf(self: *Draft, alloc: std.mem.Allocator, id: NodeId) Error!std.ArrayList(NodeId) {
         _ = try self.nodeOf(id);
         var removed: std.ArrayList(NodeId) = .empty;
         try removed.append(alloc, id);
@@ -256,6 +376,12 @@ const Draft = struct {
                 }
             }
         }
+        return removed;
+    }
+
+    /// Removes `id` and every node below it, then every relation that touches a removed node.
+    fn removeSubtree(self: *Draft, alloc: std.mem.Allocator, id: NodeId) Error!void {
+        const removed = try self.subtreeOf(alloc, id);
 
         var kept_nodes: std.ArrayList(DraftNode) = .empty;
         for (self.nodes.items) |node| {
@@ -275,18 +401,103 @@ const Draft = struct {
     fn setRelation(self: *Draft, alloc: std.mem.Allocator, relation: Relation) Error!void {
         _ = try self.nodeOf(relation.source);
         _ = try self.nodeOf(relation.target);
-        for (self.relations.items) |*existing| {
-            if (existing.relation.eql(relation.relation) and
-                std.mem.eql(u8, existing.source, relation.source) and
-                std.mem.eql(u8, existing.target, relation.target))
-            {
-                existing.required = relation.required;
-                return;
-            }
+        if (self.relationIndex(relation.relation, relation.source, relation.target)) |index| {
+            self.relations.items[index].required = relation.required;
+            return;
         }
         try self.relations.append(alloc, try cloneRelation(alloc, relation));
     }
 };
+
+/// Returns the inverse of `patch` as it would apply to `draft` before the patch runs. Every value the
+/// inverse keeps is cloned into `alloc`, which belongs to the undo. Errors: the errors `patch` would raise
+/// for the lookups it makes; the patch itself then fails the same way.
+fn inverseOf(alloc: std.mem.Allocator, draft: *Draft, patch: Patch) Error![]const Patch {
+    switch (patch) {
+        .set => |op| {
+            const component = try draft.componentOf(op.node, op.component);
+            if (lookupProperty(&component.value, op.path)) |old| {
+                return oneInverse(alloc, .{ .set = .{
+                    .node = try alloc.dupe(u8, op.node),
+                    .component = try cloneTypeRef(alloc, op.component),
+                    .path = try alloc.dupe(u8, op.path),
+                    .value = try cloneValue(alloc, old),
+                } });
+            }
+            // The field is inserted by `set`, so undoing it removes the field again.
+            return oneInverse(alloc, .{ .reset = .{
+                .node = try alloc.dupe(u8, op.node),
+                .component = try cloneTypeRef(alloc, op.component),
+                .path = try alloc.dupe(u8, op.path),
+            } });
+        },
+        .reset => |op| {
+            const component = try draft.componentOf(op.node, op.component);
+            const old = lookupProperty(&component.value, op.path) orelse return &.{};
+            return oneInverse(alloc, .{ .set = .{
+                .node = try alloc.dupe(u8, op.node),
+                .component = try cloneTypeRef(alloc, op.component),
+                .path = try alloc.dupe(u8, op.path),
+                .value = try cloneValue(alloc, old),
+            } });
+        },
+        .remove_component => |op| {
+            const node = try draft.nodeOf(op.node);
+            for (node.components.items) |existing| {
+                if (existing.type_ref.eql(op.component)) {
+                    return oneInverse(alloc, .{ .add_component = .{
+                        .node = try alloc.dupe(u8, op.node),
+                        .component = try cloneComponent(alloc, existing),
+                    } });
+                }
+            }
+            return &.{};
+        },
+        .add_component => |op| return oneInverse(alloc, .{ .remove_component = .{
+            .node = try alloc.dupe(u8, op.node),
+            .component = try cloneTypeRef(alloc, op.component.type_ref),
+        } }),
+        .add_child => |op| return oneInverse(alloc, .{ .remove_child = try alloc.dupe(u8, op.id) }),
+        .remove_child => |id| {
+            const removed = try draft.subtreeOf(alloc, id);
+            var group: std.ArrayList(Patch) = .empty;
+            // Nodes come back parent first, then the relations that touch them.
+            for (removed.items) |node_id| {
+                const node = try draft.nodeOf(node_id);
+                try group.append(alloc, .{ .add_child = .{
+                    .parent = if (node.parent) |parent| try alloc.dupe(u8, parent) else null,
+                    .id = try alloc.dupe(u8, node.id),
+                    .components = try cloneComponents(alloc, node.components.items),
+                    .template = try cloneTemplateUse(alloc, node.template),
+                } });
+            }
+            for (draft.relations.items) |relation| {
+                if (contains(removed.items, relation.source) or contains(removed.items, relation.target)) {
+                    try group.append(alloc, .{ .set_relation = try cloneRelation(alloc, relation) });
+                }
+            }
+            return try group.toOwnedSlice(alloc);
+        },
+        .set_relation => |relation| {
+            if (draft.relationIndex(relation.relation, relation.source, relation.target)) |index| {
+                return oneInverse(alloc, .{ .set_relation = try cloneRelation(alloc, draft.relations.items[index]) });
+            }
+            return oneInverse(alloc, .{ .remove_relation = .{
+                .relation = try cloneTypeRef(alloc, relation.relation),
+                .source = try alloc.dupe(u8, relation.source),
+                .target = try alloc.dupe(u8, relation.target),
+            } });
+        },
+        .remove_relation => |key| {
+            const index = draft.relationIndex(key.relation, key.source, key.target) orelse return &.{};
+            return oneInverse(alloc, .{ .set_relation = try cloneRelation(alloc, draft.relations.items[index]) });
+        },
+    }
+}
+
+fn oneInverse(alloc: std.mem.Allocator, patch: Patch) Error![]const Patch {
+    return try alloc.dupe(Patch, &[_]Patch{patch});
+}
 
 fn contains(ids: []const NodeId, id: NodeId) bool {
     for (ids) |candidate| {
@@ -314,6 +525,12 @@ fn cloneComponent(alloc: std.mem.Allocator, component: Component) Error!Componen
     };
 }
 
+fn cloneComponents(alloc: std.mem.Allocator, components: []const Component) Error![]Component {
+    const copy = try alloc.alloc(Component, components.len);
+    for (components, copy) |component, *slot| slot.* = try cloneComponent(alloc, component);
+    return copy;
+}
+
 fn cloneRelation(alloc: std.mem.Allocator, relation: Relation) Error!Relation {
     return .{
         .relation = try cloneTypeRef(alloc, relation.relation),
@@ -321,6 +538,15 @@ fn cloneRelation(alloc: std.mem.Allocator, relation: Relation) Error!Relation {
         .target = try alloc.dupe(u8, relation.target),
         .required = relation.required,
     };
+}
+
+fn cloneTemplateUse(alloc: std.mem.Allocator, use: ?TemplateUse) Error!?TemplateUse {
+    const value = use orelse return null;
+    const slots = try alloc.alloc(SlotBinding, value.slots.len);
+    for (value.slots, slots) |slot, *copy| {
+        copy.* = .{ .field = try alloc.dupe(u8, slot.field), .uri = try alloc.dupe(u8, slot.uri) };
+    }
+    return .{ .uri = try alloc.dupe(u8, value.uri), .slots = slots };
 }
 
 fn cloneReferences(alloc: std.mem.Allocator, references: []const AssetReference) Error![]AssetReference {
@@ -331,6 +557,14 @@ fn cloneReferences(alloc: std.mem.Allocator, references: []const AssetReference)
 
 /// Follows optional wrappers, which are transparent to paths, as in `ReflectValue.getPath`.
 fn unwrapOptional(value: *ReflectValue) ?*ReflectValue {
+    var current = value;
+    while (std.meta.activeTag(current.*) == .optional) {
+        current = current.optional orelse return null;
+    }
+    return current;
+}
+
+fn unwrapOptionalConst(value: *const ReflectValue) ?*const ReflectValue {
     var current = value;
     while (std.meta.activeTag(current.*) == .optional) {
         current = current.optional orelse return null;
@@ -358,6 +592,40 @@ fn childOf(parent: *ReflectValue, segment: []const u8) Error!*ReflectValue {
         },
         else => return error.PropertyNotFound,
     }
+}
+
+/// Read-only counterpart of `childOf`: returns null instead of an error.
+fn childOfConst(parent: *const ReflectValue, segment: []const u8) ?*const ReflectValue {
+    switch (parent.*) {
+        .object => |fields| {
+            for (fields) |*field| {
+                if (std.mem.eql(u8, field.name, segment)) return &field.value;
+            }
+            return null;
+        },
+        .array => |items| {
+            const index = std.fmt.parseInt(usize, segment, 10) catch return null;
+            if (index >= items.len) return null;
+            return &items[index];
+        },
+        .tagged => |tagged| {
+            if (!std.mem.eql(u8, tagged.tag, segment)) return null;
+            return tagged.value;
+        },
+        else => return null,
+    }
+}
+
+/// Returns the value at `path` below `root`, or null when `path` does not resolve. Walks the same way as
+/// `setProperty`, so a path that `set` accepts resolves here, except that the final field may be missing.
+fn lookupProperty(root: *const ReflectValue, path: []const u8) ?*const ReflectValue {
+    if (path.len == 0) return null;
+    const current = unwrapOptionalConst(root) orelse return null;
+    if (std.mem.indexOfScalar(u8, path, '.')) |dot| {
+        const child = childOfConst(current, path[0..dot]) orelse return null;
+        return lookupProperty(child, path[dot + 1 ..]);
+    }
+    return childOfConst(current, path);
 }
 
 /// Sets the field at `path` below `root` to `replacement`. Takes ownership of `replacement`.
