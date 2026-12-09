@@ -217,6 +217,8 @@ pub const App = struct {
     relationships: relationships_mod.Registry,
     /// Child containers created with `createSubApp`. Destroyed first in `deinit`.
     sub_apps: sub_app_mod.Registry,
+    /// Read-only metadata blobs that children may attach. Freed after `sub_apps` in `deinit`.
+    shared_metadata: sub_app_mod.SharedMetadataRegistry,
     diagnostics: diagnostics_mod.Diagnostics,
     plugin_host: ?*abi_mod.PluginHost,
     active_plugin_owner_id: u64 = 0,
@@ -253,6 +255,7 @@ pub const App = struct {
             .types = reflection_mod.TypeRegistry.init(allocator),
             .relationships = relationships_mod.Registry.init(allocator),
             .sub_apps = sub_app_mod.Registry.init(allocator),
+            .shared_metadata = sub_app_mod.SharedMetadataRegistry.init(allocator),
             .diagnostics = diagnostics_mod.Diagnostics.init(allocator, config.log_capacity),
             .plugin_host = null,
             .should_quit = false,
@@ -265,7 +268,9 @@ pub const App = struct {
             self.shutdownInternal(true);
         }
         // Children created before initialization are still alive here; they go before the world and host.
+        // Their metadata views are released with them, so the blobs can be freed right after.
         self.sub_apps.deinit();
+        self.shared_metadata.deinit();
         self.world.destroyEntities();
         // Unload external C ABI plugins if shutdown() was not called (e.g. failed startup).
         self.deinitPluginHost();
@@ -571,10 +576,11 @@ pub const App = struct {
 
     fn cleanupPluginOwnedRegistrations(self: *App, owner_id: u64) void {
         _ = self.scheduler.removeSystemsByOwner(owner_id);
-        const sub_apps = self.sub_apps.removeOwnedBy(owner_id);
-        if (sub_apps.busy > 0) {
-            self.diagnostics.log(.warn, "sub_app", "a sub app of an unloading plugin is still running and was kept") catch {};
-        }
+        // Unload entry points (`tryShutdown`, `initializeWithPreStart`) refuse while a child runs, so no child of
+        // this owner can be busy here. A busy child reaching this point would be freed under its own tick.
+        _ = self.sub_apps.removeOwnedBy(owner_id) catch |err| {
+            std.debug.panic("plugin unload reached a running sub app: {s}", .{@errorName(err)});
+        };
         if (self.scheduler.removeSchedulesByOwner(owner_id)) |removal| {
             if (removal.foreign_edges > 0) {
                 self.diagnostics.log(.warn, "schedule", "placement edges of another owner were dropped with a removed schedule") catch {};
@@ -833,8 +839,9 @@ pub const App = struct {
     /// Registers relationship type `T` (`pub const relationship = .{ ... }`) with this App's relationship
     /// registry, attaching its edges to the App's world. Registering again does nothing. The App must
     /// stay at this address after registration, because the sets keep a pointer to its world.
-    /// Creates a child `SubApp` with its own world, resources, scheduler and buffers. Nothing is shared
-    /// with the parent. The child runs only through `tickSubApp`.
+    /// Creates a child `SubApp` with its own world, resources, scheduler and buffers. The only data it can
+    /// share with the parent is read-only metadata attached with `attachSharedMetadata`. The child runs only
+    /// through `tickSubApp`. Errors: `TooManySubApps`, `OutOfMemory`.
     pub fn createSubApp(self: *App, options: sub_app_mod.SubAppOptions) !sub_app_mod.SubAppId {
         return self.sub_apps.create(options, self.active_plugin_owner_id);
     }
@@ -867,6 +874,35 @@ pub const App = struct {
     /// Destroys the child and retires `id`. Refused while the child is running or extracting.
     pub fn removeSubApp(self: *App, id: sub_app_mod.SubAppId) !void {
         try self.sub_apps.remove(id);
+    }
+
+    /// Copies `bytes` into read-only storage owned by this app, for children to attach. The blob lives until
+    /// `removeSharedMetadata` or `deinit`. Errors: `OutOfMemory`, `TooManySharedMetadata`.
+    pub fn createSharedMetadata(self: *App, bytes: []const u8) !sub_app_mod.SharedMetadataId {
+        return self.shared_metadata.create(bytes);
+    }
+
+    /// Frees shared metadata `id`. Refused with `SharedMetadataInUse` while any child still holds a view.
+    /// Errors: `StaleSharedMetadataId`, `SharedMetadataInUse`.
+    pub fn removeSharedMetadata(self: *App, id: sub_app_mod.SharedMetadataId) !void {
+        try self.shared_metadata.remove(id);
+    }
+
+    /// Gives child `child` a read-only view of shared metadata `id`. The child can read the bytes through
+    /// `SubApp.sharedMetadata` but cannot change them. Errors: `StaleSubAppId`, `SubAppBusy`,
+    /// `StaleSharedMetadataId`, `SharedMetadataAlreadyAttached`, `OutOfMemory`.
+    pub fn attachSharedMetadata(self: *App, child: sub_app_mod.SubAppId, id: sub_app_mod.SharedMetadataId) !void {
+        const target = self.sub_apps.find(child) orelse return error.StaleSubAppId;
+        if (target.busy) return error.SubAppBusy;
+        try self.shared_metadata.attachTo(target, id);
+    }
+
+    /// Releases the view of shared metadata `id` that child `child` holds. Errors: `StaleSubAppId`, `SubAppBusy`,
+    /// `SharedMetadataNotAttached`.
+    pub fn detachSharedMetadata(self: *App, child: sub_app_mod.SubAppId, id: sub_app_mod.SharedMetadataId) !void {
+        const target = self.sub_apps.find(child) orelse return error.StaleSubAppId;
+        if (target.busy) return error.SubAppBusy;
+        try sub_app_mod.SharedMetadataRegistry.detachFrom(target, id);
     }
 
     pub fn registerRelationship(self: *App, comptime T: type) !void {
@@ -1068,6 +1104,9 @@ pub const App = struct {
         if (self.state == .initializing) return error.InitializationInProgress;
         if (self.state == .initialized or self.state == .running) return;
 
+        // Module rollback below unloads plugins and their children; refuse while a child is running.
+        if (self.sub_apps.anyBusy()) return error.SubAppBusy;
+
         // Initialization is terminal on error: module rollback may have released plugin
         // configuration and other state that cannot be reconstructed for a second attempt.
         self.state = .initializing;
@@ -1258,7 +1297,19 @@ pub const App = struct {
     }
 
     /// Executes `.shutdown` systems, destroys entities, stops modules, then unloads native providers.
+    /// Refused while a child `SubApp` is running (see `tryShutdown`): the app then keeps running and an error
+    /// diagnostic is logged. Call `tryShutdown` to observe the refusal as an error.
     pub fn shutdown(self: *App) void {
+        self.tryShutdown() catch {
+            self.diagnostics.log(.err, "sub_app", "shutdown refused: a sub app is still running") catch {};
+        };
+    }
+
+    /// Like `shutdown`, but returns `error.SubAppBusy` when a child `SubApp` is running or extracting. In that
+    /// case nothing is shut down, stopped or destroyed: stop hooks of plugins that created the child would
+    /// otherwise free state the running child still uses. Children are destroyed by a successful call.
+    pub fn tryShutdown(self: *App) !void {
+        if (self.sub_apps.anyBusy()) return error.SubAppBusy;
         self.shutdownInternal(true);
     }
 

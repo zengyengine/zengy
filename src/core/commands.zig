@@ -207,6 +207,11 @@ pub const CommandBuffer = struct {
 
     /// Validates component layouts, reserves world/event storage up front, applies all queued mutations
     /// and events deterministically, and clears the buffer on completion.
+    ///
+    /// An `error.OutOfMemory` from this call leaves the world's entities, generations, GUID counter and
+    /// change tick, and the event queue, unchanged. The one exception is a component type first introduced
+    /// by this buffer, whose empty pool stays registered. Buffers are cleared on every return past
+    /// validation, so a failed buffer cannot be applied twice.
     pub fn apply(self: *CommandBuffer, world: *World, events: *EventBus) !void {
         if (self.commands.items.len == 0) return;
         try world.checkMutable();
@@ -246,14 +251,18 @@ pub const CommandBuffer = struct {
 
         defer self.clear();
 
-        // Transactional structure: every step that can run out of memory happens before the first
-        // visible mutation, so an OutOfMemory leaves the world exactly as it was (only newly
-        // registered component types remain, which is harmless).
-        //  1. register every component type the buffer introduces,
-        //  2. reserve the free list for despawns and for undoing step 3,
-        //  3. spawn all pending entities (undone on failure),
-        //  4. reserve component storage for every set,
-        //  5. run the remaining commands in order; they can no longer fail on allocation.
+        // Reserve-then-commit. Every step that can run out of memory runs before the first visible
+        // mutation of `world` or `events`, so an `error.OutOfMemory` leaves entities, generations, GUIDs,
+        // the change tick and pending events exactly as they were. Steps, in order:
+        //  1. register every component type the buffer introduces (a newly created pool stays after a
+        //     later failure, with no entities),
+        //  2. reserve free-list, removal-log and new-slot capacity for every despawn and spawn,
+        //  3. reserve component storage and removal history; pending spawns are bounded by the highest
+        //     slot index they can take, so their handles need no spawn to be resolved,
+        //  4. reserve the spawned-handle list and prepare every event, remembering the events that name a
+        //     pending entity,
+        //  5. spawn the pending entities (cannot fail now) and patch those event handles,
+        //  6. run the remaining commands in order (they cannot fail on allocation).
         var despawn_count: usize = 0;
         for (self.commands.items) |cmd| {
             switch (cmd) {
@@ -262,16 +271,17 @@ pub const CommandBuffer = struct {
                 else => {},
             }
         }
-        try world.reserveDespawns(despawn_count + self.pending_spawns);
+        const pending: usize = self.pending_spawns;
+        try world.reserveDespawns(despawn_count + pending);
+        try world.reserveSpawns(pending);
 
-        var spawned: std.ArrayList(EntityHandle) = .empty;
-        try spawned.ensureTotalCapacity(self.arena.allocator(), self.pending_spawns);
-        errdefer for (spawned.items) |e| {
-            _ = world.despawn(e) catch unreachable; // free list reserved above
-        };
-        for (self.commands.items) |cmd| {
-            if (cmd == .spawn_empty) spawned.appendAssumeCapacity(try world.spawn());
-        }
+        // A pending spawn takes either a free slot below `slot_base` or the new slot `slot_base + j`,
+        // so `slot_base + pending - 1` bounds every index a pending handle can resolve to.
+        const slot_base = world.generations.items.len;
+        const pending_max_index: u32 = if (pending == 0)
+            0
+        else
+            std.math.cast(u32, slot_base + pending - 1) orelse return error.EntityCapacityExceeded;
 
         const Need = struct { extra: usize, max_index: u32, removals: usize };
         var needs: std.AutoHashMapUnmanaged(ComponentTypeId, Need) = .empty;
@@ -279,17 +289,18 @@ pub const CommandBuffer = struct {
         for (self.commands.items) |cmd| {
             switch (cmd) {
                 .set_raw => |s| {
-                    const target = resolveEntity(s.entity, spawned.items);
-                    if (!world.isAlive(target)) continue;
-                    if (s.only_if_missing and world.hasRaw(target, s.type_id)) continue;
+                    const pending_target = isPending(s.entity);
+                    if (!pending_target and !world.isAlive(s.entity)) continue;
+                    if (!pending_target and s.only_if_missing and world.hasRaw(s.entity, s.type_id)) continue;
                     const gop = try needs.getOrPut(self.allocator, s.type_id);
                     if (!gop.found_existing) gop.value_ptr.* = .{ .extra = 0, .max_index = 0, .removals = 0 };
                     gop.value_ptr.extra += 1;
-                    gop.value_ptr.max_index = @max(gop.value_ptr.max_index, target.index);
+                    const index = if (pending_target) pending_max_index else s.entity.index;
+                    gop.value_ptr.max_index = @max(gop.value_ptr.max_index, index);
                 },
                 .remove_raw => |r| {
-                    const target = resolveEntity(r.entity, spawned.items);
-                    if (!world.isAlive(target) or world.pools.get(r.type_id) == null) continue;
+                    if (!isPending(r.entity) and !world.isAlive(r.entity)) continue;
+                    if (world.pools.get(r.type_id) == null) continue;
                     const gop = try needs.getOrPut(self.allocator, r.type_id);
                     if (!gop.found_existing) gop.value_ptr.* = .{ .extra = 0, .max_index = 0, .removals = 0 };
                     gop.value_ptr.removals += 1;
@@ -303,38 +314,58 @@ pub const CommandBuffer = struct {
                 try world.reserveComponentSlots(entry.key_ptr.*, entry.value_ptr.extra, entry.value_ptr.max_index);
             }
             if (entry.value_ptr.removals > 0) {
-                const despawns = try std.math.add(usize, despawn_count, self.pending_spawns);
-                const total = try std.math.add(usize, entry.value_ptr.removals, despawns);
+                const total = try std.math.add(usize, entry.value_ptr.removals, despawn_count + pending);
                 try world.reserveRemovalRecords(entry.key_ptr.*, total);
             }
         }
+
+        var spawned: std.ArrayList(EntityHandle) = .empty;
+        try spawned.ensureTotalCapacity(self.arena.allocator(), pending);
 
         var event_count: usize = 0;
         for (self.commands.items) |cmd| {
             if (cmd == .emit_event) event_count += 1;
         }
+        // An event that names a pending spawn is prepared with the pending encoding; its handle is
+        // rewritten in step 5, once the spawn has produced the real handle.
+        const PendingEvent = struct { prepared_index: usize, handle: EntityHandle };
+        var pending_events: std.ArrayList(PendingEvent) = .empty;
+        try pending_events.ensureTotalCapacity(self.arena.allocator(), event_count);
+
         try events.beginPreparedPosts(event_count);
         var prepared_events_pending = true;
         defer if (prepared_events_pending) events.discardPreparedPosts();
         for (self.commands.items) |cmd| {
-            if (cmd == .emit_event) {
-                const e = cmd.emit_event;
-                const resolved_raw = if (e.entity_handle != 0)
-                    resolveEntity(EntityHandle.fromU64(e.entity_handle), spawned.items).toU64()
-                else
-                    0;
-                try events.preparePost(.{
-                    .name = e.name,
-                    .payload = e.payload,
-                    .world_id = e.world_id,
-                    .entity_handle = resolved_raw,
-                });
+            if (cmd != .emit_event) continue;
+            const e = cmd.emit_event;
+            const prepared_index = events.preparedPostCount();
+            try events.preparePost(.{
+                .name = e.name,
+                .payload = e.payload,
+                .world_id = e.world_id,
+                .entity_handle = e.entity_handle,
+            });
+            const handle = EntityHandle.fromU64(e.entity_handle);
+            if (isPending(handle) and events.preparedPostCount() > prepared_index) {
+                pending_events.appendAssumeCapacity(.{ .prepared_index = prepared_index, .handle = handle });
             }
         }
 
+        // Step 5. The errdefer is registered only now: nothing above has made a visible change to undo.
+        errdefer for (spawned.items) |e| {
+            _ = world.despawn(e) catch unreachable; // free list reserved above
+        };
+        for (self.commands.items) |cmd| {
+            if (cmd == .spawn_empty) spawned.appendAssumeCapacity(try world.spawn());
+        }
+        for (pending_events.items) |pe| {
+            events.patchPreparedEntityHandle(pe.prepared_index, resolveEntity(pe.handle, spawned.items).toU64());
+        }
+
+        // Step 6.
         for (self.commands.items) |cmd| {
             switch (cmd) {
-                .spawn_empty => {}, // already spawned in step 3
+                .spawn_empty => {}, // already spawned in step 5
                 .despawn => |e| {
                     _ = try world.despawn(resolveEntity(e, spawned.items));
                 },

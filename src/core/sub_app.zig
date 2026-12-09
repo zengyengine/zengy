@@ -2,6 +2,10 @@
 //! parent `App`. Children are addressed by `SubAppId`, run only when the host calls `App.tickSubApp`,
 //! and share nothing implicitly. Nesting is not representable: `SubApp` exposes no way to create
 //! children, so only the parent owns the child list.
+//!
+//! The one shared resource is read-only metadata: the parent creates a blob, attaches it to a child,
+//! and the child reads it through `SubApp.sharedMetadata`. The parent keeps the bytes alive until every
+//! view is released.
 const std = @import("std");
 const world_mod = @import("world.zig");
 const scheduler_mod = @import("scheduler.zig");
@@ -22,6 +26,26 @@ pub const SubAppId = packed struct(u64) {
 pub const SubAppRunMode = enum {
     /// The child runs only when the host calls `App.tickSubApp`; parent frames never tick it.
     manual,
+};
+
+/// Stable handle to parent-owned, read-only metadata that children can attach. Slots are never reused,
+/// so a removed blob's id stays stale. Created by `App.createSharedMetadata`.
+pub const SharedMetadataId = packed struct(u64) {
+    index: u32,
+    generation: u32,
+};
+
+/// Parent-owned storage of one metadata blob. Heap-allocated so children can keep a stable pointer to it.
+const SharedMetadataEntry = struct {
+    bytes: []u8,
+    /// Children that currently hold a view. Removal is refused while this is non-zero.
+    attachments: usize = 0,
+};
+
+/// One child's view of a shared blob. The child drops it when it detaches or is destroyed.
+const MetadataAttachment = struct {
+    id: SharedMetadataId,
+    entry: *SharedMetadataEntry,
 };
 
 /// Configuration for `App.createSubApp`. The child copies `name`.
@@ -64,9 +88,20 @@ pub const SubApp = struct {
     busy: bool = false,
     /// Plugin owner that created the child; 0 when the app itself did. See `Registry.removeOwnedBy`.
     owner_id: u64 = 0,
+    /// Read-only views of parent-owned shared metadata. Released by `destroy`.
+    metadata: std.ArrayList(MetadataAttachment) = .empty,
 
     /// Lifecycle of a child: built on the first tick, `failed` when that build errors.
     pub const Phase = enum { created, ready, failed };
+
+    /// Returns the bytes of shared metadata `id` attached to this child, or null when it is not attached.
+    /// The slice is read-only and stays valid until the view is detached or the child is destroyed.
+    pub fn sharedMetadata(self: *const SubApp, id: SharedMetadataId) ?[]const u8 {
+        for (self.metadata.items) |attachment| {
+            if (attachment.id == id) return attachment.entry.bytes;
+        }
+        return null;
+    }
 
     /// Allocates a child whose world uses `world_index` as its `WorldId.index` and as the high 32
     /// bits of its GUID namespace, so no two worlds of one process mint the same GUID.
@@ -99,8 +134,10 @@ pub const SubApp = struct {
         return child;
     }
 
-    /// Runs `.shutdown` for a started child, releases every subsystem, then frees the child.
+    /// Runs `.shutdown` for a started child, releases every subsystem and shared-metadata view, then frees
+    /// the child. Views are released first so the parent may free the blobs once this returns.
     fn destroy(self: *SubApp) void {
+        std.debug.assert(!self.busy);
         if (self.phase == .ready) {
             var ctx = self.makeContext(0.0);
             self.scheduler.runStage(.shutdown, &ctx) catch {};
@@ -113,6 +150,8 @@ pub const SubApp = struct {
         self.scheduler.deinit();
         self.world.deinit();
         self.diagnostics.deinit();
+        for (self.metadata.items) |attachment| attachment.entry.attachments -= 1;
+        self.metadata.deinit(self.allocator);
         const allocator = self.allocator;
         allocator.free(self.name);
         allocator.destroy(self);
@@ -155,8 +194,11 @@ pub const SubApp = struct {
     }
 
     /// Runs the extractor against `parent`, then applies its staged commands to the child world.
-    /// Staged commands are pre-validated by `CommandBuffer.apply`, so a schema error leaves the
-    /// child world unchanged as well.
+    /// The parent is reachable only through the const `ParentView`, and the child only through the staged
+    /// `CommandBuffer`. If the extractor returns an error, or `CommandBuffer.apply` fails (schema errors are
+    /// caught in its preflight, out-of-memory in its reserve steps), the child world, its event queue and its
+    /// tick stay as they were. Errors: `SubAppBusy`, `MissingSubAppExtractor`, the extractor's error,
+    /// `error.OutOfMemory`, and the errors of `CommandBuffer.apply`.
     pub fn extract(self: *SubApp, parent: ParentView) !void {
         if (self.busy) return error.SubAppBusy;
         const extractor = self.extractor orelse return error.MissingSubAppExtractor;
@@ -197,18 +239,22 @@ pub const Registry = struct {
         child: ?*SubApp,
     };
 
-    /// Outcome of `removeOwnedBy`: children destroyed, and children skipped because they were running.
-    pub const RemovalCount = struct {
-        removed: usize = 0,
-        busy: usize = 0,
-    };
-
     /// Creates an empty registry for one parent app.
     pub fn init(allocator: std.mem.Allocator) Registry {
         return .{ .allocator = allocator };
     }
 
+    /// True while any child is running or extracting. Unload entry points refuse in that state.
+    pub fn anyBusy(self: *const Registry) bool {
+        for (self.slots.items) |slot| {
+            const child = slot.child orelse continue;
+            if (child.busy) return true;
+        }
+        return false;
+    }
+
     /// Destroys every live child and retires its id. The ids stay stale; the registry can still be used.
+    /// Callers must not run this while a child is on the stack: `App` refuses shutdown in that case.
     pub fn destroyAll(self: *Registry) void {
         for (self.slots.items) |*slot| {
             const child = slot.child orelse continue;
@@ -243,24 +289,25 @@ pub const Registry = struct {
         return slot.child;
     }
 
-    /// Destroys every child created by plugin `owner_id` and retires their ids. Owner 0 (the app itself)
-    /// matches nothing. A child that is running or extracting is kept and counted in `busy`.
-    pub fn removeOwnedBy(self: *Registry, owner_id: u64) RemovalCount {
-        var result: RemovalCount = .{};
-        if (owner_id == 0) return result;
+    /// Destroys every child created by plugin `owner_id` and retires their ids, returning how many were
+    /// destroyed. Owner 0 (the app itself) matches nothing. Returns `error.SubAppBusy` without removing
+    /// anything when one of those children is running or extracting.
+    pub fn removeOwnedBy(self: *Registry, owner_id: u64) !usize {
+        if (owner_id == 0) return 0;
+        for (self.slots.items) |slot| {
+            const child = slot.child orelse continue;
+            if (child.owner_id == owner_id and child.busy) return error.SubAppBusy;
+        }
+        var removed: usize = 0;
         for (self.slots.items) |*slot| {
             const child = slot.child orelse continue;
             if (child.owner_id != owner_id) continue;
-            if (child.busy) {
-                result.busy += 1;
-                continue;
-            }
             child.destroy();
             slot.child = null;
             slot.generation +%= 1;
-            result.removed += 1;
+            removed += 1;
         }
-        return result;
+        return removed;
     }
 
     /// Destroys the child and retires its id. Refused while the child is running or extracting.
@@ -271,5 +318,90 @@ pub const Registry = struct {
         const slot = &self.slots.items[id.index];
         slot.child = null;
         slot.generation +%= 1;
+    }
+};
+
+/// Owns the shared metadata blobs of one parent `App`. A child keeps a pointer to each blob it has a view of,
+/// so the parent must destroy its children before `deinit`; `App.deinit` does that.
+pub const SharedMetadataRegistry = struct {
+    allocator: std.mem.Allocator,
+    slots: std.ArrayList(Slot) = .empty,
+
+    /// One registry slot. `generation` is bumped on removal, so ids issued before it go stale.
+    const Slot = struct {
+        generation: u32,
+        entry: ?*SharedMetadataEntry,
+    };
+
+    /// Creates an empty registry for one parent app.
+    pub fn init(allocator: std.mem.Allocator) SharedMetadataRegistry {
+        return .{ .allocator = allocator };
+    }
+
+    /// Frees every blob and the slot list. Every view must already be released; the parent guarantees it by
+    /// destroying its children first.
+    pub fn deinit(self: *SharedMetadataRegistry) void {
+        for (self.slots.items) |*slot| {
+            const entry = slot.entry orelse continue;
+            std.debug.assert(entry.attachments == 0);
+            self.allocator.free(entry.bytes);
+            self.allocator.destroy(entry);
+            slot.entry = null;
+        }
+        self.slots.deinit(self.allocator);
+    }
+
+    /// Copies `bytes` into parent-owned storage and returns its id. The blob is read-only for children and lives
+    /// until `remove` or `deinit`. Errors: `OutOfMemory`, `TooManySharedMetadata`.
+    pub fn create(self: *SharedMetadataRegistry, bytes: []const u8) !SharedMetadataId {
+        const index = std.math.cast(u32, self.slots.items.len) orelse return error.TooManySharedMetadata;
+        const copy = try self.allocator.dupe(u8, bytes);
+        errdefer self.allocator.free(copy);
+        const entry = try self.allocator.create(SharedMetadataEntry);
+        errdefer self.allocator.destroy(entry);
+        entry.* = .{ .bytes = copy };
+        try self.slots.append(self.allocator, .{ .generation = 1, .entry = entry });
+        return .{ .index = index, .generation = 1 };
+    }
+
+    /// Frees blob `id`. Refused with `SharedMetadataInUse` while any child still holds a view.
+    /// Errors: `StaleSharedMetadataId`, `SharedMetadataInUse`.
+    pub fn remove(self: *SharedMetadataRegistry, id: SharedMetadataId) !void {
+        const entry = self.find(id) orelse return error.StaleSharedMetadataId;
+        if (entry.attachments != 0) return error.SharedMetadataInUse;
+        self.allocator.free(entry.bytes);
+        self.allocator.destroy(entry);
+        const slot = &self.slots.items[id.index];
+        slot.entry = null;
+        slot.generation +%= 1;
+    }
+
+    /// Gives `child` a read-only view of blob `id`. Errors: `StaleSharedMetadataId`, `SharedMetadataAlreadyAttached`,
+    /// `OutOfMemory`. The caller checks that the child is not running.
+    pub fn attachTo(self: *SharedMetadataRegistry, child: *SubApp, id: SharedMetadataId) !void {
+        const entry = self.find(id) orelse return error.StaleSharedMetadataId;
+        if (child.sharedMetadata(id) != null) return error.SharedMetadataAlreadyAttached;
+        try child.metadata.append(child.allocator, .{ .id = id, .entry = entry });
+        entry.attachments += 1;
+    }
+
+    /// Releases the view of blob `id` that `child` holds. Errors: `SharedMetadataNotAttached`. The caller checks
+    /// that the child is not running.
+    pub fn detachFrom(child: *SubApp, id: SharedMetadataId) !void {
+        for (child.metadata.items, 0..) |attachment, index| {
+            if (attachment.id != id) continue;
+            attachment.entry.attachments -= 1;
+            _ = child.metadata.swapRemove(index);
+            return;
+        }
+        return error.SharedMetadataNotAttached;
+    }
+
+    /// Returns the live blob for `id`, or null when the id is stale or was never issued.
+    fn find(self: *SharedMetadataRegistry, id: SharedMetadataId) ?*SharedMetadataEntry {
+        if (id.index >= self.slots.items.len) return null;
+        const slot = self.slots.items[id.index];
+        if (slot.generation != id.generation) return null;
+        return slot.entry;
     }
 };

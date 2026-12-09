@@ -269,6 +269,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, core_tests_step, "examples/typed-systems/main.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
+    // The sub-app example is a test root as well: a manual preview child runs headless with the core suite.
+    addModuleTest(b, core_tests_step, "examples/sub-app/main.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
     // Compile-fail contracts: each case must be rejected with its diagnostic. A case that compiles,
     // or fails with a different message, fails this step. The build runner matches a diagnostic line
     // by its end, so each expected text is the suffix of the message that identifies the case.

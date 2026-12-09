@@ -60,6 +60,8 @@ pub const SubAppParentView = sub_app.ParentView;
 pub const SubAppExtractor = sub_app.Extractor;
 /// One isolated child container with its own world, resources and scheduler.
 pub const SubApp = sub_app.SubApp;
+/// Stable handle to read-only metadata a child `SubApp` may attach; stale after `App.removeSharedMetadata`.
+pub const SubAppSharedMetadataId = sub_app.SharedMetadataId;
 pub const commands = @import("core/commands.zig");
 pub const events = @import("core/events.zig");
 pub const observers = @import("core/observers.zig");

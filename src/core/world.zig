@@ -837,6 +837,19 @@ pub const World = struct {
         }
     }
 
+    /// Reserves slot bookkeeping for `n` spawns that may each need a fresh slot, so those spawns cannot
+    /// run out of memory. Reserved capacity is not observable: entity state, generations and GUIDs are
+    /// unchanged. Used by `CommandBuffer.apply` before its first visible mutation.
+    pub fn reserveSpawns(self: *World, n: usize) !void {
+        try self.checkMutable();
+        try self.rebuildFreeIndicesIfNeeded();
+        try self.generations.ensureUnusedCapacity(self.allocator, n);
+        try self.alive_flags.ensureUnusedCapacity(self.allocator, n);
+        try self.visibility_gates.ensureUnusedCapacity(self.allocator, n);
+        try self.guids.ensureUnusedCapacity(self.allocator, n);
+        try self.membership.ensureUnusedCapacity(self.allocator, try std.math.mul(usize, n, self.membership_words));
+    }
+
     /// Reserves removal history for `additional` individual component removals.
     pub fn reserveRemovalRecords(self: *World, tid: ComponentTypeId, additional: usize) !void {
         try self.checkMutable();
