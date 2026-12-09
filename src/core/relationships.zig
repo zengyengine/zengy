@@ -171,10 +171,7 @@ pub fn RelationshipSet(comptime Relation: type) type {
         /// Returns `error.InvalidEntity` for an invalid handle and `error.RelationshipCapacityExceeded`
         /// if the compact index cannot represent another edge.
         pub fn connect(self: *Self, source: EntityHandle, target: EntityHandle) !bool {
-            if (!source.isValid() or !target.isValid()) return error.InvalidEntity;
-            if (self.attached_world) |world| {
-                if (!world.isAlive(source) or !world.isAlive(target)) return error.InvalidEntity;
-            }
+            try self.checkEndpoints(source, target);
             if (self.contains(source, target)) return false;
             if (self.edges.items.len > std.math.maxInt(u32)) return error.RelationshipCapacityExceeded;
 
@@ -242,6 +239,14 @@ pub fn RelationshipSet(comptime Relation: type) type {
         /// Iterates sources of edges that end at `target`.
         pub fn relatedFrom(self: *const Self, target: EntityHandle) Iterator {
             return .{ .set = self, .entity = target, .reverse = true };
+        }
+
+        /// Fails with `error.InvalidEntity` when a handle is invalid or, for an attached set, not alive in its World.
+        fn checkEndpoints(self: *const Self, source: EntityHandle, target: EntityHandle) error{InvalidEntity}!void {
+            if (!source.isValid() or !target.isValid()) return error.InvalidEntity;
+            if (self.attached_world) |world| {
+                if (!world.isAlive(source) or !world.isAlive(target)) return error.InvalidEntity;
+            }
         }
 
         fn findEdgeIndex(self: *const Self, source: EntityHandle, target: EntityHandle) ?u32 {
@@ -605,6 +610,7 @@ pub const Registry = struct {
     pub fn connect(self: *Registry, comptime T: type, source: EntityHandle, target: EntityHandle) !bool {
         const options = comptime optionsOf(T);
         const set = try self.setOf(T);
+        try set.checkEndpoints(source, target);
         if (set.contains(source, target)) return false;
         if (!options.allow_cycles) {
             if (try reaches(self.allocator, set, target, source)) return error.RelationshipCycle;
