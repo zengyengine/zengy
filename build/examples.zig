@@ -170,6 +170,24 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_reflection_step = b.step("run-reflection", "Run the headless native reflection example");
     run_reflection_step.dependOn(&run_reflection.step);
 
+    // Typed system parameters (A02): queries, resources, commands, local state and messages.
+    const typed_systems_mod = b.createModule(.{
+        .root_source_file = b.path("examples/typed-systems/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    typed_systems_mod.addImport("engine", engine_mod);
+
+    const typed_systems_exe = b.addExecutable(.{
+        .name = "typed-systems",
+        .root_module = typed_systems_mod,
+    });
+    b.installArtifact(typed_systems_exe);
+
+    const run_typed_systems = b.addRunArtifact(typed_systems_exe);
+    const run_typed_systems_step = b.step("run-typed-systems", "Run the headless typed system parameters example");
+    run_typed_systems_step.dependOn(&run_typed_systems.step);
+
     // Headless physics verification scenes (free-fall, explosion plugin, spatial queries)
     const physics_scenes_mod = b.createModule(.{
         .root_source_file = b.path("examples/physics/main.zig"),

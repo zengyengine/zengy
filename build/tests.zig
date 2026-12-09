@@ -235,6 +235,35 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, core_tests_step, "src/core/tests/messages_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
+    // The typed-systems example is a test root too, so its assertions run with the core suite.
+    addModuleTest(b, core_tests_step, "examples/typed-systems/main.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
+    // Compile-fail contracts: each case must be rejected with its diagnostic. A case that compiles,
+    // or fails with a different message, fails this step. The build runner matches a diagnostic line
+    // by its end, so each expected text is the suffix of the message that identifies the case.
+    const compile_fail_cases = [_]struct { file: []const u8, expected: []const u8 }{
+        .{ .file = "unsupported_param.zig", .expected = "use Res, ResMut, OptionalRes, Query, Commands or *SystemContext" },
+        .{ .file = "custom_without_contract.zig", .expected = "use Res, ResMut, OptionalRes, Query, Commands or *SystemContext" },
+        .{ .file = "duplicate_write.zig", .expected = "conflicting access to resource:duplicate_write.Score" },
+        .{ .file = "read_then_write.zig", .expected = "conflicting access to resource:read_then_write.Score" },
+        .{ .file = "write_then_read.zig", .expected = "conflicting access to resource:write_then_read.Score" },
+        .{ .file = "reader_and_writer.zig", .expected = "conflicting access to resource:core.messages.Messages(reader_and_writer.Hit)" },
+        .{ .file = "bad_return.zig", .expected = "must return void or an error union, found u32" },
+        .{ .file = "overaligned_local.zig", .expected = "exceeds the 16-byte limit" },
+        .{ .file = "invalid_callback.zig", .expected = "typed system must be a function, found comptime_int" },
+    };
+    for (compile_fail_cases) |case| {
+        const case_mod = b.createModule(.{
+            .root_source_file = b.path(b.fmt("src/core/tests/compile_fail/{s}", .{case.file})),
+            .target = target,
+            .optimize = optimize,
+        });
+        case_mod.addImport("engine", engine_mod);
+        const case_test = b.addTest(.{ .root_module = case_mod });
+        case_test.expect_errors = .{ .contains = case.expected };
+        core_tests_step.dependOn(&case_test.step);
+    }
     const arch_gameplay_fixture_mod = b.createModule(.{
         .root_source_file = b.path("tests/integration/architecture-consumer/package/src/root.zig"),
         .target = target,

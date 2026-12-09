@@ -355,8 +355,16 @@ pub fn accessOf(comptime params: []const type) Access {
     }
 }
 
+/// Signature of a typed system. Fails at compile time when `func` is not a function.
+fn fnInfo(comptime func: anytype) std.builtin.Type.Fn {
+    return switch (@typeInfo(@TypeOf(func))) {
+        .@"fn" => |info| info,
+        else => @compileError("typed system must be a function, found " ++ @typeName(@TypeOf(func))),
+    };
+}
+
 fn paramTypes(comptime func: anytype) []const type {
-    const info = @typeInfo(@TypeOf(func)).@"fn";
+    const info = fnInfo(func);
     var out: []const type = &.{};
     for (info.param_types) |maybe| {
         out = out ++ &[_]type{maybe.?};
@@ -365,7 +373,7 @@ fn paramTypes(comptime func: anytype) []const type {
 }
 
 fn heldTypes(comptime func: anytype) []const type {
-    const info = @typeInfo(@TypeOf(func)).@"fn";
+    const info = fnInfo(func);
     var out: []const type = &.{};
     for (info.param_types) |maybe| {
         out = out ++ &[_]type{Held(maybe.?)};
@@ -419,7 +427,7 @@ fn releaseHeld(comptime H: type, slot: *H) void {
 
 fn Adapter(comptime func: anytype) type {
     const Fn = @TypeOf(func);
-    const info = @typeInfo(Fn).@"fn";
+    const info = fnInfo(func);
     const Ret = info.return_type.?;
     if (@typeInfo(Ret) != .error_union and Ret != void) {
         @compileError("typed system must return void or an error union, found " ++ @typeName(Ret));
