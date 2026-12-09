@@ -27,3 +27,5 @@ Resolve their actual revisions from the consumer lockfile before reading these s
 ## Working procedure and verification
 
 Validate ABI major and struct size before accessing fields. Minor changes are append-only. Respect string lengths, ownership, callbacks and calling conventions. Never unwind across ABI. Test incompatible ABI, failed init, load/unload and rollback.
+
+Zig reflection (`reflection.native`, `reflection.codec`, `reflection.patch`) is a Zig-only contract and does not change the C ABI. Native providers must exchange validated, type-erased descriptors and must not infer layouts from Zig types.

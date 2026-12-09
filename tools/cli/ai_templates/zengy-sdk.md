@@ -15,8 +15,11 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 - [`src/bootstrap/profiles.zig`](https://github.com/zengyengine/zengy/blob/main/src/bootstrap/profiles.zig)
 - [`src/bootstrap/default_modules.zig`](https://github.com/zengyengine/zengy/blob/main/src/bootstrap/default_modules.zig)
 - [`src/core/app.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/app.zig)
+- [`src/core/reflection.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/reflection.zig)
 - [`build/modules.zig`](https://github.com/zengyengine/zengy/blob/main/build/modules.zig)
 
 ## Working procedure and verification
 
 Trace the selected facade to implementations and bootstrap ordering. Use public imports, verify the selected profile and optional providers. Check ownership and module lifetime. Never assume a proposed Game type exists.
+
+Schema ownership follows the caller. A plugin added with `App.addPlugin` owns the reflected schemas it registers during `build`, and they are revoked when it stops. A raw `engine.Module` has no plugin owner, so `registerReflectedComponent` called from its hooks creates a core-owned schema that lives until the registry is deinitialized. A raw module that needs revocation must pass an explicit owner to `reflection.native.registerFlatSchema` and unregister that owner in its stop hook.

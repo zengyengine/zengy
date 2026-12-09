@@ -146,6 +146,7 @@ The following concrete inconsistencies were verified in source files during A00 
    - `2015`: `src/ui/plume/ui_plume.zig:33` AND `src/renderer/render_3d/gpu/gpu_3d.zig:23`
    - `2018`: `src/animation/module.zig:15` AND `src/platform/input/haptics/haptics.zig:11`
    - **Assigned:** `A01` / `A04` / `A08` (allocate globally unique deterministic owner IDs or generated owner handles per module instance).
+   - **Status (A01 slice):** resolved in-tree. `json_format` → `2020`, `file_watcher` → `2022`, `physics/systems/sync` → `2023`, `testing_sdk` → `2024`, `ui_widgets` → `2025`, `ui_plume` → `2026`, `haptics` → `2027`. `tools/ci/check_architecture.py` fails on duplicate SDK owner IDs (≥ `2000`) across `.zig` files. **Still open:** `render_2d` (`2013`) and `draw_2d` (`2014`) are unique in-tree but collide with `physics-jolt` (`2013`) and `character` (`2014`) in their own repositories; those repositories need their own changes (`A09`/`A11`).
 
 2. **Desktop vs. Headless Facade Skew (`access` & `animation`):**
    - `src/zengy_headless.zig` omits `pub const access = core.access;` (present at `src/zengy.zig:6`) -> **Assigned `A02`**.

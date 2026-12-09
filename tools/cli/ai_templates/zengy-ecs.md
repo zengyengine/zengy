@@ -19,9 +19,16 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 - [`src/core/observers.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/observers.zig)
 - [`src/core/relationships.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/relationships.zig)
 - [`src/core/tasks.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/tasks.zig)
+- [`src/core/reflection.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/reflection.zig)
+- [`src/core/reflection/native.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/reflection/native.zig)
+- [`src/core/reflection/patch.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/reflection/patch.zig)
+- [`src/core/reflection/codec.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/reflection/codec.zig)
+- [`examples/reflection/main.zig`](https://github.com/zengyengine/zengy/blob/main/examples/reflection/main.zig)
 - [`src/core/tests/world_evolution_tests.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/tests/world_evolution_tests.zig)
 - [`src/core/tests/scheduler_plugin_tests.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/tests/scheduler_plugin_tests.zig)
 
 ## Working procedure and verification
 
 Find actual component registration and query examples. Verify generational handles, resource ownership, access restrictions, deferred mutations, scheduler phases and task completion. Test deterministic headless ticks, stale handles and teardown.
+
+Reflected components: put a `pub const reflection = .{ .namespace, .name, .version, .fields = ... }` declaration on the struct and call `app.registerReflectedComponent(T)`. Field bounds (`min`, `max`, `read_only`) come from that declaration. Edit values with `reflection.patch.patchComponent`, which validates the whole patch before one `World.set` commit, and save nested values with `reflection.codec.encodeTyped` / `decodeTyped`. Reflection is opt-in: components without the declaration keep using `registerComponent`. Verify the patch and codec error sets and the decode limits in the source before relying on them.
