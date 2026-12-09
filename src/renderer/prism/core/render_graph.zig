@@ -1,7 +1,10 @@
 //! Render pass graph with owner-scoped extensions (`src/renderer/prism/core/render_graph.zig`, A07.2).
 //!
-//! `RenderGraph` holds render resources, extractors (A07.1) and passes. Every mutation compiles the whole graph before
-//! it is kept: a rejected pass, extractor or unload leaves the graph exactly as it was.
+//! `RenderGraph` holds render resources and passes. Its extractors (A07.1) live in an `ExtractRegistry` that the graph
+//! borrows. In an App that registry is `ExtractState.registry` of the `render.extract` schedule, which is the only
+//! place where extraction runs. `runFrame` reads the lanes that schedule published and never extracts on its own.
+//! Every mutation compiles the whole graph before it is kept: a rejected pass, extractor or unload leaves the graph
+//! exactly as it was.
 //!
 //! Model:
 //! - An extractor publishes one `extracted` resource that has the extractor's name. Extractors run before all passes.
@@ -26,11 +29,11 @@
 //! Lifecycle: `unloadOwner(owner)` removes the owner's passes, extractors and resources. It is refused with
 //! `OwnerInUse` when any other owner depends on them, where dependency means a read or write of their resources, an
 //! `after` / `before` edge, or a graph that would no longer validate. Owner 0 (the host) cannot be unloaded.
-//! Passes hold no GPU objects here, so there is no retirement step; callers that own GPU state release it after
+//! `deinit` removes from the borrowed registry the extractors this graph registered, so the registry must outlive the
+//! graph. Passes hold no GPU objects here, so there is no retirement step; callers that own GPU state release it after
 //! `unloadOwner` returns.
 
 const std = @import("std");
-const engine = @import("engine");
 const pass_graph = @import("pass_graph.zig");
 const render_resources = @import("render_resources.zig");
 const extract = @import("extract.zig");
@@ -45,7 +48,8 @@ pub const PassFailurePolicy = pass_graph.PassFailurePolicy;
 pub const PassExecuteFn = *const fn (ctx: ?*anyopaque, lanes: *const extract.ExtractRegistry) anyerror!void;
 
 /// Errors returned by `RenderGraph` operations. An error always leaves the graph unchanged, except that
-/// `OutOfMemory` may be returned by a final refresh in `unloadOwner`.
+/// `OutOfMemory` may be returned by a final refresh in `unloadOwner`. `NoPublishedFrame` is returned by `runFrame`
+/// before the first frame of the extraction registry has been published.
 pub const RenderGraphError = render_resources.ResourceError || extract.ExtractError || error{
     InvalidPassName,
     DuplicatePass,
@@ -58,6 +62,7 @@ pub const RenderGraphError = render_resources.ResourceError || extract.ExtractEr
     CyclicPassDependency,
     InvalidOwner,
     OwnerInUse,
+    NoPublishedFrame,
 };
 
 /// Declaration request for one pass.
@@ -103,8 +108,8 @@ pub const UnloadReport = struct {
 
 /// Result of one `runFrame` call.
 pub const RunReport = struct {
-    /// Extraction result for the frame.
-    frame: extract.ExtractRegistry.FrameReport,
+    /// Epoch of the published frame whose lanes the passes read.
+    epoch: u64,
     /// Passes whose `execute` returned without error.
     passes_run: usize = 0,
     /// Passes skipped after a failure under `skip_pass`.
@@ -113,30 +118,35 @@ pub const RunReport = struct {
     passes_fallback: usize = 0,
 };
 
-/// Render resources, extractors and passes with owner-scoped lifecycle and deterministic compiled order.
+/// Render resources and passes with owner-scoped lifecycle and deterministic compiled order. The extractors are
+/// registered in the borrowed `extracts` registry; the graph never extracts and never frees that registry.
 pub const RenderGraph = struct {
     allocator: std.mem.Allocator,
     resources: render_resources.RenderResourceRegistry,
-    extracts: extract.ExtractRegistry,
+    /// Borrowed extraction registry. Owned by the caller; in an App it is `ExtractState.registry`. Must outlive the graph.
+    extracts: *extract.ExtractRegistry,
     passes: std.ArrayList(PassRecord) = .empty,
     /// Compiled order of the current state. Always valid: every mutation replaces it only on success.
     order: std.ArrayList(Step) = .empty,
 
-    /// Creates an empty graph. Every allocation uses `allocator`.
-    pub fn init(allocator: std.mem.Allocator) RenderGraph {
+    /// Creates an empty graph whose extractors live in `extracts`. Every allocation of the graph uses `allocator`.
+    pub fn init(allocator: std.mem.Allocator, extracts: *extract.ExtractRegistry) RenderGraph {
         return .{
             .allocator = allocator,
             .resources = render_resources.RenderResourceRegistry.init(allocator),
-            .extracts = extract.ExtractRegistry.init(allocator),
+            .extracts = extracts,
         };
     }
 
-    /// Releases every pass, extractor, resource and the compiled order.
+    /// Releases every pass, resource and the compiled order. Removes from the borrowed registry each extractor that
+    /// this graph registered, and leaves every other extractor of that registry in place.
     pub fn deinit(self: *RenderGraph) void {
+        for (self.resources.records.items) |record| {
+            if (record.kind == .extracted) _ = self.extracts.unregisterName(record.name);
+        }
         for (self.passes.items) |*pass| pass.deinit(self.allocator);
         self.passes.deinit(self.allocator);
         self.order.deinit(self.allocator);
-        self.extracts.deinit();
         self.resources.deinit();
     }
 
@@ -165,9 +175,10 @@ pub const RenderGraph = struct {
         };
     }
 
-    /// Registers an extractor and declares its `extracted` output resource (same name). Extractors run before every
-    /// pass. On any error both the extractor and its resource are removed again.
-    /// Errors: `InvalidExtractorName`, `DuplicateExtractor`, `DuplicateResource`, `OutOfMemory`.
+    /// Registers an extractor in the borrowed registry and declares its `extracted` output resource (same name).
+    /// Extractors run before every pass, in the frame that the `render.extract` schedule publishes. On any error both the
+    /// extractor and its resource are removed again. Errors: `InvalidExtractorName`, `DuplicateExtractor`,
+    /// `DuplicateResource`, `OutOfMemory`.
     pub fn registerExtractor(self: *RenderGraph, desc: extract.ExtractDescriptor) RenderGraphError!void {
         if (desc.name.len == 0) return error.InvalidExtractorName;
         try self.resources.declare(.{ .name = desc.name, .owner_id = desc.owner_id, .kind = .extracted });
@@ -206,7 +217,8 @@ pub const RenderGraph = struct {
         return report;
     }
 
-    /// Returns the compiled order of the current state. The slice is valid until the next mutation.
+    /// Returns the compiled order of the current state. The slice is valid until the next mutation. Extractor steps
+    /// index the borrowed registry as it was at the last graph mutation.
     pub fn compiled(self: *const RenderGraph) []const Step {
         return self.order.items;
     }
@@ -224,16 +236,18 @@ pub const RenderGraph = struct {
         return self.passes.items.len;
     }
 
-    /// Runs one frame: extraction first (publishing the lanes), then the passes in compiled order. A pass failure
-    /// follows the pass's policy: `abort_frame` returns the error, while `skip_pass` and `fallback` count the pass and
-    /// continue. Errors: extraction errors and `abort_frame` pass errors, both as returned by the callbacks.
-    pub fn runFrame(self: *RenderGraph, world: *const engine.World) anyerror!RunReport {
-        const frame = try self.extracts.extractFrame(world);
-        var report = RunReport{ .frame = frame };
+    /// Runs the passes of one frame in compiled order against the lanes that the extraction registry published last.
+    /// Extraction does not happen here: the `render.extract` schedule (or its test stand-in, a direct
+    /// `ExtractRegistry.extractFrame`) publishes the frame first. A pass failure follows the pass's policy:
+    /// `abort_frame` returns the error, while `skip_pass` and `fallback` count the pass and continue.
+    /// Errors: `NoPublishedFrame` before the first publication, and `abort_frame` pass errors as returned by the callbacks.
+    pub fn runFrame(self: *RenderGraph) anyerror!RunReport {
+        if (self.extracts.published_epoch == 0) return error.NoPublishedFrame;
+        var report = RunReport{ .epoch = self.extracts.published_epoch };
         for (self.order.items) |step| {
             if (step.kind != .pass) continue;
             const pass = &self.passes.items[step.index];
-            pass.execute(pass.ctx, &self.extracts) catch |err| switch (pass.failure) {
+            pass.execute(pass.ctx, self.extracts) catch |err| switch (pass.failure) {
                 .abort_frame => return err,
                 .skip_pass => {
                     report.passes_skipped += 1;

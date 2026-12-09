@@ -1,0 +1,420 @@
+//! Prism A07.2 pass-graph tests (`src/renderer/prism/tests/render_pass_graph_tests.zig`): one extraction path shared with
+//! the `render.extract` schedule, the built-in pass table checked against the renderer's own compiled order, and the
+//! extension lifecycle through `ExtensionRegistry`. Everything here runs headless, without a window or GPU.
+
+const std = @import("std");
+const testing = std.testing;
+const engine = @import("engine");
+const prism = @import("prism");
+
+const extract = prism.extract;
+const schedule = prism.extract_schedule;
+const pass_kinds = prism.pass_kinds;
+const ExtensionRegistry = prism.extensions.ExtensionRegistry;
+const ExtractRegistry = extract.ExtractRegistry;
+const ExtractState = schedule.ExtractState;
+const PassDescriptor = prism.render_graph.PassDescriptor;
+const RenderGraph = prism.render_graph.RenderGraph;
+const RunReport = prism.render_graph.RunReport;
+const PassKind = prism.PassKind;
+const ResMut = engine.system_params.ResMut;
+
+const dt: f64 = 1.0 / 60.0;
+
+const WindSettings = struct { direction: f32, strength: f32 };
+const WindUniform = struct { direction: f32, strength: f32 };
+const Hidden = struct { tag: u32 };
+const Other = struct { id: u32 };
+
+fn extractWind(source: *const WindSettings) WindUniform {
+    return .{ .direction = source.direction, .strength = source.strength };
+}
+
+const WithoutHidden = extract.ComponentExtractor(WindSettings, WindUniform, extractWind, .{ .without = &.{Hidden} });
+const WithOther = extract.ComponentExtractor(WindSettings, WindUniform, extractWind, .{ .with = &.{Other} });
+
+/// Every Forward+ feature on, so that `buildDefaultForwardPlusGraph` holds all fourteen renderer passes.
+const all_features = prism.ForwardPlusGraphOptions{
+    .enable_shadows = true,
+    .enable_local_shadows = true,
+    .enable_dynamic_gi = true,
+    .enable_ssao = true,
+    .enable_screen_transport = true,
+    .enable_volumetric = true,
+    .enable_taa = true,
+    .enable_motion_blur = true,
+    .enable_depth_of_field = true,
+    .enable_auto_exposure = true,
+    .enable_bloom = true,
+};
+
+fn noopExecute(_: ?*anyopaque, _: *const ExtractRegistry) anyerror!void {}
+
+fn noopHook(_: ?*anyopaque, _: *prism.RenderExtensionContext) anyerror!void {}
+
+fn pass(name: []const u8, owner: u64, inputs: []const []const u8, outputs: []const []const u8) PassDescriptor {
+    return .{ .name = name, .owner_id = owner, .inputs = inputs, .outputs = outputs, .execute = noopExecute };
+}
+
+fn sameRows(got: []const extract.Row(WindUniform), want: []const extract.Row(WindUniform)) bool {
+    if (got.len != want.len) return false;
+    for (got, want) |a, b| {
+        if (a.entity_guid != b.entity_guid) return false;
+        if (a.value.direction != b.value.direction or a.value.strength != b.value.strength) return false;
+    }
+    return true;
+}
+
+fn containsName(names: []const []const u8, name: []const u8) bool {
+    for (names) |candidate| {
+        if (std.mem.eql(u8, candidate, name)) return true;
+    }
+    return false;
+}
+
+fn kindOfName(name: []const u8) ?PassKind {
+    for (pass_kinds.table) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return entry.kind;
+    }
+    return null;
+}
+
+/// Checks the compiled node names one by one (`expectEqualSlices` would compare the slice pointers, not the text).
+fn expectCompiledNames(graph: *const RenderGraph, expected: []const []const u8) !void {
+    try testing.expectEqual(expected.len, graph.compiled().len);
+    for (expected, graph.compiled()) |name, step| try testing.expectEqualStrings(name, graph.stepName(step));
+}
+
+/// Checks that the compiled order is exactly the built-in table, in table order.
+fn expectBuiltinOrder(graph: *const RenderGraph) !void {
+    try testing.expectEqual(pass_kinds.table.len, graph.compiled().len);
+    for (pass_kinds.table, graph.compiled()) |entry, step| try testing.expectEqualStrings(entry.name, graph.stepName(step));
+}
+
+/// Pass body of the single-path fixture: compares the lanes it reads with a direct extraction of the same world.
+const Compare = struct {
+    expected: *const ExtractRegistry,
+    runs: usize = 0,
+};
+
+fn comparePass(ctx: ?*anyopaque, lanes: *const ExtractRegistry) anyerror!void {
+    const compare: *Compare = @ptrCast(@alignCast(ctx.?));
+    for ([_][]const u8{ "weather.wind", "weather.other" }) |name| {
+        const got = lanes.lane(name) orelse return error.MissingLane;
+        const want = compare.expected.lane(name) orelse return error.MissingLane;
+        if (!sameRows(got.rows(WindUniform).?, want.rows(WindUniform).?)) return error.LaneMismatch;
+    }
+    compare.runs += 1;
+}
+
+/// App resource that hands the graph to a system of `render.extract`, ordered after the publish system.
+const GraphRef = struct {
+    graph: *RenderGraph,
+    report: RunReport = .{ .epoch = 0 },
+};
+
+fn runGraph(ref: ResMut(GraphRef)) anyerror!void {
+    ref.get().report = try ref.get().graph.runFrame();
+}
+
+test "single extraction path: passes read the lanes render.extract published, equal to a direct extraction of the same world" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const id = try schedule.install(&app, .{});
+
+    const visible = try app.world.spawn();
+    try app.world.set(visible, WindSettings, .{ .direction = 1, .strength = 2 });
+    try app.world.set(visible, Other, .{ .id = 9 });
+    const plain = try app.world.spawn();
+    try app.world.set(plain, WindSettings, .{ .direction = 3, .strength = 4 });
+    const hidden = try app.world.spawn();
+    try app.world.set(hidden, WindSettings, .{ .direction = 5, .strength = 6 });
+    try app.world.set(hidden, Hidden, .{ .tag = 1 });
+    const unrelated = try app.world.spawn();
+    try app.world.set(unrelated, Other, .{ .id = 5 });
+
+    // The old path: these extractors run directly on the same world, which is what `RenderGraph.runFrame` did itself.
+    var direct = ExtractRegistry.init(testing.allocator);
+    defer direct.deinit();
+    try direct.register(WithoutHidden.descriptor("weather.wind", 7));
+    try direct.register(WithOther.descriptor("weather.other", 7));
+    _ = try direct.extractFrame(&app.world);
+
+    // The new path: the same extractors live in the schedule's registry, and the graph borrows that registry.
+    const state = app.resources.get(ExtractState).?;
+    var graph = RenderGraph.init(testing.allocator, &state.registry);
+    defer graph.deinit();
+    try graph.registerExtractor(WithoutHidden.descriptor("weather.wind", 7));
+    try graph.registerExtractor(WithOther.descriptor("weather.other", 7));
+    var compare = Compare{ .expected = &direct };
+    try graph.registerPass(.{
+        .name = "weather.compare",
+        .owner_id = 7,
+        .inputs = &.{ "weather.wind", "weather.other" },
+        .ctx = &compare,
+        .execute = comparePass,
+    });
+    try app.resources.insert(GraphRef, .{ .graph = &graph });
+    try app.addTypedSystemToSchedule(id, runGraph, .{ .name = "render.passes", .after = &.{schedule.publish_system_name} });
+
+    try app.tick(dt);
+    const frame = app.resources.getConst(GraphRef).?.report;
+    try testing.expectEqual(@as(u64, 1), frame.epoch);
+    try testing.expectEqual(@as(usize, 1), frame.passes_run);
+    try testing.expectEqual(@as(usize, 1), compare.runs);
+    // Only render.extract extracted: the graph added no frame of its own.
+    try testing.expectEqual(@as(u64, 1), state.registry.published_epoch);
+    try testing.expectEqual(@as(usize, 2), state.registry.lane("weather.wind").?.count());
+    try testing.expectEqual(@as(usize, 1), state.registry.lane("weather.other").?.count());
+}
+
+test "runFrame refuses to run before render.extract has published a frame" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    try graph.registerPass(pass("host.base", 0, &.{}, &.{}));
+    try testing.expectError(error.NoPublishedFrame, graph.runFrame());
+}
+
+test "deinit removes the extractors this graph registered from the borrowed registry and keeps the others" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    try extracts.register(WithOther.descriptor("weather.plain", 0));
+    {
+        var graph = RenderGraph.init(testing.allocator, &extracts);
+        defer graph.deinit();
+        try graph.registerExtractor(WithoutHidden.descriptor("weather.wind", 7));
+        try testing.expectEqual(@as(usize, 2), extracts.count());
+    }
+    try testing.expectEqual(@as(usize, 1), extracts.count());
+    try testing.expect(extracts.lane("weather.plain") != null);
+    try testing.expect(extracts.lane("weather.wind") == null);
+}
+
+test "every PassKind except custom has one built-in pass, and its declared accesses match the renderer's Forward+ graph" {
+    for (std.enums.values(PassKind)) |kind| {
+        if (kind == .custom) {
+            try testing.expect(pass_kinds.entryFor(kind) == null);
+        } else {
+            const entry = pass_kinds.entryFor(kind) orelse return error.MissingPassKindMapping;
+            try testing.expectEqual(kind, entry.kind);
+        }
+    }
+    try testing.expectEqual(std.enums.values(PassKind).len - 1, pass_kinds.table.len);
+
+    var renderer = try prism.buildDefaultForwardPlusGraph(testing.allocator, all_features);
+    defer renderer.deinit();
+    try testing.expectEqual(renderer.passes.items.len, pass_kinds.table.len);
+    for (renderer.passes.items) |renderer_pass| {
+        const entry = pass_kinds.entryFor(renderer_pass.kind) orelse return error.MissingPassKindMapping;
+        try testing.expectEqualStrings(entry.name, renderer_pass.name);
+        var reads: usize = 0;
+        var writes: usize = 0;
+        for (renderer_pass.accesses) |access| {
+            const resource = renderer.resources.items[access.resource].name;
+            if (access.usage != .write) {
+                reads += 1;
+                try testing.expect(containsName(entry.inputs, resource));
+            }
+            if (access.usage != .read) {
+                writes += 1;
+                try testing.expect(containsName(entry.outputs, resource));
+            }
+        }
+        try testing.expectEqual(entry.inputs.len, reads);
+        try testing.expectEqual(entry.outputs.len, writes);
+    }
+}
+
+test "built-in passes compile in the renderer's order, as PassGraph compiles the Forward+ graph and as the PBR dispatch" {
+    var renderer = try prism.buildDefaultForwardPlusGraph(testing.allocator, all_features);
+    defer renderer.deinit();
+    var renderer_schedule = try renderer.compile(testing.allocator);
+    defer renderer_schedule.deinit();
+    var expected = std.ArrayList(PassKind).empty;
+    defer expected.deinit(testing.allocator);
+    for (renderer_schedule.order) |index| try expected.append(testing.allocator, renderer.passes.items[index].kind);
+
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    try pass_kinds.registerBuiltins(&graph);
+    var actual = std.ArrayList(PassKind).empty;
+    defer actual.deinit(testing.allocator);
+    for (graph.compiled()) |step| {
+        if (step.kind != .pass) continue;
+        try actual.append(testing.allocator, kindOfName(graph.stepName(step)) orelse return error.UnknownBuiltinPass);
+    }
+    try testing.expectEqualSlices(PassKind, expected.items, actual.items);
+
+    // The PBR renderer (renderer.zig, its PassGraph built by buildPrismRecordedPassGraph) records screen_transport,
+    // volumetric and then auto_exposure, and it stops the dispatch loop at the exposure pass. These three keep that order.
+    var pbr = std.ArrayList(PassKind).empty;
+    defer pbr.deinit(testing.allocator);
+    for (actual.items) |kind| switch (kind) {
+        .screen_transport, .volumetric, .auto_exposure => try pbr.append(testing.allocator, kind),
+        else => {},
+    };
+    try testing.expectEqualSlices(PassKind, &.{ .screen_transport, .volumetric, .auto_exposure }, pbr.items);
+}
+
+test "extension pass validation rejects an unknown resource, a read before write and a duplicate writer" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    try pass_kinds.registerBuiltins(&graph);
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+    try graph.declareResource(.{ .name = "weather.fog", .owner_id = 7 });
+
+    const before = graph.passCount();
+    try testing.expectError(error.UnknownResource, ext.registerPass(pass("weather.overlay", 7, &.{"weather.wind"}, &.{"weather.fog"})));
+    try testing.expectError(error.ReadBeforeWrite, ext.registerPass(pass("weather.reads_fog", 7, &.{"weather.fog"}, &.{})));
+    try testing.expectError(error.DuplicateWriterWithoutOrder, ext.registerPass(pass("weather.second_hdr", 7, &.{}, &.{"hdr_color"})));
+    try testing.expectError(error.ProtectedResourceWrite, ext.registerPass(pass("weather.swap", 7, &.{}, &.{"swapchain_color"})));
+    try testing.expectEqual(before, graph.passCount());
+    try expectBuiltinOrder(&graph);
+}
+
+test "extension pass validation rejects a cycle among extension passes and keeps the previous order" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+
+    try ext.registerPass(pass("weather.b", 7, &.{}, &.{}));
+    var a = pass("weather.a", 7, &.{}, &.{});
+    a.after = &.{"weather.b"};
+    try ext.registerPass(a);
+    // b -> a -> cycle -> b: the new pass must run after a and before b, which already runs before a.
+    var cycle = pass("weather.cycle", 7, &.{}, &.{});
+    cycle.after = &.{"weather.a"};
+    cycle.before = &.{"weather.b"};
+    try testing.expectError(error.CyclicPassDependency, ext.registerPass(cycle));
+    try testing.expectEqual(@as(usize, 2), graph.passCount());
+    try expectCompiledNames(&graph, &.{ "weather.b", "weather.a" });
+}
+
+test "an extension pass reads host resources after their writers, and its owner unload restores the built-in graph" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    try pass_kinds.registerBuiltins(&graph);
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+    try graph.declareResource(.{ .name = "weather.fog", .owner_id = 7 });
+
+    try ext.registerPass(pass("weather.fog", 7, &.{"hdr_color"}, &.{"weather.fog"}));
+    try testing.expectEqual(pass_kinds.table.len + 1, graph.passCount());
+    // Every writer of `hdr_color` runs before the reader, so the extension pass is compiled last.
+    try testing.expectEqualStrings("weather.fog", graph.stepName(graph.compiled()[graph.compiled().len - 1]));
+
+    const report = try ext.unloadOwner(7);
+    try testing.expectEqual(@as(usize, 1), report.passes.passes);
+    try testing.expectEqual(@as(usize, 1), report.passes.resources);
+    try expectBuiltinOrder(&graph);
+}
+
+test "unloading an extension through the registry removes its passes, extractors and hooks, and is refused while a pass reads their outputs" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+
+    try graph.declareResource(.{ .name = "weather.fog", .owner_id = 7 });
+    try graph.registerExtractor(WithoutHidden.descriptor("weather.wind", 7));
+    try ext.registerPass(pass("weather.fog_overlay", 7, &.{"weather.wind"}, &.{"weather.fog"}));
+    try ext.registerHook(.{ .id = "weather.fog.hook", .owner_id = 7, .point = .after_opaque, .execute = noopHook });
+    try graph.declareResource(.{ .name = "post.out", .owner_id = 8 });
+    try ext.registerPass(pass("weather.post", 8, &.{"weather.fog"}, &.{"post.out"}));
+
+    try testing.expectError(error.OwnerInUse, ext.unloadOwner(7));
+    try testing.expectEqual(@as(usize, 2), graph.passCount());
+    try testing.expectEqual(@as(usize, 1), ext.count());
+    try testing.expect(extracts.lane("weather.wind") != null);
+
+    const dependent = try ext.unloadOwner(8);
+    try testing.expectEqual(@as(usize, 1), dependent.passes.passes);
+    try testing.expectEqual(@as(usize, 0), dependent.hooks);
+
+    const owner = try ext.unloadOwner(7);
+    try testing.expectEqual(@as(usize, 1), owner.passes.passes);
+    try testing.expectEqual(@as(usize, 1), owner.passes.extractors);
+    try testing.expectEqual(@as(usize, 1), owner.hooks);
+    try testing.expectEqual(@as(usize, 0), ext.count());
+    try testing.expect(extracts.lane("weather.wind") == null);
+    try testing.expectEqual(@as(usize, 0), graph.passCount());
+    try testing.expectError(error.InvalidOwner, ext.unloadOwner(0));
+}
+
+test "a failed extension registration leaves the registry, the pass graph and the published lanes unchanged" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    const e = try world.spawn();
+    try world.set(e, WindSettings, .{ .direction = 1, .strength = 2 });
+
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+
+    // Registered in the shared registry without a graph resource, the way a schedule plugin registers an extractor.
+    try extracts.register(WithOther.descriptor("weather.plain", 0));
+    try graph.registerExtractor(WithoutHidden.descriptor("weather.wind", 7));
+    try graph.registerPass(pass("host.present", 0, &.{}, &.{}));
+    _ = try extracts.extractFrame(&world);
+    try expectCompiledNames(&graph, &.{ "weather.plain", "weather.wind", "host.present" });
+
+    const lanes = extracts.lane("weather.wind").?.rows(WindUniform).?;
+    var saved: [4]extract.Row(WindUniform) = undefined;
+    const saved_len = lanes.len;
+    @memcpy(saved[0..saved_len], lanes);
+    const epoch = extracts.published_epoch;
+    const passes = graph.passCount();
+    const resources = graph.resources.count();
+    const extractors = extracts.count();
+
+    // The name is free in the graph but taken in the registry: the resource must be rolled back.
+    try testing.expectError(error.DuplicateExtractor, graph.registerExtractor(WithOther.descriptor("weather.plain", 7)));
+    try testing.expectError(error.DuplicateResource, graph.registerExtractor(WithOther.descriptor("weather.wind", 7)));
+    try testing.expectError(error.InvalidExtractorName, graph.registerExtractor(WithOther.descriptor("", 7)));
+    try testing.expectError(error.UnknownResource, ext.registerPass(pass("weather.fog", 7, &.{"weather.none"}, &.{})));
+    try testing.expectError(error.InvalidOwner, ext.registerPass(pass("host.bad", 0, &.{}, &.{})));
+    try testing.expectError(error.ProtectedResourceWrite, ext.registerPass(pass("weather.dup", 7, &.{}, &.{"weather.wind"})));
+
+    try testing.expectEqual(passes, graph.passCount());
+    try testing.expectEqual(resources, graph.resources.count());
+    try testing.expectEqual(extractors, extracts.count());
+    try testing.expectEqual(epoch, extracts.published_epoch);
+    try expectCompiledNames(&graph, &.{ "weather.plain", "weather.wind", "host.present" });
+    try testing.expect(sameRows(extracts.lane("weather.wind").?.rows(WindUniform).?, saved[0..saved_len]));
+
+    // The graph still accepts valid work afterwards.
+    try ext.registerPass(pass("weather.fog", 7, &.{"weather.wind"}, &.{}));
+    try testing.expectEqual(passes + 1, graph.passCount());
+}
+
+test "extension registration needs an attached pass graph and never owns host passes" {
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    try ext.registerHook(.{ .id = "host.hook", .owner_id = 0, .point = .before_opaque, .execute = noopHook });
+    try testing.expectError(error.PassGraphNotAttached, ext.registerPass(pass("weather.fog", 7, &.{}, &.{})));
+    try testing.expectError(error.InvalidOwner, ext.registerPass(pass("host.pass", 0, &.{}, &.{})));
+    try testing.expectError(error.InvalidOwner, ext.unloadOwner(0));
+    try testing.expectEqual(@as(usize, 1), ext.count());
+}

@@ -20,6 +20,8 @@ pub const render_resources = @import("core/render_resources.zig");
 pub const extract = @import("core/extract.zig");
 pub const extract_schedule = @import("core/extract_schedule.zig");
 pub const render_graph = @import("core/render_graph.zig");
+/// Built-in pass table: each renderer `PassKind` as a named `RenderGraph` pass with its render resources (A07.2).
+pub const pass_kinds = @import("core/pass_kinds.zig");
 pub const snapshot = @import("core/snapshot.zig");
 pub const editor_api = @import("core/editor_api.zig");
 pub const temporal = @import("features/temporal.zig");

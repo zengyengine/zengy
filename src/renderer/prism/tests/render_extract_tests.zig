@@ -180,7 +180,9 @@ fn expectOrder(graph: *const RenderGraph, expected: []const []const u8) !void {
 }
 
 test "pass graph rejects an unknown input and leaves the graph unchanged" {
-    var graph = RenderGraph.init(testing.allocator);
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
     defer graph.deinit();
     try graph.declareResource(.{ .name = "fog.out" });
     try testing.expectError(error.UnknownResource, graph.registerPass(pass("fog", 0, &.{"weather.wind"}, &.{"fog.out"})));
@@ -189,7 +191,9 @@ test "pass graph rejects an unknown input and leaves the graph unchanged" {
 }
 
 test "pass graph rejects a read that must come before every writer" {
-    var graph = RenderGraph.init(testing.allocator);
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
     defer graph.deinit();
     try graph.declareResource(.{ .name = "data" });
     try graph.declareResource(.{ .name = "orphan" });
@@ -203,7 +207,9 @@ test "pass graph rejects a read that must come before every writer" {
 }
 
 test "pass graph rejects a cycle and keeps the previous valid order" {
-    var graph = RenderGraph.init(testing.allocator);
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
     defer graph.deinit();
     try graph.registerPass(pass("a", 0, &.{}, &.{}));
     var b = pass("b", 0, &.{}, &.{});
@@ -219,7 +225,9 @@ test "pass graph rejects a cycle and keeps the previous valid order" {
 }
 
 test "pass graph rejects a second writer without an order and accepts an ordered one" {
-    var graph = RenderGraph.init(testing.allocator);
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
     defer graph.deinit();
     try graph.declareResource(.{ .name = "shared" });
     try graph.registerPass(pass("first", 0, &.{}, &.{"shared"}));
@@ -233,9 +241,13 @@ test "pass graph rejects a second writer without an order and accepts an ordered
 }
 
 test "compiled order is deterministic and independent of registration order" {
-    var forward = RenderGraph.init(testing.allocator);
+    var forward_extracts = ExtractRegistry.init(testing.allocator);
+    defer forward_extracts.deinit();
+    var forward = RenderGraph.init(testing.allocator, &forward_extracts);
     defer forward.deinit();
-    var backward = RenderGraph.init(testing.allocator);
+    var backward_extracts = ExtractRegistry.init(testing.allocator);
+    defer backward_extracts.deinit();
+    var backward = RenderGraph.init(testing.allocator, &backward_extracts);
     defer backward.deinit();
     const names = [_][]const u8{ "c.pass", "a.pass", "b.pass" };
 
@@ -255,7 +267,9 @@ test "extractors run before passes and passes read their published lanes" {
     const e = try world.spawn();
     try world.set(e, WindSettings, .{ .direction = 1, .strength = 2 });
 
-    var graph = RenderGraph.init(testing.allocator);
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
     defer graph.deinit();
     try graph.registerExtractor(WithoutHidden.descriptor("weather.wind", 7));
     var probe = FogProbe{};
@@ -264,7 +278,10 @@ test "extractors run before passes and passes read their published lanes" {
     fog.execute = fogExecute;
     try graph.registerPass(fog);
 
-    const report = try graph.runFrame(&world);
+    // The render.extract schedule publishes the frame. The graph only reads what was published.
+    _ = try extracts.extractFrame(&world);
+    const report = try graph.runFrame();
+    try testing.expectEqual(@as(u64, 1), report.epoch);
     try testing.expectEqual(@as(usize, 1), report.passes_run);
     try testing.expectEqual(@as(usize, 1), probe.rows);
     try testing.expectEqual(prism.render_graph.Step.Kind.extract, graph.compiled()[0].kind);
@@ -279,7 +296,9 @@ fn fogExecute(ctx: ?*anyopaque, lanes: *const ExtractRegistry) anyerror!void {
 }
 
 test "owner unload removes its passes, extractors and resources, and is refused while another pass depends on them" {
-    var graph = RenderGraph.init(testing.allocator);
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
     defer graph.deinit();
     try graph.declareResource(.{ .name = "scene.color", .kind = .host });
     try graph.declareResource(.{ .name = "fog.out", .owner_id = 7 });
@@ -290,8 +309,8 @@ test "owner unload removes its passes, extractors and resources, and is refused 
 
     try testing.expectError(error.OwnerInUse, graph.unloadOwner(7));
     try testing.expectEqual(@as(usize, 2), graph.passCount());
-    try testing.expectEqual(@as(usize, 1), graph.extracts.count());
-    try testing.expect(graph.extracts.lane("weather.wind") != null);
+    try testing.expectEqual(@as(usize, 1), extracts.count());
+    try testing.expect(extracts.lane("weather.wind") != null);
 
     const post = try graph.unloadOwner(8);
     try testing.expectEqual(@as(usize, 1), post.passes);
@@ -302,12 +321,14 @@ test "owner unload removes its passes, extractors and resources, and is refused 
     try testing.expectEqual(@as(usize, 1), fog.extractors);
     try testing.expectEqual(@as(usize, 2), fog.resources);
     try testing.expectEqual(@as(usize, 0), graph.compiled().len);
-    try testing.expect(graph.extracts.lane("weather.wind") == null);
+    try testing.expect(extracts.lane("weather.wind") == null);
     try testing.expect(graph.resources.find("scene.color") != null);
 }
 
 test "owner unload is refused by an ordering edge and the host cannot be unloaded" {
-    var graph = RenderGraph.init(testing.allocator);
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
     defer graph.deinit();
     try graph.registerPass(pass("host.base", 0, &.{}, &.{}));
     try graph.registerPass(pass("ext.base", 7, &.{}, &.{}));
@@ -321,7 +342,9 @@ test "owner unload is refused by an ordering edge and the host cannot be unloade
 }
 
 test "passes cannot write extracted or host resources unless they are host passes" {
-    var graph = RenderGraph.init(testing.allocator);
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
     defer graph.deinit();
     try graph.declareResource(.{ .name = "swapchain", .kind = .host });
     try graph.registerExtractor(WithoutHidden.descriptor("weather.wind", 7));
@@ -339,7 +362,9 @@ fn failingExecute(_: ?*anyopaque, _: *const ExtractRegistry) anyerror!void {
 test "runFrame applies each pass failure policy" {
     var world = newWorld();
     defer world.deinit();
-    var graph = RenderGraph.init(testing.allocator);
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
     defer graph.deinit();
     try graph.registerExtractor(WithoutHidden.descriptor("weather.wind", 0));
     var skipped = pass("skip.me", 0, &.{}, &.{});
@@ -351,16 +376,20 @@ test "runFrame applies each pass failure policy" {
     fallback.failure = .fallback;
     try graph.registerPass(fallback);
 
-    const report = try graph.runFrame(&world);
+    _ = try extracts.extractFrame(&world);
+    const report = try graph.runFrame();
     try testing.expectEqual(@as(usize, 0), report.passes_run);
     try testing.expectEqual(@as(usize, 1), report.passes_skipped);
     try testing.expectEqual(@as(usize, 1), report.passes_fallback);
-    try testing.expectEqual(@as(u64, 1), report.frame.epoch);
+    try testing.expectEqual(@as(u64, 1), report.epoch);
 
-    var strict = RenderGraph.init(testing.allocator);
+    var strict_extracts = ExtractRegistry.init(testing.allocator);
+    defer strict_extracts.deinit();
+    var strict = RenderGraph.init(testing.allocator, &strict_extracts);
     defer strict.deinit();
     var boom = pass("boom", 0, &.{}, &.{});
     boom.execute = failingExecute;
     try strict.registerPass(boom);
-    try testing.expectError(error.InjectedFailure, strict.runFrame(&world));
+    _ = try strict_extracts.extractFrame(&world);
+    try testing.expectError(error.InjectedFailure, strict.runFrame());
 }

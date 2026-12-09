@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const types = @import("types.zig");
+const render_graph = @import("render_graph.zig");
 const graphics = @import("graphics");
 
 const gpu = graphics.gpu;
@@ -60,17 +61,59 @@ pub const RenderExtensionHook = struct {
     execute: RenderHookFn,
 };
 
-/// Registry managing versioned third-party render hooks with deterministic ordering and owner revocation.
+/// Errors returned by `ExtensionRegistry.registerPass`.
+pub const ExtensionPassError = render_graph.RenderGraphError || error{PassGraphNotAttached};
+
+/// Counts returned by `ExtensionRegistry.unloadOwner`.
+pub const ExtensionUnloadReport = struct {
+    /// Render hooks removed for the owner.
+    hooks: usize = 0,
+    /// Passes, extractors and resources removed from the attached pass graph.
+    passes: render_graph.UnloadReport = .{},
+};
+
+/// Registry managing versioned third-party render hooks with deterministic ordering and owner revocation. It is also
+/// the owner of extension passes: `registerPass` and `unloadOwner` route to the pass graph attached with `attachPasses`,
+/// so one registry revokes everything an owner contributed.
 pub const ExtensionRegistry = struct {
     allocator: std.mem.Allocator,
     hooks: std.ArrayList(RenderExtensionHook),
+    /// Pass graph that receives the extension passes. Borrowed: the attaching owner keeps it alive until `attachPasses`
+    /// is called again with another graph or the registry is destroyed. Null until attached.
+    passes: ?*render_graph.RenderGraph = null,
 
-    /// Initializes an empty `ExtensionRegistry`.
+    /// Initializes an empty `ExtensionRegistry` with no pass graph attached.
     pub fn init(allocator: std.mem.Allocator) ExtensionRegistry {
         return .{
             .allocator = allocator,
             .hooks = .empty,
         };
+    }
+
+    /// Routes `registerPass` and `unloadOwner` to `graph`. The graph must outlive this registry. Never fails.
+    pub fn attachPasses(self: *ExtensionRegistry, graph: *render_graph.RenderGraph) void {
+        self.passes = graph;
+    }
+
+    /// Registers a pass of an extension in the attached graph, with the owner in `desc.owner_id`. The graph validates the
+    /// pass exactly as `RenderGraph.registerPass` does. Errors: `InvalidOwner` for owner 0 (the host registers its passes
+    /// on the graph directly), `PassGraphNotAttached`, and every error of `RenderGraph.registerPass`. On error the graph
+    /// is unchanged.
+    pub fn registerPass(self: *ExtensionRegistry, desc: render_graph.PassDescriptor) ExtensionPassError!void {
+        if (desc.owner_id == 0) return error.InvalidOwner;
+        const graph = self.passes orelse return error.PassGraphNotAttached;
+        try graph.registerPass(desc);
+    }
+
+    /// Removes every pass, extractor and resource of `owner_id` from the attached graph, then every render hook of that
+    /// owner. Refused with `OwnerInUse` when another pass depends on them; then nothing is removed. Errors: `InvalidOwner`
+    /// for owner 0, `OwnerInUse`, `OutOfMemory`.
+    pub fn unloadOwner(self: *ExtensionRegistry, owner_id: u64) ExtensionPassError!ExtensionUnloadReport {
+        if (owner_id == 0) return error.InvalidOwner;
+        var report = ExtensionUnloadReport{};
+        if (self.passes) |graph| report.passes = try graph.unloadOwner(owner_id);
+        report.hooks = self.unregisterByOwner(owner_id);
+        return report;
     }
 
     /// Releases owned hook ID copies and storage.
