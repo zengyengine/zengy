@@ -64,6 +64,12 @@ pub const ui = struct {
     /// Plume toolkit.
     pub const plume = @import("ui_plume");
 };
+// Exported here, not from `engine`: the bridge imports `scene`, `graphics` and `ui_core`, which all import `engine`.
+/// Composition-to-UI bridge: declarative component templates whose props are fed by reflected composition values.
+/// `register` and `mount` create UI, `refresh` follows the source revision, `dropSource` detaches the source
+/// before it is deinitialized, and `unmount` removes the UI. The bridge borrows the `UiTree`, the registry and the
+/// source, and treats the anchor entity as data only.
+pub const ui_composition = @import("ui_composition");
 /// Static and dynamic extension APIs.
 pub const plugins = struct {
     /// Core module, service, resource, and lifecycle contracts.

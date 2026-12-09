@@ -82,17 +82,19 @@ pub const Binding = struct {
 
 /// Options of `Bridge.mount`.
 pub const MountOptions = struct {
-    /// Composition instance that `bindings` read. Required when `bindings` is not empty. Borrowed.
+    /// Composition instance that `bindings` read. Required when `bindings` is not empty. Borrowed: it must stay
+    /// valid until `Bridge.dropSource` releases this mount or `Bridge.unmount` removes it.
     source: ?*const composition.SceneInstance = null,
-    /// Reflected values that feed props. `Bridge.refresh` keeps them up to date.
+    /// Reflected values that feed props. Each is read at mount time and then kept up to date by `Bridge.refresh`.
     bindings: []const Binding = &.{},
-    /// Literal prop values, typed like their declarations. They are read once, at instantiation.
+    /// Literal prop values, typed like their declarations. They are read once, at instantiation, and not kept.
     props: []const PropEntry = &.{},
     /// Slot contents, matched by name against the spec's slots. Forwarded to the registry unchanged.
     slots: []const template.SlotContent = &.{},
     /// Optional stable key forwarded to `ComponentRegistry.instantiate`.
     stable_key: ?[]const u8 = null,
-    /// Entity that this UI represents, kept as data only. See the module comment.
+    /// Entity that this UI represents. Stored as data only: the bridge never parents UI to it, despawns it or
+    /// writes to it.
     anchor: ?EntityHandle = null,
 };
 
@@ -105,7 +107,8 @@ pub const Stats = struct {
 };
 
 /// Errors of the bridge's own validation. `register` and `mount` also return the allocation errors and the
-/// instantiation errors of `ComponentRegistry.instantiate` (for example `DuplicateStableKey`).
+/// instantiation errors of `ComponentRegistry.instantiate` (for example `DuplicateStableKey`). `refresh` returns
+/// the errors of the mount that failed first.
 pub const Error = error{
     /// A component, prop or slot name is empty.
     InvalidName,
@@ -249,6 +252,7 @@ pub const Bridge = struct {
     registry: *template.ComponentRegistry,
     components: std.ArrayList(*Component) = .empty,
     mounts: std.AutoHashMapUnmanaged(MountId, *Mount) = .empty,
+    /// Work counters of `refresh`, for diagnostics. They never change behaviour.
     stats: Stats = .{},
 
     /// Creates a bridge that drives `tree` through `registry`. Both must outlive the bridge.
@@ -288,7 +292,8 @@ pub const Bridge = struct {
 
     /// Instantiates component `component_id` under `parent_idx` (or as a root when null) and feeds its props.
     /// Literals and bindings are validated and read before the UI is created, so a rejected value creates no
-    /// node and no mount state. Returns the id that `unmount` takes. Errors: `UnknownComponent`, `UnknownProp`,
+    /// node and no mount state. The bridge borrows `options.source` until the mount is released, and copies
+    /// every value it keeps. Returns the id that `unmount` takes. Errors: `UnknownComponent`, `UnknownProp`,
     /// `UnknownSlot`, `DuplicateProp`, `MissingSource`, `UnknownNode`, `ComponentNotFound`, `PropertyNotFound`,
     /// `PropTypeMismatch`, `ValueOutOfRange`, `OutOfMemory`, and the instantiation errors of
     /// `ComponentRegistry.instantiate`.
@@ -364,8 +369,10 @@ pub const Bridge = struct {
 
     /// Brings the mounts bound to `source` up to date. A mount is read only when `source.revision` differs from
     /// the revision it last saw. A changed mount reads and validates every bound value before writing, then writes
-    /// each prop whose value changed, once. Returns the number of props written. A failing mount keeps its previous
-    /// UI and revision, and the other mounts are still processed; the first error is returned after all of them.
+    /// each prop whose value changed, once. Returns the number of props written. A mount whose read or validation
+    /// fails writes nothing and keeps its last revision, so the next call retries it. A write that fails part way
+    /// through a mount keeps the props already written and retries the rest on the next call. The other mounts
+    /// are still processed, and the first error is returned after all of them. Errors: the `Error` set.
     /// A mount whose UI instance was destroyed through the tree is inert until it is unmounted.
     pub fn refresh(self: *Bridge, source: *const composition.SceneInstance) Error!usize {
         var total: usize = 0;
@@ -385,7 +392,8 @@ pub const Bridge = struct {
     }
 
     /// Releases every subscription to `source` and keeps the affected UI at its last values. Returns the number of
-    /// mounts released. Call it before the instance is deinitialized or despawned.
+    /// mounts released. Call it before the instance is deinitialized or despawned. Afterwards `refresh(source)`
+    /// no longer touches these mounts, and `unmount` still removes their UI.
     pub fn dropSource(self: *Bridge, source: *const composition.SceneInstance) usize {
         var released: usize = 0;
         var it = self.mounts.valueIterator();
@@ -401,7 +409,7 @@ pub const Bridge = struct {
         return released;
     }
 
-    /// Number of live prop subscriptions across all mounts: one per binding.
+    /// Number of live prop subscriptions across all mounts: one per binding. Mounts released by `dropSource` hold none.
     pub fn subscriptionCount(self: *const Bridge) usize {
         var count: usize = 0;
         var it = self.mounts.valueIterator();
@@ -494,7 +502,8 @@ pub fn valueAtPath(root: *const ReflectValue, path: []const u8) ?*const ReflectV
 
 /// Converts the reflected `value` into a prop of `kind`. Optionals are unwrapped first. A string result is copied
 /// into `allocator`; release every result with `freeValue`. Errors: `PropTypeMismatch` when the reflected variant
-/// does not match `kind` exactly, or the value is absent; `ValueOutOfRange` for an unsigned value above the signed
+/// does not match `kind` (an `int` prop accepts a signed or an unsigned variant), or the value is absent;
+/// `ValueOutOfRange` for an unsigned value above the signed
 /// 64-bit maximum; `OutOfMemory`. A color is an object with `r`, `g` and `b` floats and an optional `a` float (default 1).
 pub fn readProp(allocator: std.mem.Allocator, kind: PropKind, value: *const ReflectValue) Error!PropValue {
     const v = unwrapOptional(value) orelse return error.PropTypeMismatch;
@@ -520,7 +529,8 @@ pub fn readProp(allocator: std.mem.Allocator, kind: PropKind, value: *const Refl
     };
 }
 
-/// Releases the bytes that a `PropValue` owns. Only strings own memory, so other values are a no-op.
+/// Releases the bytes that a `PropValue` owns. Only strings own memory, so other values are a no-op. Pass the same
+/// allocator that `readProp` was given.
 pub fn freeValue(allocator: std.mem.Allocator, value: PropValue) void {
     if (std.meta.activeTag(value) == .string) allocator.free(value.string);
 }

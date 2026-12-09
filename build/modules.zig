@@ -589,6 +589,19 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         bootstrap_runtime_mod.addImport("input_sdl3", input_sdl3_mod);
     }
 
+    // Composition-to-UI bridge (A09.1), exported by the `zengy` facade. `engine` must not import it: scene,
+    // graphics and ui_core all import `engine`, so such an edge would form a module cycle.
+    const ui_composition_mod = b.createModule(.{
+        .root_source_file = b.path("src/ui/composition_bridge.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    ui_composition_mod.addImport("engine", engine_mod);
+    ui_composition_mod.addImport("graphics", graphics_mod);
+    ui_composition_mod.addImport("scene", scene_mod);
+    ui_composition_mod.addImport("ui_core", ui_core_mod);
+    zengy_mod.addImport("ui_composition", ui_composition_mod);
+
     zengy_mod.addImport("engine", engine_mod);
     zengy_mod.addImport("bootstrap_runtime", bootstrap_runtime_mod);
     zengy_mod.addImport("window", window_mod);

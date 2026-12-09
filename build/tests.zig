@@ -370,6 +370,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "ui_core", .mod = ui_core_mod },
         .{ .name = "composition_bridge", .mod = composition_bridge_mod },
     }, null);
+    addModuleTest(b, ui_tests_step, "src/ui/tests/ui_composition_facade_tests.zig", target, optimize, false, &.{
+        .{ .name = "zengy", .mod = zengy_mod },
+    }, null);
 
     if (integrations) |ext| {
         addModuleTest(b, ui_tests_step, ext.markup_dep.path("tests/ui_frontends_tests.zig"), target, optimize, false, &.{
