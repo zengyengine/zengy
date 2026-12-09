@@ -77,6 +77,38 @@ const plain_catalog: composition.Catalog = .{
     .relations = &relation_bindings,
 };
 
+/// Component that holds a lease on a mesh (a managed component). Scenes write it in ZSN or in builder code.
+const Model = struct {
+    pub const reflection = .{ .namespace = "test", .name = "Model", .version = 1 };
+    mesh: assets.AssetLease(Mesh) = .{},
+    tag: u32 = 0,
+};
+const model_ref: TypeRef = .{ .namespace = "test", .name = "Model" };
+const other_uri = "project://models/other.bin";
+/// `count` copies of `byte`, built at compile time.
+fn repeatedByte(comptime byte: u8, comptime count: usize) []const u8 {
+    comptime var out: []const u8 = "";
+    inline for (0..count) |_| out = out ++ &[_]u8{byte};
+    return out;
+}
+
+/// A normalized URI one byte longer than the lease capacity, so it must be rejected and never truncated.
+const overlong_uri = "project://models/" ++ repeatedByte('x', assets.max_uri_bytes + 1 - "project://models/".len - ".bin".len) ++ ".bin";
+
+const model_bindings = [_]composition.ComponentBinding{
+    composition.componentBinding(Model),
+    composition.componentBinding(Health),
+};
+const model_catalog: composition.Catalog = .{
+    .components = &model_bindings,
+    .relations = &relation_bindings,
+};
+
+const model_zsn =
+    \\zsn 1;
+    \\scene Model { entity body { test.Model@1 { mesh: @asset("project://models/house.bin"), tag: 4 } } }
+;
+
 /// Asset service, lease table, World, relation registry and asset scope, initialized in place. The scope points
 /// at the other fields, so an `Env` must not move after `initEnv`.
 const Env = struct {
@@ -487,6 +519,356 @@ test "a patch that fails mid-apply at any allocation leaves the world, its entit
             try testing.expectEqual(@as(usize, 1), try relations.count(OwnedBy));
             try testing.expectEqual(@as(usize, 0), try relations.count(Parked));
         }
+    }
+    try testing.expect(succeeded);
+}
+
+/// Loads mesh bytes under `uri` without registering an importer. Used for a second asset in one test.
+fn loadMeshAt(svc: *assets.AssetService, uri: []const u8) !assets.TypedAssetHandle(Mesh) {
+    return svc.loadTypedFromBytes(Mesh, uri, "mesh-bytes", decodeMesh, destroyMesh);
+}
+
+/// Builds the scene that `model_zsn` describes: one `body` node with a Model whose mesh is `uri`.
+fn buildModel(allocator: std.mem.Allocator, uri: []const u8) !Definition {
+    var builder = try composition.Builder.init(allocator, "Model");
+    defer builder.deinit();
+    const body = try builder.entity("body", null);
+    try builder.component(body, Model{ .mesh = .{ .uri = try assets.FixedUri.normalized(uri) }, .tag = 4 });
+    try builder.assetDependency(uri);
+    return builder.finish();
+}
+
+test "a managed component decoded from ZSN or built in code acquires one lease per instance and releases it on despawn" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    const mesh_before = env.svc.refCount(mesh.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+    var parsed = try composition.zsn.parse(testing.allocator, model_zsn, &model_catalog, .{}, null);
+    defer parsed.deinit();
+    var built = try buildModel(testing.allocator, mesh_uri);
+    defer built.deinit();
+    const parsed_print = try parsed.fingerprint(testing.allocator);
+    const built_print = try built.fingerprint(testing.allocator);
+    try testing.expectEqualSlices(u8, &built_print, &parsed_print);
+
+    var from_text = try composition.load(testing.allocator, ctx, &parsed);
+    defer from_text.deinit();
+    var from_code = try composition.load(testing.allocator, ctx, &built);
+    defer from_code.deinit();
+    const text_body = from_text.find("body").?;
+    const code_body = from_code.find("body").?;
+
+    try testing.expectEqual(@as(usize, 1), env.scope.leaseCount(text_body));
+    try testing.expectEqual(@as(usize, 1), env.scope.leaseCount(code_body));
+    try testing.expectEqual(@as(usize, 2), env.table.liveCount());
+    try testing.expectEqual(mesh_before + 2, env.svc.refCount(mesh.raw));
+    const lease = env.world.getConst(text_body, Model).?.mesh;
+    try testing.expect(lease.isBound());
+    try testing.expectEqualStrings(mesh_uri, lease.assetUri());
+
+    try from_text.despawn(&env.world);
+    try testing.expectEqual(@as(usize, 1), env.table.liveCount());
+    try from_code.despawn(&env.world);
+    try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+    try testing.expectEqual(mesh_before, env.svc.refCount(mesh.raw));
+    try testing.expectEqual(@as(usize, 0), env.world.entity_count);
+}
+
+test "a managed URI the asset provider cannot resolve fails the whole load and leaves no lease or entity" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    const mesh_before = env.svc.refCount(mesh.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+    // "a" resolves and is bound first; "b" names a missing asset, so binding fails after "a" was bound.
+    var builder = try composition.Builder.init(testing.allocator, "Pair");
+    defer builder.deinit();
+    const a = try builder.entity("a", null);
+    try builder.component(a, Model{ .mesh = .{ .uri = try assets.FixedUri.normalized(mesh_uri) } });
+    const b = try builder.entity("b", null);
+    try builder.component(b, Model{ .mesh = .{ .uri = try assets.FixedUri.normalized("project://models/missing.bin") } });
+    var definition = try builder.finish();
+    defer definition.deinit();
+
+    try testing.expectError(error.UnknownAsset, composition.load(testing.allocator, ctx, &definition));
+    try testing.expectEqual(@as(usize, 0), env.world.entity_count);
+    try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+    try testing.expectEqual(@as(usize, 0), env.scope.boundEntityCount());
+    try testing.expectEqual(mesh_before, env.svc.refCount(mesh.raw));
+}
+
+test "two loads of one managed scene are independent entities that share the asset handle" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    const mesh_before = env.svc.refCount(mesh.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+    var definition = try buildModel(testing.allocator, mesh_uri);
+    defer definition.deinit();
+    var first = try composition.load(testing.allocator, ctx, &definition);
+    defer first.deinit();
+    var second = try composition.load(testing.allocator, ctx, &definition);
+    defer second.deinit();
+
+    const a = first.find("body").?;
+    const b = second.find("body").?;
+    try testing.expect(a.toU64() != b.toU64());
+    const lease_a = env.world.getConst(a, Model).?.mesh;
+    const lease_b = env.world.getConst(b, Model).?.mesh;
+    try testing.expect(lease_a.token.serial != lease_b.token.serial);
+    try testing.expectEqual(lease_a.handle.raw.index, lease_b.handle.raw.index);
+    try testing.expectEqual(lease_a.handle.raw.generation, lease_b.handle.raw.generation);
+    try testing.expectEqual(mesh_before + 2, env.svc.refCount(mesh.raw));
+
+    try first.despawn(&env.world);
+    try second.despawn(&env.world);
+    try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+    try testing.expectEqual(mesh_before, env.svc.refCount(mesh.raw));
+}
+
+test "a patch that changes a managed asset field goes through the scope: old lease released once, new acquired once" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh_a = try loadMesh(&env.svc, mesh_uri);
+    const mesh_b = try loadMeshAt(&env.svc, other_uri);
+    const a_before = env.svc.refCount(mesh_a.raw);
+    const b_before = env.svc.refCount(mesh_b.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+    var definition = try buildModel(testing.allocator, mesh_uri);
+    defer definition.deinit();
+    var instance = try composition.load(testing.allocator, ctx, &definition);
+    defer instance.deinit();
+    const body = instance.find("body").?;
+    try testing.expectEqual(a_before + 1, env.svc.refCount(mesh_a.raw));
+
+    var applied = try instance.apply(ctx, .{}, &.{
+        .{ .set = .{ .node = "body", .component = model_ref, .path = "mesh", .value = .{ .string = @constCast(other_uri) } } },
+    });
+    defer applied.deinit();
+    try testing.expectEqual(a_before, env.svc.refCount(mesh_a.raw));
+    try testing.expectEqual(b_before + 1, env.svc.refCount(mesh_b.raw));
+    try testing.expectEqual(@as(usize, 1), env.table.liveCount());
+    try testing.expectEqual(@as(usize, 1), env.scope.leaseCount(body));
+    try testing.expectEqualStrings(other_uri, env.world.getConst(body, Model).?.mesh.assetUri());
+    try testing.expectEqual(@as(u32, 4), env.world.getConst(body, Model).?.tag);
+
+    // The undo acquires the old asset again and releases the new one, exactly once each.
+    var undone = try instance.apply(ctx, .{}, applied.patches);
+    defer undone.deinit();
+    try testing.expectEqual(a_before + 1, env.svc.refCount(mesh_a.raw));
+    try testing.expectEqual(b_before, env.svc.refCount(mesh_b.raw));
+    try testing.expectEqualStrings(mesh_uri, env.world.getConst(body, Model).?.mesh.assetUri());
+
+    try instance.despawn(&env.world);
+    try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+    try testing.expectEqual(a_before, env.svc.refCount(mesh_a.raw));
+    try testing.expectEqual(b_before, env.svc.refCount(mesh_b.raw));
+}
+
+test "a managed component without an asset scope fails explicitly and the World is unchanged" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    _ = try loadMeshAt(&env.svc, other_uri);
+    const mesh_before = env.svc.refCount(mesh.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+    const ctx_without_scope: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog };
+
+    var definition = try buildModel(testing.allocator, mesh_uri);
+    defer definition.deinit();
+    try testing.expectError(error.MissingAssetScope, composition.load(testing.allocator, ctx_without_scope, &definition));
+    try testing.expectEqual(@as(usize, 0), env.world.entity_count);
+    try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+
+    var instance = try composition.load(testing.allocator, ctx, &definition);
+    defer instance.deinit();
+    const body = instance.find("body").?;
+    try testing.expectError(error.MissingAssetScope, instance.apply(ctx_without_scope, .{}, &.{
+        .{ .set = .{ .node = "body", .component = model_ref, .path = "mesh", .value = .{ .string = @constCast(other_uri) } } },
+    }));
+    try testing.expectError(error.MissingAssetScope, instance.apply(ctx_without_scope, .{}, &.{
+        .{ .remove_component = .{ .node = "body", .component = model_ref } },
+    }));
+    try testing.expectEqual(@as(u64, 0), instance.revision);
+    try testing.expectEqualStrings(mesh_uri, env.world.getConst(body, Model).?.mesh.assetUri());
+    try testing.expectEqual(mesh_before + 1, env.svc.refCount(mesh.raw));
+    try testing.expectEqual(@as(usize, 1), env.table.liveCount());
+    try instance.despawn(&env.world);
+}
+
+test "a patch whose managed URI cannot be resolved changes no component and no lease" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    const other = try loadMeshAt(&env.svc, other_uri);
+    const mesh_before = env.svc.refCount(mesh.raw);
+    const other_before = env.svc.refCount(other.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+    var builder = try composition.Builder.init(testing.allocator, "Pair");
+    defer builder.deinit();
+    const a = try builder.entity("a", null);
+    try builder.component(a, Model{ .mesh = .{ .uri = try assets.FixedUri.normalized(mesh_uri) } });
+    const b = try builder.entity("b", null);
+    try builder.component(b, Model{ .mesh = .{ .uri = try assets.FixedUri.normalized(mesh_uri) } });
+    var definition = try builder.finish();
+    defer definition.deinit();
+    var instance = try composition.load(testing.allocator, ctx, &definition);
+    defer instance.deinit();
+    const entity_a = instance.find("a").?;
+    try testing.expectEqual(mesh_before + 2, env.svc.refCount(mesh.raw));
+
+    // "a" would move to the loaded asset, but "b" names a missing one, so the whole batch is rejected.
+    try testing.expectError(error.UnknownAsset, instance.apply(ctx, .{}, &.{
+        .{ .set = .{ .node = "a", .component = model_ref, .path = "mesh", .value = .{ .string = @constCast(other_uri) } } },
+        .{ .set = .{ .node = "b", .component = model_ref, .path = "mesh", .value = .{ .string = @constCast("project://models/missing.bin") } } },
+    }));
+    try testing.expectEqual(@as(u64, 0), instance.revision);
+    try testing.expectEqualStrings(mesh_uri, env.world.getConst(entity_a, Model).?.mesh.assetUri());
+    try testing.expectEqual(mesh_before + 2, env.svc.refCount(mesh.raw));
+    try testing.expectEqual(other_before, env.svc.refCount(other.raw));
+    try testing.expectEqual(@as(usize, 2), env.table.liveCount());
+}
+
+test "removing a managed component releases its lease, and undoing the removal acquires it again" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    const mesh_before = env.svc.refCount(mesh.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+    var definition = try buildModel(testing.allocator, mesh_uri);
+    defer definition.deinit();
+    var instance = try composition.load(testing.allocator, ctx, &definition);
+    defer instance.deinit();
+    const body = instance.find("body").?;
+
+    var removed = try instance.apply(ctx, .{}, &.{.{ .remove_component = .{ .node = "body", .component = model_ref } }});
+    defer removed.deinit();
+    try testing.expect(!env.world.has(body, Model));
+    try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+    try testing.expectEqual(mesh_before, env.svc.refCount(mesh.raw));
+
+    var restored = try instance.apply(ctx, .{}, removed.patches);
+    defer restored.deinit();
+    try testing.expect(env.world.getConst(body, Model).?.mesh.isBound());
+    try testing.expectEqual(@as(usize, 1), env.table.liveCount());
+    try testing.expectEqual(mesh_before + 1, env.svc.refCount(mesh.raw));
+    try instance.despawn(&env.world);
+    try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+}
+
+test "a managed URI longer than the lease capacity is rejected by the patch before any change" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    const mesh_before = env.svc.refCount(mesh.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+    var definition = try buildModel(testing.allocator, mesh_uri);
+    defer definition.deinit();
+    var instance = try composition.load(testing.allocator, ctx, &definition);
+    defer instance.deinit();
+    const body = instance.find("body").?;
+
+    try testing.expectError(error.InvalidComponentValue, instance.apply(ctx, .{}, &.{
+        .{ .set = .{ .node = "body", .component = model_ref, .path = "mesh", .value = .{ .string = @constCast(overlong_uri) } } },
+    }));
+    try testing.expectEqual(@as(u64, 0), instance.revision);
+    try testing.expectEqualStrings(mesh_uri, env.world.getConst(body, Model).?.mesh.assetUri());
+    try testing.expectEqual(mesh_before + 1, env.svc.refCount(mesh.raw));
+    try instance.despawn(&env.world);
+}
+
+test "a patch that changes only a non-asset field of a managed component keeps its lease" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    const mesh_before = env.svc.refCount(mesh.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+    var definition = try buildModel(testing.allocator, mesh_uri);
+    defer definition.deinit();
+    var instance = try composition.load(testing.allocator, ctx, &definition);
+    defer instance.deinit();
+    const body = instance.find("body").?;
+    const serial_before = env.world.getConst(body, Model).?.mesh.token.serial;
+
+    // The URI is unchanged, so the held lease is reused: same token, no release, no acquire.
+    var applied = try instance.apply(ctx, .{}, &.{
+        .{ .set = .{ .node = "body", .component = model_ref, .path = "tag", .value = .{ .unsigned = 9 } } },
+    });
+    defer applied.deinit();
+    const lease = env.world.getConst(body, Model).?.mesh;
+    try testing.expectEqual(serial_before, lease.token.serial);
+    try testing.expectEqualStrings(mesh_uri, lease.assetUri());
+    try testing.expectEqual(@as(u32, 9), env.world.getConst(body, Model).?.tag);
+    try testing.expectEqual(mesh_before + 1, env.svc.refCount(mesh.raw));
+    try testing.expectEqual(@as(usize, 1), env.table.liveCount());
+    try testing.expectEqual(@as(usize, 1), env.scope.leaseCount(body));
+
+    try instance.despawn(&env.world);
+    try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+    try testing.expectEqual(mesh_before, env.svc.refCount(mesh.raw));
+}
+
+test "a managed asset change that fails at any allocation leaves the old lease bound and the refcounts unchanged" {
+    var succeeded = false;
+    var fail_index: usize = 0;
+    while (fail_index < 512 and !succeeded) : (fail_index += 1) {
+        var env: Env = undefined;
+        try initEnv(&env);
+        defer deinitEnv(&env);
+        const mesh_a = try loadMesh(&env.svc, mesh_uri);
+        const mesh_b = try loadMeshAt(&env.svc, other_uri);
+        const a_before = env.svc.refCount(mesh_a.raw);
+        const b_before = env.svc.refCount(mesh_b.raw);
+        const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &model_catalog, .asset_scope = &env.scope };
+
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var definition = try buildModel(testing.allocator, mesh_uri);
+        defer definition.deinit();
+        var instance = try composition.load(failing.allocator(), ctx, &definition);
+        const body = instance.find("body").?;
+
+        failing.fail_index = failing.alloc_index + fail_index;
+        if (instance.apply(ctx, .{}, &.{
+            .{ .set = .{ .node = "body", .component = model_ref, .path = "mesh", .value = .{ .string = @constCast(other_uri) } } },
+        })) |applied| {
+            var undo = applied;
+            defer undo.deinit();
+            succeeded = true;
+            try testing.expectEqual(a_before, env.svc.refCount(mesh_a.raw));
+            try testing.expectEqual(b_before + 1, env.svc.refCount(mesh_b.raw));
+            try testing.expectEqualStrings(other_uri, env.world.getConst(body, Model).?.mesh.assetUri());
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(@as(u64, 0), instance.revision);
+            try testing.expectEqualStrings(mesh_uri, env.world.getConst(body, Model).?.mesh.assetUri());
+            try testing.expectEqual(a_before + 1, env.svc.refCount(mesh_a.raw));
+            try testing.expectEqual(b_before, env.svc.refCount(mesh_b.raw));
+            try testing.expectEqual(@as(usize, 1), env.scope.leaseCount(body));
+        }
+
+        try instance.despawn(&env.world);
+        try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+        try testing.expectEqual(a_before, env.svc.refCount(mesh_a.raw));
+        try testing.expectEqual(b_before, env.svc.refCount(mesh_b.raw));
+        instance.deinit();
     }
     try testing.expect(succeeded);
 }

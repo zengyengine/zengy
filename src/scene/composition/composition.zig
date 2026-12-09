@@ -125,8 +125,10 @@ pub fn validateDefinition(
     return validate.checkDefinition(allocator, def.structure(), catalog, diagnostic);
 }
 
-/// Returns a new definition: `base` with `options.patches` applied in order. `base` is unchanged,
-/// and the caller owns the result. Errors: patch errors, structural errors, `OutOfMemory`.
+/// Returns a new canonical definition: `base` with `options.patches` applied in order, and every component
+/// value normalized through `options.catalog`, so its fingerprint equals that of the same scene parsed from
+/// its ZSN text. `base` is unchanged, and the caller owns the result. Errors: patch errors, structural errors,
+/// `InvalidComponentValue`, `OutOfMemory`.
 pub fn variant(allocator: std.mem.Allocator, base: *const Definition, options: VariantOptions) Error!Definition {
     return patch_mod.variant(allocator, base, options);
 }

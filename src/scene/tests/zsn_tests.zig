@@ -7,6 +7,7 @@ const std = @import("std");
 const testing = std.testing;
 const engine = @import("engine");
 const scene = @import("scene");
+const assets = @import("assets");
 
 const composition = scene.composition;
 const zsn = composition.zsn;
@@ -56,13 +57,14 @@ const Style = struct {
 };
 
 /// Asset reference stored in a fixed buffer. Its reflected form is the plain URI string, which is how
-/// the textual format writes `@asset("...")`.
+/// the textual format writes `@asset("...")`. The capacity is the lease capacity of the asset module, so a
+/// URI that a lease could not hold is rejected here too.
 const AssetField = struct {
-    bytes: [96]u8 = @splat(0),
+    bytes: [assets.max_uri_bytes]u8 = @splat(0),
     len: u8 = 0,
 
     fn fromUri(uri: []const u8) AssetField {
-        std.debug.assert(uri.len <= 96);
+        std.debug.assert(uri.len <= assets.max_uri_bytes);
         var field: AssetField = .{ .len = @intCast(uri.len) };
         @memcpy(field.bytes[0..uri.len], uri);
         return field;
@@ -78,7 +80,7 @@ const AssetField = struct {
                 .string => |s| s,
                 else => return error.TypeMismatch,
             };
-            if (text.len > 96) return error.AdapterRejected;
+            if (text.len > assets.max_uri_bytes) return error.AdapterRejected;
             return AssetField.fromUri(text);
         }
     };
@@ -669,9 +671,9 @@ fn expectRoundTrip(def: *const Definition) !void {
     try testing.expectEqualStrings(text, again);
 }
 
-/// For a definition that is not canonical, such as a variant whose reset leaves a default absent or whose
-/// patch stores a bare `null` for an optional. The writer prints the canonical form: the text must equal the
-/// text of the canonical definition, and it must parse to the canonical fingerprint.
+/// For a definition whose values are not canonical, such as one assembled by hand with an absent default or a
+/// bare `null` for an optional. The writer prints the canonical form: the text must equal the text of the
+/// canonical definition, and it must parse to the canonical fingerprint.
 fn expectCanonicalRoundTrip(def: *const Definition) !void {
     var canonical = try composition.canonicalize(testing.allocator, def, &catalog);
     defer canonical.deinit();
@@ -963,15 +965,15 @@ test "ZSN writer writes omitted defaults explicitly, so a partial value gives th
 test "ZSN writer round-trips variants and prints the canonical text of values that patches store in another form" {
     var base = try buildLabelScene(testing.allocator, Label{});
     defer base.deinit();
-    var reset_tint = try composition.variant(testing.allocator, &base, .{ .patches = &.{
+    var reset_tint = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .reset = .{ .node = "label", .component = label_ref, .path = "tint" } },
     } });
     defer reset_tint.deinit();
-    var nulled = try composition.variant(testing.allocator, &base, .{ .patches = &.{
+    var nulled = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .set = .{ .node = "label", .component = label_ref, .path = "tint", .value = .null } },
     } });
     defer nulled.deinit();
-    var zeroed = try composition.variant(testing.allocator, &base, .{ .patches = &.{
+    var zeroed = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
         .{ .set = .{ .node = "label", .component = label_ref, .path = "layer", .value = .{ .signed = 0 } } },
     } });
     defer zeroed.deinit();
@@ -998,14 +1000,14 @@ test "ZSN writer round-trips variants and prints the canonical text of values th
 
     var enemy = try buildEnemyScene(testing.allocator, 100);
     defer enemy.deinit();
-    var elite = try composition.variant(testing.allocator, &enemy, .{ .patches = &.{
+    var elite = try composition.variant(testing.allocator, &enemy, .{ .catalog = &catalog, .patches = &.{
         .{ .set = .{ .node = "enemy", .component = health_ref, .path = "current", .value = .{ .float = 500 } } },
         .{ .set = .{ .node = "enemy", .component = health_ref, .path = "maximum", .value = .{ .float = 500 } } },
     } });
     defer elite.deinit();
     try expectRoundTrip(&elite);
 
-    var reshaped = try composition.variant(testing.allocator, &enemy, .{ .patches = &.{
+    var reshaped = try composition.variant(testing.allocator, &enemy, .{ .catalog = &catalog, .patches = &.{
         .{ .add_child = .{ .parent = "enemy", .id = "shield" } },
         .{ .remove_child = "weapon" },
         .{ .remove_component = .{ .node = "enemy", .component = health_ref } },
@@ -1013,6 +1015,48 @@ test "ZSN writer round-trips variants and prints the canonical text of values th
     } });
     defer reshaped.deinit();
     try expectRoundTrip(&reshaped);
+}
+
+test "a variant's fingerprint equals the fingerprint of the canonical ZSN text it writes" {
+    var base = try buildLabelScene(testing.allocator, Label{});
+    defer base.deinit();
+    // A bare null for an optional field, and a reset that puts the default back: both are stored in another form.
+    var nulled = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
+        .{ .set = .{ .node = "label", .component = label_ref, .path = "tint", .value = .null } },
+    } });
+    defer nulled.deinit();
+    var reset = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &.{
+        .{ .reset = .{ .node = "label", .component = label_ref, .path = "tint" } },
+    } });
+    defer reset.deinit();
+
+    for ([_]*const Definition{ &nulled, &reset }) |patched| {
+        const text = try zsn_writer.writeAlloc(testing.allocator, &catalog, patched, .{});
+        defer testing.allocator.free(text);
+        var parsed = try zsn.parse(testing.allocator, text, &catalog, .{}, null);
+        defer parsed.deinit();
+        try expectSameFingerprint(patched, &parsed);
+    }
+    try expectSameFingerprint(&base, &reset);
+}
+
+/// `count` copies of `byte`, built at compile time.
+fn repeatedByte(comptime byte: u8, comptime count: usize) []const u8 {
+    comptime var out: []const u8 = "";
+    inline for (0..count) |_| out = out ++ &[_]u8{byte};
+    return out;
+}
+
+test "an asset URI longer than the lease capacity fails explicitly and the capacity is the asset module's" {
+    const fill = comptime repeatedByte('a', assets.max_uri_bytes - "project://".len);
+    const at_capacity = "zsn 1; scene S { entity e { test.MeshRenderer { mesh: @asset(\"project://" ++ fill ++ "\") } } }";
+    const over_capacity = "zsn 1; scene S { entity e { test.MeshRenderer { mesh: @asset(\"project://" ++ fill ++ "a\") } } }";
+
+    var parsed = try zsn.parse(testing.allocator, at_capacity, &catalog, .{}, null);
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 1), parsed.asset_dependencies.len);
+    try testing.expectEqual(@as(usize, assets.max_uri_bytes), parsed.asset_dependencies[0].uri.len);
+    _ = try parseFailure(over_capacity, error.InvalidComponentValue);
 }
 
 test "ZSN writer round-trips every ZSN fixture of this file" {
