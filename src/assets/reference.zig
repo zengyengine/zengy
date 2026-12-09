@@ -8,8 +8,11 @@
 //! - `AssetLease(T)`: explicit retention issued by a `LeaseTable`. Zig has no destructors, so the
 //!   holder must call `LeaseTable.release` or the owner must be revoked. A lease value may be
 //!   copied: release is validated by a token kept in the table, so a copy cannot release twice.
+//!   A lease also stores the normalized URI it names (`FixedUri`), which is the only part a reflected
+//!   value shows. Its reflection adapter never exposes the token or the handle.
 
 const std = @import("std");
+const engine = @import("engine");
 const assets = @import("assets.zig");
 const types = @import("types.zig");
 const sources = @import("sources.zig");
@@ -18,11 +21,58 @@ const AssetService = assets.AssetService;
 const AssetHandle = types.AssetHandle;
 const TypedAssetHandle = types.TypedAssetHandle;
 
+/// Largest normalized URI, in bytes, that a lease or a diagnostic stores. Longer URIs are rejected, never truncated.
+pub const max_uri_bytes: usize = 96;
+
+/// Scratch space for URI normalization. It is larger than `max_uri_bytes` because normalization also allocates
+/// its segment list, and a URI whose normalized form fits must not fail for lack of that scratch space.
+const normalize_scratch_bytes: usize = 4096;
+
+/// Fixed storage for a normalized asset URI. A component can hold it without an allocator or a borrowed slice,
+/// and copying the value copies the URI. The zero value is the empty URI.
+pub const FixedUri = struct {
+    bytes: [max_uri_bytes]u8 = @splat(0),
+    len: u8 = 0,
+
+    /// Normalizes `uri` (default `project` scheme, lowercase scheme, cleaned path) into fixed storage.
+    /// Errors: `UriTooLong` when the normalized form exceeds `max_uri_bytes`, `InvalidAssetUri` for a malformed URI,
+    /// `PathTraversalRejected` for a `..` above the root. Allocates nothing.
+    pub fn normalized(uri: []const u8) error{ UriTooLong, InvalidAssetUri, PathTraversalRejected }!FixedUri {
+        var scratch: [normalize_scratch_bytes]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&scratch);
+        const canonical = sources.AssetUri.normalize(fba.allocator(), uri) catch |err| return switch (err) {
+            error.OutOfMemory => error.UriTooLong,
+            error.InvalidAssetUri => error.InvalidAssetUri,
+            error.PathTraversalRejected => error.PathTraversalRejected,
+        };
+        if (canonical.len > max_uri_bytes) return error.UriTooLong;
+        var out: FixedUri = .{ .len = @intCast(canonical.len) };
+        @memcpy(out.bytes[0..canonical.len], canonical);
+        return out;
+    }
+
+    /// Copies as much of `uri` as fits, without normalizing it. Used for diagnostics, which must describe the
+    /// URI the caller wrote even when that URI is invalid.
+    pub fn truncated(uri: []const u8) FixedUri {
+        const len = @min(uri.len, max_uri_bytes);
+        var out: FixedUri = .{ .len = @intCast(len) };
+        @memcpy(out.bytes[0..len], uri[0..len]);
+        return out;
+    }
+
+    /// The stored URI text. Borrowed from `self`, so it is valid only while the value is.
+    pub fn text(self: *const FixedUri) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 /// Errors reported by reference resolution, handle validation and lease bookkeeping.
 /// Loader errors pass through unchanged, except that not-found failures become `UnknownAsset`.
 pub const ReferenceError = error{
     /// The URI names no asset that a loaded cache entry or a registered source can provide.
     UnknownAsset,
+    /// The normalized URI does not fit the fixed lease storage (`max_uri_bytes`). Nothing was acquired.
+    UriTooLong,
     /// The handle belongs to an asset that is no longer loaded (generation mismatch).
     ReleasedAsset,
     /// The asset is loaded but has no typed payload, or its payload is not of the requested type.
@@ -107,6 +157,10 @@ pub const LeaseToken = struct {
 ///
 /// Holding a lease keeps the asset's retain count above zero, so `AssetService.unload` refuses
 /// to remove it. Release through the table that issued it. The zero value is `none`.
+///
+/// A lease value is a component field with two parts: the URI it names (persisted and reflected) and the
+/// runtime token and handle (never persisted). A value whose URI is set but whose token is unbound is pending:
+/// a managed write through `EntityAssetBindings` acquires it, and nothing else retains it.
 pub fn AssetLease(comptime T: type) type {
     return struct {
         /// Asset type held by this lease.
@@ -116,6 +170,9 @@ pub fn AssetLease(comptime T: type) type {
         token: LeaseToken = .{},
         /// Handle retained by the lease. It becomes stale if the asset is force-unloaded.
         handle: TypedAssetHandle(T) = .{ .raw = .{ .index = 0, .generation = 0 } },
+        /// Normalized URI of the asset this lease names. `LeaseTable.acquire` sets it and `cloneRetained` keeps it.
+        /// Empty for `none`.
+        uri: FixedUri = .{},
 
         const Self = @This();
 
@@ -131,6 +188,41 @@ pub fn AssetLease(comptime T: type) type {
         pub fn get(self: Self, service: *const AssetService) ?*const T {
             return service.getTyped(T, self.handle.raw);
         }
+
+        /// The normalized URI this lease names, or the empty string for `none`. Borrowed from `self`.
+        pub fn assetUri(self: *const Self) []const u8 {
+            return self.uri.text();
+        }
+
+        /// Copy of this value with the runtime token and handle cleared and the URI kept. The result is pending.
+        pub fn unbound(self: Self) Self {
+            return .{ .uri = self.uri };
+        }
+
+        /// Reflection adapter. A lease reflects as its URI string, which is `""` for `none`, and never shows the
+        /// token or the handle. Decoding yields a pending lease (see the type doc), so reflection never retains an
+        /// asset by itself. The type is managed, so the raw patch APIs refuse components that hold it.
+        pub const reflection_adapter = struct {
+            /// Marks this adapter as managed (see `engine.reflection.native.containsManaged`).
+            pub const managed = true;
+
+            /// Encodes the URI as a string. Errors: `error.OutOfMemory`.
+            pub fn encode(allocator: std.mem.Allocator, value: Self) std.mem.Allocator.Error!engine.ReflectValue {
+                return .{ .string = try allocator.dupe(u8, value.uri.text()) };
+            }
+
+            /// Decodes a string into a pending lease. `""` decodes to `none`. A string that is not a valid, normalized
+            /// URI of at most `max_uri_bytes` is rejected with `AdapterRejected`. Errors: `TypeMismatch`, `AdapterRejected`.
+            pub fn decode(value: *const engine.ReflectValue) error{ TypeMismatch, AdapterRejected }!Self {
+                const text = switch (value.*) {
+                    .string => |s| s,
+                    else => return error.TypeMismatch,
+                };
+                if (text.len == 0) return .none;
+                const uri = FixedUri.normalized(text) catch return error.AdapterRejected;
+                return .{ .uri = uri };
+            }
+        };
     };
 }
 
@@ -245,19 +337,24 @@ pub const LeaseTable = struct {
         return .{
             .token = .{ .table = self.id, .serial = serial, .owner = lease.token.owner },
             .handle = lease.handle,
+            .uri = lease.uri,
         };
     }
 
     /// Resolves `ref` (loading it when needed), retains it on `service` for `owner`, and records
-    /// the lease. `ref` must be an `AssetRef(T)`.
-    /// Errors: `UnknownAsset`, `AssetTypeMismatch`, loader errors, `error.OutOfMemory`.
-    /// Storage is reserved before the retain, so a failure leaves no retention behind.
+    /// the lease. `ref` is an `AssetRef(T)` or any value with an `Asset` type, a `uri` slice and a
+    /// `resolve(service)` method that returns `TypedAssetHandle(T)`, such as `providers.ProviderRef(T)`.
+    /// The lease stores the normalized URI. Errors: `UnknownAsset`, `AssetTypeMismatch`, loader errors,
+    /// `UriTooLong`, `InvalidAssetUri`, `PathTraversalRejected`, `error.OutOfMemory`.
+    /// The URI is normalized and the storage reserved before anything is loaded or retained, so a failure
+    /// leaves no retention behind.
     pub fn acquire(self: *LeaseTable, service: *AssetService, owner: u64, ref: anytype) !AssetLease(@TypeOf(ref).Asset) {
         comptime {
             if (!@hasDecl(@TypeOf(ref), "Asset")) {
                 @compileError("LeaseTable.acquire expects an AssetRef(T), found " ++ @typeName(@TypeOf(ref)));
             }
         }
+        const canonical = try FixedUri.normalized(ref.uri);
         const handle = try ref.resolve(service);
         try self.live.ensureUnusedCapacity(self.allocator, 1);
         try service.retain(handle.raw);
@@ -268,6 +365,7 @@ pub const LeaseTable = struct {
         return .{
             .token = .{ .table = self.id, .serial = serial, .owner = owner },
             .handle = handle,
+            .uri = canonical,
         };
     }
 

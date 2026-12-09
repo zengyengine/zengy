@@ -13,6 +13,12 @@
 //! A template is a description, not a loaded asset. Instancing the same template with the same table shares the
 //! loaded asset per URI, while each instance keeps its own lease and its own component data.
 //!
+//! A slot may name a provider (`DeclareOptions.provider`). Such a slot is resolved by the provider registered under
+//! that name in `BindingTable.registry`, and a missing name fails with `UnknownProvider` that names the provider.
+//!
+//! Failures can be explained per slot: when `BindingTable.report` is set, a failed instancing records the template,
+//! the component, the field and the URI that failed. A successful call leaves the report cleared.
+//!
 //! Out of scope for this slice: hot reload, cook pipeline, prefab/scene/ZSN adapters, and declared-or-discovered
 //! dependency graphs. Those belong to the resolver of the later phases.
 
@@ -21,6 +27,7 @@ const engine = @import("engine");
 const sources = @import("sources.zig");
 const reference = @import("reference.zig");
 const bindings = @import("bindings.zig");
+const providers = @import("providers.zig");
 
 const LeaseToken = reference.LeaseToken;
 
@@ -38,6 +45,10 @@ pub const AssetTemplateError = error{
     /// A required slot has neither a binding in the table nor a default URI, so instancing is refused.
     /// Nothing was acquired.
     MissingAssetBinding,
+    /// A slot names a provider that the binding table does not register. Nothing was acquired.
+    UnknownProvider,
+    /// `declareRef` was given an empty provider name.
+    InvalidProviderName,
 };
 
 /// Caller-supplied binding table for one instancing: named URIs that override the template's defaults.
@@ -46,6 +57,12 @@ pub const BindingTable = struct {
     /// Bindings keyed by component field name. Entries for names the template does not declare are ignored.
     /// When a name appears twice, the first entry wins.
     entries: []const Entry = &.{},
+    /// Registry that resolves slots which name a provider. Null means that no provider is available, so such
+    /// a slot fails with `UnknownProvider`.
+    registry: ?*const providers.ProviderRegistry = null,
+    /// Optional sink for the failing slot. Null (the default) reports only the error. It is cleared at the
+    /// start of every instancing and filled only when that instancing fails.
+    report: ?*bindings.BindingDiagnostic = null,
 
     /// One binding: `field` names an `AssetLease(U)` field and `uri` is the asset URI to use for it.
     pub const Entry = struct {
@@ -88,11 +105,13 @@ pub fn AssetTemplate(comptime T: type) type {
 
         /// One named asset reference. `field` names an `AssetLease(U)` field of `T`. `uri` is the persistable
         /// default URI, normalized and owned by the template, or `null` when the slot has none. A `required`
-        /// slot must be bound by the table or by its default.
+        /// slot must be bound by the table or by its default. `provider`, when set, is the owned name of the
+        /// provider that resolves the slot's URIs.
         pub const Slot = struct {
             field: []u8,
             uri: ?[]u8,
             required: bool,
+            provider: ?[]u8 = null,
         };
 
         /// Options for `declareRef`.
@@ -101,6 +120,14 @@ pub fn AssetTemplate(comptime T: type) type {
             uri: ?[]const u8 = null,
             /// When true (the default), instancing fails unless the table or `uri` binds the slot.
             required: bool = true,
+            /// Provider that resolves this slot's URIs, looked up by name in `BindingTable.registry`. Copied.
+            provider: ?[]const u8 = null,
+        };
+
+        /// Resolved source of one slot for one instancing: the URI and, when set, the provider that resolves it.
+        const Target = struct {
+            uri: []const u8,
+            provider: ?[]const u8,
         };
 
         const Self = @This();
@@ -120,24 +147,35 @@ pub fn AssetTemplate(comptime T: type) type {
             for (self.slots.items) |slot| {
                 self.allocator.free(slot.field);
                 if (slot.uri) |uri| self.allocator.free(uri);
+                if (slot.provider) |name| self.allocator.free(name);
             }
             self.slots.deinit(self.allocator);
             self.allocator.free(self.name);
             self.* = undefined;
         }
 
-        /// Declares the asset slot `field`, an `AssetLease(U)` field of `T`, with optional default `options.uri`.
-        /// The URI is normalized and copied; its asset type is checked when the template is instanced.
-        /// Errors: `UnknownTemplateField`, `NotAnAssetField`, `DuplicateTemplateRef`, `error.InvalidAssetUri`,
-        /// `error.PathTraversalRejected`, `error.OutOfMemory`.
+        /// Declares the asset slot `field`, an `AssetLease(U)` field of `T`, with optional default `options.uri`
+        /// and optional `options.provider`. The URI is normalized and copied; its asset type is checked when the
+        /// template is instanced. Errors: `UnknownTemplateField`, `NotAnAssetField`, `DuplicateTemplateRef`,
+        /// `InvalidProviderName`, `error.InvalidAssetUri`, `error.PathTraversalRejected`, `error.OutOfMemory`.
         pub fn declareRef(self: *Self, field: []const u8, options: DeclareOptions) !void {
             try checkAssetField(field);
             if (self.findSlot(field) != null) return error.DuplicateTemplateRef;
+            if (options.provider) |name| {
+                if (name.len == 0) return error.InvalidProviderName;
+            }
             const uri: ?[]u8 = if (options.uri) |raw| try sources.AssetUri.normalize(self.allocator, raw) else null;
             errdefer if (uri) |owned| self.allocator.free(owned);
+            const provider_copy: ?[]u8 = if (options.provider) |name| try self.allocator.dupe(u8, name) else null;
+            errdefer if (provider_copy) |owned| self.allocator.free(owned);
             const field_copy = try self.allocator.dupe(u8, field);
             errdefer self.allocator.free(field_copy);
-            try self.slots.append(self.allocator, .{ .field = field_copy, .uri = uri, .required = options.required });
+            try self.slots.append(self.allocator, .{
+                .field = field_copy,
+                .uri = uri,
+                .required = options.required,
+                .provider = provider_copy,
+            });
         }
 
         /// Number of declared slots.
@@ -147,22 +185,38 @@ pub fn AssetTemplate(comptime T: type) type {
 
         /// Instances the template into `scope.world` as a new entity and returns it.
         ///
-        /// Order: preflight (resolve every slot to a URI or to unbound, without acquiring anything), reserve
-        /// scope storage, acquire each bound slot through the scope, spawn, write the component, then hand the
-        /// tokens to the scope. If any step fails, every lease acquired so far is released and no entity remains.
-        /// Errors: `UndeclaredAssetField`, `MissingAssetBinding`, `UnknownAsset`, `AssetTypeMismatch`, loader
-        /// errors, `error.OutOfMemory`, and World errors from `spawn` or `set`.
+        /// Order: preflight (resolve every slot to a URI, a provider or unbound, without acquiring anything), reserve
+        /// scope storage, acquire each bound slot through the scope or its provider, spawn, write the component, then
+        /// hand the tokens to the scope. If any step fails, every lease acquired so far is released and no entity remains.
+        /// When `table.report` is set it is cleared first, and a failure fills it with the failing slot, or with only
+        /// the template and component when the failure is not tied to a slot.
+        /// Errors: `UndeclaredAssetField`, `MissingAssetBinding`, `UnknownProvider`, `UnknownAsset`,
+        /// `AssetTypeMismatch`, loader errors, `UriTooLong`, `error.OutOfMemory`, and World errors from `spawn` or `set`.
         pub fn instantiate(self: *const Self, scope: *bindings.EntityAssetBindings, table: BindingTable) !engine.EntityHandle {
+            if (table.report) |out| out.* = .{};
+            return self.instantiateSlots(scope, table) catch |err| {
+                if (table.report) |out| {
+                    // A slot-level failure has already recorded its field; only a failure outside any slot lands here.
+                    if (out.component.len == 0) bindings.noteSlot(out, @typeName(T), self.name, "", "", "");
+                }
+                return err;
+            };
+        }
+
+        fn instantiateSlots(self: *const Self, scope: *bindings.EntityAssetBindings, table: BindingTable) !engine.EntityHandle {
             const info = @typeInfo(T).@"struct";
 
-            var uris: [reference.leaseFieldCount(T)]?[]const u8 = undefined;
-            _ = &uris; // Keeps the buffer referenced when the component has no asset fields.
+            var targets: [reference.leaseFieldCount(T)]?Target = undefined;
+            _ = &targets; // Keeps the buffer referenced when the component has no asset fields.
             var bound: usize = 0;
             var index: usize = 0;
             inline for (info.field_names, info.field_types) |field_name, FieldType| {
                 if (comptime reference.isAssetLease(FieldType)) {
-                    uris[index] = try self.effectiveUri(table, field_name);
-                    if (uris[index] != null) bound += 1;
+                    targets[index] = self.effectiveTarget(table, field_name) catch |err| {
+                        bindings.noteSlot(table.report, @typeName(T), self.name, field_name, "", "");
+                        return err;
+                    };
+                    if (targets[index] != null) bound += 1;
                     index += 1;
                 }
             }
@@ -179,11 +233,17 @@ pub fn AssetTemplate(comptime T: type) type {
             index = 0;
             inline for (info.field_names, info.field_types) |field_name, FieldType| {
                 if (comptime reference.isAssetLease(FieldType)) {
-                    if (uris[index]) |uri| {
-                        const lease = try scope.bind(FieldType.Asset, uri);
+                    if (targets[index]) |target| {
+                        const lease = bindTarget(table, scope, FieldType, target) catch |err| {
+                            bindings.noteSlot(table.report, @typeName(T), self.name, field_name, target.uri, target.provider orelse "");
+                            return err;
+                        };
                         @field(value, field_name) = lease;
                         tokens[acquired] = lease.token;
                         acquired += 1;
+                    } else {
+                        // An optional slot that is not bound must not keep a lease or URI from the template value.
+                        @field(value, field_name) = FieldType.none;
                     }
                     index += 1;
                 }
@@ -202,14 +262,23 @@ pub fn AssetTemplate(comptime T: type) type {
             return entity;
         }
 
-        /// Effective URI of the asset field `field`: the table binding, else the slot default. `null` means the
-        /// slot is optional and stays unbound. Errors: `UndeclaredAssetField`, `MissingAssetBinding`.
-        fn effectiveUri(self: *const Self, table: BindingTable, field: []const u8) AssetTemplateError!?[]const u8 {
+        /// Source of the asset field `field`: the table binding, else the slot default, together with the slot's
+        /// provider. `null` means the slot is optional and stays unbound. Errors: `UndeclaredAssetField`, `MissingAssetBinding`.
+        fn effectiveTarget(self: *const Self, table: BindingTable, field: []const u8) AssetTemplateError!?Target {
             const slot = self.findSlot(field) orelse return error.UndeclaredAssetField;
-            if (table.find(field)) |uri| return uri;
-            if (slot.uri) |uri| return uri;
+            if (table.find(field)) |uri| return Target{ .uri = uri, .provider = slot.provider };
+            if (slot.uri) |uri| return Target{ .uri = uri, .provider = slot.provider };
             if (slot.required) return error.MissingAssetBinding;
             return null;
+        }
+
+        /// Acquires the lease of one resolved slot: through the provider it names, or through default URI resolution.
+        /// Errors: `UnknownProvider` when the name is not registered in `table.registry`, and the scope's errors.
+        fn bindTarget(table: BindingTable, scope: *bindings.EntityAssetBindings, comptime FieldType: type, target: Target) !FieldType {
+            const name = target.provider orelse return scope.bind(FieldType.Asset, target.uri);
+            const registry = table.registry orelse return error.UnknownProvider;
+            const provider = registry.find(name) orelse return error.UnknownProvider;
+            return scope.bindVia(FieldType.Asset, provider, target.uri);
         }
 
         fn findSlot(self: *const Self, field: []const u8) ?*const Slot {

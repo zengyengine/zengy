@@ -93,6 +93,9 @@ pub const TypeDescriptor = struct {
     variants: []const Variant = &.{},
     /// Child descriptor of an optional or of an array.
     child: ?*const TypeDescriptor = null,
+    /// True for a `custom` leaf whose adapter declares `pub const managed = true`. Such a value owns runtime
+    /// state (for example an asset lease) that its reflected form cannot rebuild, so raw patches reject it.
+    managed: bool = false,
 };
 
 /// Errors that `toValue` can report.
@@ -159,13 +162,39 @@ fn adapterOf(comptime T: type) type {
     return Adapter;
 }
 
+/// True when the adapter of `T` declares `pub const managed = true`. Call only when `hasAdapter(T)` holds.
+fn isManagedAdapter(comptime T: type) bool {
+    const Adapter = T.reflection_adapter;
+    return @hasDecl(Adapter, "managed") and Adapter.managed;
+}
+
+/// True when `T` reaches a managed adapter anywhere in its reflected structure. Raw patch and reset APIs refuse
+/// such types, because their reflected form cannot rebuild the runtime state that the adapter stands for.
+pub fn containsManaged(comptime T: type) bool {
+    return descriptorHasManaged(describe(T));
+}
+
+fn descriptorHasManaged(desc: *const TypeDescriptor) bool {
+    if (desc.managed) return true;
+    for (desc.fields) |field| {
+        if (descriptorHasManaged(field.type_desc)) return true;
+    }
+    for (desc.variants) |variant| {
+        if (variant.type_desc) |child| {
+            if (descriptorHasManaged(child)) return true;
+        }
+    }
+    if (desc.child) |child| return descriptorHasManaged(child);
+    return false;
+}
+
 fn buildDescriptor(comptime T: type) TypeDescriptor {
     if (T == world_mod.EntityHandle) {
         @compileError("reflection: entity handles are not inferred as values; use an explicit entity reference adapter for " ++ @typeName(T));
     }
     if (comptime hasAdapter(T)) {
         _ = adapterOf(T);
-        return .{ .kind = .custom, .type_name = @typeName(T), .size = @sizeOf(T) };
+        return .{ .kind = .custom, .type_name = @typeName(T), .size = @sizeOf(T), .managed = comptime isManagedAdapter(T) };
     }
     var desc = TypeDescriptor{ .kind = .boolean, .type_name = @typeName(T), .size = @sizeOf(T) };
     switch (@typeInfo(T)) {
