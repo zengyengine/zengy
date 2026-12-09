@@ -19,6 +19,9 @@ pub const incremental = @import("incremental.zig");
 /// glTF metadata, editable placement documents, reimport reports, and placement undo/redo.
 pub const authoring = @import("authoring.zig");
 
+/// Scene composition IR (A06): builder, patches, validation, fingerprint and lowering into a World.
+pub const composition = @import("composition/composition.zig");
+
 /// Skeletal skinning components and joint matrix palette computation (see `skin.zig`).
 pub const skin = @import("skin.zig");
 
