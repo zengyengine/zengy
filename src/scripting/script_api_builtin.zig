@@ -87,8 +87,8 @@ fn componentAccess(ctx: *api.CallContext, name: []const u8) api.HandlerError!Com
     return .{ .schema = schema, .writable = desc.writable };
 }
 
-fn fieldToValue(field: engine.reflection.FieldValue) api.Value {
-    return switch (field) {
+fn fieldToValue(arena: std.mem.Allocator, field: *const engine.reflection.FieldValue) error{OutOfMemory}!api.Value {
+    return switch (field.*) {
         .bool_t => |v| .{ .boolean = v },
         .i32_t => |v| .{ .int = v },
         .i64_t => |v| .{ .int = v },
@@ -102,7 +102,7 @@ fn fieldToValue(field: engine.reflection.FieldValue) api.Value {
         .enum_u32_t => |v| .{ .enumeration = v },
         .entity_ref_t => |v| .{ .entity = v.toU64() },
         .asset_ref_t => |v| .{ .int = @bitCast(v) },
-        .fixed_str64_t => |v| .{ .string = std.mem.sliceTo(&v, 0) },
+        .fixed_str64_t => |*v| .{ .string = try arena.dupe(u8, std.mem.sliceTo(v, 0)) },
     };
 }
 
@@ -152,9 +152,7 @@ fn componentGet(ctx: *api.CallContext, args: []const api.Value) api.HandlerError
         return ctx.fail(.handler_failed, "entity does not have component '{s}'", .{args[1].string});
     const field = engine.reflection.TypeRegistry.getField(access.schema, bytes, args[2].string) catch
         return ctx.fail(.unexposed, "component '{s}' has no field '{s}'", .{ args[1].string, args[2].string });
-    var value = fieldToValue(field);
-    if (value == .string) value = .{ .string = ctx.arena.dupe(u8, value.string) catch return error.OutOfMemory };
-    return value;
+    return try fieldToValue(ctx.arena, &field);
 }
 
 fn componentSet(ctx: *api.CallContext, args: []const api.Value) api.HandlerError!api.Value {

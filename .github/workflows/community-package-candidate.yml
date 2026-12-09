@@ -94,7 +94,7 @@ jobs:
           test -f .zengy/transaction.json
           rm .zengy/operation.lock
           "$sdk/zig-out/bin/zengy" install 2>&1 | tee output.log
-          grep -F 'Recovered interrupted managed package transaction' output.log
+          grep -F 'Rolled back the managed package transaction after a failed or interrupted command' output.log
           test ! -e .zengy/transaction.json
           python3 - <<'PY'
           import json
@@ -111,7 +111,7 @@ jobs:
           if "$sdk/zig-out/bin/zengy" install > output.log 2>&1; then
             echo "Install with missing explicit library unexpectedly succeeded"; exit 1
           fi
-          grep -F 'Recovered interrupted managed package transaction' output.log
+          grep -F 'Rolled back the managed package transaction after a failed or interrupted command' output.log
           cmp build.zig.zon original.zon
           test ! -e .zengy/transaction.json
           mv original-game.toml game.toml
