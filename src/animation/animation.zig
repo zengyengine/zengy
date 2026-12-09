@@ -147,3 +147,5 @@ pub const writeGraphBonePose = graph_animator.writeBonePose;
 pub const evaluateGraphForAnimator = graph_animator.evaluateForAnimator;
 /// Creates a caller-owned output pose with the same bones as an Animator pose.
 pub const initGraphOutputPose = graph_animator.initOutputPose;
+/// Canonical text encoding of graph assets (A08.4): `write` and `read` are pure functions over bytes.
+pub const graph_format = @import("graph/format.zig");
