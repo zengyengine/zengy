@@ -237,7 +237,10 @@ fn renderLockWithGameplay(allocator: std.mem.Allocator, lock: catalog.Lock, game
                 } else {
                     const sources = @import("community_source.zig");
                     const source = try sources.parse(allocator, requirement.source);
-                    const repository = dependency.repository orelse return error.PackageSourceMismatch;
+                    const repository = dependency.repository orelse if (dependency.local_path == null)
+                        try std.fmt.allocPrint(allocator, "https://github.com/zengyengine/{s}", .{dependency.name})
+                    else
+                        return error.PackageSourceMismatch;
                     if (!std.mem.eql(u8, source.repository, repository)) return error.PackageSourceMismatch;
                     if (sources.isCommit(source.reference) and !std.mem.eql(u8, source.reference, dependency.commit)) return error.PackageSourceMismatch;
                 }

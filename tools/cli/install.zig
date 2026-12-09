@@ -918,7 +918,10 @@ pub fn updateCommunity(allocator: std.mem.Allocator, io: std.Io, name: []const u
     const previous = for (before.packages) |entry| {
         if (std.mem.eql(u8, entry.name, name)) break entry;
     } else return error.PackageNotInstalled;
-    const repository = previous.repository orelse return error.CommunityUpdateRequiresGitPackage;
+    const repository = previous.repository orelse if (previous.local_path == null)
+        try std.fmt.allocPrint(a, "https://github.com/zengyengine/{s}", .{previous.name})
+    else
+        return error.CommunityUpdateRequiresGitPackage;
     if (!previous.direct) return error.PackageStillRequired;
     const source = try sources.parse(a, spec);
     if (!std.mem.eql(u8, repository, source.repository)) return error.CommunityUpdateRepositoryMismatch;

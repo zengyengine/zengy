@@ -7,6 +7,7 @@
 //! - `list-official`: points to the official GitHub organization; no central catalog is read.
 //! - `plugin new|list|info|validate|build|test|add-engine|install|remove`: plugin author and dependency workflows.
 //! - `new <name>`: scaffolds a minimal game.toml project; optional providers are selected explicitly.
+//! - `script typings [--output DIR]`: writes editor-support files derived by each selected scripting provider; the CLI knows no language.
 //! - `add <package>`: installs an official GitHub-convention package, a Git or a local package. Native plugins are activated explicitly in game.toml.
 //!
 //! Usage:
@@ -71,6 +72,10 @@ fn dispatch(init: std.process.Init, args_it: anytype, cmd: []const u8) !void {
     }
     if (std.mem.eql(u8, cmd, "ai")) {
         try @import("ai_toolkit.zig").dispatch(init, args_it);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "script")) {
+        try @import("script_typings.zig").dispatch(init, args_it);
         return;
     }
     if (std.mem.eql(u8, cmd, "package")) {

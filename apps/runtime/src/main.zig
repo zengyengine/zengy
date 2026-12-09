@@ -149,6 +149,8 @@ pub fn main(init: std.process.Init) !void {
     var headless = std.mem.eql(u8, "headless", "never");
     var headless_ticks: u64 = 60;
     var parallel = false;
+    var typings_dir: ?[]const u8 = null;
+    defer if (typings_dir) |dir| allocator.free(dir);
     {
         var args_it = try init.minimal.args.iterateAllocator(allocator);
         defer args_it.deinit();
@@ -158,6 +160,8 @@ pub fn main(init: std.process.Init) !void {
                 headless = true;
             } else if (std.mem.eql(u8, arg, "--parallel")) {
                 parallel = true;
+            } else if (std.mem.eql(u8, arg, "--emit-typings")) {
+                typings_dir = try allocator.dupe(u8, args_it.next() orelse return error.MissingTypingsDirectory);
             } else if (std.mem.eql(u8, arg, "--ticks")) {
                 if (args_it.next()) |val| {
                     headless_ticks = std.fmt.parseInt(u64, val, 10) catch 60;
@@ -175,6 +179,7 @@ pub fn main(init: std.process.Init) !void {
     var manifest = try toml_format.TomlService.parseGameManifest(allocator, manifest_bytes);
     defer manifest.deinit(allocator);
 
+    if (typings_dir) |dir| return runtime_shared.emitTypings(allocator, io, &manifest, dir);
     if (std.mem.eql(u8, manifest.mode, "headless")) {
         headless = true;
     }
