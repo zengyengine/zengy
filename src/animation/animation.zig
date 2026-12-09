@@ -104,3 +104,36 @@ pub const applyIKSystem = ik.applyIKSystem;
 pub const ControllerValidationError = assets.ControllerValidationError;
 pub const AnimationControllerAsset = assets.AnimationControllerAsset;
 pub const Animator = assets.Animator;
+
+// Extensible animation graph framework (A08): graph asset, registry, compiler, evaluator and instance.
+/// Shared pin, parameter and limit types of the animation graph framework.
+pub const graph = @import("graph/graph.zig");
+/// Graph asset description and its builder.
+pub const graph_asset = @import("graph/asset.zig");
+/// Node descriptors and the node type registry.
+pub const node_registry = @import("graph/node_registry.zig");
+/// Graph validation and compilation into a deterministic plan.
+pub const graph_compiler = @import("graph/compiler.zig");
+/// Plan evaluator with reusable slot storage.
+pub const graph_evaluator = @import("graph/evaluator.zig");
+/// Per-instance graph state with clip asset leases.
+pub const graph_instance = @import("graph/instance.zig");
+/// Built-in node types.
+pub const graph_builtins = @import("graph/builtins.zig");
+
+/// Immutable graph description; owns its memory and is freed with `deinit`.
+pub const AnimationGraphAsset = graph_asset.AnimationGraphAsset;
+/// Builds an `AnimationGraphAsset` from nodes, edges and an output name.
+pub const GraphBuilder = graph_asset.GraphBuilder;
+/// Declares one node type: identity, pins, parameters and evaluate callback.
+pub const NodeDescriptor = node_registry.NodeDescriptor;
+/// Registry of node types keyed by `NodeDescriptor.id`.
+pub const NodeRegistry = node_registry.NodeRegistry;
+/// Flat, owned evaluation plan produced by `compileGraph`.
+pub const CompiledPlan = graph_compiler.CompiledPlan;
+/// Validates an asset against a registry and produces a `CompiledPlan`.
+pub const compileGraph = graph_compiler.compileGraph;
+/// Evaluates a `CompiledPlan` over reusable slot storage.
+pub const GraphEvaluator = graph_evaluator.Evaluator;
+/// Runtime state of one compiled graph, holding clip asset leases.
+pub const GraphInstance = graph_instance.GraphInstance;

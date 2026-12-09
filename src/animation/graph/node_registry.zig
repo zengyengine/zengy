@@ -1,0 +1,233 @@
+//! Node descriptors and the registry that maps stable type IDs to evaluation callbacks (A08.2).
+//!
+//! A descriptor declares input pins, at most one output pin, parameters and one evaluate callback.
+//! The registry copies every string and slice it keeps, so callers may pass temporary data.
+
+const std = @import("std");
+const graph = @import("graph.zig");
+
+/// Errors a node evaluate callback may return.
+pub const NodeError = error{
+    /// A required input had no value. Well-formed compiled plans never produce this.
+    MissingInput,
+    /// The node has a clip parameter but no clip payload was supplied.
+    MissingClipPayload,
+    /// An input value has a different pin type from the one the descriptor declares.
+    ValueTypeMismatch,
+    /// A parameter has a different kind from the one the descriptor declares.
+    ParamKindMismatch,
+};
+
+/// Read-only data for one node evaluation. The evaluator builds it on the stack for each call;
+/// the slices and pointers are valid only during that call.
+pub const NodeContext = struct {
+    /// Input values aligned with `NodeDescriptor.inputs`. `null` marks an unconnected optional pin.
+    inputs: []const ?graph.PinValue,
+    /// Resolved parameters aligned with `NodeDescriptor.params`.
+    params: []const graph.ParamValue,
+    /// Clip payload leased for this node's clip parameter, or `null` when the node has none.
+    clip: ?*const graph.AnimationClip,
+    /// Frame delta in seconds passed to `GraphInstance.evaluate`.
+    delta_s: f32,
+    /// Graph time in seconds: the sum of all deltas evaluated so far, including this frame.
+    time_s: f64,
+};
+
+/// Evaluate callback. Returns the output value, or `null` for a node without an output pin.
+/// Callbacks must not allocate, must not mutate shared state, and must depend only on `ctx`.
+pub const NodeEvaluateFn = *const fn (ctx: *const NodeContext) NodeError!?graph.PinValue;
+
+/// Input or output pin declaration.
+pub const PinDesc = struct {
+    /// Pin name. Unique among the node's inputs; edges address pins by this name.
+    name: []const u8,
+    /// Type a connected value must have.
+    pin_type: graph.PinType,
+    /// When `true`, leaving the pin unconnected fails compilation. When `false`, the callback receives `null`.
+    required: bool = true,
+};
+
+/// Parameter declaration.
+pub const ParamDesc = struct {
+    /// Parameter name, unique among the node's parameters.
+    name: []const u8,
+    /// Kind of value the parameter accepts.
+    kind: graph.ParamKind,
+    /// Value used when the graph does not override the parameter. `null` makes the parameter required.
+    default: ?graph.ParamValue = null,
+};
+
+/// Declares one node type: stable identity, pins, parameters and evaluate callback.
+pub const NodeDescriptor = struct {
+    /// Stable type identifier, for example `builtin.blend`. Unique within a registry.
+    id: []const u8,
+    /// Descriptor version. Must be at least 1. Validated and stored, but no migration decision uses it yet.
+    version: u32 = 1,
+    /// Input pins in declaration order. At most `graph.MAX_PINS_PER_NODE`.
+    inputs: []const PinDesc = &.{},
+    /// Optional output pin; `null` makes the node a sink (for example the graph output).
+    output: ?PinDesc = null,
+    /// Parameters in declaration order. At most `graph.MAX_PARAMS_PER_NODE`, with at most one clip parameter.
+    params: []const ParamDesc = &.{},
+    /// Evaluate callback invoked once per frame for each node of this type.
+    evaluate: NodeEvaluateFn,
+};
+
+/// Errors reported by `NodeRegistry.register`. A rejected descriptor leaves the registry unchanged.
+pub const RegisterError = error{
+    /// The registry could not allocate storage.
+    OutOfMemory,
+    /// `id` is not a valid identifier.
+    InvalidNodeId,
+    /// `version` is zero.
+    InvalidNodeVersion,
+    /// A descriptor with the same `id` is already registered.
+    DuplicateNodeType,
+    /// More input pins than `graph.MAX_PINS_PER_NODE`.
+    TooManyInputs,
+    /// More parameters than `graph.MAX_PARAMS_PER_NODE`.
+    TooManyParams,
+    /// A pin name is not a valid identifier.
+    InvalidPinName,
+    /// Two input pins share a name.
+    DuplicatePinName,
+    /// A parameter name is not a valid identifier.
+    InvalidParamName,
+    /// Two parameters share a name.
+    DuplicateParamName,
+    /// A parameter default does not match the declared kind.
+    ParamTypeMismatch,
+    /// More than one clip parameter. The instance attaches a single clip payload per node.
+    TooManyClipParams,
+};
+
+/// Index-stable store of node descriptors keyed by `NodeDescriptor.id`.
+///
+/// Indices returned by `register` and `find` remain valid for the registry's lifetime; nothing is
+/// ever removed. Compiled plans store copies of the callbacks, not pointers into the registry, so
+/// a plan does not need the registry after compilation.
+pub const NodeRegistry = struct {
+    child: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
+    entries: std.ArrayList(NodeDescriptor) = .empty,
+    by_id: std.StringHashMapUnmanaged(u32) = .empty,
+
+    /// Creates an empty registry. Allocates nothing until the first registration.
+    pub fn init(child: std.mem.Allocator) NodeRegistry {
+        return .{ .child = child, .arena = std.heap.ArenaAllocator.init(child) };
+    }
+
+    /// Frees every stored descriptor and index.
+    pub fn deinit(self: *NodeRegistry) void {
+        self.entries.deinit(self.child);
+        self.by_id.deinit(self.child);
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// Validates `desc` and stores a copy. Returns its stable index.
+    /// Errors: every `RegisterError`. On error nothing is stored.
+    pub fn register(self: *NodeRegistry, desc: NodeDescriptor) RegisterError!u32 {
+        if (!graph.isValidIdentifier(desc.id)) return error.InvalidNodeId;
+        if (desc.version == 0) return error.InvalidNodeVersion;
+        if (self.by_id.contains(desc.id)) return error.DuplicateNodeType;
+        if (desc.inputs.len > graph.MAX_PINS_PER_NODE) return error.TooManyInputs;
+        if (desc.params.len > graph.MAX_PARAMS_PER_NODE) return error.TooManyParams;
+
+        for (desc.inputs, 0..) |pin, i| {
+            if (!graph.isValidIdentifier(pin.name)) return error.InvalidPinName;
+            for (desc.inputs[0..i]) |other| {
+                if (std.mem.eql(u8, other.name, pin.name)) return error.DuplicatePinName;
+            }
+        }
+        if (desc.output) |out| {
+            if (!graph.isValidIdentifier(out.name)) return error.InvalidPinName;
+        }
+
+        var clip_params: usize = 0;
+        for (desc.params, 0..) |param, i| {
+            if (!graph.isValidIdentifier(param.name)) return error.InvalidParamName;
+            for (desc.params[0..i]) |other| {
+                if (std.mem.eql(u8, other.name, param.name)) return error.DuplicateParamName;
+            }
+            if (param.default) |value| {
+                if (std.meta.activeTag(value) != param.kind) return error.ParamTypeMismatch;
+            }
+            if (param.kind == .clip) clip_params += 1;
+        }
+        if (clip_params > 1) return error.TooManyClipParams;
+
+        // Reserve every container slot before the first append, so failure cannot leave the
+        // entry list and the id index out of step.
+        try self.entries.ensureUnusedCapacity(self.child, 1);
+        try self.by_id.ensureUnusedCapacity(self.child, 1);
+
+        const a = self.arena.allocator();
+        const owned: NodeDescriptor = .{
+            .id = try a.dupe(u8, desc.id),
+            .version = desc.version,
+            .inputs = try dupeInputs(a, desc.inputs),
+            .output = if (desc.output) |out| try dupePin(a, out) else null,
+            .params = try dupeParams(a, desc.params),
+            .evaluate = desc.evaluate,
+        };
+        const index: u32 = @intCast(self.entries.items.len);
+        self.entries.appendAssumeCapacity(owned);
+        self.by_id.putAssumeCapacity(owned.id, index);
+        return index;
+    }
+
+    /// Returns the index registered for `id`, or `null` when no such type exists. Does not allocate.
+    pub fn find(self: *const NodeRegistry, id: []const u8) ?u32 {
+        return self.by_id.get(id);
+    }
+
+    /// Returns the descriptor at `index`. `index` must come from `register` or `find` on this registry.
+    /// The pointer is invalidated by the next successful `register`.
+    pub fn get(self: *const NodeRegistry, index: u32) *const NodeDescriptor {
+        return &self.entries.items[index];
+    }
+
+    /// Number of registered descriptors.
+    pub fn count(self: *const NodeRegistry) usize {
+        return self.entries.items.len;
+    }
+};
+
+/// Returns the index of the input pin named `name` in `desc`, or `null`. Does not allocate.
+pub fn findInput(desc: *const NodeDescriptor, name: []const u8) ?usize {
+    for (desc.inputs, 0..) |pin, i| {
+        if (std.mem.eql(u8, pin.name, name)) return i;
+    }
+    return null;
+}
+
+/// Returns the index of the parameter named `name` in `desc`, or `null`. Does not allocate.
+pub fn findParam(desc: *const NodeDescriptor, name: []const u8) ?usize {
+    for (desc.params, 0..) |param, i| {
+        if (std.mem.eql(u8, param.name, name)) return i;
+    }
+    return null;
+}
+
+fn dupePin(a: std.mem.Allocator, pin: PinDesc) std.mem.Allocator.Error!PinDesc {
+    return .{ .name = try a.dupe(u8, pin.name), .pin_type = pin.pin_type, .required = pin.required };
+}
+
+fn dupeInputs(a: std.mem.Allocator, pins: []const PinDesc) std.mem.Allocator.Error![]const PinDesc {
+    const out = try a.alloc(PinDesc, pins.len);
+    for (pins, out) |src, *dst| dst.* = try dupePin(a, src);
+    return out;
+}
+
+fn dupeParams(a: std.mem.Allocator, params: []const ParamDesc) std.mem.Allocator.Error![]const ParamDesc {
+    const out = try a.alloc(ParamDesc, params.len);
+    for (params, out) |src, *dst| {
+        dst.* = .{
+            .name = try a.dupe(u8, src.name),
+            .kind = src.kind,
+            .default = if (src.default) |d| try graph.cloneParamValue(a, d) else null,
+        };
+    }
+    return out;
+}

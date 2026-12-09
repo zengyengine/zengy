@@ -1,0 +1,123 @@
+//! Runtime state for one compiled animation graph (A08.2 core slice).
+//!
+//! A `GraphInstance` owns a `CompiledPlan`, an `Evaluator`, and one `AssetLease` per clip parameter
+//! (A05). The leases keep referenced clips loaded for as long as the instance lives. Clock,
+//! transition and per-entity state (A08.3) are not part of this slice.
+
+const std = @import("std");
+const assets = @import("assets");
+const graph = @import("graph.zig");
+const compiler = @import("compiler.zig");
+const evaluator = @import("evaluator.zig");
+
+/// Errors reported by `GraphInstance.evaluate`.
+pub const InstanceError = error{
+    /// `delta_s` is negative or not finite.
+    InvalidDelta,
+    /// A leased clip was force-unloaded from the asset service after the instance acquired it.
+    ReleasedAsset,
+} || evaluator.EvalError;
+
+/// A compiled graph bound to an asset service, with its own time and evaluation storage.
+///
+/// Not thread-safe: use it from the thread that owns the asset service. The asset service must
+/// outlive the instance, and `deinit` must run before the service is torn down.
+pub const GraphInstance = struct {
+    /// Allocator for the instance's arrays and evaluator storage.
+    allocator: std.mem.Allocator,
+    /// Asset service that resolves the clip leases. Must outlive the instance.
+    service: *assets.AssetService,
+    /// Retention ledger for the clip leases. Owned by the instance.
+    table: assets.LeaseTable,
+    /// Lease owner id used for every acquisition by this instance.
+    owner: u64,
+    /// Plan being evaluated. Owned by the instance and never mutated after `init`.
+    plan: compiler.CompiledPlan,
+    /// Evaluator with slot storage sized for `plan`.
+    eval: evaluator.Evaluator,
+    /// One lease per plan step. `.none` for steps without a clip parameter.
+    clip_leases: []assets.AssetLease(graph.AnimationClip),
+    /// Clip payload per plan step, refreshed by each `evaluate` call.
+    clip_payloads: []?*const graph.AnimationClip,
+    /// Accumulated graph time in seconds.
+    time_s: f64 = 0,
+
+    /// Takes ownership of `plan` and acquires one lease per clip parameter, owned by `owner`.
+    /// On error, `plan` is freed and every lease already acquired is released, so nothing leaks.
+    /// Errors: `UnknownAsset` (URI not found), `AssetTypeMismatch`, loader errors, `error.OutOfMemory`.
+    pub fn init(
+        allocator: std.mem.Allocator,
+        service: *assets.AssetService,
+        owner: u64,
+        plan: compiler.CompiledPlan,
+    ) !GraphInstance {
+        var owned_plan = plan;
+        errdefer owned_plan.deinit();
+
+        var eval = evaluator.Evaluator.init(allocator);
+        errdefer eval.deinit();
+        try eval.prepare(&owned_plan);
+
+        const clip_leases = try allocator.alloc(assets.AssetLease(graph.AnimationClip), owned_plan.steps.len);
+        errdefer allocator.free(clip_leases);
+        @memset(clip_leases, assets.AssetLease(graph.AnimationClip).none);
+
+        const clip_payloads = try allocator.alloc(?*const graph.AnimationClip, owned_plan.steps.len);
+        errdefer allocator.free(clip_payloads);
+        @memset(clip_payloads, null);
+
+        var table = assets.LeaseTable.init(allocator);
+        errdefer _ = table.deinit(service);
+        for (owned_plan.steps, clip_leases) |step, *lease| {
+            for (step.params) |param| {
+                switch (param) {
+                    .clip => |ref| lease.* = try table.acquire(service, owner, ref),
+                    else => {},
+                }
+            }
+        }
+
+        return .{
+            .allocator = allocator,
+            .service = service,
+            .table = table,
+            .owner = owner,
+            .plan = owned_plan,
+            .eval = eval,
+            .clip_leases = clip_leases,
+            .clip_payloads = clip_payloads,
+        };
+    }
+
+    /// Releases every clip lease, then frees the plan and all storage. Returns the number of leases
+    /// still live after the explicit releases; `0` means nothing leaked. Invalidates the instance.
+    pub fn deinit(self: *GraphInstance) usize {
+        for (self.clip_leases) |lease| {
+            // A lease whose asset was force-unloaded still has its record removed; the error only reports that.
+            if (lease.isBound()) self.table.releaseToken(self.service, lease.token) catch {};
+        }
+        const leaked = self.table.deinit(self.service);
+        self.allocator.free(self.clip_leases);
+        self.allocator.free(self.clip_payloads);
+        self.eval.deinit();
+        self.plan.deinit();
+        self.* = undefined;
+        return leaked;
+    }
+
+    /// Advances graph time by `delta_s`, refreshes clip payloads from their leases, and evaluates the plan
+    /// once. Returns the graph result, valid until the next call. The plan and asset are not mutated, and
+    /// no heap allocation happens after `init`.
+    /// Errors: `InvalidDelta`, `ReleasedAsset` (a leased clip was force-unloaded), and evaluator errors.
+    pub fn evaluate(self: *GraphInstance, delta_s: f32) InstanceError!graph.PinValue {
+        if (!std.math.isFinite(delta_s) or delta_s < 0) return error.InvalidDelta;
+        self.time_s += delta_s;
+        for (self.clip_leases, self.clip_payloads) |lease, *payload| {
+            payload.* = if (lease.isBound())
+                (lease.get(self.service) orelse return error.ReleasedAsset)
+            else
+                null;
+        }
+        return self.eval.evaluate(&self.plan, self.clip_payloads, delta_s, self.time_s);
+    }
+};
