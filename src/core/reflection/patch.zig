@@ -109,6 +109,52 @@ pub fn patchComponent(
     try world.set(entity, T, next);
 }
 
+/// Returns a copy of `base` with each path in `paths` restored to the value `T`'s defaults declare.
+///
+/// `T` must be default-initializable: every field needs a default. Read-only paths fail with
+/// `ReadOnlyField`, paths that do not resolve fail with `PropertyNotFound`, and a path through an
+/// optional that is absent in the defaults fails the same way. The result is validated like `apply`.
+pub fn resetToDefault(comptime T: type, allocator: std.mem.Allocator, base: T, paths: []const []const u8) !T {
+    const defaults: T = .{};
+    var tree = try native.toValue(T, allocator, base);
+    defer tree.deinit(allocator);
+    var default_tree = try native.toValue(T, allocator, defaults);
+    defer default_tree.deinit(allocator);
+
+    const desc = native.describe(T);
+    for (paths) |path| {
+        const access = try resolve(desc, path);
+        if (access.read_only) return error.ReadOnlyField;
+        const source = default_tree.getPath(path) orelse return error.PropertyNotFound;
+        try tree.setPath(allocator, path, source);
+    }
+
+    const next = try native.fromValue(T, &tree);
+    try native.validate(T, &next);
+    return next;
+}
+
+/// Lists the property paths whose values differ between `a` and `b`, using the canonical tree of
+/// each value. The caller owns the result and must call `deinit` on it.
+pub fn diffValues(comptime T: type, allocator: std.mem.Allocator, a: T, b: T) !ReflectValue.Difference {
+    var left = try native.toValue(T, allocator, a);
+    defer left.deinit(allocator);
+    var right = try native.toValue(T, allocator, b);
+    defer right.deinit(allocator);
+    return ReflectValue.diff(allocator, &left, &right);
+}
+
+/// Canonical equality: `true` when both values produce equal `ReflectValue` trees. Floats compare by
+/// value, so `0.0` equals `-0.0`, and NaN never equals itself. Decoding rejects non-finite floats,
+/// so persisted data never contains NaN.
+pub fn equal(comptime T: type, allocator: std.mem.Allocator, a: T, b: T) !bool {
+    var left = try native.toValue(T, allocator, a);
+    defer left.deinit(allocator);
+    var right = try native.toValue(T, allocator, b);
+    defer right.deinit(allocator);
+    return ReflectValue.eql(&left, &right);
+}
+
 test "resolve reports read-only policy along the path" {
     const Stats = struct {
         pub const reflection = .{ .fields = .{ .max_health = .{ .read_only = true } } };

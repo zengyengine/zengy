@@ -11,6 +11,9 @@
 //! Decoding checks the envelope, the type identity, the schema version and the CRC before reading
 //! the payload. Every length is validated against the remaining input and against `Limits` before
 //! any allocation, so hostile input can fail but cannot force a large allocation.
+//!
+//! Envelopes from an older schema version are upgraded only through explicit `Migration` steps
+//! (`decodeMigrated`). `decodeTyped` reports any version mismatch instead of guessing.
 
 const std = @import("std");
 const native = @import("native.zig");
@@ -308,8 +311,8 @@ pub fn encodeTyped(
 /// Decodes an envelope produced by `encodeTyped` and converts it to `T`.
 ///
 /// Fails when the envelope is malformed, the type identity or schema version does not match, the
-/// checksum is wrong, a limit is exceeded, or the decoded value violates a declared bound. Schema
-/// migrations are not performed here; a mismatched version is reported instead of guessed.
+/// checksum is wrong, a limit is exceeded, or the decoded value violates a declared bound. Any
+/// version other than the current one is reported; use `decodeMigrated` to upgrade older data.
 pub fn decodeTyped(
     comptime T: type,
     allocator: std.mem.Allocator,
@@ -317,7 +320,8 @@ pub fn decodeTyped(
     limits: Limits,
 ) !T {
     const identity = comptime native.identityOf(T);
-    const payload = try parseEnvelope(bytes, identity, limits);
+    const envelope = try parseEnvelope(bytes, identity, limits, false);
+    const payload = envelope.payload;
 
     var reader = Reader{ .allocator = allocator, .bytes = payload, .limits = limits };
     var tree = try decodeValue(&reader, 0);
@@ -329,13 +333,99 @@ pub fn decodeTyped(
     return value;
 }
 
-fn parseEnvelope(bytes: []const u8, identity: native.Identity, limits: Limits) DecodeError![]const u8 {
+/// Decodes an envelope written by this type at any version up to its current one, upgrading it
+/// with `migrations`. A stored version `v` below the current version needs a step whose
+/// `from_version` is `v`. Steps run in ascending order, and the first matching step is used.
+///
+/// Fails with `MissingMigration` when a needed step is absent and with `SchemaVersionMismatch` when
+/// the envelope is newer than this build. Other failures match `decodeTyped`, and the migration
+/// steps run on a private copy, so the input bytes and the caller's values are unchanged on error.
+/// Steps are not bounded by `Limits` beyond the decoded payload, so each step must enforce its own.
+pub fn decodeMigrated(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    limits: Limits,
+    migrations: []const Migration,
+) !T {
+    const identity = comptime native.identityOf(T);
+    const envelope = try parseEnvelope(bytes, identity, limits, true);
+
+    var reader = Reader{ .allocator = allocator, .bytes = envelope.payload, .limits = limits };
+    var tree = try decodeValue(&reader, 0);
+    defer tree.deinit(allocator);
+    if (reader.pos != envelope.payload.len) return error.TrailingData;
+
+    var version = envelope.version;
+    while (version < identity.version) : (version += 1) {
+        const step = findMigration(migrations, version) orelse return error.MissingMigration;
+        try step.migrate(allocator, &tree);
+    }
+
+    const value = try native.fromValue(T, &tree);
+    try native.validate(T, &value);
+    return value;
+}
+
+fn findMigration(migrations: []const Migration, from_version: u32) ?Migration {
+    for (migrations) |step| {
+        if (step.from_version == from_version) return step;
+    }
+    return null;
+}
+
+/// Errors that a migration step can report, including those of `appendField`.
+pub const MigrationError = std.mem.Allocator.Error || error{MigrationFailed};
+
+/// One upgrade step over a decoded value tree. `migrate` turns a value stored at `from_version`
+/// into the shape of `from_version + 1`. On error the value must still be accepted by
+/// `ReflectValue.deinit`, because the decoder discards it.
+pub const Migration = struct {
+    from_version: u32,
+    migrate: *const fn (allocator: std.mem.Allocator, value: *ReflectValue) MigrationError!void,
+};
+
+/// Appends `value` as a field named `name` to the object at `object`, for migrations that introduce
+/// a field. Ownership of `value` transfers on success and on failure. Fails with `MigrationFailed`
+/// when `object` is not an object or already has a field called `name`.
+pub fn appendField(
+    allocator: std.mem.Allocator,
+    object: *ReflectValue,
+    name: []const u8,
+    value: ReflectValue,
+) MigrationError!void {
+    var owned = value;
+    errdefer owned.deinit(allocator);
+    const old = switch (object.*) {
+        .object => |fields| fields,
+        else => return error.MigrationFailed,
+    };
+    for (old) |field| {
+        if (std.mem.eql(u8, field.name, name)) return error.MigrationFailed;
+    }
+
+    const grown = try allocator.alloc(ReflectValue.ObjectField, old.len + 1);
+    errdefer allocator.free(grown);
+    const name_copy = try allocator.dupe(u8, name);
+    @memcpy(grown[0..old.len], old);
+    grown[old.len] = .{ .name = name_copy, .value = owned };
+    allocator.free(old);
+    object.* = .{ .object = grown };
+}
+
+const Envelope = struct { version: u32, payload: []const u8 };
+
+/// Checks the envelope header, payload length and checksum, and returns the stored version with the
+/// payload. A version newer than `identity.version` is always rejected; an older one is accepted only
+/// when `allow_older` is set.
+fn parseEnvelope(bytes: []const u8, identity: native.Identity, limits: Limits, allow_older: bool) DecodeError!Envelope {
     if (bytes.len < header_size) return error.Truncated;
     if (!std.mem.eql(u8, bytes[0..magic.len], magic)) return error.BadMagic;
     if (std.mem.readInt(u16, bytes[4..6], .little) != format_version) return error.UnsupportedFormat;
     if (std.mem.readInt(u16, bytes[6..8], .little) != 0) return error.UnsupportedFormat;
     if (std.mem.readInt(u128, bytes[8..24], .little) != identity.stable_id) return error.TypeIdMismatch;
-    if (std.mem.readInt(u32, bytes[24..28], .little) != identity.version) return error.SchemaVersionMismatch;
+    const version = std.mem.readInt(u32, bytes[24..28], .little);
+    if (version > identity.version or (!allow_older and version != identity.version)) return error.SchemaVersionMismatch;
 
     const payload_len: usize = std.mem.readInt(u32, bytes[28..32], .little);
     if (payload_len > limits.max_payload_bytes) return error.LimitExceeded;
@@ -345,5 +435,5 @@ fn parseEnvelope(bytes: []const u8, identity: native.Identity, limits: Limits) D
 
     const crc = std.mem.readInt(u32, bytes[32..36], .little);
     if (std.hash.Crc32.hash(payload) != crc) return error.ChecksumMismatch;
-    return payload;
+    return .{ .version = version, .payload = payload };
 }

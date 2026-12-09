@@ -6,6 +6,10 @@
 //! accepted: pointers, slices, functions, allocators, GPU/OS handles and entity handles are
 //! rejected at compile time instead of being inferred as serializable.
 //!
+//! A type that needs a different representation declares `pub const reflection_adapter` with
+//! `encode(allocator, value)` and `decode(value)`. The adapter owns that type's conversion and
+//! invariants, and the type becomes a leaf: paths do not reach inside it and `validate` skips it.
+//!
 //! Metadata is declared once next to the type and never duplicated:
 //! ```zig
 //! pub const reflection = .{
@@ -41,6 +45,8 @@ pub const Kind = enum {
     optional,
     array,
     tagged_union,
+    /// Explicit adapter: a leaf whose representation is provided by `reflection_adapter`.
+    custom,
 };
 
 /// Policy declared for one struct field in the owning type's `reflection.fields` table.
@@ -102,6 +108,8 @@ pub const ConvertError = error{
     NonFiniteFloat,
     InvalidLength,
     DepthExceeded,
+    /// An explicit adapter's `decode` rejected the value.
+    AdapterRejected,
 };
 
 /// Options that control how strict `fromValueWith` is.
@@ -132,9 +140,32 @@ fn Describer(comptime T: type) type {
     };
 }
 
+/// True when `T` declares `reflection_adapter`, an explicit conversion that replaces the structural
+/// rules for `T`. The adapter owns the representation and invariants of its type, so the type is a
+/// leaf: paths do not reach inside it and `validate` does not walk its fields.
+fn hasAdapter(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"enum", .@"union", .@"opaque" => @hasDecl(T, "reflection_adapter"),
+        else => false,
+    };
+}
+
+/// Returns the `reflection_adapter` namespace of `T` after checking it provides `encode` and `decode`.
+fn adapterOf(comptime T: type) type {
+    const Adapter = T.reflection_adapter;
+    if (!@hasDecl(Adapter, "encode") or !@hasDecl(Adapter, "decode")) {
+        @compileError("reflection: " ++ @typeName(T) ++ ".reflection_adapter must declare encode and decode");
+    }
+    return Adapter;
+}
+
 fn buildDescriptor(comptime T: type) TypeDescriptor {
     if (T == world_mod.EntityHandle) {
         @compileError("reflection: entity handles are not inferred as values; use an explicit entity reference adapter for " ++ @typeName(T));
+    }
+    if (comptime hasAdapter(T)) {
+        _ = adapterOf(T);
+        return .{ .kind = .custom, .type_name = @typeName(T), .size = @sizeOf(T) };
     }
     var desc = TypeDescriptor{ .kind = .boolean, .type_name = @typeName(T), .size = @sizeOf(T) };
     switch (@typeInfo(T)) {
@@ -286,6 +317,7 @@ pub fn toValue(comptime T: type, allocator: std.mem.Allocator, value: T) ToValue
 
 fn toValueAt(comptime T: type, allocator: std.mem.Allocator, value: T, depth: u32) ToValueError!ReflectValue {
     if (depth > max_depth) return error.DepthExceeded;
+    if (comptime hasAdapter(T)) return adapterOf(T).encode(allocator, value);
     switch (@typeInfo(T)) {
         .bool => return .{ .boolean = value },
         .int => |int| {
@@ -368,6 +400,7 @@ pub fn fromValueWith(comptime T: type, value: *const ReflectValue, options: Read
 
 fn fromValueAt(comptime T: type, value: *const ReflectValue, options: ReadOptions, depth: u32) ConvertError!T {
     if (depth > max_depth) return error.DepthExceeded;
+    if (comptime hasAdapter(T)) return adapterOf(T).decode(value);
     switch (@typeInfo(T)) {
         .bool => return switch (value.*) {
             .boolean => |v| v,
@@ -478,6 +511,7 @@ pub const ValidateError = error{OutOfRange};
 
 /// Checks every declared `min`/`max` bound of `value`, including bounds of nested values.
 pub fn validate(comptime T: type, value: *const T) ValidateError!void {
+    if (comptime hasAdapter(T)) return;
     switch (@typeInfo(T)) {
         .@"struct" => |info| inline for (info.field_names, info.field_types) |name, FieldT| {
             const policy = comptime policyOf(T, name);

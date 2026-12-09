@@ -362,3 +362,211 @@ test "reflected schemas owned by a plugin are revoked on shutdown" {
     app.shutdown();
     try std.testing.expect(app.types.getLatest("game", "Health") == null);
 }
+
+// Three versions of one type share a stable identity (`game/Crate`), so stored bytes from an older
+// version reach the current type only through explicit migration steps.
+const CrateV1 = struct {
+    pub const reflection = .{ .namespace = "game", .name = "Crate", .version = 1 };
+    amount: u16 = 0,
+};
+
+const Label = enum { unnamed, wooden, iron };
+
+const CrateV2 = struct {
+    pub const reflection = .{ .namespace = "game", .name = "Crate", .version = 2 };
+    amount: u32 = 0,
+    label: Label = .unnamed,
+};
+
+const Crate = struct {
+    pub const reflection = .{ .namespace = "game", .name = "Crate", .version = 3 };
+    amount: u32 = 0,
+    label: Label = .unnamed,
+    sealed: bool = false,
+};
+
+fn addLabel(allocator: std.mem.Allocator, value: *ReflectValue) codec.MigrationError!void {
+    // Ownership of the copied text transfers to `appendField` on both success and failure.
+    const text = try allocator.dupe(u8, "unnamed");
+    try codec.appendField(allocator, value, "label", .{ .string = text });
+}
+
+fn addSealed(allocator: std.mem.Allocator, value: *ReflectValue) codec.MigrationError!void {
+    try codec.appendField(allocator, value, "sealed", .{ .boolean = false });
+}
+
+fn rejectSealing(allocator: std.mem.Allocator, value: *ReflectValue) codec.MigrationError!void {
+    _ = allocator;
+    _ = value;
+    return error.MigrationFailed;
+}
+
+test "decodeMigrated upgrades older envelopes through each version step" {
+    const allocator = std.testing.allocator;
+    const old = try codec.encodeTyped(CrateV1, allocator, .{ .amount = 7 }, .{});
+    defer allocator.free(old);
+    const steps = [_]codec.Migration{
+        .{ .from_version = 1, .migrate = addLabel },
+        .{ .from_version = 2, .migrate = addSealed },
+    };
+    const upgraded = try codec.decodeMigrated(Crate, allocator, old, .{}, &steps);
+    try std.testing.expectEqual(@as(u32, 7), upgraded.amount);
+    try std.testing.expectEqual(Label.unnamed, upgraded.label);
+    try std.testing.expect(!upgraded.sealed);
+
+    // Data already at the current version needs no steps.
+    const current = try codec.encodeTyped(Crate, allocator, .{ .amount = 2, .label = .iron, .sealed = true }, .{});
+    defer allocator.free(current);
+    const same = try codec.decodeMigrated(Crate, allocator, current, .{}, &.{});
+    try std.testing.expectEqual(Label.iron, same.label);
+    try std.testing.expect(same.sealed);
+}
+
+test "decodeMigrated applies only the steps after the stored version" {
+    const allocator = std.testing.allocator;
+    const v2 = try codec.encodeTyped(CrateV2, allocator, .{ .amount = 4, .label = .wooden }, .{});
+    defer allocator.free(v2);
+    const steps = [_]codec.Migration{.{ .from_version = 2, .migrate = addSealed }};
+    const upgraded = try codec.decodeMigrated(Crate, allocator, v2, .{}, &steps);
+    try std.testing.expectEqual(Label.wooden, upgraded.label);
+    try std.testing.expect(!upgraded.sealed);
+}
+
+test "decodeMigrated reports gaps, newer data and failing steps without changing the input" {
+    const allocator = std.testing.allocator;
+    const old = try codec.encodeTyped(CrateV1, allocator, .{ .amount = 1 }, .{});
+    defer allocator.free(old);
+    const snapshot = try allocator.dupe(u8, old);
+    defer allocator.free(snapshot);
+
+    // Version 1 needs a step from 1, but only a step from 2 is present.
+    const gap = [_]codec.Migration{.{ .from_version = 2, .migrate = addSealed }};
+    try std.testing.expectError(error.MissingMigration, codec.decodeMigrated(Crate, allocator, old, .{}, &gap));
+
+    // A step that fails midway fails the whole decode. The testing allocator catches any leak.
+    const failing = [_]codec.Migration{
+        .{ .from_version = 1, .migrate = addLabel },
+        .{ .from_version = 2, .migrate = rejectSealing },
+    };
+    try std.testing.expectError(error.MigrationFailed, codec.decodeMigrated(Crate, allocator, old, .{}, &failing));
+    try std.testing.expectEqualSlices(u8, snapshot, old);
+
+    // Data newer than the requested type is never guessed at, even when steps exist.
+    const newer = try codec.encodeTyped(Crate, allocator, .{}, .{});
+    defer allocator.free(newer);
+    try std.testing.expectError(error.SchemaVersionMismatch, codec.decodeMigrated(CrateV2, allocator, newer, .{}, &failing));
+
+    // The strict path still reports any version other than the current one.
+    try std.testing.expectError(error.SchemaVersionMismatch, codec.decodeTyped(Crate, allocator, old, .{}));
+}
+
+test "appendField keeps ownership on failure and rejects duplicate names" {
+    const allocator = std.testing.allocator;
+
+    var scalar = ReflectValue{ .unsigned = 1 };
+    const text = try allocator.dupe(u8, "x");
+    try std.testing.expectError(error.MigrationFailed, codec.appendField(allocator, &scalar, "a", .{ .string = text }));
+
+    var object = ReflectValue{ .object = try allocator.alloc(ReflectValue.ObjectField, 0) };
+    defer object.deinit(allocator);
+    try codec.appendField(allocator, &object, "a", .{ .unsigned = 1 });
+    const duplicate = try allocator.dupe(u8, "y");
+    try std.testing.expectError(error.MigrationFailed, codec.appendField(allocator, &object, "a", .{ .string = duplicate }));
+    try std.testing.expectEqual(@as(usize, 1), object.object.len);
+}
+
+/// External adapter: an RGB colour stored as a `#rrggbb` string. It lives outside the core, so the
+/// test uses the same contract a package would use to reflect its own types.
+const Rgb = struct {
+    r: u8 = 0,
+    g: u8 = 0,
+    b: u8 = 0,
+
+    pub const reflection_adapter = struct {
+        pub fn encode(allocator: std.mem.Allocator, value: Rgb) std.mem.Allocator.Error!ReflectValue {
+            return .{ .string = try std.fmt.allocPrint(allocator, "#{x:0>2}{x:0>2}{x:0>2}", .{ value.r, value.g, value.b }) };
+        }
+
+        pub fn decode(value: *const ReflectValue) native.ConvertError!Rgb {
+            const text = switch (value.*) {
+                .string => |s| s,
+                else => return error.TypeMismatch,
+            };
+            if (text.len != 7 or text[0] != '#') return error.AdapterRejected;
+            return .{
+                .r = std.fmt.parseInt(u8, text[1..3], 16) catch return error.AdapterRejected,
+                .g = std.fmt.parseInt(u8, text[3..5], 16) catch return error.AdapterRejected,
+                .b = std.fmt.parseInt(u8, text[5..7], 16) catch return error.AdapterRejected,
+            };
+        }
+    };
+};
+
+const Palette = struct {
+    pub const reflection = .{ .namespace = "tests", .name = "Palette", .version = 1 };
+    primary: Rgb = .{ .r = 255, .g = 136 },
+    accent: ?Rgb = null,
+};
+
+test "explicit type adapters own the representation of their type" {
+    const allocator = std.testing.allocator;
+    const palette = Palette{ .accent = .{ .r = 1, .g = 2, .b = 3 } };
+
+    var tree = try native.toValue(Palette, allocator, palette);
+    defer tree.deinit(allocator);
+    const primary = tree.getPath("primary") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("#ff8800", primary.string);
+
+    // The adapter is a leaf: its descriptor has no fields and paths do not reach inside it.
+    const desc = native.describe(Palette);
+    try std.testing.expectEqual(native.Kind.custom, desc.fields[0].type_desc.kind);
+    try std.testing.expectError(error.PropertyNotFound, patch.resolve(desc, "primary.r"));
+
+    const saved = try codec.encodeTyped(Palette, allocator, palette, .{});
+    defer allocator.free(saved);
+    const loaded = try codec.decodeTyped(Palette, allocator, saved, .{});
+    try std.testing.expectEqual(@as(u8, 2), loaded.accent.?.g);
+    try std.testing.expectEqual(@as(u8, 255), loaded.primary.r);
+
+    // A patch replaces the whole adapter value through its decoder.
+    var green = "#00ff00".*;
+    const edits = [_]patch.Entry{.{ .path = "primary", .value = .{ .string = &green } }};
+    const next = try patch.apply(Palette, allocator, palette, &edits);
+    try std.testing.expectEqual(@as(u8, 255), next.primary.g);
+    try std.testing.expectEqual(@as(u8, 0), next.primary.r);
+
+    // A value the decoder rejects fails the whole patch.
+    var broken = "#zz0000".*;
+    const bad = [_]patch.Entry{.{ .path = "primary", .value = .{ .string = &broken } }};
+    try std.testing.expectError(error.AdapterRejected, patch.apply(Palette, allocator, palette, &bad));
+}
+
+fn expectContainsPath(paths: []const []u8, wanted: []const u8) !void {
+    for (paths) |path| {
+        if (std.mem.eql(u8, path, wanted)) return;
+    }
+    return error.TestExpectedPath;
+}
+
+test "diffValues, resetToDefault and equal compare canonical values" {
+    const allocator = std.testing.allocator;
+    var changed = Inventory{};
+    changed.capacity = 9;
+    changed.items[1].amount = 9;
+
+    var diff = try patch.diffValues(Inventory, allocator, Inventory{}, changed);
+    defer diff.deinit();
+    try std.testing.expectEqual(@as(usize, 2), diff.paths.len);
+    try expectContainsPath(diff.paths, "capacity");
+    try expectContainsPath(diff.paths, "items.1.amount");
+
+    try std.testing.expect(try patch.equal(Inventory, allocator, Inventory{}, Inventory{}));
+    try std.testing.expect(!(try patch.equal(Inventory, allocator, Inventory{}, changed)));
+
+    const reset = try patch.resetToDefault(Inventory, allocator, changed, &.{"items.1.amount"});
+    try std.testing.expectEqual(@as(u32, 3), reset.items[1].amount);
+    try std.testing.expectEqual(changed.capacity, reset.capacity);
+
+    try std.testing.expectError(error.ReadOnlyField, patch.resetToDefault(Inventory, allocator, changed, &.{"weight"}));
+    try std.testing.expectError(error.PropertyNotFound, patch.resetToDefault(Inventory, allocator, changed, &.{"items.9.amount"}));
+}
