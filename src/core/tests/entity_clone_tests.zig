@@ -670,6 +670,43 @@ test "a clone of a gated source shares its gate: hidden until the gate opens, an
     try testing.expectEqual(@as(u32, 1), app.world.getConst(hidden_copy, Health).?.current);
 }
 
+test "descendants are found through hidden edges: a hidden child is cloned with its edges and stays hidden" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(ChildOf);
+    const root = try app.world.spawn();
+    var gate = engine.VisibilityGate{};
+    const hidden_child = try app.world.spawnGated(&gate);
+    const leaf = try app.world.spawn();
+    _ = try app.relationships.connect(ChildOf, hidden_child, root);
+    _ = try app.relationships.connect(ChildOf, leaf, hidden_child);
+    try app.world.set(hidden_child, Health, .{ .current = 3, .max = 3 });
+    const edges_before = try app.relationships.count(ChildOf);
+
+    // The hierarchy walk (`childrenOf`) does not filter by visibility, so the hidden child and its leaf are cloned.
+    var result = try app.world.cloneEntities(testing.allocator, .{
+        .roots = &.{root},
+        .include_descendants = true,
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .external_refs = .clear,
+        .components = &full_rules,
+        .relations = &app.relationships,
+    });
+    defer result.deinit(testing.allocator);
+
+    const root_c = result.remap.get(root).?;
+    const hidden_copy = result.remap.get(hidden_child).?;
+    const leaf_c = result.remap.get(leaf).?;
+    try testing.expectEqual(@as(usize, 3), result.remap.count());
+    try testing.expectEqual(edges_before + 2, try app.relationships.count(ChildOf));
+    try testing.expect(try app.relationships.contains(ChildOf, hidden_copy, root_c));
+    try testing.expect(try app.relationships.contains(ChildOf, leaf_c, hidden_copy));
+    try testing.expect(app.world.visibilityGateOf(hidden_copy) == &gate);
+    try testing.expect(!app.world.isVisible(hidden_copy));
+    try testing.expect(app.world.isVisible(root_c));
+    try testing.expectEqual(@as(u32, 3), app.world.getConst(hidden_copy, Health).?.current);
+}
+
 test "component hooks fire for clone writes and never for the source" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();

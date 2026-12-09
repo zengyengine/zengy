@@ -2,6 +2,10 @@
 //!
 //! Each `RelationshipSet(Relation)` owns one relationship kind. A set can attach to a World to
 //! remove edges automatically on despawn. The World must outlive an attached set.
+//!
+//! Visibility gates do not filter the relationship graph. `connect`, `contains`, the traversal
+//! iterators, the cycle check and the clone planner see a hidden entity's edges exactly like a visible
+//! entity's. A `VisibilityGate` only hides entities from ECS queries (`World.query`).
 
 const std = @import("std");
 const world_mod = @import("world.zig");
@@ -88,7 +92,9 @@ pub fn RelationshipSet(comptime Relation: type) type {
             }
         };
 
-        /// Iterates related entities from either the forward or reverse index.
+        /// Lazy iterator over the edges of one entity, in the set's dense order. It borrows the set and
+        /// is invalidated by any structural change (`connect`, `disconnect`, `removeEntity`, or despawn of an endpoint).
+        /// Hidden entities are iterated like visible ones.
         pub const Iterator = struct {
             set: *const Self,
             entity: EntityHandle,
@@ -168,8 +174,10 @@ pub fn RelationshipSet(comptime Relation: type) type {
 
         /// Adds a directed edge. Returns false when it already exists.
         ///
-        /// Returns `error.InvalidEntity` for an invalid handle and `error.RelationshipCapacityExceeded`
-        /// if the compact index cannot represent another edge.
+        /// Endpoints must be alive, not visible: a hidden entity is a valid endpoint, and its edge is stored and
+        /// traversed like any other. Returns `error.InvalidEntity` for an invalid or dead handle (for an attached set,
+        /// a handle not alive in its World) and `error.RelationshipCapacityExceeded` if the compact index cannot
+        /// represent another edge. Handles are copied into the set, which owns its edges.
         pub fn connect(self: *Self, source: EntityHandle, target: EntityHandle) !bool {
             try self.checkEndpoints(source, target);
             if (self.contains(source, target)) return false;
@@ -231,12 +239,14 @@ pub fn RelationshipSet(comptime Relation: type) type {
             return removed;
         }
 
-        /// Iterates targets of edges that start at `source`.
+        /// Iterates targets of edges that start at `source`. The gate is not applied: hidden targets are returned.
+        /// The iterator borrows the set and is invalidated by structural changes.
         pub fn relatedTo(self: *const Self, source: EntityHandle) Iterator {
             return .{ .set = self, .entity = source, .reverse = false };
         }
 
-        /// Iterates sources of edges that end at `target`.
+        /// Iterates sources of edges that end at `target`. The gate is not applied: hidden sources are returned.
+        /// The iterator borrows the set and is invalidated by structural changes.
         pub fn relatedFrom(self: *const Self, target: EntityHandle) Iterator {
             return .{ .set = self, .entity = target, .reverse = true };
         }
@@ -533,6 +543,7 @@ fn firstRelated(set: anytype, entity: EntityHandle, comptime reverse: bool) ?Ent
 }
 
 /// Whether `to` is reachable from `from` along existing edges. Iterative, so long chains do not recurse.
+/// Visibility gates are not consulted: an edge through a hidden entity still closes a cycle.
 fn reaches(allocator: std.mem.Allocator, set: anytype, from: EntityHandle, to: EntityHandle) !bool {
     if (from.toU64() == to.toU64()) return true;
     var stack: std.ArrayList(EntityHandle) = .empty;
@@ -607,6 +618,7 @@ pub const Registry = struct {
     /// Handles are checked first, and cycles too when `allow_cycles` is false. A `.one` end then
     /// replaces its previous edge: the new edge is stored before the old one is removed, so a failure
     /// leaves the graph unchanged. Fails with `error.RelationshipNotRegistered` for unknown `T`.
+    /// Visibility gates do not apply: a hidden endpoint is accepted, and the cycle check follows hidden edges.
     pub fn connect(self: *Registry, comptime T: type, source: EntityHandle, target: EntityHandle) !bool {
         const options = comptime optionsOf(T);
         const set = try self.setOf(T);
@@ -639,12 +651,16 @@ pub const Registry = struct {
     }
 
     /// Iterates the targets of `source` for relationship `T`. Panics when `T` is not registered.
+    /// Hidden targets are returned: the visibility gate does not filter edges. The iterator borrows the
+    /// registry's set and is invalidated by structural changes.
     pub fn relatedTo(self: *const Registry, comptime T: type, source: EntityHandle) RelationshipSet(T).Iterator {
         const set = self.setOf(T) catch std.debug.panic("relationship {s} is not registered", .{@typeName(T)});
         return set.relatedTo(source);
     }
 
     /// Iterates the sources of `target` for relationship `T`. Panics when `T` is not registered.
+    /// Hidden sources are returned: the visibility gate does not filter edges. The iterator borrows the
+    /// registry's set and is invalidated by structural changes.
     pub fn relatedFrom(self: *const Registry, comptime T: type, target: EntityHandle) RelationshipSet(T).Iterator {
         const set = self.setOf(T) catch std.debug.panic("relationship {s} is not registered", .{@typeName(T)});
         return set.relatedFrom(target);
@@ -652,7 +668,9 @@ pub const Registry = struct {
 
     /// Plans the remapped copies of every registered relationship's edges whose source is in `map`, for all
     /// relation types (see `remapEdges`), and appends them to `out`. Pure: no set is modified. Connect the result with
-    /// `connectPlanned`. On error `out` may hold partial output from earlier relations; discard it.
+    /// `connectPlanned`. On error `out` may hold partial output from earlier relations; discard it. Visibility gates do
+    /// not filter the plan: edges of hidden entities are planned like any other. Edge endpoints need no liveness check
+    /// here, because an attached set removes the edges of a despawned entity, so every stored endpoint is alive.
     pub fn planRemap(
         self: *const Registry,
         allocator: std.mem.Allocator,

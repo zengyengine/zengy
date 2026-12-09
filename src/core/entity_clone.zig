@@ -9,6 +9,10 @@
 //! `error.UnclonableComponent` before anything is spawned, so a managed handle cannot be copied by accident.
 //! Clones get fresh GUIDs, keep no link to their sources, and inherit the source visibility gate.
 //!
+//! Visibility gates do not filter the clone. Hidden roots and hidden descendants are cloned, their edges are
+//! cloned, and every copy shares its source's gate, so it stays hidden until that gate opens. The hierarchy walk
+//! (`childrenOf`) and the edge planner see hidden entities too. Gates only filter ECS queries.
+//!
 //! Atomicity: a successful clone creates every entity, component and edge of the plan; a failed clone creates
 //! none of them. Every allocation the component writes need is reserved before the first spawn. Failures after
 //! that point despawn the clones, which removes their components and edges. Despawn observers and component
@@ -86,8 +90,10 @@ pub const Hierarchy = struct {
 };
 
 /// Hierarchy defined by relation `Relation` in `registry`. A child is the source of an edge that ends at its parent,
-/// so the children of `parent` are `relatedFrom(Relation, parent)`. Fails with `error.RelationshipNotRegistered` when
-/// `Relation` is not registered. The registry must outlive every clone that uses the returned hierarchy.
+/// so the children of `parent` are `relatedFrom(Relation, parent)`. Hidden children are returned too: the visibility
+/// gate does not filter the hierarchy, so `include_descendants` clones them. Fails with
+/// `error.RelationshipNotRegistered` when `Relation` is not registered. The registry must outlive every clone that
+/// uses the returned hierarchy.
 pub fn childrenOf(comptime Relation: type, registry: *const relationships.Registry) error{RelationshipNotRegistered}!Hierarchy {
     if (!registry.isRegistered(Relation)) return error.RelationshipNotRegistered;
     return .{

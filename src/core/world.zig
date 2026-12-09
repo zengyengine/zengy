@@ -63,7 +63,9 @@ pub const EntityHandle = packed struct(u64) {
 };
 
 /// Shared query-visibility gate for entities staged as one logical activation group.
-/// Change `active` only at a scheduler boundary; query readers use acquire loads.
+/// The gate filters ECS queries only. Relationship edges, relationship traversal, cycle checks and entity clones
+/// ignore it, so a hidden entity keeps and traverses its edges. Change `active` only at a scheduler boundary;
+/// query readers use acquire loads.
 pub const VisibilityGate = struct {
     active: bool = false,
 
@@ -1476,8 +1478,9 @@ pub const World = struct {
 
     /// Clones `plan.roots`, and their descendants when requested, with the components and relationships the plan
     /// selects. Returns the old -> new mapping, which the caller owns and frees with `CloneResult.deinit`; the cloned
-    /// entities stay alive. Source entities are not changed. A failed clone creates no entities. See
-    /// `core/entity_clone.zig` for the component rules, external-reference policy and rollback guarantees.
+    /// entities stay alive. Source entities are not changed. A failed clone creates no entities. Hidden entities are
+    /// cloned like visible ones, and each copy shares its source's visibility gate. See `core/entity_clone.zig` for
+    /// the component rules, external-reference policy and rollback guarantees.
     pub fn cloneEntities(self: *World, allocator: std.mem.Allocator, plan: entity_clone.EntityClonePlan) !entity_clone.CloneResult {
         return entity_clone.clone(self, allocator, plan);
     }

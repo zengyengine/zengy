@@ -22,6 +22,9 @@ const Pilots = struct {
     pub const relationship = .{ .target = .one };
 };
 
+/// Plain component, used to observe which entities an ECS query returns.
+const Marker = struct { value: u32 };
+
 test "one-to-many: a source keeps one target while a target keeps many sources" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
@@ -381,12 +384,54 @@ test "connect ignores the visibility gate: a hidden entity keeps its edges, beca
     var gate = engine.VisibilityGate{};
     const hidden = try app.world.spawnGated(&gate);
     const other = try app.world.spawn();
+    try app.world.set(hidden, Marker, .{ .value = 1 });
+    try app.world.set(other, Marker, .{ .value = 2 });
     try testing.expect(!app.world.isVisible(hidden));
+
+    // Edge storage, lookup and traversal in both directions treat the hidden entity like any other.
     try testing.expect(try app.relationships.connect(Likes, hidden, other));
     try testing.expect(try app.relationships.contains(Likes, hidden, other));
+    try testing.expectEqual(@as(usize, 1), try app.relationships.count(Likes));
     var targets = app.relationships.relatedTo(Likes, hidden);
     try testing.expectEqual(other.toU64(), targets.next().?.toU64());
     try testing.expect(targets.next() == null);
+    var sources = app.relationships.relatedFrom(Likes, other);
+    try testing.expectEqual(hidden.toU64(), sources.next().?.toU64());
+    try testing.expect(sources.next() == null);
+
+    // The gate filters ECS queries only: the hidden entity's component is skipped until the gate opens.
+    {
+        var rows = try app.world.query(.{ .read = .{Marker} });
+        defer rows.deinit();
+        var seen: usize = 0;
+        while (rows.next()) |_| seen += 1;
+        try testing.expectEqual(@as(usize, 1), seen);
+    }
+    gate.setActive(true);
+    {
+        var rows = try app.world.query(.{ .read = .{Marker} });
+        defer rows.deinit();
+        var seen: usize = 0;
+        while (rows.next()) |_| seen += 1;
+        try testing.expectEqual(@as(usize, 2), seen);
+    }
+}
+
+test "cycle checks follow hidden edges: a hidden middle entity still closes a cycle" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(ChildOf);
+
+    const top = try app.world.spawn();
+    var gate = engine.VisibilityGate{};
+    const middle = try app.world.spawnGated(&gate);
+    const bottom = try app.world.spawn();
+    try testing.expect(!app.world.isVisible(middle));
+    try testing.expect(try app.relationships.connect(ChildOf, top, middle));
+    try testing.expect(try app.relationships.connect(ChildOf, middle, bottom));
+    // bottom -> top would close top -> middle -> bottom -> top. The reachability walk must pass the hidden middle.
+    try testing.expectError(error.RelationshipCycle, app.relationships.connect(ChildOf, bottom, top));
+    try testing.expectEqual(@as(usize, 2), try app.relationships.count(ChildOf));
 }
 
 test "a chain of 2500 entities connects, traverses both ways and rejects the closing cycle" {
