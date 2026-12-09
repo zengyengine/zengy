@@ -968,6 +968,17 @@ pub const FunctionOptions = struct {
     user_data: ?*anyopaque = null,
 };
 
+/// Maps any error returned by a typed handler to the bridge error set. `CallFailed` keeps the
+/// structured failure the handler recorded with `ctx.fail`; every other error becomes a
+/// `handler_failed` carrying the error name.
+fn handlerError(ctx: *CallContext, err: anyerror) HandlerError {
+    return switch (err) {
+        error.CallFailed => error.CallFailed,
+        error.OutOfMemory => error.OutOfMemory,
+        else => ctx.fail(.handler_failed, "{s}", .{@errorName(err)}),
+    };
+}
+
 /// Builds a descriptor and invocation thunk from a typed Zig function.
 /// `func` must be `fn (ctx: *CallContext, a: A, b: B, ...) !R` (error set may include
 /// `HandlerError`); `ctx.fail` produces structured errors, any other error becomes
@@ -1003,7 +1014,7 @@ pub fn functionFrom(comptime namespace: []const u8, comptime name: []const u8, c
                 tuple[i] = fromValue(info.param_types[i].?, ctx.arena, args[i - 1]) catch return error.OutOfMemory;
             }
             const result = if (@typeInfo(info.return_type.?) == .error_union)
-                try @call(.auto, func, tuple)
+                @call(.auto, func, tuple) catch |err| return handlerError(ctx, err)
             else
                 @call(.auto, func, tuple);
             return toValue(Return, ctx.arena, result) catch error.OutOfMemory;

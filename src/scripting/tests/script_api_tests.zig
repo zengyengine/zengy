@@ -141,6 +141,21 @@ test "handler failure becomes a structured error with function context" {
     try testing.expect(std.mem.indexOf(u8, out.err.message, "negative heal") != null);
 }
 
+fn explode(_: *api.CallContext, kind: i64) !i64 {
+    if (kind == 1) return error.DiskOnFire;
+    return kind;
+}
+
+test "typed handlers may return arbitrary error sets; they become handler_failed with the name" {
+    const fx = try Fixture.init();
+    defer fx.deinit();
+    try fx.registry().register(owner_a, .{ .functions = &.{api.functionFrom("boom", "go", explode, .{ .param_names = &.{"kind"} })} });
+    try testing.expectEqual(@as(i64, 7), fx.call("boom.go", &.{.{ .int = 7 }}).ok.int);
+    const out = fx.call("boom.go", &.{.{ .int = 1 }});
+    try expectErr(out, .handler_failed);
+    try testing.expect(std.mem.indexOf(u8, out.err.message, "DiskOnFire") != null);
+}
+
 test "validation rejects arity, type, enum, stale entity, bounds and capability" {
     const fx = try Fixture.init();
     defer fx.deinit();
