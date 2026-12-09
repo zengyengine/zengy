@@ -9,15 +9,17 @@ REF = "refs/pull/1/merge"
 
 class SelectionTests(unittest.TestCase):
     def test_docs_only(self):
-        self.assertEqual(classify(["README.md", ".agents/skills/sdk/SKILL.md"], PR, REF), "docs")
+        self.assertEqual(classify(["README.md", "INSTALL.md", "CLI-DEVELOPMENT.md", "docs/guide.md", ".agents/skills/sdk/SKILL.md"], PR, REF), "docs")
     def test_ai_templates_are_embedded_code(self):
         self.assertEqual(classify(["tools/cli/ai_templates/AGENTS.md"], PR, REF), "ai")
         self.assertTrue(plan(["tools/cli/ai_templates/AGENTS.md"], PR, REF)["cli"])
     def test_cli_logic_and_tests_are_not_docs(self):
         for path in ["tools/cli/ai_toolkit.zig", "tools/ci/cli_lifecycle_smoke.py"]:
             self.assertEqual(classify([path], PR, REF), "cli")
-    def test_mixed_changes_are_conservative(self):
-        self.assertEqual(classify(["tools/cli/main.zig", "src/core/app.zig"], PR, REF), "full")
+    def test_mixed_changes_use_engine_cli_on_pr(self):
+        self.assertEqual(classify(["tools/cli/main.zig", "src/core/app.zig"], PR, REF), "engine_cli")
+        mixed = plan(["tools/cli/main.zig", "src/core/app.zig"], PR, REF)
+        self.assertTrue(mixed["engine"] and mixed["cli"] and not mixed["full"])
         self.assertEqual(classify(["src/audio/audio.zig"], PR, REF), "engine")
     def test_unknown_and_infrastructure_require_full(self):
         for paths in [None, [], ["new-domain/file.zig"], ["build.zig.zon"],

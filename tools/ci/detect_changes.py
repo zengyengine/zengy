@@ -10,8 +10,9 @@ from pathlib import Path
 import subprocess
 
 PLATFORMS = ["ubuntu-24.04", "windows-2025", "macos-15"]
-DOC_FILES = {"README.md", "CONTRIBUTING.md", "AGENTS.md", "RELEASING.md",
-             "CI.md", "SECURITY.md", "CODE_OF_CONDUCT.md"}
+DOC_FILES = {"README.md", "INSTALL.md", "CONTRIBUTING.md", "AGENTS.md",
+             "RELEASING.md", "CI.md", "CLI-DEVELOPMENT.md", "SECURITY.md",
+             "CODE_OF_CONDUCT.md"}
 CLI_TESTS = {
     "tools/ci/cli_lifecycle_smoke.py",
     "tools/ci/cli_fast_smoke.py",
@@ -31,7 +32,7 @@ def classify(paths, event, ref, force_full=False):
         if path.startswith("tools/cli/ai_templates/") and path.endswith(".md"):
             kinds.add("ai")
         elif path in DOC_FILES or (
-            path.startswith(".agents/skills/") and path.endswith(".md")
+            path.startswith((".agents/skills/", "docs/")) and path.endswith(".md")
         ):
             kinds.add("docs")
         elif path.startswith("tools/cli/") or path in CLI_TESTS:
@@ -49,9 +50,11 @@ def classify(paths, event, ref, force_full=False):
     if kinds <= {"docs", "ai", "cli"}:
         return "cli"
     # Engine changes use the full matrix on the integration branch. PRs
-    # get all headless suites plus desktop validation when relevant.
+    # get headless feedback, single-platform CLI (when touched), and GPU checks.
     if kinds <= {"docs", "engine"} and event == "pull_request":
         return "engine"
+    if kinds <= {"docs", "ai", "cli", "engine"} and event == "pull_request":
+        return "engine_cli"
     return "full"
 
 def changed_paths(base):
@@ -72,8 +75,8 @@ def plan(paths, event, ref):
     # An engine PR may change a graphics consumer indirectly. Retain desktop
     # checks for every engine PR initially; narrow only with measured evidence.
     full = mode == "full"
-    engine = mode == "engine"
-    cli = mode in {"cli", "ai", "full"}
+    engine = mode in {"engine", "engine_cli"}
+    cli = mode in {"cli", "ai", "engine_cli", "full"}
     platforms = PLATFORMS if full or event != "pull_request" else PLATFORMS[:1]
     return {
         "mode": mode,
