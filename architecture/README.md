@@ -41,7 +41,7 @@ This directory holds the living architectural specification, system inventory, m
 | Milestone | Title | Dependencies | Website & AI Template Sync Gate | Current Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **A00** | Architecture Baseline & Contracts | None | None (internal baseline & fixture only) | **In Progress (PR on `docs/architecture-a00-baseline`)** |
-| **A01** | Advanced Reflection Framework | A00 | `reference/reflection.md`, `reference/components.md`, `reference/resources.md`, custom adapter guide; `zengy-ecs`, `zengy-sdk`, `zengy-native-abi` | **In Progress** (native slice: descriptors, flat registration, transactional patch, diff and reset, versioned codec with migration chain, explicit adapters, plugin revocation, `examples/reflection`; DoD open: website docs, unload policy for live values, template docs audit) |
+| **A01** | Advanced Reflection Framework | A00 | `reference/reflection.md`, `reference/components.md`, `reference/resources.md`, custom adapter guide; `zengy-ecs`, `zengy-sdk`, `zengy-native-abi` | **In Progress** (native slice: descriptors, flat registration, transactional patch, diff and reset, versioned codec with migration chain, explicit adapters, plugin revocation, `examples/reflection`; DoD open: opt-in resource reflection; website docs and AI templates are updated, and revocation runs after live entities are destroyed) |
 | **A02** | Typed System Parameters & Scheduling Safety | A00, A01 (type identity) | Scheduler/system docs; `zengy-ecs` | Planned |
 | **A03** | ECS Relationships & Entity Cloning | A01, A02 | Relationship docs; `zengy-ecs` | Planned |
 | **A04** | App-Named Schedules & Subapps | A02 | Scheduler and subapp docs; `zengy-ecs` | Planned |

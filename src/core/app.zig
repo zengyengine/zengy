@@ -577,6 +577,8 @@ pub const App = struct {
     /// Registers a native component declaring `reflection` metadata in both the `World` and the
     /// reflection registry, deriving the flat schema from the Zig declaration (`reflection.native`).
     /// The schema is owned by the plugin currently being built, so its shutdown or rollback removes it.
+    /// Shutdown and module rollback destroy the world's entities before plugin stop hooks run, so the
+    /// removal never leaves a live component without its schema.
     /// Outside plugin hooks the schema is owned by the core (owner 0) and lives until `TypeRegistry.deinit`.
     pub fn registerReflectedComponent(self: *App, comptime T: type) !world_mod.ComponentTypeId {
         _ = try reflection_mod.native.registerFlatSchema(&self.types, self.currentPluginOwnerId() orelse 0, T);

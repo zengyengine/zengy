@@ -363,6 +363,20 @@ test "reflected schemas owned by a plugin are revoked on shutdown" {
     try std.testing.expect(app.types.getLatest("game", "Health") == null);
 }
 
+test "plugin schemas are revoked only after live components are destroyed" {
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
+    defer app.deinit();
+    try app.addPlugin(HealthPlugin);
+    try app.initialize();
+    const entity = try app.world.spawn();
+    try app.world.set(entity, Health, .{ .current = 40 });
+
+    // Shutdown destroys the live entity before the owning plugin stops, so no component outlives its schema.
+    app.shutdown();
+    try std.testing.expect(app.world.get(entity, Health) == null);
+    try std.testing.expect(app.types.getLatest("game", "Health") == null);
+}
+
 // Three versions of one type share a stable identity (`game/Crate`), so stored bytes from an older
 // version reach the current type only through explicit migration steps.
 const CrateV1 = struct {
