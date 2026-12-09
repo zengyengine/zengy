@@ -10,6 +10,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     var headless_ticks: u64 = 60;
     var parallel = false;
+    var typings_dir: ?[]const u8 = null;
 
     var args_it = try init.minimal.args.iterateAllocator(allocator);
     defer args_it.deinit();
@@ -17,6 +18,8 @@ pub fn main(init: std.process.Init) !void {
     while (args_it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--parallel")) {
             parallel = true;
+        } else if (std.mem.eql(u8, arg, "--emit-typings")) {
+            typings_dir = args_it.next() orelse return error.MissingTypingsDirectory;
         } else if (std.mem.eql(u8, arg, "--ticks")) {
             if (args_it.next()) |value| headless_ticks = std.fmt.parseInt(u64, value, 10) catch 60;
         }
@@ -27,6 +30,7 @@ pub fn main(init: std.process.Init) !void {
     var manifest = try zengy.serialization.toml.TomlService.parseGameManifest(allocator, manifest_bytes);
     defer manifest.deinit(allocator);
 
+    if (typings_dir) |dir| return runtime_shared.emitTypings(allocator, io, &manifest, dir);
     if (!std.mem.eql(u8, manifest.mode, "headless")) {
         std.debug.print("[zengy-runtime] this binary was built with the headless profile, but game.toml requests mode '{s}'. Rebuild with -Dzengy-profile=desktop to run a visual game.\n", .{manifest.mode});
         return error.DesktopManifestUnsupported;

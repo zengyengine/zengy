@@ -558,7 +558,37 @@ const FakeVm = struct {
         .has_function = hasFunction,
         .export_state = exportState,
         .import_state = importState,
+        .generate_typings = generateTypings,
+        .free_typings = freeTypings,
     };
+
+    /// Emits one file per registered namespace so the test can observe registry-derived output.
+    fn generateTypings(allocator: std.mem.Allocator, registry: *const api.ApiRegistry) anyerror![]scripting_host.TypingFile {
+        const entries = try registry.snapshot(allocator);
+        defer allocator.free(entries);
+        var files: std.ArrayList(scripting_host.TypingFile) = .empty;
+        errdefer for (files.items) |f| {
+            allocator.free(f.path);
+            allocator.free(f.content);
+        };
+        errdefer files.deinit(allocator);
+        for (entries) |entry| {
+            const path = try std.fmt.allocPrint(allocator, "fake/{s}.txt", .{entry.qualified});
+            errdefer allocator.free(path);
+            const content = try allocator.dupe(u8, entry.qualified);
+            errdefer allocator.free(content);
+            try files.append(allocator, .{ .path = path, .content = content });
+        }
+        return files.toOwnedSlice(allocator);
+    }
+
+    fn freeTypings(allocator: std.mem.Allocator, files: []const scripting_host.TypingFile) void {
+        for (files) |f| {
+            allocator.free(f.path);
+            allocator.free(f.content);
+        }
+        allocator.free(files);
+    }
 };
 
 fn fakeState(fx: *Fixture, rt: u16) *FakeVm.State {
@@ -587,6 +617,42 @@ test "fake runtime enumerates descriptors and calls a package function without p
     defer arena.deinit();
     const out = bridge.callApi(arena.allocator(), api.stableId("stam.greet"), &.{.{ .string = "py" }}, .update);
     try testing.expectEqualStrings("hi py", out.ok.string);
+}
+
+test "typings come from the provider hook and follow package registration without SDK changes" {
+    const fx = try Fixture.init();
+    defer fx.deinit();
+    const host = fx.app.resources.get(scripting_host.ScriptingHost).?;
+    _ = try host.registerRuntime(.{ .language_id = "fake", .language_version = "1" }, FakeVm.vtable);
+
+    const before = try host.generateTypings(testing.allocator);
+    const before_count = before[0].files.len;
+    host.freeTypings(testing.allocator, before);
+
+    try registerStamina(fx, owner_a);
+    const after = try host.generateTypings(testing.allocator);
+    defer host.freeTypings(testing.allocator, after);
+    try testing.expectEqual(@as(usize, 1), after.len);
+    try testing.expectEqualStrings("fake", after[0].language_id);
+    try testing.expect(after[0].files.len > before_count);
+    var found = false;
+    for (after[0].files) |f| {
+        if (std.mem.eql(u8, f.path, "fake/stam.greet.txt")) found = true;
+    }
+    try testing.expect(found);
+}
+
+test "a runtime without a typings generator contributes nothing" {
+    const fx = try Fixture.init();
+    defer fx.deinit();
+    const host = fx.app.resources.get(scripting_host.ScriptingHost).?;
+    var plain = FakeVm.vtable;
+    plain.generate_typings = null;
+    plain.free_typings = null;
+    _ = try host.registerRuntime(.{ .language_id = "plain", .language_version = "1" }, plain);
+    const out = try host.generateTypings(testing.allocator);
+    defer host.freeTypings(testing.allocator, out);
+    try testing.expectEqual(@as(usize, 0), out.len);
 }
 
 test "reload keeps the old module on failure and revokes the old handle on success" {

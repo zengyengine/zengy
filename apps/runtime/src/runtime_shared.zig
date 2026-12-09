@@ -162,3 +162,60 @@ pub fn runHeadless(allocator: std.mem.Allocator, io: std.Io, manifest: *toml_for
         .{ ticks, dynamic_loaded, physics_steps, physics_backend },
     );
 }
+
+fn validTypingPath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/' or std.mem.indexOfScalar(u8, path, '\\') != null or std.mem.indexOfScalar(u8, path, ':') != null) return false;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
+/// Writes the editor-support files every selected scripting provider derives from the shared API
+/// registry below `out_dir`. The runtime stays language-neutral: it only validates that each
+/// provider path is relative and that no two providers claim the same file.
+pub fn emitTypings(allocator: std.mem.Allocator, io: std.Io, manifest: *toml_format.TomlService.GameManifest, out_dir: []const u8) !void {
+    var app = engine.App.init(allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try zengy.bootstrap.registerModules(&app, .{ .profile = .headless });
+    try composition.register(&app, manifest);
+    _ = try initializeWithDynamicPlugins(&app, allocator, io, manifest.plugins);
+    defer app.shutdown();
+
+    const host = app.resources.get(scripting_host.ScriptingHost) orelse {
+        std.debug.print("[zengy-runtime] no scripting host is selected; nothing to generate.\n", .{});
+        return;
+    };
+    const typings = try host.generateTypings(allocator);
+    defer host.freeTypings(allocator, typings);
+
+    var seen: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer seen.deinit(allocator);
+    for (typings) |entry| for (entry.files) |file| {
+        if (!validTypingPath(file.path)) {
+            std.debug.print("[zengy-runtime] provider '{s}' returned an unsafe typings path '{s}'.\n", .{ entry.language_id, file.path });
+            return error.InvalidTypingPath;
+        }
+        const gop = try seen.getOrPut(allocator, file.path);
+        if (gop.found_existing) {
+            std.debug.print("[zengy-runtime] providers '{s}' and '{s}' both generate '{s}'.\n", .{ gop.value_ptr.*, entry.language_id, file.path });
+            return error.DuplicateTypingPath;
+        }
+        gop.value_ptr.* = entry.language_id;
+    };
+
+    const cwd = std.Io.Dir.cwd();
+    var written: usize = 0;
+    for (typings) |entry| for (entry.files) |file| {
+        const full = try std.fs.path.join(allocator, &.{ out_dir, file.path });
+        defer allocator.free(full);
+        if (std.fs.path.dirname(full)) |parent| try cwd.createDirPath(io, parent);
+        var out = try cwd.createFileAtomic(io, full, .{ .replace = true });
+        defer out.deinit(io);
+        try out.file.writeStreamingAll(io, file.content);
+        try out.replace(io);
+        written += 1;
+    };
+    std.debug.print("{{\"typings\":{d},\"languages\":{d},\"status\":\"ok\"}}\n", .{ written, typings.len });
+}

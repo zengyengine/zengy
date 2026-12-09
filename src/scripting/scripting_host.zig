@@ -165,6 +165,20 @@ pub const ScriptEngineBridge = struct {
     }
 };
 
+/// One generated editor-support file (for example a type stub). Release with
+/// `RuntimeProviderVTable.free_typings`.
+pub const TypingFile = struct {
+    /// Relative, forward-slash path below the typings output directory.
+    path: []u8,
+    content: []u8,
+};
+
+/// Typing files produced by one runtime, tagged with its language id.
+pub const RuntimeTypings = struct {
+    language_id: []const u8,
+    files: []TypingFile,
+};
+
 pub const RuntimeProviderVTable = struct {
     create: *const fn (allocator: std.mem.Allocator, bridge: *ScriptEngineBridge) anyerror!*anyopaque,
     load: *const fn (runtime_state: *anyopaque, source_name: []const u8, source: []const u8) anyerror!u64,
@@ -179,6 +193,11 @@ pub const RuntimeProviderVTable = struct {
     /// Optional: restores `bytes` of `schema` into a freshly loaded script. Must fail on a schema
     /// mismatch instead of restoring arbitrary VM objects.
     import_state: ?*const fn (runtime_state: *anyopaque, script_id: u64, schema: []const u8, bytes: []const u8) anyerror!void = null,
+    /// Optional: derives editor-support files from the shared API registry. The SDK never
+    /// interprets the output; `zengy script typings` only writes it below one directory.
+    generate_typings: ?*const fn (allocator: std.mem.Allocator, registry: *const ApiRegistry) anyerror![]TypingFile = null,
+    /// Releases the result of `generate_typings`. Required when `generate_typings` is set.
+    free_typings: ?*const fn (allocator: std.mem.Allocator, files: []const TypingFile) void = null,
 };
 
 /// What the host does when a script invocation fails.
@@ -274,6 +293,39 @@ pub const ScriptingHost = struct {
         if (self.owned_registry) |registry| {
             registry.deinit();
             self.app.allocator.destroy(registry);
+        }
+    }
+
+    /// Collects typing files from every active runtime that provides a generator. Free the
+    /// result with `freeTypings`.
+    pub fn generateTypings(self: *ScriptingHost, allocator: std.mem.Allocator) ![]RuntimeTypings {
+        const registry = try self.apiRegistry();
+        var out: std.ArrayList(RuntimeTypings) = .empty;
+        errdefer {
+            for (out.items) |item| self.freeRuntimeTypings(allocator, item);
+            out.deinit(allocator);
+        }
+        for (self.runtimes.items) |*rt| {
+            if (!rt.active) continue;
+            const generate = rt.vtable.generate_typings orelse continue;
+            if (rt.vtable.free_typings == null) return error.MissingTypingsRelease;
+            const files = try generate(allocator, registry);
+            try out.append(allocator, .{ .language_id = rt.descriptor.language_id, .files = files });
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn freeTypings(self: *ScriptingHost, allocator: std.mem.Allocator, typings: []RuntimeTypings) void {
+        for (typings) |item| self.freeRuntimeTypings(allocator, item);
+        allocator.free(typings);
+    }
+
+    fn freeRuntimeTypings(self: *ScriptingHost, allocator: std.mem.Allocator, item: RuntimeTypings) void {
+        for (self.runtimes.items) |*rt| {
+            if (std.mem.eql(u8, rt.descriptor.language_id, item.language_id)) {
+                if (rt.vtable.free_typings) |release| release(allocator, item.files);
+                return;
+            }
         }
     }
 
