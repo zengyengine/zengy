@@ -52,6 +52,15 @@ pub const EntityGuid = world.EntityGuid;
 pub const ComponentTypeId = world.ComponentTypeId;
 pub const RelationshipSet = relationships.RelationshipSet;
 
+// Generic entity cloning (A03.3): plan, rules, result and the external-reference policy shared with relationships.
+pub const entity_clone = @import("core/entity_clone.zig");
+pub const EntityClonePlan = entity_clone.EntityClonePlan;
+pub const CloneResult = entity_clone.CloneResult;
+pub const ComponentClone = entity_clone.ComponentClone;
+pub const ComponentRule = entity_clone.ComponentRule;
+pub const EntityRemap = relationships.EntityRemap;
+pub const ExternalRefPolicy = relationships.ExternalRefPolicy;
+
 pub const Stage = scheduler.Stage;
 pub const SystemContext = scheduler.SystemContext;
 pub const SystemDescriptor = scheduler.SystemDescriptor;

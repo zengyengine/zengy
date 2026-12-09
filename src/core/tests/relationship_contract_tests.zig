@@ -142,3 +142,135 @@ test "registering a relationship twice keeps one set" {
     _ = try app.relationships.connect(Likes, a, a);
     try testing.expectEqual(@as(usize, 1), try app.relationships.count(Likes));
 }
+
+fn handle(index: u32) engine.EntityHandle {
+    return .{ .index = index, .generation = 1 };
+}
+
+test "remapEdges copies mapped edges, follows the external policy, and leaves the set unchanged" {
+    var set = engine.RelationshipSet(Likes).init(testing.allocator);
+    defer set.deinit();
+    const a = handle(0);
+    const b = handle(1);
+    const external = handle(2);
+    const outsider = handle(3);
+    try testing.expect(try set.connect(a, b));
+    try testing.expect(try set.connect(a, external));
+    try testing.expect(try set.connect(outsider, a));
+
+    var map: engine.EntityRemap = .{};
+    defer map.deinit(testing.allocator);
+    try map.put(testing.allocator, a, handle(10));
+    try map.put(testing.allocator, b, handle(11));
+
+    var kept: std.ArrayList(engine.relationships.EdgeEndpoints) = .empty;
+    defer kept.deinit(testing.allocator);
+    try engine.relationships.remapEdges(Likes, testing.allocator, &set, &map, .keep_external, &kept);
+    try testing.expectEqual(@as(usize, 2), kept.items.len);
+    try testing.expectEqual(handle(10).toU64(), kept.items[0].source.toU64());
+    try testing.expectEqual(handle(11).toU64(), kept.items[0].target.toU64());
+    try testing.expectEqual(handle(10).toU64(), kept.items[1].source.toU64());
+    try testing.expectEqual(external.toU64(), kept.items[1].target.toU64());
+
+    var cleared: std.ArrayList(engine.relationships.EdgeEndpoints) = .empty;
+    defer cleared.deinit(testing.allocator);
+    try engine.relationships.remapEdges(Likes, testing.allocator, &set, &map, .clear, &cleared);
+    try testing.expectEqual(@as(usize, 1), cleared.items.len);
+    try testing.expectEqual(handle(11).toU64(), cleared.items[0].target.toU64());
+
+    try testing.expectEqual(@as(usize, 3), set.count());
+    try testing.expect(set.contains(a, external));
+}
+
+test "remapEdges with policy error fails without leaving partial output" {
+    var set = engine.RelationshipSet(Likes).init(testing.allocator);
+    defer set.deinit();
+    const a = handle(0);
+    try testing.expect(try set.connect(a, handle(1)));
+    try testing.expect(try set.connect(a, handle(2)));
+
+    var map: engine.EntityRemap = .{};
+    defer map.deinit(testing.allocator);
+    try map.put(testing.allocator, a, handle(10));
+    try map.put(testing.allocator, handle(1), handle(11));
+
+    var out: std.ArrayList(engine.relationships.EdgeEndpoints) = .empty;
+    defer out.deinit(testing.allocator);
+    try out.append(testing.allocator, .{ .source = handle(99), .target = handle(98) });
+    // The first edge is mapped and would be appended before the external one fails the call.
+    try testing.expectError(error.ExternalReference, engine.relationships.remapEdges(Likes, testing.allocator, &set, &map, .@"error", &out));
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expectEqual(handle(99).toU64(), out.items[0].source.toU64());
+}
+
+test "invalid handles are null references and are never external" {
+    var map: engine.EntityRemap = .{};
+    defer map.deinit(testing.allocator);
+    try map.put(testing.allocator, handle(5), handle(50));
+
+    const invalid = engine.EntityHandle.invalid;
+    try testing.expectEqual(invalid.toU64(), (try engine.relationships.remapHandle(&map, invalid, .@"error")).toU64());
+    try testing.expectEqual(handle(50).toU64(), (try engine.relationships.remapHandle(&map, handle(5), .@"error")).toU64());
+    try testing.expectError(error.ExternalReference, engine.relationships.remapHandle(&map, handle(6), .@"error"));
+    try testing.expectEqual(invalid.toU64(), (try engine.relationships.remapHandle(&map, handle(6), .clear)).toU64());
+    try testing.expectEqual(handle(6).toU64(), (try engine.relationships.remapHandle(&map, handle(6), .keep_external)).toU64());
+}
+
+test "a kept external target of a one-target relation is a cardinality conflict, mapped targets are not" {
+    var set = engine.RelationshipSet(Pilots).init(testing.allocator);
+    defer set.deinit();
+    const pilot = handle(0);
+    const ship = handle(1);
+    try testing.expect(try set.connect(pilot, ship));
+
+    var map: engine.EntityRemap = .{};
+    defer map.deinit(testing.allocator);
+    try map.put(testing.allocator, pilot, handle(10));
+
+    var out: std.ArrayList(engine.relationships.EdgeEndpoints) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectError(error.RelationshipCardinalityConflict, engine.relationships.remapEdges(Pilots, testing.allocator, &set, &map, .keep_external, &out));
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+
+    // Clearing the reference drops the edge instead of giving the ship a second pilot.
+    try engine.relationships.remapEdges(Pilots, testing.allocator, &set, &map, .clear, &out);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+
+    try map.put(testing.allocator, ship, handle(11));
+    try engine.relationships.remapEdges(Pilots, testing.allocator, &set, &map, .keep_external, &out);
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expectEqual(handle(11).toU64(), out.items[0].target.toU64());
+}
+
+test "planned edges connect atomically: a duplicate rolls back the edges already connected" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(Likes);
+
+    const a = try app.world.spawn();
+    const b = try app.world.spawn();
+    const c = try app.world.spawn();
+    const a2 = try app.world.spawn();
+    const b2 = try app.world.spawn();
+    const c2 = try app.world.spawn();
+    _ = try app.relationships.connect(Likes, a, b);
+    _ = try app.relationships.connect(Likes, a, c);
+
+    var map: engine.EntityRemap = .{};
+    defer map.deinit(testing.allocator);
+    try map.put(testing.allocator, a, a2);
+    try map.put(testing.allocator, b, b2);
+    try map.put(testing.allocator, c, c2);
+
+    var planned: std.ArrayList(engine.relationships.PlannedEdge) = .empty;
+    defer planned.deinit(testing.allocator);
+    try app.relationships.planRemap(testing.allocator, &map, .keep_external, &planned);
+    try testing.expectEqual(@as(usize, 2), planned.items.len);
+    try testing.expectEqual(@as(usize, 2), try app.relationships.count(Likes));
+
+    // a2 -> c2 already exists, so the second planned edge is a duplicate and the first must be removed again.
+    _ = try app.relationships.connect(Likes, a2, c2);
+    try testing.expectError(error.RelationshipDuplicate, engine.relationships.connectPlanned(planned.items));
+    try testing.expect(!(try app.relationships.contains(Likes, a2, b2)));
+    try testing.expectEqual(@as(usize, 3), try app.relationships.count(Likes));
+}

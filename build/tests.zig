@@ -238,6 +238,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, core_tests_step, "src/core/tests/relationship_contract_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
+    addModuleTest(b, core_tests_step, "src/core/tests/entity_clone_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
     // The typed-systems example is a test root too, so its assertions run with the core suite.
     addModuleTest(b, core_tests_step, "examples/typed-systems/main.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
