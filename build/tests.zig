@@ -434,6 +434,18 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "scene", .mod = scene_mod },
         .{ .name = "assets", .mod = assets_mod },
     }, null);
+    // A10.2 fault injection and invariant roots: one block, so the A10.2 wiring is reviewed together.
+    addModuleTest(b, core_tests_step, "src/core/tests/fault_injection_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
+    addModuleTest(b, assets_tests_step, "src/scene/tests/scene_fault_injection_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = scene_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
+    addModuleTest(b, animation_tests_step, "src/animation/tests/animation_graph_fault_tests.zig", target, optimize, false, &.{
+        .{ .name = "animation", .mod = animation_mod },
+    }, null);
 
     addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/tests/render_3d_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
