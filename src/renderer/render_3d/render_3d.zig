@@ -28,6 +28,8 @@ pub const registerGltfLoaders = gltf_asset_loader.registerGltfLoaders;
 pub const pbr = @import("pbr.zig");
 /// Public custom shader and material contracts for 3D rendering.
 pub const materials = @import("materials.zig");
+/// Material binding layout generation from named parameters and texture slots (CPU only).
+pub const material_layout = @import("material_layout.zig");
 pub const shaders = @import("shaders.zig");
 pub const shader_buffer = @import("shader_buffer.zig");
 pub const ibl = @import("ibl.zig");
