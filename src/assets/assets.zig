@@ -46,6 +46,8 @@ pub const normalizeUri = sources.AssetUri.normalize;
 pub const reference = @import("reference.zig");
 /// A05 asset templates instanced into a World (see `template.zig`).
 pub const template = @import("template.zig");
+/// A05.4 canonical text cook and validating reader for asset templates (see `template_format.zig`).
+pub const template_format = @import("template_format.zig");
 /// A05 entity-scoped lease release on despawn (see `bindings.zig`).
 pub const bindings = @import("bindings.zig");
 /// Persistable URI reference of asset type `T`; see `reference.AssetRef`.
