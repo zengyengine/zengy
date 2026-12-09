@@ -17,6 +17,7 @@
 //!   rejects structural mutation (`error.MutationDuringParallelPhase`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const world_mod = @import("world.zig");
 const commands_mod = @import("commands.zig");
 const events_mod = @import("events.zig");
@@ -52,6 +53,10 @@ pub const local_state_alignment = 16;
 /// Zero-initialised per-instance storage shared by one system's `Local` parameters.
 pub const LocalState = []align(local_state_alignment) u8;
 
+/// Name of the running system, kept only in Debug builds so a typed parameter that cannot be fetched
+/// can name the system in its diagnostic. Release builds use `void`: the field and its stores vanish.
+pub const DebugSystemName = if (builtin.mode == .debug) []const u8 else void;
+
 /// Per-invocation view passed to every system function, exposing world, commands, events,
 /// resources, diagnostics, and current/fixed delta time.
 pub const SystemContext = struct {
@@ -71,6 +76,8 @@ pub const SystemContext = struct {
     query_since: u64 = 0,
     /// Per-instance `Local` state of the system being run; null when the system declares none.
     local_state: ?LocalState = null,
+    /// Name of the system being run; empty outside a run. Exists only in Debug builds (`DebugSystemName`).
+    debug_system_name: DebugSystemName = if (builtin.mode == .debug) "" else {},
 
     /// Returns the step's delta time in seconds (`fixed_dt` during `.fixed_update`).
     pub fn deltaSeconds(self: *const SystemContext) f32 {
@@ -233,8 +240,7 @@ pub const SchedulerError = error{
     OutOfMemory,
 };
 
-/// Deterministic stage-based system scheduler with fixed-timestep accumulator.
-/// Counters of how systems were executed. They accumulate across frames until `resetStats`.
+/// Counters of how systems were executed. They accumulate across frames until `Scheduler.resetStats`.
 /// A system is counted only when it actually runs: skipped or gated systems are not counted.
 pub const Stats = struct {
     /// Systems run one at a time on the calling thread.
@@ -245,6 +251,34 @@ pub const Stats = struct {
     parallel_systems: u64 = 0,
 };
 
+/// One resolved ordering constraint: system `from` runs before system `to`. Both are indices into the
+/// stage's registration list.
+pub const Edge = struct {
+    from: usize,
+    to: usize,
+};
+
+/// Serial order, parallel batch boundaries and ordering edges of one stage, as the scheduler resolves
+/// them from its registrations. Produced by `Scheduler.computeStageGraph`; free it with `deinit`.
+pub const StageGraph = struct {
+    allocator: std.mem.Allocator,
+    /// System indices in serial execution order.
+    order: []usize,
+    /// Exclusive end offset of each parallel batch within `order`, as in `Scheduler.BatchPlan`.
+    batch_ends: []usize,
+    /// Resolved ordering edges, sorted by `from` then `to`, without duplicates. Edges produced by set
+    /// membership (`sets`, `before_sets`, `after_sets`) appear here next to explicit `before`/`after`.
+    edges: []Edge,
+
+    /// Frees `order`, `batch_ends` and `edges` with the allocator the graph was computed with.
+    pub fn deinit(self: *StageGraph) void {
+        self.allocator.free(self.order);
+        self.allocator.free(self.batch_ends);
+        self.allocator.free(self.edges);
+    }
+};
+
+/// Deterministic stage-based system scheduler with fixed-timestep accumulator.
 pub const Scheduler = struct {
     /// Default budget for inline event storage and growth headroom in one parallel system batch.
     /// Batches that exceed it use serial execution, preserving EventBus semantics without buffers.
@@ -486,10 +520,10 @@ pub const Scheduler = struct {
         return false;
     }
 
-    fn addEdge(self: *Scheduler, adj: []std.ArrayList(usize), indegree: []usize, from: usize, to: usize) !void {
+    fn addEdge(allocator: std.mem.Allocator, adj: []std.ArrayList(usize), indegree: []usize, from: usize, to: usize) !void {
         // Set membership and explicit system constraints can describe the same edge.
         for (adj[from].items) |existing| if (existing == to) return;
-        try adj[from].append(self.allocator, to);
+        try adj[from].append(allocator, to);
         indegree[to] += 1;
     }
 
@@ -505,25 +539,32 @@ pub const Scheduler = struct {
     /// Rejects self, cross-stage, unknown, or cyclic dependencies (`error.DependencyCycle`).
     pub fn buildStageSchedule(self: *Scheduler, stage: Stage) !void {
         const s_idx = @backingInt(stage);
+        self.execution_order[s_idx].clearRetainingCapacity();
+        var graph = try self.computeStageGraph(stage, self.allocator);
+        defer graph.deinit();
+        try self.execution_order[s_idx].appendSlice(self.allocator, graph.order);
+        self.dirty[s_idx] = false;
+    }
+
+    /// Resolves the serial order, batch boundaries and ordering edges of `stage` from its current
+    /// registrations. It never touches the cached schedule, so it also works on a dirty stage and is
+    /// what `buildStageSchedule` and `parallelBatches` use. Fails with the same errors as
+    /// `buildStageSchedule` when the constraints are invalid. Result slices use `allocator`.
+    pub fn computeStageGraph(self: *const Scheduler, stage: Stage, allocator: std.mem.Allocator) !StageGraph {
+        const s_idx = @backingInt(stage);
         const systems = self.stages[s_idx].items;
         const n = systems.len;
 
-        self.execution_order[s_idx].clearRetainingCapacity();
-        if (n == 0) {
-            self.dirty[s_idx] = false;
-            return;
-        }
-
         // Adjacency matrix / edges: u -> v means u runs before v
-        const adj = try self.allocator.alloc(std.ArrayList(usize), n);
+        const adj = try allocator.alloc(std.ArrayList(usize), n);
         defer {
-            for (adj) |*list| list.deinit(self.allocator);
-            self.allocator.free(adj);
+            for (adj) |*list| list.deinit(allocator);
+            allocator.free(adj);
         }
         for (adj) |*list| list.* = .empty;
 
-        var indegree = try self.allocator.alloc(usize, n);
-        defer self.allocator.free(indegree);
+        const indegree = try allocator.alloc(usize, n);
+        defer allocator.free(indegree);
         @memset(indegree, 0);
 
         for (systems, 0..) |sys, i| {
@@ -532,7 +573,7 @@ pub const Scheduler = struct {
                 var found = false;
                 for (systems, 0..) |other, j| {
                     if (i != j and std.mem.eql(u8, other.name, target_name)) {
-                        try self.addEdge(adj, indegree, i, j);
+                        try addEdge(allocator, adj, indegree, i, j);
                         found = true;
                         break;
                     }
@@ -554,7 +595,7 @@ pub const Scheduler = struct {
                 var found = false;
                 for (systems, 0..) |other, j| {
                     if (i != j and std.mem.eql(u8, other.name, dep_name)) {
-                        try self.addEdge(adj, indegree, j, i);
+                        try addEdge(allocator, adj, indegree, j, i);
                         found = true;
                         break;
                     }
@@ -575,7 +616,7 @@ pub const Scheduler = struct {
                 var found = false;
                 for (systems, 0..) |other, j| {
                     if (j != i and containsName(other.sets, set_id)) {
-                        try self.addEdge(adj, indegree, j, i);
+                        try addEdge(allocator, adj, indegree, j, i);
                         found = true;
                     }
                 }
@@ -585,7 +626,7 @@ pub const Scheduler = struct {
                 var found = false;
                 for (systems, 0..) |other, j| {
                     if (j != i and containsName(other.sets, set_id)) {
-                        try self.addEdge(adj, indegree, i, j);
+                        try addEdge(allocator, adj, indegree, i, j);
                         found = true;
                     }
                 }
@@ -594,10 +635,12 @@ pub const Scheduler = struct {
         }
 
         // Kahn's algorithm preserving insertion order for zero-indegree nodes
-        var visited = try self.allocator.alloc(bool, n);
-        defer self.allocator.free(visited);
+        const visited = try allocator.alloc(bool, n);
+        defer allocator.free(visited);
         @memset(visited, false);
 
+        var order: std.ArrayList(usize) = .empty;
+        errdefer order.deinit(allocator);
         var processed: usize = 0;
         while (processed < n) {
             var picked: ?usize = null;
@@ -609,7 +652,7 @@ pub const Scheduler = struct {
             }
             const u = picked orelse return error.DependencyCycle;
             visited[u] = true;
-            try self.execution_order[s_idx].append(self.allocator, u);
+            try order.append(allocator, u);
             processed += 1;
 
             for (adj[u].items) |v| {
@@ -617,7 +660,28 @@ pub const Scheduler = struct {
             }
         }
 
-        self.dirty[s_idx] = false;
+        var edges: std.ArrayList(Edge) = .empty;
+        errdefer edges.deinit(allocator);
+        for (adj, 0..) |list, from| {
+            for (list.items) |to| try edges.append(allocator, .{ .from = from, .to = to });
+        }
+        std.mem.sort(Edge, edges.items, {}, edgeLessThan);
+
+        const owned_order = try order.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_order);
+        const batch_ends = try self.batchEnds(stage, owned_order, allocator);
+        errdefer allocator.free(batch_ends);
+        return .{
+            .allocator = allocator,
+            .order = owned_order,
+            .batch_ends = batch_ends,
+            .edges = try edges.toOwnedSlice(allocator),
+        };
+    }
+
+    fn edgeLessThan(_: void, a: Edge, b: Edge) bool {
+        if (a.from != b.from) return a.from < b.from;
+        return a.to < b.to;
     }
 
     fn validateSetStage(self: *const Scheduler, set_id: []const u8, stage_index: usize) !void {
@@ -723,11 +787,19 @@ pub const Scheduler = struct {
     pub fn parallelBatches(self: *Scheduler, stage: Stage) !BatchPlan {
         const s_idx = @backingInt(stage);
         if (self.dirty[s_idx]) try self.buildStageSchedule(stage);
-        const systems = self.stages[s_idx].items;
         const order = try self.allocator.dupe(usize, self.execution_order[s_idx].items);
         errdefer self.allocator.free(order);
+        const batch_ends = try self.batchEnds(stage, order, self.allocator);
+        return .{ .allocator = self.allocator, .order = order, .batch_ends = batch_ends };
+    }
+
+    /// Exclusive end offset of each parallel batch of `order`, which is the serial order of `stage`.
+    /// Batches are greedy and contiguous: a system joins the open batch only when it conflicts with no
+    /// member and has no ordering edge to or from one. The result uses `allocator`.
+    fn batchEnds(self: *const Scheduler, stage: Stage, order: []const usize, allocator: std.mem.Allocator) ![]usize {
+        const systems = self.stages[@backingInt(stage)].items;
         var ends: std.ArrayList(usize) = .empty;
-        errdefer ends.deinit(self.allocator);
+        errdefer ends.deinit(allocator);
 
         var batch_start: usize = 0;
         for (order, 0..) |sys_idx, pos| {
@@ -741,12 +813,12 @@ pub const Scheduler = struct {
                 }
             }
             if (!fits) {
-                try ends.append(self.allocator, pos);
+                try ends.append(allocator, pos);
                 batch_start = pos;
             }
         }
-        if (order.len > 0) try ends.append(self.allocator, order.len);
-        return .{ .allocator = self.allocator, .order = order, .batch_ends = try ends.toOwnedSlice(self.allocator) };
+        if (order.len > 0) try ends.append(allocator, order.len);
+        return ends.toOwnedSlice(allocator);
     }
 
     /// Full snapshot used to undo plugin system mutations after failed initialization.
@@ -801,6 +873,11 @@ pub const Scheduler = struct {
         if (!std.math.isFinite(self.fixed_dt) or self.fixed_dt <= 0.0) return error.InvalidFixedTimestep;
     }
 
+    /// Clears `stats` so the next counts start from zero.
+    pub fn resetStats(self: *Scheduler) void {
+        self.stats = .{};
+    }
+
     /// Enables (non-null) or disables (null) concurrent execution of eligible systems on `io`'s
     /// thread pool (for example a `std.Io.Threaded`). Results are identical to serial execution as
     /// long as every system truthfully declares its `reads`/`writes` and parallel systems only
@@ -808,11 +885,6 @@ pub const Scheduler = struct {
     /// during a parallel phase fails with `error.MutationDuringParallelPhase`). Event posts are
     /// buffered per system and merged by schedule order; diagnostics and resources are not
     /// synchronized, so parallel systems must not mutate shared diagnostics or resources.
-    /// Clears `stats` so the next counts start from zero.
-    pub fn resetStats(self: *Scheduler) void {
-        self.stats = .{};
-    }
-
     pub fn setParallel(self: *Scheduler, io: ?std.Io) void {
         self.io = io;
     }
@@ -858,6 +930,8 @@ pub const Scheduler = struct {
         // The block belongs to the stored system; never leave a pointer to it in the shared context.
         ctx.local_state = sys.local_state;
         defer ctx.local_state = null;
+        setDebugName(ctx, sys.name);
+        defer setDebugName(ctx, "");
         try sys.run(ctx);
         sys.last_run_tick = run_tick;
     }
@@ -965,6 +1039,7 @@ pub const Scheduler = struct {
             ctxs[k].query_since = systems[sys_idx].last_run_tick;
             // Each system owns its state block, so parallel runs never share `Local` storage.
             ctxs[k].local_state = systems[sys_idx].local_state;
+            setDebugName(&ctxs[k], systems[sys_idx].name);
         }
 
         @atomicStore(bool, &ctx.world.parallel_phase, true, .release);
@@ -1104,6 +1179,12 @@ fn freeStoredSystem(allocator: std.mem.Allocator, system: StoredSystem) void {
     Scheduler.freeStringSlice(allocator, system.before);
     Scheduler.freeStringSlice(allocator, system.after);
     if (system.local_state) |bytes| allocator.free(bytes);
+}
+
+/// Records the name of the system about to run, for typed-parameter diagnostics. Does nothing outside
+/// Debug builds, where the field does not exist.
+fn setDebugName(ctx: *SystemContext, name: []const u8) void {
+    if (comptime DebugSystemName != void) ctx.debug_system_name = name;
 }
 
 /// Allocates zero-filled `Local` state for one system instance.
