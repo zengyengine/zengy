@@ -214,7 +214,7 @@ pub fn recover(allocator: std.mem.Allocator, io: std.Io) !void {
     }
     if (snapshot.version >= 3) try restorePluginReceipts(a, io, std.Io.Dir.cwd(), snapshot.plugin_receipts);
     try commit(io);
-    std.debug.print("Recovered interrupted managed package transaction.\n", .{});
+    std.debug.print("Rolled back the managed package transaction after a failed or interrupted command.\n", .{});
 }
 
 /// Remove the journal only after the operation has completed successfully.

@@ -416,6 +416,14 @@ const ManagedPlanner = struct {
     visiting: std.StringHashMapUnmanaged(void) = .empty,
     selected: std.ArrayList(OfficialPackageInfo) = .empty,
     visits: usize = 0,
+    /// Network-facing steps. Production uses the defaults; tests substitute in-memory fixtures.
+    fetch: Fetch = .{},
+
+    const Fetch = struct {
+        commit: *const fn (allocator: std.mem.Allocator, io: std.Io, source: @import("community_source.zig").Source) anyerror![]const u8 = @import("community_source.zig").resolveCommit,
+        archive_hash: *const fn (allocator: std.mem.Allocator, io: std.Io, url: []const u8) anyerror![]u8 = fetchArchiveHash,
+        manifest: *const fn (allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) anyerror![]const u8 = integrationManifest,
+    };
 
     fn record(self: *ManagedPlanner, package: OfficialPackageInfo, bytes: []const u8) !void {
         for (self.selected.items) |existing| {
@@ -442,6 +450,13 @@ const ManagedPlanner = struct {
 
     /// Resolves an official `name` or `name@version` and applies the lock pin, if any.
     fn visitOfficial(self: *ManagedPlanner, spec: []const u8, depth: usize, expected: ?pkg_manifest.PackageRequirement) !OfficialPackageInfo {
+        const at = std.mem.indexOfScalar(u8, spec, '@');
+        const name = if (at) |index| spec[0..index] else spec;
+        for (self.selected.items) |existing| {
+            if (!std.mem.eql(u8, existing.name, name)) continue;
+            if (at) |index| if (!std.mem.eql(u8, spec[index + 1 ..], existing.version)) return error.PackageVersionConflict;
+            return existing;
+        }
         const request = try officialRequest(self.a, self.io, self.lock, spec);
         const package = try self.visit(request.source, false, depth, expected);
         if (request.locked_commit) |commit| {
@@ -471,11 +486,11 @@ const ManagedPlanner = struct {
         } else blk: {
             const source = try Sources.parse(a, spec);
             package.repository = source.repository;
-            package.commit = try Sources.resolveCommit(a, io, source);
+            package.commit = try self.fetch.commit(a, io, source);
             package.url = try std.fmt.allocPrint(a, "{s}/archive/{s}.tar.gz", .{ source.repository, package.commit });
             package.community = true;
-            package.zig_hash = try fetchArchiveHash(a, io, package.url);
-            break :blk try integrationManifest(a, io, package);
+            package.zig_hash = try self.fetch.archive_hash(a, io, package.url);
+            break :blk try self.fetch.manifest(a, io, package);
         };
         const metadata = try pkg_manifest.parse(a, bytes);
         const integration = metadata.integration orelse return error.MissingIntegrationMetadata;
@@ -612,6 +627,8 @@ fn declarationMatchesExternalPin(allocator: std.mem.Allocator, declaration: []co
 
 /// Remove package-owned external aliases only after the new graph proves no
 /// remaining package uses them. Preserve a declaration changed by the user.
+/// Removes pins that no remaining package uses. Returns `source` itself when nothing changes, otherwise an
+/// allocation from `allocator`; pass an arena unless the caller can free both shapes.
 pub fn pruneExternalAliases(allocator: std.mem.Allocator, source: []const u8, before: @import("catalog.zig").Lock, after: @import("catalog.zig").Lock) ![]const u8 {
     const commands = @import("plugin_commands.zig");
     var updated = source;
@@ -677,7 +694,7 @@ pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, name: []
     const original_zon = try snapshotZon(arena.allocator(), io);
     if (managed) try checkManagedAliases(arena.allocator(), original_zon orelse return error.ZigProjectRequired, locked, plan);
     errdefer restoreZonOnFailure(io, original_zon);
-    try installPlanForLock(allocator, io, plan, locked);
+    try installPlanForLock(arena.allocator(), io, plan, locked);
     // Persist source pins only after every package in this request installed successfully.
     try catalog.writeLock(arena.allocator(), io, updated_lock);
     if (generated) |files| @import("composer.zig").writeGenerated(io, files) catch |err| {
@@ -1343,8 +1360,9 @@ test "external alias pruning leaves a user-modified declaration untouched" {
     const old_package: catalog.LockEntry = .{ .name = "removed-provider", .version = "1.0.0", .module = "removed_provider", .kind = .zig_module, .commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .zig_hash = "removed-provider-content-hash-0123456789", .external_dependencies = &.{stale_pin} };
     const before: catalog.Lock = .{ .packages = &.{old_package} };
     const zon = ".{ .name = .game, .version = \"0.1.0\", .fingerprint = 0x1234, .dependencies = .{ .archive_alias = .{ .url = \"https://example.com/user.tar.gz\", .hash = \"user-artifact-content-hash-0123456789\" }, }, }";
-    const unchanged = try pruneExternalAliases(std.testing.allocator, zon, before, .{});
-    defer std.testing.allocator.free(@constCast(unchanged));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const unchanged = try pruneExternalAliases(arena.allocator(), zon, before, .{});
     try std.testing.expectEqualStrings(zon, unchanged);
 }
 
@@ -1421,4 +1439,106 @@ test "official requests keep a locked version and reject a different one" {
     const same = try officialRequest(a, std.testing.io, lock, "gameplay-tags@0.1.0");
     try std.testing.expectEqualStrings("zengyengine/gameplay-tags@v0.1.0", same.source);
     try std.testing.expectError(error.PackageLockConflict, officialRequest(a, std.testing.io, lock, "gameplay-tags@0.2.0"));
+}
+
+const PlannerFixture = struct {
+    repository: []const u8,
+    reference: []const u8,
+    commit: []const u8,
+    manifest: []const u8,
+};
+
+const planner_commit_a = "1111111111111111111111111111111111111111";
+const planner_commit_b1 = "2222222222222222222222222222222222222222";
+const planner_commit_b2 = "3333333333333333333333333333333333333333";
+const planner_commit_cycle_a = "4444444444444444444444444444444444444444";
+const planner_commit_cycle_b = "5555555555555555555555555555555555555555";
+const planner_commit_conflict_a = "6666666666666666666666666666666666666666";
+const planner_commit_conflict_root = "7777777777777777777777777777777777777777";
+
+const planner_fixtures = [_]PlannerFixture{
+    .{ .repository = "https://github.com/zengyengine/base", .reference = "v1.0.0", .commit = planner_commit_b1,
+       .manifest = "name = \"base\"\nversion = \"1.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"base_mod\"\nentry = \"module\"\n" },
+    .{ .repository = "https://github.com/zengyengine/base", .reference = "v2.0.0", .commit = planner_commit_b2,
+       .manifest = "name = \"base\"\nversion = \"2.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"base_mod\"\nentry = \"module\"\n" },
+    .{ .repository = "https://github.com/zengyengine/app", .reference = "v1.0.0", .commit = planner_commit_a,
+       .manifest = "name = \"app\"\nversion = \"1.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"app_mod\"\nentry = \"module\"\n[[requires]]\nname = \"base\"\nversion = \"1.0.0\"\n" },
+    .{ .repository = "https://github.com/zengyengine/cyc-a", .reference = "v1.0.0", .commit = planner_commit_cycle_a,
+       .manifest = "name = \"cyc-a\"\nversion = \"1.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"cyc_a\"\nentry = \"module\"\n[[requires]]\nname = \"cyc-b\"\nversion = \"1.0.0\"\n" },
+    .{ .repository = "https://github.com/zengyengine/cyc-b", .reference = "v1.0.0", .commit = planner_commit_cycle_b,
+       .manifest = "name = \"cyc-b\"\nversion = \"1.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"cyc_b\"\nentry = \"module\"\n[[requires]]\nname = \"cyc-a\"\nversion = \"1.0.0\"\n" },
+    .{ .repository = "https://github.com/zengyengine/conflict-a", .reference = "v1.0.0", .commit = planner_commit_conflict_a,
+       .manifest = "name = \"conflict-a\"\nversion = \"1.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"conflict_a\"\nentry = \"module\"\n[[requires]]\nname = \"base\"\nversion = \"2.0.0\"\n" },
+    .{ .repository = "https://github.com/zengyengine/conflict-root", .reference = "v1.0.0", .commit = planner_commit_conflict_root,
+       .manifest = "name = \"conflict-root\"\nversion = \"1.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"conflict_root\"\nentry = \"module\"\n[[requires]]\nname = \"conflict-a\"\nversion = \"1.0.0\"\n[[requires]]\nname = \"base\"\nversion = \"1.0.0\"\n" },
+};
+
+fn plannerFakeCommit(allocator: std.mem.Allocator, io: std.Io, source: @import("community_source.zig").Source) anyerror![]const u8 {
+    _ = allocator;
+    _ = io;
+    for (planner_fixtures) |fixture| {
+        if (std.mem.eql(u8, fixture.repository, source.repository) and std.mem.eql(u8, fixture.reference, source.reference)) return fixture.commit;
+    }
+    return error.CommunityTagNotFound;
+}
+
+fn plannerFakeHash(allocator: std.mem.Allocator, io: std.Io, url: []const u8) anyerror![]u8 {
+    _ = io;
+    _ = url;
+    return allocator.dupe(u8, "gameplay_tags-0.1.0-cWqrsu_mAACms3bq0mvyb0HXHocfQAkPNtCJdxr0fque");
+}
+
+fn plannerFakeManifest(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) anyerror![]const u8 {
+    _ = io;
+    for (planner_fixtures) |fixture| {
+        if (std.mem.eql(u8, fixture.commit, pkg.commit)) return allocator.dupe(u8, fixture.manifest);
+    }
+    return error.MissingIntegrationMetadata;
+}
+
+fn plannerForTest(a: std.mem.Allocator, lock: @import("catalog.zig").Lock) ManagedPlanner {
+    return .{ .a = a, .io = std.testing.io, .lock = lock, .fetch = .{
+        .commit = plannerFakeCommit,
+        .archive_hash = plannerFakeHash,
+        .manifest = plannerFakeManifest,
+    } };
+}
+
+test "planner orders dependencies before dependents" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var planner = plannerForTest(arena.allocator(), .{});
+    _ = try planner.visitOfficial("app@1.0.0", 0, null);
+    try std.testing.expectEqual(@as(usize, 2), planner.selected.items.len);
+    try std.testing.expectEqualStrings("base", planner.selected.items[0].name);
+    try std.testing.expectEqualStrings("app", planner.selected.items[1].name);
+}
+
+test "planner rejects a dependency cycle" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var planner = plannerForTest(arena.allocator(), .{});
+    try std.testing.expectError(error.PackageDependencyCycle, planner.visitOfficial("cyc-a@1.0.0", 0, null));
+}
+
+test "planner rejects two versions of one package in one plan" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var planner = plannerForTest(arena.allocator(), .{});
+    try std.testing.expectError(error.PackageVersionConflict, planner.visitOfficial("conflict-root@1.0.0", 0, null));
+}
+
+test "planner refuses a locked package whose commit changed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const lock: @import("catalog.zig").Lock = .{ .packages = &.{.{
+        .name = "base",
+        .version = "1.0.0",
+        .module = "base_mod",
+        .kind = .zig_module,
+        .commit = planner_commit_a,
+        .zig_hash = "gameplay_tags-0.1.0-cWqrsu_mAACms3bq0mvyb0HXHocfQAkPNtCJdxr0fque",
+    }} };
+    var planner = plannerForTest(arena.allocator(), lock);
+    try std.testing.expectError(error.PackageLockConflict, planner.visitOfficial("base", 0, null));
 }
