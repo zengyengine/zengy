@@ -18,9 +18,9 @@
 //! stay in the World until `SceneInstance.despawn`. The World and the relation registry must
 //! outlive every instance. Lowering is single-threaded and must run on the World's owner thread.
 //!
-//! Not implemented yet: textual ZSN input (A06.4), loading and template instancing (A06.5), and
-//! live patch or reload. `Definition.template_refs` is recorded and fingerprinted, but lowering
-//! rejects it with `error.UnresolvedTemplate`.
+//! Textual ZSN input is parsed by `zsn` (A06.4) into the same `Definition`. Loading, template
+//! instancing and live patch are not implemented yet (A06.5). `Definition.template_refs` is recorded
+//! and fingerprinted, but lowering rejects it with `error.UnresolvedTemplate`.
 
 const std = @import("std");
 const definition = @import("definition.zig");
@@ -82,6 +82,8 @@ pub const relationBinding = binding.relationBinding;
 pub const Diagnostic = validate.Diagnostic;
 /// Entities created by one `instantiate` call, addressable by authored id.
 pub const SceneInstance = instance.SceneInstance;
+/// Textual ZSN parser (A06.4): `zsn.parse` returns the same canonical `Definition` as `Builder.finish`.
+pub const zsn = @import("zsn.zig");
 
 /// Checks a definition's structure and its kinds, values and cardinalities against `catalog`.
 /// The definition is not modified. Errors: every error in `Error`.
