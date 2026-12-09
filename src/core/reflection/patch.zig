@@ -1,0 +1,125 @@
+//! Transactional, validated patches over native reflected values (`core/reflection/patch`).
+//!
+//! A patch is a list of `path = value` entries. `apply` works on a private copy: every entry is
+//! checked against the type's descriptor and then written, the resulting value is converted back
+//! to the native type, and declared bounds are validated. Only a fully valid result is returned,
+//! so a failing patch never leaves a partially modified value behind.
+//!
+//! Paths use `.` between struct fields and numeric indexes for arrays, for example
+//! `inventory.items.0.amount`. Optionals are transparent in paths. Patches do not run user code,
+//! perform I/O or mutate other state while they are validated.
+
+const std = @import("std");
+const native = @import("native.zig");
+const world_mod = @import("../world.zig");
+const core_reflection = @import("../reflection.zig");
+
+const ReflectValue = core_reflection.ReflectValue;
+
+/// One `path = value` assignment of a patch. `value` is cloned by `apply`; the caller keeps ownership.
+pub const Entry = struct {
+    path: []const u8,
+    value: ReflectValue,
+};
+
+/// Errors reported when a path cannot be resolved against a type.
+pub const PathError = error{ EmptyPropertyPath, PropertyNotFound, InvalidArrayIndex, ReadOnlyField };
+
+/// Policies that apply to the leaf addressed by a path.
+pub const Access = struct {
+    read_only: bool,
+};
+
+/// Resolves `path` against `desc` and reports whether any field on the way is read-only.
+pub fn resolve(desc: *const native.TypeDescriptor, path: []const u8) PathError!Access {
+    if (path.len == 0) return error.EmptyPropertyPath;
+    var current = desc;
+    var read_only = false;
+    var parts = std.mem.splitScalar(u8, path, '.');
+    while (parts.next()) |part| {
+        while (current.kind == .optional) current = current.child.?;
+        switch (current.kind) {
+            .structure => {
+                const field = findField(current, part) orelse return error.PropertyNotFound;
+                read_only = read_only or field.policy.read_only;
+                current = field.type_desc;
+            },
+            .array => {
+                _ = std.fmt.parseInt(usize, part, 10) catch return error.InvalidArrayIndex;
+                current = current.child.?;
+            },
+            .tagged_union => {
+                const variant = findVariant(current, part) orelse return error.PropertyNotFound;
+                current = variant.type_desc orelse return error.PropertyNotFound;
+            },
+            else => return error.PropertyNotFound,
+        }
+    }
+    return .{ .read_only = read_only };
+}
+
+fn findField(desc: *const native.TypeDescriptor, name: []const u8) ?*const native.Field {
+    for (desc.fields) |*field| {
+        if (std.mem.eql(u8, field.name, name)) return field;
+    }
+    return null;
+}
+
+fn findVariant(desc: *const native.TypeDescriptor, name: []const u8) ?*const native.Variant {
+    for (desc.variants) |*variant| {
+        if (std.mem.eql(u8, variant.name, name)) return variant;
+    }
+    return null;
+}
+
+/// Returns a copy of `base` with every entry of `entries` applied in order.
+///
+/// `base` is not modified. Entries addressing read-only fields are rejected, unresolvable paths
+/// fail, values that do not convert to the addressed type fail, and declared bounds are checked on
+/// the final value. On error nothing is returned, so callers never observe a half-applied patch.
+pub fn apply(comptime T: type, allocator: std.mem.Allocator, base: T, entries: []const Entry) !T {
+    var tree = try native.toValue(T, allocator, base);
+    defer tree.deinit(allocator);
+
+    const desc = native.describe(T);
+    for (entries) |*entry| {
+        const access = try resolve(desc, entry.path);
+        if (access.read_only) return error.ReadOnlyField;
+        try tree.setPath(allocator, entry.path, &entry.value);
+    }
+
+    const next = try native.fromValue(T, &tree);
+    try native.validate(T, &next);
+    return next;
+}
+
+/// Applies `entries` to the `T` component of `entity` as one transaction.
+///
+/// The stored value changes only when the whole patch validates. The write goes through
+/// `World.set`, so change tracking, component hooks and required components run as usual.
+pub fn patchComponent(
+    allocator: std.mem.Allocator,
+    world: *world_mod.World,
+    entity: world_mod.EntityHandle,
+    comptime T: type,
+    entries: []const Entry,
+) !void {
+    const current = world.get(entity, T) orelse return error.ComponentNotFound;
+    const next = try apply(T, allocator, current.*, entries);
+    try world.set(entity, T, next);
+}
+
+test "resolve reports read-only policy along the path" {
+    const Stats = struct {
+        pub const reflection = .{ .fields = .{ .max_health = .{ .read_only = true } } };
+        max_health: u32 = 100,
+        health: u32 = 100,
+    };
+    const Actor = struct { stats: Stats = .{}, name_len: u8 = 0 };
+
+    const desc = native.describe(Actor);
+    try std.testing.expect((try resolve(desc, "stats.health")).read_only == false);
+    try std.testing.expect((try resolve(desc, "stats.max_health")).read_only);
+    try std.testing.expectError(error.PropertyNotFound, resolve(desc, "stats.missing"));
+    try std.testing.expectError(error.EmptyPropertyPath, resolve(desc, ""));
+}

@@ -1,0 +1,623 @@
+//! Comptime reflection of native Zig value types (`core/reflection/native`, milestone A01).
+//!
+//! A native type is declared once. `describe` derives a recursive, static `TypeDescriptor` from
+//! `@typeInfo`, `toValue` and `fromValue` convert between the Zig value and the dynamic
+//! `ReflectValue` tree, and `validate` enforces declared numeric bounds. Only value types are
+//! accepted: pointers, slices, functions, allocators, GPU/OS handles and entity handles are
+//! rejected at compile time instead of being inferred as serializable.
+//!
+//! Metadata is declared once next to the type and never duplicated:
+//! ```zig
+//! pub const reflection = .{
+//!     .namespace = "game",
+//!     .name = "Health",
+//!     .version = 1,
+//!     .fields = .{
+//!         .current = .{ .min = 0, .max = 1000 },
+//!         .maximum = .{ .min = 1, .read_only = true },
+//!     },
+//! };
+//! ```
+//! `namespace`, `name` and `version` identify the type for persistence. Per-field policies are
+//! `min`, `max` and `read_only`; unknown keys and unknown field names are compile errors.
+
+const std = @import("std");
+const core_reflection = @import("../reflection.zig");
+const world_mod = @import("../world.zig");
+
+const ReflectValue = core_reflection.ReflectValue;
+
+/// Maximum nesting depth accepted by descriptors, value conversions and the binary codec.
+pub const max_depth: u32 = 32;
+
+/// Kinds of value types a `TypeDescriptor` can describe.
+pub const Kind = enum {
+    boolean,
+    signed,
+    unsigned,
+    float,
+    enumeration,
+    structure,
+    optional,
+    array,
+    tagged_union,
+};
+
+/// Policy declared for one struct field in the owning type's `reflection.fields` table.
+pub const FieldPolicy = struct {
+    /// Inclusive lower bound for numeric fields, enforced by `validate`.
+    min: ?f64 = null,
+    /// Inclusive upper bound for numeric fields, enforced by `validate`.
+    max: ?f64 = null,
+    /// When true, patches addressing this field (or anything inside it) are rejected.
+    read_only: bool = false,
+};
+
+/// One struct field of a described type.
+pub const Field = struct {
+    name: []const u8,
+    type_desc: *const TypeDescriptor,
+    /// True when the Zig field declares a default value.
+    has_default: bool,
+    policy: FieldPolicy,
+};
+
+/// One variant of a described tagged union.
+pub const Variant = struct {
+    name: []const u8,
+    /// Null for payload-less (`void`) variants.
+    type_desc: ?*const TypeDescriptor,
+};
+
+/// Recursive description of a native value type, generated at compile time.
+pub const TypeDescriptor = struct {
+    kind: Kind,
+    /// Zig type name, for diagnostics only. It is never a persistent identity.
+    type_name: []const u8,
+    size: usize,
+    /// Bit width of integers and floats; zero otherwise.
+    bits: u16 = 0,
+    /// Element count of an array; zero otherwise.
+    len: usize = 0,
+    /// Enum tag names in declaration order; empty otherwise.
+    enum_names: []const []const u8 = &.{},
+    /// Declared fields of a struct, in declaration order; empty otherwise.
+    fields: []const Field = &.{},
+    /// Variants of a tagged union, in declaration order; empty otherwise.
+    variants: []const Variant = &.{},
+    /// Child descriptor of an optional or of an array.
+    child: ?*const TypeDescriptor = null,
+};
+
+/// Errors that `toValue` can report.
+pub const ToValueError = std.mem.Allocator.Error || error{DepthExceeded};
+
+/// Errors that `fromValue` and `fromValueWith` can report.
+pub const ConvertError = error{
+    TypeMismatch,
+    MissingField,
+    UnknownField,
+    UnknownVariant,
+    OutOfRange,
+    NonFiniteFloat,
+    InvalidLength,
+    DepthExceeded,
+};
+
+/// Options that control how strict `fromValueWith` is.
+pub const ReadOptions = struct {
+    /// `reject` fails on object keys that match no field; `ignore` skips them, which keeps
+    /// readers forward compatible with values written by a newer schema.
+    unknown_fields: enum { reject, ignore } = .reject,
+};
+
+/// Identity of a reflected type, taken from its `reflection` metadata.
+pub const Identity = struct {
+    namespace: []const u8,
+    name: []const u8,
+    version: u32,
+    /// Version-independent identity derived from `namespace` and `name`.
+    stable_id: core_reflection.StableTypeId,
+};
+
+/// Returns the static descriptor of `T`. The descriptor is built once per type and stays valid
+/// for the lifetime of the program.
+pub fn describe(comptime T: type) *const TypeDescriptor {
+    return &Describer(T).descriptor;
+}
+
+fn Describer(comptime T: type) type {
+    return struct {
+        const descriptor: TypeDescriptor = buildDescriptor(T);
+    };
+}
+
+fn buildDescriptor(comptime T: type) TypeDescriptor {
+    if (T == world_mod.EntityHandle) {
+        @compileError("reflection: entity handles are not inferred as values; use an explicit entity reference adapter for " ++ @typeName(T));
+    }
+    var desc = TypeDescriptor{ .kind = .boolean, .type_name = @typeName(T), .size = @sizeOf(T) };
+    switch (@typeInfo(T)) {
+        .bool => desc.kind = .boolean,
+        .int => |int| {
+            if (int.bits == 0 or int.bits > 64) @compileError("reflection: integer " ++ @typeName(T) ++ " must be 1..64 bits");
+            desc.kind = if (int.signedness == .signed) .signed else .unsigned;
+            desc.bits = int.bits;
+        },
+        .float => |float| {
+            if (float.bits != 32 and float.bits != 64) @compileError("reflection: float " ++ @typeName(T) ++ " must be f32 or f64");
+            desc.kind = .float;
+            desc.bits = float.bits;
+        },
+        .@"enum" => |enum_info| {
+            if (enum_info.mode == .nonexhaustive) @compileError("reflection: non-exhaustive enum " ++ @typeName(T) ++ " cannot be reflected");
+            desc.kind = .enumeration;
+            desc.enum_names = enumNamesOf(T);
+        },
+        .optional => |opt| {
+            desc.kind = .optional;
+            desc.child = describe(opt.child);
+        },
+        .array => |arr| {
+            if (arr.sentinel_ptr != null) @compileError("reflection: sentinel-terminated arrays are not supported: " ++ @typeName(T));
+            desc.kind = .array;
+            desc.len = arr.len;
+            desc.child = describe(arr.child);
+        },
+        .@"struct" => {
+            desc.kind = .structure;
+            desc.fields = fieldsOf(T);
+        },
+        .@"union" => {
+            desc.kind = .tagged_union;
+            desc.variants = variantsOf(T);
+        },
+        else => @compileError("reflection: " ++ @typeName(T) ++ " is not a serializable value type"),
+    }
+    return desc;
+}
+
+fn enumNamesOf(comptime T: type) []const []const u8 {
+    const info = @typeInfo(T).@"enum";
+    var names: [info.field_names.len][]const u8 = undefined;
+    for (info.field_names, 0..) |name, i| names[i] = name;
+    const final = names;
+    return &final;
+}
+
+fn fieldsOf(comptime T: type) []const Field {
+    const info = @typeInfo(T).@"struct";
+    if (info.is_tuple) @compileError("reflection: tuples are not supported: " ++ @typeName(T));
+    validateMetadataKeys(T);
+    var out: [info.field_names.len]Field = undefined;
+    inline for (info.field_names, info.field_types, info.field_attrs, 0..) |name, FieldT, attrs, i| {
+        out[i] = .{
+            .name = name,
+            .type_desc = describe(FieldT),
+            .has_default = attrs.default_value_ptr != null,
+            .policy = policyOf(T, name),
+        };
+    }
+    const final = out;
+    return &final;
+}
+
+fn variantsOf(comptime T: type) []const Variant {
+    const info = @typeInfo(T).@"union";
+    if (info.tag_type == null) @compileError("reflection: untagged union " ++ @typeName(T) ++ " cannot be reflected");
+    var out: [info.field_names.len]Variant = undefined;
+    inline for (info.field_names, info.field_types, 0..) |name, FieldT, i| {
+        out[i] = .{
+            .name = name,
+            .type_desc = if (FieldT == void) null else describe(FieldT),
+        };
+    }
+    const final = out;
+    return &final;
+}
+
+fn isOneOf(comptime key: []const u8, comptime allowed: []const []const u8) bool {
+    inline for (allowed) |candidate| {
+        if (std.mem.eql(u8, key, candidate)) return true;
+    }
+    return false;
+}
+
+fn validateMetadataKeys(comptime T: type) void {
+    if (!@hasDecl(T, "reflection")) return;
+    const meta = T.reflection;
+    inline for (@typeInfo(@TypeOf(meta)).@"struct".field_names) |key| {
+        if (!isOneOf(key, &.{ "namespace", "name", "version", "fields" })) {
+            @compileError("reflection: unknown metadata key '" ++ key ++ "' on " ++ @typeName(T));
+        }
+    }
+    if (@hasField(@TypeOf(meta), "fields")) {
+        inline for (@typeInfo(@TypeOf(meta.fields)).@"struct".field_names) |field_name| {
+            if (!@hasField(T, field_name)) {
+                @compileError("reflection: fields metadata names unknown field '" ++ field_name ++ "' on " ++ @typeName(T));
+            }
+        }
+    }
+}
+
+fn policyOf(comptime T: type, comptime field_name: []const u8) FieldPolicy {
+    if (!@hasDecl(T, "reflection")) return .{};
+    const meta = T.reflection;
+    if (!@hasField(@TypeOf(meta), "fields")) return .{};
+    if (!@hasField(@TypeOf(meta.fields), field_name)) return .{};
+    const entry = @field(meta.fields, field_name);
+    var policy: FieldPolicy = .{};
+    inline for (@typeInfo(@TypeOf(entry)).@"struct".field_names) |key| {
+        const value = @field(entry, key);
+        if (comptime std.mem.eql(u8, key, "min")) {
+            policy.min = @as(f64, value);
+        } else if (comptime std.mem.eql(u8, key, "max")) {
+            policy.max = @as(f64, value);
+        } else if (comptime std.mem.eql(u8, key, "read_only")) {
+            policy.read_only = value;
+        } else {
+            @compileError("reflection: unknown field policy key '" ++ key ++ "' on " ++ @typeName(T) ++ "." ++ field_name);
+        }
+    }
+    return policy;
+}
+
+/// Reads the identity declared by `T.reflection` (`namespace`, `name` and `version`).
+pub fn identityOf(comptime T: type) Identity {
+    if (!@hasDecl(T, "reflection")) @compileError("reflection: " ++ @typeName(T) ++ " declares no `reflection` metadata");
+    const meta = T.reflection;
+    if (!@hasField(@TypeOf(meta), "namespace") or !@hasField(@TypeOf(meta), "name") or !@hasField(@TypeOf(meta), "version")) {
+        @compileError("reflection: " ++ @typeName(T) ++ " requires .namespace, .name and .version in its reflection metadata");
+    }
+    const namespace: []const u8 = meta.namespace;
+    const name: []const u8 = meta.name;
+    return .{
+        .namespace = namespace,
+        .name = name,
+        .version = @as(u32, meta.version),
+        .stable_id = core_reflection.TypeRegistry.computeStableId(namespace, name),
+    };
+}
+
+/// Converts `value` into an owned `ReflectValue`. Release the result with `deinit(allocator)`.
+pub fn toValue(comptime T: type, allocator: std.mem.Allocator, value: T) ToValueError!ReflectValue {
+    return toValueAt(T, allocator, value, 0);
+}
+
+fn toValueAt(comptime T: type, allocator: std.mem.Allocator, value: T, depth: u32) ToValueError!ReflectValue {
+    if (depth > max_depth) return error.DepthExceeded;
+    switch (@typeInfo(T)) {
+        .bool => return .{ .boolean = value },
+        .int => |int| {
+            if (int.signedness == .signed) return .{ .signed = @as(i64, value) };
+            return .{ .unsigned = @as(u64, value) };
+        },
+        .float => return .{ .float = @as(f64, value) },
+        .@"enum" => return .{ .string = try allocator.dupe(u8, @tagName(value)) },
+        .optional => |opt| {
+            const child = value orelse return .{ .optional = null };
+            const ptr = try allocator.create(ReflectValue);
+            errdefer allocator.destroy(ptr);
+            ptr.* = try toValueAt(opt.child, allocator, child, depth + 1);
+            return .{ .optional = ptr };
+        },
+        .array => |arr| {
+            const items = try allocator.alloc(ReflectValue, arr.len);
+            var built: usize = 0;
+            errdefer {
+                for (items[0..built]) |*item| item.deinit(allocator);
+                allocator.free(items);
+            }
+            for (value, 0..) |item, i| {
+                items[i] = try toValueAt(arr.child, allocator, item, depth + 1);
+                built += 1;
+            }
+            return .{ .array = items };
+        },
+        .@"struct" => |info| {
+            const fields = try allocator.alloc(ReflectValue.ObjectField, info.field_names.len);
+            var built: usize = 0;
+            errdefer {
+                for (fields[0..built]) |*field| {
+                    allocator.free(field.name);
+                    field.value.deinit(allocator);
+                }
+                allocator.free(fields);
+            }
+            inline for (info.field_names, info.field_types, 0..) |name, FieldT, i| {
+                const name_copy = try allocator.dupe(u8, name);
+                errdefer allocator.free(name_copy);
+                const field_value = try toValueAt(FieldT, allocator, @field(value, name), depth + 1);
+                fields[i] = .{ .name = name_copy, .value = field_value };
+                built += 1;
+            }
+            return .{ .object = fields };
+        },
+        .@"union" => |info| {
+            const active = std.meta.activeTag(value);
+            inline for (info.field_names, info.field_types) |name, FieldT| {
+                if (active == @field(std.meta.Tag(T), name)) {
+                    const tag_copy = try allocator.dupe(u8, name);
+                    errdefer allocator.free(tag_copy);
+                    if (FieldT == void) {
+                        return .{ .tagged = .{ .tag = tag_copy, .value = null } };
+                    } else {
+                        const ptr = try allocator.create(ReflectValue);
+                        errdefer allocator.destroy(ptr);
+                        ptr.* = try toValueAt(FieldT, allocator, @field(value, name), depth + 1);
+                        return .{ .tagged = .{ .tag = tag_copy, .value = ptr } };
+                    }
+                }
+            }
+            unreachable;
+        },
+        else => @compileError("reflection: unsupported type " ++ @typeName(T)),
+    }
+}
+
+/// Builds a `T` from `value`, requiring every struct field that has no default. Missing fields
+/// with a declared default take it, while explicit values (including zero and `null`) are kept.
+pub fn fromValue(comptime T: type, value: *const ReflectValue) ConvertError!T {
+    return fromValueWith(T, value, .{});
+}
+
+/// Like `fromValue`, with explicit `options` such as tolerating unknown keys.
+pub fn fromValueWith(comptime T: type, value: *const ReflectValue, options: ReadOptions) ConvertError!T {
+    return fromValueAt(T, value, options, 0);
+}
+
+fn fromValueAt(comptime T: type, value: *const ReflectValue, options: ReadOptions, depth: u32) ConvertError!T {
+    if (depth > max_depth) return error.DepthExceeded;
+    switch (@typeInfo(T)) {
+        .bool => return switch (value.*) {
+            .boolean => |v| v,
+            else => error.TypeMismatch,
+        },
+        .int => return switch (value.*) {
+            .signed => |v| std.math.cast(T, v) orelse error.OutOfRange,
+            .unsigned => |v| std.math.cast(T, v) orelse error.OutOfRange,
+            else => error.TypeMismatch,
+        },
+        .float => return switch (value.*) {
+            .float => |v| checkedFloat(T, v),
+            .signed => |v| @as(T, @floatFromInt(v)),
+            .unsigned => |v| @as(T, @floatFromInt(v)),
+            else => error.TypeMismatch,
+        },
+        .@"enum" => return switch (value.*) {
+            .string => |name| std.meta.stringToEnum(T, name) orelse error.UnknownVariant,
+            else => error.TypeMismatch,
+        },
+        .optional => |opt| {
+            switch (value.*) {
+                .null => return null,
+                .optional => |maybe| {
+                    const child = maybe orelse return null;
+                    return try fromValueAt(opt.child, child, options, depth + 1);
+                },
+                else => return error.TypeMismatch,
+            }
+        },
+        .array => |arr| {
+            const items = switch (value.*) {
+                .array => |list| list,
+                else => return error.TypeMismatch,
+            };
+            if (items.len != arr.len) return error.InvalidLength;
+            var out: T = undefined;
+            for (items, 0..) |*item, i| out[i] = try fromValueAt(arr.child, item, options, depth + 1);
+            return out;
+        },
+        .@"struct" => |info| {
+            const entries = switch (value.*) {
+                .object => |list| list,
+                else => return error.TypeMismatch,
+            };
+            if (options.unknown_fields == .reject) {
+                for (entries) |entry| {
+                    if (!isFieldName(T, entry.name)) return error.UnknownField;
+                }
+            }
+            var out: T = undefined;
+            inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldT, attrs| {
+                if (findObjectField(entries, name)) |child| {
+                    @field(out, name) = try fromValueAt(FieldT, child, options, depth + 1);
+                } else if (attrs.defaultValue(FieldT)) |default_value| {
+                    @field(out, name) = default_value;
+                } else {
+                    return error.MissingField;
+                }
+            }
+            return out;
+        },
+        .@"union" => |info| {
+            const tagged = switch (value.*) {
+                .tagged => |t| t,
+                else => return error.TypeMismatch,
+            };
+            inline for (info.field_names, info.field_types) |name, FieldT| {
+                if (std.mem.eql(u8, tagged.tag, name)) {
+                    if (FieldT == void) {
+                        if (tagged.value != null) return error.TypeMismatch;
+                        return @unionInit(T, name, {});
+                    } else {
+                        const payload = tagged.value orelse return error.TypeMismatch;
+                        return @unionInit(T, name, try fromValueAt(FieldT, payload, options, depth + 1));
+                    }
+                }
+            }
+            return error.UnknownVariant;
+        },
+        else => @compileError("reflection: unsupported type " ++ @typeName(T)),
+    }
+}
+
+fn checkedFloat(comptime T: type, v: f64) ConvertError!T {
+    if (!std.math.isFinite(v)) return error.NonFiniteFloat;
+    const out: T = @floatCast(v);
+    if (!std.math.isFinite(out)) return error.OutOfRange;
+    return out;
+}
+
+fn isFieldName(comptime T: type, name: []const u8) bool {
+    inline for (@typeInfo(T).@"struct".field_names) |field_name| {
+        if (std.mem.eql(u8, name, field_name)) return true;
+    }
+    return false;
+}
+
+fn findObjectField(entries: []const ReflectValue.ObjectField, name: []const u8) ?*const ReflectValue {
+    for (entries) |*entry| {
+        if (std.mem.eql(u8, entry.name, name)) return &entry.value;
+    }
+    return null;
+}
+
+/// Errors reported by `validate` when a numeric value leaves its declared bounds.
+pub const ValidateError = error{OutOfRange};
+
+/// Checks every declared `min`/`max` bound of `value`, including bounds of nested values.
+pub fn validate(comptime T: type, value: *const T) ValidateError!void {
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| inline for (info.field_names, info.field_types) |name, FieldT| {
+            const policy = comptime policyOf(T, name);
+            try validateField(FieldT, &@field(value.*, name), policy);
+        },
+        .optional => |opt| {
+            if (value.*) |*child| try validate(opt.child, child);
+        },
+        .array => |arr| {
+            for (value.*) |item| try validate(arr.child, &item);
+        },
+        .@"union" => |info| inline for (info.field_names, info.field_types) |name, FieldT| {
+            if (FieldT != void) {
+                if (std.meta.activeTag(value.*) == @field(std.meta.Tag(T), name)) {
+                    try validate(FieldT, &@field(value.*, name));
+                }
+            }
+        },
+        else => {},
+    }
+}
+
+fn validateField(comptime FieldT: type, ptr: *const FieldT, comptime policy: FieldPolicy) ValidateError!void {
+    if (comptime (policy.min != null or policy.max != null)) {
+        switch (@typeInfo(FieldT)) {
+            .int => try checkRange(@as(f64, @floatFromInt(ptr.*)), policy),
+            .float => try checkRange(@as(f64, @floatCast(ptr.*)), policy),
+            else => @compileError("reflection: min/max bounds only apply to numeric fields, found " ++ @typeName(FieldT)),
+        }
+    }
+    try validate(FieldT, ptr);
+}
+
+fn checkRange(v: f64, comptime policy: FieldPolicy) ValidateError!void {
+    if (comptime policy.min) |lo| {
+        if (v < lo) return error.OutOfRange;
+    }
+    if (comptime policy.max) |hi| {
+        if (v > hi) return error.OutOfRange;
+    }
+}
+
+/// Maps a native field type to its flat registry representation, or null when it has none.
+fn flatFieldType(comptime FieldT: type) ?core_reflection.FieldType {
+    return switch (FieldT) {
+        bool => .bool_t,
+        i32 => .i32_t,
+        i64 => .i64_t,
+        u32 => .u32_t,
+        u64 => .u64_t,
+        f32 => .f32_t,
+        f64 => .f64_t,
+        [2]f32 => .vec2_t,
+        [3]f32 => .vec3_t,
+        [4]f32 => .vec4_t,
+        [64]u8 => .fixed_str64_t,
+        else => if (@typeInfo(FieldT) == .@"enum" and @typeInfo(FieldT).@"enum".tag_type == u32) .enum_u32_t else null,
+    };
+}
+
+fn flatDefault(comptime FieldT: type, comptime ft: core_reflection.FieldType, value: FieldT) core_reflection.FieldValue {
+    return switch (ft) {
+        .bool_t => .{ .bool_t = value },
+        .i32_t => .{ .i32_t = value },
+        .i64_t => .{ .i64_t = value },
+        .u32_t => .{ .u32_t = value },
+        .u64_t => .{ .u64_t = value },
+        .f32_t => .{ .f32_t = value },
+        .f64_t => .{ .f64_t = value },
+        .vec2_t => .{ .vec2_t = value },
+        .vec3_t => .{ .vec3_t = value },
+        .vec4_t => .{ .vec4_t = value },
+        .enum_u32_t => .{ .enum_u32_t = @backingInt(value) },
+        .fixed_str64_t => .{ .fixed_str64_t = value },
+        .entity_ref_t, .asset_ref_t => unreachable,
+    };
+}
+
+fn flatFields(comptime T: type) [@typeInfo(T).@"struct".field_names.len]core_reflection.FieldDescriptor {
+    if (@typeInfo(T) != .@"struct") @compileError("reflection: flat schemas describe structs; " ++ @typeName(T) ++ " is not a struct");
+    const info = @typeInfo(T).@"struct";
+    if (info.is_tuple) @compileError("reflection: tuples are not supported: " ++ @typeName(T));
+    var out: [info.field_names.len]core_reflection.FieldDescriptor = undefined;
+    var cursor: usize = 0;
+    var max_align: usize = 1;
+    inline for (info.field_names, info.field_types, info.field_attrs, 0..) |name, FieldT, attrs, i| {
+        const ft = flatFieldType(FieldT) orelse @compileError("reflection: field '" ++ name ++ "' of " ++ @typeName(T) ++ " has no flat schema representation; use describe() and toValue() for it");
+        const alignment = ft.alignment();
+        max_align = @max(max_align, alignment);
+        cursor = std.mem.alignForward(usize, cursor, alignment);
+        if (@offsetOf(T, name) != cursor) {
+            @compileError("reflection: " ++ @typeName(T) ++ " is not laid out sequentially at field '" ++ name ++ "'; declare it extern or order its fields by alignment");
+        }
+        out[i] = .{
+            .name = name,
+            .field_type = ft,
+            .offset = cursor,
+            .default_value = if (attrs.defaultValue(FieldT)) |default_value| flatDefault(FieldT, ft, default_value) else null,
+        };
+        cursor += ft.byteSize();
+    }
+    if (std.mem.alignForward(usize, cursor, max_align) != @sizeOf(T)) {
+        @compileError("reflection: unexpected padding in " ++ @typeName(T) ++ "; declare it extern");
+    }
+    return out;
+}
+
+/// Registers `T` as a flat, blittable schema owned by `owner_id` (0 for core types) in `registry`.
+///
+/// Accepted fields are `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `[2]f32`, `[3]f32`,
+/// `[4]f32`, `[64]u8` and enums backed by `u32`. Other field types, and layouts that are not
+/// sequential, are compile errors: such components can still be inspected through `describe`,
+/// `toValue` and `fromValue`, which do not depend on the flat layout. The schema is idempotent for
+/// identical declarations and conflicts with any other declaration under the same identity.
+pub fn registerFlatSchema(
+    registry: *core_reflection.TypeRegistry,
+    owner_id: u64,
+    comptime T: type,
+) !core_reflection.ComponentSchema {
+    const identity = comptime identityOf(T);
+    const fields = comptime flatFields(T);
+    return registry.registerSchemaWithOwner(
+        owner_id,
+        identity.namespace,
+        identity.name,
+        identity.version,
+        .blittable,
+        &fields,
+    );
+}
+
+test "describe exposes nested struct, array and optional structure" {
+    const Inner = struct { amount: u32 = 1 };
+    const Outer = struct { items: [2]Inner, maybe: ?Inner = null, label: bool = true };
+    const desc = describe(Outer);
+    try std.testing.expectEqual(Kind.structure, desc.kind);
+    try std.testing.expectEqual(@as(usize, 3), desc.fields.len);
+    try std.testing.expectEqual(Kind.array, desc.fields[0].type_desc.kind);
+    try std.testing.expectEqual(@as(usize, 2), desc.fields[0].type_desc.len);
+    try std.testing.expectEqual(Kind.structure, desc.fields[0].type_desc.child.?.kind);
+    try std.testing.expectEqual(Kind.optional, desc.fields[1].type_desc.kind);
+    try std.testing.expect(desc.fields[2].has_default);
+}

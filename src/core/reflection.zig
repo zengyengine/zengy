@@ -8,9 +8,20 @@
 //! - Automatic C-like field alignment and offset calculation (`FieldDescriptor`).
 //! - Three storage policies: `blittable`, `managed_handle`, and `blob`.
 //! - Safe dynamic `getField()` / `setField()` over raw component byte slices.
+//!
+//! Native Zig types are reflected through the comptime submodules: `native` derives recursive
+//! descriptors and converts values to `ReflectValue`, `patch` applies validated transactional
+//! updates, and `codec` stores versioned, checksummed envelopes.
 
 const std = @import("std");
 const world_mod = @import("world.zig");
+
+/// Comptime reflection of native Zig value types: descriptors, conversions and bounds validation.
+pub const native = @import("reflection/native.zig");
+/// Transactional, validated patches over native reflected values.
+pub const patch = @import("reflection/patch.zig");
+/// Versioned binary codec with identity, schema version, checksum and limits.
+pub const codec = @import("reflection/codec.zig");
 
 pub const FieldType = enum {
     bool_t,
@@ -231,6 +242,8 @@ pub const ReflectValue = union(enum) {
         var current = self;
         var parts = std.mem.splitScalar(u8, path, '.');
         while (parts.next()) |part| {
+            // Optionals are transparent: a present value is addressed by the next segment, not its own name.
+            while (std.meta.activeTag(current.*) == .optional) current = current.optional orelse return null;
             switch (current.*) {
                 .object => |fields| {
                     var found: ?*const ReflectValue = null;
@@ -245,7 +258,6 @@ pub const ReflectValue = union(enum) {
                     if (index >= items.len) return null;
                     current = &items[index];
                 },
-                .optional => |maybe| current = (maybe orelse return null),
                 .tagged => |tagged| {
                     if (!std.mem.eql(u8, tagged.tag, part)) return null;
                     current = tagged.value orelse return null;
@@ -267,6 +279,12 @@ pub const ReflectValue = union(enum) {
     }
 
     fn setPathParts(self: *ReflectValue, allocator: std.mem.Allocator, parts: []const []const u8, depth: usize, value: *const ReflectValue) !void {
+        // Optionals are transparent, as in `getPath`: the present value consumes the same segment.
+        // Treating the optional as a segment would replace the whole inner value.
+        if (std.meta.activeTag(self.*) == .optional) {
+            const inner = self.optional orelse return error.PropertyNotFound;
+            return setPathParts(inner, allocator, parts, depth, value);
+        }
         const part = parts[depth];
         const is_last = depth + 1 == parts.len;
         var target: *ReflectValue = undefined;
@@ -284,7 +302,6 @@ pub const ReflectValue = union(enum) {
                 if (index >= items.len) return error.PropertyNotFound;
                 target = &items[index];
             },
-            .optional => |maybe| target = maybe orelse return error.PropertyNotFound,
             .tagged => |tagged| {
                 if (!std.mem.eql(u8, tagged.tag, part)) return error.PropertyNotFound;
                 target = tagged.value orelse return error.PropertyNotFound;

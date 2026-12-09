@@ -1,0 +1,364 @@
+//! Native reflection contracts (milestone A01): recursive descriptors, value conversion, bounds,
+//! transactional patches, the versioned codec and flat schema registration.
+
+const std = @import("std");
+const engine = @import("engine");
+
+const native = engine.reflection.native;
+const patch = engine.reflection.patch;
+const codec = engine.reflection.codec;
+const ReflectValue = engine.ReflectValue;
+
+const Item = struct {
+    pub const reflection = .{ .namespace = "game", .name = "Item", .version = 1 };
+    id: u32 = 42,
+    amount: u32 = 1,
+};
+
+const Slot = union(enum) {
+    empty: void,
+    item: Item,
+    count: u16,
+};
+
+const Mode = enum { idle, active, broken };
+
+const Inventory = struct {
+    pub const reflection = .{
+        .namespace = "game",
+        .name = "Inventory",
+        .version = 2,
+        .fields = .{
+            .capacity = .{ .min = 1, .max = 64 },
+            .weight = .{ .read_only = true },
+        },
+    };
+    capacity: u8 = 8,
+    items: [2]Item = .{ .{}, .{ .id = 7, .amount = 3 } },
+    mode: Mode = .idle,
+    slot: Slot = .empty,
+    owner: ?Item = null,
+    weight: f32 = 1.5,
+};
+
+const Health = struct {
+    pub const reflection = .{ .namespace = "game", .name = "Health", .version = 1 };
+    current: f32 = 100,
+    maximum: f32 = 100,
+};
+
+const Vitals = struct {
+    pub const reflection = .{
+        .namespace = "game",
+        .name = "Vitals",
+        .version = 1,
+        .fields = .{
+            .current = .{ .min = 0, .max = 100 },
+            .maximum = .{ .read_only = true },
+        },
+    };
+    current: f32 = 100,
+    maximum: f32 = 100,
+};
+
+const NamedValue = struct { name: []const u8, value: ReflectValue };
+
+/// Builds an owned object value from `entries`. Names are copied; values are moved in.
+fn makeObject(allocator: std.mem.Allocator, entries: []const NamedValue) !ReflectValue {
+    const fields = try allocator.alloc(ReflectValue.ObjectField, entries.len);
+    var built: usize = 0;
+    errdefer {
+        for (fields[0..built]) |*field| {
+            allocator.free(field.name);
+            field.value.deinit(allocator);
+        }
+        allocator.free(fields);
+    }
+    for (entries) |entry| {
+        fields[built] = .{ .name = try allocator.dupe(u8, entry.name), .value = entry.value };
+        built += 1;
+    }
+    return .{ .object = fields };
+}
+
+/// Wraps `payload` in a valid envelope for `T`, so tests can craft hostile payloads.
+fn envelopeFor(comptime T: type, allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
+    const identity = comptime native.identityOf(T);
+    const out = try allocator.alloc(u8, codec.header_size + payload.len);
+    @memcpy(out[0..codec.magic.len], codec.magic);
+    std.mem.writeInt(u16, out[4..6], codec.format_version, .little);
+    std.mem.writeInt(u16, out[6..8], 0, .little);
+    std.mem.writeInt(u128, out[8..24], identity.stable_id, .little);
+    std.mem.writeInt(u32, out[24..28], identity.version, .little);
+    std.mem.writeInt(u32, out[28..32], @intCast(payload.len), .little);
+    std.mem.writeInt(u32, out[32..36], std.hash.Crc32.hash(payload), .little);
+    @memcpy(out[codec.header_size..], payload);
+    return out;
+}
+
+fn sampleInventory() Inventory {
+    return .{
+        .capacity = 12,
+        .items = .{ .{ .id = 1, .amount = 5 }, .{ .id = 9, .amount = 2 } },
+        .mode = .broken,
+        .slot = .{ .count = 4 },
+        .owner = .{ .id = 3, .amount = 1 },
+        .weight = 2.25,
+    };
+}
+
+test "describe exposes recursive kinds, names and policies" {
+    const desc = native.describe(Inventory);
+    try std.testing.expectEqual(native.Kind.structure, desc.kind);
+    try std.testing.expectEqual(@as(usize, 6), desc.fields.len);
+    try std.testing.expectEqual(@as(u16, 8), desc.fields[0].type_desc.bits);
+    try std.testing.expectEqual(@as(f64, 1), desc.fields[0].policy.min.?);
+    try std.testing.expectEqual(@as(f64, 64), desc.fields[0].policy.max.?);
+    try std.testing.expect(desc.fields[5].policy.read_only);
+    try std.testing.expectEqual(native.Kind.array, desc.fields[1].type_desc.kind);
+    try std.testing.expectEqual(native.Kind.structure, desc.fields[1].type_desc.child.?.kind);
+    try std.testing.expectEqualStrings("broken", desc.fields[2].type_desc.enum_names[2]);
+    try std.testing.expectEqual(native.Kind.tagged_union, desc.fields[3].type_desc.kind);
+    try std.testing.expectEqual(@as(usize, 3), desc.fields[3].type_desc.variants.len);
+    try std.testing.expect(desc.fields[3].type_desc.variants[0].type_desc == null);
+    try std.testing.expectEqual(native.Kind.optional, desc.fields[4].type_desc.kind);
+    try std.testing.expect(desc == native.describe(Inventory));
+}
+
+test "toValue and fromValue roundtrip nested values" {
+    const allocator = std.testing.allocator;
+    const original = sampleInventory();
+
+    var tree = try native.toValue(Inventory, allocator, original);
+    defer tree.deinit(allocator);
+    try std.testing.expectEqualStrings("broken", tree.getPath("mode").?.string);
+    try std.testing.expectEqual(@as(u64, 5), tree.getPath("items.0.amount").?.unsigned);
+    try std.testing.expectEqual(@as(u64, 4), tree.getPath("slot.count").?.unsigned);
+
+    const restored = try native.fromValue(Inventory, &tree);
+    try std.testing.expect(std.meta.eql(original, restored));
+}
+
+test "missing fields take declared defaults while explicit zero is kept" {
+    const allocator = std.testing.allocator;
+    var tree = try makeObject(allocator, &.{.{ .name = "id", .value = .{ .unsigned = 0 } }});
+    defer tree.deinit(allocator);
+
+    const item = try native.fromValue(Item, &tree);
+    try std.testing.expectEqual(@as(u32, 0), item.id);
+    try std.testing.expectEqual(@as(u32, 1), item.amount);
+}
+
+test "unknown object keys are rejected unless ignoring is requested" {
+    const allocator = std.testing.allocator;
+    var tree = try makeObject(allocator, &.{
+        .{ .name = "id", .value = .{ .unsigned = 5 } },
+        .{ .name = "bogus", .value = .{ .boolean = true } },
+    });
+    defer tree.deinit(allocator);
+
+    try std.testing.expectError(error.UnknownField, native.fromValue(Item, &tree));
+    const item = try native.fromValueWith(Item, &tree, .{ .unknown_fields = .ignore });
+    try std.testing.expectEqual(@as(u32, 5), item.id);
+}
+
+test "enum and union values are matched by declared names" {
+    const allocator = std.testing.allocator;
+    var bad_enum = ReflectValue{ .string = try allocator.dupe(u8, "exploded") };
+    defer bad_enum.deinit(allocator);
+    try std.testing.expectError(error.UnknownVariant, native.fromValue(Mode, &bad_enum));
+
+    var bad_union = ReflectValue{ .tagged = .{ .tag = try allocator.dupe(u8, "missing"), .value = null } };
+    defer bad_union.deinit(allocator);
+    try std.testing.expectError(error.UnknownVariant, native.fromValue(Slot, &bad_union));
+}
+
+test "patch writes nested paths and rejects read-only and out-of-range values" {
+    const allocator = std.testing.allocator;
+    var active = "active".*;
+    const edits = [_]patch.Entry{
+        .{ .path = "items.1.amount", .value = .{ .unsigned = 9 } },
+        .{ .path = "mode", .value = .{ .string = &active } },
+    };
+    const next = try patch.apply(Inventory, allocator, Inventory{}, &edits);
+    try std.testing.expectEqual(@as(u32, 9), next.items[1].amount);
+    try std.testing.expectEqual(Mode.active, next.mode);
+
+    const too_big = [_]patch.Entry{.{ .path = "capacity", .value = .{ .unsigned = 200 } }};
+    try std.testing.expectError(error.OutOfRange, patch.apply(Inventory, allocator, Inventory{}, &too_big));
+
+    const read_only = [_]patch.Entry{.{ .path = "weight", .value = .{ .float = 9 } }};
+    try std.testing.expectError(error.ReadOnlyField, patch.apply(Inventory, allocator, Inventory{}, &read_only));
+
+    const unknown = [_]patch.Entry{.{ .path = "items.9.amount", .value = .{ .unsigned = 1 } }};
+    try std.testing.expectError(error.PropertyNotFound, patch.apply(Inventory, allocator, Inventory{}, &unknown));
+
+    const wrong_kind = [_]patch.Entry{.{ .path = "capacity", .value = .{ .boolean = true } }};
+    try std.testing.expectError(error.TypeMismatch, patch.apply(Inventory, allocator, Inventory{}, &wrong_kind));
+}
+
+test "present optionals are transparent to paths: writes and reads address the inner field" {
+    const allocator = std.testing.allocator;
+    var base = Inventory{};
+    base.owner = .{ .id = 3, .amount = 1 };
+
+    const edits = [_]patch.Entry{.{ .path = "owner.amount", .value = .{ .unsigned = 7 } }};
+    const next = try patch.apply(Inventory, allocator, base, &edits);
+    try std.testing.expectEqual(@as(u32, 3), next.owner.?.id);
+    try std.testing.expectEqual(@as(u32, 7), next.owner.?.amount);
+
+    // A null optional has no inner value for the next segment to address.
+    const on_null = [_]patch.Entry{.{ .path = "owner.amount", .value = .{ .unsigned = 7 } }};
+    try std.testing.expectError(error.PropertyNotFound, patch.apply(Inventory, allocator, Inventory{}, &on_null));
+
+    var tree = try native.toValue(Inventory, allocator, base);
+    defer tree.deinit(allocator);
+    const amount = tree.getPath("owner.amount") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 1), amount.unsigned);
+}
+
+test "patchComponent commits validated patches through the world" {
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
+    defer app.deinit();
+    _ = try app.registerReflectedComponent(Vitals);
+    try app.initialize();
+    defer app.shutdown();
+
+    const entity = try app.world.spawn();
+    try app.world.set(entity, Vitals, .{ .current = 80 });
+
+    const too_high = [_]patch.Entry{.{ .path = "current", .value = .{ .float = 150 } }};
+    try std.testing.expectError(error.OutOfRange, patch.patchComponent(std.testing.allocator, &app.world, entity, Vitals, &too_high));
+    try std.testing.expectEqual(@as(f32, 80), app.world.get(entity, Vitals).?.current);
+
+    const read_only = [_]patch.Entry{.{ .path = "maximum", .value = .{ .float = 10 } }};
+    try std.testing.expectError(error.ReadOnlyField, patch.patchComponent(std.testing.allocator, &app.world, entity, Vitals, &read_only));
+    try std.testing.expectEqual(@as(f32, 100), app.world.get(entity, Vitals).?.maximum);
+
+    const valid = [_]patch.Entry{.{ .path = "current", .value = .{ .float = 40 } }};
+    try patch.patchComponent(std.testing.allocator, &app.world, entity, Vitals, &valid);
+    try std.testing.expectEqual(@as(f32, 40), app.world.get(entity, Vitals).?.current);
+}
+
+test "codec roundtrips values and rejects corruption, mismatches and truncation" {
+    const allocator = std.testing.allocator;
+    const original = sampleInventory();
+
+    const bytes = try codec.encodeTyped(Inventory, allocator, original, .{});
+    defer allocator.free(bytes);
+    const restored = try codec.decodeTyped(Inventory, allocator, bytes, .{});
+    try std.testing.expect(std.meta.eql(original, restored));
+
+    const corrupt = try allocator.dupe(u8, bytes);
+    defer allocator.free(corrupt);
+    corrupt[codec.header_size + 3] ^= 0x55;
+    try std.testing.expectError(error.ChecksumMismatch, codec.decodeTyped(Inventory, allocator, corrupt, .{}));
+
+    const older = try allocator.dupe(u8, bytes);
+    defer allocator.free(older);
+    std.mem.writeInt(u32, older[24..28], 1, .little);
+    try std.testing.expectError(error.SchemaVersionMismatch, codec.decodeTyped(Inventory, allocator, older, .{}));
+
+    try std.testing.expectError(error.TypeIdMismatch, codec.decodeTyped(Item, allocator, bytes, .{}));
+    try std.testing.expectError(error.Truncated, codec.decodeTyped(Inventory, allocator, bytes[0 .. bytes.len - 1], .{}));
+    const bad_magic = try allocator.dupe(u8, bytes);
+    defer allocator.free(bad_magic);
+    @memcpy(bad_magic[0..4], "NOPE");
+    try std.testing.expectError(error.BadMagic, codec.decodeTyped(Inventory, allocator, bad_magic, .{}));
+}
+
+test "codec rejects oversized counts and deep nesting before allocating" {
+    const allocator = std.testing.allocator;
+
+    // Array claiming 4 GiB of elements, with no element bytes behind it.
+    const huge_array = try envelopeFor(Inventory, allocator, &.{ 6, 0xff, 0xff, 0xff, 0xff });
+    defer allocator.free(huge_array);
+    try std.testing.expectError(error.LimitExceeded, codec.decodeTyped(Inventory, allocator, huge_array, .{}));
+
+    // Object with a key length far beyond the input.
+    const huge_key = try envelopeFor(Inventory, allocator, &.{ 7, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0x7f });
+    defer allocator.free(huge_key);
+    try std.testing.expectError(error.LimitExceeded, codec.decodeTyped(Inventory, allocator, huge_key, .{}));
+
+    // Forty nested optionals exceed the depth limit.
+    var deep: [41]u8 = undefined;
+    @memset(deep[0..40], 9);
+    deep[40] = 8;
+    const too_deep = try envelopeFor(Inventory, allocator, &deep);
+    defer allocator.free(too_deep);
+    try std.testing.expectError(error.DepthExceeded, codec.decodeTyped(Inventory, allocator, too_deep, .{}));
+}
+
+test "codec survives randomized payload corruption with a fixed seed" {
+    const allocator = std.testing.allocator;
+    const bytes = try codec.encodeTyped(Inventory, allocator, sampleInventory(), .{});
+    defer allocator.free(bytes);
+
+    var prng = std.Random.DefaultPrng.init(0x5eed_a01);
+    const random = prng.random();
+    var iteration: usize = 0;
+    while (iteration < 2000) : (iteration += 1) {
+        const mutated = try allocator.dupe(u8, bytes);
+        defer allocator.free(mutated);
+        const payload = mutated[codec.header_size..];
+        const flips = 1 + random.uintLessThan(usize, 4);
+        for (0..flips) |_| payload[random.uintLessThan(usize, payload.len)] = random.int(u8);
+        // Recompute the checksum so corruption reaches the value decoder instead of stopping at CRC.
+        std.mem.writeInt(u32, mutated[32..36], std.hash.Crc32.hash(payload), .little);
+        _ = codec.decodeTyped(Inventory, allocator, mutated, .{}) catch {};
+    }
+}
+
+test "flat registration derives schema fields and defaults from the declaration" {
+    var registry = engine.TypeRegistry.init(std.testing.allocator);
+    defer registry.deinit();
+
+    const schema = try engine.reflection.native.registerFlatSchema(&registry, 7, Health);
+    try std.testing.expectEqual(@as(usize, 2), schema.fields.len);
+    try std.testing.expectEqual(@as(usize, @sizeOf(Health)), schema.byte_size);
+
+    var buf: [@sizeOf(Health)]u8 = undefined;
+    try engine.TypeRegistry.initializeComponentBytes(schema, &buf);
+    try std.testing.expectEqual(engine.reflection.FieldValue{ .f32_t = 100 }, try engine.TypeRegistry.getField(schema, &buf, "current"));
+
+    // Identical declarations are idempotent; the owner removes them in one call.
+    _ = try engine.reflection.native.registerFlatSchema(&registry, 7, Health);
+    try std.testing.expectEqual(@as(usize, 1), registry.unregisterByOwner(7));
+    try std.testing.expect(registry.getLatest("game", "Health") == null);
+}
+
+test "App registers reflected components in the world and the registry" {
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
+    defer app.deinit();
+    _ = try app.registerReflectedComponent(Health);
+    try app.initialize();
+    defer app.shutdown();
+
+    const schema = app.types.getLatest("game", "Health") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), schema.fields.len);
+
+    const entity = try app.world.spawn();
+    try app.world.set(entity, Health, .{ .current = 40 });
+    try std.testing.expectEqual(@as(f32, 40), app.world.get(entity, Health).?.current);
+}
+
+/// Plugin that registers `Health` through the reflected path, so its schema is owned by the plugin.
+/// It must go through `addPlugin`: only the plugin adapter sets the owner used during `build`.
+const HealthPlugin = struct {
+    pub const id = "tests.reflected_health";
+
+    pub fn build(app: *engine.App) !void {
+        _ = try app.registerReflectedComponent(Health);
+    }
+};
+
+test "reflected schemas owned by a plugin are revoked on shutdown" {
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
+    defer app.deinit();
+    try app.addPlugin(HealthPlugin);
+    try app.initialize();
+    try std.testing.expect(app.types.getLatest("game", "Health") != null);
+
+    app.shutdown();
+    try std.testing.expect(app.types.getLatest("game", "Health") == null);
+}

@@ -152,6 +152,24 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_headless_step = b.step("run-headless", "Run the headless ECS example (1000 entities)");
     run_headless_step.dependOn(&run_headless.step);
 
+    // Native reflection example (A01): declarations, validated patches and the versioned codec.
+    const reflection_mod = b.createModule(.{
+        .root_source_file = b.path("examples/reflection/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    reflection_mod.addImport("engine", engine_mod);
+
+    const reflection_exe = b.addExecutable(.{
+        .name = "reflection",
+        .root_module = reflection_mod,
+    });
+    b.installArtifact(reflection_exe);
+
+    const run_reflection = b.addRunArtifact(reflection_exe);
+    const run_reflection_step = b.step("run-reflection", "Run the headless native reflection example");
+    run_reflection_step.dependOn(&run_reflection.step);
+
     // Headless physics verification scenes (free-fall, explosion plugin, spatial queries)
     const physics_scenes_mod = b.createModule(.{
         .root_source_file = b.path("examples/physics/main.zig"),

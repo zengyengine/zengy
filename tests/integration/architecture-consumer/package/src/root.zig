@@ -6,8 +6,9 @@ const engine = @import("engine");
 /// Distinct owner ID outside the congested core/official 2001..2099 range.
 pub const MODULE_OWNER_ID: u64 = 99001;
 
-/// Health component tracked by `arch_gameplay`.
+/// Health component tracked by `arch_gameplay`. Its reflected schema is derived from this declaration.
 pub const Health = struct {
+    pub const reflection = .{ .namespace = "arch_gameplay", .name = "Health", .version = 1 };
     current: f32 = 100.0,
     maximum: f32 = 100.0,
 };
@@ -32,15 +33,12 @@ fn regenerateSystem(ctx: *engine.SystemContext) !void {
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
 
-    _ = try app.registerComponent(Health);
+    // A raw module is not a plugin, so it names its reflected schema owner explicitly.
+    // `stopModule` (also the rollback hook) revokes it by this owner.
+    _ = try engine.reflection.native.registerFlatSchema(&app.types, MODULE_OWNER_ID, Health);
+    _ = try app.world.registerComponent(Health);
     _ = try app.registerComponent(Regen);
     try app.world.enableChangeTracking(Health);
-
-    _ = try app.types.registerSchemaWithOwner(MODULE_OWNER_ID, "arch_gameplay", "Health", 1, .blittable, &.{
-        .{ .name = "current", .field_type = .f32_t, .default_value = .{ .f32_t = 100.0 } },
-        .{ .name = "maximum", .field_type = .f32_t, .default_value = .{ .f32_t = 100.0 } },
-    });
-    errdefer _ = app.types.unregisterByOwner(MODULE_OWNER_ID);
 
     try app.addSystem(.{
         .name = "arch_gameplay.regenerate",

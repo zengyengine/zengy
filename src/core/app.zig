@@ -574,6 +574,15 @@ pub const App = struct {
         return self.world.registerComponent(T);
     }
 
+    /// Registers a native component declaring `reflection` metadata in both the `World` and the
+    /// reflection registry, deriving the flat schema from the Zig declaration (`reflection.native`).
+    /// The schema is owned by the plugin currently being built, so its shutdown or rollback removes it.
+    /// Outside plugin hooks the schema is owned by the core (owner 0) and lives until `TypeRegistry.deinit`.
+    pub fn registerReflectedComponent(self: *App, comptime T: type) !world_mod.ComponentTypeId {
+        _ = try reflection_mod.native.registerFlatSchema(&self.types, self.currentPluginOwnerId() orelse 0, T);
+        return self.world.registerComponent(T);
+    }
+
     /// Registers a system descriptor in the `Scheduler`.
     pub fn addSystem(self: *App, desc: scheduler_mod.SystemDescriptor) !void {
         try self.validateSystemConfigurationPhase();
