@@ -17,6 +17,10 @@ const scene = @import("scene");
 const json_format = @import("json_format");
 const task_pool_bench = @import("task_pool.zig");
 const typed_systems_bench = @import("typed_systems.zig");
+const relationships_bench = @import("relationships.zig");
+const entity_clone_bench = @import("entity_clone.zig");
+const schedules_bench = @import("schedules.zig");
+const scene_ir_bench = @import("scene_ir.zig");
 
 const Position = struct { x: f32 = 0, y: f32 = 0 };
 const Velocity = struct { x: f32 = 1, y: f32 = 2 };
@@ -355,6 +359,10 @@ pub fn main(init: std.process.Init) !void {
     try task_pool_bench.run(allocator, io);
     try typed_systems_bench.run(allocator, io);
     try runPluginCompositionBenchmarks(allocator, io);
+    try relationships_bench.run(allocator, io);
+    try entity_clone_bench.run(allocator, io);
+    try schedules_bench.run(allocator, io);
+    try scene_ir_bench.run(allocator, io);
 }
 
 fn runPluginCompositionBenchmarks(allocator: std.mem.Allocator, io: std.Io) !void {
