@@ -8,6 +8,10 @@
 //! Paths use `.` between struct fields and numeric indexes for arrays, for example
 //! `inventory.items.0.amount`. Optionals are transparent in paths. Patches do not run user code,
 //! perform I/O or mutate other state while they are validated.
+//!
+//! Types with a managed adapter (for example asset leases, see `native.containsManaged`) are refused by
+//! `apply`, `patchComponent` and `resetToDefault` with `error.ManagedWriteRequired`: a raw write cannot
+//! keep their runtime state consistent. The owning scope applies such patches with `applyManaged`.
 
 const std = @import("std");
 const native = @import("native.zig");
@@ -24,7 +28,6 @@ pub const Entry = struct {
 
 /// Errors reported when a path cannot be resolved against a type.
 pub const PathError = error{ EmptyPropertyPath, PropertyNotFound, InvalidArrayIndex, ReadOnlyField };
-
 /// Policies that apply to the leaf addressed by a path.
 pub const Access = struct {
     read_only: bool,
@@ -77,7 +80,23 @@ fn findVariant(desc: *const native.TypeDescriptor, name: []const u8) ?*const nat
 /// `base` is not modified. Entries addressing read-only fields are rejected, unresolvable paths
 /// fail, values that do not convert to the addressed type fail, and declared bounds are checked on
 /// the final value. On error nothing is returned, so callers never observe a half-applied patch.
+/// Errors: `ManagedWriteRequired` for a type with a managed field (checked before anything else),
+/// `ReadOnlyField`, `PropertyNotFound`, `InvalidArrayIndex`, `TypeMismatch`, `OutOfRange`, and others
+/// from the conversion.
 pub fn apply(comptime T: type, allocator: std.mem.Allocator, base: T, entries: []const Entry) !T {
+    if (comptime native.containsManaged(T)) return error.ManagedWriteRequired;
+    return applyUnchecked(T, allocator, base, entries);
+}
+
+/// Like `apply`, but accepts types with managed fields. Each managed field of the result carries the
+/// URI that the entries (or `base`) name, and no runtime state: its adapter decodes it unbound. The
+/// caller must bind those fields under its own ownership protocol before the value is stored.
+/// Errors: as `apply`, except `ManagedWriteRequired` is never returned.
+pub fn applyManaged(comptime T: type, allocator: std.mem.Allocator, base: T, entries: []const Entry) !T {
+    return applyUnchecked(T, allocator, base, entries);
+}
+
+fn applyUnchecked(comptime T: type, allocator: std.mem.Allocator, base: T, entries: []const Entry) !T {
     var tree = try native.toValue(T, allocator, base);
     defer tree.deinit(allocator);
 
@@ -113,8 +132,10 @@ pub fn patchComponent(
 ///
 /// `T` must be default-initializable: every field needs a default. Read-only paths fail with
 /// `ReadOnlyField`, paths that do not resolve fail with `PropertyNotFound`, and a path through an
-/// optional that is absent in the defaults fails the same way. The result is validated like `apply`.
+/// optional that is absent in the defaults fails the same way. The result is validated like `apply`,
+/// and a type with a managed field fails with `ManagedWriteRequired`.
 pub fn resetToDefault(comptime T: type, allocator: std.mem.Allocator, base: T, paths: []const []const u8) !T {
+    if (comptime native.containsManaged(T)) return error.ManagedWriteRequired;
     const defaults: T = .{};
     var tree = try native.toValue(T, allocator, base);
     defer tree.deinit(allocator);

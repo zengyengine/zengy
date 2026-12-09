@@ -6,12 +6,18 @@
 //! or when the scope is torn down. Tokens already released or revoked are skipped, so an owner revocation
 //! followed by a despawn is safe.
 //!
-//! Managed writes (`setComponent`, `removeComponent`, `cloneEntities`) follow one protocol:
-//! - Prepare is fallible and changes nothing observable. It validates every new lease against the table and
-//!   reserves every allocation the commit needs. A failed prepare leaves the old component and its leases in place.
+//! Managed writes (`setComponent`, `patchComponent`, `removeComponent`, `cloneEntities`) follow one protocol:
+//! - Prepare is fallible. It acquires a lease for every asset field that names a URI without a token (a
+//!   pending field, such as one decoded from reflection), validates every other lease against the table, and
+//!   reserves every allocation the commit needs. A failed prepare releases what it acquired and leaves the old
+//!   component and its leases in place.
 //! - Commit performs the World write, which is also fallible. If it fails, the old component and its leases
-//!   remain and the prepared write stays pending until `abort`. After a successful write the scope swaps its
-//!   token list and releases the leases the new value dropped. That bookkeeping cannot fail.
+//!   remain and the prepared write stays pending until `abort`, which releases the leases it acquired. After a
+//!   successful write the scope swaps its token list and releases the leases the new value dropped. That
+//!   bookkeeping cannot fail.
+//!
+//! Failures can be explained per slot: the `*Report` methods and `BindingTable.report` fill a `BindingDiagnostic`
+//! with the component, the field and the URI that failed. The diagnostic is optional; passing null changes nothing.
 //!
 //! Lifecycle hooks are deliberately not used for release: they are non-fallible and run before the write,
 //! so a release from a hook could drop a lease whose write then fails.
@@ -24,6 +30,8 @@ const std = @import("std");
 const engine = @import("engine");
 const assets = @import("assets.zig");
 const reference = @import("reference.zig");
+const providers = @import("providers.zig");
+const patch = engine.reflection.patch;
 
 const AssetService = assets.AssetService;
 const LeaseTable = reference.LeaseTable;
@@ -39,7 +47,75 @@ pub const BindingError = error{
     /// The prepared write was committed after the scope changed since it was prepared, or it was already
     /// committed or aborted.
     StalePreparedWrite,
+    /// `patchComponent` was called for an entity that does not hold the component.
+    ComponentNotFound,
 };
+
+/// Explanation of a failed instancing or managed write. The caller provides storage and the resolver fills it
+/// only on failure: a successful call leaves it cleared. Passing null skips all of this.
+///
+/// Lifetime: `component` and `field` point at static storage (`@typeName` and comptime field names). `uri` is a
+/// copy. `template` and `provider` borrow from the template or registry that produced the failure, so they are
+/// valid while that object lives.
+pub const BindingDiagnostic = struct {
+    /// `@typeName` of the component being instanced or written.
+    component: []const u8 = "",
+    /// Name of the template being instanced. Empty for a managed write, which has no template.
+    template: []const u8 = "",
+    /// Component field of the failing slot, such as `mesh`. Empty when the failure is not tied to one field.
+    field: []const u8 = "",
+    /// Name of the provider the failing slot asked for, when the slot named one. Empty otherwise.
+    provider: []const u8 = "",
+    /// URI the failing slot referenced, copied and truncated to `reference.max_uri_bytes`. Empty when there was none.
+    uri: reference.FixedUri = .{},
+};
+
+/// Records a failure in `report` when the caller asked for one. Overwrites every field, so a diagnostic
+/// never mixes two failures.
+pub fn noteSlot(
+    report: ?*BindingDiagnostic,
+    component: []const u8,
+    template: []const u8,
+    field: []const u8,
+    uri: []const u8,
+    provider: []const u8,
+) void {
+    const out = report orelse return;
+    out.* = .{
+        .component = component,
+        .template = template,
+        .field = field,
+        .provider = provider,
+        .uri = reference.FixedUri.truncated(uri),
+    };
+}
+
+/// Clears `report` at the start of a managed write, so that a successful write leaves it empty.
+fn beginReport(report: ?*BindingDiagnostic) void {
+    if (report) |out| out.* = .{};
+}
+
+/// Names the component of a failed managed write when no slot has already been recorded for it.
+fn failReport(comptime T: type, report: ?*BindingDiagnostic) void {
+    if (report) |out| {
+        if (out.component.len == 0) out.component = @typeName(T);
+    }
+}
+
+/// Records the asset field of `value` that holds `token`, or only the component when no field holds it.
+fn noteLeaseToken(comptime T: type, value: *const T, token: LeaseToken, report: ?*BindingDiagnostic) void {
+    if (report == null) return;
+    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, F| {
+        if (comptime reference.isAssetLease(F)) {
+            const lease: F = @field(value.*, field_name);
+            if (lease.isBound() and std.meta.eql(lease.token, token)) {
+                noteSlot(report, @typeName(T), "", field_name, lease.assetUri(), "");
+                return;
+            }
+        }
+    }
+    noteSlot(report, @typeName(T), "", "", "", "");
+}
 
 /// Scope that ties leases to the entities that hold them, for one owner.
 ///
@@ -108,6 +184,12 @@ pub const EntityAssetBindings = struct {
         return self.leases.acquire(self.service, self.owner, AssetRef(T).init(uri));
     }
 
+    /// Like `bind`, but resolves `uri` through `provider`. The provider's handle must be of type `T`.
+    /// Errors: the provider's errors, `AssetTypeMismatch`, `UriTooLong`, `error.OutOfMemory`.
+    pub fn bindVia(self: *EntityAssetBindings, comptime T: type, provider: providers.Provider, uri: []const u8) !AssetLease(T) {
+        return self.leases.acquire(self.service, self.owner, providers.ProviderRef(T).init(provider, uri));
+    }
+
     /// Releases the leases owned by `entity` now. Returns how many were released; tokens that
     /// were already released or revoked are skipped without error.
     pub fn releaseEntity(self: *EntityAssetBindings, entity: engine.EntityHandle) usize {
@@ -144,26 +226,95 @@ pub const EntityAssetBindings = struct {
         self.revision += 1;
     }
 
-    /// Prepares `world.set(entity, T, value)` under the lease protocol. Validates every lease in `value` and
-    /// reserves storage; nothing changes until `commit`. The returned write must be committed or aborted.
+    /// Prepares `world.set(entity, T, value)` under the lease protocol. Every asset field of `value` that
+    /// names a URI but holds no token is acquired here, so the stored component always holds live leases.
+    /// Every other lease is validated against the table. Nothing observable changes until `commit`; the
+    /// returned write must be committed or aborted, and `abort` releases any lease this call acquired.
     /// Errors: `InvalidEntity`, World mutation guards (`MutationDuringActiveQuery`, ...), `InvalidLease`,
     /// `LeaseReleased`, `LeaseRevoked`, `ReleasedAsset` for a lease that is not live, `LeaseAlreadyBound`,
+    /// `UnknownAsset`, `AssetTypeMismatch`, loader errors and `UriTooLong` for a URI that is acquired,
     /// `error.OutOfMemory`.
     pub fn prepareSet(self: *EntityAssetBindings, entity: engine.EntityHandle, comptime T: type, value: T) !PreparedWrite(T) {
+        return self.prepareSetReport(entity, T, value, null);
+    }
+
+    /// Like `prepareSet`. The report is cleared first; on failure it records the failing asset field and its URI.
+    pub fn prepareSetReport(
+        self: *EntityAssetBindings,
+        entity: engine.EntityHandle,
+        comptime T: type,
+        value: T,
+        report: ?*BindingDiagnostic,
+    ) !PreparedWrite(T) {
+        beginReport(report);
+        errdefer failReport(T, report);
+        return self.prepareSetChecked(entity, T, value, report);
+    }
+
+    fn prepareSetChecked(
+        self: *EntityAssetBindings,
+        entity: engine.EntityHandle,
+        comptime T: type,
+        value: T,
+        report: ?*BindingDiagnostic,
+    ) !PreparedWrite(T) {
         comptime requireStruct(T);
         try self.world.checkMutable();
         if (!self.world.isAlive(entity)) return error.InvalidEntity;
 
+        var resolved = value;
+        var acquired: [reference.leaseFieldCount(T)]LeaseToken = undefined;
+        var acquired_len: usize = 0;
+        // Until the write is returned, an acquisition is ours to release on any failure.
+        errdefer _ = releaseTokens(self.service, self.leases, acquired[0..acquired_len]);
+        try self.acquireUriLeases(T, &resolved, &acquired, &acquired_len, report);
+
         var fresh: [reference.leaseFieldCount(T)]LeaseToken = undefined;
-        const fresh_count = collectTokens(T, &value, &fresh);
+        const fresh_count = collectTokens(T, &resolved, &fresh);
         for (fresh[0..fresh_count], 0..) |token, index| {
-            try self.leases.checkToken(self.service, token);
-            if (containsToken(fresh[0..index], token)) return error.LeaseAlreadyBound;
+            self.leases.checkToken(self.service, token) catch |err| {
+                noteLeaseToken(T, &resolved, token, report);
+                return err;
+            };
+            if (containsToken(fresh[0..index], token)) {
+                noteLeaseToken(T, &resolved, token, report);
+                return error.LeaseAlreadyBound;
+            }
         }
 
         var previous: [reference.leaseFieldCount(T)]LeaseToken = undefined;
         const previous_count = if (self.world.getConst(entity, T)) |old| collectTokens(T, old, &previous) else 0;
-        return self.planWrite(T, entity, value, previous[0..previous_count], fresh[0..fresh_count]);
+        var write = try self.planWrite(T, entity, resolved, previous[0..previous_count], fresh[0..fresh_count]);
+        write.acquired = acquired;
+        write.acquired_len = acquired_len;
+        return write;
+    }
+
+    /// Acquires every asset field of `value` that names a URI without a token, and stores the lease in `value`.
+    /// Each acquisition is appended to `acquired` so the caller can release it if the write is abandoned.
+    /// Errors: the acquisition errors, with the failing field and URI in `report`.
+    fn acquireUriLeases(
+        self: *EntityAssetBindings,
+        comptime T: type,
+        value: *T,
+        acquired: []LeaseToken,
+        acquired_len: *usize,
+        report: ?*BindingDiagnostic,
+    ) !void {
+        inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, F| {
+            if (comptime reference.isAssetLease(F)) {
+                const lease: *F = &@field(value.*, field_name);
+                if (!lease.isBound() and lease.uri.len != 0) {
+                    const bound = self.leases.acquire(self.service, self.owner, AssetRef(F.Asset).init(lease.assetUri())) catch |err| {
+                        noteSlot(report, @typeName(T), "", field_name, lease.assetUri(), "");
+                        return err;
+                    };
+                    acquired[acquired_len.*] = bound.token;
+                    acquired_len.* += 1;
+                    lease.* = bound;
+                }
+            }
+        }
     }
 
     /// Prepares the removal of component `T` from `entity` under the lease protocol. Commit releases the
@@ -183,7 +334,53 @@ pub const EntityAssetBindings = struct {
     /// the old component and its leases remain, and leases in `value` stay owned by the caller.
     /// Errors: those of `prepareSet`, `PreparedWrite.commit`, and `error.OutOfMemory`.
     pub fn setComponent(self: *EntityAssetBindings, entity: engine.EntityHandle, comptime T: type, value: T) !void {
-        var write = try self.prepareSet(entity, T, value);
+        return self.setComponentReport(entity, T, value, null);
+    }
+
+    /// Like `setComponent`. The report is cleared first; on failure it records the failing asset field and its URI.
+    pub fn setComponentReport(
+        self: *EntityAssetBindings,
+        entity: engine.EntityHandle,
+        comptime T: type,
+        value: T,
+        report: ?*BindingDiagnostic,
+    ) !void {
+        beginReport(report);
+        errdefer failReport(T, report);
+        var write = try self.prepareSetChecked(entity, T, value, report);
+        defer write.abort();
+        _ = try write.commit();
+    }
+
+    /// Applies reflected `entries` to component `T` of `entity` as one managed transaction. Entries may set asset
+    /// fields to new URIs: each changed field is acquired through the scope and the lease it replaces is released
+    /// once the write commits, exactly as `setComponent` does. Fields whose URI is unchanged keep their lease.
+    /// On error the component and its leases are unchanged, and `report` names the failing field when one failed.
+    /// Errors: `ComponentNotFound`, the reflection errors of `patch.applyManaged` (`PropertyNotFound`,
+    /// `ReadOnlyField`, `OutOfRange`, `TypeMismatch`, `AdapterRejected`, ...), and the errors of `setComponent`.
+    pub fn patchComponent(
+        self: *EntityAssetBindings,
+        entity: engine.EntityHandle,
+        comptime T: type,
+        entries: []const patch.Entry,
+        report: ?*BindingDiagnostic,
+    ) !void {
+        comptime requireStruct(T);
+        beginReport(report);
+        errdefer failReport(T, report);
+        const current = self.world.getConst(entity, T) orelse return error.ComponentNotFound;
+        var next = try patch.applyManaged(T, self.allocator, current.*, entries);
+        inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, F| {
+            if (comptime reference.isAssetLease(F)) {
+                const old_lease: F = @field(current.*, field_name);
+                const new_lease: F = @field(next, field_name);
+                if (std.mem.eql(u8, old_lease.assetUri(), new_lease.assetUri())) {
+                    @field(next, field_name) = old_lease;
+                }
+            }
+        }
+        // The report was cleared above. The write fills it for a slot failure, and `failReport` names the component otherwise.
+        var write = try self.prepareSetChecked(entity, T, next, report);
         defer write.abort();
         _ = try write.commit();
     }
@@ -199,7 +396,7 @@ pub const EntityAssetBindings = struct {
     /// Clones `plan.roots` (and descendants, as `World.cloneEntities` does) and gives every clone its own leases.
     ///
     /// `lease_types` is a tuple of component structs that hold `AssetLease` fields. Those components are cloned
-    /// with every lease field reset to `none`; each clone then retains each source lease once more, for the same
+    /// with every lease token cleared (the URIs are kept); each clone then retains each bound source lease once more, for the same
     /// owner, so a clone holds an independent lease that its own despawn releases. Other components follow
     /// `plan.components` exactly as in `World.cloneEntities`. A lease-holding component must not contain
     /// `EntityHandle` fields, because those are copied without remapping.
@@ -442,6 +639,10 @@ pub fn PreparedWrite(comptime T: type) type {
         /// Scope revision observed when the write was prepared.
         revision: u64,
         pending: bool,
+        /// Leases that the prepare acquired for pending URI fields. A successful commit adopts them; an
+        /// abandoned write releases them in `abort`.
+        acquired: [reference.leaseFieldCount(T)]LeaseToken = undefined,
+        acquired_len: usize = 0,
 
         const Self = @This();
 
@@ -461,16 +662,20 @@ pub fn PreparedWrite(comptime T: type) type {
 
             scope.installTokens(self.entity, self.next);
             self.next = null;
+            self.acquired_len = 0; // Adopted by the scope through `installTokens`, so `abort` must not release them.
             _ = releaseTokens(scope.service, scope.leases, self.dropped);
             scope.allocator.free(self.dropped);
             self.pending = false;
             return changed;
         }
 
-        /// Discards a pending write and frees its storage. Idempotent, and a no-op after a successful commit.
+        /// Discards a pending write, releases the leases its prepare acquired, and frees its storage. Idempotent,
+        /// and a no-op after a successful commit.
         pub fn abort(self: *Self) void {
             if (!self.pending) return;
             self.pending = false;
+            _ = releaseTokens(self.scope.service, self.scope.leases, self.acquired[0..self.acquired_len]);
+            self.acquired_len = 0;
             if (self.next) |tokens| self.scope.allocator.free(tokens);
             self.scope.allocator.free(self.dropped);
         }
@@ -517,7 +722,7 @@ fn collectTokens(comptime T: type, value: *const T, out: []LeaseToken) usize {
     return count;
 }
 
-/// Clone rule for a lease-holding component: copies the bytes and resets every lease field to `none`.
+/// Clone rule for a lease-holding component: copies the bytes and clears every lease token, keeping the URI.
 /// The scope retains the clone's leases afterwards (see `EntityAssetBindings.cloneEntities`).
 fn resetLeasesClone(comptime T: type) engine.ComponentClone {
     return .{ .custom = struct {
@@ -525,7 +730,7 @@ fn resetLeasesClone(comptime T: type) engine.ComponentClone {
             var value: T = undefined;
             @memcpy(std.mem.asBytes(&value), ctx.source);
             inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, F| {
-                if (comptime reference.isAssetLease(F)) @field(value, field_name) = F.none;
+                if (comptime reference.isAssetLease(F)) @field(value, field_name) = @field(value, field_name).unbound();
             }
             @memcpy(ctx.dest, std.mem.asBytes(&value));
         }

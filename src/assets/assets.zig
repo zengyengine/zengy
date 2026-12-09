@@ -70,6 +70,18 @@ pub const EntityAssetBindings = bindings.EntityAssetBindings;
 pub const PreparedWrite = bindings.PreparedWrite;
 /// Errors for managed component writes; see `bindings.BindingError`.
 pub const BindingError = bindings.BindingError;
+/// Per-slot explanation of a failed instancing or managed write; see `bindings.BindingDiagnostic`.
+pub const BindingDiagnostic = bindings.BindingDiagnostic;
+/// Fixed-capacity normalized URI stored by every lease; see `reference.FixedUri`.
+pub const FixedUri = reference.FixedUri;
+/// Largest URI, in bytes, that a lease stores; see `reference.max_uri_bytes`.
+pub const max_uri_bytes = reference.max_uri_bytes;
+/// Named asset providers (registry, resolver contract and provider reference); see `providers.zig`.
+pub const providers = @import("providers.zig");
+/// Host-owned registry of named providers; see `providers.ProviderRegistry`.
+pub const ProviderRegistry = providers.ProviderRegistry;
+/// Named provider registration; see `providers.Provider`.
+pub const Provider = providers.Provider;
 
 /// Owner ID used when registering asset services and default importers.
 pub const MODULE_OWNER_ID: u64 = 2006;
