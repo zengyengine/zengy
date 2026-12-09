@@ -90,11 +90,13 @@ pub const SceneInstance = struct {
     ///
     /// The batch is validated against the instance's definition before the World changes: an unknown or
     /// stale `NodeId`, a missing component or field, a cycle or an invalid component value rejects the whole
-    /// batch with no change. Nodes are addressed by `NodeId`; kept nodes keep their entities. On success the
-    /// revision increases by one. On error the World, the entities and the revision are unchanged.
+    /// batch with no change. Nodes are addressed by `NodeId`; kept nodes keep their entities. The asset dependencies
+    /// of the patched definition are recomputed from its values before the World changes (see `patch.variant`). On
+    /// success the revision increases by one. On error the World, the entities and the revision are unchanged.
     ///
     /// Errors: every error of `patch_mod.Patch` operations (including `InvalidComponentValue` for a value the
-    /// schema rejects) and of `definition.Error`, `StaleRevision`, `InstanceDespawned`, the template and managed
+    /// schema rejects), `UnnamedAssetDependency`, and of `definition.Error`, `StaleRevision`, `InstanceDespawned`,
+    /// the template and managed
     /// component errors of `load` (`UnresolvedTemplate`, `MissingAssetScope`, `UnknownAsset`, ...), World and
     /// relationship errors, and `OutOfMemory`.
     pub fn apply(self: *SceneInstance, ctx: LoadContext, options: ApplyOptions, patches: []const patch_mod.Patch) !patch_mod.Undo {
