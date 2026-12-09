@@ -4,7 +4,7 @@ An open-source game engine written in Zig for building games and reusable gamepl
 
 ## Get started
 
-Install Zig 0.17.1 and a matching [Zengy CLI/runtime bundle](https://github.com/zengyengine/zengy/releases). Follow the [installation guide](https://github.com/zengyengine/website/blob/main/content/docs/getting-started/installation.md).
+Install Zig 0.17.1 and a matching [Zengy CLI/runtime bundle](https://github.com/zengyengine/zengy/releases) using the [per-user installer](INSTALL.md) (`tools/install.ps1` on Windows, `tools/install.sh` on Linux/macOS). Follow the [installation guide](https://github.com/zengyengine/website/blob/main/content/docs/getting-started/installation.md).
 
 ```sh
 zengy doctor
