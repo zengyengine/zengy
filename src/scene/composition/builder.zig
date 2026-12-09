@@ -21,6 +21,7 @@ const Node = definition.Node;
 const Component = definition.Component;
 const Relation = definition.Relation;
 const AssetReference = definition.AssetReference;
+const SlotBinding = definition.SlotBinding;
 
 /// Source of builder owner ids, so a `NodeRef` is rejected by any other builder.
 var next_owner = std.atomic.Value(u32).init(1);
@@ -41,6 +42,7 @@ const PendingNode = struct {
     id: NodeId,
     parent: ?u32,
     components: std.ArrayList(Component) = .empty,
+    template: ?definition.TemplateUse = null,
 };
 
 const PendingRelation = struct {
@@ -156,12 +158,46 @@ pub const Builder = struct {
         try self.asset_dependencies.append(self.arena.allocator(), reference);
     }
 
-    /// Records a template (scene or prefab) instanced by this scene. Lowering rejects templates
-    /// until template resolution exists (A06.5). Errors: `InvalidUri`, `BuilderFinished`, `OutOfMemory`.
+    /// Records a template instanced by this scene without instancing it here. Duplicate URIs are kept
+    /// once. Errors: `InvalidUri`, `BuilderFinished`, `OutOfMemory`.
     pub fn template(self: *Builder, uri: []const u8) Error!void {
         try self.checkOpen();
+        _ = try self.declareTemplate(uri);
+    }
+
+    /// Adds a node whose entity is created by the template at `uri`, with its asset slots bound by
+    /// `slots`. The URI is recorded in `template_refs` when it is not declared yet. The node may also
+    /// carry components of other kinds. All input is validated before the node is added, so a failed
+    /// call adds nothing except a template declaration. Errors: `InvalidNodeId`, `DuplicateNodeId`,
+    /// `InvalidNodeRef`, `InvalidUri`, `InvalidTemplateSlot`, `BuilderFinished`, `OutOfMemory`.
+    pub fn templateEntity(self: *Builder, id: NodeId, parent: ?NodeRef, uri: []const u8, slots: []const SlotBinding) Error!NodeRef {
+        try self.checkOpen();
+        for (slots, 0..) |slot, k| {
+            if (slot.field.len == 0) return error.InvalidTemplateSlot;
+            for (slots[0..k]) |earlier| {
+                if (std.mem.eql(u8, earlier.field, slot.field)) return error.InvalidTemplateSlot;
+            }
+            AssetReference.init(slot.uri).validate() catch return error.InvalidUri;
+        }
+        const declared = try self.declareTemplate(uri);
+        const node = try self.entity(id, parent);
+        const alloc = self.arena.allocator();
+        const owned_slots = try alloc.alloc(SlotBinding, slots.len);
+        for (slots, owned_slots) |slot, *owned| {
+            owned.* = .{ .field = try alloc.dupe(u8, slot.field), .uri = try alloc.dupe(u8, slot.uri) };
+        }
+        self.nodes.items[node.index].template = .{ .uri = declared, .slots = owned_slots };
+        return node;
+    }
+
+    /// Returns the arena copy of `uri` after recording it in `template_refs` (once).
+    fn declareTemplate(self: *Builder, uri: []const u8) Error![]const u8 {
+        for (self.template_refs.items) |existing| {
+            if (std.mem.eql(u8, existing.uri, uri)) return existing.uri;
+        }
         const reference = try self.ownedReference(uri);
         try self.template_refs.append(self.arena.allocator(), reference);
+        return reference.uri;
     }
 
     /// Validates the structure and returns the canonical definition, which takes over the builder's
@@ -178,6 +214,7 @@ pub const Builder = struct {
                 .id = pending.id,
                 .parent = if (pending.parent) |parent_index| self.nodes.items[parent_index].id else null,
                 .components = pending.components.items,
+                .template = pending.template,
             };
         }
         definition.sortNodes(nodes);

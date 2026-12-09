@@ -1,6 +1,6 @@
 //! Scene composition (A06): one canonical intermediate representation for scenes, built from Zig
 //! code today and from ZSN text later. Every source produces a `Definition`, which is validated
-//! against a `Catalog`, fingerprinted, and lowered into a World with `instantiate`.
+//! against a `Catalog`, fingerprinted, and lowered into a World with `load` (or `instantiate`).
 //!
 //! ```zig
 //! var builder = try composition.Builder.init(allocator, "Enemy");
@@ -9,18 +9,26 @@
 //! try builder.component(root, Health{ .current = 100, .maximum = 100 });
 //! var definition = try builder.finish();
 //! defer definition.deinit();
-//! var instance = try composition.instantiate(allocator, &world, &relations, &catalog, &definition);
+//! var instance = try composition.load(allocator, .{
+//!     .world = &world,
+//!     .relations = &relations,
+//!     .catalog = &catalog,
+//!     .asset_scope = &scope, // needed only when a node instances a template
+//! }, &definition);
 //! defer instance.deinit();
 //! ```
 //!
 //! Ownership: `Builder.finish` and `variant` return a `Definition` that owns its memory; `deinit`
-//! releases it. `instantiate` returns a `SceneInstance` that owns only bookkeeping. Its entities
-//! stay in the World until `SceneInstance.despawn`. The World and the relation registry must
-//! outlive every instance. Lowering is single-threaded and must run on the World's owner thread.
+//! releases it. `load` returns a `SceneInstance` that owns a canonical copy of the definition and the
+//! entity of each node. `instance.deinit` releases that bookkeeping only; `instance.despawn` removes the
+//! entities. The World, the relation registry and the asset scope must outlive every instance.
 //!
-//! Not implemented yet: textual ZSN input (A06.4), loading and template instancing (A06.5), and
-//! live patch or reload. `Definition.template_refs` is recorded and fingerprinted, but lowering
-//! rejects it with `error.UnresolvedTemplate`.
+//! Live patching: `SceneInstance.apply` runs a batch of `Patch` operations against the instance and
+//! returns an `Undo` that reverts the batch. A batch is validated before the World changes. A failed
+//! batch changes nothing, and the revision increases only on success.
+//!
+//! Not implemented yet: textual ZSN input (A06.4), file watching and reload from disk, and automatic
+//! reinstantiation of templates whose source changed.
 
 const std = @import("std");
 const definition = @import("definition.zig");
@@ -34,7 +42,7 @@ const instance = @import("instance.zig");
 pub const Definition = definition.Definition;
 /// Stable authored id of a node, unique within one definition.
 pub const NodeId = definition.NodeId;
-/// One scene node with its hierarchy parent and reflected components.
+/// One scene node with its hierarchy parent, reflected components and optional template use.
 pub const Node = definition.Node;
 /// One reflected component value on a node.
 pub const Component = definition.Component;
@@ -42,6 +50,10 @@ pub const Component = definition.Component;
 pub const Relation = definition.Relation;
 /// Namespaced, versioned identity of a component or relation kind.
 pub const TypeRef = definition.TypeRef;
+/// Instancing of a template as the entity of one node, with its asset slots.
+pub const TemplateUse = definition.TemplateUse;
+/// One named asset slot of a template, bound to a URI. Same shape as the A05 binding table entry.
+pub const SlotBinding = definition.SlotBinding;
 /// Asset or template URI, checked with `assets.reference.AssetRef`.
 pub const AssetReference = definition.AssetReference;
 /// Borrowed structural view of a definition.
@@ -62,26 +74,38 @@ pub const NodeRef = builder_mod.NodeRef;
 /// Options for `Builder.relation`.
 pub const RelationOptions = builder_mod.RelationOptions;
 
-/// One granular change applied by `variant`.
+/// One granular change applied by `variant` or `SceneInstance.apply`.
 pub const Patch = patch_mod.Patch;
 /// Input of `variant`.
 pub const VariantOptions = patch_mod.VariantOptions;
+/// Patches that revert one applied batch. Owned by the caller; released with `deinit`.
+pub const Undo = patch_mod.Undo;
+/// Identifies one relation edge by kind and ordered endpoints, for `Patch.remove_relation`.
+pub const RelationKey = patch_mod.RelationKey;
 
-/// Set of component and relation kinds a scene may name.
+/// Set of component, relation and template kinds a scene may name.
 pub const Catalog = binding.Catalog;
 /// Binding of one native component type. Build it with `componentBinding`.
 pub const ComponentBinding = binding.ComponentBinding;
 /// Binding of one relationship kind. Build it with `relationBinding`.
 pub const RelationBinding = binding.RelationBinding;
+/// Binding of one A05 asset template that nodes may instance by URI. Build it with `templateBinding`.
+pub const TemplateBinding = binding.TemplateBinding;
 /// Builds the binding of a native component type `T`.
 pub const componentBinding = binding.componentBinding;
 /// Builds the binding of a relationship type `T` under an IR identity.
 pub const relationBinding = binding.relationBinding;
+/// Builds the binding of an `AssetTemplate(T)` value under a scene URI.
+pub const templateBinding = binding.templateBinding;
 
 /// Optional detail for a failed validation.
 pub const Diagnostic = validate.Diagnostic;
-/// Entities created by one `instantiate` call, addressable by authored id.
+/// A lowered composition: its live definition, the entity of each node and the revision.
 pub const SceneInstance = instance.SceneInstance;
+/// Everything a load or a patch takes from the caller: World, relation registry, catalog and asset scope.
+pub const LoadContext = instance.LoadContext;
+/// Options of `SceneInstance.apply`, such as the expected revision.
+pub const ApplyOptions = instance.ApplyOptions;
 
 /// Checks a definition's structure and its kinds, values and cardinalities against `catalog`.
 /// The definition is not modified. Errors: every error in `Error`.
@@ -107,6 +131,11 @@ pub fn canonicalize(allocator: std.mem.Allocator, base: *const Definition, catal
     return patch_mod.canonicalize(allocator, base, catalog);
 }
 
-/// Lowers a definition into `world`, spawning its nodes and connecting its relations. On any error
-/// the World's entity count is restored. The result owns bookkeeping only (see `SceneInstance`).
+/// Lowers a definition into the World described by `ctx`, spawning its nodes, instancing its templates and
+/// connecting its relations. On any error the World's entity count and every lease are restored. The result
+/// owns bookkeeping only (see `SceneInstance`).
+pub const load = instance.load;
+
+/// Lowers a definition into `world` without an asset scope. A definition with a template node fails with
+/// `error.UnresolvedTemplate`. Otherwise the same guarantees as `load`.
 pub const instantiate = instance.instantiate;

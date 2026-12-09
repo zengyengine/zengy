@@ -7,9 +7,9 @@
 //!   nodes by id only.
 //! - Component and relation kinds are identified by `TypeRef` (namespace, name, version). Component
 //!   values are `ReflectValue` trees; lowering converts them through a `binding.Catalog`.
-//! - Asset and template URIs are `AssetReference` values (`assets.reference.AssetRef`). Template
-//!   references are recorded and fingerprinted, but lowering rejects them until template resolution
-//!   exists (A06.5).
+//! - Asset and template URIs are `AssetReference` values (`assets.reference.AssetRef`). A node may
+//!   instance a template declared in `Definition.template_refs`; its entity is created by the template
+//!   and its asset slots are filled from the node's `TemplateUse.slots` (A06.5).
 //!
 //! This IR is deliberately separate from `scene.authoring.SceneDocument` (editor placements keyed by
 //! logical id), from `prefab.Prefab` (a runtime instance plan), and from world snapshots (persisted
@@ -20,6 +20,10 @@ const engine = @import("engine");
 const assets = @import("assets");
 
 const ReflectValue = engine.ReflectValue;
+
+/// One named asset slot of a template, bound to a URI. Same shape as the A05 binding table entry, so a
+/// node's slots pass to `AssetTemplate.instantiate` without conversion.
+pub const SlotBinding = assets.BindingTable.Entry;
 
 /// Longest accepted node id, in bytes.
 pub const max_node_id_len = 128;
@@ -67,6 +71,15 @@ pub const Component = struct {
     value: ReflectValue,
 };
 
+/// Instancing of a template as the entity of one node. `uri` must be declared in
+/// `Definition.template_refs`. The template creates the node's entity with its own component, so the
+/// node's `components` must not contain that component kind. `slots` bind the template's asset fields by
+/// field name; unbound required fields fail the whole instancing with `error.MissingAssetBinding`.
+pub const TemplateUse = struct {
+    uri: []const u8,
+    slots: []const SlotBinding = &.{},
+};
+
 /// One scene node. Its position in the hierarchy is `parent` by id, not a child index.
 pub const Node = struct {
     id: NodeId,
@@ -74,6 +87,8 @@ pub const Node = struct {
     parent: ?NodeId = null,
     /// Components in canonical order (by `TypeRef`) when the definition is canonical.
     components: []const Component = &.{},
+    /// Template that creates this node's entity, or null for a plain entity.
+    template: ?TemplateUse = null,
 };
 
 /// A directed edge `source -> target` of one relation kind between two nodes.
@@ -131,8 +146,21 @@ pub const Error = error{
     PropertyNotFound,
     /// A patch path is empty, or addresses a value that cannot be set or reset in that way.
     InvalidPatchPath,
-    /// The definition references a template, which lowering cannot resolve yet (A06.5).
+    /// A node instances a template, but the lowering context has no asset scope to own its leases
+    /// (`instantiate` never has one). Use `load` with `LoadContext.asset_scope`.
     UnresolvedTemplate,
+    /// A node instances a template URI that the lowering context's catalog does not contain.
+    UnknownTemplate,
+    /// A node instances a template URI that the definition does not declare in `template_refs`.
+    UndeclaredTemplateRef,
+    /// A template slot has an empty field name, a field bound twice, or a URI that fails validation.
+    InvalidTemplateSlot,
+    /// A patch removes a relation edge that does not exist.
+    RelationNotFound,
+    /// `ApplyOptions.expected_revision` names a revision the instance no longer has.
+    StaleRevision,
+    /// The instance was despawned and accepts no more patches.
+    InstanceDespawned,
     OutOfMemory,
 };
 
@@ -157,7 +185,7 @@ pub const Definition = struct {
     relations: []const Relation = &.{},
     /// Assets the scene needs, checked for URI syntax.
     asset_dependencies: []const AssetReference = &.{},
-    /// Templates (scenes or prefabs) instanced by the scene. Lowering rejects them until A06.5.
+    /// Templates instanced by nodes of the scene. Every `Node.template` URI must appear here.
     template_refs: []const AssetReference = &.{},
 
     /// Releases the arena and therefore every node, value and string of the definition.
@@ -235,8 +263,9 @@ fn assetLessThan(a: AssetReference, b: AssetReference) bool {
     return std.mem.lessThan(u8, a.uri, b.uri);
 }
 
-/// Format tag hashed first, so the digest changes if the canonical encoding changes.
-const format_tag = "zengy.scene.composition.v1";
+/// Format tag hashed first, so the digest changes if the canonical encoding changes. v2 added the
+/// per-node template use.
+const format_tag = "zengy.scene.composition.v2";
 
 fn fingerprintOf(allocator: std.mem.Allocator, s: Structure) Error!Fingerprint {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -258,6 +287,7 @@ fn fingerprintOf(allocator: std.mem.Allocator, s: Structure) Error!Fingerprint {
             putTypeRef(&hasher, component.type_ref);
             try putValue(&hasher, allocator, &component.value);
         }
+        try putOptionalTemplate(&hasher, allocator, node.template);
     }
 
     const relation_order = try sortedOrder(allocator, Relation, s.relations, relationLessThan);
@@ -393,6 +423,35 @@ fn putOptionalString(hasher: *std.crypto.hash.sha2.Sha256, text: ?[]const u8) vo
     } else {
         putTag(hasher, 0);
     }
+}
+
+/// Hashes a node's template use: absent, or the URI and its slots sorted by field name.
+fn putOptionalTemplate(hasher: *std.crypto.hash.sha2.Sha256, allocator: std.mem.Allocator, use: ?TemplateUse) Error!void {
+    const value = use orelse {
+        putTag(hasher, 0);
+        return;
+    };
+    putTag(hasher, 1);
+    putString(hasher, value.uri);
+    const order = try sortedOrder(allocator, SlotBinding, value.slots, slotLessThan);
+    defer allocator.free(order);
+    putCount(hasher, value.slots.len);
+    for (order) |slot_index| {
+        putString(hasher, value.slots[slot_index].field);
+        putString(hasher, value.slots[slot_index].uri);
+    }
+}
+
+fn slotLessThan(a: SlotBinding, b: SlotBinding) bool {
+    return std.mem.lessThan(u8, a.field, b.field);
+}
+
+/// Returns whether `refs` contains a reference whose URI equals `uri`.
+pub fn declaresTemplate(refs: []const AssetReference, uri: []const u8) bool {
+    for (refs) |reference| {
+        if (std.mem.eql(u8, reference.uri, uri)) return true;
+    }
+    return false;
 }
 
 fn putTypeRef(hasher: *std.crypto.hash.sha2.Sha256, type_ref: TypeRef) void {
