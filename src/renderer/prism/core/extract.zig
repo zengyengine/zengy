@@ -177,6 +177,9 @@ pub const ExtractRegistry = struct {
     records: std.ArrayList(Record) = .empty,
     /// Epoch of the published frame. Starts at 0 (nothing published) and increases by one per successful publication.
     published_epoch: u64 = 0,
+    /// Name of the extractor whose error aborted the last `extractFrame` under `fail_frame`, or null after a frame
+    /// that did not abort. Borrowed from the registry: valid until the registry changes or runs another frame.
+    last_failure: ?[]const u8 = null,
 
     /// One registered extractor with its front (published) and back (being written) lanes.
     pub const Record = struct {
@@ -280,12 +283,16 @@ pub const ExtractRegistry = struct {
     /// of stale lanes. Errors: the first extractor error under `fail_frame` (nothing is published), `OutOfMemory`
     /// from a `keep_previous` copy. The world is only read.
     pub fn extractFrame(self: *ExtractRegistry, world: *const World) anyerror!FrameReport {
+        self.last_failure = null;
         var stale: usize = 0;
         for (self.records.items) |*record| {
             record.back.ops.clear(record.back.ptr);
             var context = ExtractionContext{ .world = world, .lane = &record.back };
             record.run(record.ctx, &context) catch |err| switch (record.failure) {
-                .fail_frame => return err,
+                .fail_frame => {
+                    self.last_failure = record.name;
+                    return err;
+                },
                 .keep_previous => {
                     stale += 1;
                     try record.back.ops.copy(self.allocator, record.back.ptr, record.front.ptr);

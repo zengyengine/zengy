@@ -502,6 +502,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "prism", .mod = prism_mod },
     }, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/prism/tests/render_extract_schedule_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "prism", .mod = prism_mod },
+    }, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/material_layout.zig", target, optimize, false, &.{}, null);
 
     addModuleTest(b, rendering_tests_step, "src/renderer/helios/tests/helios_tests.zig", target, optimize, false, &.{

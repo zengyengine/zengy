@@ -18,6 +18,7 @@ pub const coordinates = @import("core/coordinates.zig");
 pub const extensions = @import("core/extensions.zig");
 pub const render_resources = @import("core/render_resources.zig");
 pub const extract = @import("core/extract.zig");
+pub const extract_schedule = @import("core/extract_schedule.zig");
 pub const render_graph = @import("core/render_graph.zig");
 pub const snapshot = @import("core/snapshot.zig");
 pub const editor_api = @import("core/editor_api.zig");
