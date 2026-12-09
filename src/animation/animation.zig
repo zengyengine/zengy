@@ -137,3 +137,13 @@ pub const compileGraph = graph_compiler.compileGraph;
 pub const GraphEvaluator = graph_evaluator.Evaluator;
 /// Runtime state of one compiled graph, holding clip asset leases.
 pub const GraphInstance = graph_instance.GraphInstance;
+/// Graph and `Animator` bridge: borrowed Animator pose source and caller-owned output pose (A08.3).
+pub const graph_animator = @import("graph/animator.zig");
+/// Returns an `Animator`'s pose as a borrowed graph input; valid until the next Animator advance.
+pub const animatorPoseSource = graph_animator.animatorPoseSource;
+/// Writes a graph pose result into one bone of a caller-owned `PoseBuffer`.
+pub const writeGraphBonePose = graph_animator.writeBonePose;
+/// Evaluates a `GraphInstance` for an Animator pose and writes the result into a caller-owned output pose.
+pub const evaluateGraphForAnimator = graph_animator.evaluateForAnimator;
+/// Creates a caller-owned output pose with the same bones as an Animator pose.
+pub const initGraphOutputPose = graph_animator.initOutputPose;

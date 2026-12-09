@@ -1,0 +1,542 @@
+//! Animation graph and Animator integration tests (A08.3).
+//!
+//! Covers an Animator pose read by a graph (`builtin.animator_pose`), a graph result written into a
+//! caller-owned copy of the Animator pose, bit-identical results across two runs, the explicit error
+//! paths (Animator without a clip, unusable Animator, non-pose graph output, missing clip, invalid
+//! output target or size, missing pose source), and allocation-free steady state after warm-up.
+
+const std = @import("std");
+const engine = @import("engine");
+const scene = @import("scene");
+const animation = @import("animation");
+const assets = @import("assets");
+
+const testing = std.testing;
+const builtins = animation.graph_builtins;
+const Clip = animation.AnimationClip;
+const BonePose = animation.BonePose;
+const LocalTransform3D = scene.incremental.LocalTransform3D;
+
+const owner: u64 = 9001;
+const dt: f32 = 0.25;
+const clip_uri = "project://anim/graph_driver.bin";
+const missing_uri = "project://anim/missing.bin";
+
+fn spineId() animation.TargetId {
+    return animation.targetIdFromName("Spine");
+}
+
+fn headId() animation.TargetId {
+    return animation.targetIdFromName("Head");
+}
+
+/// Animator clip: Spine moves from x = 0 to x = 2 and Head from y = 0 to y = 4 over one second.
+fn makeRigClip(allocator: std.mem.Allocator) !Clip {
+    var clip = try Clip.init(allocator, 1.0, "rig_idle");
+    errdefer clip.deinit();
+    try clip.addVec3Track(spineId(), .translation, &.{ 0.0, 1.0 }, &.{ .{ 0, 0, 0 }, .{ 2, 0, 0 } }, .linear);
+    try clip.addVec3Track(headId(), .translation, &.{ 0.0, 1.0 }, &.{ .{ 0, 0, 0 }, .{ 0, 4, 0 } }, .linear);
+    return clip;
+}
+
+/// Graph clip loaded through the A05 asset service: Spine moves from x = 0 to x = 8 over one second.
+fn decodeGraphClip(allocator: std.mem.Allocator, _: []const u8) anyerror!Clip {
+    var clip = try Clip.init(allocator, 1.0, "graph_clip");
+    errdefer clip.deinit();
+    try clip.addVec3Track(spineId(), .translation, &.{ 0.0, 1.0 }, &.{ .{ 0, 0, 0 }, .{ 8, 0, 0 } }, .linear);
+    return clip;
+}
+
+fn destroyGraphClip(_: std.mem.Allocator, clip: *Clip) void {
+    clip.deinit();
+}
+
+fn rawImport(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+    return .{
+        .kind = try allocator.dupe(u8, "test/raw"),
+        .bytes = try allocator.dupe(u8, raw),
+    };
+}
+
+fn evalScalarSink(_: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+    return null;
+}
+
+const scalar_sink_inputs = [_]animation.node_registry.PinDesc{
+    .{ .name = "in", .pin_type = .scalar },
+};
+
+/// One App with a rig entity (Animator) and two bones (Spine, Head). The Animator starts on a controller
+/// with one clip state; `empty_ctrl` is a controller without any state machine.
+const Harness = struct {
+    app: engine.App,
+    rig: engine.EntityHandle = undefined,
+    spine: engine.EntityHandle = undefined,
+    head: engine.EntityHandle = undefined,
+    clip_ctrl: u64 = 0,
+    empty_ctrl: u64 = 0,
+
+    /// Initializes in place. `self` must not move afterwards. Allocates through `allocator`.
+    fn init(self: *Harness, allocator: std.mem.Allocator) !void {
+        self.app = engine.App.init(allocator, .{});
+        errdefer self.app.deinit();
+        try self.app.registerModule(animation.module());
+        try self.app.initialize();
+
+        const svc = self.service();
+        const clip_id = try svc.registerClip(try makeRigClip(allocator));
+        const states = [_]animation.AnimationState{
+            .{ .id = 1, .name = "idle", .kind = .{ .clip = clip_id } },
+        };
+        const sms = [_]animation.AnimationStateMachine{
+            .{ .states = &states, .transitions = &.{}, .initial_state_id = 1 },
+        };
+        self.clip_ctrl = try svc.registerController(.{ .name = "rig_idle", .state_machines = &sms });
+        self.empty_ctrl = try svc.registerController(.{ .name = "rig_empty" });
+
+        self.rig = try self.app.world.spawn();
+        try self.app.world.set(self.rig, animation.Animator, .{ .controller_id = self.clip_ctrl });
+        self.spine = try self.spawnBone(spineId());
+        self.head = try self.spawnBone(headId());
+    }
+
+    fn deinit(self: *Harness) void {
+        self.app.deinit();
+    }
+
+    fn spawnBone(self: *Harness, target: animation.TargetId) !engine.EntityHandle {
+        const bone = try self.app.world.spawn();
+        try self.app.world.set(bone, LocalTransform3D, .{});
+        try self.app.world.set(bone, animation.AnimationTarget, .{ .id = target, .player = self.rig });
+        return bone;
+    }
+
+    fn service(self: *Harness) *animation.AnimationService {
+        return self.app.resources.get(animation.AnimationService).?;
+    }
+
+    fn animator(self: *Harness) *animation.Animator {
+        return self.app.world.get(self.rig, animation.Animator).?;
+    }
+
+    fn tick(self: *Harness) !void {
+        try self.app.tick(dt);
+    }
+
+    fn tickFrames(self: *Harness, frames: usize) !void {
+        for (0..frames) |_| try self.tick();
+    }
+
+    fn source(self: *Harness) !*const animation.PoseBuffer {
+        return animation.animatorPoseSource(self.service(), &self.app.world, self.rig);
+    }
+};
+
+fn builtinRegistry() !animation.NodeRegistry {
+    var registry = animation.NodeRegistry.init(testing.allocator);
+    errdefer registry.deinit();
+    try builtins.registerBuiltins(&registry);
+    return registry;
+}
+
+/// Builds `result = blend(animator_pose(target), constant_pose(constant), 0.5)`.
+fn buildBlendOverAnimator(b: *animation.GraphBuilder, target: animation.TargetId, constant: BonePose) !void {
+    try b.addNode("src", builtins.ANIMATOR_POSE_ID, &.{.{ .name = "target", .value = .{ .target = target } }});
+    try b.addNode("cst", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = constant } }});
+    try b.addNode("blend", builtins.BLEND_ID, &.{.{ .name = "default_weight", .value = .{ .scalar = 0.5 } }});
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("src", "out", "blend", "a");
+    try b.connect("cst", "out", "blend", "b");
+    try b.connect("blend", "out", "result", "in");
+    try b.setOutput("result");
+}
+
+/// Builds `result = animator_pose(target)`.
+fn buildSourceOnly(b: *animation.GraphBuilder, target: animation.TargetId) !void {
+    try b.addNode("src", builtins.ANIMATOR_POSE_ID, &.{.{ .name = "target", .value = .{ .target = target } }});
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("src", "out", "result", "in");
+    try b.setOutput("result");
+}
+
+fn expectSameBits(expected: BonePose, actual: BonePose) !void {
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual));
+}
+
+test "animator pose source node returns the Animator bone bit-for-bit" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tickFrames(3);
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildSourceOnly(&b, spineId());
+    var asset = b.finish();
+    defer asset.deinit();
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var instance = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, plan);
+    defer _ = instance.deinit();
+
+    const source = try h.source();
+    const value = try instance.evaluateWithPose(1.0 / 60.0, source);
+    const bone = source.findBoneByTargetId(spineId()).?;
+    try expectSameBits(source.getPose(bone), value.pose);
+    // The Animator has advanced, so the bone is no longer at its rest pose.
+    try testing.expect(value.pose.translation[0] > 0.0);
+}
+
+test "graph output drives the Animator pose and leaves the other bones alone" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tickFrames(2);
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    const constant: BonePose = .{ .translation = .{ 10, 0, 0 } };
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildBlendOverAnimator(&b, spineId(), constant);
+    var asset = b.finish();
+    defer asset.deinit();
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var instance = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, plan);
+    defer _ = instance.deinit();
+
+    const source = try h.source();
+    const spine_idx = source.findBoneByTargetId(spineId()).?;
+    const head_idx = source.findBoneByTargetId(headId()).?;
+    const before_spine = source.getPose(spine_idx);
+    const before_head = source.getPose(head_idx);
+
+    var out = try animation.initGraphOutputPose(testing.allocator, source);
+    defer out.deinit();
+    try animation.evaluateGraphForAnimator(&instance, source, spineId(), &out, dt);
+
+    // The overlaid bone is the blend of the Animator value and the constant, computed by the same function.
+    try expectSameBits(animation.blendPose(before_spine, constant, 0.5), out.getPose(spine_idx));
+    try testing.expect(out.written[spine_idx]);
+    // The other bone keeps the Animator value bit-for-bit.
+    try expectSameBits(before_head, out.getPose(head_idx));
+    // The Animator's own pose is not modified by the overlay.
+    try expectSameBits(before_spine, source.getPose(spine_idx));
+}
+
+test "graph clip sample overlays one bone of the Animator pose at graph time" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tickFrames(1);
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    try asset_svc.registerImporter(.{ .id = "test-raw", .extension = ".bin", .import_fn = rawImport });
+    _ = try asset_svc.loadTypedFromBytes(Clip, clip_uri, "clip-bytes", decodeGraphClip, destroyGraphClip);
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try b.addNode("clip", builtins.CLIP_SAMPLE_ID, &.{
+        .{ .name = "clip", .value = .{ .clip = assets.AssetRef(Clip).init(clip_uri) } },
+        .{ .name = "target", .value = .{ .target = spineId() } },
+    });
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("clip", "out", "result", "in");
+    try b.setOutput("result");
+    var asset = b.finish();
+    defer asset.deinit();
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var instance = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, plan);
+    defer _ = instance.deinit();
+
+    const source = try h.source();
+    var out = try animation.initGraphOutputPose(testing.allocator, source);
+    defer out.deinit();
+    // Two evaluations of 0.25 s give graph time 0.5 s, so the graph clip (0 to 8 over 1 s) is at x = 4.
+    try animation.evaluateGraphForAnimator(&instance, source, spineId(), &out, dt);
+    try animation.evaluateGraphForAnimator(&instance, source, spineId(), &out, dt);
+    try testing.expectApproxEqAbs(@as(f32, 4.0), out.getPose(source.findBoneByTargetId(spineId()).?).translation[0], 1e-4);
+}
+
+test "two runs of the same Animator and graph give bit-identical poses every frame" {
+    var a: Harness = undefined;
+    try a.init(testing.allocator);
+    defer a.deinit();
+    var b: Harness = undefined;
+    try b.init(testing.allocator);
+    defer b.deinit();
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    const constant: BonePose = .{ .translation = .{ 10, 0, 0 }, .rotation = .{ 0, 0.7071068, 0, 0.7071068 } };
+    var graph_a = animation.GraphBuilder.init(testing.allocator);
+    defer graph_a.deinit();
+    try buildBlendOverAnimator(&graph_a, spineId(), constant);
+    var asset_a = graph_a.finish();
+    defer asset_a.deinit();
+    var graph_b = animation.GraphBuilder.init(testing.allocator);
+    defer graph_b.deinit();
+    try buildBlendOverAnimator(&graph_b, spineId(), constant);
+    var asset_b = graph_b.finish();
+    defer asset_b.deinit();
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+
+    var instance_a = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, try animation.compileGraph(testing.allocator, &registry, &asset_a, null));
+    defer _ = instance_a.deinit();
+    var instance_b = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, try animation.compileGraph(testing.allocator, &registry, &asset_b, null));
+    defer _ = instance_b.deinit();
+
+    try a.tick();
+    try b.tick();
+    var out_a = try animation.initGraphOutputPose(testing.allocator, try a.source());
+    defer out_a.deinit();
+    var out_b = try animation.initGraphOutputPose(testing.allocator, try b.source());
+    defer out_b.deinit();
+
+    const spine_idx = out_a.findBoneByTargetId(spineId()).?;
+    var first_x: f32 = 0;
+    var last_x: f32 = 0;
+    for (0..8) |frame| {
+        if (frame > 0) {
+            try a.tick();
+            try b.tick();
+        }
+        try animation.evaluateGraphForAnimator(&instance_a, try a.source(), spineId(), &out_a, dt);
+        try animation.evaluateGraphForAnimator(&instance_b, try b.source(), spineId(), &out_b, dt);
+
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(out_a.poses), std.mem.sliceAsBytes(out_b.poses));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(out_a.rest_poses), std.mem.sliceAsBytes(out_b.rest_poses));
+        try testing.expectEqualSlices(bool, out_a.written, out_b.written);
+        if (frame == 0) first_x = out_a.getPose(spine_idx).translation[0];
+        last_x = out_a.getPose(spine_idx).translation[0];
+    }
+    // The compared poses really change over the run, so equality is not trivial.
+    try testing.expect(first_x != last_x);
+}
+
+test "an Animator without a clip reports AnimatorWithoutClip and stays usable" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tickFrames(1);
+
+    h.animator().controller_id = h.empty_ctrl;
+    try h.tick();
+    try testing.expectError(error.AnimatorWithoutClip, h.source());
+    try testing.expectEqual(@as(usize, 0), h.animator().layer_count);
+
+    // The Animator still advances and keeps a pose; it is only unusable as a graph source.
+    try h.tick();
+    try testing.expect(h.service().getAnimatorPose(h.rig) != null);
+
+    // Giving it a clip again makes it usable as a graph source.
+    h.animator().controller_id = h.clip_ctrl;
+    try h.tick();
+    _ = try h.source();
+}
+
+test "animator pose source reports each unusable Animator state explicitly" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+
+    // Before the first advance there is no pose yet.
+    try testing.expectError(error.AnimatorNotEvaluated, h.source());
+
+    // An entity without an Animator component.
+    const bare = try h.app.world.spawn();
+    try testing.expectError(error.NoAnimator, animation.animatorPoseSource(h.service(), &h.app.world, bare));
+
+    // A controller id that is not registered.
+    h.animator().controller_id = 0;
+    try h.tick();
+    try testing.expectError(error.AnimatorWithoutController, h.source());
+
+    // A disabled Animator is not updated, so its pose must not feed a graph.
+    h.animator().controller_id = h.clip_ctrl;
+    h.animator().enabled = false;
+    try h.tick();
+    try testing.expectError(error.AnimatorDisabled, h.source());
+
+    h.animator().enabled = true;
+    try h.tick();
+    _ = try h.source();
+}
+
+test "a graph output that is not a pose is rejected before evaluation and leaves the Animator usable" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tickFrames(1);
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    _ = try registry.register(.{
+        .id = "test.scalar_sink",
+        .inputs = &scalar_sink_inputs,
+        .evaluate = evalScalarSink,
+    });
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try b.addNode("value", builtins.CONSTANT_SCALAR_ID, &.{.{ .name = "value", .value = .{ .scalar = 0.5 } }});
+    try b.addNode("sink", "test.scalar_sink", &.{});
+    try b.connect("value", "out", "sink", "in");
+    try b.setOutput("sink");
+    var asset = b.finish();
+    defer asset.deinit();
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var instance = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, plan);
+    defer _ = instance.deinit();
+    try testing.expectEqual(animation.graph.PinType.scalar, instance.plan.output_type);
+
+    const source = try h.source();
+    var out = try animation.initGraphOutputPose(testing.allocator, source);
+    defer out.deinit();
+    try testing.expectError(error.OutputTypeMismatch, animation.evaluateGraphForAnimator(&instance, source, spineId(), &out, dt));
+    try testing.expectEqual(@as(f64, 0), instance.time_s);
+    try testing.expectError(error.OutputTypeMismatch, animation.writeGraphBonePose(&out, spineId(), .{ .scalar = 1 }));
+
+    try h.tick();
+    _ = try h.source();
+}
+
+test "a graph that references a missing clip fails with UnknownAsset and the Animator keeps running" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tickFrames(1);
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try b.addNode("clip", builtins.CLIP_SAMPLE_ID, &.{
+        .{ .name = "clip", .value = .{ .clip = assets.AssetRef(Clip).init(missing_uri) } },
+        .{ .name = "target", .value = .{ .target = spineId() } },
+    });
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("clip", "out", "result", "in");
+    try b.setOutput("result");
+    var asset = b.finish();
+    defer asset.deinit();
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    // On error the instance frees the plan itself, so `plan` must not be deinitialized here.
+    try testing.expectError(error.UnknownAsset, animation.GraphInstance.init(testing.allocator, &asset_svc, owner, plan));
+
+    try h.tick();
+    _ = try h.source();
+}
+
+test "invalid output target or output size is rejected before the graph is evaluated" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tickFrames(1);
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try b.addNode("cst", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = .{} } }});
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("cst", "out", "result", "in");
+    try b.setOutput("result");
+    var asset = b.finish();
+    defer asset.deinit();
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var instance = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, plan);
+    defer _ = instance.deinit();
+
+    const source = try h.source();
+    var out = try animation.initGraphOutputPose(testing.allocator, source);
+    defer out.deinit();
+    const missing = animation.targetIdFromName("Missing");
+    try testing.expectError(error.UnknownPoseTarget, animation.evaluateGraphForAnimator(&instance, source, missing, &out, dt));
+    try testing.expectError(error.UnknownPoseTarget, animation.writeGraphBonePose(&out, missing, .{ .pose = .{} }));
+
+    var small = try animation.PoseBuffer.init(testing.allocator, 1);
+    defer small.deinit();
+    try testing.expectError(error.PoseSizeMismatch, animation.evaluateGraphForAnimator(&instance, source, spineId(), &small, dt));
+    try testing.expectEqual(@as(f64, 0), instance.time_s);
+}
+
+test "animator pose node reports MissingPoseSource without a pose and UnknownPoseTarget for an absent bone" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tickFrames(1);
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+
+    var b_present = animation.GraphBuilder.init(testing.allocator);
+    defer b_present.deinit();
+    try buildSourceOnly(&b_present, spineId());
+    var asset_present = b_present.finish();
+    defer asset_present.deinit();
+    var present = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, try animation.compileGraph(testing.allocator, &registry, &asset_present, null));
+    defer _ = present.deinit();
+    try testing.expectError(error.MissingPoseSource, present.evaluate(dt));
+
+    var b_absent = animation.GraphBuilder.init(testing.allocator);
+    defer b_absent.deinit();
+    try buildSourceOnly(&b_absent, animation.targetIdFromName("Missing"));
+    var asset_absent = b_absent.finish();
+    defer asset_absent.deinit();
+    var absent = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, try animation.compileGraph(testing.allocator, &registry, &asset_absent, null));
+    defer _ = absent.deinit();
+    try testing.expectError(error.UnknownPoseTarget, absent.evaluateWithPose(dt, try h.source()));
+}
+
+test "steady state: graph evaluation and output copy do not allocate after warm-up" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const alloc = failing.allocator();
+
+    var h: Harness = undefined;
+    try h.init(alloc);
+    defer h.deinit();
+    try h.tickFrames(1);
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    const constant: BonePose = .{ .translation = .{ 10, 0, 0 } };
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildBlendOverAnimator(&b, spineId(), constant);
+    var asset = b.finish();
+    defer asset.deinit();
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var instance = try animation.GraphInstance.init(alloc, &asset_svc, owner, plan);
+    defer _ = instance.deinit();
+
+    var out = try animation.initGraphOutputPose(alloc, try h.source());
+    defer out.deinit();
+    // Warm-up: the first evaluation may size storage; everything after must reuse it.
+    try animation.evaluateGraphForAnimator(&instance, try h.source(), spineId(), &out, dt);
+    const allocations_after_warmup = failing.alloc_index;
+
+    for (0..500) |_| {
+        try h.tick();
+        try animation.evaluateGraphForAnimator(&instance, try h.source(), spineId(), &out, dt);
+    }
+    try testing.expectEqual(allocations_after_warmup, failing.alloc_index);
+}

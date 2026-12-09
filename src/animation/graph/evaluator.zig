@@ -8,6 +8,7 @@ const std = @import("std");
 const graph = @import("graph.zig");
 const node_registry = @import("node_registry.zig");
 const compiler = @import("compiler.zig");
+const pose_mod = @import("../pose.zig");
 
 /// Errors reported by `Evaluator.evaluate`, including every node callback error.
 pub const EvalError = node_registry.NodeError || error{
@@ -51,15 +52,29 @@ pub const Evaluator = struct {
         self.slots = fresh;
     }
 
-    /// Runs every step of `plan` once and returns the graph result. The value is valid until the next
-    /// call. `clips` holds one optional payload per plan step, in step order. Pass an empty slice when
-    /// no step has a clip parameter. `delta_s` and `time_s` reach each node through `NodeContext`.
-    /// Does not allocate and does not mutate `plan`.
-    /// Errors: `EvalError`. Evaluation stops at the first failing node.
+    /// Runs every step of `plan` once and returns the graph result. Equivalent to `evaluateWithPose`
+    /// with no Animator pose. The value is valid until the next call. `clips` holds one optional
+    /// payload per plan step, in step order. Pass an empty slice when no step has a clip parameter.
+    /// `delta_s` and `time_s` reach each node through `NodeContext`. Does not allocate and does not
+    /// mutate `plan`. Errors: `EvalError`. Evaluation stops at the first failing node.
     pub fn evaluate(
         self: *Evaluator,
         plan: *const compiler.CompiledPlan,
         clips: []const ?*const graph.AnimationClip,
+        delta_s: f32,
+        time_s: f64,
+    ) EvalError!graph.PinValue {
+        return self.evaluateWithPose(plan, clips, null, delta_s, time_s);
+    }
+
+    /// Like `evaluate`, and also makes `pose_source` available to nodes through `NodeContext.pose_source`.
+    /// `pose_source` is borrowed for this call only; the evaluator never stores it. Pass `null` when no
+    /// node reads an Animator pose. Errors: `EvalError`, including `MissingPoseSource` and `UnknownPoseTarget`.
+    pub fn evaluateWithPose(
+        self: *Evaluator,
+        plan: *const compiler.CompiledPlan,
+        clips: []const ?*const graph.AnimationClip,
+        pose_source: ?*const pose_mod.PoseBuffer,
         delta_s: f32,
         time_s: f64,
     ) EvalError!graph.PinValue {
@@ -78,6 +93,7 @@ pub const Evaluator = struct {
                 .clip = if (clips.len == 0) null else clips[k],
                 .delta_s = delta_s,
                 .time_s = time_s,
+                .pose_source = pose_source,
             };
             const produced = try step.evaluate(&ctx);
             if (step.output_slot != graph.NO_SLOT) {

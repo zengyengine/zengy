@@ -1,8 +1,8 @@
 //! Built-in node types used by the graph framework tests and as reference for custom nodes (A08.2).
 //!
-//! The set is deliberately small: constant sources, a clip sampler, a weighted pose blend and the
-//! graph output. Built-ins go through `NodeRegistry.register` like any other node type. Retargeting,
-//! IK, blend spaces and state machines are not part of this slice.
+//! The set is deliberately small: constant sources, a clip sampler, a weighted pose blend, an Animator
+//! pose source (A08.3) and the graph output. Built-ins go through `NodeRegistry.register` like any other
+//! node type. Retargeting, IK, blend spaces and state machines are not part of this slice.
 
 const std = @import("std");
 const graph = @import("graph.zig");
@@ -27,6 +27,10 @@ pub const CLIP_SAMPLE_ID = "builtin.clip_sample";
 pub const BLEND_ID = "builtin.blend";
 /// Type ID of the graph output sink (`in: pose`, no output pin).
 pub const OUTPUT_ID = "builtin.output";
+/// Type ID of the Animator pose source (`out: pose`, parameter `target`). Returns the bone `target` of the
+/// Animator pose passed to the evaluation (`GraphInstance.evaluateWithPose`). Fails with `MissingPoseSource`
+/// when no pose is passed and with `UnknownPoseTarget` when the pose has no such bone.
+pub const ANIMATOR_POSE_ID = "builtin.animator_pose";
 
 const constant_scalar_params = [_]ParamDesc{
     .{ .name = "value", .kind = .scalar, .default = .{ .scalar = 0 } },
@@ -48,6 +52,9 @@ const blend_params = [_]ParamDesc{
 };
 const output_inputs = [_]PinDesc{
     .{ .name = "in", .pin_type = .pose },
+};
+const animator_pose_params = [_]ParamDesc{
+    .{ .name = "target", .kind = .target },
 };
 
 const constant_scalar_desc: NodeDescriptor = .{
@@ -80,6 +87,12 @@ const output_desc: NodeDescriptor = .{
     .inputs = &output_inputs,
     .evaluate = evalOutput,
 };
+const animator_pose_desc: NodeDescriptor = .{
+    .id = ANIMATOR_POSE_ID,
+    .output = .{ .name = "out", .pin_type = .pose },
+    .params = &animator_pose_params,
+    .evaluate = evalAnimatorPose,
+};
 
 /// Registers every built-in node type in `registry`, in the order listed in this file.
 /// Errors: `node_registry.RegisterError`. Call once per registry; a second call fails with `DuplicateNodeType`.
@@ -89,6 +102,7 @@ pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.Reg
     _ = try registry.register(clip_sample_desc);
     _ = try registry.register(blend_desc);
     _ = try registry.register(output_desc);
+    _ = try registry.register(animator_pose_desc);
 }
 
 fn scalarParam(ctx: *const NodeContext, index: usize) NodeError!f32 {
@@ -155,4 +169,11 @@ fn evalBlend(ctx: *const NodeContext) NodeError!?PinValue {
 
 fn evalOutput(_: *const NodeContext) NodeError!?PinValue {
     return null;
+}
+
+fn evalAnimatorPose(ctx: *const NodeContext) NodeError!?PinValue {
+    const source = ctx.pose_source orelse return error.MissingPoseSource;
+    const target = try targetParam(ctx, 0);
+    const bone = source.findBoneByTargetId(target) orelse return error.UnknownPoseTarget;
+    return PinValue{ .pose = source.getPose(bone) };
 }

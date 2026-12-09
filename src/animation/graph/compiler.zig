@@ -81,6 +81,9 @@ pub const CompiledPlan = struct {
     slot_count: u32,
     /// Slot holding the graph result after every step has run.
     output_slot: u32,
+    /// Pin type of the graph result, taken from the output node's input pin. Consumers that need a
+    /// specific type (the Animator bridge needs `.pose`) check it before evaluating.
+    output_type: graph.PinType,
 
     /// Frees the plan. The plan holds no references into the asset or the registry.
     pub fn deinit(self: *CompiledPlan) void {
@@ -88,13 +91,14 @@ pub const CompiledPlan = struct {
         self.* = undefined;
     }
 
-    /// Hash over the plan's observable content: source revision, step order, slots and resolved
-    /// parameters. Equal plans give equal fingerprints. Does not allocate.
+    /// Hash over the plan's observable content: source revision, step order, slots, output type and
+    /// resolved parameters. Equal plans give equal fingerprints. Does not allocate.
     pub fn fingerprint(self: *const CompiledPlan) u64 {
         var h = std.hash.Wyhash.init(0x7a656e67795f6138);
         hashInt(&h, u64, self.source_revision);
         hashInt(&h, u32, self.slot_count);
         hashInt(&h, u32, self.output_slot);
+        hashInt(&h, u32, @backingInt(self.output_type));
         hashInt(&h, u64, self.steps.len);
         for (self.steps) |step| {
             hashInt(&h, u32, step.node_index);
@@ -284,6 +288,7 @@ pub fn compileGraph(
         .steps = steps,
         .slot_count = next_slot,
         .output_slot = slot_of[result_source],
+        .output_type = out_desc.inputs[0].pin_type,
     };
 }
 

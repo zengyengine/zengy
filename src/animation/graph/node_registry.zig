@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const graph = @import("graph.zig");
+const pose_mod = @import("../pose.zig");
 
 /// Errors a node evaluate callback may return.
 pub const NodeError = error{
@@ -16,6 +17,10 @@ pub const NodeError = error{
     ValueTypeMismatch,
     /// A parameter has a different kind from the one the descriptor declares.
     ParamKindMismatch,
+    /// The node reads an Animator pose, but the evaluation was started without one.
+    MissingPoseSource,
+    /// The Animator pose supplied to the evaluation has no bone for the node's target.
+    UnknownPoseTarget,
 };
 
 /// Read-only data for one node evaluation. The evaluator builds it on the stack for each call;
@@ -31,6 +36,9 @@ pub const NodeContext = struct {
     delta_s: f32,
     /// Graph time in seconds: the sum of all deltas evaluated so far, including this frame.
     time_s: f64,
+    /// Animator pose borrowed for this evaluation, or `null` when none was supplied. Owned by the
+    /// caller (the animation service); a node must read it and must not keep the pointer.
+    pose_source: ?*const pose_mod.PoseBuffer = null,
 };
 
 /// Evaluate callback. Returns the output value, or `null` for a node without an output pin.

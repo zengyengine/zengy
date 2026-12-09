@@ -1,14 +1,16 @@
-//! Runtime state for one compiled animation graph (A08.2 core slice).
+//! Runtime state for one compiled animation graph (A08.2 core slice, A08.3 Animator source).
 //!
 //! A `GraphInstance` owns a `CompiledPlan`, an `Evaluator`, and one `AssetLease` per clip parameter
-//! (A05). The leases keep referenced clips loaded for as long as the instance lives. Clock,
-//! transition and per-entity state (A08.3) are not part of this slice.
+//! (A05). The leases keep referenced clips loaded for as long as the instance lives. An Animator pose
+//! can be passed per evaluation (`evaluateWithPose`) and is borrowed, never stored. Per-entity state,
+//! transitions and clocks beyond graph time are not part of this slice.
 
 const std = @import("std");
 const assets = @import("assets");
 const graph = @import("graph.zig");
 const compiler = @import("compiler.zig");
 const evaluator = @import("evaluator.zig");
+const pose_mod = @import("../pose.zig");
 
 /// Errors reported by `GraphInstance.evaluate`.
 pub const InstanceError = error{
@@ -106,10 +108,22 @@ pub const GraphInstance = struct {
     }
 
     /// Advances graph time by `delta_s`, refreshes clip payloads from their leases, and evaluates the plan
-    /// once. Returns the graph result, valid until the next call. The plan and asset are not mutated, and
-    /// no heap allocation happens after `init`.
+    /// once. Equivalent to `evaluateWithPose` with no Animator pose. Returns the graph result, valid until
+    /// the next call. The plan and asset are not mutated, and no heap allocation happens after `init`.
     /// Errors: `InvalidDelta`, `ReleasedAsset` (a leased clip was force-unloaded), and evaluator errors.
     pub fn evaluate(self: *GraphInstance, delta_s: f32) InstanceError!graph.PinValue {
+        return self.evaluateWithPose(delta_s, null);
+    }
+
+    /// Like `evaluate`, and passes `pose_source` (an Animator pose, see `animation.graph_animator`) to the
+    /// nodes of this evaluation. `pose_source` is borrowed for this call only and is never stored, so the
+    /// caller keeps ownership and may free or reuse it afterwards. Pass `null` when no node reads a pose.
+    /// Errors: as `evaluate`, plus `MissingPoseSource` and `UnknownPoseTarget` from the evaluator.
+    pub fn evaluateWithPose(
+        self: *GraphInstance,
+        delta_s: f32,
+        pose_source: ?*const pose_mod.PoseBuffer,
+    ) InstanceError!graph.PinValue {
         if (!std.math.isFinite(delta_s) or delta_s < 0) return error.InvalidDelta;
         self.time_s += delta_s;
         for (self.clip_leases, self.clip_payloads) |lease, *payload| {
@@ -118,6 +132,6 @@ pub const GraphInstance = struct {
             else
                 null;
         }
-        return self.eval.evaluate(&self.plan, self.clip_payloads, delta_s, self.time_s);
+        return self.eval.evaluateWithPose(&self.plan, self.clip_payloads, pose_source, delta_s, self.time_s);
     }
 };
