@@ -315,9 +315,11 @@ pub fn replaceDirectRoot(allocator: std.mem.Allocator, before: Lock, name: []con
         candidate = package;
     };
     const root = candidate orelse return error.PackageNotInstalled;
-    if (old.repository) |repository| {
-        if (!root.community or !std.mem.eql(u8, repository, root.repository)) return error.PackageSourceMismatch;
-    } else return error.PackageSourceMismatch;
+    const expected_repo = old.repository orelse if (old.local_path == null)
+        try std.fmt.allocPrint(allocator, "https://github.com/zengyengine/{s}", .{old.name})
+    else
+        return error.PackageSourceMismatch;
+    if (!root.community or !std.mem.eql(u8, expected_repo, root.repository)) return error.PackageSourceMismatch;
     if (std.mem.eql(u8, root.version, old.version) and !std.mem.eql(u8, root.commit, old.commit)) return error.PackageVersionReused;
 
     const retained = try removeRoot(allocator, before, name);

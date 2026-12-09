@@ -109,7 +109,7 @@ def main():
         saved = lock(game)
         assert [p["name"] for p in saved] == ["remote", "root-git"]
         assert not saved[0]["direct"]
-        assert saved[0]["repository"] == "https://github.com/zengyengine/remote"
+        assert saved[0].get("repository") is None
         assert saved[0]["commit"] == "4d769a9e849ddbe50c9123d10c252076e42237a6"
         run([cli, "install"], game, env)
         assert lock(game) == saved
