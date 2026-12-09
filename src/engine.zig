@@ -22,6 +22,8 @@ pub const relationships = @import("core/relationships.zig");
 /// Type-derived scheduler access identifiers for components and resources.
 pub const access = @import("core/access.zig");
 pub const scheduler = @import("core/scheduler.zig");
+/// Typed system parameters (`Res`, `ResMut`, `Query`, `Commands`) for `App.addTypedSystem`.
+pub const system_params = @import("core/system_params.zig");
 pub const commands = @import("core/commands.zig");
 pub const events = @import("core/events.zig");
 pub const observers = @import("core/observers.zig");

@@ -16,6 +16,7 @@
 const std = @import("std");
 const world_mod = @import("world.zig");
 const scheduler_mod = @import("scheduler.zig");
+const system_params_mod = @import("system_params.zig");
 const commands_mod = @import("commands.zig");
 const events_mod = @import("events.zig");
 const observers_mod = @import("observers.zig");
@@ -626,6 +627,12 @@ pub const App = struct {
         var owned_desc = desc;
         if (owned_desc.owner_id == 0) owned_desc.owner_id = self.active_plugin_owner_id;
         try self.scheduler.addSystem(owned_desc);
+    }
+
+    /// Registers a typed system (see `core/system_params.zig`). Its `reads`/`writes` come from the
+    /// signature; `options` supplies only scheduling metadata. Owned like `addSystem`.
+    pub fn addTypedSystem(self: *App, options: system_params_mod.Options, comptime func: anytype) !void {
+        try self.addSystem(system_params_mod.descriptor(func, options));
     }
 
     /// Registers a typed observer owned by the active plugin lifecycle hook, if any.

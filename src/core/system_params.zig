@@ -1,0 +1,355 @@
+//! Typed system parameters (`core/system_params`).
+//!
+//! A typed system is an ordinary function whose parameters are system parameter types:
+//!
+//! ```zig
+//! fn integrate(step: sp.Res(Step), query: *sp.Query(.{ .read = .{Velocity}, .write = .{Position} })) !void {
+//!     while (query.next()) |row| { ... }
+//! }
+//! try app.addTypedSystem(.{ .name = "physics.integrate" }, integrate);
+//! ```
+//!
+//! Each parameter is fetched before the call and released after it returns, so a query borrow
+//! never outlives the system. Declared `reads`/`writes` are derived from the signature, which keeps
+//! the scheduler's conflict analysis in step with what the function touches.
+//!
+//! Accepted parameters:
+//! - `Res(T)` / `ResMut(T)`: required resource, shared or exclusive. A missing resource fails the
+//!   frame with `error.MissingSystemResource`.
+//! - `OptionalRes(T)`: resource that may be absent (`get()` returns null).
+//! - `Query(spec)` or `*Query(spec)`: component query. Take the pointer form to call `next()`.
+//! - `Commands`: deferred structural edits, applied at the stage barrier.
+//! - `*SystemContext`: raw escape hatch for delta time and diagnostics. It declares no access, so
+//!   the scheduler cannot reason about what it touches.
+//!
+//! Within one signature, a write that overlaps another parameter's read or write is a compile
+//! error (for example `ResMut(T)` next to `Res(T)`). Conflicts inside one `Query` spec are allowed.
+
+const std = @import("std");
+const world_mod = @import("world.zig");
+const commands_mod = @import("commands.zig");
+const scheduler_mod = @import("scheduler.zig");
+const access_mod = @import("access.zig");
+
+const SystemContext = scheduler_mod.SystemContext;
+
+/// Shared-data access declared by one parameter or by a whole system signature.
+pub const Access = struct {
+    reads: []const []const u8 = &.{},
+    writes: []const []const u8 = &.{},
+};
+
+/// Failure a parameter can report while it is fetched, before the system body runs.
+pub const ParamError = error{MissingSystemResource};
+
+/// Scheduling metadata for a typed system. Access keys come from the signature, not from here.
+pub const Options = struct {
+    name: []const u8,
+    stage: scheduler_mod.Stage = .update,
+    sets: []const []const u8 = &.{},
+    before_sets: []const []const u8 = &.{},
+    after_sets: []const []const u8 = &.{},
+    before: []const []const u8 = &.{},
+    after: []const []const u8 = &.{},
+    run_if: ?scheduler_mod.RunConditionFn = null,
+    exclusive: bool = false,
+    triggers_observers: bool = false,
+    thread_affinity: scheduler_mod.ThreadAffinity = .main,
+};
+
+/// Shared read of resource `T`. Fetching fails with `MissingSystemResource` when `T` is absent.
+pub fn Res(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        pub const system_access: Access = .{ .reads = access_mod.resources(.{T}) };
+
+        ptr: *const T,
+
+        pub fn fetch(ctx: *SystemContext) ParamError!Self {
+            const ptr = ctx.resources.getConst(T) orelse return error.MissingSystemResource;
+            return .{ .ptr = ptr };
+        }
+
+        /// Returns the resource for reading.
+        pub fn get(self: Self) *const T {
+            return self.ptr;
+        }
+    };
+}
+
+/// Exclusive write access to resource `T`. Fetching fails with `MissingSystemResource` when absent.
+pub fn ResMut(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        pub const system_access: Access = .{ .writes = access_mod.resources(.{T}) };
+
+        ptr: *T,
+
+        pub fn fetch(ctx: *SystemContext) ParamError!Self {
+            const ptr = ctx.resources.get(T) orelse return error.MissingSystemResource;
+            return .{ .ptr = ptr };
+        }
+
+        /// Returns the resource for writing.
+        pub fn get(self: Self) *T {
+            return self.ptr;
+        }
+    };
+}
+
+/// Read access to resource `T` that is allowed to be absent.
+pub fn OptionalRes(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        pub const system_access: Access = .{ .reads = access_mod.resources(.{T}) };
+
+        ptr: ?*const T,
+
+        pub fn fetch(ctx: *SystemContext) ParamError!Self {
+            return .{ .ptr = ctx.resources.getConst(T) };
+        }
+
+        /// Returns the resource for reading, or null when it is not registered.
+        pub fn get(self: Self) ?*const T {
+            return self.ptr;
+        }
+    };
+}
+
+/// Component query over `spec` (same keys as `World.Query`). Every term declares access: `write`
+/// is exclusive, while `read`, `optional`, `added`, `changed`, `without` and `any_of` are shared.
+pub fn Query(comptime spec: anytype) type {
+    const Inner = world_mod.Query(spec);
+    const Spec = @TypeOf(spec);
+    const write_types = if (@hasField(Spec, "write")) spec.write else .{};
+    const read_terms = (if (@hasField(Spec, "read")) spec.read else .{}) ++
+        (if (@hasField(Spec, "optional")) spec.optional else .{}) ++
+        (if (@hasField(Spec, "added")) spec.added else .{}) ++
+        (if (@hasField(Spec, "changed")) spec.changed else .{}) ++
+        (if (@hasField(Spec, "without")) spec.without else .{}) ++
+        (if (@hasField(Spec, "any_of")) spec.any_of else .{});
+
+    return struct {
+        const Self = @This();
+        pub const system_access: Access = .{
+            .reads = access_mod.components(read_terms),
+            .writes = access_mod.components(write_types),
+        };
+
+        inner: Inner,
+
+        pub fn fetch(ctx: *SystemContext) !Self {
+            return .{ .inner = try ctx.query(spec) };
+        }
+
+        /// Ends the query borrow. Called by the adapter after the system returns.
+        pub fn release(self: *Self) void {
+            self.inner.deinit();
+        }
+
+        /// Advances to the next matching row.
+        pub fn next(self: *Self) ?Inner.Row {
+            return self.inner.next();
+        }
+
+        /// Returns the only matching row, or an error when zero or several rows match.
+        pub fn single(self: *Self) Inner.SingleError!Inner.Row {
+            return self.inner.single();
+        }
+    };
+}
+
+/// Deferred structural edits. Changes are applied when the stage's command barrier runs.
+pub const Commands = struct {
+    pub const system_access: Access = .{};
+
+    buffer: *commands_mod.CommandBuffer,
+
+    pub fn fetch(ctx: *SystemContext) ParamError!Commands {
+        return .{ .buffer = ctx.commands };
+    }
+
+    /// Queues a spawn and returns a pending handle valid for later commands in the same buffer.
+    pub fn spawn(self: Commands) !world_mod.EntityHandle {
+        return self.buffer.spawn();
+    }
+
+    /// Queues despawning `entity`.
+    pub fn despawn(self: Commands, entity: world_mod.EntityHandle) !void {
+        return self.buffer.despawn(entity);
+    }
+
+    /// Queues setting component `T` on `entity`.
+    pub fn set(self: Commands, entity: world_mod.EntityHandle, comptime T: type, value: T) !void {
+        return self.buffer.set(entity, T, value);
+    }
+
+    /// Queues removing component `T` from `entity`.
+    pub fn remove(self: Commands, entity: world_mod.EntityHandle, comptime T: type) !void {
+        return self.buffer.remove(entity, T);
+    }
+};
+
+fn isWrapper(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct" => @hasDecl(T, "system_access") and @hasDecl(T, "fetch"),
+        else => false,
+    };
+}
+
+fn isWrapperPointer(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |ptr| isWrapper(ptr.child),
+        else => false,
+    };
+}
+
+/// Type the adapter stores for parameter `P`: the wrapper itself, or the wrapper behind `*P`.
+fn Held(comptime P: type) type {
+    if (isWrapper(P)) return P;
+    if (isWrapperPointer(P)) return @typeInfo(P).pointer.child;
+    if (P == *SystemContext) return P;
+    @compileError("typed system parameter " ++ @typeName(P) ++
+        " is not a system parameter; use Res, ResMut, OptionalRes, Query, Commands or *SystemContext");
+}
+
+fn accessOfParam(comptime P: type) Access {
+    if (P == *SystemContext) {
+        return .{};
+    } else {
+        return Held(P).system_access;
+    }
+}
+
+fn contains(comptime list: []const []const u8, comptime key: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, item, key)) return true;
+    }
+    return false;
+}
+
+/// Combined access of `params`. Compile error when a parameter writes a key that an earlier
+/// parameter reads or writes, or reads a key that an earlier parameter writes.
+pub fn accessOf(comptime params: []const type) Access {
+    comptime {
+        var reads: []const []const u8 = &.{};
+        var writes: []const []const u8 = &.{};
+        for (params) |P| {
+            const access = accessOfParam(P);
+            for (access.writes) |key| {
+                if (contains(reads, key) or contains(writes, key)) {
+                    @compileError("typed system: conflicting access to " ++ key);
+                }
+            }
+            for (access.reads) |key| {
+                if (contains(writes, key)) {
+                    @compileError("typed system: conflicting access to " ++ key);
+                }
+            }
+            reads = reads ++ access.reads;
+            writes = writes ++ access.writes;
+        }
+        return .{ .reads = reads, .writes = writes };
+    }
+}
+
+fn paramTypes(comptime func: anytype) []const type {
+    const info = @typeInfo(@TypeOf(func)).@"fn";
+    var out: []const type = &.{};
+    for (info.param_types) |maybe| {
+        out = out ++ &[_]type{maybe.?};
+    }
+    return out;
+}
+
+fn heldTypes(comptime func: anytype) []const type {
+    const info = @typeInfo(@TypeOf(func)).@"fn";
+    var out: []const type = &.{};
+    for (info.param_types) |maybe| {
+        out = out ++ &[_]type{Held(maybe.?)};
+    }
+    return out;
+}
+
+fn releaseHeld(comptime H: type, slot: *H) void {
+    switch (@typeInfo(H)) {
+        .@"struct" => if (@hasDecl(H, "release")) H.release(slot),
+        else => {},
+    }
+}
+
+fn Adapter(comptime func: anytype) type {
+    const Fn = @TypeOf(func);
+    const info = @typeInfo(Fn).@"fn";
+    const Ret = info.return_type.?;
+    if (@typeInfo(Ret) != .error_union and Ret != void) {
+        @compileError("typed system must return void or an error union, found " ++ @typeName(Ret));
+    }
+    const count = info.param_types.len;
+    const Stored = @Tuple(heldTypes(func));
+
+    return struct {
+        fn run(ctx: *SystemContext) anyerror!void {
+            var stored: Stored = undefined;
+            var acquired: [count]bool = @splat(false);
+            defer {
+                inline for (0..count) |i| {
+                    if (acquired[i]) releaseHeld(Held(info.param_types[i].?), &stored[i]);
+                }
+            }
+
+            inline for (0..count) |i| {
+                const P = info.param_types[i].?;
+                if (comptime P == *SystemContext) {
+                    stored[i] = ctx;
+                } else {
+                    stored[i] = try Held(P).fetch(ctx);
+                }
+                acquired[i] = true;
+            }
+
+            var call_args: std.meta.ArgsTuple(Fn) = undefined;
+            inline for (0..count) |i| {
+                const P = info.param_types[i].?;
+                if (comptime isWrapperPointer(P)) {
+                    call_args[i] = &stored[i];
+                } else {
+                    call_args[i] = stored[i];
+                }
+            }
+
+            if (@typeInfo(Ret) == .error_union) {
+                try @call(.auto, func, call_args);
+            } else {
+                @call(.auto, func, call_args);
+            }
+        }
+    };
+}
+
+/// Adapts a typed system function to the scheduler's `SystemFn` shape.
+pub fn runner(comptime func: anytype) scheduler_mod.SystemFn {
+    return &Adapter(func).run;
+}
+
+/// Builds a complete `SystemDescriptor` for `func`: callback, declared access derived from its
+/// parameters, and the scheduling fields from `options`.
+pub fn descriptor(comptime func: anytype, options: Options) scheduler_mod.SystemDescriptor {
+    const access = comptime accessOf(paramTypes(func));
+    return .{
+        .name = options.name,
+        .sets = options.sets,
+        .before_sets = options.before_sets,
+        .after_sets = options.after_sets,
+        .before = options.before,
+        .after = options.after,
+        .stage = options.stage,
+        .run = runner(func),
+        .run_if = options.run_if,
+        .reads = access.reads,
+        .writes = access.writes,
+        .exclusive = options.exclusive,
+        .triggers_observers = options.triggers_observers,
+        .thread_affinity = options.thread_affinity,
+    };
+}
