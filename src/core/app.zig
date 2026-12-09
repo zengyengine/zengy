@@ -585,6 +585,41 @@ pub const App = struct {
         return self.world.registerComponent(T);
     }
 
+    /// Saves the resource `T` with the versioned reflection codec. Only types that declare `reflection`
+    /// can be saved: other resources fail to compile, because they may hold memory or handles that
+    /// must not be persisted. The caller owns the returned bytes.
+    pub fn encodeResource(self: *App, allocator: std.mem.Allocator, comptime T: type, limits: reflection_mod.codec.Limits) ![]u8 {
+        comptime requireReflectedResource(T);
+        const value = self.resources.getConst(T) orelse return error.ResourceNotFound;
+        return reflection_mod.codec.encodeTyped(T, allocator, value.*, limits);
+    }
+
+    /// Replaces the resource `T` with the value stored in `bytes`, upgrading older versions with
+    /// `migrations`. The value is decoded and validated before it replaces the current one, so a
+    /// failed restore keeps the resource that was there before.
+    pub fn restoreResource(
+        self: *App,
+        allocator: std.mem.Allocator,
+        comptime T: type,
+        bytes: []const u8,
+        limits: reflection_mod.codec.Limits,
+        migrations: []const reflection_mod.codec.Migration,
+    ) !void {
+        comptime requireReflectedResource(T);
+        const value = try reflection_mod.codec.decodeMigrated(T, allocator, bytes, limits, migrations);
+        try self.resources.insert(T, value);
+    }
+
+    fn requireReflectedResource(comptime T: type) void {
+        const declared = switch (@typeInfo(T)) {
+            .@"struct", .@"enum", .@"union", .@"opaque" => @hasDecl(T, "reflection"),
+            else => false,
+        };
+        if (!declared) {
+            @compileError("resource " ++ @typeName(T) ++ " is not reflected; declare pub const reflection to save it");
+        }
+    }
+
     /// Registers a system descriptor in the `Scheduler`.
     pub fn addSystem(self: *App, desc: scheduler_mod.SystemDescriptor) !void {
         try self.validateSystemConfigurationPhase();

@@ -584,3 +584,51 @@ test "diffValues, resetToDefault and equal compare canonical values" {
     try std.testing.expectError(error.ReadOnlyField, patch.resetToDefault(Inventory, allocator, changed, &.{"weight"}));
     try std.testing.expectError(error.PropertyNotFound, patch.resetToDefault(Inventory, allocator, changed, &.{"items.9.amount"}));
 }
+
+const Settings = struct {
+    pub const reflection = .{
+        .namespace = "game",
+        .name = "Settings",
+        .version = 1,
+        .fields = .{ .volume = .{ .min = 0, .max = 10 } },
+    };
+    volume: u8 = 5,
+    fullscreen: bool = false,
+};
+
+test "reflected resources round-trip and keep the current value when a restore fails" {
+    const allocator = std.testing.allocator;
+    var app = engine.App.init(allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
+    defer app.deinit();
+
+    try app.resources.insert(Settings, .{ .volume = 7, .fullscreen = true });
+    const bytes = try app.encodeResource(allocator, Settings, .{});
+    defer allocator.free(bytes);
+
+    try app.resources.insert(Settings, .{});
+    try app.restoreResource(allocator, Settings, bytes, .{}, &.{});
+    const restored = app.resources.getConst(Settings).?;
+    try std.testing.expectEqual(@as(u8, 7), restored.volume);
+    try std.testing.expect(restored.fullscreen);
+
+    // A corrupted envelope fails before the resource is touched.
+    const corrupt = try allocator.dupe(u8, bytes);
+    defer allocator.free(corrupt);
+    corrupt[corrupt.len - 1] ^= 0xff;
+    try std.testing.expectError(error.ChecksumMismatch, app.restoreResource(allocator, Settings, corrupt, .{}, &.{}));
+    try std.testing.expectEqual(@as(u8, 7), app.resources.getConst(Settings).?.volume);
+
+    // A value outside its declared bounds is validated before it replaces the resource.
+    try app.resources.insert(Settings, .{ .volume = 200 });
+    const out_of_range = try app.encodeResource(allocator, Settings, .{});
+    defer allocator.free(out_of_range);
+    try app.resources.insert(Settings, .{ .volume = 3 });
+    try std.testing.expectError(error.OutOfRange, app.restoreResource(allocator, Settings, out_of_range, .{}, &.{}));
+    try std.testing.expectEqual(@as(u8, 3), app.resources.getConst(Settings).?.volume);
+}
+
+test "encodeResource reports a resource that was never inserted" {
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
+    defer app.deinit();
+    try std.testing.expectError(error.ResourceNotFound, app.encodeResource(std.testing.allocator, Settings, .{}));
+}
