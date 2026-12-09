@@ -1,6 +1,7 @@
 //! ZSN textual scene tests (A06.4): equivalence with the Zig builder by fingerprint, malformed input
 //! with line and column diagnostics, limits, allocation failures at every allocation, and robustness
-//! against truncated and mutated documents.
+//! against truncated and mutated documents. The canonical writer is covered too: round trips through
+//! the parser, canonical bytes, rejected definitions, writer limits and allocation failures.
 
 const std = @import("std");
 const testing = std.testing;
@@ -9,6 +10,7 @@ const scene = @import("scene");
 
 const composition = scene.composition;
 const zsn = composition.zsn;
+const zsn_writer = composition.zsn_writer;
 const Builder = composition.Builder;
 const Definition = composition.Definition;
 const TypeRef = composition.TypeRef;
@@ -87,6 +89,71 @@ const MeshRenderer = struct {
     mesh: AssetField = .{},
 };
 
+/// Text reflected as a plain string through a fixed buffer, so the writer receives arbitrary bytes.
+const TextField = struct {
+    bytes: [128]u8 = @splat(0),
+    len: u8 = 0,
+
+    fn fromText(text: []const u8) TextField {
+        std.debug.assert(text.len <= 128);
+        var field: TextField = .{ .len = @intCast(text.len) };
+        @memcpy(field.bytes[0..text.len], text);
+        return field;
+    }
+
+    pub const reflection_adapter = struct {
+        pub fn encode(allocator: std.mem.Allocator, value: TextField) std.mem.Allocator.Error!engine.ReflectValue {
+            return .{ .string = try allocator.dupe(u8, value.bytes[0..value.len]) };
+        }
+
+        pub fn decode(value: *const engine.ReflectValue) error{ TypeMismatch, AdapterRejected }!TextField {
+            const text = switch (value.*) {
+                .string => |s| s,
+                else => return error.TypeMismatch,
+            };
+            if (text.len > 128) return error.AdapterRejected;
+            return TextField.fromText(text);
+        }
+    };
+};
+
+const Note = struct {
+    pub const reflection = .{ .namespace = "test", .name = "Note", .version = 1 };
+    text: TextField = .{},
+};
+
+/// Nested object inside a component value.
+const Inner = struct { x: f32 = 0 };
+
+/// Numeric edge cases. The declaration order differs from the name order, so the writer must sort fields.
+const Numbers = struct {
+    pub const reflection = .{ .namespace = "test", .name = "Numbers", .version = 1 };
+    zeta: u64 = 0,
+    alpha: f64 = 0,
+    offset: i64 = 0,
+    beta: f32 = 0,
+    flag: bool = false,
+    triple: [3]u32 = .{ 0, 0, 0 },
+    maybe: ?Inner = null,
+};
+
+/// Union whose first variant is named like the optional keyword `some`. The writer must refuse it.
+const Awkward = union(enum) {
+    some: u32,
+    idle: void,
+};
+
+const Pick = struct {
+    pub const reflection = .{ .namespace = "test", .name = "Pick", .version = 1 };
+    choice: Awkward = .idle,
+};
+
+/// Kind whose namespace is a ZSN keyword. Only `keyword_catalog` below contains it.
+const Keyword = struct {
+    pub const reflection = .{ .namespace = "entity", .name = "Keyword", .version = 1 };
+    flag: bool = false,
+};
+
 /// Reflected but deliberately absent from the catalog.
 const Orphan = struct {
     pub const reflection = .{ .namespace = "test", .name = "Orphan", .version = 1 };
@@ -104,6 +171,9 @@ const Parked = struct {
 
 const owned_by_ref: TypeRef = .{ .namespace = "test", .name = "OwnedBy" };
 const parked_ref: TypeRef = .{ .namespace = "test", .name = "Parked" };
+const health_ref: TypeRef = .{ .namespace = "test", .name = "Health" };
+const weapon_ref: TypeRef = .{ .namespace = "test", .name = "Weapon" };
+const label_ref: TypeRef = .{ .namespace = "test", .name = "Label" };
 
 const component_bindings = [_]composition.ComponentBinding{
     composition.componentBinding(Health),
@@ -111,6 +181,9 @@ const component_bindings = [_]composition.ComponentBinding{
     composition.componentBinding(Label),
     composition.componentBinding(Style),
     composition.componentBinding(MeshRenderer),
+    composition.componentBinding(Note),
+    composition.componentBinding(Numbers),
+    composition.componentBinding(Pick),
 };
 const relation_bindings = [_]composition.RelationBinding{
     composition.relationBinding(OwnedBy, owned_by_ref),
@@ -565,4 +638,620 @@ test "mutated documents parse or fail without panicking or leaking" {
             owned.deinit();
         } else |_| {}
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Canonical writer (A06.4)
+// ---------------------------------------------------------------------------------------------
+
+const keyword_bindings = [_]composition.ComponentBinding{composition.componentBinding(Keyword)};
+const keyword_relations = [_]composition.RelationBinding{
+    composition.relationBinding(OwnedBy, .{ .namespace = "required", .name = "Edge" }),
+};
+const keyword_catalog: composition.Catalog = .{ .components = &keyword_bindings, .relations = &keyword_relations };
+
+/// Writes `def` with the test catalog. The caller frees the text.
+fn writeText(def: *const Definition) ![]u8 {
+    return zsn_writer.writeAlloc(testing.allocator, &catalog, def, .{});
+}
+
+/// For a canonical definition (from the builder, `parse` or `canonicalize`). Writes `def`, parses the text
+/// with the test catalog and requires the same fingerprint. Writing the parsed definition again must give
+/// the same bytes, so the output is stable.
+fn expectRoundTrip(def: *const Definition) !void {
+    const text = try writeText(def);
+    defer testing.allocator.free(text);
+    var parsed = try zsn.parse(testing.allocator, text, &catalog, .{}, null);
+    defer parsed.deinit();
+    try expectSameFingerprint(def, &parsed);
+    const again = try writeText(&parsed);
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings(text, again);
+}
+
+/// For a definition that is not canonical, such as a variant whose reset leaves a default absent or whose
+/// patch stores a bare `null` for an optional. The writer prints the canonical form: the text must equal the
+/// text of the canonical definition, and it must parse to the canonical fingerprint.
+fn expectCanonicalRoundTrip(def: *const Definition) !void {
+    var canonical = try composition.canonicalize(testing.allocator, def, &catalog);
+    defer canonical.deinit();
+    const text = try writeText(def);
+    defer testing.allocator.free(text);
+    const canonical_text = try writeText(&canonical);
+    defer testing.allocator.free(canonical_text);
+    try testing.expectEqualStrings(canonical_text, text);
+    var parsed = try zsn.parse(testing.allocator, text, &catalog, .{}, null);
+    defer parsed.deinit();
+    try expectSameFingerprint(&canonical, &parsed);
+}
+
+fn expectContains(text: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, text, needle) == null) {
+        std.debug.print("expected to find:\n{s}\nin:\n{s}\n", .{ needle, text });
+        return error.TestExpectedContains;
+    }
+}
+
+/// Enemy scene: a root with Health, a child weapon with damage 15, and a required edge from the weapon to the root.
+fn buildEnemyScene(allocator: std.mem.Allocator, health: f32) !Definition {
+    var builder = try Builder.init(allocator, "Enemy");
+    defer builder.deinit();
+    const root = try builder.entity("enemy", null);
+    try builder.component(root, Health{ .current = health, .maximum = health });
+    const weapon = try builder.entity("weapon", root);
+    try builder.component(weapon, Weapon{ .damage = 15 });
+    try builder.relation(weapon, owned_by_ref, root, .{ .required = true });
+    return builder.finish();
+}
+
+/// Two roots with an edge from `alpha` to `beta`, inserted in either order. Both orders must give the same text.
+fn buildPairScene(allocator: std.mem.Allocator, reversed: bool) !Definition {
+    var builder = try Builder.init(allocator, "Pair");
+    defer builder.deinit();
+    if (reversed) {
+        const beta = try builder.entity("beta", null);
+        try builder.component(beta, Weapon{ .damage = 2 });
+        const alpha = try builder.entity("alpha", null);
+        try builder.component(alpha, Weapon{ .damage = 1 });
+        try builder.relation(alpha, owned_by_ref, beta, .{});
+    } else {
+        const alpha = try builder.entity("alpha", null);
+        try builder.component(alpha, Weapon{ .damage = 1 });
+        const beta = try builder.entity("beta", null);
+        try builder.component(beta, Weapon{ .damage = 2 });
+        try builder.relation(alpha, owned_by_ref, beta, .{});
+    }
+    return builder.finish();
+}
+
+fn buildLabelScene(allocator: std.mem.Allocator, label: Label) !Definition {
+    var builder = try Builder.init(allocator, "Labelled");
+    defer builder.deinit();
+    const root = try builder.entity("label", null);
+    try builder.component(root, label);
+    return builder.finish();
+}
+
+test "ZSN writer prints the enemy scene in canonical order with every field written" {
+    var definition = try buildEnemyScene(testing.allocator, 100);
+    defer definition.deinit();
+    const text = try writeText(&definition);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\zsn 1;
+        \\scene Enemy {
+        \\    entity enemy {
+        \\        test.Health@1 { current: 100.0, maximum: 100.0 }
+        \\        entity weapon {
+        \\            test.Weapon@1 { damage: 15 }
+        \\            relation required test.OwnedBy@1 -> @entity(enemy);
+        \\        }
+        \\    }
+        \\}
+        \\
+    , text);
+    const again = try writeText(&definition);
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings(text, again);
+}
+
+test "ZSN writer round-trips the builder scenes of the composition tests by fingerprint" {
+    var enemy = try buildEnemyScene(testing.allocator, 100);
+    defer enemy.deinit();
+    try expectRoundTrip(&enemy);
+
+    var forward = try buildPairScene(testing.allocator, false);
+    defer forward.deinit();
+    var reversed = try buildPairScene(testing.allocator, true);
+    defer reversed.deinit();
+    try expectRoundTrip(&forward);
+    try expectRoundTrip(&reversed);
+    const forward_text = try writeText(&forward);
+    defer testing.allocator.free(forward_text);
+    const reversed_text = try writeText(&reversed);
+    defer testing.allocator.free(reversed_text);
+    try testing.expectEqualStrings(forward_text, reversed_text);
+
+    var labelled = try buildLabelScene(testing.allocator, Label{});
+    defer labelled.deinit();
+    try expectRoundTrip(&labelled);
+
+    var empty_builder = try Builder.init(testing.allocator, "Empty");
+    defer empty_builder.deinit();
+    var empty = try empty_builder.finish();
+    defer empty.deinit();
+    try expectRoundTrip(&empty);
+    const empty_text = try writeText(&empty);
+    defer testing.allocator.free(empty_text);
+    try testing.expectEqualStrings("zsn 1;\nscene Empty {}\n", empty_text);
+}
+
+test "ZSN writer round-trips the optional, enum, union and quoted-id scenes of the parser tests" {
+    for ([_]Label{ .{}, .{ .tint = null, .layer = 0 }, .{ .tint = 9 } }) |label| {
+        var definition = try buildLabelScene(testing.allocator, label);
+        defer definition.deinit();
+        try expectRoundTrip(&definition);
+    }
+
+    var styled_builder = try Builder.init(testing.allocator, "Styled");
+    defer styled_builder.deinit();
+    const brush = try styled_builder.entity("brush", null);
+    try styled_builder.component(brush, Style{ .mode = .active, .shape = .{ .circle = 2.5 } });
+    const blank = try styled_builder.entity("blank", null);
+    try styled_builder.component(blank, Style{ .shape = .empty });
+    var styled = try styled_builder.finish();
+    defer styled.deinit();
+    try expectRoundTrip(&styled);
+    const styled_text = try writeText(&styled);
+    defer testing.allocator.free(styled_text);
+    try expectContains(styled_text, "test.Style@1 { mode: active, shape: circle(2.5) }");
+    try expectContains(styled_text, "test.Style@1 { mode: idle, shape: empty() }");
+
+    var quoted_builder = try Builder.init(testing.allocator, "Quoted");
+    defer quoted_builder.deinit();
+    const quoted = try quoted_builder.entity("a.b-c", null);
+    try quoted_builder.component(quoted, Label{ .layer = 3, .tint = 5 });
+    var quoted_definition = try quoted_builder.finish();
+    defer quoted_definition.deinit();
+    try expectRoundTrip(&quoted_definition);
+    const quoted_text = try writeText(&quoted_definition);
+    defer testing.allocator.free(quoted_text);
+    try expectContains(quoted_text, "entity \"a.b-c\" {");
+}
+
+test "ZSN writer writes asset dependencies as @asset with escapes and records each one once" {
+    const uri = "project://models/a\"b\\c\td.glb";
+    var builder = try Builder.init(testing.allocator, "Model");
+    defer builder.deinit();
+    const body = try builder.entity("body", null);
+    try builder.component(body, MeshRenderer{ .mesh = AssetField.fromUri(uri) });
+    const sibling = try builder.entity("sibling", body);
+    try builder.component(sibling, MeshRenderer{ .mesh = AssetField.fromUri(uri) });
+    try builder.assetDependency(uri);
+    var definition = try builder.finish();
+    defer definition.deinit();
+    try expectRoundTrip(&definition);
+
+    const text = try writeText(&definition);
+    defer testing.allocator.free(text);
+    try expectContains(text, "@asset(\"project://models/a\\\"b\\\\c\\td.glb\")");
+    var parsed = try zsn.parse(testing.allocator, text, &catalog, .{}, null);
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 1), parsed.asset_dependencies.len);
+    try testing.expectEqualStrings(uri, parsed.asset_dependencies[0].uri);
+}
+
+test "ZSN writer prints every number so that the parser reads back the same value" {
+    var builder = try Builder.init(testing.allocator, "Numbers");
+    defer builder.deinit();
+    const full = try builder.entity("full", null);
+    try builder.component(full, Numbers{
+        .zeta = std.math.maxInt(u64),
+        .alpha = 1e21,
+        .offset = std.math.minInt(i64),
+        .beta = 0.1,
+        .flag = true,
+        .triple = .{ 1, 2, 3 },
+        .maybe = Inner{ .x = -0.0 },
+    });
+    const tiny = try builder.entity("tiny", null);
+    try builder.component(tiny, Numbers{ .alpha = 5e-324, .beta = -0.0 });
+    var definition = try builder.finish();
+    defer definition.deinit();
+    try expectRoundTrip(&definition);
+
+    const text = try writeText(&definition);
+    defer testing.allocator.free(text);
+    try expectContains(text, "zeta: 18446744073709551615");
+    try expectContains(text, "offset: -9223372036854775808");
+    try expectContains(text, "alpha: 1000000000000000000000.0");
+    try expectContains(text, "beta: 0.10000000149011612");
+    try expectContains(text, "maybe: some({ x: -0.0 })");
+    try expectContains(text, "triple: [1, 2, 3]");
+    try expectContains(text, "maybe: null");
+}
+
+test "ZSN writer round-trips random finite f64 values through its shortest decimal form" {
+    var prng = std.Random.DefaultPrng.init(0x2a06_0006);
+    const random = prng.random();
+    for (0..300) |_| {
+        const value: f64 = @bitCast(random.int(u64));
+        if (!std.math.isFinite(value)) continue;
+        var builder = try Builder.init(testing.allocator, "Random");
+        defer builder.deinit();
+        const node = try builder.entity("n", null);
+        try builder.component(node, Numbers{ .alpha = value });
+        var definition = try builder.finish();
+        defer definition.deinit();
+        try expectRoundTrip(&definition);
+    }
+}
+
+test "ZSN writer escapes strings exactly as the lexer reads them and writes names bare" {
+    const hostile = "line\nbreak \"quoted\" back\\slash tab\t nul\x00 unit\x1f del\x7f e\u{301} \u{1F600}";
+    var builder = try Builder.init(testing.allocator, "Notes");
+    defer builder.deinit();
+    const first = try builder.entity("n1", null);
+    try builder.component(first, Note{ .text = TextField.fromText(hostile) });
+    const second = try builder.entity("n2", null);
+    try builder.component(second, Note{ .text = TextField.fromText("active") });
+    const third = try builder.entity("n3", null);
+    try builder.component(third, Note{ .text = TextField.fromText("null") });
+    const fourth = try builder.entity("n4", null);
+    try builder.component(fourth, Note{ .text = TextField.fromText("some") });
+    var definition = try builder.finish();
+    defer definition.deinit();
+    try expectRoundTrip(&definition);
+
+    const text = try writeText(&definition);
+    defer testing.allocator.free(text);
+    try expectContains(text, "text: \"line\\nbreak \\\"quoted\\\" back\\\\slash tab\\t nul\\u0000 unit\\u001f del\x7f e\u{301} \u{1F600}\"");
+    try expectContains(text, "test.Note@1 { text: active }");
+    try expectContains(text, "test.Note@1 { text: \"null\" }");
+    try expectContains(text, "test.Note@1 { text: some }");
+}
+
+test "ZSN writer keeps hierarchy and forward relation targets, and quotes ids that need it" {
+    var builder = try Builder.init(testing.allocator, "Chain");
+    defer builder.deinit();
+    const root = try builder.entity("zroot", null);
+    try builder.component(root, Health{ .current = 3, .maximum = 4 });
+    const middle = try builder.entity("amid", root);
+    try builder.component(middle, Weapon{ .damage = 7 });
+    const leaf = try builder.entity("aleaf", middle);
+    try builder.component(leaf, Weapon{ .damage = 9 });
+    try builder.relation(leaf, owned_by_ref, root, .{ .required = true });
+    try builder.relation(root, parked_ref, leaf, .{});
+    const dotted = try builder.entity("x.y", null);
+    try builder.component(dotted, Weapon{ .damage = 1 });
+    try builder.relation(dotted, owned_by_ref, middle, .{});
+    try builder.relation(leaf, owned_by_ref, dotted, .{});
+    var definition = try builder.finish();
+    defer definition.deinit();
+    try expectRoundTrip(&definition);
+
+    const text = try writeText(&definition);
+    defer testing.allocator.free(text);
+    try expectContains(text, "entity \"x.y\" {");
+    try expectContains(text, "relation test.OwnedBy@1 -> @entity(\"x.y\");");
+    try expectContains(text, "relation test.Parked@1 -> @entity(aleaf);");
+}
+
+test "ZSN writer writes omitted defaults explicitly, so a partial value gives the builder's text" {
+    var built = try buildLabelScene(testing.allocator, Label{});
+    defer built.deinit();
+    const built_text = try writeText(&built);
+    defer testing.allocator.free(built_text);
+    try expectContains(built_text, "test.Label@1 { layer: 3, tint: some(5) }");
+
+    // A value as a text source would hold it: `tint` is omitted and must come out as its default.
+    var layer_name = "layer".*;
+    var fields = [_]engine.ReflectValue.ObjectField{.{ .name = &layer_name, .value = .{ .signed = 3 } }};
+    var components = [_]composition.Component{.{ .type_ref = label_ref, .value = .{ .object = &fields } }};
+    var nodes = [_]composition.Node{.{ .id = "label", .components = &components }};
+    var partial: Definition = .{
+        .arena = std.heap.ArenaAllocator.init(testing.allocator),
+        .name = "Labelled",
+        .nodes = &nodes,
+    };
+    defer partial.deinit();
+    const partial_text = try writeText(&partial);
+    defer testing.allocator.free(partial_text);
+    try testing.expectEqualStrings(built_text, partial_text);
+}
+
+test "ZSN writer round-trips variants and prints the canonical text of values that patches store in another form" {
+    var base = try buildLabelScene(testing.allocator, Label{});
+    defer base.deinit();
+    var reset_tint = try composition.variant(testing.allocator, &base, .{ .patches = &.{
+        .{ .reset = .{ .node = "label", .component = label_ref, .path = "tint" } },
+    } });
+    defer reset_tint.deinit();
+    var nulled = try composition.variant(testing.allocator, &base, .{ .patches = &.{
+        .{ .set = .{ .node = "label", .component = label_ref, .path = "tint", .value = .null } },
+    } });
+    defer nulled.deinit();
+    var zeroed = try composition.variant(testing.allocator, &base, .{ .patches = &.{
+        .{ .set = .{ .node = "label", .component = label_ref, .path = "layer", .value = .{ .signed = 0 } } },
+    } });
+    defer zeroed.deinit();
+    try expectRoundTrip(&zeroed);
+
+    // A reset leaves `tint` absent, and a patched null is a bare `.null`, not the builder's optional form.
+    // Both are written as the canonical text of the same scene.
+    try expectCanonicalRoundTrip(&reset_tint);
+    try expectCanonicalRoundTrip(&nulled);
+    var default_built = try buildLabelScene(testing.allocator, Label{});
+    defer default_built.deinit();
+    var null_built = try buildLabelScene(testing.allocator, .{ .tint = null, .layer = 3 });
+    defer null_built.deinit();
+    const default_text = try writeText(&default_built);
+    defer testing.allocator.free(default_text);
+    const null_text = try writeText(&null_built);
+    defer testing.allocator.free(null_text);
+    const reset_text = try writeText(&reset_tint);
+    defer testing.allocator.free(reset_text);
+    const nulled_text = try writeText(&nulled);
+    defer testing.allocator.free(nulled_text);
+    try testing.expectEqualStrings(default_text, reset_text);
+    try testing.expectEqualStrings(null_text, nulled_text);
+
+    var enemy = try buildEnemyScene(testing.allocator, 100);
+    defer enemy.deinit();
+    var elite = try composition.variant(testing.allocator, &enemy, .{ .patches = &.{
+        .{ .set = .{ .node = "enemy", .component = health_ref, .path = "current", .value = .{ .float = 500 } } },
+        .{ .set = .{ .node = "enemy", .component = health_ref, .path = "maximum", .value = .{ .float = 500 } } },
+    } });
+    defer elite.deinit();
+    try expectRoundTrip(&elite);
+
+    var reshaped = try composition.variant(testing.allocator, &enemy, .{ .patches = &.{
+        .{ .add_child = .{ .parent = "enemy", .id = "shield" } },
+        .{ .remove_child = "weapon" },
+        .{ .remove_component = .{ .node = "enemy", .component = health_ref } },
+        .{ .set_relation = .{ .relation = owned_by_ref, .source = "shield", .target = "enemy" } },
+    } });
+    defer reshaped.deinit();
+    try expectRoundTrip(&reshaped);
+}
+
+test "ZSN writer round-trips every ZSN fixture of this file" {
+    const sources = [_][]const u8{
+        enemy_source,
+        pair_source,
+        model_source,
+        \\zsn 1;
+        \\scene Emoji { entity e { test.MeshRenderer { mesh: @asset("project://models/😀.glb") } } }
+        ,
+        \\zsn 1;
+        \\scene Quoted {
+        \\    entity "a.b-c" {
+        \\        test.Label { layer: 3, tint: some(5), }
+        \\    }
+        \\}
+        ,
+        \\zsn 1;
+        \\scene Styled {
+        \\    entity brush { test.Style { mode: active, shape: circle(2.5) } }
+        \\    entity blank { test.Style { shape: empty() } }
+        \\}
+        ,
+        "zsn 1; scene Labelled { entity label { test.Label {} } }",
+        "zsn 1; scene Labelled { entity label { test.Label { tint: null, layer: 0 } } }",
+        "zsn 1; scene Labelled { entity label { test.Label { tint: some(9) } } }",
+        "zsn 1; scene Enemy { entity enemy { test.Health { current: 101, maximum: 100 } entity weapon { test.Weapon { damage: 15 } relation required test.OwnedBy -> @entity(\"enemy\"); } } }",
+        "zsn 1; scene Empty {}",
+    };
+    for (sources) |source| {
+        var parsed = try parseSource(source);
+        defer parsed.deinit();
+        try expectRoundTrip(&parsed);
+    }
+}
+
+test "ZSN writer refuses template use, template references and asset dependencies no value names" {
+    var templated = blk: {
+        var builder = try Builder.init(testing.allocator, "Instanced");
+        defer builder.deinit();
+        _ = try builder.templateEntity("root", null, "project://templates/crate.tpl", &.{});
+        break :blk try builder.finish();
+    };
+    defer templated.deinit();
+    try testing.expectError(error.UnsupportedFeature, writeText(&templated));
+
+    var declared = blk: {
+        var builder = try Builder.init(testing.allocator, "Declared");
+        defer builder.deinit();
+        _ = try builder.entity("root", null);
+        try builder.template("project://templates/crate.tpl");
+        break :blk try builder.finish();
+    };
+    defer declared.deinit();
+    try testing.expectError(error.UnsupportedFeature, writeText(&declared));
+
+    var unnamed = blk: {
+        var builder = try Builder.init(testing.allocator, "Assets");
+        defer builder.deinit();
+        _ = try builder.entity("root", null);
+        try builder.assetDependency("project://models/enemy.glb");
+        break :blk try builder.finish();
+    };
+    defer unnamed.deinit();
+    try testing.expectError(error.UnsupportedFeature, writeText(&unnamed));
+}
+
+test "ZSN writer refuses names and values that the parser would read differently" {
+    const uri = "project://models/enemy.glb";
+
+    var repeated_builder = try Builder.init(testing.allocator, "Repeated");
+    defer repeated_builder.deinit();
+    const node = try repeated_builder.entity("root", null);
+    try repeated_builder.component(node, MeshRenderer{ .mesh = AssetField.fromUri(uri) });
+    try repeated_builder.assetDependency(uri);
+    try repeated_builder.assetDependency(uri);
+    var repeated = try repeated_builder.finish();
+    defer repeated.deinit();
+    try testing.expectError(error.InvalidValue, writeText(&repeated));
+
+    var spaced_builder = try Builder.init(testing.allocator, "My Scene");
+    defer spaced_builder.deinit();
+    _ = try spaced_builder.entity("root", null);
+    var spaced = try spaced_builder.finish();
+    defer spaced.deinit();
+    try testing.expectError(error.InvalidValue, writeText(&spaced));
+
+    var keyword_builder = try Builder.init(testing.allocator, "Keyword");
+    defer keyword_builder.deinit();
+    const keyword_node = try keyword_builder.entity("root", null);
+    try keyword_builder.component(keyword_node, Keyword{});
+    var keyword = try keyword_builder.finish();
+    defer keyword.deinit();
+    try testing.expectError(error.InvalidValue, zsn_writer.writeAlloc(testing.allocator, &keyword_catalog, &keyword, .{}));
+
+    var edge_builder = try Builder.init(testing.allocator, "Edge");
+    defer edge_builder.deinit();
+    const source = try edge_builder.entity("source", null);
+    const target = try edge_builder.entity("target", null);
+    try edge_builder.relation(source, .{ .namespace = "required", .name = "Edge" }, target, .{});
+    var edge = try edge_builder.finish();
+    defer edge.deinit();
+    try testing.expectError(error.InvalidValue, zsn_writer.writeAlloc(testing.allocator, &keyword_catalog, &edge, .{}));
+
+    var awkward_builder = try Builder.init(testing.allocator, "Awkward");
+    defer awkward_builder.deinit();
+    const awkward_node = try awkward_builder.entity("root", null);
+    try awkward_builder.component(awkward_node, Pick{ .choice = .{ .some = 3 } });
+    var awkward = try awkward_builder.finish();
+    defer awkward.deinit();
+    try testing.expectError(error.InvalidValue, writeText(&awkward));
+
+    var nan_builder = try Builder.init(testing.allocator, "Nan");
+    defer nan_builder.deinit();
+    const nan_node = try nan_builder.entity("root", null);
+    try nan_builder.component(nan_node, Numbers{ .alpha = std.math.nan(f64) });
+    var not_a_number = try nan_builder.finish();
+    defer not_a_number.deinit();
+    try testing.expectError(error.InvalidComponentValue, writeText(&not_a_number));
+
+    var invalid_builder = try Builder.init(testing.allocator, "Invalid");
+    defer invalid_builder.deinit();
+    const invalid_node = try invalid_builder.entity("root", null);
+    try invalid_builder.component(invalid_node, Note{ .text = TextField.fromText("\xff") });
+    var invalid = try invalid_builder.finish();
+    defer invalid.deinit();
+    try testing.expectError(error.InvalidValue, writeText(&invalid));
+
+    var strange_builder = try Builder.init(testing.allocator, "Strange");
+    defer strange_builder.deinit();
+    const strange_node = try strange_builder.entity("root", null);
+    try strange_builder.component(strange_node, Orphan{});
+    var strange = try strange_builder.finish();
+    defer strange.deinit();
+    try testing.expectError(error.UnknownComponentType, writeText(&strange));
+}
+
+test "ZSN writer enforces the parser limits so that its output parses under the same limits" {
+    var flat_builder = try Builder.init(testing.allocator, "Flat");
+    defer flat_builder.deinit();
+    _ = try flat_builder.entity("a", null);
+    _ = try flat_builder.entity("b", null);
+    _ = try flat_builder.entity("c", null);
+    var flat = try flat_builder.finish();
+    defer flat.deinit();
+    try testing.expectError(error.LimitExceeded, zsn_writer.writeAlloc(testing.allocator, &catalog, &flat, .{
+        .limits = .{ .max_nodes = 2 },
+    }));
+    try testing.expectError(error.LimitExceeded, zsn_writer.writeAlloc(testing.allocator, &catalog, &flat, .{
+        .limits = .{ .max_source_bytes = 10 },
+    }));
+
+    // Entity nesting: `c` sits at depth 3.
+    var chain_builder = try Builder.init(testing.allocator, "Chain");
+    defer chain_builder.deinit();
+    const a = try chain_builder.entity("a", null);
+    const b = try chain_builder.entity("b", a);
+    _ = try chain_builder.entity("c", b);
+    var chain = try chain_builder.finish();
+    defer chain.deinit();
+    try testing.expectError(error.NestingTooDeep, zsn_writer.writeAlloc(testing.allocator, &catalog, &chain, .{
+        .limits = .{ .max_nesting = 2 },
+    }));
+    const chain_text = try zsn_writer.writeAlloc(testing.allocator, &catalog, &chain, .{ .limits = .{ .max_nesting = 3 } });
+    defer testing.allocator.free(chain_text);
+    var at_limit = try zsn.parse(testing.allocator, chain_text, &catalog, .{ .limits = .{ .max_nesting = 3 } }, null);
+    at_limit.deinit();
+    try testing.expectError(error.NestingTooDeep, zsn.parse(testing.allocator, chain_text, &catalog, .{
+        .limits = .{ .max_nesting = 2 },
+    }, null));
+
+    // Value nesting: a component on depth 2 puts its field value at depth 4.
+    var value_builder = try Builder.init(testing.allocator, "Value");
+    defer value_builder.deinit();
+    const outer = try value_builder.entity("a", null);
+    const inner = try value_builder.entity("b", outer);
+    try value_builder.component(inner, Weapon{ .damage = 1 });
+    var value = try value_builder.finish();
+    defer value.deinit();
+    try testing.expectError(error.NestingTooDeep, zsn_writer.writeAlloc(testing.allocator, &catalog, &value, .{
+        .limits = .{ .max_nesting = 3 },
+    }));
+    const value_text = try zsn_writer.writeAlloc(testing.allocator, &catalog, &value, .{ .limits = .{ .max_nesting = 4 } });
+    defer testing.allocator.free(value_text);
+    var value_parsed = try zsn.parse(testing.allocator, value_text, &catalog, .{ .limits = .{ .max_nesting = 4 } }, null);
+    value_parsed.deinit();
+}
+
+test "ZSN writer fills a buffer exactly and leaves a short buffer untouched" {
+    var definition = try buildEnemyScene(testing.allocator, 100);
+    defer definition.deinit();
+    const expected = try writeText(&definition);
+    defer testing.allocator.free(expected);
+
+    const exact = try testing.allocator.alloc(u8, expected.len);
+    defer testing.allocator.free(exact);
+    const written = try zsn_writer.writeBuffer(testing.allocator, &catalog, &definition, exact, .{});
+    try testing.expectEqualStrings(expected, written);
+
+    const short = try testing.allocator.alloc(u8, expected.len - 1);
+    defer testing.allocator.free(short);
+    @memset(short, 0xaa);
+    try testing.expectError(error.NoSpaceLeft, zsn_writer.writeBuffer(testing.allocator, &catalog, &definition, short, .{}));
+    for (short) |byte| try testing.expectEqual(@as(u8, 0xaa), byte);
+}
+
+test "a failing allocator at every allocation makes the writer fail without output and without leaks" {
+    var definition = try buildEnemyScene(testing.allocator, 100);
+    defer definition.deinit();
+    const expected = try writeText(&definition);
+    defer testing.allocator.free(expected);
+
+    var succeeded = false;
+    var fail_index: usize = 0;
+    while (fail_index < 4096 and !succeeded) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        if (zsn_writer.writeAlloc(failing.allocator(), &catalog, &definition, .{})) |text| {
+            defer failing.allocator().free(text);
+            try testing.expectEqualStrings(expected, text);
+            succeeded = true;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try testing.expect(succeeded);
+
+    const buffer = try testing.allocator.alloc(u8, expected.len);
+    defer testing.allocator.free(buffer);
+    succeeded = false;
+    fail_index = 0;
+    while (fail_index < 4096 and !succeeded) : (fail_index += 1) {
+        @memset(buffer, 0xaa);
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        if (zsn_writer.writeBuffer(failing.allocator(), &catalog, &definition, buffer, .{})) |text| {
+            try testing.expectEqualStrings(expected, text);
+            succeeded = true;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try testing.expect(succeeded);
 }

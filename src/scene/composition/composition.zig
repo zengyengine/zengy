@@ -106,6 +106,9 @@ pub const Diagnostic = validate.Diagnostic;
 pub const SceneInstance = instance.SceneInstance;
 /// Textual ZSN parser (A06.4): `zsn.parse` returns the same canonical `Definition` as `Builder.finish`.
 pub const zsn = @import("zsn.zig");
+/// Canonical ZSN writer (A06.4): `zsn_writer.writeAlloc` and `zsn_writer.writeBuffer` print a `Definition`
+/// as ZSN version 1 text that `zsn.parse` reads back to the same fingerprint.
+pub const zsn_writer = @import("zsn_writer.zig");
 /// Everything a load or a patch takes from the caller: World, relation registry, catalog and asset scope.
 pub const LoadContext = instance.LoadContext;
 /// Options of `SceneInstance.apply`, such as the expected revision.

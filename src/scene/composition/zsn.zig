@@ -34,6 +34,8 @@
 //! - The same `@asset` URI used several times in one scene is recorded as one dependency.
 //! - The parser never loads assets. URIs stay plain strings for the A05 resolver.
 //!
+//! The canonical writer, which prints a `Definition` in this grammar, lives in `zsn_writer.zig`.
+//!
 //! Ownership: `parse` returns a `Definition` that owns its memory. The source and the optional
 //! diagnostic are borrowed for the duration of the call only. Every temporary allocation lives in one
 //! scratch arena, so no path leaks, including failures at any allocation.
