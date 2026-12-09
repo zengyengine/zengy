@@ -274,3 +274,232 @@ test "planned edges connect atomically: a duplicate rolls back the edges already
     try testing.expect(!(try app.relationships.contains(Likes, a2, b2)));
     try testing.expectEqual(@as(usize, 3), try app.relationships.count(Likes));
 }
+
+test "stale and invalid endpoints are InvalidEntity, also for a self edge of an acyclic relation" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(ChildOf);
+
+    const alive = try app.world.spawn();
+    const gone = try app.world.spawn();
+    try testing.expect(try app.world.despawn(gone));
+
+    try testing.expectError(error.InvalidEntity, app.relationships.connect(ChildOf, gone, alive));
+    try testing.expectError(error.InvalidEntity, app.relationships.connect(ChildOf, alive, gone));
+    try testing.expectError(error.InvalidEntity, app.relationships.connect(ChildOf, gone, gone));
+    try testing.expectError(error.InvalidEntity, app.relationships.connect(ChildOf, engine.EntityHandle.invalid, engine.EntityHandle.invalid));
+    try testing.expectEqual(@as(usize, 0), try app.relationships.count(ChildOf));
+}
+
+test "many-to-many: each end of a complete graph with self loops keeps every edge in both directions" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(Likes);
+
+    var nodes: [3]engine.EntityHandle = undefined;
+    for (&nodes) |*node| node.* = try app.world.spawn();
+    for (nodes) |from| {
+        for (nodes) |to| try testing.expect(try app.relationships.connect(Likes, from, to));
+    }
+    try testing.expectEqual(@as(usize, 9), try app.relationships.count(Likes));
+    for (nodes) |node| {
+        var outgoing = app.relationships.relatedTo(Likes, node);
+        var incoming = app.relationships.relatedFrom(Likes, node);
+        var out_count: usize = 0;
+        var in_count: usize = 0;
+        while (outgoing.next()) |_| out_count += 1;
+        while (incoming.next()) |_| in_count += 1;
+        try testing.expectEqual(@as(usize, 3), out_count);
+        try testing.expectEqual(@as(usize, 3), in_count);
+    }
+}
+
+test "re-connecting an existing edge under one-cardinality ends reports false and replaces nothing" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(Pilots);
+    try app.registerRelationship(OwnedBy);
+
+    const pilot = try app.world.spawn();
+    const ship = try app.world.spawn();
+    const player = try app.world.spawn();
+    const sword = try app.world.spawn();
+    try testing.expect(try app.relationships.connect(Pilots, pilot, ship));
+    try testing.expect(!(try app.relationships.connect(Pilots, pilot, ship)));
+    try testing.expectEqual(@as(usize, 1), try app.relationships.count(Pilots));
+    try testing.expect(try app.relationships.contains(Pilots, pilot, ship));
+
+    try testing.expect(try app.relationships.connect(OwnedBy, sword, player));
+    try testing.expect(!(try app.relationships.connect(OwnedBy, sword, player)));
+    try testing.expectEqual(@as(usize, 1), try app.relationships.count(OwnedBy));
+}
+
+test "despawning a one-target relation's target detaches the edge, and a reused slot does not inherit it" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(Pilots);
+
+    const ship = try app.world.spawn();
+    const pilot = try app.world.spawn();
+    try testing.expect(try app.relationships.connect(Pilots, pilot, ship));
+    try testing.expect(try app.world.despawn(ship));
+    try testing.expectEqual(@as(usize, 0), try app.relationships.count(Pilots));
+    try testing.expect(!(try app.relationships.contains(Pilots, pilot, ship)));
+
+    const reused = try app.world.spawn();
+    try testing.expectEqual(ship.index, reused.index);
+    try testing.expect(reused.generation != ship.generation);
+    var pilots = app.relationships.relatedFrom(Pilots, reused);
+    try testing.expect(pilots.next() == null);
+    try testing.expectError(error.InvalidEntity, app.relationships.connect(Pilots, pilot, ship));
+    try testing.expectEqual(@as(usize, 0), try app.relationships.count(Pilots));
+}
+
+test "despawning a middle entity detaches both of its edges, so a previously rejected cycle becomes valid" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(ChildOf);
+
+    const top = try app.world.spawn();
+    const middle = try app.world.spawn();
+    const bottom = try app.world.spawn();
+    try testing.expect(try app.relationships.connect(ChildOf, bottom, middle));
+    try testing.expect(try app.relationships.connect(ChildOf, middle, top));
+    try testing.expectError(error.RelationshipCycle, app.relationships.connect(ChildOf, top, bottom));
+
+    try testing.expect(try app.world.despawn(middle));
+    try testing.expectEqual(@as(usize, 0), try app.relationships.count(ChildOf));
+    try testing.expect(try app.relationships.connect(ChildOf, top, bottom));
+    try testing.expectEqual(@as(usize, 1), try app.relationships.count(ChildOf));
+}
+
+test "connect ignores the visibility gate: a hidden entity keeps its edges, because the gate only filters queries" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(Likes);
+
+    var gate = engine.VisibilityGate{};
+    const hidden = try app.world.spawnGated(&gate);
+    const other = try app.world.spawn();
+    try testing.expect(!app.world.isVisible(hidden));
+    try testing.expect(try app.relationships.connect(Likes, hidden, other));
+    try testing.expect(try app.relationships.contains(Likes, hidden, other));
+    var targets = app.relationships.relatedTo(Likes, hidden);
+    try testing.expectEqual(other.toU64(), targets.next().?.toU64());
+    try testing.expect(targets.next() == null);
+}
+
+test "a chain of 2500 entities connects, traverses both ways and rejects the closing cycle" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(ChildOf);
+
+    const length: usize = 2500;
+    const nodes = try testing.allocator.alloc(engine.EntityHandle, length);
+    defer testing.allocator.free(nodes);
+    for (nodes) |*node| node.* = try app.world.spawn();
+    // nodes[i] is a child of nodes[i + 1]. Each new parent has no edges yet, so every cycle check is cheap.
+    for (nodes[0 .. length - 1], nodes[1..]) |child, parent| {
+        try testing.expect(try app.relationships.connect(ChildOf, child, parent));
+    }
+    try testing.expectEqual(length - 1, try app.relationships.count(ChildOf));
+
+    // Upwards: every entity has exactly one parent until the root.
+    var current = nodes[0];
+    var steps: usize = 0;
+    while (true) {
+        var parents = app.relationships.relatedTo(ChildOf, current);
+        const parent = parents.next() orelse break;
+        try testing.expect(parents.next() == null);
+        current = parent;
+        steps += 1;
+    }
+    try testing.expectEqual(length - 1, steps);
+    try testing.expectEqual(nodes[length - 1], current);
+
+    // Downwards: the root's only child is the entity just below it.
+    var children = app.relationships.relatedFrom(ChildOf, nodes[length - 1]);
+    try testing.expectEqual(nodes[length - 2], children.next().?);
+    try testing.expect(children.next() == null);
+
+    // The root already reaches the leaf through the whole chain, so closing the loop is a cycle.
+    try testing.expectError(error.RelationshipCycle, app.relationships.connect(ChildOf, nodes[length - 1], nodes[0]));
+    try testing.expectEqual(length - 1, try app.relationships.count(ChildOf));
+}
+
+/// Relation counts and entity count, compared before and after a failed operation.
+const Counts = struct {
+    entities: usize,
+    child_of: usize,
+    likes: usize,
+    pilots: usize,
+};
+
+fn countsOf(app: *engine.App) !Counts {
+    return .{
+        .entities = app.world.entity_count,
+        .child_of = try app.relationships.count(ChildOf),
+        .likes = try app.relationships.count(Likes),
+        .pilots = try app.relationships.count(Pilots),
+    };
+}
+
+/// Connects `source -> target` for relation `T` with allocation failures injected at every allocation point of the
+/// call, in order, until it succeeds. Each failed attempt must leave every count and the edge itself unchanged.
+/// Returns how many attempts failed, so callers can check that failures were really exercised.
+fn connectUntilSuccess(
+    failing: *testing.FailingAllocator,
+    app: *engine.App,
+    comptime T: type,
+    source: engine.EntityHandle,
+    target: engine.EntityHandle,
+) !usize {
+    const before = try countsOf(app);
+    var failures: usize = 0;
+    while (true) {
+        failing.fail_index = failing.alloc_index + failures;
+        if (app.relationships.connect(T, source, target)) |_| {
+            failing.fail_index = std.math.maxInt(usize);
+            return failures;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(before, try countsOf(app));
+            try testing.expect(!(try app.relationships.contains(T, source, target)));
+            failures += 1;
+            if (failures > 10_000) return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "relation connect under allocation failure leaves every relation unchanged at each failure point" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var app = engine.App.init(failing.allocator(), .{});
+    defer app.deinit();
+    try app.registerRelationship(ChildOf);
+    try app.registerRelationship(Likes);
+    try app.registerRelationship(Pilots);
+
+    // Replacing a ship's pilot allocates the new edge and must not lose the old pilot on failure.
+    const ship = try app.world.spawn();
+    const pilot_a = try app.world.spawn();
+    const pilot_b = try app.world.spawn();
+    try testing.expect(try app.relationships.connect(Pilots, pilot_a, ship));
+    const replace_failures = try connectUntilSuccess(&failing, &app, Pilots, pilot_b, ship);
+    try testing.expect(replace_failures > 0);
+    try testing.expectEqual(@as(usize, 1), try app.relationships.count(Pilots));
+    try testing.expect(try app.relationships.contains(Pilots, pilot_b, ship));
+    try testing.expect(!(try app.relationships.contains(Pilots, pilot_a, ship)));
+
+    // An acyclic connect walks the target's ancestors, which allocates its traversal state.
+    const a = try app.world.spawn();
+    const b = try app.world.spawn();
+    const c = try app.world.spawn();
+    const fresh = try app.world.spawn();
+    try testing.expect(try app.relationships.connect(ChildOf, a, b));
+    try testing.expect(try app.relationships.connect(ChildOf, b, c));
+    const traversal_failures = try connectUntilSuccess(&failing, &app, ChildOf, fresh, a);
+    try testing.expect(traversal_failures > 0);
+    try testing.expectEqual(@as(usize, 3), try app.relationships.count(ChildOf));
+    try testing.expect(try app.relationships.contains(ChildOf, fresh, a));
+    failing.fail_index = std.math.maxInt(usize);
+}

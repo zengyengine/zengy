@@ -267,6 +267,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .file = "group_conflict.zig", .expected = "conflicting access to resource:group_conflict.Score" },
         .{ .file = "group_pointer_member.zig", .expected = "must be a value parameter, not a pointer" },
         .{ .file = "relationship_cascade.zig", .expected = "is not implemented yet; use .detach" },
+        .{ .file = "relationship_reject.zig", .expected = "is not implemented yet; use .detach" },
     };
     for (compile_fail_cases) |case| {
         const case_mod = b.createModule(.{
