@@ -328,6 +328,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "arch_gameplay", .mod = arch_gameplay_fixture_mod },
     }, null);
+    // Headless architecture-village reference project (A10.4): one game-shaped acceptance scenario over the 0.4 APIs.
+    addModuleTest(b, core_tests_step, "tests/projects/architecture-village/main.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = scene_mod },
+        .{ .name = "assets", .mod = assets_mod },
+        .{ .name = "animation", .mod = animation_mod },
+        .{ .name = "prism", .mod = prism_mod },
+    }, null);
 
     addModuleTest(b, abi_tests_step, "src/core/tests/abi_tests.zig", target, optimize, true, &.{
         .{ .name = "engine", .mod = engine_mod },
