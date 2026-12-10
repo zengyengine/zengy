@@ -1507,6 +1507,173 @@ pub const World = struct {
     pub fn cloneEntities(self: *World, allocator: std.mem.Allocator, plan: entity_clone.EntityClonePlan) !entity_clone.CloneResult {
         return entity_clone.clone(self, allocator, plan);
     }
+
+    /// Restorable copy of a world's entity, component and change-detection state, used to roll a failed tick back.
+    /// `capture` copies the state into buffers the snapshot keeps between calls, so a steady capture/restore cycle
+    /// allocates nothing once those buffers have grown. `restore` puts the world back to the captured state without
+    /// allocating.
+    ///
+    /// Covered: entity generations and liveness, free list, GUIDs, visibility gates, pending entity references, and
+    /// every pool's storage, change records and removal log. Membership bits are derived from the pools and are rebuilt
+    /// on restore. A pool registered after the capture is emptied and keeps its index.
+    ///
+    /// Not covered: the change-detection tick (it stays monotonic, so change stamps never repeat), relationship edges,
+    /// despawn observer callbacks and component hooks. Those are side effects, not component storage.
+    pub const Snapshot = struct {
+        allocator: std.mem.Allocator,
+        generations: std.ArrayList(u32) = .empty,
+        alive_flags: std.ArrayList(bool) = .empty,
+        visibility_gates: std.ArrayList(?*VisibilityGate) = .empty,
+        free_indices: std.ArrayList(u32) = .empty,
+        free_list_rebuild_needed: bool = false,
+        guids: std.ArrayList(EntityGuid) = .empty,
+        next_guid: u128 = 1,
+        pending_entity_references: std.ArrayList(PendingEntityReference) = .empty,
+        entity_count: usize = 0,
+        /// One copy per pool, indexed by `ComponentPool.pool_index`.
+        pools: std.ArrayList(PoolCopy) = .empty,
+
+        const PoolCopy = struct {
+            tracked: bool = false,
+            sparse: std.ArrayList(u32) = .empty,
+            dense_entities: std.ArrayList(EntityHandle) = .empty,
+            dense_bytes: std.array_list.Aligned(u8, .@"64") = .empty,
+            added_ticks: std.ArrayList(u64) = .empty,
+            changed_ticks: std.ArrayList(u64) = .empty,
+            removed_log: std.ArrayList(RemovedRecord) = .empty,
+
+            fn deinit(self: *PoolCopy, allocator: std.mem.Allocator) void {
+                self.sparse.deinit(allocator);
+                self.dense_entities.deinit(allocator);
+                self.dense_bytes.deinit(allocator);
+                self.added_ticks.deinit(allocator);
+                self.changed_ticks.deinit(allocator);
+                self.removed_log.deinit(allocator);
+            }
+        };
+
+        /// Creates an empty snapshot whose buffers use `allocator`. It holds no memory until the first `capture`.
+        pub fn init(allocator: std.mem.Allocator) Snapshot {
+            return .{ .allocator = allocator };
+        }
+
+        /// Frees every buffer. The snapshot must not be restored afterwards.
+        pub fn deinit(self: *Snapshot) void {
+            const allocator = self.allocator;
+            self.generations.deinit(allocator);
+            self.alive_flags.deinit(allocator);
+            self.visibility_gates.deinit(allocator);
+            self.free_indices.deinit(allocator);
+            self.guids.deinit(allocator);
+            self.pending_entity_references.deinit(allocator);
+            for (self.pools.items) |*copy| copy.deinit(allocator);
+            self.pools.deinit(allocator);
+        }
+
+        /// Copies the state of `world` into this snapshot, replacing an earlier capture. Allocates only while the
+        /// buffers grow. On `error.OutOfMemory` the world is untouched, and the snapshot must not be restored.
+        pub fn capture(self: *Snapshot, world: *const World) !void {
+            const allocator = self.allocator;
+            try copyItems(allocator, &self.generations, world.generations.items);
+            try copyItems(allocator, &self.alive_flags, world.alive_flags.items);
+            try copyItems(allocator, &self.visibility_gates, world.visibility_gates.items);
+            try copyItems(allocator, &self.free_indices, world.free_indices.items);
+            self.free_list_rebuild_needed = world.free_list_rebuild_needed;
+            try copyItems(allocator, &self.guids, world.guids.items);
+            self.next_guid = world.next_guid;
+            try copyItems(allocator, &self.pending_entity_references, world.pending_entity_references.items);
+            self.entity_count = world.entity_count;
+
+            // Pools are never removed, so the copy list only grows to match the registered pools.
+            while (self.pools.items.len < world.pool_list.items.len) try self.pools.append(allocator, .{});
+            for (world.pool_list.items, self.pools.items[0..world.pool_list.items.len]) |pool, *copy| {
+                copy.tracked = pool.tracked;
+                try copyItems(allocator, &copy.sparse, pool.sparse.items);
+                try copyItems(allocator, &copy.dense_entities, pool.dense_entities.items);
+                try copyItems(allocator, &copy.dense_bytes, pool.dense_bytes.items);
+                try copyItems(allocator, &copy.added_ticks, pool.added_ticks.items);
+                try copyItems(allocator, &copy.changed_ticks, pool.changed_ticks.items);
+                try copyItems(allocator, &copy.removed_log, pool.removed_log.items);
+            }
+        }
+
+        /// Puts `world` back to the captured state. Does not allocate: capacity never shrinks while a tick runs, so the
+        /// world's buffers already have room for everything captured. Call it only on a world that is not being
+        /// iterated, and only after `capture` succeeded for that world.
+        pub fn restore(self: *const Snapshot, world: *World) void {
+            for (world.pool_list.items, 0..) |pool, index| {
+                if (index < self.pools.items.len) {
+                    restorePool(pool, &self.pools.items[index]);
+                } else {
+                    emptyPool(pool);
+                }
+            }
+            restoreItems(&world.generations, self.generations.items);
+            restoreItems(&world.alive_flags, self.alive_flags.items);
+            restoreItems(&world.visibility_gates, self.visibility_gates.items);
+            restoreItems(&world.free_indices, self.free_indices.items);
+            world.free_list_rebuild_needed = self.free_list_rebuild_needed;
+            restoreItems(&world.guids, self.guids.items);
+            world.next_guid = self.next_guid;
+            restoreItems(&world.pending_entity_references, self.pending_entity_references.items);
+            world.entity_count = self.entity_count;
+            world.rebuildMembership();
+        }
+
+        /// Replaces the contents of `dst` with `src`, allocating only when `dst` must grow.
+        fn copyItems(allocator: std.mem.Allocator, dst: anytype, src: anytype) !void {
+            dst.clearRetainingCapacity();
+            try dst.appendSlice(allocator, src);
+        }
+
+        /// Replaces the contents of `dst` with `saved` without allocating. The caller guarantees the capacity.
+        fn restoreItems(dst: anytype, saved: anytype) void {
+            std.debug.assert(dst.capacity >= saved.len);
+            dst.clearRetainingCapacity();
+            dst.appendSliceAssumeCapacity(saved);
+        }
+
+        /// Restores the sparse index to `saved`. The live length is kept, with absent entries past `saved`, so no
+        /// index that was valid before the restore becomes out of range.
+        fn restoreSparse(sparse: *std.ArrayList(u32), saved: []const u32) void {
+            const live_len = sparse.items.len;
+            restoreItems(sparse, saved);
+            if (live_len > saved.len) sparse.appendNTimesAssumeCapacity(ABSENT_INDEX, live_len - saved.len);
+        }
+
+        fn restorePool(pool: *ComponentPool, copy: *const PoolCopy) void {
+            pool.tracked = copy.tracked;
+            restoreSparse(&pool.sparse, copy.sparse.items);
+            restoreItems(&pool.dense_entities, copy.dense_entities.items);
+            restoreItems(&pool.dense_bytes, copy.dense_bytes.items);
+            restoreItems(&pool.added_ticks, copy.added_ticks.items);
+            restoreItems(&pool.changed_ticks, copy.changed_ticks.items);
+            restoreItems(&pool.removed_log, copy.removed_log.items);
+        }
+
+        /// Empties a pool that did not exist at capture time. It stays registered, with every index absent.
+        fn emptyPool(pool: *ComponentPool) void {
+            pool.tracked = false;
+            @memset(pool.sparse.items, ABSENT_INDEX);
+            pool.dense_entities.clearRetainingCapacity();
+            pool.dense_bytes.clearRetainingCapacity();
+            pool.added_ticks.clearRetainingCapacity();
+            pool.changed_ticks.clearRetainingCapacity();
+            pool.removed_log.clearRetainingCapacity();
+        }
+    };
+
+    /// Rebuilds the membership bitset from the pools, so it agrees with them after `Snapshot.restore`. Assumes the
+    /// membership capacity already covers the restored slot count, which holds because capacity never shrinks.
+    fn rebuildMembership(self: *World) void {
+        const size = self.generations.items.len * self.membership_words;
+        std.debug.assert(self.membership.capacity >= size);
+        self.membership.clearRetainingCapacity();
+        self.membership.appendNTimesAssumeCapacity(0, size);
+        for (self.pool_list.items) |pool| {
+            for (pool.dense_entities.items) |entity| self.markMember(entity.index, pool);
+        }
+    }
 };
 
 const PlannedComponentWrite = struct {

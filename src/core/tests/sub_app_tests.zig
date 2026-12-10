@@ -864,3 +864,84 @@ test "A04 a plugin unload outside the fixed loop is unchanged: tryShutdown remov
     try testing.expect(app.state == .stopped);
     try testing.expect(!app.isPluginActive(FixedChildPlugin));
 }
+
+// Rollback probes. `rollbackWriteSystem` writes the tally in place, spawns a helper entity and, when armed, despawns
+// `rollback_victim`. `rollbackFailSystem` runs after it and fails when `rollback_fail` is set.
+var rollback_fail: bool = false;
+var rollback_despawn_victim: bool = false;
+var rollback_victim: engine.EntityHandle = .{ .index = 0, .generation = 0 };
+
+fn rollbackWriteSystem(ctx: *engine.SystemContext) !void {
+    const tally = ctx.get(child_tally_entity, Tally) orelse return error.MissingTally;
+    tally.value += 100;
+    const helper = try ctx.world.spawn();
+    try ctx.world.set(helper, Tally, .{ .value = 7 });
+    if (rollback_despawn_victim) _ = try ctx.world.despawn(rollback_victim);
+}
+
+fn rollbackFailSystem(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    if (rollback_fail) return error.RollbackProbeFailed;
+}
+
+test "a child whose first system writes a component and whose second system fails keeps its last completed state" {
+    rollback_fail = false;
+    rollback_despawn_victim = false;
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    const id = try app.createSubApp(.{ .name = "physics.rollback", .run_mode = .fixed_with_parent });
+    const child = app.subApp(id).?;
+    try child.addSystem(.{ .name = "rollback.write", .stage = .fixed_update, .run = rollbackWriteSystem });
+    try child.addSystem(.{ .name = "rollback.fail", .stage = .fixed_update, .run = rollbackFailSystem, .after = &.{"rollback.write"} });
+    child_tally_entity = try child.world.spawn();
+    try child.world.set(child_tally_entity, Tally, .{ .value = 1 });
+    rollback_victim = try child.world.spawn();
+    try child.world.set(rollback_victim, Tally, .{ .value = 9 });
+
+    // One completed step: the tally goes 1 -> 101, one helper is spawned. Tally, victim and helper are alive.
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 101), child.world.getConst(child_tally_entity, Tally).?.value);
+    try testing.expectEqual(@as(usize, 3), liveCount(&child.world));
+
+    // The failing step writes the tally, spawns a helper and despawns the victim, then the second system fails.
+    // The parent frame reports the error, and the child is back at the state of the completed step.
+    rollback_fail = true;
+    rollback_despawn_victim = true;
+    defer rollback_fail = false;
+    defer rollback_despawn_victim = false;
+    try testing.expectError(error.RollbackProbeFailed, app.tick(parent_fixed_step));
+    try testing.expectEqual(@as(u32, 101), child.world.getConst(child_tally_entity, Tally).?.value);
+    try testing.expect(child.world.isAlive(rollback_victim));
+    try testing.expectEqual(@as(u32, 9), child.world.getConst(rollback_victim, Tally).?.value);
+    try testing.expectEqual(@as(usize, 3), liveCount(&child.world));
+
+    // The next completed step starts from the restored state, not from the failed one.
+    rollback_fail = false;
+    rollback_despawn_victim = false;
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 201), child.world.getConst(child_tally_entity, Tally).?.value);
+    try testing.expect(child.world.isAlive(rollback_victim));
+    try testing.expectEqual(@as(usize, 4), liveCount(&child.world));
+}
+
+test "a failing manual tick restores the child world the same way" {
+    rollback_fail = false;
+    rollback_despawn_victim = false;
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    const id = try app.createSubApp(.{ .name = "tool.rollback", .run_mode = .manual });
+    const child = app.subApp(id).?;
+    try child.addSystem(.{ .name = "rollback.write", .stage = .update, .run = rollbackWriteSystem });
+    try child.addSystem(.{ .name = "rollback.fail", .stage = .update, .run = rollbackFailSystem, .after = &.{"rollback.write"} });
+    child_tally_entity = try child.world.spawn();
+    try child.world.set(child_tally_entity, Tally, .{ .value = 1 });
+
+    try app.tickSubApp(id, 1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 101), child.world.getConst(child_tally_entity, Tally).?.value);
+
+    rollback_fail = true;
+    defer rollback_fail = false;
+    try testing.expectError(error.RollbackProbeFailed, app.tickSubApp(id, 1.0 / 60.0));
+    try testing.expectEqual(@as(u32, 101), child.world.getConst(child_tally_entity, Tally).?.value);
+    try testing.expectEqual(@as(usize, 2), liveCount(&child.world));
+}
