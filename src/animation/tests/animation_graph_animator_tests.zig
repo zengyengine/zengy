@@ -113,6 +113,24 @@ fn evalScalarSink(_: *const animation.node_registry.NodeContext) animation.node_
     return null;
 }
 
+const RenamedScalarId = "test.renamed_scalar";
+const renamed_scalar_params = [_]animation.node_registry.ParamDesc{
+    .{ .name = "choice", .kind = .scalar, .default = .{ .scalar = 0 } },
+};
+const renamed_scalar_desc: animation.NodeDescriptor = .{
+    .id = RenamedScalarId,
+    .output = .{ .name = "out", .pin_type = .scalar },
+    .params = &renamed_scalar_params,
+    .evaluate = evalNamedScalar,
+};
+
+fn evalNamedScalar(ctx: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+    return switch (ctx.params[0]) {
+        .scalar => |value| animation.graph.PinValue{ .scalar = value },
+        else => error.ValueTypeMismatch,
+    };
+}
+
 const OffsetSkeletonId = "test.offset_skeleton";
 const TimePoseId = "test.time_pose";
 const offset_skeleton_inputs = [_]animation.node_registry.PinDesc{
@@ -738,7 +756,7 @@ fn makeRenamedHotReloadGraph(allocator: std.mem.Allocator) !animation.AnimationG
     defer b.deinit();
     try b.addNode("pose_idle", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = .{ .translation = .{ 0, 0, 0 } } } }});
     try b.addNode("pose_run", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = .{ .translation = .{ 8, 0, 0 } } } }});
-    try b.addNode("chooser", builtins.CONSTANT_SCALAR_ID, &.{.{ .name = "choice", .value = .{ .scalar = 0 } }});
+    try b.addNode("chooser", RenamedScalarId, &.{.{ .name = "choice", .value = .{ .scalar = 0 } }});
     try b.addNode("renamed_crossfade", builtins.STATE_MACHINE_ID, &.{.{ .name = "crossfade_duration", .value = .{ .scalar = 0.4 } }});
     try b.addNode("output", builtins.OUTPUT_ID, &.{});
     try b.connect("pose_idle", "out", "renamed_crossfade", "state0");
@@ -1199,6 +1217,7 @@ test "edited graph migration copies only explicitly mapped runtime overrides" {
     defer asset_svc.deinit();
     var registry = try builtinRegistry();
     defer registry.deinit();
+    _ = try registry.register(renamed_scalar_desc);
 
     var old_asset = try makeHotReloadGraph(testing.allocator, "crossfade");
     defer old_asset.deinit();
@@ -1221,7 +1240,7 @@ test "edited graph migration copies only explicitly mapped runtime overrides" {
     try edited.migrateEditedFrom(&old, &migration);
     try testing.expectEqual(@as(f64, 0), edited.time_s);
     const migrated = try edited.evaluate(0.1);
-    try testing.expectApproxEqAbs(@as(f32, 2), migrated.pose.translation[0], 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 8), migrated.pose.translation[0], 0.0001);
 
     var rejected_asset = try makeRenamedHotReloadGraph(testing.allocator);
     defer rejected_asset.deinit();

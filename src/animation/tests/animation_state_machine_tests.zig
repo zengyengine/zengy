@@ -1190,6 +1190,7 @@ test "AssetService loads .animctrl JSON and registers AnimationControllerAsset" 
         \\          "to_state": 2,
         \\          "duration_s": 0.25,
         \\          "mode": "crossfade",
+        \\          "condition_mode": "any",
         \\          "conditions": [
         \\            { "param_id": 1, "op": "gt", "threshold": 1 }
         \\          ]
