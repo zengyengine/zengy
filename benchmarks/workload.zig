@@ -22,6 +22,7 @@ const std = @import("std");
 /// work rather than steady-state allocations inside only the timed loop.
 pub const CountingAllocator = struct {
     backing: std.mem.Allocator,
+    mutex: std.atomic.Mutex = .unlocked,
     live_allocations: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     alloc_calls: u64 = 0,
     resize_calls: u64 = 0,
@@ -30,6 +31,19 @@ pub const CountingAllocator = struct {
     live_bytes: usize = 0,
     peak_live_bytes: usize = 0,
     total_allocated_bytes: u64 = 0,
+    untracked_frees: u64 = 0,
+
+    pub const Stats = struct {
+        alloc_calls: u64,
+        resize_calls: u64,
+        remap_calls: u64,
+        free_calls: u64,
+        live_bytes: usize,
+        peak_live_bytes: usize,
+        total_allocated_bytes: u64,
+        live_allocations: usize,
+        untracked_frees: u64,
+    };
 
     const vtable: std.mem.Allocator.VTable = .{
         .alloc = alloc,
@@ -43,8 +57,11 @@ pub const CountingAllocator = struct {
         return .{ .backing = backing };
     }
 
-    /// Releases the private allocation-size index. Call after every allocation made through this wrapper is freed.
+    /// Releases the private allocation-size index. No allocation operation may be in flight.
     pub fn deinit(self: *CountingAllocator) void {
+        self.lock();
+        defer self.mutex.unlock();
+        std.debug.assert(self.live_allocations.count() == 0);
         self.live_allocations.deinit(self.backing);
     }
 
@@ -55,16 +72,42 @@ pub const CountingAllocator = struct {
 
     /// Clears completed-operation counters while retaining currently live bytes.
     pub fn reset(self: *CountingAllocator) void {
+        self.lock();
+        defer self.mutex.unlock();
         self.alloc_calls = 0;
         self.resize_calls = 0;
         self.remap_calls = 0;
         self.free_calls = 0;
         self.peak_live_bytes = self.live_bytes;
         self.total_allocated_bytes = 0;
+        self.untracked_frees = 0;
+    }
+
+    /// Returns a consistent view of all counters and the tracked pointer index.
+    pub fn snapshot(self: *CountingAllocator) Stats {
+        self.lock();
+        defer self.mutex.unlock();
+        return .{
+            .alloc_calls = self.alloc_calls,
+            .resize_calls = self.resize_calls,
+            .remap_calls = self.remap_calls,
+            .free_calls = self.free_calls,
+            .live_bytes = self.live_bytes,
+            .peak_live_bytes = self.peak_live_bytes,
+            .total_allocated_bytes = self.total_allocated_bytes,
+            .live_allocations = self.live_allocations.count(),
+            .untracked_frees = self.untracked_frees,
+        };
+    }
+
+    fn lock(self: *CountingAllocator) void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
     }
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.mutex.unlock();
         const memory = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
         self.live_allocations.put(self.backing, @intFromPtr(memory), len) catch {
             self.backing.rawFree(memory[0..len], alignment, ret_addr);
@@ -77,6 +120,8 @@ pub const CountingAllocator = struct {
 
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.mutex.unlock();
         const old_len = self.live_allocations.get(@intFromPtr(memory.ptr)) orelse memory.len;
         self.live_allocations.ensureUnusedCapacity(self.backing, 1) catch return false;
         if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
@@ -88,6 +133,8 @@ pub const CountingAllocator = struct {
 
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.mutex.unlock();
         const old_len = self.live_allocations.get(@intFromPtr(memory.ptr)) orelse memory.len;
         self.live_allocations.ensureUnusedCapacity(self.backing, 1) catch return null;
         const moved = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
@@ -100,7 +147,12 @@ pub const CountingAllocator = struct {
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
-        const tracked_len = if (self.live_allocations.fetchRemove(@intFromPtr(memory.ptr))) |entry| entry.value else memory.len;
+        self.lock();
+        defer self.mutex.unlock();
+        const tracked_len = if (self.live_allocations.fetchRemove(@intFromPtr(memory.ptr))) |entry| entry.value else blk: {
+            self.untracked_frees += 1;
+            break :blk memory.len;
+        };
         self.backing.rawFree(memory, alignment, ret_addr);
         self.free_calls += 1;
         self.live_bytes -= tracked_len;
@@ -122,10 +174,11 @@ pub const CountingAllocator = struct {
 };
 
 /// Prints successful allocation counts, total bytes handed out and peak live bytes for a section.
-pub fn printAllocationStats(name: []const u8, counts: *const CountingAllocator) void {
+pub fn printAllocationStats(name: []const u8, counts: *CountingAllocator) void {
+    const stats = counts.snapshot();
     std.debug.print(
-        "   allocator {s}: alloc={d}, resize={d}, remap={d}, free={d}, bytes={d}, peak_live={d}\n",
-        .{ name, counts.alloc_calls, counts.resize_calls, counts.remap_calls, counts.free_calls, counts.total_allocated_bytes, counts.peak_live_bytes },
+        "   allocator {s}: alloc={d}, resize={d}, remap={d}, free={d}, bytes={d}, peak_live={d}, live={d}, untracked_free={d}\n",
+        .{ name, stats.alloc_calls, stats.resize_calls, stats.remap_calls, stats.free_calls, stats.total_allocated_bytes, stats.peak_live_bytes, stats.live_bytes, stats.untracked_frees },
     );
 }
 
@@ -284,7 +337,59 @@ test "counting allocator retains live allocation tracking when resize and remap 
     if (allocator.resize(bytes, 19)) bytes = bytes.ptr[0..19];
     if (allocator.remap(bytes, 7)) |moved| bytes = moved[0..7];
     allocator.free(bytes);
-    try std.testing.expectEqual(@as(usize, 0), counts.live_bytes);
-    try std.testing.expectEqual(@as(usize, 31), counts.peak_live_bytes);
-    try std.testing.expectEqual(@as(usize, 0), counts.live_allocations.count());
+    const stats = counts.snapshot();
+    try std.testing.expectEqual(@as(usize, 0), stats.live_bytes);
+    try std.testing.expectEqual(@as(usize, 31), stats.peak_live_bytes);
+    try std.testing.expectEqual(@as(usize, 0), stats.live_allocations);
+}
+
+const AllocatorStressWorker = struct {
+    allocator: std.mem.Allocator,
+    iterations: usize,
+    failed: *std.atomic.Value(bool),
+
+    fn run(worker: @This()) void {
+        for (0..worker.iterations) |iteration| {
+            const initial_len = 64 + iteration % 63;
+            var memory = worker.allocator.alloc(u8, initial_len) catch {
+                worker.failed.store(true, .release);
+                return;
+            };
+            @memset(memory, @intCast(iteration & 0xff));
+
+            const grown_len = memory.len + 128;
+            if (worker.allocator.resize(memory, grown_len)) memory = memory.ptr[0..grown_len];
+            const shrunk_len = @max(1, memory.len / 2);
+            if (worker.allocator.resize(memory, shrunk_len)) memory = memory.ptr[0..shrunk_len];
+            if (worker.allocator.remap(memory, memory.len + 512)) |remapped| memory = remapped;
+            worker.allocator.free(memory);
+        }
+    }
+};
+
+test "counting allocator tracking remains consistent under concurrent traffic" {
+    const thread_count = 8;
+    const iterations_per_thread = 256;
+    var counts = CountingAllocator.init(std.heap.smp_allocator);
+    defer counts.deinit();
+    var failed = std.atomic.Value(bool).init(false);
+    var threads: [thread_count]std.Thread = undefined;
+    for (&threads) |*thread| {
+        thread.* = try std.Thread.spawn(.{}, AllocatorStressWorker.run, .{AllocatorStressWorker{
+            .allocator = counts.allocator(),
+            .iterations = iterations_per_thread,
+            .failed = &failed,
+        }});
+    }
+    for (threads) |thread| thread.join();
+
+    const stats = counts.snapshot();
+    try std.testing.expect(!failed.load(.acquire));
+    try std.testing.expectEqual(@as(u64, thread_count * iterations_per_thread), stats.alloc_calls);
+    try std.testing.expectEqual(stats.alloc_calls, stats.free_calls);
+    try std.testing.expectEqual(@as(usize, 0), stats.live_bytes);
+    try std.testing.expectEqual(@as(usize, 0), stats.live_allocations);
+    try std.testing.expectEqual(@as(u64, 0), stats.untracked_frees);
+    try std.testing.expect(stats.peak_live_bytes > 0);
+    try std.testing.expect(stats.peak_live_bytes <= stats.total_allocated_bytes);
 }

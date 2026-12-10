@@ -112,6 +112,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Test concurrent benchmark allocator accounting
+        run: zig test benchmarks/workload.zig
       - name: Run benchmarks
         run: zig build run-bench -Doptimize=ReleaseFast 2>&1 | tee bench.txt
       - name: Check thresholds
