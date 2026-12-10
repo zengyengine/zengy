@@ -6,18 +6,6 @@ permissions:
   contents: read
 
 jobs:
-  architecture:
-    name: Architecture Boundaries
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Repository hygiene
-        run: python3 tools/ci/check_repository_hygiene.py
-      - name: Guard self-test
-        run: python3 tools/ci/check_architecture.py --self-test
-      - name: Check dependency boundaries
-        run: python3 tools/ci/check_architecture.py
-
   official-integrations:
     name: Explicit official package integration tests
     runs-on: ubuntu-24.04
@@ -29,31 +17,25 @@ jobs:
       - run: zig build test -Dofficial-integrations=true -Doptimize=ReleaseSafe --summary all
       - run: zig build run-village -Dofficial-integrations=true -Doptimize=ReleaseSafe
 
-  docs:
-    name: API Documentation (Headless Autodoc & AI Index)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-      - name: Generate and validate API docs
-        run: |
-          zig build docs -Dzengy-profile=headless
-          zig build docs-check -Dzengy-profile=headless
-      - name: Upload docs preview artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: zengy-api-docs-headless
-          path: zig-out/docs/
-          retention-days: 7
-
-  test:
-    name: Build & Test (${{ matrix.optimize }})
-    runs-on: ubuntu-24.04
+  platform-headless:
+    name: Headless SDK (${{ matrix.os }}, ${{ matrix.optimize }})
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        optimize: [ Debug, ReleaseSafe ]
+        include:
+          - os: ubuntu-24.04
+            optimize: Debug
+            checks: true
+          - os: ubuntu-24.04
+            optimize: ReleaseSafe
+            checks: false
+          - os: macos-15
+            optimize: Debug
+            checks: true
+          - os: macos-15
+            optimize: ReleaseSafe
+            checks: false
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -68,6 +50,24 @@ jobs:
           zig build run-cli -Doptimize=${{ matrix.optimize }}
           zig build run-cli -Dcli-cmd=packages -Doptimize=${{ matrix.optimize }}
           zig build run-cli -Dcli-cmd=test-scenario -Doptimize=${{ matrix.optimize }}
+      - name: Repository hygiene and architecture checks
+        if: matrix.checks
+        run: |
+          python3 tools/ci/check_repository_hygiene.py
+          python3 tools/ci/check_architecture.py --self-test
+          python3 tools/ci/check_architecture.py
+      - name: Generate and validate headless API docs
+        if: matrix.checks
+        run: |
+          zig build docs -Dzengy-profile=headless
+          zig build docs-check -Dzengy-profile=headless
+      - name: Upload Linux docs preview artifact
+        if: matrix.os == 'ubuntu-24.04' && matrix.optimize == 'Debug'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zengy-api-docs-headless
+          path: zig-out/docs/
+          retention-days: 7
 
   windows-cross:
     name: Cross-Compile Windows x64 Visual & Headless Targets
@@ -88,28 +88,6 @@ jobs:
         run: zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe --summary all
       - name: Require visual build targets
         run: zig build build-wgpu-examples -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe --summary all
-
-  macos:
-    name: Build & Test macOS arm64 (${{ matrix.optimize }})
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        optimize: [ Debug, ReleaseSafe ]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-      - name: Run unit, integration, and ABI tests
-        run: zig build test -Doptimize=${{ matrix.optimize }} --summary all
-      - name: Run headless ECS example
-        run: zig build run-headless -Doptimize=${{ matrix.optimize }}
-      - name: Run engine-cli diagnostics
-        run: |
-          zig build run-cli -Doptimize=${{ matrix.optimize }}
-          zig build run-cli -Dcli-cmd=packages -Doptimize=${{ matrix.optimize }}
-          zig build run-cli -Dcli-cmd=test-scenario -Doptimize=${{ matrix.optimize }}
 
   sanitize:
     name: ThreadSanitizer (parallel scheduler)
