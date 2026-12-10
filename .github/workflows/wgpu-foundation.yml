@@ -37,7 +37,9 @@ jobs:
         run: |
           $root = (Resolve-Path .deps/wgpu-native).Path
           zig build build-wgpu-examples "-Dwgpu-root=$root" -Doptimize=ReleaseSafe
-      - name: GPU conformance tests (optional on hosted Windows)
+      # Hosted Windows has no reliable hardware-adapter guarantee; opt in only on a runner that can complete readbacks.
+      - name: GPU conformance tests (opt-in via repository variable)
+        if: vars.ZENGY_ENABLE_GPU_CONFORMANCE == 'true'
         shell: pwsh
         run: |
           $root = (Resolve-Path .deps/wgpu-native).Path
