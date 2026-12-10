@@ -8,8 +8,9 @@
 //! - the file itself, as the primary bytes of kind `source_kind`;
 //! - one typed `Definition` sub-asset per scene, labelled by the scene name, so `project://scenes/enemy.zsn#Enemy`
 //!   yields the `Enemy` scene (grammar v1 has exactly one scene per document);
-//! - the asset dependencies that the scene names (`@asset("...")`), loaded through the host. The service's dependency
-//!   graph tracks them, and a dependency that cannot load fails the whole load.
+//! - the asset dependencies that the scene names (`@asset("...")`) and source documents named by v2 `include`,
+//!   loaded through the host. The service's dependency graph tracks them, and a dependency that cannot load fails
+//!   the whole load.
 //!
 //! A failed load publishes nothing. The service rolls back the sub-assets, the dependency handles and the primary bytes.
 //! Template references are not loaded here: the catalog resolves them when the scene is lowered.
@@ -31,10 +32,7 @@ pub const source_kind = "zengy.zsn.source";
 /// Kind string of every named scene sub-asset.
 pub const scene_kind = "zengy.scene.composition";
 
-/// One scene that a document includes from another document. `parseSource` never fills `ParsedSource.includes`:
-/// it passes no include resolver to `zsn.parse`, so a version 2 `include` fails with `NoIncludeResolver`.
-/// Deferred: resolving includes through the asset host. The host's dependency loads must run before the parse
-/// can read the included text, which needs an AssetLoadContext change outside the A06 batch that added the syntax.
+/// One scene that a document includes from another document.
 pub const Include = struct {
     /// Asset URI of the included scene, with its `#label`.
     uri: []const u8,
@@ -44,8 +42,7 @@ pub const Include = struct {
 pub const ParsedSource = struct {
     /// The scene of the document. The caller owns it and releases it with `deinit`.
     definition: Definition,
-    /// Scenes the document includes. Borrowed from the parse: valid until `definition` is released. Always empty
-    /// today, because the loader supplies no include resolver (see `Include`).
+    /// References used by `include` statements, borrowed from the definition arena until `definition` is released.
     includes: []const Include = &.{},
 };
 
@@ -57,8 +54,58 @@ pub fn parseSource(
     catalog: *const binding.Catalog,
     name: []const u8,
 ) zsn.ParseError!ParsedSource {
-    const scene = try zsn.parse(allocator, source, catalog, .{ .source_name = name }, null);
-    return .{ .definition = scene };
+    return parseSourceWithResolver(allocator, source, catalog, name, null);
+}
+
+/// Parses a ZSN document with an optional resolver. The loader passes a resolver backed by its asset host; callers
+/// that provide no resolver retain `zsn.parse`'s `NoIncludeResolver` behavior. Include references are copied into
+/// the returned definition's arena. Errors: every error of `zsn.parse`, including `NoIncludeResolver`.
+pub fn parseSourceWithResolver(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    catalog: *const binding.Catalog,
+    name: []const u8,
+    resolver: ?zsn.Resolver,
+) zsn.ParseError!ParsedSource {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    var state: ResolveState = .{ .allocator = scratch.allocator(), .inner = resolver };
+    var scene = zsn.parse(allocator, source, catalog, .{
+        .source_name = name,
+        .resolver = if (resolver != null) .{ .context = &state, .resolve = resolveAndRecord } else null,
+    }, null) catch |err| {
+        if (state.out_of_memory) return error.OutOfMemory;
+        return err;
+    };
+    errdefer scene.deinit();
+    const include_arena = scene.arena.allocator();
+    const includes = try include_arena.alloc(Include, state.references.items.len);
+    for (state.references.items, includes) |reference, *include| {
+        include.* = .{ .uri = try include_arena.dupe(u8, reference) };
+    }
+    return .{ .definition = scene, .includes = includes };
+}
+
+const ResolveState = struct {
+    allocator: std.mem.Allocator,
+    inner: ?zsn.Resolver,
+    references: std.ArrayList([]const u8) = .empty,
+    out_of_memory: bool = false,
+};
+
+fn resolveAndRecord(context: ?*anyopaque, reference: []const u8) zsn.ResolveError![]const u8 {
+    const state: *ResolveState = if (context) |raw| @ptrCast(@alignCast(raw)) else return error.Unreadable;
+    const inner = state.inner orelse return error.NotFound;
+    const text = try inner.resolve(inner.context, reference);
+    const copy = state.allocator.dupe(u8, reference) catch {
+        state.out_of_memory = true;
+        return error.Unreadable;
+    };
+    state.references.append(state.allocator, copy) catch {
+        state.out_of_memory = true;
+        return error.Unreadable;
+    };
+    return text;
 }
 
 const vtable: assets.AssetLoaderVTable = .{ .load = load };
@@ -78,12 +125,38 @@ pub fn register(service: *assets.AssetService, catalog: *const binding.Catalog, 
 fn load(ctx: *assets.AssetLoadContext, source: []const u8) anyerror!void {
     const raw = ctx.loader_context orelse return error.MissingCatalog;
     const catalog: *const binding.Catalog = @ptrCast(@alignCast(raw));
-    var parsed = try parseSource(ctx.allocator, source, catalog, ctx.uri);
+    var resolve_state = AssetResolveState{ .ctx = ctx };
+    var parsed = parseSourceWithResolver(ctx.allocator, source, catalog, ctx.uri, .{
+        .context = &resolve_state,
+        .resolve = resolveAssetInclude,
+    }) catch |err| {
+        if (resolve_state.out_of_memory) return error.OutOfMemory;
+        return err;
+    };
     errdefer parsed.definition.deinit();
-    for (parsed.includes) |include| _ = try ctx.loadDependency(include.uri);
     for (parsed.definition.asset_dependencies) |dependency| _ = try ctx.loadDependency(dependency.uri);
     try ctx.setPrimaryBytes(source_kind, source);
     // Last step: on success the context owns the scene and releases it on rollback. A failure before this point
     // releases the scene through `errdefer`, and nothing that can fail follows it.
     _ = try ctx.addTypedSubAssetValue(Definition, parsed.definition.name, scene_kind, parsed.definition);
+}
+
+const AssetResolveState = struct {
+    ctx: *assets.AssetLoadContext,
+    out_of_memory: bool = false,
+};
+
+fn resolveAssetInclude(context: ?*anyopaque, reference: []const u8) zsn.ResolveError![]const u8 {
+    const state: *AssetResolveState = if (context) |raw| @ptrCast(@alignCast(raw)) else return error.Unreadable;
+    const hash = std.mem.lastIndexOfScalar(u8, reference, '#') orelse return error.NotFound;
+    if (hash == 0) return error.NotFound;
+    const uri = state.ctx.resolveRelativeUri(state.ctx.temp_allocator, reference[0..hash]) catch |err| {
+        if (err == error.OutOfMemory) state.out_of_memory = true;
+        return error.NotFound;
+    };
+    const dependency = state.ctx.loadDependency(uri) catch |err| {
+        if (err == error.OutOfMemory) state.out_of_memory = true;
+        return error.NotFound;
+    };
+    return state.ctx.getDependencyBytes(dependency) orelse error.Unreadable;
 }

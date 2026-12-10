@@ -1,5 +1,5 @@
-//! Canonical writer for ZSN, the textual scene notation (A06.4). It turns a `Definition` into ZSN
-//! version 1 text that `zsn.parse` reads back to a definition with the same fingerprint.
+//! Canonical writer for ZSN, the textual scene notation (A06.4). It writes version 1 by default and
+//! accepts explicit version 2 include and field-set operations when callers still own that source data.
 //!
 //! The output is canonical, so one definition always gives the same bytes:
 //! - Entities are written depth first. Roots and the children of each entity follow the byte order of
@@ -16,14 +16,8 @@
 //! - Each asset dependency is written as `@asset("uri")` at every component string equal to its URI.
 //!   A relation is written inside its source entity, and its target may be declared later.
 //!
-//! The definition is flat: includes and nested field patches are already applied, and the IR keeps no patch
-//! records. A nested patched field is therefore written as an ordinary nested value of its component, and an
-//! included entity as an ordinary entity under its parent. The writer never prints `include` or `patch`, which
-//! keeps every output in version 1.
-//!
-//! Deferred: emitting nested patch records. Writing them would need the IR to keep patch and include records,
-//! a redesign of the composition IR that is outside the A06 batch that added nested field paths. Until then a
-//! round trip is checked by fingerprint, and the nested values it prints are ordinary values.
+//! A `Definition` does not retain include or patch provenance. Version 2 operations therefore come from explicit
+//! writer options: the base definition is written first, then includes, then field-set patches in order.
 //!
 //! Not every definition has a ZSN version 1 form. The writer rejects template use, template references
 //! and asset dependencies that no component value names, because the grammar has no way to write them.
@@ -39,6 +33,7 @@ const definition = @import("definition.zig");
 const binding = @import("binding.zig");
 const validate = @import("validate.zig");
 const zsn = @import("zsn.zig");
+const patch_mod = @import("patch.zig");
 
 const ReflectValue = engine.ReflectValue;
 const ObjectField = ReflectValue.ObjectField;
@@ -61,15 +56,46 @@ pub const WriteError = definition.Error || error{
     /// The definition uses a construct that ZSN version 1 cannot express: template use, template
     /// references, or an asset dependency that no component value names.
     UnsupportedFeature,
+    /// A requested patch operation is not expressible by the ZSN v2 grammar.
+    UnsupportedPatch,
     /// A scene, node, kind, field or variant name, a string, a number or an asset dependency cannot be
     /// written so that `zsn.parse` reads back the same definition.
     InvalidValue,
+    /// An include URI, alias, parent, or argument cannot be represented by the ZSN grammar.
+    InvalidInclude,
 };
 
 /// Options of the writer.
 pub const Options = struct {
     /// Bounds that the written document must satisfy. With the same limits, `zsn.parse` accepts the output.
     limits: zsn.Limits = .{},
+    /// Output grammar version. Version 1 rejects non-empty `includes` or `patches`.
+    version: Version = .v1,
+    /// Includes to emit. Each one is placed at scene scope or inside `parent`.
+    includes: []const IncludeUse = &.{},
+    /// Ordered `.set` patches to emit after includes. Other patch kinds are not represented by current ZSN syntax.
+    patches: []const patch_mod.Patch = &.{},
+};
+
+/// Grammar version emitted by the writer.
+pub const Version = enum { v1, v2 };
+
+/// One source include statement. The included scene's roots become children of `parent`, or remain roots when null.
+pub const IncludeUse = struct {
+    /// Full scene reference such as `project://scenes/enemy.zsn#Enemy`.
+    uri: []const u8,
+    /// Include alias used to scope imported node ids.
+    alias: []const u8,
+    /// Optional node that hosts the included roots.
+    parent: ?[]const u8 = null,
+    /// Arguments passed to the included scene's declared parameters.
+    arguments: []const IncludeArgument = &.{},
+};
+
+/// One named value passed to an include's declared parameters.
+pub const IncludeArgument = struct {
+    name: []const u8,
+    value: ReflectValue,
 };
 
 /// Writes `def` as ZSN text in memory that the caller owns. `catalog` normalizes component values and
@@ -83,7 +109,7 @@ pub fn writeAlloc(
 ) WriteError![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var plan = try Plan.init(arena.allocator(), catalog, def, options.limits);
+    var plan = try Plan.init(arena.allocator(), catalog, def, options);
     const length = try plan.measure();
     const bytes = try allocator.alloc(u8, length);
     errdefer allocator.free(bytes);
@@ -104,7 +130,7 @@ pub fn writeBuffer(
 ) WriteError![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var plan = try Plan.init(arena.allocator(), catalog, def, options.limits);
+    var plan = try Plan.init(arena.allocator(), catalog, def, options);
     const length = try plan.measure();
     if (length > buffer.len) return error.NoSpaceLeft;
     var out: Out = .{ .buffer = buffer[0..length] };
@@ -117,11 +143,100 @@ const component_reserved = [_][]const u8{ "entity", "relation", "include", "patc
 /// Reserved first words of a relation kind: `required` comes between `relation` and the kind.
 const relation_reserved = [_][]const u8{"required"};
 
+fn cloneIncludes(allocator: std.mem.Allocator, def: *const Definition, source: []const IncludeUse) WriteError![]const IncludeUse {
+    const result = try allocator.alloc(IncludeUse, source.len);
+    for (source, result, 0..) |include, *dst, index| {
+        const hash = std.mem.lastIndexOfScalar(u8, include.uri, '#') orelse return error.InvalidInclude;
+        if (hash == 0 or hash + 1 == include.uri.len or !isName(include.uri[hash + 1 ..]) or !isName(include.alias)) return error.InvalidInclude;
+        for (source[0..index]) |earlier| {
+            if (std.mem.eql(u8, earlier.alias, include.alias)) return error.InvalidInclude;
+        }
+        if (include.parent) |parent| {
+            if (!definitionHasNode(def, parent)) return error.InvalidInclude;
+        }
+        const args = try allocator.alloc(IncludeArgument, include.arguments.len);
+        for (include.arguments, args, 0..) |arg, *owned, arg_index| {
+            if (!isName(arg.name)) return error.InvalidInclude;
+            for (include.arguments[0..arg_index]) |earlier| {
+                if (std.mem.eql(u8, earlier.name, arg.name)) return error.InvalidInclude;
+            }
+            var value = arg.value.clone(allocator) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidValue;
+            try prepareValue(&value);
+            owned.* = .{ .name = try allocator.dupe(u8, arg.name), .value = value };
+        }
+        dst.* = .{
+            .uri = try allocator.dupe(u8, include.uri),
+            .alias = try allocator.dupe(u8, include.alias),
+            .parent = if (include.parent) |parent| try allocator.dupe(u8, parent) else null,
+            .arguments = args,
+        };
+    }
+    return result;
+}
+
+fn cloneSetPatches(allocator: std.mem.Allocator, source: []const patch_mod.Patch) WriteError![]const patch_mod.Patch {
+    const result = try allocator.alloc(patch_mod.Patch, source.len);
+    for (source, result) |operation, *dst| switch (operation) {
+        .set => |set| {
+            if (!isZsnPatchPath(set.path)) return error.InvalidValue;
+            var value = set.value.clone(allocator) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidValue;
+            try prepareValue(&value);
+            dst.* = .{ .set = .{
+                .node = try allocator.dupe(u8, set.node),
+                .component = .{
+                    .namespace = try allocator.dupe(u8, set.component.namespace),
+                    .name = try allocator.dupe(u8, set.component.name),
+                    .version = set.component.version,
+                },
+                .path = try allocator.dupe(u8, set.path),
+                .value = value,
+            } };
+        },
+        else => return error.UnsupportedPatch,
+    };
+    return result;
+}
+
+fn definitionHasNode(def: *const Definition, id: []const u8) bool {
+    for (def.nodes) |node| if (std.mem.eql(u8, node.id, id)) return true;
+    return false;
+}
+
+/// ZSN v2 patch keys support identifier fields and numeric bracket indices, without reflection-path escapes.
+fn isZsnPatchPath(path: []const u8) bool {
+    var i: usize = 0;
+    while (true) {
+        const start = i;
+        while (i < path.len and (isNameStart(path[i]) or (path[i] >= '0' and path[i] <= '9'))) : (i += 1) {}
+        if (i == start or !isNameStart(path[start])) return false;
+        while (i < path.len) {
+            if (path[i] == '.') {
+                i += 1;
+                break;
+            }
+            if (path[i] == '[') {
+                i += 1;
+                const digits = i;
+                while (i < path.len and std.ascii.isDigit(path[i])) : (i += 1) {}
+                if (digits == i or i >= path.len or path[i] != ']') return false;
+                i += 1;
+                continue;
+            }
+            return false;
+        }
+        if (i == path.len) return true;
+    }
+}
+
 /// Everything the writer needs, computed once. Values are normalized and checked in `init`, so the
 /// two emit passes (measure, then write) only fail on length.
 const Plan = struct {
     def: *const Definition,
     limits: zsn.Limits,
+    version: Version,
+    includes: []const IncludeUse,
+    patches: []const patch_mod.Patch,
+    extra_dependencies: []const definition.AssetReference,
     /// Node indexes ordered by (parent id, node id). Roots have no parent, so they sort first.
     entity_order: []usize,
     /// Relation indexes ordered by (source id, kind, target id).
@@ -130,16 +245,31 @@ const Plan = struct {
     components: []const []const Component,
     /// Set for each asset dependency once a component string names it in the current pass.
     dependency_used: []bool,
+    extra_dependency_used: []bool,
 
     fn init(
         arena: std.mem.Allocator,
         catalog: *const binding.Catalog,
         def: *const Definition,
-        limits: zsn.Limits,
+        options: Options,
     ) WriteError!Plan {
         try validate.checkDefinition(arena, def.structure(), catalog, null);
         if (!isName(def.name)) return error.InvalidValue;
-        if (def.nodes.len > limits.max_nodes) return error.LimitExceeded;
+        if (def.nodes.len > options.limits.max_nodes) return error.LimitExceeded;
+        if (options.version == .v1 and (options.includes.len != 0 or options.patches.len != 0)) return error.UnsupportedFeature;
+        if (options.includes.len > options.limits.max_includes) return error.LimitExceeded;
+        const includes = try cloneIncludes(arena, def, options.includes);
+        const patches = try cloneSetPatches(arena, options.patches);
+        var extra_dependencies: []const definition.AssetReference = &.{};
+        if (patches.len != 0) {
+            var effective = try patch_mod.variant(arena, def, .{ .catalog = catalog, .patches = patches });
+            defer effective.deinit();
+            const copied = try arena.alloc(definition.AssetReference, effective.asset_dependencies.len);
+            for (effective.asset_dependencies, copied) |dependency, *dst| {
+                dst.* = .{ .uri = try arena.dupe(u8, dependency.uri) };
+            }
+            extra_dependencies = copied;
+        }
         if (def.template_refs.len != 0) return error.UnsupportedFeature;
         for (def.nodes) |node| {
             if (node.template != null) return error.UnsupportedFeature;
@@ -179,14 +309,21 @@ const Plan = struct {
 
         const used = try arena.alloc(bool, def.asset_dependencies.len);
         @memset(used, false);
+        const extra_used = try arena.alloc(bool, extra_dependencies.len);
+        @memset(extra_used, false);
 
         return .{
             .def = def,
-            .limits = limits,
+            .limits = options.limits,
+            .version = options.version,
+            .includes = includes,
+            .patches = patches,
+            .extra_dependencies = extra_dependencies,
             .entity_order = entity_order,
             .relation_order = relation_order,
             .components = components,
             .dependency_used = used,
+            .extra_dependency_used = extra_used,
         };
     }
 
@@ -200,19 +337,25 @@ const Plan = struct {
 
     fn emit(self: *Plan, out: *Out) WriteError!void {
         @memset(self.dependency_used, false);
+        @memset(self.extra_dependency_used, false);
         try out.bytes("zsn ");
-        try out.decimal(u32, zsn.version_1);
+        try out.decimal(u32, if (self.version == .v1) zsn.version_1 else zsn.version_2);
         try out.bytes(";\nscene ");
         try out.bytes(self.def.name);
         const roots = self.childRange(null);
-        if (roots.start == roots.end) {
+        if (roots.start == roots.end and self.includeCount(null) == 0 and self.patches.len == 0) {
             try out.bytes(" {}\n");
         } else {
             try out.bytes(" {\n");
             for (self.entity_order[roots.start..roots.end]) |index| try self.writeEntity(out, index, 1);
+            try self.writeIncludes(out, null, 1);
+            try self.writePatches(out, 1);
             try out.bytes("}\n");
         }
         for (self.dependency_used) |used| {
+            if (!used) return error.UnsupportedFeature;
+        }
+        for (self.extra_dependency_used) |used| {
             if (!used) return error.UnsupportedFeature;
         }
     }
@@ -226,7 +369,8 @@ const Plan = struct {
         const components = self.components[index];
         const relations = self.relationRange(node.id);
         const children = self.childRange(node.id);
-        const members = components.len + (relations.end - relations.start) + (children.end - children.start);
+        const includes = self.includeCount(node.id);
+        const members = components.len + (relations.end - relations.start) + (children.end - children.start) + includes;
 
         try out.indent(depth);
         try out.bytes("entity ");
@@ -258,11 +402,61 @@ const Plan = struct {
             try writeNodeId(out, relation.target);
             try out.bytes(");\n");
         }
+        try self.writeIncludes(out, node.id, depth + 1);
         for (self.entity_order[children.start..children.end]) |child| {
             try self.writeEntity(out, child, depth + 1);
         }
         try out.indent(depth);
         try out.bytes("}\n");
+    }
+
+    fn includeCount(self: *const Plan, parent: ?[]const u8) usize {
+        var count: usize = 0;
+        for (self.includes) |include| {
+            if (optionalTextEql(include.parent, parent)) count += 1;
+        }
+        return count;
+    }
+
+    fn writeIncludes(self: *Plan, out: *Out, parent: ?[]const u8, depth: u32) WriteError!void {
+        for (self.includes) |include| {
+            if (!optionalTextEql(include.parent, parent)) continue;
+            if (depth > self.limits.max_nesting) return error.NestingTooDeep;
+            try out.indent(depth);
+            try out.bytes("include ");
+            try writeQuoted(out, include.uri);
+            try out.bytes(" as ");
+            try out.bytes(include.alias);
+            if (include.arguments.len > 0) {
+                try out.byte('(');
+                for (include.arguments, 0..) |argument, index| {
+                    if (index > 0) try out.bytes(", ");
+                    try out.bytes(argument.name);
+                    try out.bytes(": ");
+                    try self.writeValue(out, &argument.value, depth + 1);
+                }
+                try out.byte(')');
+            }
+            try out.bytes(";\n");
+        }
+    }
+
+    fn writePatches(self: *Plan, out: *Out, depth: u32) WriteError!void {
+        for (self.patches) |operation| switch (operation) {
+            .set => |set| {
+                try out.indent(depth);
+                try out.bytes("patch ");
+                try writeNodeId(out, set.node);
+                try out.byte(' ');
+                try writeKind(out, set.component);
+                try out.bytes(" { ");
+                try out.bytes(set.path);
+                try out.bytes(": ");
+                try self.writeValue(out, &set.value, depth + 2);
+                try out.bytes(" }\n");
+            },
+            else => return error.UnsupportedPatch,
+        };
     }
 
     /// Writes `{ name: value, ... }`. Each field value is written at `value_depth`.
@@ -320,14 +514,24 @@ const Plan = struct {
     /// A string equal to an asset dependency becomes `@asset("uri")`, which the parser records again.
     /// Other strings are bare when they are names, and quoted otherwise.
     fn writeString(self: *Plan, out: *Out, text: []const u8) WriteError!void {
+        var is_asset = false;
         for (self.def.asset_dependencies, self.dependency_used) |dependency, *used| {
             if (std.mem.eql(u8, dependency.uri, text)) {
                 used.* = true;
-                try out.bytes("@asset(");
-                try writeQuoted(out, text);
-                try out.bytes(")");
-                return;
+                is_asset = true;
             }
+        }
+        for (self.extra_dependencies, self.extra_dependency_used) |dependency, *used| {
+            if (std.mem.eql(u8, dependency.uri, text)) {
+                used.* = true;
+                is_asset = true;
+            }
+        }
+        if (is_asset) {
+            try out.bytes("@asset(");
+            try writeQuoted(out, text);
+            try out.bytes(")");
+            return;
         }
         if (isName(text) and !isLiteralWord(text)) return out.bytes(text);
         try writeQuoted(out, text);
@@ -362,6 +566,11 @@ const Plan = struct {
         return .{ .start = lo, .end = end };
     }
 };
+
+fn optionalTextEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
+}
 
 /// Half-open range of positions in one of the plan's orders.
 const Range = struct {

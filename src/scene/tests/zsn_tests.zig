@@ -1931,6 +1931,48 @@ test "a nested patch writes as its flattened value in version 1 and reads back e
     try expectSameFingerprint(&patched, &reparsed);
 }
 
+test "version 2 writer preserves explicit includes and nested set patches" {
+    const base_source =
+        \\zsn 1;
+        \\scene Shapes {
+        \\    entity body { test.Numbers { triple: [1, 2, 3], maybe: some({ x: 0.5 }) } }
+        \\}
+    ;
+    var base = try parseSource(base_source);
+    defer base.deinit();
+    const includes = [_]zsn_writer.IncludeUse{.{
+        .uri = enemy_reference,
+        .alias = "base",
+        .arguments = &.{.{ .name = "health", .value = .{ .float = 300 } }},
+    }};
+    const patches = [_]composition.Patch{.{ .set = .{
+        .node = "body",
+        .component = .{ .namespace = "test", .name = "Numbers", .version = 1 },
+        .path = "maybe.x",
+        .value = .{ .float = 2.5 },
+    } }};
+
+    const text = try zsn_writer.writeAlloc(testing.allocator, &catalog, &base, .{
+        .version = .v2,
+        .includes = &includes,
+        .patches = &patches,
+    });
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.startsWith(u8, text, "zsn 2;\n"));
+    try testing.expect(std.mem.indexOf(u8, text, "include \"project://scenes/enemy.zsn#Enemy\" as base(health: 300.0);") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "patch body test.Numbers@1 { maybe.x: 2.5 }") != null);
+
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    var generated = try parseComposed(text, &documents);
+    defer generated.deinit();
+    var expected = try parseComposed(
+        "zsn 2; scene Shapes { entity body { test.Numbers { triple: [1, 2, 3], maybe: some({ x: 0.5 }) } } include \"project://scenes/enemy.zsn#Enemy\" as base(health: 300); patch body test.Numbers@1 { maybe.x: 2.5 } }",
+        &documents,
+    );
+    defer expected.deinit();
+    try expectSameFingerprint(&expected, &generated);
+}
+
 test "nested field path errors name the path and its location" {
     const head =
         \\zsn 2;
