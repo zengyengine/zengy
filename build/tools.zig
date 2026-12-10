@@ -75,7 +75,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     b.installArtifact(bench_exe);
     const run_bench = b.addRunArtifact(bench_exe);
-    // `zig build run-bench -Dbench-quick=true` runs the suite with the smaller sizes of the A10 sections (21-25).
+    // `zig build run-bench -Dbench-quick=true` runs the suite with the smaller sizes of the A10 sections (21-27).
     if (b.option(bool, "bench-quick", "Run the benchmark suite with smaller sizes in sections 21-25") orelse false) {
         run_bench.addArg("--quick");
     }
@@ -91,4 +91,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const ui_bindings_test = b.addTest(.{ .root_module = ui_bindings_test_mod });
     const ui_bindings_test_step = b.step("test-bench-ui-bindings", "Test the reactive UI binding benchmark workload");
     ui_bindings_test_step.dependOn(&b.addRunArtifact(ui_bindings_test).step);
+
+    const filtered_query_test_mod = b.createModule(.{
+        .root_source_file = b.path("benchmarks/ecs_filtered_query.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    filtered_query_test_mod.addImport("engine", engine_mod);
+    const filtered_query_test = b.addTest(.{ .root_module = filtered_query_test_mod });
+    const filtered_query_test_step = b.step("test-bench-ecs-filtered-query", "Test the wide filtered ECS query benchmark workload");
+    filtered_query_test_step.dependOn(&b.addRunArtifact(filtered_query_test).step);
 }

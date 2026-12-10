@@ -7,7 +7,7 @@
 //! 4. `UiTree.layoutTree` + `UiTree.paint` (1,000 nodes)
 //! 5. `Scene` 2D transform propagation (1,000 entities)
 //!
-//! Run with: `zig build run-bench -Doptimize=ReleaseFast`. Add `-Dbench-quick=true` for smaller sizes in sections 21-25
+//! Run with: `zig build run-bench -Doptimize=ReleaseFast`. Add `-Dbench-quick=true` for smaller sizes in sections 21-27
 //! (the binary takes `--quick`; see `workload.zig`).
 
 const std = @import("std");
@@ -31,6 +31,7 @@ const reflection_bench = @import("reflection.zig");
 const prefab_instance_bench = @import("prefab_instance.zig");
 const hot_reload_bench = @import("hot_reload.zig");
 const ui_bindings_bench = @import("ui_bindings.zig");
+const ecs_filtered_query_bench = @import("ecs_filtered_query.zig");
 const workload = @import("workload.zig");
 
 const Position = struct { x: f32 = 0, y: f32 = 0 };
@@ -420,6 +421,9 @@ pub fn main(init: std.process.Init) !void {
     allocation_counts.reset();
     try ui_bindings_bench.run(measured_allocator, io, options);
     workload.printAllocationStats("UI bindings", &allocation_counts);
+    allocation_counts.reset();
+    try ecs_filtered_query_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("filtered ECS query", &allocation_counts);
 }
 
 fn runPluginCompositionBenchmarks(allocator: std.mem.Allocator, io: std.Io) !void {
