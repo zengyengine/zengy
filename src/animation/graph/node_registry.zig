@@ -21,6 +21,10 @@ pub const NodeError = error{
     MissingPoseSource,
     /// The Animator pose supplied to the evaluation has no bone for the node's target.
     UnknownPoseTarget,
+    /// A stateful node did not receive the per-instance storage declared by its descriptor.
+    MissingNodeState,
+    /// A stateful node received a runtime parameter value outside its supported range.
+    InvalidParamValue,
 };
 
 /// Read-only data for one node evaluation. The evaluator builds it on the stack for each call;
@@ -43,10 +47,14 @@ pub const NodeContext = struct {
     /// per bone of `pose_source`. Owned by the evaluator. A skeleton node writes every entry and returns
     /// `.{ .skeleton_pose = skeleton_out }`; it must not keep the slice after the call.
     skeleton_out: ?[]pose_mod.BonePose = null,
+    /// Zero-initialized, per-instance mutable bytes for stateful nodes. Its size is declared by
+    /// `NodeDescriptor.state_size`, it stays aligned to 16 bytes, and it is valid only during evaluation.
+    /// Nodes must store only bounded value state here; the evaluator frees it with the graph instance.
+    node_state: []u8 = &.{},
 };
 
 /// Evaluate callback. Returns the output value, or `null` for a node without an output pin.
-/// Callbacks must not allocate, must not mutate shared state, and must depend only on `ctx`.
+/// Callbacks must not allocate or mutate shared state; stateful nodes may mutate only their own `ctx.node_state`.
 pub const NodeEvaluateFn = *const fn (ctx: *const NodeContext) NodeError!?graph.PinValue;
 
 /// Errors a parameter validator may return. `compileGraph` reports each name unchanged as a `CompileError`
@@ -95,6 +103,9 @@ pub const NodeDescriptor = struct {
     output: ?PinDesc = null,
     /// Parameters in declaration order. At most `graph.MAX_PARAMS_PER_NODE`, with at most one clip parameter.
     params: []const ParamDesc = &.{},
+    /// Per-instance mutable state bytes, zero-initialized at instance creation. Maximum 256 bytes;
+    /// state has 16-byte alignment and no destructor, so it must not own external allocations.
+    state_size: usize = 0,
     /// Evaluate callback invoked once per frame for each node of this type.
     evaluate: NodeEvaluateFn,
     /// Optional compile-time check of the resolved parameters (see `NodeValidateFn`). `null` accepts every value.
@@ -128,6 +139,8 @@ pub const RegisterError = error{
     ParamTypeMismatch,
     /// More than one clip parameter. The instance attaches a single clip payload per node.
     TooManyClipParams,
+    /// The node requested more than the supported 256 bytes of per-instance state.
+    NodeStateTooLarge,
 };
 
 /// Index-stable store of node descriptors keyed by `NodeDescriptor.id`.
@@ -162,6 +175,7 @@ pub const NodeRegistry = struct {
         if (self.by_id.contains(desc.id)) return error.DuplicateNodeType;
         if (desc.inputs.len > graph.MAX_PINS_PER_NODE) return error.TooManyInputs;
         if (desc.params.len > graph.MAX_PARAMS_PER_NODE) return error.TooManyParams;
+        if (desc.state_size > 256) return error.NodeStateTooLarge;
 
         for (desc.inputs, 0..) |pin, i| {
             if (!graph.isValidIdentifier(pin.name)) return error.InvalidPinName;
@@ -198,6 +212,7 @@ pub const NodeRegistry = struct {
             .inputs = try dupeInputs(a, desc.inputs),
             .output = if (desc.output) |out| try dupePin(a, out) else null,
             .params = try dupeParams(a, desc.params),
+            .state_size = desc.state_size,
             .evaluate = desc.evaluate,
             .validate = desc.validate,
         };

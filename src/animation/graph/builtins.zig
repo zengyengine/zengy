@@ -101,6 +101,8 @@ pub const LAYER_OVERRIDE_ID = "builtin.layer_override";
 /// against, usually the rest pose; the Animator layer path reads it from the bone's rest pose. A weight of `0` gives
 /// `base` bit for bit.
 pub const LAYER_ADDITIVE_ID = "builtin.layer_additive";
+/// Type ID of the per-instance state machine node. It selects one of seven pose inputs and crossfades on change.
+pub const STATE_MACHINE_ID = "builtin.state_machine";
 
 const constant_scalar_params = [_]ParamDesc{
     .{ .name = "value", .kind = .scalar, .default = .{ .scalar = 0 } },
@@ -176,6 +178,19 @@ const layer_additive_inputs = [_]PinDesc{
     .{ .name = "layer", .pin_type = .pose },
     .{ .name = "reference", .pin_type = .pose },
     .{ .name = "weight", .pin_type = .scalar, .required = false },
+};
+const state_machine_inputs = [_]PinDesc{
+    .{ .name = "state0", .pin_type = .pose, .required = false },
+    .{ .name = "state1", .pin_type = .pose, .required = false },
+    .{ .name = "state2", .pin_type = .pose, .required = false },
+    .{ .name = "state3", .pin_type = .pose, .required = false },
+    .{ .name = "state4", .pin_type = .pose, .required = false },
+    .{ .name = "state5", .pin_type = .pose, .required = false },
+    .{ .name = "state6", .pin_type = .pose, .required = false },
+    .{ .name = "selection", .pin_type = .scalar },
+};
+const state_machine_params = [_]ParamDesc{
+    .{ .name = "crossfade_duration", .kind = .scalar, .default = .{ .scalar = 0.2 } },
 };
 const layer_params = [_]ParamDesc{
     .{ .name = "default_weight", .kind = .scalar, .default = .{ .scalar = 1.0 } },
@@ -264,6 +279,15 @@ const layer_additive_desc: NodeDescriptor = .{
     .params = &layer_params,
     .evaluate = evalLayerAdditive,
 };
+const state_machine_desc: NodeDescriptor = .{
+    .id = STATE_MACHINE_ID,
+    .inputs = &state_machine_inputs,
+    .output = .{ .name = "out", .pin_type = .pose },
+    .params = &state_machine_params,
+    .state_size = @sizeOf(StateMachineNodeState),
+    .evaluate = evalStateMachine,
+    .validate = validateStateMachine,
+};
 
 /// Registers every built-in node type in `registry`, in the order listed in this file. The newest types come
 /// last so the registry indices of older types do not change.
@@ -282,6 +306,67 @@ pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.Reg
     _ = try registry.register(blend_space_2d_desc);
     _ = try registry.register(layer_override_desc);
     _ = try registry.register(layer_additive_desc);
+    _ = try registry.register(state_machine_desc);
+}
+
+const StateMachineNodeState = struct {
+    initialized: bool = false,
+    transitioning: bool = false,
+    current_state: u8 = 0,
+    elapsed_s: f32 = 0,
+    duration_s: f32 = 0,
+    outgoing_pose: BonePose = .{},
+    last_pose: BonePose = .{},
+};
+
+fn validateStateMachine(params: []const graph.ParamValue) node_registry.ValidateError!void {
+    const duration = switch (params[0]) {
+        .scalar => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    if (!std.math.isFinite(duration) or duration < 0) return error.InvalidParamValue;
+}
+
+fn evalStateMachine(ctx: *const NodeContext) NodeError!?PinValue {
+    if (ctx.node_state.len != @sizeOf(StateMachineNodeState)) return error.MissingNodeState;
+    const state: *StateMachineNodeState = @ptrCast(@alignCast(ctx.node_state.ptr));
+    const requested = try requiredScalar(ctx.inputs[7] orelse return error.MissingInput);
+    const selected_float = if (std.math.isFinite(requested)) @round(requested) else 0;
+    const selected: u8 = @intFromFloat(std.math.clamp(selected_float, 0, 6));
+    const requested_pose = try requiredPose(ctx, selected);
+    const duration = try scalarParam(ctx, 0);
+    if (!std.math.isFinite(duration) or duration < 0) return error.InvalidParamValue;
+
+    if (!state.initialized) {
+        state.initialized = true;
+        state.current_state = selected;
+        state.last_pose = requested_pose;
+        return PinValue{ .pose = requested_pose };
+    }
+
+    if (selected != state.current_state) {
+        state.outgoing_pose = state.last_pose;
+        state.current_state = selected;
+        state.elapsed_s = 0;
+        state.duration_s = duration;
+        state.transitioning = duration > 0;
+        if (!state.transitioning) {
+            state.last_pose = requested_pose;
+            return PinValue{ .pose = requested_pose };
+        }
+    }
+
+    if (!state.transitioning) {
+        state.last_pose = requested_pose;
+        return PinValue{ .pose = requested_pose };
+    }
+
+    state.elapsed_s = @min(state.duration_s, state.elapsed_s + ctx.delta_s);
+    const alpha = state.elapsed_s / state.duration_s;
+    const result = pose_math.blendPose(state.outgoing_pose, requested_pose, alpha);
+    state.last_pose = result;
+    if (alpha >= 1) state.transitioning = false;
+    return PinValue{ .pose = result };
 }
 
 fn scalarParam(ctx: *const NodeContext, index: usize) NodeError!f32 {

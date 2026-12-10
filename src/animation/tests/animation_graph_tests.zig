@@ -81,6 +81,70 @@ test "blend of two constant poses evaluates to the expected value" {
     try testing.expectApproxEqAbs(@as(f32, 1.0), value.pose.scale[0], 1e-5);
 }
 
+test "graph instance parameters are mutable per instance and validated by node and parameter name" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildBlendGraph(&b, 0.25);
+    var asset = b.finish();
+    defer asset.deinit();
+
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var instance = try animation.GraphInstance.init(testing.allocator, &svc, owner, plan);
+    defer _ = instance.deinit();
+
+    try instance.setParam("blend", "default_weight", .{ .scalar = 0.75 });
+    const value = try instance.evaluate(1.0 / 60.0);
+    try testing.expectApproxEqAbs(@as(f32, 7.5), value.pose.translation[0], 1e-5);
+    try testing.expectError(error.UnknownParam, instance.setParam("missing", "default_weight", .{ .scalar = 0.5 }));
+    try testing.expectError(error.UnknownParam, instance.setParam("blend", "missing", .{ .scalar = 0.5 }));
+    try testing.expectError(error.ParamKindMismatch, instance.setParam("blend", "default_weight", .{ .pose = .{} }));
+}
+
+test "state machine graph node keeps per-instance state and crossfades selected poses" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try addConstPose(&b, "idle", 0);
+    try addConstPose(&b, "walk", 10);
+    try b.addNode("selection", builtins.CONSTANT_SCALAR_ID, &.{.{ .name = "value", .value = .{ .scalar = 0 } }});
+    try b.addNode("machine", builtins.STATE_MACHINE_ID, &.{.{ .name = "crossfade_duration", .value = .{ .scalar = 0.5 } }});
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("idle", "out", "machine", "state0");
+    try b.connect("walk", "out", "machine", "state1");
+    try b.connect("selection", "out", "machine", "selection");
+    try b.connect("machine", "out", "result", "in");
+    try b.setOutput("result");
+    var asset = b.finish();
+    defer asset.deinit();
+
+    var first = try animation.GraphInstance.init(testing.allocator, &svc, owner, try animation.compileGraph(testing.allocator, &registry, &asset, null));
+    defer _ = first.deinit();
+    var second = try animation.GraphInstance.init(testing.allocator, &svc, owner + 1, try animation.compileGraph(testing.allocator, &registry, &asset, null));
+    defer _ = second.deinit();
+
+    try testing.expectApproxEqAbs(@as(f32, 0), (try first.evaluate(0)).pose.translation[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0), (try second.evaluate(0)).pose.translation[0], 1e-5);
+    try first.setParam("machine", "crossfade_duration", .{ .scalar = -1 });
+    try testing.expectError(error.InvalidParamValue, first.evaluate(0.1));
+    try testing.expectEqual(@as(f64, 0), first.time_s);
+    try first.setParam("machine", "crossfade_duration", .{ .scalar = 0.5 });
+    try first.setParam("selection", "value", .{ .scalar = 1 });
+    try testing.expectApproxEqAbs(@as(f32, 5), (try first.evaluate(0.25)).pose.translation[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0), (try second.evaluate(0.25)).pose.translation[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 10), (try first.evaluate(0.25)).pose.translation[0], 1e-5);
+}
+
 test "scalar weight pin overrides the default_weight parameter" {
     var registry = try builtinRegistry();
     defer registry.deinit();

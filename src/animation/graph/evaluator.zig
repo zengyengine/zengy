@@ -37,6 +37,8 @@ pub const Evaluator = struct {
     /// Skeleton-pose storage, owned by the evaluator. It holds `plan.slot_count` regions of `bone_count` poses,
     /// one region per slot, sized by `reserveSkeleton`. A region is valid for the output of its slot only.
     skeleton_storage: []graph.BonePose = &.{},
+    /// Zero-initialized storage for persistent node-local value state, aligned in 16-byte words.
+    node_state_storage: []u128 = &.{},
     /// Scratch input array reused by every step. Entries are written before each callback reads them.
     input_buf: [graph.MAX_PINS_PER_NODE]?graph.PinValue = undefined,
 
@@ -49,6 +51,7 @@ pub const Evaluator = struct {
     pub fn deinit(self: *Evaluator) void {
         if (self.slots.len > 0) self.allocator.free(self.slots);
         if (self.skeleton_storage.len > 0) self.allocator.free(self.skeleton_storage);
+        if (self.node_state_storage.len > 0) self.allocator.free(self.node_state_storage);
         self.* = undefined;
     }
 
@@ -69,11 +72,19 @@ pub const Evaluator = struct {
     /// small, so calling it again for the same plan is free. Call during setup or prewarm, not per frame.
     /// Errors: `error.OutOfMemory`; the previous storage is kept on failure.
     pub fn prepare(self: *Evaluator, plan: *const compiler.CompiledPlan) std.mem.Allocator.Error!void {
-        if (self.slots.len >= plan.slot_count) return;
-        const fresh = try self.allocator.alloc(graph.PinValue, plan.slot_count);
-        @memset(fresh, graph.PinValue.zero(.scalar));
-        if (self.slots.len > 0) self.allocator.free(self.slots);
-        self.slots = fresh;
+        if (self.slots.len < plan.slot_count) {
+            const fresh = try self.allocator.alloc(graph.PinValue, plan.slot_count);
+            @memset(fresh, graph.PinValue.zero(.scalar));
+            if (self.slots.len > 0) self.allocator.free(self.slots);
+            self.slots = fresh;
+        }
+        const state_words = std.mem.alignForward(usize, plan.state_bytes, 16) / 16;
+        if (self.node_state_storage.len < state_words) {
+            const fresh = try self.allocator.alloc(u128, state_words);
+            @memset(fresh, 0);
+            if (self.node_state_storage.len > 0) self.allocator.free(self.node_state_storage);
+            self.node_state_storage = fresh;
+        }
     }
 
     /// Runs every step of `plan` once and returns the graph result. Equivalent to `evaluateWithPose`
@@ -130,6 +141,7 @@ pub const Evaluator = struct {
                 .time_s = time_s,
                 .pose_source = pose_source,
                 .skeleton_out = skeleton_out,
+                .node_state = if (step.state_size == 0) &.{} else self.nodeState(step),
             };
             const produced = try step.evaluate(&ctx);
             if (step.output_slot == graph.NO_SLOT) continue;
@@ -151,5 +163,12 @@ pub const Evaluator = struct {
     fn skeletonRegion(self: *Evaluator, slot: u32, bone_count: usize) []graph.BonePose {
         const start = @as(usize, slot) * bone_count;
         return self.skeleton_storage[start..][0..bone_count];
+    }
+
+    /// Returns the aligned persistent state slice for one plan step. The plan offsets and storage size were
+    /// validated during compilation and allocated by `prepare`.
+    fn nodeState(self: *Evaluator, step: compiler.Step) []u8 {
+        const bytes = std.mem.sliceAsBytes(self.node_state_storage);
+        return bytes[step.state_offset..][0..step.state_size];
     }
 };

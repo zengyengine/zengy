@@ -60,6 +60,8 @@ pub const CompileError = error{
 pub const Step = struct {
     /// Index of the node in `AnimationGraphAsset.nodes` (declaration order).
     node_index: u32,
+    /// Stable graph-local name of this node, used to address its instance parameters.
+    node_name: []const u8,
     /// Index of the node type in the registry the plan was compiled against. Informational.
     descriptor_index: u32,
     /// Stable type ID of the node (`NodeDescriptor.id`), copied into the plan. Hashed by the fingerprint.
@@ -74,7 +76,13 @@ pub const Step = struct {
     /// makes the evaluator provide `NodeContext.skeleton_out`.
     output_type: ?graph.PinType,
     /// Resolved parameters in descriptor parameter order: overrides applied, defaults filled in.
-    params: []const graph.ParamValue,
+    params: []graph.ParamValue,
+    /// Parameter names aligned with `params` in descriptor order.
+    param_names: []const []const u8,
+    /// Byte offset into instance-owned aligned state storage, or `graph.NO_SLOT` for a stateless node.
+    state_offset: u32,
+    /// Number of zero-initialized state bytes declared by this node.
+    state_size: u16,
 };
 
 /// Flat evaluation plan. Owns every slice and string it references.
@@ -96,6 +104,8 @@ pub const CompiledPlan = struct {
     /// `true` when any step produces a `skeleton_pose`. The evaluator then needs an Animator pose (for its
     /// bone count) and keeps skeleton storage; a plan with `false` needs neither.
     uses_skeleton: bool,
+    /// Total bytes needed for node state. Evaluator storage rounds this up to its 16-byte alignment.
+    state_bytes: u32,
 
     /// Frees the plan. The plan holds no references into the asset or the registry.
     pub fn deinit(self: *CompiledPlan) void {
@@ -111,10 +121,13 @@ pub const CompiledPlan = struct {
         hashInt(&h, u64, self.source_revision);
         hashInt(&h, u32, self.slot_count);
         hashInt(&h, u32, self.output_slot);
+        hashInt(&h, u32, self.state_bytes);
         hashInt(&h, u32, @backingInt(self.output_type));
         hashInt(&h, u64, self.steps.len);
         for (self.steps) |step| {
             hashInt(&h, u32, step.node_index);
+            hashInt(&h, u64, step.node_name.len);
+            h.update(step.node_name);
             hashInt(&h, u32, step.descriptor_index);
             hashInt(&h, u64, step.type_id.len);
             h.update(step.type_id);
@@ -123,7 +136,13 @@ pub const CompiledPlan = struct {
             hashInt(&h, u64, step.input_slots.len);
             for (step.input_slots) |slot| hashInt(&h, u32, slot);
             hashInt(&h, u64, step.params.len);
-            for (step.params) |param| hashParam(&h, param);
+            hashInt(&h, u32, step.state_offset);
+            hashInt(&h, u16, step.state_size);
+            for (step.params, step.param_names) |param, name| {
+                hashInt(&h, u64, name.len);
+                h.update(name);
+                hashParam(&h, param);
+            }
         }
         return h.final();
     }
@@ -179,7 +198,7 @@ pub fn compileGraph(
     }
 
     // Parameters: overrides first, then defaults for everything not overridden.
-    const resolved = try out.alloc([]const graph.ParamValue, n);
+    const resolved = try out.alloc([]graph.ParamValue, n);
     for (asset.nodes, 0..) |node, i| {
         const desc = registry.get(type_of[i]);
         const values = try out.alloc(graph.ParamValue, desc.params.len);
@@ -293,6 +312,7 @@ pub fn compileGraph(
     }
 
     const steps = try out.alloc(Step, n);
+    var total_state_bytes: usize = 0;
     for (order, 0..) |p, k| {
         const desc = registry.get(type_of[p]);
         const slots = try out.alloc(u32, desc.inputs.len);
@@ -301,6 +321,7 @@ pub fn compileGraph(
         }
         steps[k] = .{
             .node_index = p,
+            .node_name = try out.dupe(u8, asset.nodes[p].name),
             .descriptor_index = type_of[p],
             .type_id = try out.dupe(u8, desc.id),
             .evaluate = desc.evaluate,
@@ -308,6 +329,18 @@ pub fn compileGraph(
             .output_slot = slot_of[p],
             .output_type = out_type[p],
             .params = resolved[p],
+            .param_names = blk: {
+                const parameter_names = try out.alloc([]const u8, desc.params.len);
+                for (desc.params, parameter_names) |param, *name| name.* = try out.dupe(u8, param.name);
+                break :blk parameter_names;
+            },
+            .state_offset = if (desc.state_size == 0) graph.NO_SLOT else blk: {
+                total_state_bytes = std.mem.alignForward(usize, total_state_bytes, 16);
+                const offset: u32 = @intCast(total_state_bytes);
+                total_state_bytes += desc.state_size;
+                break :blk offset;
+            },
+            .state_size = @intCast(desc.state_size),
         };
     }
 
@@ -319,6 +352,7 @@ pub fn compileGraph(
         .output_slot = slot_of[result_source],
         .output_type = out_desc.inputs[0].pin_type,
         .uses_skeleton = uses_skeleton,
+        .state_bytes = @intCast(total_state_bytes),
     };
 }
 

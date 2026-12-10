@@ -18,6 +18,12 @@ pub const InstanceError = error{
     InvalidDelta,
     /// A leased clip was force-unloaded from the asset service after the instance acquired it.
     ReleasedAsset,
+    /// A node or parameter name passed to `setParam` is not present in this compiled graph.
+    UnknownParam,
+    /// A runtime value does not match the parameter's compiled kind.
+    ParamKindMismatch,
+    /// Clip parameters are leased when the instance is created and cannot be replaced at runtime.
+    ClipParamImmutable,
 } || evaluator.EvalError;
 
 /// A compiled graph bound to an asset service, with its own time and evaluation storage.
@@ -115,6 +121,30 @@ pub const GraphInstance = struct {
     /// call leaves graph time unchanged.
     pub fn evaluate(self: *GraphInstance, delta_s: f32) InstanceError!graph.PinValue {
         return self.evaluateWithPose(delta_s, null);
+    }
+
+    /// Updates a scalar, pose, or target parameter on this instance without changing the shared graph asset.
+    /// The new value is visible on the next successful evaluation. Clip parameters are fixed at initialization
+    /// because changing one also changes asset leases; rebuild the instance to use a different clip. Does not
+    /// allocate. Errors: `UnknownParam`, `ParamKindMismatch`, or `ClipParamImmutable`.
+    pub fn setParam(self: *GraphInstance, node_name: []const u8, param_name: []const u8, value: graph.ParamValue) error{
+        UnknownParam,
+        ParamKindMismatch,
+        ClipParamImmutable,
+    }!void {
+        for (self.plan.steps) |*step| {
+            if (!std.mem.eql(u8, step.node_name, node_name)) continue;
+            for (step.param_names, step.params) |name, *current| {
+                if (!std.mem.eql(u8, name, param_name)) continue;
+                if (std.meta.activeTag(value) != std.meta.activeTag(current.*)) return error.ParamKindMismatch;
+                switch (value) {
+                    .clip => return error.ClipParamImmutable,
+                    else => current.* = value,
+                }
+                return;
+            }
+        }
+        return error.UnknownParam;
     }
 
     /// Like `evaluate`, and passes `pose_source` (an Animator pose, see `animation.graph_animator`) to the
