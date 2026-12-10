@@ -1,5 +1,7 @@
 name: Full engine validation
 on:
+  push:
+    branches: [feat/architecture-0.4]
   workflow_call:
   workflow_dispatch:
 permissions:
