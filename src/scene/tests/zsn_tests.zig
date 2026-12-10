@@ -2211,11 +2211,24 @@ test "version 2 writer emits relation-removal patches and preserves the fingerpr
     defer expected.deinit();
     try expectSameFingerprint(&expected, &parsed);
 
-    const unsupported = [_]composition.Patch{.{ .add_child = .{ .parent = "alpha", .id = "child" } }};
-    try testing.expectError(error.UnsupportedPatch, zsn_writer.writeAlloc(testing.allocator, &catalog, &base, .{
+    const added_damage_name: []u8 = @constCast("damage");
+    var added_weapon_fields = [_]engine.ReflectValue.ObjectField{.{ .name = added_damage_name, .value = .{ .unsigned = 7 } }};
+    var added_weapon_components = [_]composition.Component{.{ .type_ref = weapon_ref, .value = .{ .object = &added_weapon_fields } }};
+    const additions = [_]composition.Patch{
+        .{ .add_child = .{ .parent = "alpha", .id = "shield", .components = &added_weapon_components } },
+        .{ .set = .{ .node = "shield", .component = weapon_ref, .path = "damage", .value = .{ .unsigned = 9 } } },
+    };
+    const with_child = try zsn_writer.writeAlloc(testing.allocator, &catalog, &base, .{
         .version = .v2,
-        .patches = &unsupported,
-    }));
+        .patches = &additions,
+    });
+    defer testing.allocator.free(with_child);
+    try testing.expect(std.mem.indexOf(u8, with_child, "entity shield {\n            test.Weapon@1 { damage: 9 }") != null);
+    var parsed_child = try parseSource(with_child);
+    defer parsed_child.deinit();
+    var expected_child = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &additions });
+    defer expected_child.deinit();
+    try expectSameFingerprint(&expected_child, &parsed_child);
 }
 
 test "version 2 writer emits nested include paths for relation-removal endpoints" {

@@ -18,7 +18,8 @@
 //!
 //! A `Definition` does not retain include or patch provenance. Version 2 operations therefore come from explicit
 //! writer options: the base definition is written first, then includes, then field-set/reset, component-removal and
-//! relation-removal patches in order.
+//! relation-removal patches in order. Added-child patches are materialized as nested `entity` declarations; later
+//! field/component-removal patches to those children are folded into the emitted entity.
 //!
 //! Not every definition has a ZSN version 1 form. The writer rejects template use, template references
 //! and asset dependencies that no component value names, because the grammar has no way to write them.
@@ -101,7 +102,9 @@ pub const Options = struct {
     version: Version = .v1,
     /// Includes to emit. Each one is placed at scene scope or inside `parent`.
     includes: []const IncludeUse = &.{},
-    /// Ordered field-set/reset, component-removal and relation-removal patches to emit after includes. Other patch kinds are unsupported.
+    /// Ordered field-set/reset, component-removal, add-child and relation-removal patches to emit after includes.
+    /// Added children are written as entity declarations; later field/removal patches targeting them are folded into
+    /// the entity. Other patch kinds are unsupported.
     patches: []const patch_mod.Patch = &.{},
 };
 
@@ -204,6 +207,7 @@ fn cloneIncludes(allocator: std.mem.Allocator, def: *const Definition, source: [
 
 fn clonePatches(allocator: std.mem.Allocator, def: *const Definition, source: []const patch_mod.Patch) WriteError![]const patch_mod.Patch {
     const result = try allocator.alloc(patch_mod.Patch, source.len);
+    var added_nodes: std.StringHashMapUnmanaged(void) = .empty;
     for (source, result) |operation, *dst| switch (operation) {
         .set => |set| {
             if (!isZsnPatchPath(set.path)) return error.InvalidValue;
@@ -222,7 +226,7 @@ fn clonePatches(allocator: std.mem.Allocator, def: *const Definition, source: []
         },
         .reset => |reset| {
             if (!isZsnResetPath(reset.path)) return error.InvalidValue;
-            if (!definitionHasNode(def, reset.node) or std.mem.indexOfScalar(u8, reset.node, '/') != null) return error.InvalidValue;
+            if ((!definitionHasNode(def, reset.node) and !added_nodes.contains(reset.node)) or std.mem.indexOfScalar(u8, reset.node, '/') != null) return error.InvalidValue;
             if (!isKindWritable(reset.component, &.{ "entity", "relation", "include", "patch", "remove" })) return error.InvalidValue;
             dst.* = .{ .reset = .{
                 .node = try allocator.dupe(u8, reset.node),
@@ -235,7 +239,7 @@ fn clonePatches(allocator: std.mem.Allocator, def: *const Definition, source: []
             } };
         },
         .remove_component => |selector| {
-            if (!definitionHasNode(def, selector.node) or std.mem.indexOfScalar(u8, selector.node, '/') != null) return error.InvalidValue;
+            if ((!definitionHasNode(def, selector.node) and !added_nodes.contains(selector.node)) or std.mem.indexOfScalar(u8, selector.node, '/') != null) return error.InvalidValue;
             if (!isKindWritable(selector.component, &.{ "entity", "relation", "include", "patch", "remove" })) return error.InvalidValue;
             dst.* = .{ .remove_component = .{
                 .node = try allocator.dupe(u8, selector.node),
@@ -258,6 +262,29 @@ fn clonePatches(allocator: std.mem.Allocator, def: *const Definition, source: []
                 .source = try allocator.dupe(u8, remove.source),
                 .target = try allocator.dupe(u8, remove.target),
             } };
+        },
+        .add_child => |add| {
+            if (!definition.isValidNodeId(add.id)) return error.InvalidValue;
+            if (add.template != null) return error.UnsupportedFeature;
+            const components = try allocator.alloc(Component, add.components.len);
+            for (add.components, components) |component, *copy| {
+                var value = component.value.clone(allocator) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidValue;
+                try prepareValue(&value);
+                copy.* = .{
+                    .type_ref = .{
+                        .namespace = try allocator.dupe(u8, component.type_ref.namespace),
+                        .name = try allocator.dupe(u8, component.type_ref.name),
+                        .version = component.type_ref.version,
+                    },
+                    .value = value,
+                };
+            }
+            dst.* = .{ .add_child = .{
+                .parent = if (add.parent) |parent| try allocator.dupe(u8, parent) else null,
+                .id = try allocator.dupe(u8, add.id),
+                .components = components,
+            } };
+            try added_nodes.put(allocator, add.id, {});
         },
         else => return error.UnsupportedPatch,
     };
@@ -305,6 +332,8 @@ fn isZsnResetPath(path: []const u8) bool {
 /// two emit passes (measure, then write) only fail on length.
 const Plan = struct {
     def: *const Definition,
+    /// Base nodes plus children introduced by `add_child` patches, with supported later edits folded in.
+    nodes: []const Node,
     limits: zsn.Limits,
     version: Version,
     includes: []const IncludeUse,
@@ -334,9 +363,47 @@ const Plan = struct {
         const includes = try cloneIncludes(arena, def, options.includes);
         const patches = try clonePatches(arena, def, options.patches);
         var extra_dependencies: []const definition.AssetReference = &.{};
+        var output_nodes: []const Node = def.nodes;
         if (patches.len != 0) {
             var effective = try patch_mod.variant(arena, def, .{ .catalog = catalog, .patches = patches });
             defer effective.deinit();
+            if (effective.nodes.len > options.limits.max_nodes) return error.LimitExceeded;
+            var additions: std.ArrayList(Node) = .empty;
+            for (effective.nodes) |node| {
+                if (definitionHasNode(def, node.id)) continue;
+                var was_added = false;
+                for (patches) |operation| switch (operation) {
+                    .add_child => |add| if (std.mem.eql(u8, add.id, node.id)) {
+                        was_added = true;
+                        break;
+                    },
+                    else => {},
+                };
+                if (!was_added) return error.UnsupportedPatch;
+                if (node.template != null) return error.UnsupportedFeature;
+                const added_components = try arena.alloc(Component, node.components.len);
+                for (node.components, added_components) |component, *copy| {
+                    copy.* = .{
+                        .type_ref = .{
+                            .namespace = try arena.dupe(u8, component.type_ref.namespace),
+                            .name = try arena.dupe(u8, component.type_ref.name),
+                            .version = component.type_ref.version,
+                        },
+                        .value = component.value.clone(arena) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidValue,
+                    };
+                }
+                try additions.append(arena, .{
+                    .id = try arena.dupe(u8, node.id),
+                    .parent = if (node.parent) |parent| try arena.dupe(u8, parent) else null,
+                    .components = added_components,
+                });
+            }
+            if (additions.items.len != 0) {
+                const owned_nodes = try arena.alloc(Node, def.nodes.len + additions.items.len);
+                @memcpy(owned_nodes[0..def.nodes.len], def.nodes);
+                @memcpy(owned_nodes[def.nodes.len..], additions.items);
+                output_nodes = owned_nodes;
+            }
             const copied = try arena.alloc(definition.AssetReference, effective.asset_dependencies.len);
             for (effective.asset_dependencies, copied) |dependency, *dst| {
                 dst.* = .{ .uri = try arena.dupe(u8, dependency.uri) };
@@ -354,8 +421,8 @@ const Plan = struct {
             }
         }
 
-        const components = try arena.alloc([]const Component, def.nodes.len);
-        for (def.nodes, components) |node, *slot| {
+        const components = try arena.alloc([]const Component, output_nodes.len);
+        for (output_nodes, components) |node, *slot| {
             const list = try arena.alloc(Component, node.components.len);
             for (node.components, list) |component, *written| {
                 if (!isKindWritable(component.type_ref, &component_reserved)) return error.InvalidValue;
@@ -372,9 +439,9 @@ const Plan = struct {
             if (!isKindWritable(relation.relation, &relation_reserved)) return error.InvalidValue;
         }
 
-        const entity_order = try arena.alloc(usize, def.nodes.len);
+        const entity_order = try arena.alloc(usize, output_nodes.len);
         for (entity_order, 0..) |*slot, i| slot.* = i;
-        std.mem.sort(usize, entity_order, def.nodes, entityLessThan);
+        std.mem.sort(usize, entity_order, output_nodes, entityLessThan);
 
         const relation_order = try arena.alloc(usize, def.relations.len);
         for (relation_order, 0..) |*slot, i| slot.* = i;
@@ -387,6 +454,7 @@ const Plan = struct {
 
         return .{
             .def = def,
+            .nodes = output_nodes,
             .limits = options.limits,
             .version = options.version,
             .includes = includes,
@@ -438,7 +506,7 @@ const Plan = struct {
     /// value needs `depth + 2`.
     fn writeEntity(self: *Plan, out: *Out, index: usize, depth: u32) WriteError!void {
         if (depth > self.limits.max_nesting) return error.NestingTooDeep;
-        const node = self.def.nodes[index];
+        const node = self.nodes[index];
         const components = self.components[index];
         const relations = self.relationRange(node.id);
         const children = self.childRange(node.id);
@@ -517,6 +585,7 @@ const Plan = struct {
     fn writePatches(self: *Plan, out: *Out, depth: u32) WriteError!void {
         for (self.patches) |operation| switch (operation) {
             .set => |set| {
+                if (self.isAddedNode(set.node)) continue;
                 try out.indent(depth);
                 try out.bytes("patch ");
                 try writeNodeId(out, set.node);
@@ -529,6 +598,7 @@ const Plan = struct {
                 try out.bytes(" }\n");
             },
             .reset => |reset| {
+                if (self.isAddedNode(reset.node)) continue;
                 try out.indent(depth);
                 try out.bytes("patch ");
                 try writeNodeId(out, reset.node);
@@ -539,6 +609,7 @@ const Plan = struct {
                 try out.bytes(" }\n");
             },
             .remove_component => |selector| {
+                if (self.isAddedNode(selector.node)) continue;
                 try out.indent(depth);
                 try out.bytes("patch ");
                 try writeNodeId(out, selector.node);
@@ -547,6 +618,7 @@ const Plan = struct {
                 try out.bytes(";\n");
             },
             .remove_relation => |remove| {
+                if (self.isAddedNode(remove.source) or self.isAddedNode(remove.target)) return error.UnsupportedPatch;
                 try out.indent(depth);
                 try out.bytes("unrelation ");
                 try writePatchNodePath(out, remove.source, self.includes);
@@ -556,8 +628,14 @@ const Plan = struct {
                 try writePatchNodePath(out, remove.target, self.includes);
                 try out.bytes(");\n");
             },
+            .add_child => {}, // Added children are emitted as nested entity declarations above.
             else => return error.UnsupportedPatch,
         };
+    }
+
+    fn isAddedNode(self: *const Plan, id: []const u8) bool {
+        if (definitionHasNode(self.def, id)) return false;
+        return definitionHasNodeNodes(self.nodes, id);
     }
 
     /// Writes `{ name: value, ... }`. Each field value is written at `value_depth`.
@@ -641,7 +719,7 @@ const Plan = struct {
     /// Returns the positions in `entity_order` whose parent is `parent`, or the roots for null.
     fn childRange(self: *const Plan, parent: ?[]const u8) Range {
         const key = parent orelse "";
-        const nodes = self.def.nodes;
+        const nodes = self.nodes;
         var lo: usize = 0;
         var hi: usize = self.entity_order.len;
         while (lo < hi) {
@@ -667,6 +745,11 @@ const Plan = struct {
         return .{ .start = lo, .end = end };
     }
 };
+
+fn definitionHasNodeNodes(nodes: []const Node, id: []const u8) bool {
+    for (nodes) |node| if (std.mem.eql(u8, node.id, id)) return true;
+    return false;
+}
 
 fn optionalTextEql(a: ?[]const u8, b: ?[]const u8) bool {
     if (a == null or b == null) return a == null and b == null;
