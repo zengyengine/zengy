@@ -160,14 +160,13 @@ fn buildModule(raw_app: *anyopaque) !void {
         .stage = .fixed_update,
         .run = sync.physicsHookAnchorSystem,
     });
-    try app.addSystem(.{
+    // Typed: the signature derives the step's access (writes PhysicsService, reads Time).
+    try app.addTypedSystem(.{
         .name = "physics.step",
         .sets = &.{sync.SetStep.name},
         .before_sets = &.{sync.SetSyncOut.name},
         .stage = .fixed_update,
-        .writes = engine.access.resources(.{physics_world.PhysicsService}),
-        .run = sync.physicsStepSystem,
-    });
+    }, sync.physicsStepTypedSystem);
     try app.addSystem(.{
         .name = "physics.sync_out",
         .sets = &.{sync.SetSyncOut.name},

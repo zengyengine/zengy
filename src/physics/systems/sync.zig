@@ -645,10 +645,22 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
     }
 }
 
-/// Executes the active physics backend step during `.fixed_update`.
+/// Raw form of the physics step: executes the active backend step during `.fixed_update`. It returns
+/// without error when `PhysicsService` is absent. The module registers `physicsStepTypedSystem` instead.
 pub fn physicsStepSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(physics_world.PhysicsService) orelse return;
     try svc.step(ctx.fixedDeltaSeconds());
+}
+
+/// Typed form of `physicsStepSystem`, registered with `App.addTypedSystem`. It writes `PhysicsService` and
+/// reads the fixed timestep from `Time`, which equals `SystemContext.fixedDeltaSeconds()` for the same
+/// scheduler. The module inserts `PhysicsService` before it registers this system and removes the system
+/// with its owner, so a missing service is a frame error here rather than a silent skip.
+pub fn physicsStepTypedSystem(
+    service: engine.system_params.ResMut(physics_world.PhysicsService),
+    time: engine.system_params.Res(engine.Time),
+) !void {
+    try service.get().step(time.get().fixed_delta_s);
 }
 
 /// Pulls dynamic body poses and velocities back into `LocalTransform3D` and `Velocity`.

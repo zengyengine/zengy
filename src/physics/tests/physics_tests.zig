@@ -2052,3 +2052,59 @@ test "P2: permanent InvalidDescriptor errors do not queue pending_collider_retri
     try std.testing.expect(!svc.pending_collider_retries.contains(e1));
     try std.testing.expect(!svc.pending_joint_retries.contains(je));
 }
+
+/// What the backend observed during one physics step, and the body pose after it.
+const StepOutcome = struct { calls: u32, last_dt: f32, pos_x: f32 };
+
+/// Runs one fixed step on a fresh app through the raw or the typed step system and reports the backend's view.
+/// The first tick creates the body and steps it once, identically in both runs; the measured step follows it.
+fn stepOnce(allocator: std.mem.Allocator, typed: bool) !StepOutcome {
+    var mock = MockBackend.init(allocator);
+    defer mock.deinit();
+
+    var app = engine.App.init(allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(42, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(42) catch {};
+
+    const e = try app.world.spawn();
+    try app.world.set(e, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(e, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(e, physics.GravityScale, .{ .scale = 0.0 });
+    try app.world.set(e, physics.Velocity, .{ .linear = .{ 60.0, 0.0, 0.0 } });
+
+    try app.tickFixed();
+
+    const calls_before = mock.step_calls;
+    var ctx = app.makeSystemContext(0);
+    if (typed) {
+        try engine.system_params.runner(physics.physicsStepTypedSystem)(&ctx);
+    } else {
+        try physics.physicsStepSystem(&ctx);
+    }
+
+    var keys = mock.bodies.keyIterator();
+    const body_id = keys.next().?.*;
+    return .{
+        .calls = mock.step_calls - calls_before,
+        .last_dt = mock.last_dt,
+        .pos_x = mock.getPose(body_id).?.pos[0],
+    };
+}
+
+test "A02: the typed physics step drives the backend exactly as the raw step does" {
+    const raw = try stepOnce(std.testing.allocator, false);
+    const typed = try stepOnce(std.testing.allocator, true);
+
+    try std.testing.expectEqual(raw.calls, typed.calls);
+    try std.testing.expectEqual(@as(u32, 1), typed.calls);
+    try std.testing.expectEqual(raw.last_dt, typed.last_dt);
+    try std.testing.expectEqual(raw.pos_x, typed.pos_x);
+    // Known output: velocity 60 for one step of 1/60 s, after the first tick already moved the body to x = 1.
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 60.0), typed.last_dt, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), typed.pos_x, 0.01);
+}
