@@ -797,6 +797,10 @@ fn appendU32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: u32) !vo
 }
 
 fn buildTestCharacterGlb(allocator: std.mem.Allocator) ![]u8 {
+    return buildTestCharacterGlbWithImageByte(allocator, 0x89);
+}
+
+fn buildTestCharacterGlbWithImageByte(allocator: std.mem.Allocator, image_first_byte: u8) ![]u8 {
     var bin: std.ArrayList(u8) = .empty;
     defer bin.deinit(allocator);
 
@@ -844,7 +848,7 @@ fn buildTestCharacterGlb(allocator: std.mem.Allocator) ![]u8 {
 
     // 9: embedded image bytes (4 bytes)
     const img_off = bin.items.len;
-    try bin.appendSlice(allocator, &.{ 0x89, 'P', 'N', 'G' });
+    try bin.appendSlice(allocator, &.{ image_first_byte, 'P', 'N', 'G' });
 
     while (bin.items.len % 4 != 0) try bin.append(allocator, 0);
 
@@ -1415,6 +1419,123 @@ test "Real GLB hot-reload preserves #Mesh0/Primitive0 handle, adds #Mesh1/Primit
     try testing.expect(svc.getSubAsset(scene_h.raw, "Mesh1/Primitive0") == null);
     try testing.expect(bridge.getMeshId(mesh1_added) == null);
     try testing.expect(bridge.removed_count >= 1);
+}
+
+test "GltfRuntimeBridge texture hot reload swaps GPU payload in place and preserves the previous texture on upload failure" {
+    const MockGpu = struct {
+        next_texture: u64 = 500,
+        upload_calls: usize = 0,
+        fail_on_call: ?usize = null,
+        fail_all: bool = false,
+        destroyed: std.ArrayList(u64) = .empty,
+        uploaded_image_markers: std.ArrayList(u8) = .empty,
+
+        fn uploadTexture(
+            ctx: *anyopaque,
+            _: *const render_3d.gltf.GltfTexture,
+            image: ?*const render_3d.gltf.GltfImage,
+            _: render_3d.ColorSpace,
+        ) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const call = self.upload_calls;
+            self.upload_calls += 1;
+            if (self.fail_all or self.fail_on_call == call) return error.OutOfDeviceMemory;
+            const source = image orelse return error.MissingImage;
+            const data = source.data orelse return error.MissingImage;
+            if (data.len == 0) return error.MissingImage;
+            try self.uploaded_image_markers.append(testing.allocator, data[0]);
+            const handle = self.next_texture;
+            self.next_texture += 1;
+            return handle;
+        }
+
+        fn destroyTexture(ctx: *anyopaque, handle: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed.append(testing.allocator, handle) catch unreachable;
+        }
+
+        fn hooks(self: *@This()) render_3d.GpuResourceHooks {
+            return .{
+                .context = self,
+                .upload_mesh = struct {
+                    fn call(_: *anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
+                        return 1;
+                    }
+                }.call,
+                .destroy_mesh = struct {
+                    fn call(_: *anyopaque, _: u64) void {}
+                }.call,
+                .upload_texture = uploadTexture,
+                .destroy_texture = destroyTexture,
+            };
+        }
+    };
+
+    const glb_v1 = try buildTestCharacterGlbWithImageByte(testing.allocator, 0x89);
+    defer testing.allocator.free(glb_v1);
+    const glb_v2 = try buildTestCharacterGlbWithImageByte(testing.allocator, 0x8a);
+    defer testing.allocator.free(glb_v2);
+    const glb_v3 = try buildTestCharacterGlbWithImageByte(testing.allocator, 0x8b);
+    defer testing.allocator.free(glb_v3);
+    const glb_v4 = try buildTestCharacterGlbWithImageByte(testing.allocator, 0x8c);
+    defer testing.allocator.free(glb_v4);
+
+    var source = assets.MemoryAssetSource.init(testing.allocator);
+    defer source.deinit();
+    try source.put("models/texture-swap.glb", glb_v1);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(source.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var mat_reg = try pbr.MaterialRegistry.init(testing.allocator);
+    defer mat_reg.deinit();
+    var gpu = MockGpu{};
+    defer gpu.destroyed.deinit(testing.allocator);
+    defer gpu.uploaded_image_markers.deinit(testing.allocator);
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+    try bridge.setGpuHooks(gpu.hooks());
+
+    const scene_handle = try svc.load(render_3d.gltf.GltfScene, "memory://models/texture-swap.glb");
+    const texture_asset = svc.getSubAsset(scene_handle.raw, "Texture0").?;
+    try bridge.uploadScene(&svc, &mat_reg, scene_handle.raw);
+    const logical_texture = bridge.getTextureId(texture_asset).?;
+    const first_gpu_texture = bridge.getGpuTextureHandle(logical_texture).?;
+    try testing.expectEqual(@as(u64, 500), first_gpu_texture);
+    try testing.expectEqual(@as(u8, 0x89), gpu.uploaded_image_markers.items[0]);
+
+    try source.put("models/texture-swap.glb", glb_v2);
+    try svc.reloadUri("memory://models/texture-swap.glb");
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+    try testing.expectEqual(logical_texture, bridge.getTextureId(texture_asset).?);
+    const second_gpu_texture = bridge.getGpuTextureHandle(logical_texture).?;
+    try testing.expectEqual(@as(u64, 501), second_gpu_texture);
+    try testing.expectEqualSlices(u64, &.{first_gpu_texture}, gpu.destroyed.items);
+    try testing.expectEqual(@as(u8, 0x8a), gpu.uploaded_image_markers.items[1]);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(texture_asset).?);
+
+    // A failed replacement must keep the currently bound GPU texture alive and mapped.
+    gpu.fail_all = true;
+    try source.put("models/texture-swap.glb", glb_v3);
+    try svc.reloadUri("memory://models/texture-swap.glb");
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+    try testing.expectEqual(logical_texture, bridge.getTextureId(texture_asset).?);
+    try testing.expectEqual(second_gpu_texture, bridge.getGpuTextureHandle(logical_texture).?);
+    try testing.expectEqualSlices(u64, &.{first_gpu_texture}, gpu.destroyed.items);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_failed, svc.getGpuState(texture_asset).?);
+
+    // A later valid reload retries against the same logical ID, then retires the old GPU handle.
+    gpu.fail_all = false;
+    try source.put("models/texture-swap.glb", glb_v4);
+    try svc.reloadUri("memory://models/texture-swap.glb");
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+    try testing.expectEqual(logical_texture, bridge.getTextureId(texture_asset).?);
+    try testing.expectEqual(@as(u64, 502), bridge.getGpuTextureHandle(logical_texture).?);
+    try testing.expectEqualSlices(u64, &.{ first_gpu_texture, second_gpu_texture }, gpu.destroyed.items);
+    try testing.expectEqual(@as(u8, 0x8c), gpu.uploaded_image_markers.items[2]);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(texture_asset).?);
 }
 
 test "AssetService.cookAsset + loadCookedBytes round-trips typed gltf.MeshData and GltfMeshAsset preserves skinning" {
