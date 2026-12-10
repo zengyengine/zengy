@@ -478,7 +478,7 @@ pub const CellStreamer = struct {
         runtime.staged_reservation = plan_and_stage_slots;
         self.reserved_staged_entities += runtime.staged_reservation;
         runtime.opts = opts;
-        runtime.link_cursor = if (opts.link == null) owned_plan.entities.len else 0;
+        runtime.link_cursor = if (opts.link == null and !prefab_mod.hasLinks(owned_plan.entities, opts)) owned_plan.entities.len else 0;
         self.setState(runtime, .ready);
         return true;
     }
@@ -828,7 +828,7 @@ pub const CellStreamer = struct {
                 runtime.activation_hook_finished = false;
                 runtime.participant_entered = false;
                 runtime.participants_deactivated = false;
-                runtime.link_cursor = if (runtime.opts.link == null) plan.entities.len else 0;
+                runtime.link_cursor = if (runtime.opts.link == null and !prefab_mod.hasLinks(plan.entities, runtime.opts)) plan.entities.len else 0;
                 self.setState(runtime, .activating);
                 report.operations += 1;
                 report.state_transitions += 1;
@@ -869,22 +869,20 @@ pub const CellStreamer = struct {
                 if (runtime.link_cursor < plan.entities.len) {
                     const index = runtime.link_cursor;
                     const prepared = plan.entities[index];
+                    var parent_handle: ?engine.EntityHandle = null;
                     if (prepared.parent) |parent| {
                         const parent_index: usize = @intCast(parent);
                         if (parent_index >= runtime.spawned_count) {
                             self.failActivation(runtime, error.InvalidPreparedPlan, .failed);
                             return error.InvalidPreparedPlan;
                         }
-                        runtime.opts.link.?(runtime.opts.link_ctx, world, runtime.handles[index], runtime.handles[parent_index]) catch |err| {
-                            self.failActivation(runtime, err, .failed);
-                            return err;
-                        };
-                    } else if (runtime.opts.root_parent) |root| {
-                        runtime.opts.link.?(runtime.opts.link_ctx, world, runtime.handles[index], root) catch |err| {
-                            self.failActivation(runtime, err, .failed);
-                            return err;
-                        };
+                        parent_handle = runtime.handles[parent_index];
                     }
+                    // Same link owner as `prefab.instantiate`: the World's ChildOf relation unless a custom link is set.
+                    prefab_mod.linkChild(runtime.opts, world, runtime.handles[index], parent_handle) catch |err| {
+                        self.failActivation(runtime, err, .failed);
+                        return err;
+                    };
                     runtime.link_cursor += 1;
                     report.operations += 1;
                     return true;

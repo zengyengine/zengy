@@ -6,13 +6,17 @@
 //! `(local entity id, stable type id, field name)`, never memory offsets.
 //!
 //! `instantiate` is batched and atomic: everything is decoded, migrated, and overridden first;
-//! entities are then spawned and filled, and any failure despawns what was created. Parenting is
-//! delegated to a caller-provided link function so the package works with any hierarchy
-//! implementation (for example `scene.graph.reparent`).
+//! entities are then spawned and filled, and any failure despawns what was created. A prefab hierarchy
+//! is linked through the World's single hierarchy owner, the `ChildOf` relation of `scene.graph`
+//! (`graph.reparent`), so an instance is detached, cleaned up and cloned under the same rules as any
+//! scene subtree. A caller may replace that link with `InstantiateOptions.link`.
 
 const std = @import("std");
 const engine = @import("engine");
 const assets = @import("assets");
+const scene = @import("scene");
+
+const graph = scene.graph;
 
 pub const MODULE_OWNER_ID: u64 = 2030;
 
@@ -43,8 +47,14 @@ pub const Override = struct {
     value: engine.reflection.FieldValue,
 };
 
-/// Callback that attaches `child` under `parent` in the caller's hierarchy implementation.
+/// Callback that attaches `child` under `parent`. The default is `graphLink`, which uses the World's hierarchy owner.
 pub const LinkFn = *const fn (ctx: ?*anyopaque, world: *engine.World, child: engine.EntityHandle, parent: engine.EntityHandle) anyerror!void;
+
+/// Default `LinkFn`: attaches `child` under `parent` through `scene.graph.reparent`, which writes the `ChildOf` edge
+/// into the World's relation registry. Errors are those of `graph.reparent`, such as `error.InvalidEntity`.
+pub fn graphLink(_: ?*anyopaque, world: *engine.World, child: engine.EntityHandle, parent: engine.EntityHandle) anyerror!void {
+    try graph.reparent(world, child, parent, .{});
+}
 
 /// Looks up prefabs by name for nested instantiation (see `PrefabLibrary.resolver`).
 pub const Resolver = struct {
@@ -61,13 +71,24 @@ pub const AssetDependencyResolver = struct {
 /// Maximum depth of nested prefabs; deeper (or cyclic) nesting is an error.
 pub const max_nesting_depth: usize = 16;
 
+/// Options of `instantiate`, `prepare` and `commit`.
 pub const InstantiateOptions = struct {
     /// Needed only when the prefab contains nested prefabs.
     resolver: ?Resolver = null,
     overrides: []const Override = &.{},
-    /// Parent for prefab roots (entities without a prefab-internal parent), or null for none.
+    /// Parent for prefab roots (entities without a prefab-internal parent), or null for none. It names an entity
+    /// outside the prefab, so `external_refs` decides how it is linked.
     root_parent: ?engine.EntityHandle = null,
+    /// Treatment of `root_parent`, named with the policies of `World.cloneEntities`. `keep_external` links the roots
+    /// under it, and a dead parent fails with `error.InvalidEntity`: unlike a clone, which drops stale references, the
+    /// caller named this parent. `clear` leaves the roots unlinked. `error` fails with `error.ExternalReference`, or
+    /// `error.StaleExternalReference` for a dead parent. `instantiate` decides all of this before the first spawn;
+    /// streamed activation reports it while linking and rolls back.
+    external_refs: engine.relationships.ExternalRefPolicy = .keep_external,
+    /// Creates each prefab link. Null (the default) links through the World's hierarchy owner (`graphLink`). A custom
+    /// function replaces that owner for this instance, so the caller then owns the hierarchy.
     link: ?LinkFn = null,
+    /// Context passed to `link`.
     link_ctx: ?*anyopaque = null,
     /// Required when any prefab in the nested tree declares asset dependencies.
     asset_resolver: ?AssetDependencyResolver = null,
@@ -621,8 +642,49 @@ pub fn prepare(
     return .{ .arena = arena, .entities = list.items, .top_level = prefab.entities.items.len };
 }
 
+/// The link function of `opts`: the caller's `link`, or `graphLink` when none is set.
+fn linkOf(opts: InstantiateOptions) LinkFn {
+    return opts.link orelse &graphLink;
+}
+
+/// True when `entities` has at least one root, that is an entity without a prefab-internal parent. Such a root is
+/// the one that `root_parent` applies to. A nested prefab's roots have their anchor as parent, so they are not roots here.
+fn hasRoot(entities: []const PreparedEntity) bool {
+    for (entities) |pe| if (pe.parent == null) return true;
+    return false;
+}
+
+/// Decides how prefab roots treat `opts.root_parent` under `opts.external_refs`. Returns true when the roots link to
+/// it, false when they stay unlinked (no parent, or `clear`), and the error that rejects the reference otherwise.
+/// A dead parent is rejected: a caller that names a parent expects it to exist.
+fn linksToRootParent(world: *const engine.World, opts: InstantiateOptions) !bool {
+    const root = opts.root_parent orelse return false;
+    const alive = world.isAlive(root);
+    return switch (opts.external_refs) {
+        .keep_external => if (alive) true else error.InvalidEntity,
+        .clear => false,
+        .@"error" => if (alive) error.ExternalReference else error.StaleExternalReference,
+    };
+}
+
+/// Links an instance entity to its parent in the same instance, or, when `parent` is null, a prefab root to
+/// `opts.root_parent` under `opts.external_refs`. The link goes through `linkOf(opts)`, which is `graphLink` by default,
+/// so the edge is the World's `ChildOf` relation. Errors are those of the link function and of `linksToRootParent`.
+pub fn linkChild(opts: InstantiateOptions, world: *engine.World, child: engine.EntityHandle, parent: ?engine.EntityHandle) anyerror!void {
+    if (parent) |p| return linkOf(opts)(opts.link_ctx, world, child, p);
+    if (try linksToRootParent(world, opts)) try linkOf(opts)(opts.link_ctx, world, child, opts.root_parent.?);
+}
+
+/// True when linking `entities` under `opts` creates any edge: an entity with a parent, or a root under `root_parent`.
+/// Streaming uses it to skip the link phase of a plan with nothing to link, when no custom link is set.
+pub fn hasLinks(entities: []const PreparedEntity, opts: InstantiateOptions) bool {
+    for (entities) |pe| if (pe.parent != null) return true;
+    return opts.root_parent != null and hasRoot(entities);
+}
+
 /// Applies a plan to `world`: registers component types, spawns and fills every entity, then links
-/// the hierarchy. Any failure despawns what was created, leaving the world unchanged.
+/// the hierarchy through `linkChild`. External references are decided before the first spawn. Any failure despawns what
+/// was created, leaving the world unchanged.
 pub fn commit(
     allocator: std.mem.Allocator,
     world: *engine.World,
@@ -635,6 +697,8 @@ pub fn commit(
             _ = try world.registerComponentDesc(.{ .name = c.name, .size = c.size, .alignment = 16, .schema_version = 1 });
         }
     }
+    // A rejected external parent must change nothing, so it is checked before anything is spawned.
+    if (hasRoot(plan.entities)) _ = try linksToRootParent(world, opts);
 
     const handles = try allocator.alloc(engine.EntityHandle, plan.entities.len);
     errdefer allocator.free(handles);
@@ -651,14 +715,9 @@ pub fn commit(
         }
     }
 
-    if (opts.link) |link| {
-        for (plan.entities, 0..) |pe, i| {
-            if (pe.parent) |p| {
-                try link(opts.link_ctx, world, handles[i], handles[p]);
-            } else if (opts.root_parent) |rp| {
-                try link(opts.link_ctx, world, handles[i], rp);
-            }
-        }
+    for (plan.entities, 0..) |pe, i| {
+        const parent: ?engine.EntityHandle = if (pe.parent) |p| handles[p] else null;
+        try linkChild(opts, world, handles[i], parent);
     }
     return .{ .allocator = allocator, .handles = handles };
 }

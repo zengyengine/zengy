@@ -450,6 +450,12 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "prefab", .mod = prefab_mod },
         .{ .name = "toml_format", .mod = toml_format_mod },
     }, null);
+    // A03.4 prefab hierarchy: ChildOf links, cleanup, clone and external references without the TOML/JSON parsers.
+    addModuleTest(b, assets_tests_step, "src/scene/prefab/tests/prefab_hierarchy_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "prefab", .mod = prefab_mod },
+        .{ .name = "scene", .mod = scene_mod },
+    }, null);
 
     addModuleTest(b, assets_tests_step, "src/scene/tests/scene_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
