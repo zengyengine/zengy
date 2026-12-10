@@ -33,6 +33,7 @@ const hot_reload_bench = @import("hot_reload.zig");
 const ui_bindings_bench = @import("ui_bindings.zig");
 const ecs_filtered_query_bench = @import("ecs_filtered_query.zig");
 const component_hook_churn_bench = @import("component_hook_churn.zig");
+const cell_streaming_bench = @import("cell_streaming.zig");
 const workload = @import("workload.zig");
 
 const Position = struct { x: f32 = 0, y: f32 = 0 };
@@ -466,6 +467,9 @@ pub fn main(init: std.process.Init) !void {
     allocation_counts.reset();
     try component_hook_churn_bench.run(measured_allocator, io, options);
     workload.printAllocationStats("component hook churn", &allocation_counts);
+    allocation_counts.reset();
+    try cell_streaming_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("CellStreamer streaming", &allocation_counts);
 }
 
 fn runPluginCompositionBenchmarks(allocator: std.mem.Allocator, io: std.Io) !void {
