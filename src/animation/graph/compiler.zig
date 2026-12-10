@@ -58,12 +58,17 @@ pub const Step = struct {
     node_index: u32,
     /// Index of the node type in the registry the plan was compiled against. Informational.
     descriptor_index: u32,
+    /// Stable type ID of the node (`NodeDescriptor.id`), copied into the plan. Hashed by the fingerprint.
+    type_id: []const u8,
     /// Evaluate callback copied from the descriptor when the plan was compiled.
     evaluate: NodeEvaluateFn,
     /// Slot holding each input pin's value, in descriptor pin order. `graph.NO_SLOT` when unconnected.
     input_slots: []const u32,
     /// Slot that receives this node's output, or `graph.NO_SLOT` for a node without an output.
     output_slot: u32,
+    /// Pin type of this node's output, or `null` for a node without an output. A `skeleton_pose` output
+    /// makes the evaluator provide `NodeContext.skeleton_out`.
+    output_type: ?graph.PinType,
     /// Resolved parameters in descriptor parameter order: overrides applied, defaults filled in.
     params: []const graph.ParamValue,
 };
@@ -82,8 +87,11 @@ pub const CompiledPlan = struct {
     /// Slot holding the graph result after every step has run.
     output_slot: u32,
     /// Pin type of the graph result, taken from the output node's input pin. Consumers that need a
-    /// specific type (the Animator bridge needs `.pose`) check it before evaluating.
+    /// specific type check it before evaluating: the bone bridge needs `.pose`, the skeleton bridge `.skeleton_pose`.
     output_type: graph.PinType,
+    /// `true` when any step produces a `skeleton_pose`. The evaluator then needs an Animator pose (for its
+    /// bone count) and keeps skeleton storage; a plan with `false` needs neither.
+    uses_skeleton: bool,
 
     /// Frees the plan. The plan holds no references into the asset or the registry.
     pub fn deinit(self: *CompiledPlan) void {
@@ -91,8 +99,9 @@ pub const CompiledPlan = struct {
         self.* = undefined;
     }
 
-    /// Hash over the plan's observable content: source revision, step order, slots, output type and
-    /// resolved parameters. Equal plans give equal fingerprints. Does not allocate.
+    /// Hash over the plan's observable content: source revision, step order, slots, node type IDs, pin
+    /// types and resolved parameters. Equal plans give equal fingerprints, and a change of node type or of
+    /// pin type changes the fingerprint. Does not allocate.
     pub fn fingerprint(self: *const CompiledPlan) u64 {
         var h = std.hash.Wyhash.init(0x7a656e67795f6138);
         hashInt(&h, u64, self.source_revision);
@@ -103,6 +112,9 @@ pub const CompiledPlan = struct {
         for (self.steps) |step| {
             hashInt(&h, u32, step.node_index);
             hashInt(&h, u32, step.descriptor_index);
+            hashInt(&h, u64, step.type_id.len);
+            h.update(step.type_id);
+            hashInt(&h, u32, if (step.output_type) |t| @backingInt(t) else std.math.maxInt(u32));
             hashInt(&h, u32, step.output_slot);
             hashInt(&h, u64, step.input_slots.len);
             for (step.input_slots) |slot| hashInt(&h, u32, slot);
@@ -156,6 +168,10 @@ pub fn compileGraph(
         if (gop.found_existing) return fail(diagnostics, error.DuplicateNodeName, node.name, "", "");
         gop.value_ptr.* = @intCast(i);
         type_of[i] = registry.find(node.type_id) orelse return fail(diagnostics, error.UnknownNodeType, node.name, "", "");
+    }
+    const out_type = try tmp.alloc(?graph.PinType, n);
+    for (type_of, out_type) |t, *dst| {
+        dst.* = if (registry.get(t).output) |pin| pin.pin_type else null;
     }
 
     // Parameters: overrides first, then defaults for everything not overridden.
@@ -243,15 +259,17 @@ pub fn compileGraph(
     }
 
     // Buffer lifetime plan. A slot is released after its last reader in the order. The output
-    // producer is never released, so the result survives to the end of the plan.
+    // producer is never released, so the result survives to the end of the plan. Released slots are
+    // reused only by values of the same storage class (see `FreeSlots`).
     const slot_of = try tmp.alloc(u32, n);
     @memset(slot_of, graph.NO_SLOT);
-    var free: std.ArrayList(u32) = .empty;
+    var free: FreeSlots = .{};
     var next_slot: u32 = 0;
+    var uses_skeleton = false;
     for (order) |p| {
-        const desc = registry.get(type_of[p]);
-        if (desc.output != null) {
-            slot_of[p] = free.pop() orelse blk: {
+        if (out_type[p]) |pin_type| {
+            if (pin_type == .skeleton_pose) uses_skeleton = true;
+            slot_of[p] = free.of(pin_type).pop() orelse blk: {
                 next_slot += 1;
                 break :blk next_slot - 1;
             };
@@ -259,10 +277,12 @@ pub fn compileGraph(
         for (input_from[p]) |src| {
             if (src == graph.NO_SLOT) continue;
             remaining[src] -= 1;
-            if (remaining[src] == 0 and src != result_source) try free.append(tmp, slot_of[src]);
+            if (remaining[src] == 0 and src != result_source) try free.of(out_type[src].?).append(tmp, slot_of[src]);
         }
         // A value nobody reads is released right after it is produced.
-        if (desc.output != null and remaining[p] == 0 and p != result_source) try free.append(tmp, slot_of[p]);
+        if (out_type[p]) |pin_type| {
+            if (remaining[p] == 0 and p != result_source) try free.of(pin_type).append(tmp, slot_of[p]);
+        }
     }
 
     const steps = try out.alloc(Step, n);
@@ -275,9 +295,11 @@ pub fn compileGraph(
         steps[k] = .{
             .node_index = p,
             .descriptor_index = type_of[p],
+            .type_id = try out.dupe(u8, desc.id),
             .evaluate = desc.evaluate,
             .input_slots = slots,
             .output_slot = slot_of[p],
+            .output_type = out_type[p],
             .params = resolved[p],
         };
     }
@@ -289,8 +311,25 @@ pub fn compileGraph(
         .slot_count = next_slot,
         .output_slot = slot_of[result_source],
         .output_type = out_desc.inputs[0].pin_type,
+        .uses_skeleton = uses_skeleton,
     };
 }
+
+/// Released slot indices, kept apart by storage class. Skeleton slots are sized per evaluation by the
+/// evaluator, so a slot that once held a bone pose or scalar is never handed to a skeleton value, and
+/// the reverse. Non-skeleton graphs use only `values`, which gives the same numbering as a single list.
+const FreeSlots = struct {
+    values: std.ArrayList(u32) = .empty,
+    skeleton: std.ArrayList(u32) = .empty,
+
+    /// Returns the free list for values of `pin_type`.
+    fn of(self: *FreeSlots, pin_type: graph.PinType) *std.ArrayList(u32) {
+        return switch (pin_type) {
+            .scalar, .pose => &self.values,
+            .skeleton_pose => &self.skeleton,
+        };
+    }
+};
 
 fn fail(diagnostics: ?*graph.Diagnostics, err: CompileError, node: []const u8, pin: []const u8, param: []const u8) CompileError {
     if (diagnostics) |d| d.* = .{ .node = node, .pin = pin, .param = param };

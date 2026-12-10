@@ -39,6 +39,10 @@ pub const NodeContext = struct {
     /// Animator pose borrowed for this evaluation, or `null` when none was supplied. Owned by the
     /// caller (the animation service); a node must read it and must not keep the pointer.
     pose_source: ?*const pose_mod.PoseBuffer = null,
+    /// Exclusive output storage, present only when the node's output pin is `skeleton_pose`: one entry
+    /// per bone of `pose_source`. Owned by the evaluator. A skeleton node writes every entry and returns
+    /// `.{ .skeleton_pose = skeleton_out }`; it must not keep the slice after the call.
+    skeleton_out: ?[]pose_mod.BonePose = null,
 };
 
 /// Evaluate callback. Returns the output value, or `null` for a node without an output pin.

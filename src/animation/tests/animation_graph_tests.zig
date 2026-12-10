@@ -532,6 +532,120 @@ test "clip sample reads a leased clip and releases it on deinit" {
     try testing.expect(handle.get(&svc) != null);
 }
 
+const half_sqrt2: f32 = @sqrt(@as(f32, 0.5));
+
+/// Additive base: translation (1, 2, 3), rotation 90 degrees about Z, uniform scale 2.
+fn additiveBase() animation.BonePose {
+    return .{ .translation = .{ 1, 2, 3 }, .rotation = .{ 0, 0, half_sqrt2, half_sqrt2 }, .scale = .{ 2, 2, 2 } };
+}
+
+/// Additive delta: translation (1, 0, 0), rotation 90 degrees about Z, scale (3, 1, 1).
+fn additiveDelta() animation.BonePose {
+    return .{ .translation = .{ 1, 0, 0 }, .rotation = .{ 0, 0, half_sqrt2, half_sqrt2 }, .scale = .{ 3, 1, 1 } };
+}
+
+fn expectSameBonePose(expected: animation.BonePose, actual: animation.BonePose) !void {
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual));
+}
+
+fn expectNearBonePose(expected: animation.BonePose, actual: animation.BonePose) !void {
+    for (expected.translation, actual.translation) |e, a| try testing.expectApproxEqAbs(e, a, 1e-5);
+    for (expected.rotation, actual.rotation) |e, a| try testing.expectApproxEqAbs(e, a, 1e-5);
+    for (expected.scale, actual.scale) |e, a| try testing.expectApproxEqAbs(e, a, 1e-5);
+}
+
+/// `result = additive(base, delta)`. The weight comes from `default_weight`, unless `weight_pin` names a
+/// scalar that is wired to the `weight` input.
+fn buildAdditiveGraph(b: *animation.GraphBuilder, default_weight: f32, weight_pin: ?f32) !void {
+    try b.addNode("base", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = additiveBase() } }});
+    try b.addNode("delta", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = additiveDelta() } }});
+    try b.addNode("add", builtins.ADDITIVE_ID, &.{.{ .name = "default_weight", .value = .{ .scalar = default_weight } }});
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("base", "out", "add", "base");
+    try b.connect("delta", "out", "add", "additive");
+    if (weight_pin) |w| {
+        try b.addNode("weight", builtins.CONSTANT_SCALAR_ID, &.{.{ .name = "value", .value = .{ .scalar = w } }});
+        try b.connect("weight", "out", "add", "weight");
+    }
+    try b.connect("add", "out", "result", "in");
+    try b.setOutput("result");
+}
+
+/// Compiles `asset` against the builtins and evaluates it once at graph time zero.
+fn evaluateOnce(asset: *const animation.AnimationGraphAsset) !animation.graph.PinValue {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    var plan = try animation.compileGraph(testing.allocator, &registry, asset, null);
+    defer plan.deinit();
+    var eval = animation.GraphEvaluator.init(testing.allocator);
+    defer eval.deinit();
+    try eval.prepare(&plan);
+    return eval.evaluate(&plan, &.{}, 1.0 / 60.0, 0.0);
+}
+
+test "additive with weight 0 returns the base pose bit for bit" {
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildAdditiveGraph(&b, 0.0, null);
+    var asset = b.finish();
+    defer asset.deinit();
+    try expectSameBonePose(additiveBase(), (try evaluateOnce(&asset)).pose);
+}
+
+test "additive composes translation, rotation and scale; weight 1 gives the hand-computed pose" {
+    // Hand computation at weight 1: translation = (1, 2, 3) + rotate90z((2, 0, 0)) = (1, 4, 3),
+    // rotation = 90z * 90z = 180z = (0, 0, 1, 0), scale = (2, 2, 2) * (3, 1, 1) = (6, 2, 2).
+    const composed: animation.BonePose = .{ .translation = .{ 1, 4, 3 }, .rotation = .{ 0, 0, 1, 0 }, .scale = .{ 6, 2, 2 } };
+
+    var from_default = animation.GraphBuilder.init(testing.allocator);
+    defer from_default.deinit();
+    try buildAdditiveGraph(&from_default, 1.0, null);
+    var asset_default = from_default.finish();
+    defer asset_default.deinit();
+    try expectNearBonePose(composed, (try evaluateOnce(&asset_default)).pose);
+
+    // The weight pin overrides `default_weight`: a default of 0 with a connected weight of 1 gives the same pose.
+    var from_pin = animation.GraphBuilder.init(testing.allocator);
+    defer from_pin.deinit();
+    try buildAdditiveGraph(&from_pin, 0.0, 1.0);
+    var asset_pin = from_pin.finish();
+    defer asset_pin.deinit();
+    try expectNearBonePose(composed, (try evaluateOnce(&asset_pin)).pose);
+}
+
+test "additive at weight 0.5 scales the delta: translation rotated by the base, rotation half-way, scale lerped" {
+    // Half the delta: translation (1, 3, 3), the delta rotation is 45 degrees so the total is 135 degrees
+    // (half-angle 67.5 degrees: sin 0.9238795, cos 0.3826834), scale (2 * 2, 2 * 1, 2 * 1) = (4, 2, 2).
+    const half: animation.BonePose = .{
+        .translation = .{ 1, 3, 3 },
+        .rotation = .{ 0, 0, 0.9238795, 0.3826834 },
+        .scale = .{ 4, 2, 2 },
+    };
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildAdditiveGraph(&b, 0.5, null);
+    var asset = b.finish();
+    defer asset.deinit();
+    try expectNearBonePose(half, (try evaluateOnce(&asset)).pose);
+}
+
+test "additive clamps the weight to [0, 1] and treats a non-finite weight as 0" {
+    const composed: animation.BonePose = .{ .translation = .{ 1, 4, 3 }, .rotation = .{ 0, 0, 1, 0 }, .scale = .{ 6, 2, 2 } };
+    var above = animation.GraphBuilder.init(testing.allocator);
+    defer above.deinit();
+    try buildAdditiveGraph(&above, 2.0, null);
+    var asset_above = above.finish();
+    defer asset_above.deinit();
+    try expectNearBonePose(composed, (try evaluateOnce(&asset_above)).pose);
+
+    var nan_weight = animation.GraphBuilder.init(testing.allocator);
+    defer nan_weight.deinit();
+    try buildAdditiveGraph(&nan_weight, std.math.nan(f32), null);
+    var asset_nan = nan_weight.finish();
+    defer asset_nan.deinit();
+    try expectSameBonePose(additiveBase(), (try evaluateOnce(&asset_nan)).pose);
+}
+
 fn rawImport(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
     return .{
         .kind = try allocator.dupe(u8, "test/raw"),

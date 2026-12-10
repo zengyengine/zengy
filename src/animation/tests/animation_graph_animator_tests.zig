@@ -540,3 +540,241 @@ test "steady state: graph evaluation and output copy do not allocate after warm-
     }
     try testing.expectEqual(allocations_after_warmup, failing.alloc_index);
 }
+
+/// Test skeleton node `test.skeleton_offset`: moves every bone along x by `10 * (bone index + 1)`, so each
+/// bone gets a distinct result. It uses the same custom-node contract as any third-party node.
+const SKELETON_OFFSET_ID = "test.skeleton_offset";
+
+fn evalSkeletonOffset(ctx: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+    const in = ctx.inputs[0] orelse return error.MissingInput;
+    const poses = switch (in) {
+        .skeleton_pose => |p| p,
+        else => return error.ValueTypeMismatch,
+    };
+    const out = ctx.skeleton_out orelse return error.MissingPoseSource;
+    for (poses, out, 0..) |pose, *dst, bone| {
+        dst.* = pose;
+        dst.translation[0] += @as(f32, @floatFromInt(bone + 1)) * 10.0;
+    }
+    return animation.graph.PinValue{ .skeleton_pose = out };
+}
+
+const skeleton_offset_inputs = [_]animation.node_registry.PinDesc{
+    .{ .name = "in", .pin_type = .skeleton_pose },
+};
+const skeleton_offset_desc: animation.node_registry.NodeDescriptor = .{
+    .id = SKELETON_OFFSET_ID,
+    .inputs = &skeleton_offset_inputs,
+    .output = .{ .name = "out", .pin_type = .skeleton_pose },
+    .evaluate = evalSkeletonOffset,
+};
+
+/// Builtins plus the custom skeleton node above.
+fn skeletonRegistry() !animation.NodeRegistry {
+    var registry = try builtinRegistry();
+    errdefer registry.deinit();
+    _ = try registry.register(skeleton_offset_desc);
+    return registry;
+}
+
+/// Builds `result = skeleton_output(skeleton_offset(animator_skeleton()))`.
+fn buildSkeletonOverAnimator(b: *animation.GraphBuilder) !void {
+    try b.addNode("src", builtins.ANIMATOR_SKELETON_ID, &.{});
+    try b.addNode("shift", SKELETON_OFFSET_ID, &.{});
+    try b.addNode("result", builtins.SKELETON_OUTPUT_ID, &.{});
+    try b.connect("src", "out", "shift", "in");
+    try b.connect("shift", "out", "result", "in");
+    try b.setOutput("result");
+}
+
+/// The value `buildSkeletonOverAnimator` must produce for `bone`: the Animator bone moved along x by the same amount.
+fn shiftedBone(source: *const animation.PoseBuffer, bone: usize) BonePose {
+    var pose = source.getPose(bone);
+    pose.translation[0] += @as(f32, @floatFromInt(bone + 1)) * 10.0;
+    return pose;
+}
+
+test "skeleton pose output drives the Animator whole pose and every bone matches the graph result" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tickFrames(2);
+
+    var registry = try skeletonRegistry();
+    defer registry.deinit();
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildSkeletonOverAnimator(&b);
+    var asset = b.finish();
+    defer asset.deinit();
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var instance = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, plan);
+    defer _ = instance.deinit();
+
+    const source = try h.source();
+    const bones = source.bone_count;
+    try testing.expectEqual(@as(usize, 2), bones);
+    const before = [_]BonePose{ source.getPose(0), source.getPose(1) };
+    var out = try animation.initGraphOutputPose(testing.allocator, source);
+    defer out.deinit();
+
+    try animation.evaluateGraphSkeletonForAnimator(&instance, source, &out, dt);
+    for (0..bones) |bone| {
+        try testing.expect(out.written[bone]);
+        try expectSameBits(shiftedBone(source, bone), out.getPose(bone));
+        // The shift is visible on every bone, so the match is not a pass-through of the Animator pose.
+        try testing.expect(out.getPose(bone).translation[0] != before[bone].translation[0]);
+    }
+    // The Animator's own pose is not modified by the overlay.
+    for (before, 0..) |pose, bone| try expectSameBits(pose, source.getPose(bone));
+}
+
+test "skeleton size mismatch returns PoseSizeMismatch and leaves the pose buffer and graph time unchanged" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tickFrames(1);
+
+    var registry = try skeletonRegistry();
+    defer registry.deinit();
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildSkeletonOverAnimator(&b);
+    var asset = b.finish();
+    defer asset.deinit();
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var instance = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, plan);
+    defer _ = instance.deinit();
+
+    const source = try h.source();
+    const bones = source.bone_count;
+    for ([_]usize{ bones - 1, bones + 1 }) |size| {
+        var out = try animation.PoseBuffer.init(testing.allocator, size);
+        defer out.deinit();
+        for (0..size) |bone| out.setPose(bone, .{ .translation = .{ 7, 8, 9 } });
+        var before_poses: [8]BonePose = undefined;
+        var before_written: [8]bool = undefined;
+        @memcpy(before_poses[0..size], out.poses[0..size]);
+        @memcpy(before_written[0..size], out.written[0..size]);
+
+        try testing.expectError(error.PoseSizeMismatch, animation.evaluateGraphSkeletonForAnimator(&instance, source, &out, dt));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(before_poses[0..size]), std.mem.sliceAsBytes(out.poses[0..size]));
+        try testing.expectEqualSlices(bool, before_written[0..size], out.written[0..size]);
+        try testing.expectEqual(@as(f64, 0), instance.time_s);
+    }
+}
+
+test "skeleton graph needs an Animator pose, and each output path rejects the other kind of plan" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tickFrames(1);
+
+    var registry = try skeletonRegistry();
+    defer registry.deinit();
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+
+    var b_skeleton = animation.GraphBuilder.init(testing.allocator);
+    defer b_skeleton.deinit();
+    try buildSkeletonOverAnimator(&b_skeleton);
+    var asset_skeleton = b_skeleton.finish();
+    defer asset_skeleton.deinit();
+    var skeleton = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, try animation.compileGraph(testing.allocator, &registry, &asset_skeleton, null));
+    defer _ = skeleton.deinit();
+    try testing.expectError(error.MissingPoseSource, skeleton.evaluate(dt));
+    try testing.expectEqual(@as(f64, 0), skeleton.time_s);
+
+    const source = try h.source();
+    var bone_out = try animation.initGraphOutputPose(testing.allocator, source);
+    defer bone_out.deinit();
+    try testing.expectError(error.OutputTypeMismatch, animation.evaluateGraphForAnimator(&skeleton, source, spineId(), &bone_out, dt));
+    try testing.expectEqual(@as(f64, 0), skeleton.time_s);
+
+    var b_bone = animation.GraphBuilder.init(testing.allocator);
+    defer b_bone.deinit();
+    try buildSourceOnly(&b_bone, spineId());
+    var asset_bone = b_bone.finish();
+    defer asset_bone.deinit();
+    var bone = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, try animation.compileGraph(testing.allocator, &registry, &asset_bone, null));
+    defer _ = bone.deinit();
+    var skeleton_out = try animation.initGraphOutputPose(testing.allocator, source);
+    defer skeleton_out.deinit();
+    try testing.expectError(error.OutputTypeMismatch, animation.evaluateGraphSkeletonForAnimator(&bone, source, &skeleton_out, dt));
+    try testing.expectEqual(@as(f64, 0), bone.time_s);
+}
+
+test "skeleton storage that fails to grow leaves graph time unchanged and the next evaluation succeeds" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const alloc = failing.allocator();
+
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tickFrames(1);
+
+    var registry = try skeletonRegistry();
+    defer registry.deinit();
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildSkeletonOverAnimator(&b);
+    var asset = b.finish();
+    defer asset.deinit();
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var instance = try animation.GraphInstance.init(alloc, &asset_svc, owner, plan);
+    defer _ = instance.deinit();
+
+    const source = try h.source();
+    var out = try animation.initGraphOutputPose(testing.allocator, source);
+    defer out.deinit();
+    // The next allocation is the first skeleton storage growth, and it fails.
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, animation.evaluateGraphSkeletonForAnimator(&instance, source, &out, dt));
+    try testing.expectEqual(@as(f64, 0), instance.time_s);
+
+    failing.fail_index = std.math.maxInt(usize);
+    try animation.evaluateGraphSkeletonForAnimator(&instance, source, &out, dt);
+    try testing.expectEqual(@as(f64, dt), instance.time_s);
+    try expectSameBits(shiftedBone(source, 0), out.getPose(0));
+}
+
+test "steady state: skeleton evaluation and output copy do not allocate after warm-up" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const alloc = failing.allocator();
+
+    var h: Harness = undefined;
+    try h.init(alloc);
+    defer h.deinit();
+    try h.tickFrames(1);
+
+    var registry = try skeletonRegistry();
+    defer registry.deinit();
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildSkeletonOverAnimator(&b);
+    var asset = b.finish();
+    defer asset.deinit();
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var instance = try animation.GraphInstance.init(alloc, &asset_svc, owner, plan);
+    defer _ = instance.deinit();
+
+    var out = try animation.initGraphOutputPose(alloc, try h.source());
+    defer out.deinit();
+    // Warm-up: the first evaluation sizes the skeleton storage for this bone count; everything after must reuse it.
+    try animation.evaluateGraphSkeletonForAnimator(&instance, try h.source(), &out, dt);
+    const allocations_after_warmup = failing.alloc_index;
+
+    for (0..500) |_| {
+        try h.tick();
+        try animation.evaluateGraphSkeletonForAnimator(&instance, try h.source(), &out, dt);
+    }
+    try testing.expectEqual(allocations_after_warmup, failing.alloc_index);
+}

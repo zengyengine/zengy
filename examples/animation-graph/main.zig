@@ -85,11 +85,12 @@ fn buildGraph(b: *animation.GraphBuilder) !void {
     try b.setOutput("result");
 }
 
-/// Returns the bone x value of a pose result. A scalar result is not a pose, so it is an error here.
+/// Returns the bone x value of a pose result. A scalar or skeleton result is not a bone pose, so it is an error here.
 fn poseX(value: animation.graph.PinValue) !f32 {
     return switch (value) {
         .pose => |pose| pose.translation[0],
         .scalar => error.UnexpectedScalarOutput,
+        .skeleton_pose => error.UnexpectedSkeletonOutput,
     };
 }
 

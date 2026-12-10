@@ -1,8 +1,9 @@
 //! Built-in node types used by the graph framework tests and as reference for custom nodes (A08.2).
 //!
-//! The set is deliberately small: constant sources, a clip sampler, a weighted pose blend, an Animator
-//! pose source (A08.3) and the graph output. Built-ins go through `NodeRegistry.register` like any other
-//! node type. Retargeting, IK, blend spaces and state machines are not part of this slice.
+//! The set is deliberately small: constant sources, a clip sampler, a weighted pose blend, an additive pose
+//! composition, an Animator bone source (A08.3), a whole-skeleton Animator source and sink, and the graph
+//! output. Built-ins go through `NodeRegistry.register` like any other node type. Retargeting, IK, blend spaces
+//! and state machines are not part of this slice.
 
 const std = @import("std");
 const graph = @import("graph.zig");
@@ -25,12 +26,33 @@ pub const CONSTANT_POSE_ID = "builtin.constant_pose";
 pub const CLIP_SAMPLE_ID = "builtin.clip_sample";
 /// Type ID of the weighted blend (`a`, `b`: pose required, `weight`: scalar optional, out: pose). Parameter `default_weight` is used when `weight` is unconnected.
 pub const BLEND_ID = "builtin.blend";
-/// Type ID of the graph output sink (`in: pose`, no output pin).
-pub const OUTPUT_ID = "builtin.output";
+/// Type ID of the additive composition (`base`, `additive`: pose required, `weight`: scalar optional, out: pose).
+/// Parameter `default_weight` (default `1`) is used when `weight` is unconnected. `additive` is a delta in its
+/// own right; no reference pose is read.
+///
+/// Formula. Let `w` be `weight` clamped to `[0, 1]`, with a non-finite weight treated as `0`. Let `normalize`
+/// be `pose.normalizeQuat` and `*` the Hamilton product `pose.quatMul`.
+/// - If `w == 0`, the output is `base`, bit for bit.
+/// - Otherwise: `out.translation = base.translation + rotate(normalize(base.rotation), base.scale * (w * additive.translation))`,
+///   `out.rotation = normalize(normalize(base.rotation) * slerpShortestPath(identity, normalize(additive.rotation), w))`,
+///   `out.scale = base.scale * ((1 - w) + w * additive.scale)`, where `*` on scales is per component.
+/// At `w == 1` the output is the TRS composition `base` then `additive`: translation rotated and scaled by the
+/// base, rotations multiplied, scales multiplied. This differs from `pose.addPose`, which takes a reference
+/// pose and adds the scale delta.
+pub const ADDITIVE_ID = "builtin.additive";
 /// Type ID of the Animator pose source (`out: pose`, parameter `target`). Returns the bone `target` of the
 /// Animator pose passed to the evaluation (`GraphInstance.evaluateWithPose`). Fails with `MissingPoseSource`
 /// when no pose is passed and with `UnknownPoseTarget` when the pose has no such bone.
 pub const ANIMATOR_POSE_ID = "builtin.animator_pose";
+/// Type ID of the whole-skeleton Animator source (`out: skeleton_pose`, no parameters). Copies every bone of
+/// the Animator pose passed to the evaluation, in bone order, as the rest-aware `PoseBuffer.getPose` returns it.
+/// Fails with `MissingPoseSource` when no pose is passed.
+pub const ANIMATOR_SKELETON_ID = "builtin.animator_skeleton";
+/// Type ID of the whole-skeleton graph output (`in: skeleton_pose`, no output pin). The evaluation result is
+/// written to every bone of a caller-owned `PoseBuffer` by `animation.graph_animator.evaluateSkeletonForAnimator`.
+pub const SKELETON_OUTPUT_ID = "builtin.skeleton_output";
+/// Type ID of the graph output sink (`in: pose`, no output pin).
+pub const OUTPUT_ID = "builtin.output";
 
 const constant_scalar_params = [_]ParamDesc{
     .{ .name = "value", .kind = .scalar, .default = .{ .scalar = 0 } },
@@ -50,11 +72,22 @@ const blend_inputs = [_]PinDesc{
 const blend_params = [_]ParamDesc{
     .{ .name = "default_weight", .kind = .scalar, .default = .{ .scalar = 0.5 } },
 };
+const additive_inputs = [_]PinDesc{
+    .{ .name = "base", .pin_type = .pose },
+    .{ .name = "additive", .pin_type = .pose },
+    .{ .name = "weight", .pin_type = .scalar, .required = false },
+};
+const additive_params = [_]ParamDesc{
+    .{ .name = "default_weight", .kind = .scalar, .default = .{ .scalar = 1.0 } },
+};
 const output_inputs = [_]PinDesc{
     .{ .name = "in", .pin_type = .pose },
 };
 const animator_pose_params = [_]ParamDesc{
     .{ .name = "target", .kind = .target },
+};
+const skeleton_output_inputs = [_]PinDesc{
+    .{ .name = "in", .pin_type = .skeleton_pose },
 };
 
 const constant_scalar_desc: NodeDescriptor = .{
@@ -93,8 +126,26 @@ const animator_pose_desc: NodeDescriptor = .{
     .params = &animator_pose_params,
     .evaluate = evalAnimatorPose,
 };
+const additive_desc: NodeDescriptor = .{
+    .id = ADDITIVE_ID,
+    .inputs = &additive_inputs,
+    .output = .{ .name = "out", .pin_type = .pose },
+    .params = &additive_params,
+    .evaluate = evalAdditive,
+};
+const animator_skeleton_desc: NodeDescriptor = .{
+    .id = ANIMATOR_SKELETON_ID,
+    .output = .{ .name = "out", .pin_type = .skeleton_pose },
+    .evaluate = evalAnimatorSkeleton,
+};
+const skeleton_output_desc: NodeDescriptor = .{
+    .id = SKELETON_OUTPUT_ID,
+    .inputs = &skeleton_output_inputs,
+    .evaluate = evalOutput,
+};
 
-/// Registers every built-in node type in `registry`, in the order listed in this file.
+/// Registers every built-in node type in `registry`, in the order listed in this file. The newest types come
+/// last so the registry indices of older types do not change.
 /// Errors: `node_registry.RegisterError`. Call once per registry; a second call fails with `DuplicateNodeType`.
 pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.RegisterError!void {
     _ = try registry.register(constant_scalar_desc);
@@ -103,6 +154,9 @@ pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.Reg
     _ = try registry.register(blend_desc);
     _ = try registry.register(output_desc);
     _ = try registry.register(animator_pose_desc);
+    _ = try registry.register(additive_desc);
+    _ = try registry.register(animator_skeleton_desc);
+    _ = try registry.register(skeleton_output_desc);
 }
 
 fn scalarParam(ctx: *const NodeContext, index: usize) NodeError!f32 {
@@ -167,6 +221,13 @@ fn evalBlend(ctx: *const NodeContext) NodeError!?PinValue {
     return PinValue{ .pose = pose_math.blendPose(a, b, weight) };
 }
 
+fn evalAdditive(ctx: *const NodeContext) NodeError!?PinValue {
+    const base = try requiredPose(ctx, 0);
+    const additive = try requiredPose(ctx, 1);
+    const weight: f32 = if (ctx.inputs[2]) |value| try requiredScalar(value) else try scalarParam(ctx, 0);
+    return PinValue{ .pose = additivePose(base, additive, weight) };
+}
+
 fn evalOutput(_: *const NodeContext) NodeError!?PinValue {
     return null;
 }
@@ -176,4 +237,56 @@ fn evalAnimatorPose(ctx: *const NodeContext) NodeError!?PinValue {
     const target = try targetParam(ctx, 0);
     const bone = source.findBoneByTargetId(target) orelse return error.UnknownPoseTarget;
     return PinValue{ .pose = source.getPose(bone) };
+}
+
+fn evalAnimatorSkeleton(ctx: *const NodeContext) NodeError!?PinValue {
+    const source = ctx.pose_source orelse return error.MissingPoseSource;
+    // The evaluator provides the region whenever a pose source is present, sized to its bone count.
+    const out = ctx.skeleton_out orelse return error.MissingPoseSource;
+    std.debug.assert(out.len == source.bone_count);
+    for (out, 0..) |*dst, bone| dst.* = source.getPose(bone);
+    return PinValue{ .skeleton_pose = out };
+}
+
+/// Composes `additive`, scaled by `weight`, onto `base`. The formula is documented on `ADDITIVE_ID`.
+/// Does not allocate. Pure: the same inputs always give the same bits.
+fn additivePose(base: BonePose, additive: BonePose, weight: f32) BonePose {
+    const w: f32 = if (std.math.isFinite(weight)) std.math.clamp(weight, 0.0, 1.0) else 0.0;
+    if (w == 0.0) return base;
+
+    const base_r = pose_math.normalizeQuat(base.rotation);
+    const delta_r = pose_math.slerpShortestPath(.{ 0.0, 0.0, 0.0, 1.0 }, pose_math.normalizeQuat(additive.rotation), w);
+    const scaled_t = [3]f32{
+        base.scale[0] * (w * additive.translation[0]),
+        base.scale[1] * (w * additive.translation[1]),
+        base.scale[2] * (w * additive.translation[2]),
+    };
+    const moved = rotateVector(base_r, scaled_t);
+    return .{
+        .translation = .{
+            base.translation[0] + moved[0],
+            base.translation[1] + moved[1],
+            base.translation[2] + moved[2],
+        },
+        .rotation = pose_math.normalizeQuat(pose_math.quatMul(base_r, delta_r)),
+        .scale = .{
+            base.scale[0] * ((1.0 - w) + w * additive.scale[0]),
+            base.scale[1] * ((1.0 - w) + w * additive.scale[1]),
+            base.scale[2] * ((1.0 - w) + w * additive.scale[2]),
+        },
+    };
+}
+
+/// Rotates `v` by the unit quaternion `q` in `(x, y, z, w)` layout, as `v + 2w(u x v) + 2u x (u x v)` with `u = q.xyz`.
+fn rotateVector(q: [4]f32, v: [3]f32) [3]f32 {
+    const t = [3]f32{
+        2.0 * (q[1] * v[2] - q[2] * v[1]),
+        2.0 * (q[2] * v[0] - q[0] * v[2]),
+        2.0 * (q[0] * v[1] - q[1] * v[0]),
+    };
+    return .{
+        v[0] + q[3] * t[0] + (q[1] * t[2] - q[2] * t[1]),
+        v[1] + q[3] * t[1] + (q[2] * t[0] - q[0] * t[2]),
+        v[2] + q[3] * t[2] + (q[0] * t[1] - q[1] * t[0]),
+    };
 }

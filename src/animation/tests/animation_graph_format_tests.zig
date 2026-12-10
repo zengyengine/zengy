@@ -581,6 +581,188 @@ test "reader survives every single-byte mutation of a valid document" {
     }
 }
 
+/// Canonical text of the additive graph built by `buildAdditive(_, 0.25)`: constant base (x = 1) and delta (x = -2)
+/// feeding `builtin.additive`, whose default weight is 0.25 (bits 3e800000).
+const additive_text =
+    \\zengy-animation-graph 1
+    \\revision 1
+    \\node base builtin.constant_pose
+    \\param value pose 3f800000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000
+    \\node delta builtin.constant_pose
+    \\param value pose c0000000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000
+    \\node add builtin.additive
+    \\param default_weight scalar 3e800000
+    \\node result builtin.output
+    \\edge base out add base
+    \\edge delta out add additive
+    \\edge add out result in
+    \\output result
+    \\end
+    \\
+;
+
+/// Additive graph with `default_weight` on the node. The base and delta are constant poses.
+fn buildAdditive(b: *GraphBuilder, default_weight: f32) !void {
+    try b.addNode("base", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = poseAt(1) } }});
+    try b.addNode("delta", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = poseAt(-2) } }});
+    try b.addNode("add", builtins.ADDITIVE_ID, &.{.{ .name = "default_weight", .value = .{ .scalar = default_weight } }});
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("base", "out", "add", "base");
+    try b.connect("delta", "out", "add", "additive");
+    try b.connect("add", "out", "result", "in");
+    try b.setOutput("result");
+}
+
+/// Additive graph whose weight arrives on a scalar edge (0.5) instead of the default parameter. Revision 4.
+fn buildAdditiveWeightGraph(b: *GraphBuilder) !void {
+    b.revision = 4;
+    try b.addNode("base", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = poseAt(1) } }});
+    try b.addNode("delta", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = poseAt(-2) } }});
+    try b.addNode("weight", builtins.CONSTANT_SCALAR_ID, &.{.{ .name = "value", .value = .{ .scalar = 0.5 } }});
+    try b.addNode("add", builtins.ADDITIVE_ID, &.{.{ .name = "default_weight", .value = .{ .scalar = 0.25 } }});
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("base", "out", "add", "base");
+    try b.connect("delta", "out", "add", "additive");
+    try b.connect("weight", "out", "add", "weight");
+    try b.connect("add", "out", "result", "in");
+    try b.setOutput("result");
+}
+
+/// Whole-skeleton graph: the Animator skeleton pose feeding the skeleton output.
+fn buildSkeletonGraph(b: *GraphBuilder) !void {
+    try b.addNode("src", builtins.ANIMATOR_SKELETON_ID, &.{});
+    try b.addNode("result", builtins.SKELETON_OUTPUT_ID, &.{});
+    try b.connect("src", "out", "result", "in");
+    try b.setOutput("result");
+}
+
+/// Compiles `asset` against `registry` and returns the plan fingerprint.
+fn fingerprintOf(registry: *const animation.NodeRegistry, asset: *const AnimationGraphAsset) !u64 {
+    var plan = try animation.compileGraph(testing.allocator, registry, asset, null);
+    defer plan.deinit();
+    return plan.fingerprint();
+}
+
+test "graph format writes the canonical text of an additive graph" {
+    var b = GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildAdditive(&b, 0.25);
+    var asset = b.finish();
+    defer asset.deinit();
+
+    const bytes = try format.write(testing.allocator, &asset);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(additive_text, bytes);
+}
+
+test "additive canonical text is read and written back byte for byte, with the fingerprint of the built graph" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var restored = try format.read(testing.allocator, &registry, additive_text, null);
+    defer restored.deinit();
+    const bytes = try format.write(testing.allocator, &restored);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(additive_text, bytes);
+
+    var b = GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildAdditive(&b, 0.25);
+    var built = b.finish();
+    defer built.deinit();
+    try testing.expectEqual(try fingerprintOf(&registry, &built), try fingerprintOf(&registry, &restored));
+}
+
+test "round trip keeps bytes and plan fingerprint for an additive graph with a weight edge" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var b = GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildAdditiveWeightGraph(&b);
+    var asset = b.finish();
+    defer asset.deinit();
+    try testing.expectEqual(@as(u64, 4), asset.revision);
+    try expectRoundTrip(&registry, &asset);
+}
+
+test "round trip keeps bytes and plan fingerprint for a whole-skeleton graph" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var b = GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildSkeletonGraph(&b);
+    var asset = b.finish();
+    defer asset.deinit();
+    try expectRoundTrip(&registry, &asset);
+}
+
+test "plan fingerprint changes when a node type, a parameter or a pin type changes" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var fingerprints: [5]u64 = undefined;
+    {
+        var b = GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try buildAdditive(&b, 0.25);
+        var asset = b.finish();
+        defer asset.deinit();
+        fingerprints[0] = try fingerprintOf(&registry, &asset);
+    }
+    {
+        // Same wiring, only the parameter changes.
+        var b = GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try buildAdditive(&b, 0.5);
+        var asset = b.finish();
+        defer asset.deinit();
+        fingerprints[1] = try fingerprintOf(&registry, &asset);
+    }
+    {
+        // Same wiring, the node type changes to a blend (its pins are `a` and `b`).
+        var b = GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try b.addNode("base", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = poseAt(1) } }});
+        try b.addNode("delta", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = poseAt(-2) } }});
+        try b.addNode("add", builtins.BLEND_ID, &.{.{ .name = "default_weight", .value = .{ .scalar = 0.25 } }});
+        try b.addNode("result", builtins.OUTPUT_ID, &.{});
+        try b.connect("base", "out", "add", "a");
+        try b.connect("delta", "out", "add", "b");
+        try b.connect("add", "out", "result", "in");
+        try b.setOutput("result");
+        var asset = b.finish();
+        defer asset.deinit();
+        fingerprints[2] = try fingerprintOf(&registry, &asset);
+    }
+    {
+        // A bone pose output: the output pin is `pose`.
+        var b = GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try b.addNode("src", builtins.ANIMATOR_POSE_ID, &.{.{ .name = "target", .value = .{ .target = animation.targetIdFromName("Spine") } }});
+        try b.addNode("result", builtins.OUTPUT_ID, &.{});
+        try b.connect("src", "out", "result", "in");
+        try b.setOutput("result");
+        var asset = b.finish();
+        defer asset.deinit();
+        fingerprints[3] = try fingerprintOf(&registry, &asset);
+    }
+    {
+        // A skeleton output: the output pin is `skeleton_pose`.
+        var b = GraphBuilder.init(testing.allocator);
+        defer b.deinit();
+        try buildSkeletonGraph(&b);
+        var asset = b.finish();
+        defer asset.deinit();
+        fingerprints[4] = try fingerprintOf(&registry, &asset);
+    }
+
+    for (fingerprints, 0..) |fp, i| {
+        for (fingerprints[i + 1 ..]) |other| try testing.expect(fp != other);
+    }
+}
+
 test "write returns OutOfMemory at every allocation and returns no partial output" {
     var b = GraphBuilder.init(testing.allocator);
     defer b.deinit();
