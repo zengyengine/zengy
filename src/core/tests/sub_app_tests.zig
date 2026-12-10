@@ -864,3 +864,174 @@ test "A04 a plugin unload outside the fixed loop is unchanged: tryShutdown remov
     try testing.expect(app.state == .stopped);
     try testing.expect(!app.isPluginActive(FixedChildPlugin));
 }
+
+// Rollback probes. `rollbackWriteSystem` writes the tally in place, spawns a helper entity and, when armed, despawns
+// `rollback_victim`. `rollbackFailSystem` runs after it and fails when `rollback_fail` is set.
+var rollback_fail: bool = false;
+var rollback_despawn_victim: bool = false;
+var rollback_victim: engine.EntityHandle = .{ .index = 0, .generation = 0 };
+
+fn rollbackWriteSystem(ctx: *engine.SystemContext) !void {
+    const tally = ctx.get(child_tally_entity, Tally) orelse return error.MissingTally;
+    tally.value += 100;
+    const helper = try ctx.world.spawn();
+    try ctx.world.set(helper, Tally, .{ .value = 7 });
+    if (rollback_despawn_victim) _ = try ctx.world.despawn(rollback_victim);
+}
+
+fn rollbackFailSystem(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    if (rollback_fail) return error.RollbackProbeFailed;
+}
+
+test "a child whose first system writes a component and whose second system fails keeps its last completed state" {
+    rollback_fail = false;
+    rollback_despawn_victim = false;
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    const id = try app.createSubApp(.{ .name = "physics.rollback", .run_mode = .fixed_with_parent, .transactional = true });
+    const child = app.subApp(id).?;
+    try child.addSystem(.{ .name = "rollback.write", .stage = .fixed_update, .run = rollbackWriteSystem });
+    try child.addSystem(.{ .name = "rollback.fail", .stage = .fixed_update, .run = rollbackFailSystem, .after = &.{"rollback.write"} });
+    child_tally_entity = try child.world.spawn();
+    try child.world.set(child_tally_entity, Tally, .{ .value = 1 });
+    rollback_victim = try child.world.spawn();
+    try child.world.set(rollback_victim, Tally, .{ .value = 9 });
+
+    // One completed step: the tally goes 1 -> 101, one helper is spawned. Tally, victim and helper are alive.
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 101), child.world.getConst(child_tally_entity, Tally).?.value);
+    try testing.expectEqual(@as(usize, 3), liveCount(&child.world));
+
+    // The failing step writes the tally, spawns a helper and despawns the victim, then the second system fails.
+    // The parent frame reports the error, and the child is back at the state of the completed step.
+    rollback_fail = true;
+    rollback_despawn_victim = true;
+    defer rollback_fail = false;
+    defer rollback_despawn_victim = false;
+    try testing.expectError(error.RollbackProbeFailed, app.tick(parent_fixed_step));
+    try testing.expectEqual(@as(u32, 101), child.world.getConst(child_tally_entity, Tally).?.value);
+    try testing.expect(child.world.isAlive(rollback_victim));
+    try testing.expectEqual(@as(u32, 9), child.world.getConst(rollback_victim, Tally).?.value);
+    try testing.expectEqual(@as(usize, 3), liveCount(&child.world));
+
+    // The next completed step starts from the restored state, not from the failed one.
+    rollback_fail = false;
+    rollback_despawn_victim = false;
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 201), child.world.getConst(child_tally_entity, Tally).?.value);
+    try testing.expect(child.world.isAlive(rollback_victim));
+    try testing.expectEqual(@as(usize, 4), liveCount(&child.world));
+}
+
+// Relationship used by the transactional relation tests. Its edges connect entities of the child world.
+const ProbeLink = struct {
+    pub const relationship = .{};
+};
+var probe_source: engine.EntityHandle = .{ .index = 0, .generation = 0 };
+var probe_target: engine.EntityHandle = .{ .index = 0, .generation = 0 };
+var probe_added: engine.EntityHandle = .{ .index = 0, .generation = 0 };
+
+// Adds `probe_source -> probe_added`, an edge that a failing transactional step must take back.
+fn probeConnectSystem(ctx: *engine.SystemContext) !void {
+    _ = try ctx.world.relations.connect(ProbeLink, probe_source, probe_added);
+}
+
+// Tries to despawn `probe_target`, which has an edge. A transactional step must refuse it.
+fn probeDespawnSystem(ctx: *engine.SystemContext) !void {
+    _ = try ctx.world.despawn(probe_target);
+}
+
+test "a child without transactional ticks keeps no checkpoint and leaves a failed step's writes in place" {
+    rollback_fail = false;
+    rollback_despawn_victim = false;
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    const id = try app.createSubApp(.{ .name = "physics.plain", .run_mode = .fixed_with_parent });
+    const child = app.subApp(id).?;
+    try child.addSystem(.{ .name = "rollback.write", .stage = .fixed_update, .run = rollbackWriteSystem });
+    try child.addSystem(.{ .name = "rollback.fail", .stage = .fixed_update, .run = rollbackFailSystem, .after = &.{"rollback.write"} });
+    child_tally_entity = try child.world.spawn();
+    try child.world.set(child_tally_entity, Tally, .{ .value = 1 });
+    rollback_victim = try child.world.spawn();
+    try child.world.set(rollback_victim, Tally, .{ .value = 9 });
+
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 101), child.world.getConst(child_tally_entity, Tally).?.value);
+
+    rollback_fail = true;
+    defer rollback_fail = false;
+    try testing.expectError(error.RollbackProbeFailed, app.tick(parent_fixed_step));
+    // Nothing was captured, so nothing was restored: the failed step's direct write (+100) stays in place.
+    try testing.expectEqual(@as(u32, 201), child.world.getConst(child_tally_entity, Tally).?.value);
+    try testing.expectEqual(@as(usize, 0), child.checkpoint.world.pools.items.len);
+    try testing.expectEqual(@as(usize, 0), child.checkpoint.world.relation_sets.items.len);
+    try testing.expectEqual(@as(usize, 0), child.checkpoint.cursors.ticks.items.len);
+}
+
+test "a transactional child refuses to despawn an entity with relation edges, and the edges stay" {
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    const id = try app.createSubApp(.{ .name = "physics.edges", .run_mode = .fixed_with_parent, .transactional = true });
+    const child = app.subApp(id).?;
+    try child.world.relations.register(ProbeLink, &child.world);
+    try child.addSystem(.{ .name = "probe.despawn", .stage = .fixed_update, .run = probeDespawnSystem });
+    probe_source = try child.world.spawn();
+    probe_target = try child.world.spawn();
+    _ = try child.world.relations.connect(ProbeLink, probe_source, probe_target);
+
+    try testing.expectError(error.RelationRemovalRefused, app.tick(parent_fixed_step));
+    try testing.expect(child.world.isAlive(probe_target));
+    try testing.expect(try child.world.relations.contains(ProbeLink, probe_source, probe_target));
+    try testing.expectEqual(@as(usize, 1), try child.world.relations.count(ProbeLink));
+    // The freeze lasts only for the step, so the host can still remove the edge outside a tick.
+    try testing.expect(!child.world.relations.removals_frozen);
+    try testing.expect(try child.world.relations.disconnect(ProbeLink, probe_source, probe_target));
+}
+
+test "a transactional tick that fails takes back the relation edges it added" {
+    rollback_fail = false;
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    const id = try app.createSubApp(.{ .name = "physics.links", .run_mode = .fixed_with_parent, .transactional = true });
+    const child = app.subApp(id).?;
+    try child.world.relations.register(ProbeLink, &child.world);
+    try child.addSystem(.{ .name = "probe.connect", .stage = .fixed_update, .run = probeConnectSystem });
+    try child.addSystem(.{ .name = "rollback.fail", .stage = .fixed_update, .run = rollbackFailSystem, .after = &.{"probe.connect"} });
+    probe_source = try child.world.spawn();
+    probe_added = try child.world.spawn();
+
+    rollback_fail = true;
+    defer rollback_fail = false;
+    try testing.expectError(error.RollbackProbeFailed, app.tick(parent_fixed_step));
+    try testing.expectEqual(@as(usize, 0), try child.world.relations.count(ProbeLink));
+    try testing.expect(!(try child.world.relations.contains(ProbeLink, probe_source, probe_added)));
+
+    // A later step that completes adds the edge for real.
+    rollback_fail = false;
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(usize, 1), try child.world.relations.count(ProbeLink));
+    try testing.expect(try child.world.relations.contains(ProbeLink, probe_source, probe_added));
+}
+
+test "a failing manual tick restores the child world the same way" {
+    rollback_fail = false;
+    rollback_despawn_victim = false;
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    const id = try app.createSubApp(.{ .name = "tool.rollback", .run_mode = .manual, .transactional = true });
+    const child = app.subApp(id).?;
+    try child.addSystem(.{ .name = "rollback.write", .stage = .update, .run = rollbackWriteSystem });
+    try child.addSystem(.{ .name = "rollback.fail", .stage = .update, .run = rollbackFailSystem, .after = &.{"rollback.write"} });
+    child_tally_entity = try child.world.spawn();
+    try child.world.set(child_tally_entity, Tally, .{ .value = 1 });
+
+    try app.tickSubApp(id, 1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 101), child.world.getConst(child_tally_entity, Tally).?.value);
+
+    rollback_fail = true;
+    defer rollback_fail = false;
+    try testing.expectError(error.RollbackProbeFailed, app.tickSubApp(id, 1.0 / 60.0));
+    try testing.expectEqual(@as(u32, 101), child.world.getConst(child_tally_entity, Tally).?.value);
+    try testing.expectEqual(@as(usize, 2), liveCount(&child.world));
+}

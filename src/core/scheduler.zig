@@ -1035,6 +1035,46 @@ pub const Scheduler = struct {
         self.dropFramePlan();
     }
 
+    /// Copies every system's change cursor and `Local` bytes into `out`, replacing an earlier capture. Only the buffers
+    /// of `out` allocate, and only while they grow. The system lists must not change before `restoreCursors` runs; a
+    /// tick guarantees that, because systems cannot be added or removed while a run is in progress.
+    pub fn captureCursors(self: *const Scheduler, out: *CursorSnapshot) !void {
+        out.ticks.clearRetainingCapacity();
+        out.locals.clearRetainingCapacity();
+        for (&self.stages) |*stage| try captureSystems(out, stage.items);
+        for (self.custom.items) |lane| try captureSystems(out, lane.systems.items);
+    }
+
+    fn captureSystems(out: *CursorSnapshot, systems: []const StoredSystem) !void {
+        for (systems) |system| {
+            try out.ticks.append(out.allocator, system.last_run_tick);
+            if (system.local_state) |bytes| try out.locals.appendSlice(out.allocator, bytes);
+        }
+    }
+
+    /// Restores the cursors and `Local` bytes that `captureCursors` copied. Does not allocate. The caller must have
+    /// captured the same scheduler, and nothing may have added or removed a system since.
+    pub fn restoreCursors(self: *Scheduler, snapshot: *const CursorSnapshot) void {
+        var tick_index: usize = 0;
+        var local_offset: usize = 0;
+        for (&self.stages) |*stage| restoreSystems(stage.items, snapshot, &tick_index, &local_offset);
+        for (self.custom.items) |*lane| restoreSystems(lane.systems.items, snapshot, &tick_index, &local_offset);
+        std.debug.assert(tick_index == snapshot.ticks.items.len);
+        std.debug.assert(local_offset == snapshot.locals.items.len);
+    }
+
+    fn restoreSystems(systems: []StoredSystem, snapshot: *const CursorSnapshot, tick_index: *usize, local_offset: *usize) void {
+        for (systems) |*system| {
+            std.debug.assert(tick_index.* < snapshot.ticks.items.len);
+            system.last_run_tick = snapshot.ticks.items[tick_index.*];
+            tick_index.* += 1;
+            if (system.local_state) |bytes| {
+                @memcpy(bytes, snapshot.locals.items[local_offset.*..][0..bytes.len]);
+                local_offset.* += bytes.len;
+            }
+        }
+    }
+
     /// Rejects non-finite or non-positive fixed timesteps before they can poison the accumulator.
     fn validateFixedTimestep(self: *const Scheduler) !void {
         if (!std.math.isFinite(self.fixed_dt) or self.fixed_dt <= 0.0) return error.InvalidFixedTimestep;
@@ -1535,6 +1575,29 @@ pub const Scheduler = struct {
             if (hook) |h| try h.run(h.context, dt);
         }
         _ = ctx.events.drain();
+    }
+};
+
+/// Copy of every system's change-detection cursor and `Local` bytes, taken by `Scheduler.captureCursors` before a tick
+/// so `restoreCursors` can undo a failed one. The entries follow the scheduler's order: stages in index order, then
+/// custom schedules in registration order, and systems within each in list order. The buffers keep their capacity
+/// between captures.
+pub const CursorSnapshot = struct {
+    allocator: std.mem.Allocator,
+    /// `last_run_tick` of each system, in the order above.
+    ticks: std.ArrayList(u64) = .empty,
+    /// The `Local` bytes of every system that has them, concatenated in the same order.
+    locals: std.ArrayList(u8) = .empty,
+
+    /// Creates an empty snapshot that uses `allocator`. It holds no memory until the first capture.
+    pub fn init(allocator: std.mem.Allocator) CursorSnapshot {
+        return .{ .allocator = allocator };
+    }
+
+    /// Frees both buffers.
+    pub fn deinit(self: *CursorSnapshot) void {
+        self.ticks.deinit(self.allocator);
+        self.locals.deinit(self.allocator);
     }
 };
 
