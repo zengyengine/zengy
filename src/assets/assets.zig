@@ -66,6 +66,8 @@ pub const template_request = @import("template_request.zig");
 pub const TemplateRequestState = template_request.TemplateRequestState;
 /// Asynchronous template instancing request; see `template_request.TemplateRequest`.
 pub const TemplateRequest = template_request.TemplateRequest;
+/// Asynchronous batch template instancing request; see `template_request.TemplateBatchRequest`.
+pub const TemplateBatchRequest = template_request.TemplateBatchRequest;
 /// Persistable URI reference of asset type `T`; see `reference.AssetRef`.
 pub const AssetRef = reference.AssetRef;
 /// Retained lease on an asset of type `T`; see `reference.AssetLease`.

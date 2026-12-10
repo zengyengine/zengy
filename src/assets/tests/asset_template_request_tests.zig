@@ -379,6 +379,55 @@ test "two slots that name the same asset start one load and both lease it" {
     try testing.expectEqual(@as(u32, 0), svc.refCount(mesh));
 }
 
+test "template batch shares duplicate loads and atomically spawns every component" {
+    var mem = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem.deinit();
+    try mem.put("a.mesh", "aaaa");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try configure(&svc, &mem);
+
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+    var table = assets.LeaseTable.init(testing.allocator);
+    defer _ = table.deinit(&svc);
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var scope = assets.EntityAssetBindings.init(testing.allocator, &world, &svc, &table, owner);
+    defer scope.deinit();
+    try scope.attach();
+
+    var first_tpl = try assets.AssetTemplate(Prop).init(testing.allocator, "first", .{ .hp = 10 });
+    defer first_tpl.deinit();
+    try first_tpl.declareRef("mesh", .{ .uri = "memory://a.mesh" });
+    try first_tpl.declareRef("texture", .{ .required = false });
+    var second_tpl = try assets.AssetTemplate(Prop).init(testing.allocator, "second", .{ .hp = 20 });
+    defer second_tpl.deinit();
+    try second_tpl.declareRef("mesh", .{ .uri = "memory://a.mesh" });
+    try second_tpl.declareRef("texture", .{ .required = false });
+    const templates = [_]*const assets.AssetTemplate(Prop){ &first_tpl, &second_tpl };
+
+    var batch = try assets.TemplateBatchRequest(Prop).prepare(testing.allocator, &scope, &pool, &templates, .{}, .loaded);
+    defer batch.deinit();
+    try testing.expectEqual(assets.TemplateRequestState.pending, batch.state());
+    try testing.expectEqual(assets.TemplateRequestState.ready, try settle(&pool, &batch));
+
+    const entities = try batch.commitSpawnAll();
+    defer testing.allocator.free(entities);
+    try testing.expectEqual(@as(usize, 2), entities.len);
+    try testing.expectEqual(@as(u32, 10), world.getConst(entities[0], Prop).?.hp);
+    try testing.expectEqual(@as(u32, 20), world.getConst(entities[1], Prop).?.hp);
+    try testing.expectEqual(@as(usize, 1), scope.leaseCount(entities[0]));
+    try testing.expectEqual(@as(usize, 1), scope.leaseCount(entities[1]));
+    const mesh = (try svc.findByUri("memory://a.mesh")) orelse return error.TestExpectedLoaded;
+    try testing.expectEqual(@as(u32, 2), svc.refCount(mesh));
+    try testing.expect(try world.despawn(entities[0]));
+    try testing.expect(try world.despawn(entities[1]));
+    try testing.expectEqual(@as(u32, 0), svc.refCount(mesh));
+    try testing.expectEqual(assets.TemplateRequestState.committed, batch.state());
+}
+
 test "an optional slot without a binding stays none, and a commit of it reports it unbound" {
     var mem = assets.MemoryAssetSource.init(testing.allocator);
     defer mem.deinit();

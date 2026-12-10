@@ -103,6 +103,18 @@ pub fn TemplateRequest(comptime T: type) type {
             table: BindingTable,
             readiness: TemplateReadiness,
         ) !Self {
+            return prepareWithPriorLoads(scope, pool, tpl, table, readiness, &.{});
+        }
+
+        /// Internal preparation seam used by `TemplateBatchRequest` to avoid duplicate base-asset loads.
+        fn prepareWithPriorLoads(
+            scope: *EntityAssetBindings,
+            pool: *engine.TaskPool,
+            tpl: *const AssetTemplate(T),
+            table: BindingTable,
+            readiness: TemplateReadiness,
+            prior_loads: []const FixedUri,
+        ) !Self {
             if (table.report) |out| out.* = .{};
             var self = Self{
                 .scope = scope,
@@ -117,7 +129,7 @@ pub fn TemplateRequest(comptime T: type) type {
             var index: usize = 0;
             inline for (info.field_names, info.field_types) |field_name, FieldType| {
                 if (comptime reference.isAssetLease(FieldType)) {
-                    try self.planSlot(pool, tpl, table, index, field_name);
+                    try self.planSlot(pool, tpl, table, index, field_name, prior_loads);
                     index += 1;
                 }
             }
@@ -230,7 +242,15 @@ pub fn TemplateRequest(comptime T: type) type {
         }
 
         /// Resolves the source of one slot and starts its load, if it needs one. See `prepare`.
-        fn planSlot(self: *Self, pool: *engine.TaskPool, tpl: *const AssetTemplate(T), table: BindingTable, index: usize, field_name: []const u8) !void {
+        fn planSlot(
+            self: *Self,
+            pool: *engine.TaskPool,
+            tpl: *const AssetTemplate(T),
+            table: BindingTable,
+            index: usize,
+            field_name: []const u8,
+            prior_loads: []const FixedUri,
+        ) !void {
             const slot = &self.slots[index];
             slot.field = field_name;
 
@@ -252,7 +272,7 @@ pub fn TemplateRequest(comptime T: type) type {
 
             const base = reference_request.baseText(uri.text());
             if ((try self.scope.service.findByUri(base)) != null) return;
-            if (self.earlierLoads(index, base)) {
+            if (self.earlierLoads(index, base) or hasPriorLoad(prior_loads, base)) {
                 slot.waits = true;
                 return;
             }
@@ -365,6 +385,153 @@ pub fn TemplateRequest(comptime T: type) type {
 
 /// The provider for a slot: the one it names, which must be registered in `registry`, or else the one that the URI's
 /// scheme names. `null` means default resolution. Errors: `UnknownProvider` for a name the registry does not hold.
+/// Asynchronously prepares several templates of the same component type. Duplicate default-provider base URIs
+/// share one in-flight load; each template still acquires its own lease. `commitSpawnAll` creates every entity or
+/// rolls all of them back before moving any lease into the entity scope.
+pub fn TemplateBatchRequest(comptime T: type) type {
+    const Request = TemplateRequest(T);
+    return struct {
+        allocator: std.mem.Allocator,
+        scope: *EntityAssetBindings,
+        requests: []Request,
+        state_value: TemplateRequestState = .pending,
+        failure_value: ?anyerror = null,
+
+        const Self = @This();
+
+        /// Starts loads for `templates` and returns without waiting. Requests are prepared in slice order, so
+        /// repeated base URIs are owned by their first slot and later slots wait for that load to publish.
+        /// On error, every earlier request is deinitialized and its in-flight loads are cancelled.
+        pub fn prepare(
+            allocator: std.mem.Allocator,
+            scope: *EntityAssetBindings,
+            pool: *engine.TaskPool,
+            templates: []const *const AssetTemplate(T),
+            table: BindingTable,
+            readiness: TemplateReadiness,
+        ) !Self {
+            const requests = try allocator.alloc(Request, templates.len);
+            var initialized: usize = 0;
+            errdefer {
+                for (requests[0..initialized]) |*request| request.deinit();
+                allocator.free(requests);
+            }
+
+            var prior_loads: std.ArrayList(FixedUri) = .empty;
+            defer prior_loads.deinit(allocator);
+            for (templates, 0..) |template_value, index| {
+                requests[index] = try Request.prepareWithPriorLoads(scope, pool, template_value, table, readiness, prior_loads.items);
+                initialized += 1;
+                for (requests[index].slots) |slot| {
+                    if (slot.load != null) try prior_loads.append(allocator, slot.uri);
+                }
+            }
+            return .{ .allocator = allocator, .scope = scope, .requests = requests };
+        }
+
+        /// Current batch state. Call `poll` to complete loads.
+        pub fn state(self: *const Self) TemplateRequestState {
+            return self.state_value;
+        }
+
+        /// Failure from the first request that failed, or null before failure.
+        pub fn failure(self: *const Self) ?anyerror {
+            return self.failure_value;
+        }
+
+        /// Polls every request on the owner thread without waiting. A failed request cancels all other pending or
+        /// ready requests and fails the batch. The batch becomes ready only when every request is ready.
+        pub fn poll(self: *Self) TemplateRequestState {
+            if (self.state_value != .pending) return self.state_value;
+            var pending = false;
+            for (self.requests) |*request| {
+                const request_state = request.poll();
+                if (request_state == .failed or request_state == .cancelled) {
+                    self.failure_value = request.failure();
+                    for (self.requests) |*other| {
+                        if (other != request and (other.state() == .pending or other.state() == .ready)) _ = other.cancel();
+                    }
+                    self.state_value = if (request_state == .cancelled) .cancelled else .failed;
+                    return self.state_value;
+                }
+                if (request_state == .pending) pending = true;
+            }
+            self.state_value = if (pending) .pending else .ready;
+            return self.state_value;
+        }
+
+        /// Atomically spawns one entity per template. Any spawn or component-write failure despawns every entity
+        /// created in this call and leaves all requests ready with their leases held. On success, lease tokens move
+        /// into the scope and the returned entity slice is owned by the batch allocator.
+        /// Errors: `RequestNotReady`, `OutOfMemory`, and World errors from `spawn` or `set`.
+        pub fn commitSpawnAll(self: *Self) ![]engine.EntityHandle {
+            if (self.state_value != .ready) return error.RequestNotReady;
+            const entities = try self.allocator.alloc(engine.EntityHandle, self.requests.len);
+            errdefer self.allocator.free(entities);
+
+            var adopted_count: u32 = 0;
+            for (self.requests) |request| {
+                if (request.leaseCount() > 0) {
+                    if (adopted_count == std.math.maxInt(u32)) return error.TooManyBindings;
+                    adopted_count += 1;
+                }
+            }
+            try self.scope.reserveAdditional(adopted_count);
+
+            const token_lists = try self.allocator.alloc(?[]LeaseToken, self.requests.len);
+            defer self.allocator.free(token_lists);
+            @memset(token_lists, null);
+            errdefer {
+                for (token_lists) |tokens| if (tokens) |owned| self.scope.allocator.free(owned);
+            }
+            for (self.requests, token_lists) |request, *tokens| {
+                const count = request.leaseCount();
+                if (count > 0) tokens.* = try self.scope.allocator.alloc(LeaseToken, count);
+            }
+
+            var spawned: usize = 0;
+            errdefer {
+                for (entities[0..spawned]) |entity| _ = self.scope.world.despawn(entity) catch false;
+            }
+            for (self.requests, entities) |request, *entity| {
+                entity.* = try self.scope.world.spawn();
+                spawned += 1;
+                try self.scope.world.set(entity.*, T, request.buildValue());
+            }
+
+            for (self.requests, entities, token_lists) |*request, entity, maybe_tokens| {
+                if (maybe_tokens) |tokens| {
+                    request.collectTokens(tokens);
+                    self.scope.adopt(entity, tokens);
+                }
+                request.transferred();
+            }
+            self.state_value = .committed;
+            return entities;
+        }
+
+        /// Cancels all pending or ready requests and releases their loads and leases.
+        pub fn cancel(self: *Self) bool {
+            if (self.state_value != .pending and self.state_value != .ready) return false;
+            for (self.requests) |*request| _ = request.cancel();
+            self.state_value = .cancelled;
+            return true;
+        }
+
+        /// Releases every child request and the batch storage.
+        pub fn deinit(self: *Self) void {
+            for (self.requests) |*request| request.deinit();
+            self.allocator.free(self.requests);
+            self.* = undefined;
+        }
+    };
+}
+
+fn hasPriorLoad(prior_loads: []const FixedUri, base: []const u8) bool {
+    for (prior_loads) |uri| if (std.mem.eql(u8, reference_request.baseText(uri.text()), base)) return true;
+    return false;
+}
+
 fn resolveProvider(table: BindingTable, name: ?[]const u8, uri: []const u8) error{UnknownProvider}!?providers.Provider {
     if (name) |provider_name| {
         const registry = table.registry orelse return error.UnknownProvider;

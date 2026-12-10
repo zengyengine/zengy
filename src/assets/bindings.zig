@@ -225,6 +225,12 @@ pub const EntityAssetBindings = struct {
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
     }
 
+    /// Reserves room for `count` additional entity entries. Batch commits call this before spawning any entities so
+    /// that lease adoption cannot allocate after their components have been written.
+    pub fn reserveAdditional(self: *EntityAssetBindings, count: u32) !void {
+        try self.entries.ensureUnusedCapacity(self.allocator, count);
+    }
+
     /// Takes ownership of `tokens` for `entity`. Requires a prior successful `reserve`. The slice
     /// must be non-empty, must have been allocated with `allocator`, and `entity` must not be known yet.
     pub fn adopt(self: *EntityAssetBindings, entity: engine.EntityHandle, tokens: []LeaseToken) void {
