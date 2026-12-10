@@ -330,6 +330,9 @@ pub fn pollEvents(app: *engine.App) void {
             c.SDL_EVENT_TEXT_INPUT => {
                 state.input_svc.injectText(std.mem.span(ev.text.text));
             },
+            c.SDL_EVENT_TEXT_EDITING => {
+                state.input_svc.injectTextEditing(std.mem.span(ev.edit.text), ev.edit.start, ev.edit.length);
+            },
             else => {},
         }
     }

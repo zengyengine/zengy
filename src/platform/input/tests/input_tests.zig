@@ -165,6 +165,7 @@ test "input recording replays ordered key taps, pointer values, and frame timing
     source.injectMouseMove(24, 18);
     source.injectMouseWheel(0, 1.5);
     source.injectText("x");
+    source.injectTextEditing("に", 1, 0);
     try recording.recordFrame(&source, 1.0 / 30.0);
 
     var target: window.InputService = .{};
@@ -178,12 +179,37 @@ test "input recording replays ordered key taps, pointer values, and frame timing
     try std.testing.expectEqual([2]f32{ 24, 18 }, [2]f32{ target.mouse_x, target.mouse_y });
     try std.testing.expectEqual([2]f32{ 0, 1.5 }, [2]f32{ target.scroll_x, target.scroll_y });
     try std.testing.expectEqualStrings("x", target.last_text[0..target.last_text_len]);
+    try std.testing.expectEqualStrings("に", target.text_editing[0..target.text_editing_len]);
+    try std.testing.expectEqual(@as(i32, 1), target.text_editing_start);
+    try std.testing.expectEqual(@as(i32, 0), target.text_editing_selection_len);
     try std.testing.expect(playback.step(&target) == null);
 
     playback.rewind();
     var replay_again: window.InputService = .{};
     try std.testing.expect(playback.step(&replay_again) != null);
     try std.testing.expect(replay_again.wasKeyPressed(@backingInt(input.KeyCode.key_w)));
+}
+
+test "IME preedit is separate from committed text, bounded at UTF-8 boundaries, and cleared each frame" {
+    var service: window.InputService = .{};
+    service.injectText("committed");
+    service.injectTextEditing("に", 0, 1);
+    try std.testing.expectEqualStrings("committed", service.last_text[0..service.last_text_len]);
+    try std.testing.expectEqualStrings("に", service.text_editing[0..service.text_editing_len]);
+    try std.testing.expectEqual(@as(i32, 0), service.text_editing_start);
+    try std.testing.expectEqual(@as(i32, 1), service.text_editing_selection_len);
+
+    var long_preedit: [66]u8 = undefined;
+    @memset(long_preedit[0..63], 'a');
+    @memcpy(long_preedit[63..66], "に");
+    service.injectTextEditing(&long_preedit, -1, -1);
+    try std.testing.expectEqual(@as(usize, 63), service.text_editing_len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(service.text_editing[0..service.text_editing_len]));
+
+    service.beginFrame();
+    try std.testing.expectEqual(@as(usize, 0), service.text_editing_len);
+    try std.testing.expectEqual(@as(i32, -1), service.text_editing_start);
+    try std.testing.expectEqual(@as(i32, -1), service.text_editing_selection_len);
 }
 
 test "input recording restores gamepad state without replacing the active backend" {

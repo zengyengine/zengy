@@ -484,6 +484,10 @@ pub const InputRecording = struct {
         modifiers: window.KeyModifiers,
         text: [64]u8,
         text_len: usize,
+        text_editing: [64]u8,
+        text_editing_len: usize,
+        text_editing_start: i32,
+        text_editing_selection_len: i32,
         gamepads: ?[MAX_GAMEPADS]GamepadState = null,
     };
 
@@ -521,6 +525,10 @@ pub const InputRecording = struct {
             .modifiers = input_service.modifiers,
             .text = input_service.last_text,
             .text_len = input_service.last_text_len,
+            .text_editing = input_service.text_editing,
+            .text_editing_len = input_service.text_editing_len,
+            .text_editing_start = input_service.text_editing_start,
+            .text_editing_selection_len = input_service.text_editing_selection_len,
             .gamepads = gamepads,
         });
     }
@@ -577,6 +585,11 @@ pub const InputPlayback = struct {
         target.injectMouseWheel(frame.scroll[0], frame.scroll[1]);
         target.injectModifiers(frame.modifiers);
         target.injectText(frame.text[0..frame.text_len]);
+        target.injectTextEditing(
+            frame.text_editing[0..frame.text_editing_len],
+            frame.text_editing_start,
+            frame.text_editing_selection_len,
+        );
         if (gamepads_target) |destination| {
             if (frame.gamepads) |slots| {
                 destination.slots = slots;

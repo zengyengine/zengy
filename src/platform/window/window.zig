@@ -120,6 +120,12 @@ pub const InputService = struct {
     keys_released: [256]bool = @splat(false),
     transitions: [520]InputTransition = undefined,
     transition_count: usize = 0,
+    /// UTF-8 preedit text for the current IME composition; this is not committed input.
+    text_editing: [64]u8 = @splat(0),
+    text_editing_len: usize = 0,
+    /// SDL-compatible composition cursor start and selection length; -1 means unspecified.
+    text_editing_start: i32 = -1,
+    text_editing_selection_len: i32 = -1,
 
     pub fn beginFrame(self: *InputService) void {
         self.mouse_clicked = .{ false, false, false };
@@ -132,6 +138,9 @@ pub const InputService = struct {
         @memset(&self.keys_released, false);
         self.transition_count = 0;
         self.last_text_len = 0;
+        self.text_editing_len = 0;
+        self.text_editing_start = -1;
+        self.text_editing_selection_len = -1;
         self.requested_cursor = .default;
     }
 
@@ -202,6 +211,22 @@ pub const InputService = struct {
         const copy_len = @min(text.len, room);
         @memcpy(self.last_text[self.last_text_len..][0..copy_len], text[0..copy_len]);
         self.last_text_len += copy_len;
+    }
+
+    /// Replaces the current UTF-8 IME preedit state without committing it to `last_text`.
+    /// Text is truncated only at a code point boundary; `start` and `selection_len` are preserved as supplied.
+    pub fn injectTextEditing(self: *InputService, text: []const u8, start: i32, selection_len: i32) void {
+        var copy_len = @min(text.len, self.text_editing.len);
+        if (copy_len > 0 and copy_len < text.len) {
+            var start_byte = copy_len - 1;
+            while (start_byte > 0 and (text[start_byte] & 0xc0) == 0x80) : (start_byte -= 1) {}
+            const seq_len = std.unicode.utf8ByteSequenceLength(text[start_byte]) catch 1;
+            if (start_byte + seq_len > copy_len) copy_len = start_byte;
+        }
+        @memcpy(self.text_editing[0..copy_len], text[0..copy_len]);
+        self.text_editing_len = copy_len;
+        self.text_editing_start = start;
+        self.text_editing_selection_len = selection_len;
     }
 
     pub fn isMouseDown(self: *const InputService, button: MouseButton) bool {
