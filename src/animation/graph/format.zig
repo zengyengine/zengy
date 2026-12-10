@@ -3,7 +3,7 @@
 //! The format is a line-oriented text document. JSON was rejected: it cannot represent NaN or infinities,
 //! and an exact `f32` round trip would need hex strings anyway. Decimal float text is not a stable canonical
 //! form across toolchains. A binary container was rejected because it cannot be reviewed or diffed. One line
-//! per node, parameter and edge keeps a changed graph readable in a review.
+//! per pin, node parameter and edge keeps a changed graph readable in a review.
 //!
 //! Canonical rules, so one graph always produces the same bytes:
 //! - Records end with a single `\n`. Tokens are separated by exactly one space.
@@ -14,27 +14,38 @@
 //! - `u64` values (revision, target IDs) are decimal.
 //! - Clip URIs are double-quoted. Every byte outside `0x21..0x7e`, and `"` and `\`, is written as `\xHH`.
 //!   A quoted URI never contains a space, so tokenizing stays unambiguous.
-//! - Nodes, parameters and edges keep their declaration order. The compiler uses it for tie-breaking
-//!   and for the fingerprint, so reordering would change the plan.
+//! - Nodes, pins, parameters and edges keep their declaration order. The compiler uses it for tie-breaking
+//!   and for the fingerprint, so reordering would change the plan. A node's pins are written in `pinAt` order:
+//!   inputs in descriptor order, then the output pin.
 //!
 //! Document layout. Sections appear in this order:
 //! ```text
-//! zengy-animation-graph 1
+//! zengy-animation-graph 2
 //! revision 1
 //! node <name> <type_id>
-//! param <name> <kind> <value>           (after a node; repeated)
+//! pin <in|out> <name> <pin_type>        (per node, every pin of its descriptor; before its params)
+//! param <name> <kind> <value>           (after the node's pins; repeated)
 //! edge <from> <from_pin> <to> <to_pin>  (repeated)
 //! output <name>
 //! end
 //! ```
-//! `<kind>` is `scalar` (one hex word), `pose` (ten hex words: translation xyz, rotation xyzw, scale xyz),
-//! `target` (decimal `u64`) or `clip` (quoted URI).
+//! `<pin_type>` is `scalar`, `pose` or `skeleton_pose`. `<kind>` is `scalar` (one hex word), `pose` (ten hex
+//! words: translation xyz, rotation xyzw, scale xyz), `target` (decimal `u64`) or `clip` (quoted URI).
 //!
-//! Validation split. `read` checks the syntax, the schema version, identifier and URI syntax, and the size
-//! limits. Everything that needs the registry (node types, parameter declarations, pin types, required
-//! inputs, cycles, duplicate names) is delegated to `compiler.compileGraph`. Once the syntax is valid, a
-//! document is accepted exactly when its graph compiles. Neither function resolves or loads a clip URI;
-//! that happens at instance time (A05).
+//! Pin declarations. The writer takes each node's pins from the registered descriptor of its type. The reader
+//! checks every `pin` line against the descriptor at the same position: direction, then name, then type. A
+//! different direction, name, position or count is `DeclaredPinMismatch`; a different type is
+//! `DeclaredPinTypeMismatch`. A node whose type is not registered has no pin lines and no pin check, so
+//! `compileGraph` reports `UnknownNodeType` for it.
+//!
+//! Version history. Version 1 had no pin declarations. Version 2 adds them, so a version 1 document is rejected
+//! with `UnsupportedSchemaVersion` instead of being read without its pin check.
+//!
+//! Validation split. `read` checks the syntax, the format version, identifier and URI syntax, the size limits
+//! and the declared pins. Everything else that needs the registry (parameter declarations, required inputs,
+//! edges, cycles, duplicate names, parameter validators) is delegated to `compiler.compileGraph`. Once the
+//! syntax is valid, a document is accepted exactly when its graph compiles. Neither function resolves or loads
+//! a clip URI; that happens at instance time (A05).
 
 const std = @import("std");
 const graph = @import("graph.zig");
@@ -46,11 +57,17 @@ const AnimationGraphAsset = asset_mod.AnimationGraphAsset;
 const Node = asset_mod.Node;
 const Param = asset_mod.Param;
 const Edge = asset_mod.Edge;
+const NodeDescriptor = node_registry.NodeDescriptor;
 const ClipRef = graph.AssetRef(graph.AnimationClip);
 const Tokens = std.mem.SplitIterator(u8, .scalar);
 
-/// First word of every document. The schema version follows it in decimal.
+/// First word of every document. The format version follows it in decimal.
 pub const MAGIC = "zengy-animation-graph";
+
+/// Version of the text layout that `write` produces and `read` accepts. It is separate from
+/// `graph.SCHEMA_VERSION`, which versions the in-memory asset: the text gained pin declarations in version 2,
+/// and the asset model did not change.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Errors reported by `write`. No partial output is returned on any error.
 pub const WriteError = error{
@@ -70,10 +87,17 @@ pub const ReadError = error{
     /// The text is not a well-formed document: bad header, unknown or misplaced record, wrong token count,
     /// an invalid number or hex word, a bad escape, a missing newline or `end`, or data after `end`.
     MalformedDocument,
-    /// The header names a schema version other than `graph.SCHEMA_VERSION`.
+    /// The header names a format version other than `FORMAT_VERSION`. This includes every version 1 document.
     UnsupportedSchemaVersion,
     /// A parameter record names a kind other than `scalar`, `pose`, `target` or `clip`.
     UnknownParamKind,
+    /// A pin record names a type other than `scalar`, `pose` or `skeleton_pose`.
+    UnknownPinType,
+    /// A pin record does not match the registered descriptor of its node in direction, name or position: it
+    /// names a different pin, declares a pin the descriptor does not have, or a node is missing one of its pins.
+    DeclaredPinMismatch,
+    /// A pin record declares a pin type that differs from the type of that pin in the registered descriptor.
+    DeclaredPinTypeMismatch,
     /// An identifier token does not satisfy `graph.isValidIdentifier`.
     InvalidIdentifier,
     /// A clip URI fails the syntax check of `AssetRef.validate`.
@@ -88,28 +112,44 @@ pub const ReadError = error{
 /// compiler errors.
 pub const ReadDiagnostics = struct {
     /// 1-based number of the line that failed. `0` when no line was read, for example for empty input.
-    /// Semantic errors from the compiler leave this at `0`: `graph.Diagnostics` slices would borrow from
-    /// the asset that `read` frees.
+    /// A missing pin is reported at its node's `node` line. Semantic errors from the compiler leave this at `0`:
+    /// `graph.Diagnostics` slices would borrow from the asset that `read` frees.
     line: u32 = 0,
 };
 
-/// Encodes `asset` into the canonical text form.
+/// Encodes `asset` into the canonical text form. `registry` supplies the pin declarations of each node's type.
 ///
-/// Ownership: the returned slice is owned by the caller and is freed with `allocator.free`. `asset` is only
-/// read. The encoding is a pure function of `asset`, so equal graphs produce equal bytes.
-/// Semantic validity is not checked here (node types, pins and cycles are the reader's job), so a graph that
-/// encodes but does not compile is written and then rejected by `read`.
+/// Ownership: the returned slice is owned by the caller and is freed with `allocator.free`. `asset` and
+/// `registry` are only read. The encoding is a pure function of both, so equal inputs produce equal bytes.
+/// Semantic validity is not checked here (parameters, edges and cycles are the reader's job), so a graph that
+/// encodes but does not compile is written and then rejected by `read`. A node whose type is not in `registry`
+/// is written without pin lines, and `read` then reports `UnknownNodeType` for it.
 /// Errors: `WriteError`. On any error nothing is returned and nothing is retained.
-pub fn write(allocator: std.mem.Allocator, asset: *const AnimationGraphAsset) WriteError![]u8 {
+pub fn write(
+    allocator: std.mem.Allocator,
+    registry: *const node_registry.NodeRegistry,
+    asset: *const AnimationGraphAsset,
+) WriteError![]u8 {
     if (asset.schema_version != graph.SCHEMA_VERSION) return error.UnsupportedSchemaVersion;
     if (asset.nodes.len > graph.MAX_NODES or asset.edges.len > graph.MAX_EDGES) return error.GraphTooLarge;
     try checkIdentifiers(asset);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.print(allocator, "{s} {d}\nrevision {d}\n", .{ MAGIC, graph.SCHEMA_VERSION, asset.revision });
+    try out.print(allocator, "{s} {d}\nrevision {d}\n", .{ MAGIC, FORMAT_VERSION, asset.revision });
     for (asset.nodes) |node| {
         try out.print(allocator, "node {s} {s}\n", .{ node.name, node.type_id });
+        if (registry.find(node.type_id)) |index| {
+            const desc = registry.get(index);
+            var i: usize = 0;
+            while (pinAt(desc, i)) |pin| : (i += 1) {
+                try out.print(allocator, "pin {s} {s} {s}\n", .{
+                    if (pin.output) "out" else "in",
+                    pin.name,
+                    @tagName(pin.pin_type),
+                });
+            }
+        }
         for (node.params) |param| {
             try out.print(allocator, "param {s} {s} ", .{ param.name, @tagName(std.meta.activeTag(param.value)) });
             try appendValue(allocator, &out, param.value);
@@ -129,7 +169,8 @@ pub fn write(allocator: std.mem.Allocator, asset: *const AnimationGraphAsset) Wr
 /// `bytes` is borrowed only for the call; every string is copied into the asset. On error nothing is returned
 /// and nothing is leaked, so `diagnostics` is the only output that survives.
 /// Validation runs in `compiler.compileGraph` against `registry`, so `read` fails for any graph that would not
-/// compile. The asset is not loaded or resolved. Errors: `ReadError`. The function does not panic on any input.
+/// compile. The `pin` records are checked against `registry` while reading. The asset is not loaded or resolved.
+/// Errors: `ReadError`. The function does not panic on any input.
 pub fn read(
     allocator: std.mem.Allocator,
     registry: *const node_registry.NodeRegistry,
@@ -151,6 +192,7 @@ pub fn read(
     var parser: Parser = .{
         .scratch = scratch.allocator(),
         .out = asset.arena.allocator(),
+        .registry = registry,
         .bytes = bytes,
     };
     parser.parseInto(&asset) catch |err| {
@@ -180,6 +222,31 @@ fn checkIdentifiers(asset: *const AnimationGraphAsset) error{InvalidIdentifier}!
             if (!graph.isValidIdentifier(name)) return error.InvalidIdentifier;
         }
     }
+}
+
+/// One pin of a descriptor, as the text declares it.
+const PinSignature = struct {
+    /// `true` for the output pin, `false` for an input pin.
+    output: bool,
+    name: []const u8,
+    pin_type: graph.PinType,
+};
+
+/// Returns the pin at `index` in text order: the inputs in descriptor order, then the output pin. Returns
+/// `null` past the last pin. Does not allocate.
+fn pinAt(desc: *const NodeDescriptor, index: usize) ?PinSignature {
+    if (index < desc.inputs.len) {
+        const pin = desc.inputs[index];
+        return .{ .output = false, .name = pin.name, .pin_type = pin.pin_type };
+    }
+    if (index != desc.inputs.len) return null;
+    const pin = desc.output orelse return null;
+    return .{ .output = true, .name = pin.name, .pin_type = pin.pin_type };
+}
+
+/// Number of pins `desc` declares: its inputs plus one for an output.
+fn pinCount(desc: *const NodeDescriptor) usize {
+    return desc.inputs.len + @intFromBool(desc.output != null);
 }
 
 fn appendValue(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: graph.ParamValue) error{OutOfMemory}!void {
@@ -225,6 +292,13 @@ const Phase = enum { header, revision, nodes, edges, output, end };
 const ParsedNode = struct {
     name: []const u8,
     type_id: []const u8,
+    /// Registry index of the node's type, or `null` when the type is not registered. Pins are checked only
+    /// when this is set; the compiler reports the unregistered type.
+    desc: ?u32,
+    /// Line of the `node` record, reported when one of its pins is missing.
+    line: u32,
+    /// Pin records read for this node so far. Each one must match `pinAt` at this position.
+    pins_seen: usize = 0,
     first_param: usize,
     param_count: usize,
 };
@@ -233,6 +307,7 @@ const ParsedNode = struct {
 const Parser = struct {
     scratch: std.mem.Allocator,
     out: std.mem.Allocator,
+    registry: *const node_registry.NodeRegistry,
     bytes: []const u8,
     /// Byte offset of the next unread line.
     pos: usize = 0,
@@ -255,7 +330,7 @@ const Parser = struct {
                 if (!std.mem.eql(u8, keyword, MAGIC)) return error.MalformedDocument;
                 const version = parseDecimal(u32, try word(&it)) orelse return error.MalformedDocument;
                 try expectEnd(&it);
-                if (version != graph.SCHEMA_VERSION) return error.UnsupportedSchemaVersion;
+                if (version != FORMAT_VERSION) return error.UnsupportedSchemaVersion;
                 phase = .revision;
             } else if (phase == .revision) {
                 if (!std.mem.eql(u8, keyword, "revision")) return error.MalformedDocument;
@@ -268,12 +343,37 @@ const Parser = struct {
                 const type_id = try self.identifier(&it);
                 try expectEnd(&it);
                 if (nodes.items.len == graph.MAX_NODES) return error.GraphTooLarge;
+                try self.checkNodePins(nodes.items);
                 try nodes.append(self.scratch, .{
                     .name = name,
                     .type_id = type_id,
+                    .desc = self.registry.find(type_id),
+                    .line = self.line,
                     .first_param = params.items.len,
                     .param_count = 0,
                 });
+            } else if (std.mem.eql(u8, keyword, "pin")) {
+                if (phase != .nodes or nodes.items.len == 0) return error.MalformedDocument;
+                const current = &nodes.items[nodes.items.len - 1];
+                // Pins precede the node's parameters, which keeps the canonical order fixed.
+                if (current.param_count != 0) return error.MalformedDocument;
+                const direction = try word(&it);
+                const is_output = if (std.mem.eql(u8, direction, "out"))
+                    true
+                else if (std.mem.eql(u8, direction, "in"))
+                    false
+                else
+                    return error.MalformedDocument;
+                const name = try word(&it);
+                if (!graph.isValidIdentifier(name)) return error.InvalidIdentifier;
+                const pin_type = std.meta.stringToEnum(graph.PinType, try word(&it)) orelse return error.UnknownPinType;
+                try expectEnd(&it);
+                if (current.desc) |index| {
+                    const expected = pinAt(self.registry.get(index), current.pins_seen) orelse return error.DeclaredPinMismatch;
+                    if (expected.output != is_output or !std.mem.eql(u8, expected.name, name)) return error.DeclaredPinMismatch;
+                    if (expected.pin_type != pin_type) return error.DeclaredPinTypeMismatch;
+                }
+                current.pins_seen += 1;
             } else if (std.mem.eql(u8, keyword, "param")) {
                 if (phase != .nodes or nodes.items.len == 0) return error.MalformedDocument;
                 const name = try self.identifier(&it);
@@ -284,6 +384,7 @@ const Parser = struct {
                 nodes.items[nodes.items.len - 1].param_count += 1;
             } else if (std.mem.eql(u8, keyword, "edge")) {
                 if (phase != .nodes and phase != .edges) return error.MalformedDocument;
+                try self.checkNodePins(nodes.items);
                 const from = try self.identifier(&it);
                 const from_pin = try self.identifier(&it);
                 const to = try self.identifier(&it);
@@ -294,6 +395,7 @@ const Parser = struct {
                 phase = .edges;
             } else if (std.mem.eql(u8, keyword, "output")) {
                 if (phase != .nodes and phase != .edges) return error.MalformedDocument;
+                try self.checkNodePins(nodes.items);
                 output = try self.identifier(&it);
                 try expectEnd(&it);
                 phase = .output;
@@ -322,6 +424,19 @@ const Parser = struct {
         asset.edges = try self.out.dupe(Edge, edges.items);
         asset.output = output;
         asset.revision = revision;
+    }
+
+    /// Checks that the last node read declares every pin of its registered descriptor. Called when that node's
+    /// section ends: before the next node, an edge or the output line. Unregistered types are skipped.
+    /// Errors: `DeclaredPinMismatch`, reported at the node's line.
+    fn checkNodePins(self: *Parser, nodes: []const ParsedNode) ReadError!void {
+        if (nodes.len == 0) return;
+        const last = nodes[nodes.len - 1];
+        const index = last.desc orelse return;
+        if (last.pins_seen != pinCount(self.registry.get(index))) {
+            self.line = last.line;
+            return error.DeclaredPinMismatch;
+        }
     }
 
     /// Returns the next newline-terminated line without its `\n`. Errors: `MalformedDocument` at end of input,

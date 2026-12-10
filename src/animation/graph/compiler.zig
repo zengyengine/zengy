@@ -33,6 +33,10 @@ pub const CompileError = error{
     MissingRequiredParam,
     /// A clip parameter holds a URI that fails the A05 syntax check (`AssetRef.validate`).
     InvalidAssetUri,
+    /// A node's parameter validator found thresholds out of order, for example `t0 > t1` (`NodeValidateFn`).
+    UnsortedThresholds,
+    /// A node's parameter validator rejected a value, for example a NaN or non-finite threshold (`NodeValidateFn`).
+    InvalidParamValue,
     /// An edge names a node that does not exist.
     UnknownNode,
     /// An edge names a pin that does not exist with that direction on that node.
@@ -127,9 +131,9 @@ pub const CompiledPlan = struct {
 
 /// Validates `asset` against `registry` and builds a `CompiledPlan`.
 ///
-/// Checks run in this order: schema version, size limits, node names and types, parameters, edges
-/// (endpoints, pin names, pin types, duplicate sources), required inputs, the output node, and
-/// cycles. Steps are ordered by a Kahn sort that always takes the lowest declaration index among
+/// Checks run in this order: schema version, size limits, node names and types, parameters (including each
+/// descriptor's `validate` hook, `NodeValidateFn`), edges (endpoints, pin names, pin types, duplicate
+/// sources), required inputs, the output node, and cycles. Steps are ordered by a Kahn sort that always takes the lowest declaration index among
 /// ready nodes. Slots are assigned by liveness: a slot is reused after its last reader.
 ///
 /// Nodes that do not reach the output are still validated and still evaluated: there is no dead-node
@@ -200,6 +204,9 @@ pub fn compileGraph(
                 .clip => |ref| ref.validate() catch return fail(diagnostics, error.InvalidAssetUri, node.name, "", param.name),
                 else => {},
             }
+        }
+        if (desc.validate) |validate| {
+            validate(values) catch |err| return fail(diagnostics, err, node.name, "", "");
         }
         resolved[i] = values;
     }

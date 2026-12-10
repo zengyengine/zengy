@@ -1,8 +1,9 @@
 //! Animation graph framework tests (A08.1 compilation, A08.2 registry and evaluator, A05 references).
 //!
 //! Covers valid evaluation, cycle / unknown type / pin type / missing input / structural rejection,
-//! deterministic plans, allocation-free evaluator reuse, and clip references to missing or loaded
-//! assets, including lease release on failure and at teardown.
+//! deterministic plans, allocation-free evaluator reuse, clip references to missing or loaded
+//! assets (including lease release on failure and at teardown), additive and BlendSpace1D weights,
+//! compile-time parameter validation, and the custom-node validator hook.
 
 const std = @import("std");
 const animation = @import("animation");
@@ -644,6 +645,165 @@ test "additive clamps the weight to [0, 1] and treats a non-finite weight as 0" 
     var asset_nan = nan_weight.finish();
     defer asset_nan.deinit();
     try expectSameBonePose(additiveBase(), (try evaluateOnce(&asset_nan)).pose);
+}
+
+/// Blend space graph (`builtin.blend_space_1d`): constant poses `pose_a` (x = 0) and `pose_b` (x = 10) on pins
+/// `a` and `b`, a constant scalar `weight` on pin `p`, thresholds `t0` and `t1` as parameters, then the output.
+/// The thresholds are not checked here, so the same builder also produces graphs that must be rejected.
+fn buildBlendSpaceGraph(b: *animation.GraphBuilder, p: f32, t0: f32, t1: f32) !void {
+    try addConstPose(b, "pose_a", 0);
+    try addConstPose(b, "pose_b", 10);
+    try b.addNode("weight", builtins.CONSTANT_SCALAR_ID, &.{.{ .name = "value", .value = .{ .scalar = p } }});
+    try b.addNode("space", builtins.BLEND_SPACE_1D_ID, &.{
+        .{ .name = "t0", .value = .{ .scalar = t0 } },
+        .{ .name = "t1", .value = .{ .scalar = t1 } },
+    });
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("pose_a", "out", "space", "a");
+    try b.connect("pose_b", "out", "space", "b");
+    try b.connect("weight", "out", "space", "p");
+    try b.connect("space", "out", "result", "in");
+    try b.setOutput("result");
+}
+
+/// Evaluates the blend space graph of `buildBlendSpaceGraph` once and returns its output pose.
+fn evaluateBlendSpace(p: f32, t0: f32, t1: f32) !animation.BonePose {
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildBlendSpaceGraph(&b, p, t0, t1);
+    var asset = b.finish();
+    defer asset.deinit();
+    return (try evaluateOnce(&asset)).pose;
+}
+
+test "BlendSpace1D weight is 0 at t0, 1 at t1, one half at the midpoint, and clamps outside the interval" {
+    // Thresholds 2 and 6: the weight of pose b is (p - 2) / 4, so the output translation x is 10 * weight.
+    try expectSameBonePose(poseAt(0), try evaluateBlendSpace(2, 2, 6));
+    try expectSameBonePose(poseAt(10), try evaluateBlendSpace(6, 2, 6));
+    try expectNearBonePose(poseAt(5), try evaluateBlendSpace(4, 2, 6));
+    try expectNearBonePose(poseAt(2.5), try evaluateBlendSpace(3, 2, 6));
+    try expectNearBonePose(poseAt(5), try evaluateBlendSpace(0, -1, 1));
+    // Below t0 the weight clamps to 0 (pose a), above t1 to 1 (pose b).
+    try expectSameBonePose(poseAt(0), try evaluateBlendSpace(-100, 2, 6));
+    try expectSameBonePose(poseAt(10), try evaluateBlendSpace(100, 2, 6));
+}
+
+test "BlendSpace1D with a degenerate interval returns pose a for every parameter, and a NaN parameter gives pose a" {
+    for ([_]f32{ -5, 3, 4, 100 }) |p| {
+        try expectSameBonePose(poseAt(0), try evaluateBlendSpace(p, 3, 3));
+    }
+    try expectSameBonePose(poseAt(0), try evaluateBlendSpace(std.math.nan(f32), 2, 6));
+}
+
+test "BlendSpace1D rejects unsorted and non-finite thresholds at compile time, and accepts equal ones" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var unsorted = animation.GraphBuilder.init(testing.allocator);
+    defer unsorted.deinit();
+    try buildBlendSpaceGraph(&unsorted, 0, 6, 2);
+    var asset = unsorted.finish();
+    defer asset.deinit();
+    var diagnostics: animation.graph.Diagnostics = .{};
+    try testing.expectError(error.UnsortedThresholds, animation.compileGraph(testing.allocator, &registry, &asset, &diagnostics));
+    try testing.expectEqualStrings("space", diagnostics.node);
+
+    // A NaN threshold, or a span that is infinite, cannot give a finite weight.
+    var nan_threshold = animation.GraphBuilder.init(testing.allocator);
+    defer nan_threshold.deinit();
+    try buildBlendSpaceGraph(&nan_threshold, 0, std.math.nan(f32), 2);
+    var asset_nan = nan_threshold.finish();
+    defer asset_nan.deinit();
+    try testing.expectError(error.InvalidParamValue, animation.compileGraph(testing.allocator, &registry, &asset_nan, null));
+
+    var infinite_span = animation.GraphBuilder.init(testing.allocator);
+    defer infinite_span.deinit();
+    try buildBlendSpaceGraph(&infinite_span, 0, -std.math.inf(f32), 2);
+    var asset_inf = infinite_span.finish();
+    defer asset_inf.deinit();
+    try testing.expectError(error.InvalidParamValue, animation.compileGraph(testing.allocator, &registry, &asset_inf, null));
+
+    // Equal thresholds are a valid degenerate interval.
+    var equal = animation.GraphBuilder.init(testing.allocator);
+    defer equal.deinit();
+    try buildBlendSpaceGraph(&equal, 0, 3, 3);
+    var asset_equal = equal.finish();
+    defer asset_equal.deinit();
+    var plan = try animation.compileGraph(testing.allocator, &registry, &asset_equal, null);
+    plan.deinit();
+}
+
+test "BlendSpace1D steady state: evaluation allocates nothing after warm-up" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildBlendSpaceGraph(&b, 0.25, 0, 1);
+    var asset = b.finish();
+    defer asset.deinit();
+    var plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    defer plan.deinit();
+
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var eval = animation.GraphEvaluator.init(failing.allocator());
+    defer eval.deinit();
+    try eval.prepare(&plan);
+    // Warm-up: the first evaluation may not allocate; every later evaluation must reuse the slots.
+    _ = try eval.evaluate(&plan, &.{}, 1.0 / 60.0, 0.0);
+    const allocations_after_warmup = failing.alloc_index;
+    for (0..1000) |frame| {
+        const time_s: f64 = @as(f64, @floatFromInt(frame)) / 60.0;
+        const value = try eval.evaluate(&plan, &.{}, 1.0 / 60.0, time_s);
+        try testing.expectApproxEqAbs(@as(f32, 2.5), value.pose.translation[0], 1e-5);
+    }
+    try testing.expectEqual(allocations_after_warmup, failing.alloc_index);
+}
+
+/// Parameter validator for the custom-node test: accepts only a non-negative scalar (a NaN is rejected too).
+fn requireNonNegative(params: []const animation.graph.ParamValue) animation.node_registry.ValidateError!void {
+    const v = switch (params[0]) {
+        .scalar => |x| x,
+        else => return error.InvalidParamValue,
+    };
+    if (!(v >= 0)) return error.InvalidParamValue;
+}
+
+test "a custom node's parameter validator runs at compile time and its error names the node" {
+    var registry = animation.NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+    try builtins.registerBuiltins(&registry);
+    _ = try registry.register(.{
+        .id = "test.amplify",
+        .output = .{ .name = "out", .pin_type = .pose },
+        .params = &.{.{ .name = "amount", .kind = .scalar, .default = .{ .scalar = 1 } }},
+        .evaluate = dummyEvaluate,
+        .validate = requireNonNegative,
+    });
+
+    var negative = animation.GraphBuilder.init(testing.allocator);
+    defer negative.deinit();
+    try negative.addNode("amp", "test.amplify", &.{.{ .name = "amount", .value = .{ .scalar = -1 } }});
+    try negative.addNode("result", builtins.OUTPUT_ID, &.{});
+    try negative.connect("amp", "out", "result", "in");
+    try negative.setOutput("result");
+    var asset = negative.finish();
+    defer asset.deinit();
+    var diagnostics: animation.graph.Diagnostics = .{};
+    try testing.expectError(error.InvalidParamValue, animation.compileGraph(testing.allocator, &registry, &asset, &diagnostics));
+    try testing.expectEqualStrings("amp", diagnostics.node);
+
+    // The default value passes the validator, so the same graph without the override compiles.
+    var accepted = animation.GraphBuilder.init(testing.allocator);
+    defer accepted.deinit();
+    try accepted.addNode("amp", "test.amplify", &.{});
+    try accepted.addNode("result", builtins.OUTPUT_ID, &.{});
+    try accepted.connect("amp", "out", "result", "in");
+    try accepted.setOutput("result");
+    var accepted_asset = accepted.finish();
+    defer accepted_asset.deinit();
+    var plan = try animation.compileGraph(testing.allocator, &registry, &accepted_asset, null);
+    plan.deinit();
 }
 
 fn rawImport(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {

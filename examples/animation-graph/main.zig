@@ -139,7 +139,7 @@ test "a clip-driven blend graph runs through the canonical text round trip with 
 
     const first = try runAsset(allocator, &registry, &service, &authored);
 
-    const text = try format.write(allocator, &authored);
+    const text = try format.write(allocator, &registry, &authored);
     defer allocator.free(text);
     var decoded = try format.read(allocator, &registry, text, null);
     defer decoded.deinit();
@@ -148,7 +148,7 @@ test "a clip-driven blend graph runs through the canonical text round trip with 
     const second = try runAsset(allocator, &registry, &service, &decoded);
 
     // The canonical text is stable: writing the decoded asset gives the same bytes.
-    const rewritten = try format.write(allocator, &decoded);
+    const rewritten = try format.write(allocator, &registry, &decoded);
     defer allocator.free(rewritten);
     try testing.expectEqualStrings(text, rewritten);
 

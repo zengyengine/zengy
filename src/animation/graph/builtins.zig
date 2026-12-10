@@ -1,9 +1,9 @@
 //! Built-in node types used by the graph framework tests and as reference for custom nodes (A08.2).
 //!
 //! The set is deliberately small: constant sources, a clip sampler, a weighted pose blend, an additive pose
-//! composition, an Animator bone source (A08.3), a whole-skeleton Animator source and sink, and the graph
-//! output. Built-ins go through `NodeRegistry.register` like any other node type. Retargeting, IK, blend spaces
-//! and state machines are not part of this slice.
+//! composition, a one-dimensional blend space, an Animator bone source (A08.3), a whole-skeleton Animator
+//! source and sink, and the graph output. Built-ins go through `NodeRegistry.register` like any other node
+//! type. Two-dimensional blend spaces, retargeting, IK and state machines are not part of this slice.
 
 const std = @import("std");
 const graph = @import("graph.zig");
@@ -40,6 +40,16 @@ pub const BLEND_ID = "builtin.blend";
 /// base, rotations multiplied, scales multiplied. This differs from `pose.addPose`, which takes a reference
 /// pose and adds the scale delta.
 pub const ADDITIVE_ID = "builtin.additive";
+/// Type ID of the one-dimensional blend space (`a`, `b`: pose required, `p`: scalar required, out: pose;
+/// parameters `t0` default `0` and `t1` default `1`).
+///
+/// Formula. Let `span = t1 - t0`. The weight of `b` is `w = clamp((p - t0) / span, 0, 1)`, and the output is
+/// `a` blended towards `b` by `w` (`pose.blendPose`). Thresholds are compile-time constants: the compiler
+/// rejects `t0 > t1` with `UnsortedThresholds` and a NaN or non-finite threshold or span with `InvalidParamValue`.
+/// A degenerate interval (`t1 == t0`) gives `w = 0`, so the output is `a`. A NaN `p` also gives `w = 0`.
+/// At `w == 0` the output is `a` bit for bit; at `w == 1` it is `b` bit for bit. Otherwise the result is
+/// `blendPose(a, b, w)`. Pure and allocation-free: the same inputs always give the same bits.
+pub const BLEND_SPACE_1D_ID = "builtin.blend_space_1d";
 /// Type ID of the Animator pose source (`out: pose`, parameter `target`). Returns the bone `target` of the
 /// Animator pose passed to the evaluation (`GraphInstance.evaluateWithPose`). Fails with `MissingPoseSource`
 /// when no pose is passed and with `UnknownPoseTarget` when the pose has no such bone.
@@ -88,6 +98,15 @@ const animator_pose_params = [_]ParamDesc{
 };
 const skeleton_output_inputs = [_]PinDesc{
     .{ .name = "in", .pin_type = .skeleton_pose },
+};
+const blend_space_1d_inputs = [_]PinDesc{
+    .{ .name = "a", .pin_type = .pose },
+    .{ .name = "b", .pin_type = .pose },
+    .{ .name = "p", .pin_type = .scalar },
+};
+const blend_space_1d_params = [_]ParamDesc{
+    .{ .name = "t0", .kind = .scalar, .default = .{ .scalar = 0 } },
+    .{ .name = "t1", .kind = .scalar, .default = .{ .scalar = 1 } },
 };
 
 const constant_scalar_desc: NodeDescriptor = .{
@@ -143,6 +162,14 @@ const skeleton_output_desc: NodeDescriptor = .{
     .inputs = &skeleton_output_inputs,
     .evaluate = evalOutput,
 };
+const blend_space_1d_desc: NodeDescriptor = .{
+    .id = BLEND_SPACE_1D_ID,
+    .inputs = &blend_space_1d_inputs,
+    .output = .{ .name = "out", .pin_type = .pose },
+    .params = &blend_space_1d_params,
+    .evaluate = evalBlendSpace1D,
+    .validate = validateBlendSpace1D,
+};
 
 /// Registers every built-in node type in `registry`, in the order listed in this file. The newest types come
 /// last so the registry indices of older types do not change.
@@ -157,6 +184,7 @@ pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.Reg
     _ = try registry.register(additive_desc);
     _ = try registry.register(animator_skeleton_desc);
     _ = try registry.register(skeleton_output_desc);
+    _ = try registry.register(blend_space_1d_desc);
 }
 
 fn scalarParam(ctx: *const NodeContext, index: usize) NodeError!f32 {
@@ -226,6 +254,50 @@ fn evalAdditive(ctx: *const NodeContext) NodeError!?PinValue {
     const additive = try requiredPose(ctx, 1);
     const weight: f32 = if (ctx.inputs[2]) |value| try requiredScalar(value) else try scalarParam(ctx, 0);
     return PinValue{ .pose = additivePose(base, additive, weight) };
+}
+
+fn evalBlendSpace1D(ctx: *const NodeContext) NodeError!?PinValue {
+    const a = try requiredPose(ctx, 0);
+    const b = try requiredPose(ctx, 1);
+    const p = try requiredScalar(ctx.inputs[2] orelse return error.MissingInput);
+    const t0 = try scalarParam(ctx, 0);
+    const t1 = try scalarParam(ctx, 1);
+    return PinValue{ .pose = blendSpacePose(a, b, blendSpaceWeight(p, t0, t1)) };
+}
+
+/// Compile-time check of the `BLEND_SPACE_1D_ID` thresholds. Ordering is checked first, so `t0 > t1` is reported
+/// as unsorted; then the span `t1 - t0` must be finite, which also rejects NaN and infinite thresholds.
+fn validateBlendSpace1D(params: []const graph.ParamValue) node_registry.ValidateError!void {
+    if (params.len != 2) return error.InvalidParamValue;
+    const t0 = switch (params[0]) {
+        .scalar => |v| v,
+        else => return error.InvalidParamValue,
+    };
+    const t1 = switch (params[1]) {
+        .scalar => |v| v,
+        else => return error.InvalidParamValue,
+    };
+    if (t0 > t1) return error.UnsortedThresholds;
+    if (!std.math.isFinite(t1 - t0)) return error.InvalidParamValue;
+}
+
+/// Weight of pose `b` for the scalar `p` between thresholds `t0` and `t1`: `clamp((p - t0) / (t1 - t0), 0, 1)`.
+/// A degenerate interval (`t1 == t0`) gives 0, and a NaN `p` gives 0. Thresholds are finite and ordered (see
+/// `validateBlendSpace1D`), so the quotient is never a NaN except through a NaN `p`.
+fn blendSpaceWeight(p: f32, t0: f32, t1: f32) f32 {
+    const span = t1 - t0;
+    if (span == 0) return 0;
+    const raw = (p - t0) / span;
+    if (std.math.isNan(raw)) return 0;
+    return std.math.clamp(raw, 0.0, 1.0);
+}
+
+/// Blends `a` towards `b` by `w`. The endpoints return the input poses unchanged, so `w == 0` is exactly `a`
+/// and `w == 1` is exactly `b`; `blendPose` would only approximate them through quaternion normalization.
+fn blendSpacePose(a: BonePose, b: BonePose, w: f32) BonePose {
+    if (w == 0) return a;
+    if (w == 1) return b;
+    return pose_math.blendPose(a, b, w);
 }
 
 fn evalOutput(_: *const NodeContext) NodeError!?PinValue {
