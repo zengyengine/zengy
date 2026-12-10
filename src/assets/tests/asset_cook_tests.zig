@@ -464,3 +464,249 @@ test "cooked loading rejects an older format version with a named error" {
     std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]), .little);
     try testing.expectError(error.UnsupportedCookedVersion, assets.CookedAsset.loadCooked(testing.allocator, bytes));
 }
+
+/// Loads `bytes` checked against `key` into a new service. The load must be refused as stale, with nothing loaded.
+fn expectStale(uri: []const u8, bytes: []const u8, key: u64) !void {
+    var fresh = assets.AssetService.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.StaleCookedAsset, fresh.loadCookedBytesChecked(uri, bytes, key));
+    try testing.expect((try fresh.findByUri(uri)) == null);
+}
+
+test "cooked output records its cache key, and a checked load accepts only the key of its inputs" {
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try registerImporters(&svc);
+    const h = try svc.loadFromBytes("project://tex.tex", "pixels");
+    const key = try svc.cookCacheKey(testing.allocator, h);
+
+    const bytes = try svc.cookAsset(testing.allocator, h);
+    defer testing.allocator.free(bytes);
+    var header = try assets.CookedAsset.loadCooked(testing.allocator, bytes);
+    defer header.deinit(testing.allocator);
+    try testing.expectEqual(key, header.cache_key);
+
+    try expectStale("project://tex.tex", bytes, key +% 1);
+    var fresh = assets.AssetService.init(testing.allocator);
+    defer fresh.deinit();
+    const loaded = try fresh.loadCookedBytesChecked("project://tex.tex", bytes, key);
+    try testing.expectEqualStrings("pixels", fresh.getBytes(loaded).?);
+
+    // Format version 2 predates the key field, so it is refused as too old.
+    std.mem.writeInt(u32, bytes[4..8], 2, .little);
+    std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]), .little);
+    try testing.expectError(error.CookedFormatTooOld, assets.CookedAsset.loadCooked(testing.allocator, bytes));
+}
+
+test "a changed importer, source or dependency makes a file cooked before it stale on checked load" {
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try registerImporters(&svc);
+    const tex = try svc.loadFromBytes("project://tex.tex", "pixels");
+    const mat = try svc.loadFromBytes("project://mat.mat", "material");
+    try svc.addDependency(mat, tex);
+
+    const tex_key_1 = try svc.cookCacheKey(testing.allocator, tex);
+    const tex_bytes_1 = try svc.cookAsset(testing.allocator, tex);
+    defer testing.allocator.free(tex_bytes_1);
+    const mat_key_1 = try svc.cookCacheKey(testing.allocator, mat);
+    const mat_bytes_1 = try svc.cookAsset(testing.allocator, mat);
+    defer testing.allocator.free(mat_bytes_1);
+
+    // Importer version: the texture's importer moves to version 2.
+    try testing.expect(svc.unregisterImportersByOwner(0) > 0);
+    try svc.registerImporter(.{ .id = "by-extension", .extension = ".tex", .version = 2, .import_fn = ByExtension.import });
+    const tex_key_2 = try svc.cookCacheKey(testing.allocator, tex);
+    try testing.expect(tex_key_2 != tex_key_1);
+    try expectStale("project://tex.tex", tex_bytes_1, tex_key_2);
+
+    // Source content: the texture is reloaded, and the material's own content does not change.
+    const mat_key_before_reload = try svc.cookCacheKey(testing.allocator, mat);
+    try svc.reload(tex, "pixels-v2");
+    const tex_key_3 = try svc.cookCacheKey(testing.allocator, tex);
+    try testing.expect(tex_key_3 != tex_key_2);
+    try expectStale("project://tex.tex", tex_bytes_1, tex_key_3);
+
+    // Dependency content: the material was not edited, but its dependency was, so its key moved and its old file is stale.
+    const mat_key_after_reload = try svc.cookCacheKey(testing.allocator, mat);
+    try testing.expect(mat_key_after_reload != mat_key_before_reload);
+    try testing.expect(mat_key_after_reload != mat_key_1);
+    try expectStale("project://mat.mat", mat_bytes_1, mat_key_after_reload);
+
+    // A file cooked from the current inputs is accepted under the current key.
+    const tex_bytes_3 = try svc.cookAsset(testing.allocator, tex);
+    defer testing.allocator.free(tex_bytes_3);
+    var fresh = assets.AssetService.init(testing.allocator);
+    defer fresh.deinit();
+    _ = try fresh.loadCookedBytesChecked("project://tex.tex", tex_bytes_3, tex_key_3);
+}
+
+test "bytes cooked without a key record zero, which a checked load refuses" {
+    const no_deps = [_][]const u8{};
+    const bytes = try assets.CookedAsset.cook(testing.allocator, "tex", 7, &no_deps, "payload");
+    defer testing.allocator.free(bytes);
+
+    var header = try assets.CookedAsset.loadCooked(testing.allocator, bytes);
+    defer header.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 0), header.cache_key);
+    try expectStale("project://raw.tex", bytes, 0x1234);
+}
+
+/// Writes the export fixture to `dir`, as a project's export does.
+fn exportFixtureTo(dir: std.Io.Dir) !void {
+    var fixture = try ExportFixture.init();
+    defer fixture.deinit();
+    const docs = export_documents;
+    _ = try cook.exportTree(testing.allocator, testing.io, &fixture.svc, &docs, &roots, dir, .{});
+}
+
+/// Copy of `bytes` without the first line that starts with `prefix`.
+fn removeLine(allocator: std.mem.Allocator, bytes: []const u8, prefix: []const u8) ![]u8 {
+    const start = std.mem.indexOf(u8, bytes, prefix) orelse return error.TestLineNotFound;
+    const end = (std.mem.indexOfScalarPos(u8, bytes, start, '\n') orelse return error.TestLineNotFound) + 1;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, bytes[0..start]);
+    try out.appendSlice(allocator, bytes[end..]);
+    return out.toOwnedSlice(allocator);
+}
+
+/// Changes the first digit of the key that follows `prefix` in a manifest, so the key no longer matches its file.
+fn flipKeyDigit(manifest: []u8, prefix: []const u8) void {
+    const at = (std.mem.indexOf(u8, manifest, prefix) orelse unreachable) + prefix.len;
+    manifest[at] = if (manifest[at] == '0') '1' else '0';
+}
+
+fn writeManifest(dir: std.Io.Dir, text: []const u8) !void {
+    try dir.writeFile(testing.io, .{ .sub_path = cook.manifest_name, .data = text });
+}
+
+test "an exported tree imports into a service with no sources, importers or loaders" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try exportFixtureTo(tmp.dir);
+
+    // Nothing is registered in the importing service: the tree carries every payload and dependency it needs.
+    var fresh = assets.AssetService.init(testing.allocator);
+    defer fresh.deinit();
+    const imported = try cook.importTree(testing.allocator, testing.io, &fresh, tmp.dir);
+    try testing.expectEqual(@as(usize, 3), imported.assets);
+
+    const root = (try fresh.findByUri("project://root.tpl")) orelse return error.TestExpectedLoaded;
+    const mat = (try fresh.findByUri("project://mat.mat")) orelse return error.TestExpectedLoaded;
+    const tex = (try fresh.findByUri("project://tex.tex")) orelse return error.TestExpectedLoaded;
+    try testing.expect(fresh.isLoadedWithDependencies(root));
+    try testing.expectEqualStrings("root", fresh.getBytes(root).?);
+    try testing.expectEqualStrings("material", fresh.getBytes(mat).?);
+    try testing.expectEqualStrings("pixels", fresh.getBytes(tex).?);
+
+    // The dependencies are rebuilt as handles, so the graph is the one the export described.
+    const root_deps = fresh.dependenciesOf(root);
+    try testing.expectEqual(@as(usize, 1), root_deps.len);
+    try testing.expect(std.meta.eql(root_deps[0], mat));
+    const mat_deps = fresh.dependenciesOf(mat);
+    try testing.expectEqual(@as(usize, 1), mat_deps.len);
+    try testing.expect(std.meta.eql(mat_deps[0], tex));
+
+    // The unused texture was never exported, so it is not loaded.
+    try testing.expect((try fresh.findByUri("project://unused.tex")) == null);
+}
+
+test "importing refuses a file whose key differs from the manifest or whose header was altered" {
+    // The manifest records a different key for the texture than the texture file holds.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try exportFixtureTo(tmp.dir);
+        const manifest = try readPublished(tmp.dir, cook.manifest_name);
+        defer testing.allocator.free(manifest);
+        flipKeyDigit(manifest, "asset \"project/tex.tex.zast\" ");
+        try writeManifest(tmp.dir, manifest);
+
+        var fresh = assets.AssetService.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.StaleCookedAsset, cook.importTree(testing.allocator, testing.io, &fresh, tmp.dir));
+        try testing.expect((try fresh.findByUri("project://root.tpl")) == null);
+    }
+
+    // The texture's own header records a different key, with a checksum that still matches.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try exportFixtureTo(tmp.dir);
+        const tex = try readPublished(tmp.dir, "project/tex.tex.zast");
+        defer testing.allocator.free(tex);
+        // The cache key starts after magic (4), version (4), content hash (8), processor version (4), settings hash (8).
+        tex[28] ^= 1;
+        std.mem.writeInt(u32, tex[tex.len - 4 ..][0..4], std.hash.Crc32.hash(tex[0 .. tex.len - 4]), .little);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "project/tex.tex.zast", .data = tex });
+
+        var fresh = assets.AssetService.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.StaleCookedAsset, cook.importTree(testing.allocator, testing.io, &fresh, tmp.dir));
+        try testing.expect((try fresh.findByUri("project://root.tpl")) == null);
+    }
+}
+
+test "importing refuses a dependency missing from the manifest and a cycle of dependencies" {
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try exportFixtureTo(tmp.dir);
+        const manifest = try readPublished(tmp.dir, cook.manifest_name);
+        defer testing.allocator.free(manifest);
+        const without_tex = try removeLine(testing.allocator, manifest, "asset \"project/tex.tex.zast\"");
+        defer testing.allocator.free(without_tex);
+        try writeManifest(tmp.dir, without_tex);
+
+        var fresh = assets.AssetService.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.MissingCookedDependency, cook.importTree(testing.allocator, testing.io, &fresh, tmp.dir));
+    }
+
+    // Two assets that depend on each other, with keys that match their files and the manifest.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const a_deps = [_][]const u8{"project/b.tex.zast"};
+        const b_deps = [_][]const u8{"project/a.tex.zast"};
+        const a = try assets.CookedAsset.cookKeyed(testing.allocator, "tex", .{ .content_hash = 1, .cache_key = 7 }, &a_deps, "a");
+        defer testing.allocator.free(a);
+        const b = try assets.CookedAsset.cookKeyed(testing.allocator, "tex", .{ .content_hash = 2, .cache_key = 7 }, &b_deps, "b");
+        defer testing.allocator.free(b);
+        try tmp.dir.createDirPath(testing.io, "project");
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "project/a.tex.zast", .data = a });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "project/b.tex.zast", .data = b });
+        try writeManifest(tmp.dir, cook.manifest_header ++ "\nroot \"project/a.tex.zast\"\n" ++
+            "asset \"project/a.tex.zast\" 0000000000000007\nasset \"project/b.tex.zast\" 0000000000000007\nend\n");
+
+        var fresh = assets.AssetService.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.CyclicAssetDependency, cook.importTree(testing.allocator, testing.io, &fresh, tmp.dir));
+        try testing.expect((try fresh.findByUri("project://a.tex")) == null);
+    }
+}
+
+test "importing refuses unsafe paths and malformed manifests before loading anything" {
+    const cases = [_]struct { text: []const u8, expected: anyerror }{
+        .{ .text = "zengy-export 1\nasset \"../x.tex.zast\" 0000000000000001\nend\n", .expected = error.UnsafeExportPath },
+        .{ .text = "zengy-export 1\nasset \"/x.tex.zast\" 0000000000000001\nend\n", .expected = error.UnsafeExportPath },
+        .{ .text = "zengy-export 1\nasset \"tex/x.tex\" 0000000000000001\nend\n", .expected = error.UnsafeExportPath },
+        .{ .text = "zengy-export 2\nend\n", .expected = error.InvalidExportManifest },
+        .{ .text = "zengy-export 1\nroot \"tex/x.tex.zast\"\nend\n", .expected = error.InvalidExportManifest },
+        .{ .text = "zengy-export 1\nasset \"tex/x.tex.zast\" 0000000000000001\n", .expected = error.InvalidExportManifest },
+        .{ .text = "zengy-export 1\nasset \"tex/x.tex.zast\" 0000000000000001\nasset \"tex/x.tex.zast\" 0000000000000002\nend\n", .expected = error.InvalidExportManifest },
+        .{ .text = "zengy-export 1\nasset \"tex/x.tex.zast\" 00000001\nend\n", .expected = error.InvalidExportManifest },
+        .{ .text = "zengy-export 1\nbogus\nend\n", .expected = error.InvalidExportManifest },
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (cases) |case| {
+        try writeManifest(tmp.dir, case.text);
+        var fresh = assets.AssetService.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(case.expected, cook.importTree(testing.allocator, testing.io, &fresh, tmp.dir));
+        try testing.expectEqual(@as(usize, 0), fresh.assets.items.len);
+    }
+}

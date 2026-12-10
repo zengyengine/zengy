@@ -71,6 +71,8 @@ pub const FixedUri = struct {
 pub const ReferenceError = error{
     /// The URI names no asset that a loaded cache entry or a registered source can provide.
     UnknownAsset,
+    /// The base asset loaded, but its loader produced no sub-asset under the URI's `#label`. Nothing was acquired.
+    SubAssetNotFound,
     /// The normalized URI does not fit the fixed lease storage (`max_uri_bytes`). Nothing was acquired.
     UriTooLong,
     /// The handle belongs to an asset that is no longer loaded (generation mismatch).
@@ -132,10 +134,12 @@ pub fn AssetRef(comptime T: type) type {
 
         /// Resolves the URI, loading it through the service if needed. Retains nothing: the
         /// result stays volatile until a `LeaseTable` acquires it.
-        /// Errors: `UnknownAsset` (no source or no such path), `AssetTypeMismatch`, loader errors.
+        /// Errors: `UnknownAsset` (no source or no such file), `SubAssetNotFound` (the base asset loads but its loader
+        /// produced no sub-asset under the `#label`, so the label is reported rather than hidden), `AssetTypeMismatch`,
+        /// loader errors.
         pub fn resolve(self: Self, service: *AssetService) !TypedAssetHandle(T) {
             const handle = service.loadUri(self.uri) catch |err| return switch (err) {
-                error.AssetNotFound, error.AssetSourceNotFound, error.SubAssetNotFound => error.UnknownAsset,
+                error.AssetNotFound, error.AssetSourceNotFound => error.UnknownAsset,
                 else => err,
             };
             return validateHandle(T, service, handle);

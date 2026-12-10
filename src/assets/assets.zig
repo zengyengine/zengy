@@ -60,6 +60,12 @@ pub const ReferenceRequest = reference_request.ReferenceRequest;
 pub const ReferenceReadiness = reference_request.ReferenceReadiness;
 /// Lifecycle state of a `ReferenceRequest`; see `reference_request.ReferenceRequestState`.
 pub const ReferenceRequestState = reference_request.ReferenceRequestState;
+/// Asynchronous instancing of an `AssetTemplate(T)`, committed only when ready; see `template_request.TemplateRequest`.
+pub const template_request = @import("template_request.zig");
+/// Lifecycle state of a `TemplateRequest`; see `template_request.TemplateRequestState`.
+pub const TemplateRequestState = template_request.TemplateRequestState;
+/// Asynchronous template instancing request; see `template_request.TemplateRequest`.
+pub const TemplateRequest = template_request.TemplateRequest;
 /// Persistable URI reference of asset type `T`; see `reference.AssetRef`.
 pub const AssetRef = reference.AssetRef;
 /// Retained lease on an asset of type `T`; see `reference.AssetLease`.
@@ -690,6 +696,12 @@ const PendingRequestEntry = struct {
     invalidated: bool = false,
 };
 
+/// Whether a normalized URI carries a `#label` that names a sub-asset. Entry points that load one whole asset refuse
+/// such a URI rather than storing the label as part of the asset's own identity.
+fn hasLabel(normalized_uri: []const u8) bool {
+    return std.mem.indexOfScalar(u8, normalized_uri, '#') != null;
+}
+
 /// Optional asset registry, source/loader/importer/processor resolver, and artifact cache.
 pub const AssetService = struct {
     allocator: std.mem.Allocator,
@@ -1122,9 +1134,12 @@ pub const AssetService = struct {
     const SettingsDestroyFn = *const fn (std.mem.Allocator, *anyopaque) void;
 
     /// Imports `raw_source` for `uri` or returns the cached `AssetHandle` if already loaded.
+    /// Errors: `UnsupportedSubAssetLabel` for a `#label` URI. The bytes are one whole asset, and no loader produces a
+    /// sub-asset from them, so the label cannot name anything. Nothing is loaded.
     pub fn loadFromBytes(self: *AssetService, uri: []const u8, raw_source: []const u8) !AssetHandle {
         const norm_uri = try normalizeUri(self.allocator, uri);
         defer self.allocator.free(norm_uri);
+        if (hasLabel(norm_uri)) return error.UnsupportedSubAssetLabel;
 
         if (self.uri_to_index.get(norm_uri)) |idx| {
             const slot = &self.assets.items[idx];
@@ -1807,9 +1822,12 @@ pub const AssetService = struct {
 
     /// Schedules an asynchronous URI load on `pool`. Source I/O and loader/importer preparation
     /// run on the worker thread; `AssetRequest.complete()` publishes the asset on the caller thread.
+    /// The request loads a whole asset. Errors: `UnsupportedSubAssetLabel` for a `#label` URI, which the request
+    /// could otherwise drop silently. Resolve the label with `loadUri` after its base asset has loaded.
     pub fn requestLoad(self: *AssetService, pool: *engine.TaskPool, uri: []const u8) !AssetRequest {
         const norm_uri = try normalizeUri(self.allocator, uri);
         defer self.allocator.free(norm_uri);
+        if (hasLabel(norm_uri)) return error.UnsupportedSubAssetLabel;
 
         const parsed = try AssetUri.parse(norm_uri);
         const base_uri = try parsed.formatBase(self.allocator);
@@ -3015,7 +3033,9 @@ pub const AssetService = struct {
 
     /// Same encoding as `cookAsset`, but the cooked dependency list is `dependency_uris` instead of the graph
     /// dependencies of `handle`. The export uses it to write relocatable references. The strings are copied into
-    /// the output and are not retained. Errors: `InvalidAssetHandle`, `AssetCodecNotFound`, or allocation failure.
+    /// the output and are not retained. The header records `cookCacheKey(handle)`, so a loader can detect a stale file
+    /// (see `loadCookedBytesChecked`). Errors: `InvalidAssetHandle`, `AssetCodecNotFound`, `DependencyCycle`, or
+    /// allocation failure.
     pub fn cookAssetWithDependencies(
         self: *const AssetService,
         allocator: std.mem.Allocator,
@@ -3052,7 +3072,13 @@ pub const AssetService = struct {
             proc_version = proc.version;
         }
 
-        return CookedAsset.cookWithMeta(allocator, out_kind, slot.content_hash, proc_version, slot.settings_hash, dependency_uris, out_bytes);
+        const cache_key = try self.cookCacheKey(allocator, handle);
+        return CookedAsset.cookKeyed(allocator, out_kind, .{
+            .content_hash = slot.content_hash,
+            .processor_version = proc_version,
+            .settings_hash = slot.settings_hash,
+            .cache_key = cache_key,
+        }, dependency_uris, out_bytes);
     }
 
     /// Errors reported by `cookCacheKey`.
@@ -3133,9 +3159,24 @@ pub const AssetService = struct {
     /// Deserializes a `"ZAST"` cooked asset buffer, validates/loads all listed dependencies
     /// (returning `error.MissingCookedDependency` if any cannot be resolved or are not `.ready`),
     /// decodes typed payloads via any registered `AssetCodec`, and commits into `AssetService`.
+    /// Errors: `UnsupportedSubAssetLabel` for a `#label` URI (a cooked file is one whole asset), and the
+    /// `CookedAsset.loadCooked` errors. A URI that is already loaded returns its handle without reading the bytes.
     pub fn loadCookedBytes(self: *AssetService, uri: []const u8, cooked_bytes: []const u8) !AssetHandle {
+        return self.loadCookedBytesInternal(uri, cooked_bytes, null);
+    }
+
+    /// Like `loadCookedBytes`, but first checks that the file was cooked from inputs whose cook cache key is
+    /// `expected_key` (see `cookCacheKey`). A file whose header key differs is stale: it was cooked from an older source,
+    /// loader, processor, setting or dependency, so it is refused with `error.StaleCookedAsset` before anything is
+    /// committed. Errors: those of `loadCookedBytes`, and `StaleCookedAsset`.
+    pub fn loadCookedBytesChecked(self: *AssetService, uri: []const u8, cooked_bytes: []const u8, expected_key: u64) !AssetHandle {
+        return self.loadCookedBytesInternal(uri, cooked_bytes, expected_key);
+    }
+
+    fn loadCookedBytesInternal(self: *AssetService, uri: []const u8, cooked_bytes: []const u8, expected_key: ?u64) !AssetHandle {
         const norm_uri = try normalizeUri(self.allocator, uri);
         defer self.allocator.free(norm_uri);
+        if (hasLabel(norm_uri)) return error.UnsupportedSubAssetLabel;
 
         if (self.uri_to_index.get(norm_uri)) |idx| {
             const slot = &self.assets.items[idx];
@@ -3158,6 +3199,9 @@ pub const AssetService = struct {
 
         var cooked = try CookedAsset.loadCooked(self.allocator, cooked_bytes);
         defer cooked.deinit(self.allocator);
+        if (expected_key) |want| {
+            if (cooked.cache_key != want) return error.StaleCookedAsset;
+        }
 
         // Validate and resolve all dependencies BEFORE committing
         var dep_handles: std.ArrayList(AssetHandle) = .empty;

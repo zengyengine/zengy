@@ -13,6 +13,8 @@
 //!   change without `overwrite`, refuses the export before anything is written.
 //! - `planPublish`, `commitPublish` and `publish` write a file only when it is new, identical, or overwrite is set. A
 //!   write goes through a temporary sibling and a rename, so a failed write keeps the previous file.
+//! - `importTree` loads a tree written by `exportTree` into a service with no source, importer or loader. It refuses a
+//!   file whose cache key differs from the manifest, so a stale file is never loaded silently.
 
 const std = @import("std");
 const assets = @import("assets.zig");
@@ -570,4 +572,201 @@ pub fn publish(
     const outcome = try planPublish(allocator, io, dir, sub_path, bytes, options);
     if (outcome != .unchanged) try commitPublish(allocator, io, dir, sub_path, bytes);
     return outcome;
+}
+
+/// Largest manifest that `importTree` reads.
+pub const max_manifest_bytes: usize = 16 * 1024 * 1024;
+
+/// What `importTree` loaded.
+pub const ImportSummary = struct {
+    /// Number of assets of the tree that are now loaded: the roots and every dependency they reach.
+    assets: usize = 0,
+};
+
+/// One asset of an export tree while it is being loaded.
+const ImportNode = struct {
+    /// Cook cache key the manifest records for the asset. The file's header must carry the same key.
+    key: u64,
+    /// Canonical URI the asset is loaded under, derived from its export path.
+    uri: []const u8,
+    /// The parsed cooked file. Its dependency list still holds export paths.
+    cooked: assets.CookedAsset,
+    /// Indices of the assets this one depends on, in the order the file lists them.
+    deps: []usize,
+    done: bool = false,
+};
+
+/// Loads an export tree written by `exportTree` into `service`. The tree is read from `dir` only: no source, importer or
+/// loader is needed, so an exported project loads with no network and no authoring tools. Each file is checked before
+/// anything is loaded: its header key must equal the key the manifest records, which is the cook cache key of its inputs
+/// at export time (see `AssetService.loadCookedBytesChecked`). Dependencies are loaded before the assets that use them,
+/// and their export paths become URIs, so the loaded assets reference each other by URI.
+/// Errors: `InvalidExportManifest` for a manifest that does not parse or lists a root or dependency it does not hold,
+/// `UnsafeExportPath` for an absolute path or one with `..` (a tree may come from elsewhere, so it is not trusted),
+/// `StaleCookedAsset` when a file's key differs from the manifest, `CyclicAssetDependency`, `MissingCookedDependency`,
+/// the `CookedAsset.loadCooked` errors, file and allocation errors. Assets already loaded keep their current payload.
+pub fn importTree(allocator: std.mem.Allocator, io: std.Io, service: *assets.AssetService, dir: std.Io.Dir) !ImportSummary {
+    const manifest_bytes = try dir.readFileAlloc(io, manifest_name, allocator, .limited(max_manifest_bytes));
+    defer allocator.free(manifest_bytes);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const manifest = try parseManifest(arena, manifest_bytes);
+    const nodes = try arena.alloc(ImportNode, manifest.assets.len);
+    var read: usize = 0;
+    defer for (nodes[0..read]) |*node| node.cooked.deinit(allocator);
+    for (manifest.assets, nodes) |entry, *node| {
+        const bytes = try dir.readFileAlloc(io, entry.path, allocator, .limited(max_published_bytes));
+        defer allocator.free(bytes);
+        node.* = .{
+            .key = entry.key,
+            .uri = try uriFromExportPath(arena, entry.path),
+            .cooked = try assets.CookedAsset.loadCooked(allocator, bytes),
+            // Filled in below, once every path of the tree is known.
+            .deps = undefined,
+        };
+        read += 1;
+        if (node.cooked.cache_key != entry.key) return error.StaleCookedAsset;
+    }
+
+    for (nodes) |*node| {
+        const paths = node.cooked.dependencies;
+        node.deps = try arena.alloc(usize, paths.len);
+        for (paths, node.deps) |path, *dep| {
+            dep.* = indexOfPath(manifest.assets, path) orelse return error.MissingCookedDependency;
+        }
+    }
+
+    // Load in dependency order. Each pass loads every asset whose dependencies are loaded already, so a cycle makes a pass
+    // that cannot progress, which is reported instead of looping.
+    var remaining = nodes.len;
+    while (remaining > 0) {
+        var progressed = false;
+        for (nodes) |*node| {
+            if (node.done or !dependenciesDone(nodes, node.deps)) continue;
+            try loadNode(allocator, service, nodes, node);
+            node.done = true;
+            remaining -= 1;
+            progressed = true;
+        }
+        if (!progressed) return error.CyclicAssetDependency;
+    }
+    return .{ .assets = nodes.len };
+}
+
+/// Loads one node whose dependencies are loaded, with its dependency paths rewritten to the URIs they name.
+fn loadNode(allocator: std.mem.Allocator, service: *assets.AssetService, nodes: []const ImportNode, node: *const ImportNode) !void {
+    const dep_uris = try allocator.alloc([]const u8, node.deps.len);
+    defer allocator.free(dep_uris);
+    for (node.deps, dep_uris) |dep, *uri| uri.* = nodes[dep].uri;
+
+    const bytes = try assets.CookedAsset.cookKeyed(allocator, node.cooked.kind, .{
+        .content_hash = node.cooked.content_hash,
+        .processor_version = node.cooked.processor_version,
+        .settings_hash = node.cooked.settings_hash,
+        .cache_key = node.cooked.cache_key,
+    }, dep_uris, node.cooked.payload);
+    defer allocator.free(bytes);
+    _ = try service.loadCookedBytesChecked(node.uri, bytes, node.key);
+}
+
+fn dependenciesDone(nodes: []const ImportNode, deps: []const usize) bool {
+    for (deps) |dep| {
+        if (!nodes[dep].done) return false;
+    }
+    return true;
+}
+
+fn indexOfPath(entries: []const ManifestAsset, path: []const u8) ?usize {
+    for (entries, 0..) |entry, index| {
+        if (std.mem.eql(u8, entry.path, path)) return index;
+    }
+    return null;
+}
+
+/// One `asset` line of a manifest.
+const ManifestAsset = struct {
+    path: []const u8,
+    key: u64,
+};
+
+/// A parsed manifest. Its strings borrow the manifest bytes or the arena.
+const Manifest = struct {
+    roots: []const []const u8,
+    assets: []const ManifestAsset,
+};
+
+/// Parses the manifest text written by `exportTree`. Every root must be a listed asset, and no path may appear twice.
+fn parseManifest(arena: std.mem.Allocator, bytes: []const u8) !Manifest {
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    const header = lines.next() orelse return error.InvalidExportManifest;
+    if (!std.mem.eql(u8, header, manifest_header)) return error.InvalidExportManifest;
+
+    var roots: std.ArrayList([]const u8) = .empty;
+    var listed: std.ArrayList(ManifestAsset) = .empty;
+    var ended = false;
+    while (lines.next()) |line| {
+        if (ended) {
+            // Only the empty text after the final newline may follow `end`.
+            if (line.len == 0) continue;
+            return error.InvalidExportManifest;
+        }
+        if (std.mem.eql(u8, line, "end")) {
+            ended = true;
+        } else if (std.mem.startsWith(u8, line, "root \"") and line.len > 7 and line[line.len - 1] == '"') {
+            const path = line[6 .. line.len - 1];
+            try checkExportPath(path);
+            try roots.append(arena, path);
+        } else if (std.mem.startsWith(u8, line, "asset \"")) {
+            // Shape: `asset "<path>" <16 hex digits>`.
+            const close = std.mem.indexOfScalarPos(u8, line, 7, '"') orelse return error.InvalidExportManifest;
+            if (line.len != close + 2 + 16 or line[close + 1] != ' ') return error.InvalidExportManifest;
+            const path = line[7..close];
+            const key = std.fmt.parseInt(u64, line[close + 2 ..], 16) catch return error.InvalidExportManifest;
+            try checkExportPath(path);
+            try listed.append(arena, .{ .path = path, .key = key });
+        } else {
+            return error.InvalidExportManifest;
+        }
+    }
+    if (!ended) return error.InvalidExportManifest;
+
+    for (listed.items, 0..) |entry, index| {
+        for (listed.items[0..index]) |earlier| {
+            if (std.mem.eql(u8, earlier.path, entry.path)) return error.InvalidExportManifest;
+        }
+    }
+    for (roots.items) |root| {
+        if (indexOfPath(listed.items, root) == null) return error.InvalidExportManifest;
+    }
+    return .{ .roots = roots.items, .assets = listed.items };
+}
+
+/// Accepts only a relative `<scheme>/<path>.zast` path with no empty, `.` or `..` segment, no backslash and no colon.
+fn checkExportPath(path: []const u8) !void {
+    if (path.len == 0 or path[0] == '/') return error.UnsafeExportPath;
+    if (std.mem.indexOfAny(u8, path, "\\:") != null) return error.UnsafeExportPath;
+    if (!std.mem.endsWith(u8, path, cooked_suffix)) return error.UnsafeExportPath;
+    var segments = std.mem.splitScalar(u8, path, '/');
+    while (segments.next()) |segment| {
+        if (segment.len == 0 or std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return error.UnsafeExportPath;
+    }
+}
+
+/// Inverse of `exportPath`: `<scheme>/<path>.zast` becomes the canonical URI `<scheme>://<path>`. The result is allocated
+/// with `allocator`. Errors: `InvalidExportManifest` when the path has no scheme segment or no name.
+fn uriFromExportPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const stem = path[0 .. path.len - cooked_suffix.len];
+    const slash = std.mem.indexOfScalar(u8, stem, '/') orelse return error.InvalidExportManifest;
+    const scheme = stem[0..slash];
+    const name = stem[slash + 1 ..];
+    if (scheme.len == 0 or name.len == 0) return error.InvalidExportManifest;
+    const raw = try std.fmt.allocPrint(allocator, "{s}://{s}", .{ scheme, name });
+    defer allocator.free(raw);
+    return assets.normalizeUri(allocator, raw) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidExportManifest,
+    };
 }

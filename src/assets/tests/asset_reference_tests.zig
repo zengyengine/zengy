@@ -459,3 +459,166 @@ test "owner revocation followed by despawn does not release twice" {
     try testing.expectEqual(@as(usize, 0), table.liveCount());
     try testing.expectEqual(@as(usize, 0), svc.liveCount());
 }
+
+/// Provider state for the routing tests: it returns a fixed handle and counts its calls.
+const Routed = struct {
+    handle: assets.AssetHandle,
+    calls: usize = 0,
+};
+
+fn resolveRouted(context: ?*anyopaque, _: *assets.AssetService, _: []const u8) anyerror!assets.AssetHandle {
+    const routed: *Routed = @ptrCast(@alignCast(context.?));
+    routed.calls += 1;
+    return routed.handle;
+}
+
+fn resolveDown(_: ?*anyopaque, _: *assets.AssetService, _: []const u8) anyerror!assets.AssetHandle {
+    return error.ProviderDown;
+}
+
+test "a URI whose scheme names a registered provider is resolved by that provider" {
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try configure(&svc);
+    const mesh = try loadMesh(&svc, mesh_uri);
+
+    var registry = assets.ProviderRegistry.init(testing.allocator);
+    defer registry.deinit();
+    var routed = Routed{ .handle = mesh.raw };
+    try registry.register(.{ .name = "cooked", .context = &routed, .resolve = resolveRouted });
+    try registry.register(.{ .name = "down", .resolve = resolveDown });
+
+    // The scheme names the provider, so the provider answers instead of the default resolution.
+    const via = try assets.providers.RoutedRef(Mesh).init(&registry, "cooked://models/house.bin").resolve(&svc);
+    try testing.expect(sameHandle(via.raw, mesh.raw));
+    try testing.expectEqual(@as(usize, 1), routed.calls);
+
+    // Any other scheme keeps the default resolution, because `project` names no provider.
+    const direct = try assets.providers.RoutedRef(Mesh).init(&registry, mesh_uri).resolve(&svc);
+    try testing.expect(sameHandle(direct.raw, mesh.raw));
+    try testing.expectEqual(@as(usize, 1), routed.calls);
+
+    // Without a registry nothing routes, so the scheme has no source and the asset is unknown.
+    try testing.expectError(error.UnknownAsset, assets.providers.RoutedRef(Mesh).init(null, "cooked://models/house.bin").resolve(&svc));
+    try testing.expectEqual(@as(usize, 1), routed.calls);
+
+    // A routed provider's own error reaches the caller unchanged.
+    try testing.expectError(error.ProviderDown, assets.providers.RoutedRef(Mesh).init(&registry, "down://models/house.bin").resolve(&svc));
+
+    // A scheme that no provider and no source names is an unknown asset, not a provider error.
+    try testing.expectError(error.UnknownAsset, assets.providers.RoutedRef(Mesh).init(&registry, "nowhere://models/house.bin").resolve(&svc));
+    try testing.expectEqual(@as(usize, 1), svc.liveCount());
+
+    // A routed reference leases through the same path as any other reference, and releases the same way.
+    var table = assets.LeaseTable.init(testing.allocator);
+    defer _ = table.deinit(&svc);
+    const lease = try table.acquire(&svc, owner, assets.providers.RoutedRef(Mesh).init(&registry, "cooked://models/house.bin"));
+    try testing.expect(sameHandle(lease.handle.raw, mesh.raw));
+    try testing.expectEqual(@as(usize, 2), routed.calls);
+    try testing.expectEqual(@as(u32, 1), svc.refCount(mesh.raw));
+    try table.release(&svc, lease);
+    try testing.expectEqual(@as(u32, 0), svc.refCount(mesh.raw));
+}
+
+test "a template slot without a provider name is routed by its scheme and an unknown scheme is reported" {
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try configure(&svc);
+    const mesh = try loadMesh(&svc, mesh_uri);
+    _ = try loadTexture(&svc, texture_uri);
+
+    var registry = assets.ProviderRegistry.init(testing.allocator);
+    defer registry.deinit();
+    var routed = Routed{ .handle = mesh.raw };
+    try registry.register(.{ .name = "cooked", .context = &routed, .resolve = resolveRouted });
+
+    var table = assets.LeaseTable.init(testing.allocator);
+    defer _ = table.deinit(&svc);
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var scope = assets.EntityAssetBindings.init(testing.allocator, &world, &svc, &table, owner);
+    defer scope.deinit();
+    try scope.attach();
+
+    var tpl = try assets.AssetTemplate(Prop).init(testing.allocator, "crate", .{ .hp = 4 });
+    defer tpl.deinit();
+    try tpl.declareRef("mesh", .{ .uri = "cooked://models/house.bin" });
+    try tpl.declareRef("texture", .{ .uri = texture_uri });
+
+    var report: assets.BindingDiagnostic = .{};
+    const entity = try tpl.instantiate(&scope, .{ .registry = &registry, .report = &report });
+    try testing.expectEqual(@as(usize, 1), routed.calls);
+    try testing.expect(sameHandle(world.getConst(entity, Prop).?.mesh.handle.raw, mesh.raw));
+    try testing.expectEqual(@as(u32, 1), svc.refCount(mesh.raw));
+    try testing.expectEqual(@as(usize, 2), table.liveCount());
+
+    // A scheme that no provider and no source names fails on its field, names its URI, and retains nothing new.
+    var ghost = try assets.AssetTemplate(Prop).init(testing.allocator, "ghost", .{});
+    defer ghost.deinit();
+    try ghost.declareRef("mesh", .{ .uri = "nowhere://models/house.bin" });
+    try ghost.declareRef("texture", .{ .uri = texture_uri });
+    try testing.expectError(error.UnknownAsset, ghost.instantiate(&scope, .{ .registry = &registry, .report = &report }));
+    try testing.expectEqualStrings("ghost", report.template);
+    try testing.expectEqualStrings("mesh", report.field);
+    try testing.expectEqualStrings("nowhere://models/house.bin", report.uri.text());
+    try testing.expectEqual(@as(usize, 2), table.liveCount());
+
+    try testing.expect(try world.despawn(entity));
+    try testing.expectEqual(@as(usize, 0), table.liveCount());
+}
+
+test "a sub-asset label resolves against its loaded base, and a label the loader does not produce is refused" {
+    var mem = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem.deinit();
+    try mem.put("x.pack", "pack-bytes");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem.descriptor("mem", "memory", 100, 0));
+    try svc.registerLoader(.{ .id = "pack", .extension = ".pack", .vtable = &pack_vtable });
+
+    const main = try svc.loadUri("memory://x.pack#Main");
+    try testing.expectEqualStrings("main-bytes", svc.getBytes(main).?);
+    const base = (try svc.findByUri("memory://x.pack")) orelse return error.TestExpectedLoaded;
+    try testing.expect(sameHandle(svc.getSubAsset(base, "Main").?, main));
+    try testing.expect(sameHandle(try svc.loadUri("memory://x.pack#Main"), main));
+
+    // The base loads, but the loader produced no `Missing` sub-asset: the reference fails by label and retains nothing.
+    var table = assets.LeaseTable.init(testing.allocator);
+    defer _ = table.deinit(&svc);
+    try testing.expectError(error.SubAssetNotFound, svc.loadUri("memory://x.pack#Missing"));
+    try testing.expectError(error.SubAssetNotFound, table.acquire(&svc, owner, assets.AssetRef(Mesh).init("memory://x.pack#Missing")));
+    try testing.expectEqual(@as(usize, 0), table.liveCount());
+    try testing.expectEqual(@as(u32, 0), svc.refCount(base));
+}
+
+test "a labelled URI is refused by every load that has no label support, and nothing is loaded" {
+    var mem = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem.deinit();
+    try mem.put("x.bin", "raw");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem.descriptor("mem", "memory", 100, 0));
+    try configure(&svc);
+
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+
+    try testing.expectError(error.UnsupportedSubAssetLabel, svc.loadFromBytes("project://models/house.bin#Main", "mesh-bytes"));
+    try testing.expectError(error.UnsupportedSubAssetLabel, loadMesh(&svc, "project://models/house.bin#Main"));
+    try testing.expectError(error.UnsupportedSubAssetLabel, svc.loadCookedBytes("project://models/house.zast#Main", "not-a-cooked-file"));
+    try testing.expectError(error.UnsupportedSubAssetLabel, svc.requestLoad(&pool, "memory://x.bin#Main"));
+    try testing.expectEqual(@as(usize, 0), svc.liveCount());
+    try testing.expect(!(try pool.runOne()));
+}
+
+/// Loader for `.pack` sources: a root asset and one labelled sub-asset, `Main`.
+const PackLoader = struct {
+    fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+        try ctx.setPrimaryBytes("pack/root", source);
+        _ = try ctx.addSubAsset("Main", "pack/sub", "main-bytes");
+    }
+};
+
+const pack_vtable = assets.AssetLoaderVTable{ .load = PackLoader.load };
