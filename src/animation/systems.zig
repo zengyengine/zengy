@@ -449,6 +449,13 @@ pub const AnimationService = struct {
         return self.animator_runtimes.getPtr(key);
     }
 
+    /// Returns a mutable `AnimatorRuntime` for `entity`, or `null` when it has not been advanced yet.
+    /// The runtime is owned by the service and remains valid until the service removes that entity's runtime.
+    pub fn getAnimatorRuntimeMut(self: *AnimationService, entity: engine.EntityHandle) ?*AnimatorRuntime {
+        const key: u64 = @bitCast(entity);
+        return self.animator_runtimes.getPtr(key);
+    }
+
     /// Returns `true` if `entity` currently holds a snapshotted interrupted pose for `layer_idx`.
     pub fn hasInterruptedPose(self: *const AnimationService, entity: engine.EntityHandle, layer_idx: usize) bool {
         if (layer_idx >= assets_mod.Animator.MAX_LAYERS) return false;

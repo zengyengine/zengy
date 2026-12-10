@@ -61,6 +61,12 @@ pub const EvaluateError = graph_instance.InstanceError || OutputError || error{
     PoseSizeMismatch,
 };
 
+/// Errors from applying a whole-skeleton graph result to the existing Animator runtime pose.
+pub const ApplyToAnimatorError = EvaluateError || PoseSourceError || error{
+    /// The Animator has no runtime yet, or its working buffers do not match its evaluated pose.
+    AnimatorRuntimeUnavailable,
+};
+
 /// Returns the pose of `entity`'s Animator for use as a graph input.
 ///
 /// The pointer is borrowed from `svc` and is valid until the next Animator advance or until the Animator
@@ -155,6 +161,34 @@ pub fn evaluateSkeletonForAnimator(
     if (poses.len != out.bone_count) return error.PoseSizeMismatch;
     copyPoseInto(out, source);
     for (poses, 0..) |pose, bone| out.setPose(bone, pose);
+}
+
+/// Evaluates a skeleton-output graph against `entity`'s current Animator pose and replaces that Animator runtime pose
+/// with the graph result. This feeds the existing `animatorApplySystem`, so schedule this call after
+/// `animatorAdvanceSystem` and before `animatorApplySystem` to write the graph pose to `LocalTransform3D` that frame.
+/// The Animator must already have an enabled controller with an evaluated state-machine pose. The graph is evaluated
+/// exactly once and its root-motion accumulator is left unchanged; this function does not extract or apply root motion.
+/// The instance remains caller-owned. The Animator output buffer is reused without allocation; a skeleton graph may
+/// still grow its own evaluator storage on the first call, as documented by `GraphInstance.evaluateWithPose`.
+/// Errors: `PoseSourceError`, `AnimatorRuntimeUnavailable`, `OutputTypeMismatch`, pose-size errors and graph evaluator
+/// errors (`InvalidDelta`, `ReleasedAsset`, `MissingPoseSource`, `OutOfMemory`, or node callback errors).
+pub fn evaluateGraphIntoAnimator(
+    instance: *graph_instance.GraphInstance,
+    svc: *systems.AnimationService,
+    world: *const engine.World,
+    entity: engine.EntityHandle,
+    delta_s: f32,
+) ApplyToAnimatorError!void {
+    const source = try animatorPoseSource(svc, world, entity);
+    const runtime = svc.getAnimatorRuntimeMut(entity) orelse return error.AnimatorRuntimeUnavailable;
+    if (runtime.pose_buffer.bone_count != source.bone_count or
+        runtime.blend_pose_a.bone_count != source.bone_count)
+    {
+        return error.AnimatorRuntimeUnavailable;
+    }
+    try evaluateSkeletonForAnimator(instance, source, &runtime.blend_pose_a, delta_s);
+    // Buffer sizes were checked above, so this copy cannot allocate or fail.
+    runtime.pose_buffer.copyFrom(&runtime.blend_pose_a) catch unreachable;
 }
 
 /// Copies every bone of `src` into `dst`, including rest poses, target ids and written flags.

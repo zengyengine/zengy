@@ -62,6 +62,30 @@ fn evalScalarSink(_: *const animation.node_registry.NodeContext) animation.node_
     return null;
 }
 
+const OffsetSkeletonId = "test.offset_skeleton";
+const offset_skeleton_inputs = [_]animation.node_registry.PinDesc{
+    .{ .name = "in", .pin_type = .skeleton_pose },
+};
+const offset_skeleton_desc: animation.NodeDescriptor = .{
+    .id = OffsetSkeletonId,
+    .inputs = &offset_skeleton_inputs,
+    .output = .{ .name = "out", .pin_type = .skeleton_pose },
+    .evaluate = evalOffsetSkeleton,
+};
+
+fn evalOffsetSkeleton(ctx: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+    const source = ctx.inputs[0] orelse return error.MissingInput;
+    const source_poses = switch (source) {
+        .skeleton_pose => |poses| poses,
+        else => return error.ValueTypeMismatch,
+    };
+    const output = ctx.skeleton_out orelse return error.ValueTypeMismatch;
+    if (source_poses.len != output.len) return error.ValueTypeMismatch;
+    @memcpy(output, source_poses);
+    for (output) |*pose| pose.translation[0] += 1;
+    return animation.graph.PinValue{ .skeleton_pose = output };
+}
+
 const scalar_sink_inputs = [_]animation.node_registry.PinDesc{
     .{ .name = "in", .pin_type = .scalar },
 };
@@ -227,6 +251,51 @@ test "graph output drives the Animator pose and leaves the other bones alone" {
     try expectSameBits(before_head, out.getPose(head_idx));
     // The Animator's own pose is not modified by the overlay.
     try expectSameBits(before_spine, source.getPose(spine_idx));
+}
+
+test "skeleton graph result replaces the existing Animator runtime pose" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tick();
+
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    _ = try registry.register(offset_skeleton_desc);
+
+    var builder = animation.GraphBuilder.init(testing.allocator);
+    defer builder.deinit();
+    try builder.addNode("animator", builtins.ANIMATOR_SKELETON_ID, &.{});
+    try builder.addNode("offset", OffsetSkeletonId, &.{});
+    try builder.addNode("result", builtins.SKELETON_OUTPUT_ID, &.{});
+    try builder.connect("animator", "out", "offset", "in");
+    try builder.connect("offset", "out", "result", "in");
+    try builder.setOutput("result");
+    var graph_asset = builder.finish();
+    defer graph_asset.deinit();
+
+    var instance = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner,
+        try animation.compileGraph(testing.allocator, &registry, &graph_asset, null),
+    );
+    defer _ = instance.deinit();
+
+    const before = try h.source();
+    const before_spine_x = before.getPose(before.findBoneByTargetId(spineId()).?).translation[0];
+    const root_motion_before = h.animator().root_motion;
+    try animation.evaluateGraphIntoAnimator(&instance, h.service(), &h.app.world, h.rig, dt);
+
+    const after = h.service().getAnimatorPose(h.rig).?;
+    const spine_pose = after.getPose(after.findBoneByTargetId(spineId()).?);
+    const head_pose = after.getPose(after.findBoneByTargetId(headId()).?);
+    try testing.expectApproxEqAbs(before_spine_x + 1, spine_pose.translation[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1), head_pose.translation[0], 1e-5);
+    try testing.expectEqual(root_motion_before, h.animator().root_motion);
+    try testing.expectEqual(@as(f64, dt), instance.time_s);
 }
 
 test "graph clip sample overlays one bone of the Animator pose at graph time" {

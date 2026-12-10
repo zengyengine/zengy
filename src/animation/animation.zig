@@ -147,6 +147,8 @@ pub const writeGraphBonePose = graph_animator.writeBonePose;
 pub const evaluateGraphForAnimator = graph_animator.evaluateForAnimator;
 /// Evaluates a skeleton-pose `GraphInstance` for an Animator pose and overwrites every bone of a caller-owned output pose.
 pub const evaluateGraphSkeletonForAnimator = graph_animator.evaluateSkeletonForAnimator;
+/// Evaluates a skeleton graph between Animator advance and apply, replacing the existing Animator runtime pose.
+pub const evaluateGraphIntoAnimator = graph_animator.evaluateGraphIntoAnimator;
 /// Creates a caller-owned output pose with the same bones as an Animator pose.
 pub const initGraphOutputPose = graph_animator.initOutputPose;
 /// Canonical text encoding of graph assets (A08.4): `write` and `read` are pure functions over bytes.
