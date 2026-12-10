@@ -617,3 +617,173 @@ test "3D propagation composes translation, quaternion rotation, and scale" {
     try testing.expectApproxEqAbs(@as(f32, 0), g.m[0], 0.001);
     try testing.expectApproxEqAbs(@as(f32, 2), g.m[1], 0.001);
 }
+
+/// Child-of edges with one parent per child: the relation twin of the scene `Parent` links.
+const ChildOf = struct {
+    pub const relationship = .{ .source = .one, .allow_cycles = false };
+};
+
+/// Clone rule of the scene components used by the subtree tests: Transform2D is plain data.
+const transform_rules = [_]engine.ComponentRule{engine.entity_clone.rule(scene.Transform2D, .{ .copy = &.{} })};
+
+/// Checks that `node` has exactly the children in `expected`, in list order, and that each one points back at `node`.
+fn expectChildren(w: *const engine.World, node: engine.EntityHandle, expected: []const engine.EntityHandle) !void {
+    var it = graph.children(w, node);
+    for (expected) |child| {
+        const got = it.next() orelse return error.TestExpectedChild;
+        try testing.expectEqual(child.toU64(), got.toU64());
+        try testing.expectEqual(node.toU64(), graph.parentOf(w, got).?.toU64());
+    }
+    try testing.expect(it.next() == null);
+}
+
+test "scene subtree clone remaps internal parent links and keeps external ones like ChildOf edges" {
+    var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerRelationship(ChildOf);
+    const w = &app.world;
+
+    // Scene chain: outside <- s_root <- s_child <- s_gc, plus s_side under s_root, listed before s_child.
+    const outside = try spawnNode(w, 500);
+    const s_root = try spawnNode(w, 1);
+    const s_child = try spawnNode(w, 2);
+    const s_gc = try spawnNode(w, 3);
+    const s_side = try spawnNode(w, 4);
+    try graph.reparent(w, s_root, outside, .{});
+    try graph.reparent(w, s_child, s_root, .{});
+    try graph.reparent(w, s_gc, s_child, .{});
+    try graph.reparent(w, s_side, s_root, .{});
+
+    // Relation chain with the same shape, on the same outside entity.
+    const r_root = try w.spawn();
+    const r_child = try w.spawn();
+    const r_gc = try w.spawn();
+    _ = try app.relationships.connect(ChildOf, r_root, outside);
+    _ = try app.relationships.connect(ChildOf, r_child, r_root);
+    _ = try app.relationships.connect(ChildOf, r_gc, r_child);
+
+    var scene_clone = try graph.cloneSubtree(w, testing.allocator, &.{s_root}, .keep_external, &transform_rules);
+    defer scene_clone.deinit(testing.allocator);
+    var relation_clone = try w.cloneEntities(testing.allocator, .{
+        .roots = &.{r_root},
+        .include_descendants = true,
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .external_refs = .keep_external,
+        .relations = &app.relationships,
+    });
+    defer relation_clone.deinit(testing.allocator);
+
+    const c_root = scene_clone.remap.get(s_root).?;
+    const c_child = scene_clone.remap.get(s_child).?;
+    const c_gc = scene_clone.remap.get(s_gc).?;
+    const c_side = scene_clone.remap.get(s_side).?;
+    try testing.expect(c_root.toU64() != s_root.toU64());
+
+    // Internal links point at the clones; the external link is kept, and the outside entity gains the clone root.
+    try testing.expectEqual(outside.toU64(), graph.parentOf(w, c_root).?.toU64());
+    try expectChildren(w, c_root, &.{ c_side, c_child });
+    try expectChildren(w, c_child, &.{c_gc});
+    try expectChildren(w, outside, &.{ c_root, s_root });
+
+    const q_root = relation_clone.remap.get(r_root).?;
+    const q_child = relation_clone.remap.get(r_child).?;
+    const q_gc = relation_clone.remap.get(r_gc).?;
+    try testing.expect(try app.relationships.contains(ChildOf, q_root, outside));
+    try testing.expect(try app.relationships.contains(ChildOf, q_child, q_root));
+    try testing.expect(try app.relationships.contains(ChildOf, q_gc, q_child));
+
+    // The source subtree is unchanged.
+    try expectChildren(w, s_root, &.{ s_side, s_child });
+    try expectChildren(w, s_child, &.{s_gc});
+    try testing.expectEqual(outside.toU64(), graph.parentOf(w, s_root).?.toU64());
+}
+
+test "scene subtree clone under clear makes the clone root a root, and under error fails without spawning" {
+    var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerRelationship(ChildOf);
+    const w = &app.world;
+
+    const outside = try spawnNode(w, 500);
+    const s_root = try spawnNode(w, 1);
+    const s_child = try spawnNode(w, 2);
+    try graph.reparent(w, s_root, outside, .{});
+    try graph.reparent(w, s_child, s_root, .{});
+    const r_root = try w.spawn();
+    const r_child = try w.spawn();
+    _ = try app.relationships.connect(ChildOf, r_root, outside);
+    _ = try app.relationships.connect(ChildOf, r_child, r_root);
+
+    var scene_clone = try graph.cloneSubtree(w, testing.allocator, &.{s_root}, .clear, &transform_rules);
+    defer scene_clone.deinit(testing.allocator);
+    var relation_clone = try w.cloneEntities(testing.allocator, .{
+        .roots = &.{r_root},
+        .include_descendants = true,
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .external_refs = .clear,
+        .relations = &app.relationships,
+    });
+    defer relation_clone.deinit(testing.allocator);
+
+    const c_root = scene_clone.remap.get(s_root).?;
+    try testing.expect(graph.parentOf(w, c_root) == null);
+    try expectChildren(w, c_root, &.{scene_clone.remap.get(s_child).?});
+    try expectChildren(w, outside, &.{s_root});
+    const q_root = relation_clone.remap.get(r_root).?;
+    try testing.expect(!(try app.relationships.contains(ChildOf, q_root, outside)));
+
+    // Under `error` both clones fail, and neither creates an entity or an edge.
+    const before = w.entity_count;
+    const edges_before = try app.relationships.count(ChildOf);
+    try testing.expectError(error.ExternalReference, graph.cloneSubtree(w, testing.allocator, &.{s_root}, .@"error", &transform_rules));
+    try testing.expectError(error.ExternalReference, w.cloneEntities(testing.allocator, .{
+        .roots = &.{r_root},
+        .include_descendants = true,
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .external_refs = .@"error",
+        .relations = &app.relationships,
+    }));
+    try testing.expectEqual(before, w.entity_count);
+    try testing.expectEqual(edges_before, try app.relationships.count(ChildOf));
+    try expectChildren(w, outside, &.{s_root});
+}
+
+test "scene despawn of a middle node leaves no dangling child link, as relation detach does" {
+    var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerRelationship(ChildOf);
+    const w = &app.world;
+
+    const root = try spawnNode(w, 10);
+    const mid = try spawnNode(w, 5);
+    const leaf = try spawnNode(w, 1);
+    const sibling = try spawnNode(w, 2);
+    try graph.reparent(w, mid, root, .{});
+    try graph.reparent(w, leaf, mid, .{});
+    try graph.reparent(w, sibling, root, .{});
+
+    const r_root = try w.spawn();
+    const r_mid = try w.spawn();
+    const r_leaf = try w.spawn();
+    const r_sibling = try w.spawn();
+    _ = try app.relationships.connect(ChildOf, r_mid, r_root);
+    _ = try app.relationships.connect(ChildOf, r_leaf, r_mid);
+    _ = try app.relationships.connect(ChildOf, r_sibling, r_root);
+
+    // The scene detaches the children of a despawned node, as the relation's `.detach` policy removes its edges.
+    try graph.despawnNode(w, mid, .orphan);
+    try testing.expect(!w.isAlive(mid));
+    try testing.expect(graph.parentOf(w, leaf) == null);
+    try expectChildren(w, root, &.{sibling});
+    try expectChildren(w, leaf, &.{});
+
+    // The relation registry removes the same edges when the node is despawned by the World.
+    try testing.expect(try w.despawn(r_mid));
+    try testing.expect(try app.relationships.contains(ChildOf, r_sibling, r_root));
+    var from_leaf = app.relationships.relatedTo(ChildOf, r_leaf);
+    try testing.expect(from_leaf.next() == null);
+    try testing.expectEqual(@as(usize, 1), try app.relationships.count(ChildOf));
+}

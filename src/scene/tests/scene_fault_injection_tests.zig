@@ -59,11 +59,21 @@ const Weapon = struct {
 const OwnedBy = struct {
     pub const relationship = .{};
 };
+/// One target per source. A batch that connects a second target replaces the edge the scene does not track.
+const Assign = struct {
+    pub const relationship = .{ .source = .one };
+};
+/// Acyclic, so a planned edge that closes a loop fails the batch at a step after an `Assign` replacement.
+const Zone = struct {
+    pub const relationship = .{ .allow_cycles = false };
+};
 
 const model_ref: TypeRef = .{ .namespace = "test", .name = "Model" };
 const health_ref: TypeRef = .{ .namespace = "test", .name = "Health" };
 const owned_by_ref: TypeRef = .{ .namespace = "test", .name = "OwnedBy" };
 const weapon_ref: TypeRef = .{ .namespace = "test", .name = "Weapon" };
+const assign_ref: TypeRef = .{ .namespace = "test", .name = "Assign" };
+const zone_ref: TypeRef = .{ .namespace = "test", .name = "Zone" };
 
 const component_bindings = [_]composition.ComponentBinding{
     composition.componentBinding(Model),
@@ -72,6 +82,8 @@ const component_bindings = [_]composition.ComponentBinding{
 };
 const relation_bindings = [_]composition.RelationBinding{
     composition.relationBinding(OwnedBy, owned_by_ref),
+    composition.relationBinding(Assign, assign_ref),
+    composition.relationBinding(Zone, zone_ref),
 };
 const catalog: composition.Catalog = .{
     .components = &component_bindings,
@@ -910,4 +922,98 @@ test "a rollback that cannot complete is reported as RollbackFailed, never as si
         return error.TestUnexpectedSuccess;
     }
     try testing.expect(reported);
+}
+
+/// Five empty nodes: `pilot`, two targets, and a pair that a loop edge can close.
+fn buildRelayNodes(allocator: std.mem.Allocator) !Definition {
+    var builder = try composition.Builder.init(allocator, "Relay");
+    defer builder.deinit();
+    _ = try builder.entity("pilot", null);
+    _ = try builder.entity("first", null);
+    _ = try builder.entity("second", null);
+    _ = try builder.entity("north", null);
+    _ = try builder.entity("south", null);
+    return builder.finish();
+}
+
+/// The entities of `buildRelayNodes` and the state that a failed batch must leave unchanged.
+const Relay = struct {
+    pilot: engine.EntityHandle,
+    first: engine.EntityHandle,
+    second: engine.EntityHandle,
+    north: engine.EntityHandle,
+    south: engine.EntityHandle,
+    entities: usize = 0,
+    revision: u64 = 0,
+    assign_edges: usize = 0,
+    zone_edges: usize = 0,
+};
+
+/// Checks that the failed batch left the World and the registry as they were: the replaced `pilot -> first` edge is
+/// back, the target the batch tried to connect is absent, and the entity and edge counts are the ones before.
+fn expectRelayUnchanged(env: *Env, instance: *const composition.SceneInstance, relay: Relay) !void {
+    try testing.expectEqual(relay.entities, env.world.entity_count);
+    try testing.expectEqual(relay.revision, instance.revision);
+    try testing.expectEqual(relay.assign_edges, try env.relations.count(Assign));
+    try testing.expectEqual(relay.zone_edges, try env.relations.count(Zone));
+    try testing.expect(try env.relations.contains(Assign, relay.pilot, relay.first));
+    try testing.expect(!(try env.relations.contains(Assign, relay.pilot, relay.second)));
+    try testing.expect(try env.relations.contains(Zone, relay.south, relay.north));
+}
+
+test "a batch that replaces an untracked one-source edge and then fails restores that edge at every allocation failure" {
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    try env.relations.register(Assign, &env.world);
+    try env.relations.register(Zone, &env.world);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &catalog, .asset_scope = &env.scope };
+    var definition = try buildRelayNodes(testing.allocator);
+    defer definition.deinit();
+    var instance = try composition.load(env.oneshot.allocator(), ctx, &definition);
+    defer instance.deinit();
+
+    // Game code connects the pilot to `first` and `south -> north` outside the scene, so the scene does not track them.
+    var relay: Relay = .{
+        .pilot = instance.find("pilot").?,
+        .first = instance.find("first").?,
+        .second = instance.find("second").?,
+        .north = instance.find("north").?,
+        .south = instance.find("south").?,
+    };
+    _ = try env.relations.connect(Assign, relay.pilot, relay.first);
+    _ = try env.relations.connect(Zone, relay.south, relay.north);
+    relay.entities = env.world.entity_count;
+    relay.revision = instance.revision;
+    relay.assign_edges = try env.relations.count(Assign);
+    relay.zone_edges = try env.relations.count(Zone);
+
+    // Assign connects first and replaces pilot -> first with pilot -> second. Zone then connects north -> south, which
+    // closes the loop with south -> north and fails. Every allocation from `fail_at` on fails as well, so the sweep also
+    // strikes the cycle check that runs after the replacement. The sweep ends when the batch reaches the cycle error.
+    const patches = [_]composition.Patch{
+        .{ .set_relation = .{ .relation = assign_ref, .source = "pilot", .target = "second" } },
+        .{ .set_relation = .{ .relation = zone_ref, .source = "north", .target = "south" } },
+    };
+    var fail_at: usize = 0;
+    var reached_cycle = false;
+    while (!reached_cycle) : (fail_at += 1) {
+        try testing.expect(fail_at < 4096);
+        env.oneshot.armPersistent(fail_at);
+        var undo = instance.apply(ctx, .{}, &patches) catch |err| {
+            env.oneshot.disarm();
+            if (err == error.RelationshipCycle) {
+                reached_cycle = true;
+            } else {
+                try testing.expectEqual(error.OutOfMemory, err);
+            }
+            try expectRelayUnchanged(&env, &instance, relay);
+            continue;
+        };
+        env.oneshot.disarm();
+        undo.deinit();
+        return error.TestUnexpectedSuccess;
+    }
+    try testing.expect(fail_at > 1);
+    try instance.despawn(&env.world);
 }
