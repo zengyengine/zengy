@@ -377,6 +377,30 @@ test "plugin schemas are revoked only after live components are destroyed" {
     try std.testing.expect(app.types.getLatest("game", "Health") == null);
 }
 
+test "reflected registration rolls back the schema it created when the World rejects the component" {
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
+    defer app.deinit();
+    // A pool under Health's Zig type name with another size makes the World reject Health after the
+    // schema has already been created, so the registration must remove that schema again.
+    _ = try app.world.registerDynamicComponent(@typeName(Health), @sizeOf(Health) + 4);
+    _ = try engine.reflection.native.registerFlatSchema(&app.types, 0, Item);
+
+    try std.testing.expectError(error.ComponentLayoutMismatch, app.registerReflectedComponent(Health));
+    try std.testing.expect(app.types.getLatest("game", "Health") == null);
+    // Schemas that the failed call did not create stay registered.
+    try std.testing.expect(app.types.getLatest("game", "Item") != null);
+}
+
+test "reflected registration keeps an identical schema that existed before the failed call" {
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
+    defer app.deinit();
+    _ = try app.world.registerDynamicComponent(@typeName(Health), @sizeOf(Health) + 4);
+    _ = try engine.reflection.native.registerFlatSchema(&app.types, 0, Health);
+
+    try std.testing.expectError(error.ComponentLayoutMismatch, app.registerReflectedComponent(Health));
+    try std.testing.expect(app.types.getLatest("game", "Health") != null);
+}
+
 // Three versions of one type share a stable identity (`game/Crate`), so stored bytes from an older
 // version reach the current type only through explicit migration steps.
 const CrateV1 = struct {
@@ -631,4 +655,179 @@ test "encodeResource reports a resource that was never inserted" {
     var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
     defer app.deinit();
     try std.testing.expectError(error.ResourceNotFound, app.encodeResource(std.testing.allocator, Settings, .{}));
+}
+
+// One field per exposure policy. `token` is transient but visible to scripts, so it can be read by
+// scripts and never written by them. `checkpoint` stays in memory but is left out of persistent data.
+// `locked` is script-visible but rejects patches. `hidden` has no policy, so the default deny applies.
+const Session = struct {
+    pub const reflection = .{
+        .namespace = "game",
+        .name = "Session",
+        .version = 1,
+        .fields = .{
+            .token = .{ .transient = true, .script_visible = true },
+            .score = .{ .min = 0, .max = 100, .script_visible = true },
+            .checkpoint = .{ .serialize = false, .script_visible = true },
+            .locked = .{ .editable = false, .script_visible = true },
+        },
+    };
+    token: u32 = 7,
+    score: u32 = 0,
+    checkpoint: u32 = 3,
+    hidden: u32 = 0,
+    locked: bool = false,
+};
+
+/// Wraps `Session` so the nested filtering of script descriptors can be checked.
+const Wrapper = struct {
+    pub const reflection = .{ .fields = .{ .session = .{ .script_visible = true } } };
+    session: Session = .{},
+    count: u32 = 0,
+};
+
+/// A type without any reflection metadata: every field is hidden from scripts by default.
+const Plain = struct { value: u32 = 1, other: bool = false };
+
+test "transient and non-serialized fields are left out of the value codec and restored to defaults" {
+    const allocator = std.testing.allocator;
+    const bytes = try codec.encodeTyped(Session, allocator, .{ .token = 99, .score = 5, .checkpoint = 42, .hidden = 8 }, .{});
+    defer allocator.free(bytes);
+
+    const restored = try codec.decodeTyped(Session, allocator, bytes, .{});
+    try std.testing.expectEqual(@as(u32, 7), restored.token);
+    try std.testing.expectEqual(@as(u32, 3), restored.checkpoint);
+    try std.testing.expectEqual(@as(u32, 5), restored.score);
+    try std.testing.expectEqual(@as(u32, 8), restored.hidden);
+}
+
+test "world snapshots omit transient and non-serialized fields but keep them in memory" {
+    const allocator = std.testing.allocator;
+    var reg = engine.reflection.TypeRegistry.init(allocator);
+    defer reg.deinit();
+    const schema = try native.registerFlatSchema(&reg, 0, Session);
+
+    // Snapshots write the pool registered under the schema's full name, as the core snapshot tests do.
+    var source = engine.World.init(allocator, .{ .index = 0, .generation = 1 });
+    defer source.deinit();
+    try source.setGuidNamespace(2);
+    _ = try source.registerDynamicComponent("game.Session", schema.byte_size);
+    const entity = try source.spawn();
+    const bytes = try allocator.alloc(u8, schema.byte_size);
+    defer allocator.free(bytes);
+    try engine.reflection.TypeRegistry.initializeComponentBytes(schema, bytes);
+    try engine.reflection.TypeRegistry.setField(schema, bytes, "token", .{ .u32_t = 99 });
+    try engine.reflection.TypeRegistry.setField(schema, bytes, "score", .{ .u32_t = 5 });
+    try engine.reflection.TypeRegistry.setField(schema, bytes, "checkpoint", .{ .u32_t = 42 });
+    try engine.reflection.TypeRegistry.setField(schema, bytes, "hidden", .{ .u32_t = 8 });
+    try source.setRaw(entity, schema.component_type_id, bytes);
+
+    var snapshot: std.ArrayList(u8) = .empty;
+    defer snapshot.deinit(allocator);
+    try reg.serializeWorld(allocator, &source, &snapshot);
+    // Serializing leaves the live values alone.
+    const live = try engine.reflection.TypeRegistry.getField(schema, source.getRawConst(entity, schema.component_type_id).?, "checkpoint");
+    try std.testing.expectEqual(engine.reflection.FieldValue{ .u32_t = 42 }, live);
+
+    var target = engine.World.init(allocator, .{ .index = 2, .generation = 1 });
+    defer target.deinit();
+    try target.setGuidNamespace(1);
+    _ = try target.registerDynamicComponent("game.Session", schema.byte_size);
+    try std.testing.expectEqual(@as(usize, 1), try reg.deserializeWorld(allocator, &target, snapshot.items, .{}));
+
+    var restored_bytes: ?[]const u8 = null;
+    for (target.generations.items, 0..) |gen, idx| {
+        const handle = engine.EntityHandle{ .index = @intCast(idx), .generation = gen };
+        if (!target.isAlive(handle)) continue;
+        restored_bytes = target.getRawConst(handle, schema.component_type_id);
+    }
+    const restored = restored_bytes orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(engine.reflection.FieldValue{ .u32_t = 7 }, try engine.reflection.TypeRegistry.getField(schema, restored, "token"));
+    try std.testing.expectEqual(engine.reflection.FieldValue{ .u32_t = 3 }, try engine.reflection.TypeRegistry.getField(schema, restored, "checkpoint"));
+    try std.testing.expectEqual(engine.reflection.FieldValue{ .u32_t = 5 }, try engine.reflection.TypeRegistry.getField(schema, restored, "score"));
+    try std.testing.expectEqual(engine.reflection.FieldValue{ .u32_t = 8 }, try engine.reflection.TypeRegistry.getField(schema, restored, "hidden"));
+}
+
+test "editable = false rejects patch writes from every origin, resets and component patches" {
+    const allocator = std.testing.allocator;
+    const locked_edit = [_]patch.Entry{.{ .path = "locked", .value = .{ .boolean = true } }};
+    try std.testing.expectError(error.NotEditable, patch.apply(Session, allocator, .{}, &locked_edit));
+    try std.testing.expectError(error.NotEditable, patch.applyFrom(Session, .remote, allocator, .{}, &locked_edit));
+    try std.testing.expectError(error.NotEditable, patch.applyFrom(Session, .script, allocator, .{}, &locked_edit));
+    try std.testing.expectError(error.NotEditable, patch.resetToDefault(Session, allocator, .{ .locked = true }, &.{"locked"}));
+
+    var app = engine.App.init(allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
+    defer app.deinit();
+    _ = try app.registerReflectedComponent(Session);
+    try app.initialize();
+    defer app.shutdown();
+    const entity = try app.world.spawn();
+    try app.world.set(entity, Session, .{ .score = 10 });
+    try std.testing.expectError(error.NotEditable, patch.patchComponentFrom(allocator, .script, &app.world, entity, Session, &locked_edit));
+    try std.testing.expect(!app.world.get(entity, Session).?.locked);
+
+    // Other fields of the same type stay editable.
+    const score_edit = [_]patch.Entry{.{ .path = "score", .value = .{ .unsigned = 60 } }};
+    try patch.patchComponentFrom(allocator, .script, &app.world, entity, Session, &score_edit);
+    try std.testing.expectEqual(@as(u32, 60), app.world.get(entity, Session).?.score);
+}
+
+test "transient fields accept local patches but not remote or script patches" {
+    const allocator = std.testing.allocator;
+    const token_edit = [_]patch.Entry{.{ .path = "token", .value = .{ .unsigned = 1 } }};
+    try std.testing.expectError(error.TransientField, patch.applyFrom(Session, .remote, allocator, .{}, &token_edit));
+    try std.testing.expectError(error.TransientField, patch.applyFrom(Session, .script, allocator, .{}, &token_edit));
+
+    const next = try patch.apply(Session, allocator, .{}, &token_edit);
+    try std.testing.expectEqual(@as(u32, 1), next.token);
+}
+
+test "non-serialized fields stay writable by scripts when exposed and keep their value in memory" {
+    const allocator = std.testing.allocator;
+    const checkpoint_edit = [_]patch.Entry{.{ .path = "checkpoint", .value = .{ .unsigned = 42 } }};
+    const next = try patch.applyFrom(Session, .script, allocator, .{}, &checkpoint_edit);
+    try std.testing.expectEqual(@as(u32, 42), next.checkpoint);
+}
+
+test "script descriptors list only script-visible fields and hide the rest by default" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 5), native.describe(Session).fields.len);
+
+    const script = native.describeScript(Session);
+    try std.testing.expectEqual(@as(usize, 4), script.fields.len);
+    try std.testing.expectEqualStrings("token", script.fields[0].name);
+    try std.testing.expectEqualStrings("score", script.fields[1].name);
+    try std.testing.expectEqualStrings("checkpoint", script.fields[2].name);
+    try std.testing.expectEqualStrings("locked", script.fields[3].name);
+
+    // The default deny hides `hidden`: scripts cannot resolve, read or write it.
+    try std.testing.expectError(error.PropertyNotFound, patch.resolve(script, "hidden"));
+    const hidden_edit = [_]patch.Entry{.{ .path = "hidden", .value = .{ .unsigned = 1 } }};
+    try std.testing.expectError(error.PropertyNotFound, patch.applyFrom(Session, .script, allocator, .{}, &hidden_edit));
+    try std.testing.expectError(error.PropertyNotFound, patch.applyFrom(Session, .remote, allocator, .{}, &hidden_edit));
+
+    // Local patches still reach the hidden field.
+    const next = try patch.apply(Session, allocator, .{}, &hidden_edit);
+    try std.testing.expectEqual(@as(u32, 1), next.hidden);
+}
+
+test "fields without any reflection policy are hidden from scripts by default" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 2), native.describe(Plain).fields.len);
+    try std.testing.expectEqual(@as(usize, 0), native.describeScript(Plain).fields.len);
+
+    const edits = [_]patch.Entry{.{ .path = "value", .value = .{ .unsigned = 2 } }};
+    try std.testing.expectError(error.PropertyNotFound, patch.applyFrom(Plain, .script, allocator, .{}, &edits));
+    try std.testing.expectError(error.PropertyNotFound, patch.applyFrom(Plain, .remote, allocator, .{}, &edits));
+    const next = try patch.apply(Plain, allocator, .{}, &edits);
+    try std.testing.expectEqual(@as(u32, 2), next.value);
+}
+
+test "script descriptors filter nested fields at every depth" {
+    const script = native.describeScript(Wrapper);
+    try std.testing.expectEqual(@as(usize, 1), script.fields.len);
+    try std.testing.expectEqual(@as(usize, 4), script.fields[0].type_desc.fields.len);
+    try std.testing.expectError(error.PropertyNotFound, patch.resolve(script, "count"));
+    try std.testing.expectError(error.PropertyNotFound, patch.resolve(script, "session.hidden"));
+    try std.testing.expectEqual(@as(usize, 5), native.describe(Wrapper).fields[0].type_desc.fields.len);
 }
