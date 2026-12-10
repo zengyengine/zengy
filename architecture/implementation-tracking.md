@@ -10,9 +10,9 @@ This checklist records implementation evidence and remaining gates. A commit lis
 | --- | --- |
 | `origin/main` | `d39aa951c4cb776d296d672432eaf4ae5215bd55` |
 | `origin/release/0.4` | `5d2726d442ff273b65669a42fbcce6c769656e18` |
-| `origin/feat/architecture-0.4` | `ec0d535e14ec7920cc66d9c5d0edbc8b423241aa` (latest fetched branch head before this continuation; run 48668699512 queued) |
+| `origin/feat/architecture-0.4` | `a096536a28a28aaf57b6cc54cd340c69798aecde` (latest pushed continuation head; run 48669985357 queued) |
 | Candidate code snapshot | `49d46e7336bb3a801f9c2f380139960bb07a9ec5`; no hosted run is associated with this SHA yet |
-| Local continuation | `codex/continue-architecture-04` contains continuation commits based on fetched head `ec0d535`; new commits are pending push to `feat/architecture-0.4` |
+| Local continuation | `codex/continue-architecture-04` is synchronized with `origin/feat/architecture-0.4`; commits `6897ef0`, `246b6bf`, `6ce1cd6` add A08/A09/A06 follow-ups |
 | A00 baseline PR | [#23](https://github.com/zengyengine/zengy/pull/23), open, base `release/0.4`, head `6fde2f06e52c819c51dde23ac9ace863861f1c21` |
 
 ## Milestones
