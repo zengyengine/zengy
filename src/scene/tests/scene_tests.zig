@@ -126,6 +126,38 @@ test "editable scene document validates references, serializes, and round-trips 
     try testing.expectError(error.ParentCycle, authoring.validateSceneDocument(testing.allocator, &document));
 }
 
+test "scene document normalisation fills defaults and keeps every stable placement ID" {
+    // Authored text omits the format tag and every default transform; normalising must add them without touching IDs.
+    const authored =
+        \\{"source_uri":"project://village/blacksmith.glb#Scene0",
+        \\ "placements":[
+        \\   {"id":"village.house.blacksmith","source_node_id":"village.blacksmith.root","prefab_uri":"project://prefabs/house.prefab.json"},
+        \\   {"id":"village.house.blacksmith.door","parent_id":"village.house.blacksmith","asset_uri":"project://village/blacksmith.glb#Scene0"}]}
+    ;
+    var first = try authoring.parseSceneDocument(testing.allocator, authored);
+    defer first.deinit();
+    try testing.expectEqualStrings(authoring.scene_document_format, first.value.format);
+    try testing.expectEqual(@as(f32, 1), first.value.placements[0].transform.scale[0]);
+
+    const canonical = try authoring.encodeSceneDocument(testing.allocator, &first.value);
+    defer testing.allocator.free(canonical);
+    var second = try authoring.parseSceneDocument(testing.allocator, canonical);
+    defer second.deinit();
+
+    try testing.expectEqual(first.value.placements.len, second.value.placements.len);
+    for (first.value.placements, second.value.placements) |before, after| {
+        try testing.expectEqualStrings(before.id, after.id);
+        if (before.parent_id) |parent| try testing.expectEqualStrings(parent, after.parent_id.?) else try testing.expect(after.parent_id == null);
+        if (before.source_node_id) |source| try testing.expectEqualStrings(source, after.source_node_id.?) else try testing.expect(after.source_node_id == null);
+    }
+    try testing.expectEqualStrings("project://prefabs/house.prefab.json", second.value.placements[0].prefab_uri.?);
+
+    // Normalised output is a fixed point: encoding it again yields the same bytes.
+    const again = try authoring.encodeSceneDocument(testing.allocator, &second.value);
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings(canonical, again);
+}
+
 test "scene document asset resolver reports missing prefab and collision dependencies" {
     const ResolverState = struct {
         uris: []const []const u8,

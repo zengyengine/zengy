@@ -2,6 +2,19 @@
 //!
 //! This module defines engine-owned metadata and scene document conventions. Game-specific
 //! semantics remain in import extensions supplied by the application.
+//!
+//! Scene representations (see also the module comment of `scene/prefab/prefab.zig`):
+//! - `SceneDocument` is the editor's source of truth. It is a list of placements, each keyed by a durable stable
+//!   `id`, naming a source glTF node, an asset or a prefab URI, with a local transform. It has no component data.
+//!   `instantiateDocument` hands each placement to the application's spawner and keeps the stable IDs in a
+//!   `PlacementBatch`, so runtime lookup never depends on entity handles stored in the file.
+//! - `prefab.Prefab` is a reusable template of entities and components, with nested prefabs and overrides. A placement
+//!   with a `prefab_uri` refers to one of these; the document does not contain its contents.
+//! - A world snapshot (`TypeRegistry.serializeWorld`) stores the live state of entities. It is a result, not an input.
+//!
+//! Normalisation: `parseSceneDocument` fills optional fields with their defaults (the format tag and placement
+//! transforms), and `encodeSceneDocument` validates and writes canonical JSON. Normalising a document therefore keeps
+//! every stable placement ID, source node ID and parent link, and encoding the result again gives the same bytes.
 
 const std = @import("std");
 const assets = @import("assets");

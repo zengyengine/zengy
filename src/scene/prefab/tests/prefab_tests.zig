@@ -189,8 +189,7 @@ test "JSON loader builds a prefab and overrides from authoring text, strictly" {
     const stats = types.getLatest("game", "Stats").?;
 
     const doc =
-        \\{ "prefab": { "id": "enemy.guard" },
-        \\  "entities": [
+        \\{ "entities": [
         \\    { "id": "guard", "components": { "game.Stats": { "hp": 150, "armor": 2.5 } } },
         \\    { "id": "sword", "parent": "guard", "components": { "game.Pose": { "alive": true, "pos": [0, 1.5, 0] } } } ] }
     ;
@@ -228,6 +227,242 @@ test "JSON loader builds a prefab and overrides from authoring text, strictly" {
         .{ .text = "{\"nothing\":1}", .err = error.InvalidDocument },
     };
     for (bad) |b| try testing.expectError(b.err, prefab.json.parsePrefab(testing.allocator, &types, b.text));
+}
+
+const AcceptAllAssets = struct {
+    fn contains(_: ?*anyopaque, _: []const u8) bool {
+        return true;
+    }
+};
+
+const RejectAllAssets = struct {
+    fn contains(_: ?*anyopaque, _: []const u8) bool {
+        return false;
+    }
+};
+
+test "JSON components start from schema defaults, and written zeros are kept" {
+    var types = engine.TypeRegistry.init(testing.allocator);
+    defer types.deinit();
+    const stats = try types.registerSchema("game", "Stats", 1, .blittable, &.{
+        .{ .name = "hp", .field_type = .i32_t, .default_value = .{ .i32_t = 100 } },
+        .{ .name = "armor", .field_type = .f32_t, .default_value = .{ .f32_t = 2.5 } },
+        .{ .name = "level", .field_type = .u32_t },
+    });
+    var pf = try prefab.json.parsePrefab(testing.allocator, &types,
+        \\{"entities":[
+        \\  {"id":"omitted","components":{"game.Stats":{}}},
+        \\  {"id":"zeroed","components":{"game.Stats":{"hp":0,"armor":0.0}}}]}
+    );
+    defer pf.deinit();
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var inst = try prefab.instantiate(testing.allocator, &world, &types, &pf, .{});
+    defer inst.deinit();
+
+    const omitted = world.getRaw(inst.find(&pf, "omitted").?, engine.World.dynamicTypeId("game.Stats")).?;
+    try testing.expectEqual(@as(i32, 100), (try engine.TypeRegistry.getField(stats, omitted, "hp")).i32_t);
+    try testing.expectEqual(@as(f32, 2.5), (try engine.TypeRegistry.getField(stats, omitted, "armor")).f32_t);
+    // A field with no declared default is still zero.
+    try testing.expectEqual(@as(u32, 0), (try engine.TypeRegistry.getField(stats, omitted, "level")).u32_t);
+
+    const zeroed = world.getRaw(inst.find(&pf, "zeroed").?, engine.World.dynamicTypeId("game.Stats")).?;
+    try testing.expectEqual(@as(i32, 0), (try engine.TypeRegistry.getField(stats, zeroed, "hp")).i32_t);
+    try testing.expectEqual(@as(f32, 0), (try engine.TypeRegistry.getField(stats, zeroed, "armor")).f32_t);
+}
+
+test "legacy zero-default documents still load; omitted defaults change, written zeros do not" {
+    var types = engine.TypeRegistry.init(testing.allocator);
+    defer types.deinit();
+    const stats = try types.registerSchema("game", "Stats", 1, .blittable, &.{
+        .{ .name = "hp", .field_type = .i32_t, .default_value = .{ .i32_t = 100 } },
+        .{ .name = "armor", .field_type = .f32_t, .default_value = .{ .f32_t = 2.5 } },
+        .{ .name = "level", .field_type = .u32_t },
+    });
+    const pose = try types.registerSchema("game", "Pose", 1, .blittable, &.{
+        .{ .name = "alive", .field_type = .bool_t, .default_value = .{ .bool_t = true } },
+        .{ .name = "pos", .field_type = .vec3_t, .default_value = .{ .vec3_t = .{ 0, 1, 0 } } },
+    });
+
+    // Written before defaults were applied: every omitted field was zero then.
+    var pf = try prefab.json.parsePrefab(testing.allocator, &types, @embedFile("fixtures/legacy_zero_default.json"));
+    defer pf.deinit();
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var inst = try prefab.instantiate(testing.allocator, &world, &types, &pf, .{});
+    defer inst.deinit();
+
+    // Changed: armor was 0 before, and now loads as its declared default.
+    const guard = world.getRaw(inst.find(&pf, "guard").?, engine.World.dynamicTypeId("game.Stats")).?;
+    try testing.expectEqual(@as(i32, 150), (try engine.TypeRegistry.getField(stats, guard, "hp")).i32_t);
+    try testing.expectEqual(@as(f32, 2.5), (try engine.TypeRegistry.getField(stats, guard, "armor")).f32_t);
+    try testing.expectEqual(@as(u32, 0), (try engine.TypeRegistry.getField(stats, guard, "level")).u32_t);
+
+    // Changed: alive was false before, and now loads as its declared default.
+    const sword = world.getRaw(inst.find(&pf, "sword").?, engine.World.dynamicTypeId("game.Pose")).?;
+    try testing.expect((try engine.TypeRegistry.getField(pose, sword, "alive")).bool_t);
+    try testing.expectEqual([3]f32{ 0, 1.5, 0 }, (try engine.TypeRegistry.getField(pose, sword, "pos")).vec3_t);
+
+    // Unchanged: zeros the document wrote explicitly keep their meaning.
+    const shield = world.getRaw(inst.find(&pf, "shield").?, engine.World.dynamicTypeId("game.Stats")).?;
+    try testing.expectEqual(@as(i32, 0), (try engine.TypeRegistry.getField(stats, shield, "hp")).i32_t);
+    try testing.expectEqual(@as(f32, 0), (try engine.TypeRegistry.getField(stats, shield, "armor")).f32_t);
+}
+
+test "JSON authoring errors name the entity, component, or field that failed" {
+    var types = engine.TypeRegistry.init(testing.allocator);
+    defer types.deinit();
+    _ = try types.registerSchema("game", "Stats", 2, .blittable, &.{
+        .{ .name = "hp", .field_type = .i32_t },
+        .{ .name = "armor", .field_type = .f32_t },
+    });
+    _ = try types.registerSchema("game", "Pose", 1, .blittable, &.{.{ .name = "pos", .field_type = .vec3_t }});
+    _ = try types.registerSchema("game", "Label", 1, .blittable, &.{.{ .name = "text", .field_type = .fixed_str64_t }});
+
+    var sixty_five: [65]u8 = undefined;
+    @memset(&sixty_five, 'x');
+    const long_label = try std.fmt.allocPrint(testing.allocator, "{{\"entities\":[{{\"id\":\"sign\",\"components\":{{\"game.Label\":{{\"text\":\"{s}\"}}}}}}]}}", .{sixty_five[0..]});
+    defer testing.allocator.free(long_label);
+    const cases = [_]struct { text: []const u8, err: anyerror, needles: []const []const u8 }{
+        .{ .text = "{\"entities\":[{\"id\":\"guard\",\"components\":{\"game.Stats\":{\"mana\":1}}}]}", .err = error.UnknownField, .needles = &.{ "mana", "game.Stats", "guard" } },
+        .{ .text = "{\"entities\":[{\"id\":\"guard\",\"components\":{\"game.Stats\":{\"hp\":\"many\"}}}]}", .err = error.InvalidFieldValue, .needles = &.{ "\"hp\"", "i32_t", "guard" } },
+        .{ .text = "{\"entities\":[{\"id\":\"guard\",\"components\":{\"game.Stats\":{\"hp\":99999999999}}}]}", .err = error.InvalidFieldValue, .needles = &.{ "\"hp\"", "i32_t" } },
+        .{ .text = "{\"entities\":[{\"id\":\"guard\",\"components\":{\"game.Stats\":{\"armor\":1e39}}}]}", .err = error.InvalidFieldValue, .needles = &.{ "armor", "f32_t" } },
+        .{ .text = "{\"entities\":[{\"id\":\"guard\",\"components\":{\"game.Pose\":{\"pos\":[1,2]}}}]}", .err = error.InvalidFieldValue, .needles = &.{ "pos", "vec3_t" } },
+        .{ .text = long_label, .err = error.InvalidFieldValue, .needles = &.{ "text", "at most 64 bytes", "sign" } },
+        .{ .text = "{\"entities\":[{\"id\":\"guard\",\"components\":{\"game.Nope\":{}}}]}", .err = error.UnknownComponentType, .needles = &.{ "game.Nope", "guard" } },
+        .{ .text = "{\"entities\":[{\"id\":\"guard\",\"componnets\":{}}]}", .err = error.UnknownKey, .needles = &.{ "componnets", "guard" } },
+        .{ .text = "{\"entities\":[],\"extra\":1}", .err = error.UnknownKey, .needles = &.{"extra"} },
+        .{ .text = "{\"prefab\":{\"id\":\"enemy.guard\"},\"entities\":[]}", .err = error.UnsupportedPrefabMetadata, .needles = &.{"prefab"} },
+        .{ .text = "{\"entities\":[{\"id\":\"a\"},{\"id\":\"a\"}]}", .err = error.DuplicateLocalId, .needles = &.{"\"a\""} },
+        .{ .text = "{\"entities\":[{\"id\":\"a\",\"parent\":\"zzz\"}]}", .err = error.UnknownParent, .needles = &.{"\"a\""} },
+    };
+    for (cases) |case| {
+        var diag: prefab.json.Diagnostic = .{};
+        try testing.expectError(case.err, prefab.json.parsePrefabDiagnostic(testing.allocator, &types, case.text, &diag));
+        for (case.needles) |needle| {
+            if (std.mem.indexOf(u8, diag.message(), needle) == null) {
+                std.debug.print("diagnostic lacks '{s}': {s}\n", .{ needle, diag.message() });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+
+    // Malformed JSON is reported as such, and the message says so.
+    var malformed: prefab.json.Diagnostic = .{};
+    try testing.expect(std.meta.isError(prefab.json.parsePrefabDiagnostic(testing.allocator, &types, "{\"entities\":[", &malformed)));
+    try testing.expect(std.mem.indexOf(u8, malformed.message(), "malformed JSON") != null);
+
+    // Exactly 64 bytes is accepted and kept whole.
+    var sixty_four: [64]u8 = undefined;
+    @memset(&sixty_four, 'y');
+    const exact_text = try std.fmt.allocPrint(testing.allocator, "{{\"entities\":[{{\"id\":\"sign\",\"components\":{{\"game.Label\":{{\"text\":\"{s}\"}}}}}}]}}", .{sixty_four[0..]});
+    defer testing.allocator.free(exact_text);
+    var exact = try prefab.json.parsePrefab(testing.allocator, &types, exact_text);
+    defer exact.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const decoded = try types.decodeComponent(arena.allocator(), exact.entities.items[0].components.items[0]);
+    const stored = (try engine.TypeRegistry.getField(decoded.schema, decoded.bytes, "text")).fixed_str64_t;
+    try testing.expectEqualSlices(u8, &sixty_four, &stored);
+}
+
+test "override documents are strict and must target a component the entity carries" {
+    var types = engine.TypeRegistry.init(testing.allocator);
+    defer types.deinit();
+    _ = try types.registerSchema("game", "Stats", 1, .blittable, &.{.{ .name = "hp", .field_type = .i32_t }});
+    const pose = try types.registerSchema("game", "Pose", 1, .blittable, &.{.{ .name = "alive", .field_type = .bool_t }});
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var diag: prefab.json.Diagnostic = .{};
+    try testing.expectError(error.UnknownField, prefab.json.parseOverridesDiagnostic(arena.allocator(), &types,
+        \\[{"entity":"guard","component":"game.Stats","field":"mana","value":1}]
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "mana") != null);
+
+    diag = .{};
+    try testing.expectError(error.UnknownKey, prefab.json.parseOverridesDiagnostic(arena.allocator(), &types,
+        \\[{"entity":"guard","component":"game.Stats","field":"hp","value":1,"note":"x"}]
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "note") != null);
+
+    try testing.expectError(error.InvalidDocument, prefab.json.parseOverrides(arena.allocator(), &types,
+        \\[{"entity":"guard","component":"game.Stats","field":"hp"}]
+    ));
+    try testing.expectError(error.InvalidFieldValue, prefab.json.parseOverrides(arena.allocator(), &types,
+        \\[{"entity":"guard","component":"game.Stats","field":"hp","value":"x"}]
+    ));
+
+    // The type is valid, but the target entity carries only a Pose: the override must fail, not be dropped.
+    var pf = prefab.Prefab.init(testing.allocator);
+    defer pf.deinit();
+    try pf.addEntity("guard", null);
+    var pose_bytes: [16]u8 = @splat(0);
+    try pf.addComponent("guard", pose, &pose_bytes);
+    const ovs = try prefab.json.parseOverrides(arena.allocator(), &types,
+        \\[{"entity":"guard","component":"game.Stats","field":"hp","value":5}]
+    );
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    try testing.expectError(error.UnknownOverrideComponent, prefab.instantiate(testing.allocator, &world, &types, &pf, .{ .overrides = ovs }));
+    try testing.expectEqual(@as(usize, 0), world.entity_count);
+}
+
+test "nested prefabs resolve their own asset dependencies, and only real cycles are rejected" {
+    var types = engine.TypeRegistry.init(testing.allocator);
+    defer types.deinit();
+    const stats = try makeStatsTypes(&types);
+
+    var lib = prefab.PrefabLibrary.init(testing.allocator);
+    defer lib.deinit();
+    var weapon = prefab.Prefab.init(testing.allocator);
+    try addStatsEntity(&weapon, stats, "blade", null, 10);
+    try weapon.addAssetDependency("project://models/blade.glb");
+    try lib.put("weapon", weapon);
+
+    var guard = prefab.Prefab.init(testing.allocator);
+    defer guard.deinit();
+    try addStatsEntity(&guard, stats, "body", null, 100);
+    try guard.addNested("hand", "body", "weapon", &.{});
+
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    // The top-level prefab declares no dependency, but the nested one does, so the resolvers are still needed.
+    try testing.expectError(error.MissingAssetResolver, prefab.instantiate(testing.allocator, &world, &types, &guard, .{ .resolver = lib.resolver() }));
+    try testing.expectError(error.MissingAssetDependency, prefab.instantiate(testing.allocator, &world, &types, &guard, .{
+        .resolver = lib.resolver(),
+        .asset_resolver = .{ .contains = RejectAllAssets.contains },
+    }));
+    try testing.expectEqual(@as(usize, 0), world.entity_count);
+
+    var inst = try prefab.instantiate(testing.allocator, &world, &types, &guard, .{
+        .resolver = lib.resolver(),
+        .asset_resolver = .{ .contains = AcceptAllAssets.contains },
+    });
+    defer inst.deinit();
+    try testing.expectEqual(@as(usize, 3), world.entity_count); // body, hand, blade
+    try testing.expectEqual(@as(i32, 10), try hpOf(&world, stats, inst.handles[2]));
+
+    // A prefab that nests itself is a cycle at its first repetition.
+    var self_nest = prefab.Prefab.init(testing.allocator);
+    try self_nest.addNested("loop", null, "self", &.{});
+    try lib.put("self", self_nest);
+    try testing.expectError(error.NestedPrefabCycle, prefab.instantiate(testing.allocator, &world, &types, lib.get("self").?, .{ .resolver = lib.resolver() }));
+    try testing.expectEqual(@as(usize, 3), world.entity_count);
+
+    // The same prefab under two anchors is a shared subtree, not a cycle.
+    var twin = prefab.Prefab.init(testing.allocator);
+    try twin.addNested("left", null, "weapon", &.{});
+    try twin.addNested("right", null, "weapon", &.{});
+    try lib.put("twin", twin);
+    var twin_inst = try prefab.instantiate(testing.allocator, &world, &types, lib.get("twin").?, .{
+        .resolver = lib.resolver(),
+        .asset_resolver = .{ .contains = AcceptAllAssets.contains },
+    });
+    defer twin_inst.deinit();
+    try testing.expectEqual(@as(usize, 4), twin_inst.handles.len);
+    try testing.expectEqual(@as(usize, 7), world.entity_count);
 }
 
 test "reinstantiate swaps instances atomically and keeps the old one on failure" {
@@ -272,9 +507,6 @@ test "TOML authoring files load through the JSON bridge" {
     });
 
     const doc =
-        \\[prefab]
-        \\id = "enemy.guard"
-        \\
         \\[[entities]]
         \\id = "guard"
         \\[entities.components."game.Stats"]
