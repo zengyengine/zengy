@@ -388,6 +388,22 @@ pub const MaterialRegistry = struct {
         return self.registerWithOwner(T, mat_desc, 0);
     }
 
+    /// Registers a material type using bindings generated from its reflected struct fields.
+    /// Pass the `BindingLayout` returned by `material_layout.generateReflected(T, ...)`; its slices are copied
+    /// during registration, so the generated layout may be freed afterwards. Shader handles, feature flags and
+    /// pipeline state come from `mat_desc`; generated bindings and uniform layout replace those in the descriptor.
+    pub fn registerReflected(
+        self: *MaterialRegistry,
+        comptime T: type,
+        mat_desc: MaterialDescriptor,
+        generated_layout: anytype,
+    ) !void {
+        var reflected_desc = mat_desc;
+        reflected_desc.bindings = generated_layout.bindings;
+        reflected_desc.uniform_layout = generated_layout.uniformLayout();
+        return self.registerType(T, reflected_desc);
+    }
+
     /// Registers a material type owned by `owner_id`, cloning descriptor slices for lifetime safety.
     pub fn registerWithOwner(self: *MaterialRegistry, comptime T: type, mat_desc: MaterialDescriptor, owner_id: u64) !void {
         try validateDescriptor(mat_desc, .{});

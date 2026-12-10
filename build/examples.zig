@@ -910,6 +910,29 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_visual_custom_mat_step = b.step("run-visual-custom-material", "Open the Visual Custom & Extended WESL Material demo");
     run_visual_custom_mat_step.dependOn(&run_visual_custom_mat.step);
 
+    // Visual render extension consumer of generated material bindings. Run with `zig build run-visual-render-extension -Dzengy-profile=desktop`.
+    const visual_render_extension_mod = b.createModule(.{
+        .root_source_file = b.path("examples/visual-render-extension/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    visual_render_extension_mod.addImport("zengy", mods.zengy_mod);
+    visual_render_extension_mod.addImport("gpu_3d", gpu_3d_mod);
+    const visual_render_extension_exe = b.addExecutable(.{
+        .name = "visual-render-extension",
+        .root_module = visual_render_extension_mod,
+    });
+    if (wgpu_missing) |fail| visual_render_extension_exe.step.dependOn(&fail.step) else b.installArtifact(visual_render_extension_exe);
+    const build_visual_render_extension = b.step("build-visual-render-extension", "Build the reflected material binding showcase");
+    build_visual_render_extension.dependOn(&visual_render_extension_exe.step);
+    const run_visual_render_extension = b.addSystemCommand(&.{b.fmt("zig-out/bin/visual-render-extension{s}", .{target.result.exeFileExt()})});
+    run_visual_render_extension.setCwd(b.path("."));
+    run_visual_render_extension.step.dependOn(b.getInstallStep());
+    if (wgpu_missing) |fail| run_visual_render_extension.step.dependOn(&fail.step);
+    const run_visual_render_extension_step = b.step("run-visual-render-extension", "Open the reflected material binding showcase");
+    run_visual_render_extension_step.dependOn(&run_visual_render_extension.step);
+
     // Visual 3D Physics Showcase. Run with `zig build run-visual-physics -Dzengy-profile=desktop`.
     const visual_physics_mod = b.createModule(.{
         .root_source_file = b.path("examples/physics/visual.zig"),

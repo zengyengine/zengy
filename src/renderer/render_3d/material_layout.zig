@@ -49,6 +49,67 @@ pub const MaterialDescription = struct {
     textures: []const TextureSlotDesc = &.{},
 };
 
+/// Builds parameter metadata from the public fields of a Zig struct, keeping texture slots explicitly declared.
+/// Supported uniform fields are `f32`, `u32`, `i32`, `[2]f32`, `[3]f32`, `[4]f32`, and `[16]f32` (mat4). Any
+/// other field must be listed in `desc.textures`, whose sample/sampler metadata remains explicit.
+/// The struct is reflected by field names and types only; its memory layout is never copied to the GPU.
+pub fn generateReflected(
+    allocator: std.mem.Allocator,
+    comptime T: type,
+    desc: MaterialDescription,
+    options: LayoutOptions,
+) !BindingLayout {
+    const type_info = @typeInfo(T);
+    if (type_info != .@"struct") return error.MaterialMustBeStruct;
+    const struct_fields = type_info.@"struct";
+    const params = try allocator.alloc(ParamDesc, struct_fields.field_names.len);
+    defer allocator.free(params);
+
+    var param_count: usize = 0;
+    inline for (struct_fields.field_names, struct_fields.field_types) |field_name, field_type| {
+        if (!isNamedTexture(desc.textures, field_name)) {
+            const kind = reflectedFieldKind(field_type) orelse return error.UnsupportedReflectedFieldType;
+            params[param_count] = .{ .name = field_name, .kind = kind };
+            param_count += 1;
+        }
+    }
+
+    for (desc.textures) |texture| {
+        var found = false;
+        inline for (struct_fields.field_names, struct_fields.field_types) |field_name, field_type| {
+            if (std.mem.eql(u8, field_name, texture.name)) {
+                found = true;
+                if (reflectedFieldKind(field_type) != null) return error.TextureFieldMustUseOpaqueType;
+            }
+        }
+        if (!found) return error.UnknownTextureField;
+    }
+
+    var reflected = desc;
+    reflected.params = params[0..param_count];
+    return generate(allocator, reflected, options);
+}
+
+fn isNamedTexture(textures: []const TextureSlotDesc, name: []const u8) bool {
+    for (textures) |texture| if (std.mem.eql(u8, texture.name, name)) return true;
+    return false;
+}
+
+fn reflectedFieldKind(comptime Field: type) ?FieldKind {
+    if (Field == f32) return .f32;
+    if (Field == u32) return .u32;
+    if (Field == i32) return .i32;
+    const info = @typeInfo(Field);
+    if (info == .array and info.array.child == f32) return switch (info.array.len) {
+        2 => .vec2f,
+        3 => .vec3f,
+        4 => .vec4f,
+        16 => .mat4f,
+        else => null,
+    };
+    return null;
+}
+
 /// Placement of the generated bindings. The caller chooses the numbers; `materials.validateBindGroupReservation`
 /// rejects collisions with engine bindings.
 pub const LayoutOptions = struct {
@@ -291,6 +352,53 @@ test "matrix parameters align to 16 bytes and the block size is a multiple of 16
     try testing.expectEqual(@as(?u32, 0), layout.fieldOffset("m"));
     try testing.expectEqual(@as(?u32, 64), layout.fieldOffset("x"));
     try testing.expectEqual(@as(u32, 80), layout.uniform_size);
+}
+
+test "reflected material structs derive typed uniform layouts and explicit texture bindings" {
+    const OpaqueTexture = struct { handle: u64 };
+    const ReflectedWater = struct {
+        color: [4]f32 = .{ 0.1, 0.4, 0.6, 1.0 },
+        wave_speed: f32 = 1.0,
+        albedo: OpaqueTexture = .{ .handle = 0 },
+    };
+    const textures = [_]TextureSlotDesc{.{ .name = "albedo", .sample = .float }};
+    var layout = try generateReflected(testing.allocator, ReflectedWater, .{
+        .name = "water",
+        .textures = &textures,
+    }, layout_options);
+    defer layout.deinit();
+
+    try testing.expectEqual(@as(?u32, 0), layout.fieldOffset("color"));
+    try testing.expectEqual(@as(?u32, 16), layout.fieldOffset("wave_speed"));
+    try testing.expectEqual(@as(u32, 32), layout.uniform_size);
+    try testing.expectEqual(@as(usize, 3), layout.bindings.len);
+    const albedo = layout.textureBinding("albedo").?;
+    try testing.expectEqual(@as(u32, 2), albedo.texture_binding);
+    try testing.expectEqual(@as(?u32, 3), albedo.sampler_binding);
+
+    var registry = materials.MaterialRegistry.init(testing.allocator);
+    defer registry.deinit();
+    try registry.registerReflected(ReflectedWater, .{
+        .name = "water",
+        .shaders = .{ .vertex = .{ .id = 1 }, .fragment = .{ .id = 2 } },
+    }, layout);
+    const registered = registry.descriptor(ReflectedWater).?;
+    try testing.expectEqual(@as(u32, 32), registered.uniform_layout.?.total_size);
+    try testing.expectEqual(@as(usize, 3), registered.bindings.len);
+}
+
+test "reflected materials reject unsupported fields and unknown texture fields" {
+    const Unsupported = struct { enabled: bool };
+    try testing.expectError(error.UnsupportedReflectedFieldType, generateReflected(testing.allocator, Unsupported, .{
+        .name = "unsupported",
+    }, layout_options));
+
+    const Simple = struct { color: [4]f32 };
+    const textures = [_]TextureSlotDesc{.{ .name = "missing" }};
+    try testing.expectError(error.UnknownTextureField, generateReflected(testing.allocator, Simple, .{
+        .name = "simple",
+        .textures = &textures,
+    }, layout_options));
 }
 
 test "equal descriptions share a fingerprint regardless of declaration order" {
