@@ -2,7 +2,8 @@
 //!
 //! One game-shaped acceptance scenario over the 0.4 APIs, written as a consumer would write it: only public
 //! modules are imported, and every expected value is asserted. The file is a test root, so `zig build test`
-//! runs it with the core suite. It is headless only: no window, no GPU and no Edge variant.
+//! runs it with the core suite. It is headless and does not initialize a window or GPU; `edge.zig` has the
+//! separate package-free desktop-profile consumer smoke test.
 //!
 //! Sections:
 //! 1. Components and relations: `Health` and `Inventory` hold nested values, and `OwnedBy` is a custom

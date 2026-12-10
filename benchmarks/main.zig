@@ -64,7 +64,7 @@ const PluginBenchTimes = struct {
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
-    const options = try workload.parseOptions(init.minimal.args);
+    const options = try workload.parseOptions(init.minimal.args, allocator);
 
     std.debug.print("=== Zengy Benchmark Suite ===\n", .{});
 

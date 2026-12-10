@@ -350,6 +350,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "animation", .mod = animation_mod },
         .{ .name = "prism", .mod = prism_mod },
     }, null);
+    // The Edge template is a desktop-profile managed game. Keep its package-free SDK-facade smoke test separate
+    // from the headless suite so contributors can run it explicitly without initializing native GPU/window code.
+    if (mods.desktop_profile) {
+        const edge_village_step = b.step("test-architecture-village-edge", "Compile and run the package-free Edge village smoke test");
+        addModuleTest(b, edge_village_step, "tests/projects/architecture-village/edge.zig", target, optimize, false, &.{
+            .{ .name = "zengy", .mod = zengy_mod },
+        }, null);
+    }
 
     addModuleTest(b, abi_tests_step, "src/core/tests/abi_tests.zig", target, optimize, true, &.{
         .{ .name = "engine", .mod = engine_mod },
