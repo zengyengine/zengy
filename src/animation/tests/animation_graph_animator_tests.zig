@@ -898,6 +898,69 @@ test "graph root motion composes once with controller motion and clears visual r
     try testing.expectEqual(@as(f64, 2 * dt), h.service().graphTime(handle).?);
 }
 
+test "graph skeleton layer nodes consume runtime masks and default to full body" {
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    var mask = animation.AnimationMask{};
+    mask.add(spineId());
+    h.animator().layers[0].mask = mask;
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    const spine_pose = BonePose{ .translation = .{ 10, 0, 0 } };
+    const head_pose = BonePose{ .translation = .{ 20, 0, 0 } };
+    try b.addNode("base", builtins.ANIMATOR_SKELETON_ID, &.{});
+    try b.addNode("spine_value", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = spine_pose } }});
+    try b.addNode("spine_layer", builtins.SKELETON_SET_BONE_ID, &.{.{ .name = "target", .value = .{ .target = spineId() } }});
+    try b.addNode("head_value", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = head_pose } }});
+    try b.addNode("layer", builtins.SKELETON_SET_BONE_ID, &.{.{ .name = "target", .value = .{ .target = headId() } }});
+    try b.addNode("masked", builtins.SKELETON_LAYER_OVERRIDE_ID, &.{
+        .{ .name = "default_weight", .value = .{ .scalar = 1 } },
+        .{ .name = "layer_index", .value = .{ .scalar = 0 } },
+    });
+    try b.addNode("masked_add", builtins.SKELETON_LAYER_ADDITIVE_ID, &.{
+        .{ .name = "default_weight", .value = .{ .scalar = 1 } },
+        .{ .name = "layer_index", .value = .{ .scalar = 0 } },
+    });
+    try b.addNode("result", builtins.SKELETON_OUTPUT_ID, &.{});
+    try b.connect("base", "out", "spine_layer", "base");
+    try b.connect("spine_value", "out", "spine_layer", "pose");
+    try b.connect("spine_layer", "out", "layer", "base");
+    try b.connect("head_value", "out", "layer", "pose");
+    try b.connect("base", "out", "masked", "base");
+    try b.connect("layer", "out", "masked", "layer");
+    try b.connect("base", "out", "masked_add", "base");
+    try b.connect("masked", "out", "masked_add", "layer");
+    try b.connect("base", "out", "masked_add", "reference");
+    try b.connect("masked_add", "out", "result", "in");
+    try b.setOutput("result");
+    var graph_asset = b.finish();
+    defer graph_asset.deinit();
+    var instance = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner,
+        try animation.compileGraph(testing.allocator, &registry, &graph_asset, null),
+    );
+    const handle = try h.service().registerGraphInstance(&instance);
+    h.animator().graph_handle = handle;
+
+    try h.tick();
+    const pose = h.service().getAnimatorPose(h.rig).?;
+    try testing.expectApproxEqAbs(@as(f32, 10), pose.getPose(0).translation[0], 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 0), pose.getPose(1).translation[0], 0.0001);
+
+    h.animator().layers[0].mask = null;
+    try h.tick();
+    try testing.expectApproxEqAbs(@as(f32, 10), pose.getPose(0).translation[0], 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 20), pose.getPose(1).translation[0], 0.0001);
+}
+
 test "skeleton size mismatch returns PoseSizeMismatch and leaves the pose buffer and graph time unchanged" {
     var h: Harness = undefined;
     try h.init(testing.allocator);

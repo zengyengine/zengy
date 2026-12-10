@@ -115,6 +115,19 @@ pub const Evaluator = struct {
         delta_s: f32,
         time_s: f64,
     ) EvalError!graph.PinValue {
+        return self.evaluateWithPoseAndMasks(plan, clips, pose_source, @splat(null), delta_s, time_s);
+    }
+
+    /// Like `evaluateWithPose`, and supplies per-layer runtime masks to skeleton layer nodes.
+    pub fn evaluateWithPoseAndMasks(
+        self: *Evaluator,
+        plan: *const compiler.CompiledPlan,
+        clips: []const ?*const graph.AnimationClip,
+        pose_source: ?*const pose_mod.PoseBuffer,
+        runtime_masks: [4]?@import("../player.zig").AnimationMask,
+        delta_s: f32,
+        time_s: f64,
+    ) EvalError!graph.PinValue {
         if (self.slots.len < plan.slot_count) return error.PlanNotPrepared;
         if (clips.len != 0 and clips.len != plan.steps.len) return error.ClipTableMismatch;
         if (plan.output_slot == graph.NO_SLOT) return error.MissingNodeOutput;
@@ -140,6 +153,7 @@ pub const Evaluator = struct {
                 .delta_s = delta_s,
                 .time_s = time_s,
                 .pose_source = pose_source,
+                .runtime_masks = runtime_masks,
                 .skeleton_out = skeleton_out,
                 .node_state = if (step.state_size == 0) &.{} else self.nodeState(step),
             };

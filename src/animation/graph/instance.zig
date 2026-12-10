@@ -11,6 +11,7 @@ const graph = @import("graph.zig");
 const compiler = @import("compiler.zig");
 const evaluator = @import("evaluator.zig");
 const pose_mod = @import("../pose.zig");
+const player_mod = @import("../player.zig");
 
 /// Errors reported by `GraphInstance.evaluate`.
 pub const InstanceError = error{
@@ -53,6 +54,7 @@ pub const GraphInstance = struct {
     clip_payloads: []?*const graph.AnimationClip,
     /// Accumulated graph time in seconds.
     time_s: f64 = 0,
+    runtime_masks: [4]?player_mod.AnimationMask = @splat(null),
     events: [event_capacity]Event = undefined,
     event_head: usize = 0,
     event_len: usize = 0,
@@ -152,6 +154,14 @@ pub const GraphInstance = struct {
         return event;
     }
 
+    /// Sets a runtime Animator layer mask consumed by skeleton layer nodes. Null means full body.
+    /// Does not allocate; intended to be refreshed from the owning Animator before evaluation.
+    pub fn setRuntimeMask(self: *GraphInstance, layer: usize, mask: ?player_mod.AnimationMask) bool {
+        if (layer >= self.runtime_masks.len) return false;
+        self.runtime_masks[layer] = mask;
+        return true;
+    }
+
     /// Refreshes clip payloads from their leases and evaluates the plan once at graph time plus `delta_s`.
     /// Equivalent to `evaluateWithPose` with no Animator pose. Returns the graph result, valid until
     /// the next call. The plan and asset are not mutated. Without skeleton pins no heap allocation happens after
@@ -213,7 +223,14 @@ pub const GraphInstance = struct {
             else
                 null;
         }
-        const value = try self.eval.evaluateWithPose(&self.plan, self.clip_payloads, pose_source, delta_s, next_time_s);
+        const value = try self.eval.evaluateWithPoseAndMasks(
+            &self.plan,
+            self.clip_payloads,
+            pose_source,
+            self.runtime_masks,
+            delta_s,
+            next_time_s,
+        );
         self.time_s = next_time_s;
         return value;
     }

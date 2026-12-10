@@ -1925,6 +1925,9 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
         // exactly once, so the ordinary apply system observes the final pose without a second graph schedule.
         if (anim.graph_handle) |handle| {
             const graph_instance = try svc.graphForAnimator(handle, row.entity);
+            for (anim.layers, 0..) |layer, index| {
+                _ = graph_instance.setRuntimeMask(index, if (index < anim.layer_count) layer.mask else null);
+            }
             try updateAnimatorGraphState(graph_instance, anim, controller);
             if (rt.graph_root_handle != handle) {
                 rt.graph_root_extractor.reset();

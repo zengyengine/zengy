@@ -6,7 +6,8 @@
 //! and the graph output, plus the override, additive, state-selection and skeleton-edit nodes. The Animator state
 //! adapter feeds the existing deterministic controller state machine's selected state to the graph's per-instance
 //! crossfade node; controller transitions remain the source of conditions and priorities. IK solvers are not wrapped
-//! because their public functions take world-space vectors, not poses. Layer masks and retargeting are not part of this slice.
+//! because their public functions take world-space vectors, not poses. Skeleton layer nodes consume runtime Animator
+//! masks; authored mask data and retargeting are not part of this slice.
 
 const std = @import("std");
 const graph = @import("graph.zig");
@@ -100,6 +101,11 @@ pub const LAYER_OVERRIDE_ID = "builtin.layer_override";
 /// against, usually the rest pose; the Animator layer path reads it from the bone's rest pose. A weight of `0` gives
 /// `base` bit for bit.
 pub const LAYER_ADDITIVE_ID = "builtin.layer_additive";
+/// Type ID of a full-skeleton override layer that consumes the selected Animator runtime layer mask. No runtime mask
+/// means full body. The graph stores only `layer_index`; mask contents come from the owning Animator at evaluation.
+pub const SKELETON_LAYER_OVERRIDE_ID = "builtin.skeleton_layer_override";
+/// Type ID of a full-skeleton additive layer that consumes the selected Animator runtime layer mask.
+pub const SKELETON_LAYER_ADDITIVE_ID = "builtin.skeleton_layer_additive";
 /// Type ID of the per-instance state machine node. It selects one of seven pose inputs and crossfades on change.
 pub const STATE_MACHINE_ID = "builtin.state_machine";
 /// Type ID of the Animator state index source, updated by the Animator graph integration each frame.
@@ -182,6 +188,17 @@ const layer_additive_inputs = [_]PinDesc{
     .{ .name = "reference", .pin_type = .pose },
     .{ .name = "weight", .pin_type = .scalar, .required = false },
 };
+const skeleton_layer_override_inputs = [_]PinDesc{
+    .{ .name = "base", .pin_type = .skeleton_pose },
+    .{ .name = "layer", .pin_type = .skeleton_pose },
+    .{ .name = "weight", .pin_type = .scalar, .required = false },
+};
+const skeleton_layer_additive_inputs = [_]PinDesc{
+    .{ .name = "base", .pin_type = .skeleton_pose },
+    .{ .name = "layer", .pin_type = .skeleton_pose },
+    .{ .name = "reference", .pin_type = .skeleton_pose },
+    .{ .name = "weight", .pin_type = .scalar, .required = false },
+};
 const state_machine_inputs = [_]PinDesc{
     .{ .name = "state0", .pin_type = .pose, .required = false },
     .{ .name = "state1", .pin_type = .pose, .required = false },
@@ -208,6 +225,10 @@ const skeleton_set_bone_params = [_]ParamDesc{
 };
 const layer_params = [_]ParamDesc{
     .{ .name = "default_weight", .kind = .scalar, .default = .{ .scalar = 1.0 } },
+};
+const skeleton_layer_params = [_]ParamDesc{
+    .{ .name = "default_weight", .kind = .scalar, .default = .{ .scalar = 1.0 } },
+    .{ .name = "layer_index", .kind = .scalar, .default = .{ .scalar = 0 } },
 };
 
 const constant_scalar_desc: NodeDescriptor = .{
@@ -293,6 +314,22 @@ const layer_additive_desc: NodeDescriptor = .{
     .params = &layer_params,
     .evaluate = evalLayerAdditive,
 };
+const skeleton_layer_override_desc: NodeDescriptor = .{
+    .id = SKELETON_LAYER_OVERRIDE_ID,
+    .inputs = &skeleton_layer_override_inputs,
+    .output = .{ .name = "out", .pin_type = .skeleton_pose },
+    .params = &skeleton_layer_params,
+    .evaluate = evalSkeletonLayerOverride,
+    .validate = validateSkeletonLayer,
+};
+const skeleton_layer_additive_desc: NodeDescriptor = .{
+    .id = SKELETON_LAYER_ADDITIVE_ID,
+    .inputs = &skeleton_layer_additive_inputs,
+    .output = .{ .name = "out", .pin_type = .skeleton_pose },
+    .params = &skeleton_layer_params,
+    .evaluate = evalSkeletonLayerAdditive,
+    .validate = validateSkeletonLayer,
+};
 const state_machine_desc: NodeDescriptor = .{
     .id = STATE_MACHINE_ID,
     .inputs = &state_machine_inputs,
@@ -334,6 +371,8 @@ pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.Reg
     _ = try registry.register(blend_space_2d_desc);
     _ = try registry.register(layer_override_desc);
     _ = try registry.register(layer_additive_desc);
+    _ = try registry.register(skeleton_layer_override_desc);
+    _ = try registry.register(skeleton_layer_additive_desc);
     _ = try registry.register(state_machine_desc);
     _ = try registry.register(animator_state_desc);
     _ = try registry.register(skeleton_set_bone_desc);
@@ -522,6 +561,80 @@ fn evalLayerAdditive(ctx: *const NodeContext) NodeError!?PinValue {
     const reference = try requiredPose(ctx, 2);
     const weight = try layerWeight(ctx, 3);
     return PinValue{ .pose = layers.composeBone(.additive, base, layer_pose, reference, weight) };
+}
+
+fn validateSkeletonLayer(params: []const graph.ParamValue) node_registry.ValidateError!void {
+    if (params.len != 2) return error.InvalidParamValue;
+    const weight = switch (params[0]) {
+        .scalar => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    const layer_index = switch (params[1]) {
+        .scalar => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    if (!std.math.isFinite(weight)) return error.InvalidParamValue;
+    if (!std.math.isFinite(layer_index) or layer_index < 0 or layer_index >= 4 or @trunc(layer_index) != layer_index) {
+        return error.InvalidParamValue;
+    }
+}
+
+fn requiredSkeleton(ctx: *const NodeContext, index: usize) NodeError![]const BonePose {
+    return switch (ctx.inputs[index] orelse return error.MissingInput) {
+        .skeleton_pose => |poses| poses,
+        else => error.ValueTypeMismatch,
+    };
+}
+
+fn skeletonLayerConfig(ctx: *const NodeContext, weight_pin: usize) NodeError!struct { weight: f32, layer_index: usize } {
+    const weight = if (ctx.inputs[weight_pin]) |value| try requiredScalar(value) else try scalarParam(ctx, 0);
+    const raw_layer = try scalarParam(ctx, 1);
+    if (!std.math.isFinite(raw_layer) or raw_layer < 0 or raw_layer >= 4 or @trunc(raw_layer) != raw_layer) {
+        return error.InvalidParamValue;
+    }
+    return .{ .weight = weight, .layer_index = @intFromFloat(raw_layer) };
+}
+
+fn skeletonLayerAllows(ctx: *const NodeContext, layer_index: usize, bone_index: usize) bool {
+    const source = ctx.pose_source orelse return false;
+    if (bone_index >= source.target_ids.len) return false;
+    const mask = ctx.runtime_masks[layer_index] orelse return true;
+    return mask.allows(source.target_ids[bone_index]);
+}
+
+fn evalSkeletonLayerOverride(ctx: *const NodeContext) NodeError!?PinValue {
+    const base = try requiredSkeleton(ctx, 0);
+    const layer_pose = try requiredSkeleton(ctx, 1);
+    const config = try skeletonLayerConfig(ctx, 2);
+    const source = ctx.pose_source orelse return error.MissingPoseSource;
+    const output = ctx.skeleton_out orelse return error.ValueTypeMismatch;
+    if (base.len != source.bone_count or layer_pose.len != base.len or output.len != base.len) return error.ValueTypeMismatch;
+    for (base, layer_pose, 0..) |base_bone, layer_bone, index| {
+        output[index] = if (skeletonLayerAllows(ctx, config.layer_index, index))
+            layers.composeBone(.override, base_bone, layer_bone, base_bone, config.weight)
+        else
+            base_bone;
+    }
+    return PinValue{ .skeleton_pose = output };
+}
+
+fn evalSkeletonLayerAdditive(ctx: *const NodeContext) NodeError!?PinValue {
+    const base = try requiredSkeleton(ctx, 0);
+    const layer_pose = try requiredSkeleton(ctx, 1);
+    const reference = try requiredSkeleton(ctx, 2);
+    const config = try skeletonLayerConfig(ctx, 3);
+    const source = ctx.pose_source orelse return error.MissingPoseSource;
+    const output = ctx.skeleton_out orelse return error.ValueTypeMismatch;
+    if (base.len != source.bone_count or layer_pose.len != base.len or reference.len != base.len or output.len != base.len) {
+        return error.ValueTypeMismatch;
+    }
+    for (base, layer_pose, reference, 0..) |base_bone, layer_bone, reference_bone, index| {
+        output[index] = if (skeletonLayerAllows(ctx, config.layer_index, index))
+            layers.composeBone(.additive, base_bone, layer_bone, reference_bone, config.weight)
+        else
+            base_bone;
+    }
+    return PinValue{ .skeleton_pose = output };
 }
 
 fn evalBlendSpace1D(ctx: *const NodeContext) NodeError!?PinValue {

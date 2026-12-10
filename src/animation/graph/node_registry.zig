@@ -6,6 +6,7 @@
 const std = @import("std");
 const graph = @import("graph.zig");
 const pose_mod = @import("../pose.zig");
+const player_mod = @import("../player.zig");
 
 /// Errors a node evaluate callback may return.
 pub const NodeError = error{
@@ -43,6 +44,8 @@ pub const NodeContext = struct {
     /// Animator pose borrowed for this evaluation, or `null` when none was supplied. Owned by the
     /// caller (the animation service); a node must read it and must not keep the pointer.
     pose_source: ?*const pose_mod.PoseBuffer = null,
+    /// Target-specific Animator masks for the four runtime animation layers.
+    runtime_masks: [4]?player_mod.AnimationMask = @splat(null),
     /// Exclusive output storage, present only when the node's output pin is `skeleton_pose`: one entry
     /// per bone of `pose_source`. Owned by the evaluator. A skeleton node writes every entry and returns
     /// `.{ .skeleton_pose = skeleton_out }`; it must not keep the slice after the call.
