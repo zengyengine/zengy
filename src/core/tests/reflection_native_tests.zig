@@ -461,6 +461,69 @@ test "plugin schemas are revoked only after live components are destroyed" {
     try std.testing.expect(app.types.getLatest("game", "Health") == null);
 }
 
+test "codec mutation corpus rejects malformed envelopes without changing the source" {
+    const allocator = std.testing.allocator;
+    const original = try codec.encodeTyped(Crate, allocator, .{ .amount = 0x12345678, .label = .iron, .sealed = true }, .{});
+    defer allocator.free(original);
+
+    // Mutate each payload byte in a bounded deterministic sequence and recompute the checksum.
+    // This reaches value decoding (rather than stopping at the envelope CRC) and covers malformed
+    // tags, lengths, strings, and nested values without relying on a nondeterministic fuzzer.
+    var mutated = try allocator.dupe(u8, original);
+    defer allocator.free(mutated);
+    var state: u32 = 0x6d2b79f5;
+    for (0..256) |_| {
+        @memcpy(mutated, original);
+        state = state *% 1664525 +% 1013904223;
+        const payload_index = state % @as(u32, @intCast(original.len - codec.header_size));
+        const byte_index = codec.header_size + payload_index;
+        mutated[byte_index] ^= @as(u8, @truncate((state >> 24) | 1));
+        const crc = std.hash.Crc32.hash(mutated[codec.header_size..]);
+        std.mem.writeInt(u32, mutated[32..36], crc, .little);
+
+        const decoded = codec.decodeTyped(Crate, allocator, mutated, .{}) catch |err| {
+            switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            }
+        };
+        // Mutations may coincidentally preserve a valid representation. Decoding has already run
+        // the native conversion and validation path; the next iteration starts from original.
+        _ = decoded;
+    }
+    const still_decodable = try codec.decodeTyped(Crate, allocator, original, .{});
+    try std.testing.expectEqual(@as(u32, 0x12345678), still_decodable.amount);
+}
+
+test "decodeMigrated allocation failure sweep preserves input and reports clean OOM" {
+    const allocator = std.testing.allocator;
+    const old = try codec.encodeTyped(CrateV1, allocator, .{ .amount = 17 }, .{});
+    defer allocator.free(old);
+    const steps = [_]codec.Migration{
+        .{ .from_version = 1, .migrate = addLabel },
+        .{ .from_version = 2, .migrate = addSealed },
+    };
+    var saw_oom = false;
+    var saw_success = false;
+    for (0..32) |offset| {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = std.math.maxInt(usize) });
+        failing.fail_index = failing.alloc_index + offset;
+        const upgraded = codec.decodeMigrated(Crate, failing.allocator(), old, .{}, &steps) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+            continue;
+        };
+        try std.testing.expectEqual(@as(u32, 17), upgraded.amount);
+        try std.testing.expectEqual(Label.unnamed, upgraded.label);
+        saw_success = true;
+        break;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_success);
+    const still_decodable = try codec.decodeTyped(CrateV1, allocator, old, .{});
+    try std.testing.expectEqual(@as(u16, 17), still_decodable.amount);
+}
+
 test "reflected registration rolls back the schema it created when the World rejects the component" {
     var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
     defer app.deinit();

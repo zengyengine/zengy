@@ -499,6 +499,61 @@ test "MemoryAssetSource, FilesystemAssetSource path traversal rejection, and sou
     try testing.expect(svc.resolveSource("memory") == null);
 }
 
+test "relative asset path normalization survives a deterministic hostile-input corpus" {
+    const allocator = testing.allocator;
+    const alphabet = "abcXYZ09._-/\\:\x00";
+    var state: u32 = 0x9e3779b9;
+    var input: [96]u8 = undefined;
+    for (0..512) |_| {
+        state = state *% 1664525 +% 1013904223;
+        const len: usize = @intCast(state % input.len + 1);
+        for (input[0..len]) |*byte| {
+            state = state *% 1664525 +% 1013904223;
+            byte.* = alphabet[state % alphabet.len];
+        }
+
+        const normalized = assets.FilesystemAssetSource.normalizeRelativePath(allocator, input[0..len]) catch |err| {
+            switch (err) {
+                error.OutOfMemory => return err,
+                error.InvalidAssetPath, error.PathTraversalRejected => continue,
+            }
+        };
+        defer allocator.free(normalized);
+        try testing.expect(normalized.len > 0);
+        try testing.expect(normalized[0] != '/' and normalized[0] != '\\');
+        try testing.expect(std.mem.indexOfScalar(u8, normalized, 0) == null);
+        try testing.expect(std.mem.indexOfScalar(u8, normalized, '\\') == null);
+        var segments = std.mem.splitScalar(u8, normalized, '/');
+        while (segments.next()) |segment| try testing.expect(!std.mem.eql(u8, segment, ".."));
+
+        const normalized_again = try assets.FilesystemAssetSource.normalizeRelativePath(allocator, normalized);
+        defer allocator.free(normalized_again);
+        try testing.expectEqualStrings(normalized, normalized_again);
+    }
+}
+
+test "relative asset path normalization reports allocation failures without partial output" {
+    const allocator = testing.allocator;
+    const path = "models/characters/hero/mesh.bin";
+    var saw_oom = false;
+    var saw_success = false;
+    for (0..48) |offset| {
+        var failing = testing.FailingAllocator.init(allocator, .{ .fail_index = std.math.maxInt(usize) });
+        failing.fail_index = failing.alloc_index + offset;
+        const normalized = assets.FilesystemAssetSource.normalizeRelativePath(failing.allocator(), path) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+            continue;
+        };
+        try testing.expectEqualStrings(path, normalized);
+        failing.allocator().free(normalized);
+        saw_success = true;
+        break;
+    }
+    try testing.expect(saw_oom);
+    try testing.expect(saw_success);
+}
+
 test "AssetLoaderVTable, sub-assets, relative dependencies, ImportSettings, diagnostics, and rollback" {
     const MaterialData = struct {
         scale: u32,
