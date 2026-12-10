@@ -1,0 +1,7 @@
+{
+  "entities": [
+    { "id": "guard", "components": { "game.Stats": { "hp": 150 } } },
+    { "id": "sword", "parent": "guard", "components": { "game.Pose": { "pos": [0, 1.5, 0] } } },
+    { "id": "shield", "parent": "guard", "components": { "game.Stats": { "hp": 0, "armor": 0 } } }
+  ]
+}

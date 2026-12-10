@@ -10,6 +10,21 @@
 //! is linked through the World's single hierarchy owner, the `ChildOf` relation of `scene.graph`
 //! (`graph.reparent`), so an instance is detached, cleaned up and cloned under the same rules as any
 //! scene subtree. A caller may replace that link with `InstantiateOptions.link`.
+//!
+//! Scene representations. Three forms describe a scene, and none replaces another:
+//! - `Prefab` (this module) is a reusable template. It names what to spawn: local entity IDs, encoded component
+//!   blobs, nested prefabs and asset dependencies. It holds no runtime handles, and instantiation takes it by const pointer.
+//! - `authoring.SceneDocument` (`scene/authoring.zig`) is the editor's placement list. Each placement has a durable
+//!   stable ID, names a glTF node, asset or prefab URI, and stores a local transform. It carries no component data.
+//! - A world snapshot (`TypeRegistry.serializeWorld`) records the live state of entities and components, keyed by
+//!   persistent GUIDs. It stores state, so it does not duplicate the template it was spawned from.
+//!
+//! Nested prefabs. `Prefab.addNested` adds an anchor entity that instantiates another prefab, found by name through
+//! `InstantiateOptions.resolver`, beneath it. The nested prefab's asset dependencies must resolve through
+//! `asset_resolver`, and its overrides address its own local IDs; each must hit a component that entity carries. The
+//! nesting path is checked by identity, so a prefab that nests itself, directly or through others, fails with
+//! `error.NestedPrefabCycle`. Nesting deeper than `max_nesting_depth` fails with `error.NestingTooDeep`. The same prefab
+//! under two anchors is not a cycle. The JSON format cannot express nesting yet.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -398,7 +413,9 @@ pub const Prefab = struct {
     }
 
     /// Adds an anchor entity that instantiates the prefab `prefab_name` (resolved at instantiate time
-    /// through a `Resolver`) as its children. `overrides` address entities of the nested prefab.
+    /// through a `Resolver`) as its children. `overrides` address local IDs of the nested prefab and must each
+    /// match a component of that entity. Instantiation rejects a missing name, a cycle, or a dependency the
+    /// `asset_resolver` cannot resolve. Nested prefabs are not part of the JSON format.
     pub fn addNested(self: *Prefab, local_id: []const u8, parent: ?[]const u8, prefab_name: []const u8, overrides: []const Override) !void {
         try self.addEntity(local_id, parent);
         const a = self.arena.allocator();
@@ -568,6 +585,8 @@ pub const Prepared = struct {
     }
 };
 
+/// Expands `prefab` into `list`. `path[0..depth + 1]` holds the prefabs from the root down to `prefab`, so the
+/// nesting check compares prefab identities: a repeat on the path is a cycle, whatever name it was reached by.
 fn prepareInto(
     a: std.mem.Allocator,
     types: *const engine.TypeRegistry,
@@ -577,7 +596,7 @@ fn prepareInto(
     asset_resolver: ?AssetDependencyResolver,
     list: *std.ArrayList(PreparedEntity),
     base_parent: ?u32,
-    stack: *[max_nesting_depth][]const u8,
+    path: *[max_nesting_depth]*const Prefab,
     depth: usize,
 ) !void {
     try prefab.validateAssetDependencies();
@@ -588,6 +607,9 @@ fn prepareInto(
     for (overrides) |ov| {
         if (prefab.indexOf(ov.local_id) == null) return error.UnknownOverrideTarget;
     }
+    // An override that matches no component of its target would be a silent no-op. It is an error instead.
+    const applied = try a.alloc(bool, overrides.len);
+    @memset(applied, false);
     const base = list.items.len;
     try list.resize(a, base + prefab.entities.items.len);
 
@@ -595,9 +617,10 @@ fn prepareInto(
         const comps = try a.alloc(PreparedComponent, ent.components.items.len);
         for (ent.components.items, 0..) |blob, ci| {
             const dec = try types.decodeComponent(a, blob);
-            for (overrides) |ov| {
+            for (overrides, 0..) |ov, oi| {
                 if (!std.mem.eql(u8, ov.local_id, ent.local_id) or ov.stable_id != dec.schema.stable_id) continue;
                 try engine.TypeRegistry.setField(dec.schema, dec.bytes, ov.field, ov.value);
+                applied[oi] = true;
             }
             comps[ci] = .{
                 .name = try std.fmt.allocPrint(a, "{s}.{s}", .{ dec.schema.namespace, dec.schema.name }),
@@ -608,24 +631,27 @@ fn prepareInto(
         const parent: ?u32 = if (ent.parent) |p| @intCast(base + prefab.indexOf(p).?) else base_parent;
         list.items[base + ei] = .{ .parent = parent, .components = comps };
     }
+    for (applied) |hit| if (!hit) return error.UnknownOverrideComponent;
 
     for (prefab.entities.items, 0..) |ent, ei| {
         const n = ent.nested orelse continue;
         const res = resolver orelse return error.UnknownPrefab;
         if (depth + 1 >= max_nesting_depth) return error.NestingTooDeep;
-        for (stack[0..depth]) |name| {
-            if (std.mem.eql(u8, name, n.prefab_name)) return error.NestedPrefabCycle;
-        }
         const sub = res.lookup(res.ctx, n.prefab_name) orelse return error.UnknownPrefab;
-        stack[depth] = n.prefab_name;
-        try prepareInto(a, types, sub, n.overrides, resolver, asset_resolver, list, @intCast(base + ei), stack, depth + 1);
+        for (path[0 .. depth + 1]) |ancestor| {
+            if (ancestor == sub) return error.NestedPrefabCycle;
+        }
+        path[depth + 1] = sub;
+        try prepareInto(a, types, sub, n.overrides, resolver, asset_resolver, list, @intCast(base + ei), path, depth + 1);
     }
 }
 
 /// Builds the instance plan for `prefab` (decode, migrate, override, expand nested prefabs).
 /// Does not touch any `World`. Declared asset dependencies require `asset_resolver` and must all
-/// resolve before a plan is returned. Errors include `UnknownOverrideTarget`, `UnknownSchema`,
-/// `MissingMigration`, `FieldNotFound`, `UnknownPrefab`, `MissingAssetDependency`,
+/// resolve before a plan is returned, including those of nested prefabs. Errors include
+/// `UnknownOverrideTarget` (an override names no entity of its prefab), `UnknownOverrideComponent`
+/// (the entity carries no component of the override's type), `UnknownSchema`, `MissingMigration`,
+/// `FieldNotFound`, `UnknownPrefab`, `MissingAssetResolver`, `MissingAssetDependency`,
 /// `NestedPrefabCycle`, `NestingTooDeep`, and `OutOfMemory`.
 pub fn prepare(
     allocator: std.mem.Allocator,
@@ -637,9 +663,9 @@ pub fn prepare(
     errdefer arena.deinit();
     const a = arena.allocator();
     var list: std.ArrayList(PreparedEntity) = .empty;
-    var stack: [max_nesting_depth][]const u8 = undefined;
-    stack[0] = "";
-    try prepareInto(a, types, prefab, opts.overrides, opts.resolver, opts.asset_resolver, &list, null, &stack, 0);
+    var path: [max_nesting_depth]*const Prefab = undefined;
+    path[0] = prefab;
+    try prepareInto(a, types, prefab, opts.overrides, opts.resolver, opts.asset_resolver, &list, null, &path, 0);
     return .{ .arena = arena, .entities = list.items, .top_level = prefab.entities.items.len };
 }
 
