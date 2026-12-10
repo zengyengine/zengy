@@ -77,6 +77,59 @@ pub fn writeParsed(allocator: std.mem.Allocator, def: *const Definition) WriteEr
     return allocator.dupe(u8, source.text);
 }
 
+/// One authored ZSN document in a source bundle. `uri` is its stable asset identity; `text` is kept
+/// verbatim so comments and formatting survive. Each document remains a separate output entry.
+pub const SourceBundleDocument = struct {
+    uri: []const u8,
+    text: []const u8,
+};
+
+/// A separately preserved set of source documents. `root_uri` identifies the entry document;
+/// references and aliases in each document's authored `include` statements preserve the graph edges.
+pub const SourceBundle = struct {
+    root_uri: []const u8,
+    documents: []const SourceBundleDocument,
+};
+
+/// Allocates an owned copy of a source bundle, retaining each document independently and in input order.
+/// This is the lossless output path for tooling that has the authored bytes for the root and resolved includes;
+/// unlike `writeExpanded`, it does not merge or canonicalize document text. The caller frees the returned
+/// bundle with `deinit`. Errors: `InvalidSourceBundle`, `OutOfMemory`.
+pub fn writeSourceBundle(allocator: std.mem.Allocator, source: SourceBundle) error{ InvalidSourceBundle, OutOfMemory }!OwnedSourceBundle {
+    if (source.root_uri.len == 0 or source.documents.len == 0) return error.InvalidSourceBundle;
+    var has_root = false;
+    for (source.documents) |document| {
+        if (std.mem.eql(u8, source.root_uri, document.uri)) has_root = true;
+    }
+    if (!has_root) return error.InvalidSourceBundle;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const owned = arena.allocator();
+    const root_uri = try owned.dupe(u8, source.root_uri);
+    const documents = try owned.alloc(SourceBundleDocument, source.documents.len);
+    for (source.documents, 0..) |document, index| {
+        if (document.uri.len == 0 or document.text.len == 0) return error.InvalidSourceBundle;
+        for (source.documents[0..index]) |prior| {
+            if (std.mem.eql(u8, prior.uri, document.uri)) return error.InvalidSourceBundle;
+        }
+        documents[index] = .{ .uri = try owned.dupe(u8, document.uri), .text = try owned.dupe(u8, document.text) };
+    }
+    return .{ .arena = arena, .root_uri = root_uri, .documents = documents };
+}
+
+/// Owned result of `writeSourceBundle`.
+pub const OwnedSourceBundle = struct {
+    arena: std.heap.ArenaAllocator,
+    root_uri: []const u8,
+    documents: []const SourceBundleDocument,
+
+    /// Frees all copied identities and source bytes.
+    pub fn deinit(self: *OwnedSourceBundle) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
 /// Resolves a ZSN source document and writes its resulting composition as one canonical, flattened ZSN v1 document.
 /// Included documents, parameters and patches are applied during parsing; the result can therefore be loaded without
 /// an include resolver. This deliberately drops authored source structure in the output. Use `writeParsed` when that

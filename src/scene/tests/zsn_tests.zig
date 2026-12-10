@@ -1684,6 +1684,28 @@ test "parsed ZSN provenance preserves include calls and imported-node patches wi
     try testing.expectError(error.MissingSourceDocument, zsn_writer.writeParsed(testing.allocator, &flat));
 }
 
+test "source bundle retains included documents independently with include provenance" {
+    const original = zsn_writer.SourceBundle{
+        .root_uri = "project://scenes/root.zsn",
+        .documents = &.{
+            .{ .uri = "project://scenes/root.zsn", .text = "zsn 2; scene Root { include \"project://scenes/leaf.zsn#Leaf\" as leaf; }" },
+            .{ .uri = "project://scenes/leaf.zsn", .text = "zsn 2; scene Leaf { entity node {} }" },
+        },
+    };
+    var copied = try zsn_writer.writeSourceBundle(testing.allocator, original);
+    defer copied.deinit();
+    try testing.expectEqualStrings(original.root_uri, copied.root_uri);
+    try testing.expectEqual(@as(usize, 2), copied.documents.len);
+    for (original.documents, copied.documents) |expected, actual| {
+        try testing.expectEqualStrings(expected.uri, actual.uri);
+        try testing.expectEqualStrings(expected.text, actual.text);
+    }
+    try testing.expectError(error.InvalidSourceBundle, zsn_writer.writeSourceBundle(testing.allocator, .{
+        .root_uri = original.root_uri,
+        .documents = &.{ original.documents[0], original.documents[0] },
+    }));
+}
+
 test "patch errors name the node, component or field with a span" {
     var documents: TestDocuments = .{ .entries = &document_entries };
     const head =
