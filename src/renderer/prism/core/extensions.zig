@@ -72,6 +72,14 @@ pub const ExtensionUnloadReport = struct {
     passes: render_graph.UnloadReport = .{},
 };
 
+/// Counts returned by `ExtensionRegistry.teardownOwner`.
+pub const ExtensionTeardownReport = struct {
+    /// Render hooks removed for the owner.
+    hooks: usize = 0,
+    /// Removals and orphans of the attached pass graph. Empty when no graph is attached.
+    passes: render_graph.TeardownReport = .{},
+};
+
 /// Registry managing versioned third-party render hooks with deterministic ordering and owner revocation. It is also
 /// the owner of extension passes: `registerPass` and `unloadOwner` route to the pass graph attached with `attachPasses`,
 /// so one registry revokes everything an owner contributed.
@@ -113,6 +121,23 @@ pub const ExtensionRegistry = struct {
         var report = ExtensionUnloadReport{};
         if (self.passes) |graph| report.passes = try graph.unloadOwner(owner_id);
         report.hooks = self.unregisterByOwner(owner_id);
+        return report;
+    }
+
+    /// Tears down everything `owner_id` contributed: its render hooks, and its passes and extractors in the attached graph.
+    /// It never refuses. A pass or extractor that another node still needs is kept as an orphan and reported in the
+    /// result; see `RenderGraph.teardownOwner`. Hooks are removed first. If the graph teardown fails, the owner's graph
+    /// nodes are marked orphaned, so that no callback of the owner runs again, and the error is returned. Errors:
+    /// `InvalidOwner` for owner 0, `OutOfMemory`. Calling it again for the same owner changes nothing.
+    pub fn teardownOwner(self: *ExtensionRegistry, owner_id: u64) ExtensionPassError!ExtensionTeardownReport {
+        if (owner_id == 0) return error.InvalidOwner;
+        var report = ExtensionTeardownReport{};
+        report.hooks = self.unregisterByOwner(owner_id);
+        const graph = self.passes orelse return report;
+        report.passes = graph.teardownOwner(owner_id) catch |err| {
+            graph.orphanOwner(owner_id);
+            return err;
+        };
         return report;
     }
 

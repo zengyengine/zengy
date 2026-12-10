@@ -418,3 +418,299 @@ test "extension registration needs an attached pass graph and never owns host pa
     try testing.expectError(error.InvalidOwner, ext.unloadOwner(0));
     try testing.expectEqual(@as(usize, 1), ext.count());
 }
+
+/// Pass body that counts its calls. An orphaned pass must never reach it again.
+const RunCounter = struct { runs: usize = 0 };
+
+fn countingExecute(ctx: ?*anyopaque, _: *const ExtractRegistry) anyerror!void {
+    const counter: *RunCounter = @ptrCast(@alignCast(ctx.?));
+    counter.runs += 1;
+}
+
+/// Checks that two graphs compile the same nodes in the same order.
+fn expectSameOrder(want: *const RenderGraph, got: *const RenderGraph) !void {
+    try testing.expectEqual(want.compiled().len, got.compiled().len);
+    for (want.compiled(), got.compiled()) |a, b| try testing.expectEqualStrings(want.stepName(a), got.stepName(b));
+}
+
+/// Plugin owner 7 registers the extractor `weather.wind`, the pass `weather.fog_overlay` (reads the lane, writes
+/// `weather.fog`) and a hook. Owner 8 registers `post.process`, which reads `weather.fog`. Teardown of owner 7 must keep
+/// the overlay and its extractor, because owner 8 still reads what they produce.
+fn registerOrphanScenario(graph: *RenderGraph, ext: *ExtensionRegistry, overlay_runs: *RunCounter) !void {
+    try graph.registerExtractor(WithoutHidden.descriptor("weather.wind", 7));
+    try graph.declareResource(.{ .name = "weather.fog", .owner_id = 7 });
+    var overlay = pass("weather.fog_overlay", 7, &.{"weather.wind"}, &.{"weather.fog"});
+    overlay.ctx = overlay_runs;
+    overlay.execute = countingExecute;
+    try ext.registerPass(overlay);
+    try graph.declareResource(.{ .name = "post.out", .owner_id = 8 });
+    try ext.registerPass(pass("post.process", 8, &.{"weather.fog"}, &.{"post.out"}));
+    try ext.registerHook(.{ .id = "weather.fog.hook", .owner_id = 7, .point = .after_opaque, .execute = noopHook });
+}
+
+test "teardown removes a plugin's chain of passes, its extractor, its resources and its hooks, without refusing" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    try pass_kinds.registerBuiltins(&graph);
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+
+    try graph.registerExtractor(WithoutHidden.descriptor("weather.wind", 7));
+    try graph.declareResource(.{ .name = "weather.fog", .owner_id = 7 });
+    try graph.declareResource(.{ .name = "weather.out", .owner_id = 7 });
+    try ext.registerPass(pass("weather.fog_overlay", 7, &.{"weather.wind"}, &.{"weather.fog"}));
+    try ext.registerPass(pass("weather.tint", 7, &.{"weather.fog"}, &.{"weather.out"}));
+    try ext.registerHook(.{ .id = "weather.tint.hook", .owner_id = 7, .point = .before_tonemap, .execute = noopHook });
+
+    const report = try ext.teardownOwner(7);
+    try testing.expectEqual(@as(usize, 1), report.hooks);
+    try testing.expectEqual(@as(usize, 2), report.passes.passes);
+    try testing.expectEqual(@as(usize, 1), report.passes.extractors);
+    try testing.expectEqual(@as(usize, 3), report.passes.resources);
+    try testing.expectEqual(@as(usize, 0), report.passes.orphaned_passes);
+    try testing.expectEqual(@as(usize, 0), report.passes.orphaned_extractors);
+    try testing.expectEqual(@as(usize, 0), ext.count());
+    try testing.expect(extracts.lane("weather.wind") == null);
+    try testing.expect(graph.resources.find("weather.fog") == null);
+    try testing.expect(graph.resources.find("weather.out") == null);
+    try expectBuiltinOrder(&graph);
+}
+
+test "teardown keeps what another owner still reads as orphans, never runs them again, and reports the case" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+    var runs = RunCounter{};
+    try registerOrphanScenario(&graph, &ext, &runs);
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    const first = try world.spawn();
+    try world.set(first, WindSettings, .{ .direction = 1, .strength = 2 });
+    _ = try extracts.extractFrame(&world);
+
+    const report = try ext.teardownOwner(7);
+    try testing.expectEqual(@as(usize, 1), report.hooks);
+    try testing.expectEqual(@as(usize, 0), report.passes.passes);
+    try testing.expectEqual(@as(usize, 0), report.passes.extractors);
+    try testing.expectEqual(@as(usize, 0), report.passes.resources);
+    try testing.expectEqual(@as(usize, 1), report.passes.orphaned_passes);
+    try testing.expectEqual(@as(usize, 1), report.passes.orphaned_extractors);
+    try testing.expectEqual(@as(usize, 0), ext.count());
+    try testing.expectEqual(@as(usize, 2), graph.passCount());
+    try testing.expect(graph.isOrphanedPass("weather.fog_overlay"));
+    try testing.expect(!graph.isOrphanedPass("post.process"));
+    try testing.expect(extracts.isOrphaned("weather.wind"));
+    try testing.expect(graph.resources.find("weather.fog") != null);
+    try expectCompiledNames(&graph, &.{ "weather.wind", "weather.fog_overlay", "post.process" });
+
+    // The orphaned extractor republishes its last rows and its callback does not run, so the new entity is not extracted.
+    const second = try world.spawn();
+    try world.set(second, WindSettings, .{ .direction = 3, .strength = 4 });
+    _ = try extracts.extractFrame(&world);
+    try testing.expectEqual(@as(usize, 1), extracts.lane("weather.wind").?.count());
+    // The orphaned pass is skipped, and the pass of owner 8 still runs.
+    const frame = try graph.runFrame();
+    try testing.expectEqual(@as(usize, 1), frame.passes_orphaned);
+    try testing.expectEqual(@as(usize, 1), frame.passes_run);
+    try testing.expectEqual(@as(usize, 0), runs.runs);
+}
+
+test "a second teardown changes nothing, and a teardown of the reader sweeps the orphans it kept" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+    var runs = RunCounter{};
+    try registerOrphanScenario(&graph, &ext, &runs);
+
+    _ = try ext.teardownOwner(7);
+    const again = try ext.teardownOwner(7);
+    try testing.expectEqual(@as(usize, 0), again.hooks);
+    try testing.expectEqual(@as(usize, 0), again.passes.passes);
+    try testing.expectEqual(@as(usize, 0), again.passes.extractors);
+    try testing.expectEqual(@as(usize, 0), again.passes.resources);
+    try testing.expectEqual(@as(usize, 0), again.passes.orphaned_passes);
+    try testing.expectEqual(@as(usize, 0), again.passes.orphaned_extractors);
+    try testing.expectEqual(@as(usize, 2), graph.passCount());
+    try expectCompiledNames(&graph, &.{ "weather.wind", "weather.fog_overlay", "post.process" });
+    try testing.expect(graph.isOrphanedPass("weather.fog_overlay"));
+
+    // Nothing reads the orphans once owner 8 is gone, so its teardown removes them as well.
+    const reader = try ext.teardownOwner(8);
+    try testing.expectEqual(@as(usize, 2), reader.passes.passes);
+    try testing.expectEqual(@as(usize, 1), reader.passes.extractors);
+    try testing.expectEqual(@as(usize, 3), reader.passes.resources);
+    try testing.expectEqual(@as(usize, 0), graph.passCount());
+    try testing.expectEqual(@as(usize, 0), graph.resources.count());
+    try testing.expectEqual(@as(usize, 0), graph.compiled().len);
+    try testing.expect(extracts.lane("weather.wind") == null);
+    try testing.expectEqual(@as(usize, 0), runs.runs);
+}
+
+test "unloading the reader removes the orphans it kept, once nothing refers to them" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+    var runs = RunCounter{};
+    try registerOrphanScenario(&graph, &ext, &runs);
+
+    _ = try ext.teardownOwner(7);
+    const swept = try ext.unloadOwner(8);
+    try testing.expectEqual(@as(usize, 2), swept.passes.passes);
+    try testing.expectEqual(@as(usize, 1), swept.passes.extractors);
+    try testing.expectEqual(@as(usize, 3), swept.passes.resources);
+    try testing.expectEqual(@as(usize, 0), graph.passCount());
+    try testing.expectEqual(@as(usize, 0), graph.resources.count());
+    try testing.expect(extracts.lane("weather.wind") == null);
+}
+
+test "the compiled order after a teardown equals the order of the remaining passes" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    try pass_kinds.registerBuiltins(&graph);
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+    var runs = RunCounter{};
+    try registerOrphanScenario(&graph, &ext, &runs);
+    // Owner 7 also has a pass that nothing reads: its teardown removes it, and the rest keeps its order.
+    try ext.registerPass(pass("weather.haze", 7, &.{"hdr_color"}, &.{}));
+
+    const report = try ext.teardownOwner(7);
+    try testing.expectEqual(@as(usize, 1), report.passes.passes);
+    try testing.expectEqual(@as(usize, 1), report.passes.orphaned_passes);
+    try testing.expectEqual(@as(usize, 1), report.passes.orphaned_extractors);
+
+    // The reference graph holds the same remaining nodes, registered in a different order.
+    var reference_extracts = ExtractRegistry.init(testing.allocator);
+    defer reference_extracts.deinit();
+    var reference = RenderGraph.init(testing.allocator, &reference_extracts);
+    defer reference.deinit();
+    try pass_kinds.registerBuiltins(&reference);
+    try reference.registerExtractor(WithoutHidden.descriptor("weather.wind", 0));
+    try reference.declareResource(.{ .name = "weather.fog" });
+    try reference.declareResource(.{ .name = "post.out" });
+    try reference.registerPass(pass("weather.fog_overlay", 0, &.{"weather.wind"}, &.{"weather.fog"}));
+    try reference.registerPass(pass("post.process", 0, &.{"weather.fog"}, &.{"post.out"}));
+    try expectSameOrder(&reference, &graph);
+    try testing.expectEqual(pass_kinds.table.len + 2, graph.passCount());
+}
+
+test "a teardown that runs out of memory leaves the graph unchanged, and the owner's nodes never run again" {
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(failing.allocator(), &extracts);
+    defer graph.deinit();
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+    var runs = RunCounter{};
+    try graph.registerExtractor(WithoutHidden.descriptor("weather.wind", 7));
+    var overlay = pass("weather.fog_overlay", 7, &.{"weather.wind"}, &.{});
+    overlay.ctx = &runs;
+    overlay.execute = countingExecute;
+    try ext.registerPass(overlay);
+    try ext.registerHook(.{ .id = "weather.hook", .owner_id = 7, .point = .after_opaque, .execute = noopHook });
+
+    // The next allocation of the graph fails, so the teardown cannot plan its removal.
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, ext.teardownOwner(7));
+    // The hooks are gone, the graph is intact, and its nodes of the owner are orphaned, so nothing of the owner runs.
+    try testing.expectEqual(@as(usize, 0), ext.count());
+    try testing.expectEqual(@as(usize, 1), graph.passCount());
+    try expectCompiledNames(&graph, &.{ "weather.wind", "weather.fog_overlay" });
+    try testing.expect(graph.isOrphanedPass("weather.fog_overlay"));
+    try testing.expect(extracts.isOrphaned("weather.wind"));
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    _ = try extracts.extractFrame(&world);
+    const frame = try graph.runFrame();
+    try testing.expectEqual(@as(usize, 1), frame.passes_orphaned);
+    try testing.expectEqual(@as(usize, 0), runs.runs);
+
+    // With memory available again, a retry removes the owner's nodes, because nothing reads them.
+    failing.fail_index = std.math.maxInt(usize);
+    const retry = try ext.teardownOwner(7);
+    try testing.expectEqual(@as(usize, 1), retry.passes.passes);
+    try testing.expectEqual(@as(usize, 1), retry.passes.extractors);
+    try testing.expectEqual(@as(usize, 0), graph.passCount());
+    try testing.expectEqual(@as(usize, 0), graph.compiled().len);
+}
+
+test "teardown without an attached graph removes the hooks, and host owners are refused" {
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    try ext.registerHook(.{ .id = "weather.hook", .owner_id = 7, .point = .before_opaque, .execute = noopHook });
+    const report = try ext.teardownOwner(7);
+    try testing.expectEqual(@as(usize, 1), report.hooks);
+    try testing.expectEqual(@as(usize, 0), report.passes.passes);
+    try testing.expectEqual(@as(usize, 0), (try ext.teardownOwner(7)).hooks);
+    try testing.expectError(error.InvalidOwner, ext.teardownOwner(0));
+}
+
+/// Owner id of `RenderHookPlugin`, captured during its build because the App reports it only then.
+var hook_plugin_owner: u64 = 0;
+
+const RenderHookPlugin = struct {
+    pub const id = "tests.render_hook_teardown";
+    pub fn build(app: *engine.App) !void {
+        hook_plugin_owner = try app.requirePluginRegistrationOwner();
+        // `owner_id` is overwritten by `registerPluginHook` with the plugin owner.
+        try prism.registerPluginHook(app, .{
+            .id = "tests.render_hook_teardown.hook",
+            .owner_id = 0,
+            .point = .after_opaque,
+            .execute = noopHook,
+        });
+    }
+};
+
+test "shutdown tears down a plugin's render hook and keeps its pass that another owner reads, with a warning" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(prism.module());
+    try app.addPlugin(RenderHookPlugin);
+    try app.initialize();
+    const svc = app.resources.get(prism.PrismService).?;
+    try testing.expectEqual(@as(usize, 1), svc.extensions.count());
+
+    svc.extensions.attachPasses(&graph);
+    try graph.declareResource(.{ .name = "tests.plugin.out", .owner_id = hook_plugin_owner });
+    try svc.extensions.registerPass(pass("tests.plugin.pass", hook_plugin_owner, &.{}, &.{"tests.plugin.out"}));
+    try graph.declareResource(.{ .name = "tests.reader.out", .owner_id = 9 });
+    try svc.extensions.registerPass(pass("tests.reader", 9, &.{"tests.plugin.out"}, &.{"tests.reader.out"}));
+
+    // Shutdown runs the plugin cleanup first and destroys the service afterwards, so `svc` must not be read past this call.
+    app.shutdown();
+    try testing.expect(graph.isOrphanedPass("tests.plugin.pass"));
+    try testing.expectEqual(@as(usize, 2), graph.passCount());
+
+    var warned = false;
+    var index: usize = 0;
+    while (app.diagnostics.get(index)) |record| : (index += 1) {
+        if (std.mem.eql(u8, record.subsystem, "render.extension") and record.level == .warn) warned = true;
+    }
+    try testing.expect(warned);
+}

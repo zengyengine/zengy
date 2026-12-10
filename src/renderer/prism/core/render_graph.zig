@@ -29,9 +29,12 @@
 //! Lifecycle: `unloadOwner(owner)` removes the owner's passes, extractors and resources. It is refused with
 //! `OwnerInUse` when any other owner depends on them, where dependency means a read or write of their resources, an
 //! `after` / `before` edge, or a graph that would no longer validate. Owner 0 (the host) cannot be unloaded.
+//! `teardownOwner(owner)` is the plugin path and never refuses. It removes what no remaining node needs, deciding the
+//! nodes in reverse compiled order (dependents first). What a remaining node still needs stays as an orphan: it is kept
+//! for that node, it is never executed again, and a later teardown or unload removes it once nothing refers to it.
 //! `deinit` removes from the borrowed registry the extractors this graph registered, so the registry must outlive the
 //! graph. Passes hold no GPU objects here, so there is no retirement step; callers that own GPU state release it after
-//! `unloadOwner` returns.
+//! the removal returns.
 
 const std = @import("std");
 const pass_graph = @import("pass_graph.zig");
@@ -99,11 +102,26 @@ pub const Step = struct {
     pub const Kind = enum(u8) { extract, pass };
 };
 
-/// Counts returned by `unloadOwner`.
+/// Counts returned by `unloadOwner`. A strict unload also sweeps orphans that nothing refers to any more, and their
+/// removals are counted here too.
 pub const UnloadReport = struct {
     passes: usize = 0,
     extractors: usize = 0,
     resources: usize = 0,
+};
+
+/// Counts returned by `teardownOwner`. The removal counts include the orphans that the same call swept.
+pub const TeardownReport = struct {
+    /// Passes removed from the graph.
+    passes: usize = 0,
+    /// Extractors removed from the borrowed registry.
+    extractors: usize = 0,
+    /// Resources removed from the graph.
+    resources: usize = 0,
+    /// Passes of the owner that a remaining node still needs. This call kept them and marked them orphaned.
+    orphaned_passes: usize = 0,
+    /// Extractors of the owner that a remaining pass still reads. This call kept them and marked them orphaned.
+    orphaned_extractors: usize = 0,
 };
 
 /// Result of one `runFrame` call.
@@ -116,6 +134,8 @@ pub const RunReport = struct {
     passes_skipped: usize = 0,
     /// Passes skipped after a failure under `fallback`. The caller supplies the fallback work from the report.
     passes_fallback: usize = 0,
+    /// Orphaned passes, skipped because their owner is gone. Their callbacks are never run again.
+    passes_orphaned: usize = 0,
 };
 
 /// Render resources and passes with owner-scoped lifecycle and deterministic compiled order. The extractors are
@@ -162,7 +182,7 @@ pub const RenderGraph = struct {
     /// Errors: `InvalidPassName`, `DuplicatePass`, plus every validation error listed on this module.
     pub fn registerPass(self: *RenderGraph, desc: PassDescriptor) RenderGraphError!void {
         if (desc.name.len == 0) return error.InvalidPassName;
-        if (self.passIndex(desc.name, null) != null) return error.DuplicatePass;
+        if (self.passIndex(desc.name, .{}) != null) return error.DuplicatePass;
         var record = try PassRecord.init(self.allocator, desc);
         self.passes.append(self.allocator, record) catch |err| {
             record.deinit(self.allocator);
@@ -189,32 +209,52 @@ pub const RenderGraph = struct {
     }
 
     /// Removes every pass, extractor and resource owned by `owner_id`. Refused with `OwnerInUse` (and no change) when
-    /// the remaining graph would not validate without them. Errors: `InvalidOwner` for owner 0, `OwnerInUse`,
-    /// `OutOfMemory`.
+    /// the remaining graph would not validate without them, or when a remaining pass refers to one of their resources.
+    /// Orphans of earlier teardowns that nothing refers to any more are removed as well. Errors: `InvalidOwner` for
+    /// owner 0, `OwnerInUse`, `OutOfMemory` (no change).
     pub fn unloadOwner(self: *RenderGraph, owner_id: u64) RenderGraphError!UnloadReport {
         if (owner_id == 0) return error.InvalidOwner;
-        var trial: std.ArrayList(Step) = .empty;
-        defer trial.deinit(self.allocator);
-        self.compileInto(owner_id, &trial) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.OwnerInUse,
-        };
+        var plan = try self.planRemoval(owner_id, true);
+        defer plan.deinit(self.allocator);
+        var report: TeardownReport = .{};
+        try self.applyPlan(owner_id, &plan, &report);
+        return .{ .passes = report.passes, .extractors = report.extractors, .resources = report.resources };
+    }
 
-        var report = UnloadReport{};
-        var i: usize = 0;
-        while (i < self.passes.items.len) {
-            if (self.passes.items[i].owner_id != owner_id) {
-                i += 1;
-                continue;
-            }
-            var removed = self.passes.orderedRemove(i);
-            removed.deinit(self.allocator);
-            report.passes += 1;
-        }
-        report.extractors = self.extracts.unregisterOwner(owner_id);
-        report.resources = self.resources.removeOwner(owner_id);
-        try self.refreshOrder();
+    /// Removes what the owner's nodes contribute, as far as the rest of the graph allows, and never refuses. Nodes that
+    /// no remaining node needs are removed, deciding in reverse compiled order so that a dependent goes before the node
+    /// it reads. A node that a remaining node still needs (a read, an `after` / `before` edge, or a resource) is kept and
+    /// marked orphaned: `runFrame` and `ExtractRegistry.extractFrame` never run it again. Orphans of earlier teardowns
+    /// are removed by this call as soon as nothing refers to them. A second teardown of the same owner changes nothing.
+    /// Errors: `InvalidOwner` for owner 0, `OutOfMemory`. The plan is validated before anything changes, so an error
+    /// leaves the graph exactly as it was.
+    pub fn teardownOwner(self: *RenderGraph, owner_id: u64) RenderGraphError!TeardownReport {
+        if (owner_id == 0) return error.InvalidOwner;
+        var plan = try self.planRemoval(owner_id, false);
+        defer plan.deinit(self.allocator);
+        var report: TeardownReport = .{};
+        try self.applyPlan(owner_id, &plan, &report);
         return report;
+    }
+
+    /// Marks every pass, extractor and resource of `owner_id` as orphaned and removes nothing. This is the fallback of a
+    /// teardown that failed, so that no callback of the owner runs after the failure. Never fails.
+    pub fn orphanOwner(self: *RenderGraph, owner_id: u64) void {
+        for (self.passes.items) |*pass| {
+            if (pass.owner_id == owner_id) pass.orphaned = true;
+        }
+        for (self.extracts.records.items, 0..) |record, e| {
+            if (record.owner_id == owner_id) self.extracts.markOrphaned(e);
+        }
+        for (self.resources.records.items, 0..) |record, r| {
+            if (record.owner_id == owner_id) self.resources.markOrphaned(r);
+        }
+    }
+
+    /// Returns true when the pass named `name` is orphaned. A missing pass is not orphaned.
+    pub fn isOrphanedPass(self: *const RenderGraph, name: []const u8) bool {
+        const index = self.passIndex(name, .{}) orelse return false;
+        return self.passes.items[index].orphaned;
     }
 
     /// Returns the compiled order of the current state. The slice is valid until the next mutation. Extractor steps
@@ -247,6 +287,11 @@ pub const RenderGraph = struct {
         for (self.order.items) |step| {
             if (step.kind != .pass) continue;
             const pass = &self.passes.items[step.index];
+            // The owner is gone: its callback and context must not be used again.
+            if (pass.orphaned) {
+                report.passes_orphaned += 1;
+                continue;
+            }
             pass.execute(pass.ctx, self.extracts) catch |err| switch (pass.failure) {
                 .abort_frame => return err,
                 .skip_pass => {
@@ -266,14 +311,14 @@ pub const RenderGraph = struct {
     fn refreshOrder(self: *RenderGraph) RenderGraphError!void {
         var next: std.ArrayList(Step) = .empty;
         errdefer next.deinit(self.allocator);
-        try self.compileInto(null, &next);
+        try self.compileInto(.{}, &next);
         self.order.deinit(self.allocator);
         self.order = next;
     }
 
-    /// Validates the graph with the owner `exclude` hidden (null hides nothing) and writes its compiled order to `out`.
-    /// `out` must be empty. It is written only when the graph validates.
-    fn compileInto(self: *const RenderGraph, exclude: ?u64, out: *std.ArrayList(Step)) RenderGraphError!void {
+    /// Validates the graph with the `hidden` nodes removed and writes its compiled order to `out`. `out` must be empty.
+    /// It is written only when the graph validates. Errors: the validation errors of this module and `OutOfMemory`.
+    fn compileInto(self: *const RenderGraph, hidden: Hidden, out: *std.ArrayList(Step)) RenderGraphError!void {
         const alloc = self.allocator;
         const ext_count = self.extracts.count();
         const pass_count = self.passes.items.len;
@@ -282,8 +327,8 @@ pub const RenderGraph = struct {
         // Node ids: extractors 0..ext_count, then passes. Hidden nodes have no edges and are skipped below.
         const visible = try alloc.alloc(bool, n);
         defer alloc.free(visible);
-        for (self.extracts.records.items, 0..) |record, e| visible[e] = !isExcluded(record.owner_id, exclude);
-        for (self.passes.items, 0..) |pass, p| visible[ext_count + p] = !isExcluded(pass.owner_id, exclude);
+        for (0..ext_count) |e| visible[e] = !hidden.hidesExtract(e);
+        for (0..pass_count) |p| visible[ext_count + p] = !hidden.hidesPass(p);
 
         const edge = try alloc.alloc(bool, n * n);
         defer alloc.free(edge);
@@ -301,20 +346,20 @@ pub const RenderGraph = struct {
             if (!visible[ext_count + p]) continue;
             const me = ext_count + p;
             for (pass.after) |name| {
-                const q = self.passIndex(name, exclude) orelse return error.UnknownPass;
+                const q = self.passIndex(name, hidden) orelse return error.UnknownPass;
                 if (q == p) return error.CyclicPassDependency;
                 edge[(ext_count + q) * n + me] = true;
             }
             for (pass.before) |name| {
-                const q = self.passIndex(name, exclude) orelse return error.UnknownPass;
+                const q = self.passIndex(name, hidden) orelse return error.UnknownPass;
                 if (q == p) return error.CyclicPassDependency;
                 edge[me * n + ext_count + q] = true;
             }
             for (pass.inputs) |name| {
-                _ = self.visibleResource(name, exclude) orelse return error.UnknownResource;
+                _ = self.visibleResource(name, hidden) orelse return error.UnknownResource;
             }
             for (pass.outputs) |name| {
-                const resource = self.visibleResource(name, exclude) orelse return error.UnknownResource;
+                const resource = self.visibleResource(name, hidden) orelse return error.UnknownResource;
                 if (resource.kind == .extracted) return error.ProtectedResourceWrite;
                 if (resource.kind == .host and pass.owner_id != 0) return error.ProtectedResourceWrite;
             }
@@ -352,7 +397,7 @@ pub const RenderGraph = struct {
             if (!visible[ext_count + p]) continue;
             const me = ext_count + p;
             for (pass.inputs) |name| {
-                const resource = self.visibleResource(name, exclude) orelse return error.UnknownResource;
+                const resource = self.visibleResource(name, hidden) orelse return error.UnknownResource;
                 var producers: usize = 0;
                 // The extractor of an `extracted` resource is a producer; its edge is already in `edge`.
                 if (resource.kind == .extracted) producers += 1;
@@ -412,22 +457,265 @@ pub const RenderGraph = struct {
         return std.mem.lessThan(u8, a_name, b_name);
     }
 
-    fn passIndex(self: *const RenderGraph, name: []const u8, exclude: ?u64) ?usize {
+    fn passIndex(self: *const RenderGraph, name: []const u8, hidden: Hidden) ?usize {
         for (self.passes.items, 0..) |pass, i| {
-            if (isExcluded(pass.owner_id, exclude)) continue;
+            if (hidden.hidesPass(i)) continue;
             if (std.mem.eql(u8, pass.name, name)) return i;
         }
         return null;
     }
 
-    fn visibleResource(self: *const RenderGraph, name: []const u8, exclude: ?u64) ?*const render_resources.ResourceRecord {
+    /// Returns the record of `name` unless it is an extracted resource whose extractor is hidden. Declared resources stay
+    /// visible: a plan removes them only once no remaining pass refers to them.
+    fn visibleResource(self: *const RenderGraph, name: []const u8, hidden: Hidden) ?*const render_resources.ResourceRecord {
         const resource = self.resources.find(name) orelse return null;
-        if (isExcluded(resource.owner_id, exclude)) return null;
+        if (resource.kind == .extracted) {
+            if (self.extracts.indexOf(name)) |e| {
+                if (hidden.hidesExtract(e)) return null;
+            }
+        }
         return resource;
+    }
+
+    /// Returns true when the graph validates with `hidden` removed. `OutOfMemory` is an error; every validation error
+    /// means that the removal is not possible, and is reported as false.
+    fn validates(self: *const RenderGraph, hidden: Hidden) RenderGraphError!bool {
+        var scratch: std.ArrayList(Step) = .empty;
+        defer scratch.deinit(self.allocator);
+        self.compileInto(hidden, &scratch) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        return true;
+    }
+
+    /// Returns true when a pass that the plan keeps reads or writes the resource `name`.
+    fn referencedByRemaining(self: *const RenderGraph, name: []const u8, plan: *const Plan) bool {
+        for (self.passes.items, 0..) |pass, p| {
+            if (plan.passes[p]) continue;
+            if (containsName(pass.inputs, name) or containsName(pass.outputs, name)) return true;
+        }
+        return false;
+    }
+
+    /// Chooses what one removal takes out, and validates it. A strict plan (unload) must take every node of `owner_id`
+    /// and fails with `OwnerInUse` otherwise. Then it sweeps the orphans that nothing refers to any more. A lenient plan
+    /// (teardown) selects the owner's nodes and every orphan, and keeps what the rest needs. Errors: `OwnerInUse` (strict
+    /// only), `OutOfMemory`. The returned plan is owned by the caller.
+    fn planRemoval(self: *const RenderGraph, owner_id: u64, strict: bool) RenderGraphError!Plan {
+        var plan = try Plan.init(self.allocator, self.passes.items.len, self.extracts.count(), self.resources.records.items.len);
+        errdefer plan.deinit(self.allocator);
+        if (strict) {
+            try self.selectRemovals(.{ .owner = owner_id, .orphans = false }, true, &plan);
+            try self.selectRemovals(.{ .owner = null, .orphans = true }, false, &plan);
+            // A declared resource of the owner that a remaining pass still uses would be left dangling.
+            for (self.resources.records.items) |record| {
+                if (record.kind == .extracted or record.owner_id != owner_id) continue;
+                if (self.referencedByRemaining(record.name, &plan)) return error.OwnerInUse;
+            }
+        } else {
+            try self.selectRemovals(.{ .owner = owner_id, .orphans = true }, false, &plan);
+        }
+        self.planResources(owner_id, &plan);
+        return plan;
+    }
+
+    /// Adds the nodes that `sel` selects to `plan`, such that the graph still validates. The base of `plan` must already
+    /// validate. A strict selection is taken all together or fails with `OwnerInUse`. A lenient selection first tries all
+    /// of its nodes together, which succeeds once nothing else needs them. Otherwise each node is tried alone in reverse
+    /// compiled order, so a dependent is decided before the node it reads; a node whose removal breaks validation is
+    /// kept. Errors: `OwnerInUse` (strict only), `OutOfMemory`.
+    fn selectRemovals(self: *const RenderGraph, sel: Selector, strict: bool, plan: *Plan) RenderGraphError!void {
+        const all_passes = try self.allocator.alloc(bool, plan.passes.len);
+        defer self.allocator.free(all_passes);
+        const all_extracts = try self.allocator.alloc(bool, plan.extracts.len);
+        defer self.allocator.free(all_extracts);
+        for (self.passes.items, 0..) |pass, p| all_passes[p] = plan.passes[p] or sel.selects(pass.owner_id, pass.orphaned);
+        for (self.extracts.records.items, 0..) |record, e| {
+            all_extracts[e] = plan.extracts[e] or sel.selects(record.owner_id, record.orphaned);
+        }
+        const all_removed = try self.validates(.{ .passes = all_passes, .extracts = all_extracts });
+        if (all_removed) {
+            @memcpy(plan.passes, all_passes);
+            @memcpy(plan.extracts, all_extracts);
+            return;
+        }
+        if (strict) return error.OwnerInUse;
+
+        var index = self.order.items.len;
+        while (index > 0) {
+            index -= 1;
+            const step = self.order.items[index];
+            switch (step.kind) {
+                .extract => {
+                    const record = self.extracts.records.items[step.index];
+                    if (plan.extracts[step.index] or !sel.selects(record.owner_id, record.orphaned)) continue;
+                    plan.extracts[step.index] = true;
+                    if (!try self.validates(plan.hidden())) plan.extracts[step.index] = false;
+                },
+                .pass => {
+                    const pass = self.passes.items[step.index];
+                    if (plan.passes[step.index] or !sel.selects(pass.owner_id, pass.orphaned)) continue;
+                    plan.passes[step.index] = true;
+                    if (!try self.validates(plan.hidden())) plan.passes[step.index] = false;
+                },
+            }
+        }
+    }
+
+    /// Decides the resources of `plan`. An extracted resource goes with its extractor. A declared resource goes once no
+    /// remaining pass refers to it, and only when its owner is the one being torn down or it is already orphaned.
+    /// Resources that a teardown keeps for its owner are marked orphaned when the plan is applied.
+    fn planResources(self: *const RenderGraph, owner_id: u64, plan: *Plan) void {
+        for (self.resources.records.items, 0..) |record, r| {
+            if (record.kind == .extracted) {
+                if (self.extracts.indexOf(record.name)) |e| {
+                    plan.resources[r] = plan.extracts[e];
+                    continue;
+                }
+            }
+            const unused = !self.referencedByRemaining(record.name, plan);
+            plan.resources[r] = unused and (record.owner_id == owner_id or record.orphaned);
+        }
+    }
+
+    /// Applies a validated plan. Everything that can fail (the compiled order and its index maps) is prepared before the
+    /// first change, so `OutOfMemory` leaves the graph unchanged. The nodes of `owner_id` that the plan keeps become
+    /// orphaned. Removal runs from the highest index down, so the indices of the plan stay valid while it runs.
+    fn applyPlan(self: *RenderGraph, owner_id: u64, plan: *const Plan, report: *TeardownReport) RenderGraphError!void {
+        const alloc = self.allocator;
+        var next: std.ArrayList(Step) = .empty;
+        errdefer next.deinit(alloc);
+        try self.compileInto(plan.hidden(), &next);
+        const pass_map = try alloc.alloc(usize, plan.passes.len);
+        defer alloc.free(pass_map);
+        const extract_map = try alloc.alloc(usize, plan.extracts.len);
+        defer alloc.free(extract_map);
+        var kept: usize = 0;
+        for (plan.passes, 0..) |removed, p| {
+            pass_map[p] = kept;
+            if (!removed) kept += 1;
+        }
+        kept = 0;
+        for (plan.extracts, 0..) |removed, e| {
+            extract_map[e] = kept;
+            if (!removed) kept += 1;
+        }
+        for (next.items) |*step| {
+            step.index = switch (step.kind) {
+                .pass => pass_map[step.index],
+                .extract => extract_map[step.index],
+            };
+        }
+
+        for (self.passes.items, 0..) |*pass, p| {
+            if (plan.passes[p] or pass.orphaned or pass.owner_id != owner_id) continue;
+            pass.orphaned = true;
+            report.orphaned_passes += 1;
+        }
+        for (self.extracts.records.items, 0..) |record, e| {
+            if (plan.extracts[e] or record.orphaned or record.owner_id != owner_id) continue;
+            self.extracts.markOrphaned(e);
+            report.orphaned_extractors += 1;
+        }
+        for (self.resources.records.items, 0..) |record, r| {
+            if (plan.resources[r] or record.orphaned or record.owner_id != owner_id) continue;
+            self.resources.markOrphaned(r);
+        }
+
+        var r = self.resources.records.items.len;
+        while (r > 0) {
+            r -= 1;
+            if (!plan.resources[r]) continue;
+            self.resources.removeAt(r);
+            report.resources += 1;
+        }
+        var p = self.passes.items.len;
+        while (p > 0) {
+            p -= 1;
+            if (!plan.passes[p]) continue;
+            var gone = self.passes.orderedRemove(p);
+            gone.deinit(alloc);
+            report.passes += 1;
+        }
+        var e = self.extracts.count();
+        while (e > 0) {
+            e -= 1;
+            if (!plan.extracts[e]) continue;
+            self.extracts.removeAt(e);
+            report.extractors += 1;
+        }
+        self.order.deinit(alloc);
+        self.order = next;
     }
 };
 
-/// Owned copy of a registered pass.
+/// Nodes hidden from one validation. A null slice hides nothing; otherwise entry `i` hides node `i`.
+const Hidden = struct {
+    passes: ?[]const bool = null,
+    extracts: ?[]const bool = null,
+
+    fn hidesPass(self: Hidden, index: usize) bool {
+        const hidden = self.passes orelse return false;
+        return hidden[index];
+    }
+
+    fn hidesExtract(self: Hidden, index: usize) bool {
+        const hidden = self.extracts orelse return false;
+        return hidden[index];
+    }
+};
+
+/// Nodes and resources that one removal takes out. Every flag indexes the state the plan was made for, and the plan is
+/// freed with `deinit`.
+const Plan = struct {
+    passes: []bool,
+    extracts: []bool,
+    resources: []bool,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        pass_count: usize,
+        extract_count: usize,
+        resource_count: usize,
+    ) std.mem.Allocator.Error!Plan {
+        const passes = try allocator.alloc(bool, pass_count);
+        errdefer allocator.free(passes);
+        const extracts = try allocator.alloc(bool, extract_count);
+        errdefer allocator.free(extracts);
+        const resources = try allocator.alloc(bool, resource_count);
+        @memset(passes, false);
+        @memset(extracts, false);
+        @memset(resources, false);
+        return .{ .passes = passes, .extracts = extracts, .resources = resources };
+    }
+
+    fn deinit(self: *Plan, allocator: std.mem.Allocator) void {
+        allocator.free(self.passes);
+        allocator.free(self.extracts);
+        allocator.free(self.resources);
+    }
+
+    fn hidden(self: *const Plan) Hidden {
+        return .{ .passes = self.passes, .extracts = self.extracts };
+    }
+};
+
+/// Which nodes a removal considers: the nodes of `owner` (when set), and every orphaned node when `orphans` is set.
+const Selector = struct {
+    owner: ?u64,
+    orphans: bool,
+
+    fn selects(self: Selector, owner_id: u64, orphaned: bool) bool {
+        if (self.owner) |owner| {
+            if (owner_id == owner) return true;
+        }
+        return self.orphans and orphaned;
+    }
+};
+
+/// Owned copy of a registered pass. An orphaned pass belongs to an owner that was torn down while another node still
+/// needs it: it stays for validation and ordering, and its callback is never called.
 const PassRecord = struct {
     name: []u8,
     owner_id: u64,
@@ -439,6 +727,7 @@ const PassRecord = struct {
     before: [][]u8,
     inputs: [][]u8,
     outputs: [][]u8,
+    orphaned: bool = false,
 
     fn init(allocator: std.mem.Allocator, desc: PassDescriptor) std.mem.Allocator.Error!PassRecord {
         const name = try allocator.dupe(u8, desc.name);
@@ -497,9 +786,4 @@ fn containsName(names: []const []u8, name: []const u8) bool {
         if (std.mem.eql(u8, candidate, name)) return true;
     }
     return false;
-}
-
-fn isExcluded(owner_id: u64, exclude: ?u64) bool {
-    const hidden = exclude orelse return false;
-    return owner_id == hidden;
 }

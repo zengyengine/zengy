@@ -181,7 +181,9 @@ pub const ExtractRegistry = struct {
     /// that did not abort. Borrowed from the registry: valid until the registry changes or runs another frame.
     last_failure: ?[]const u8 = null,
 
-    /// One registered extractor with its front (published) and back (being written) lanes.
+    /// One registered extractor with its front (published) and back (being written) lanes. An orphaned record belongs to
+    /// an owner that was torn down while a render pass still reads its lane: its callback is never run again, and every
+    /// frame republishes the rows of its last published frame.
     pub const Record = struct {
         name: []u8,
         owner_id: u64,
@@ -190,6 +192,7 @@ pub const ExtractRegistry = struct {
         run: ExtractFn,
         front: Lane,
         back: Lane,
+        orphaned: bool = false,
     };
 
     /// Result of one `extractFrame` call.
@@ -257,6 +260,25 @@ pub const ExtractRegistry = struct {
         return self.records.items.len;
     }
 
+    /// Returns true when the extractor named `name` is orphaned. A missing extractor is not orphaned.
+    pub fn isOrphaned(self: *const ExtractRegistry, name: []const u8) bool {
+        const index = self.indexOf(name) orelse return false;
+        return self.records.items[index].orphaned;
+    }
+
+    /// Marks the extractor at run-order `index` as orphaned: its callback stops running and its lane keeps the rows of the
+    /// last published frame. Never fails. `index` must be below `count()`.
+    pub fn markOrphaned(self: *ExtractRegistry, index: usize) void {
+        self.records.items[index].orphaned = true;
+    }
+
+    /// Removes the extractor at run-order `index` and frees its lanes. Never fails. `index` must be below `count()`.
+    /// Lane pointers obtained earlier become invalid.
+    pub fn removeAt(self: *ExtractRegistry, index: usize) void {
+        const record = self.records.orderedRemove(index);
+        destroyRecord(self.allocator, record);
+    }
+
     /// Removes the extractor named `name`. Returns false when it does not exist. Never fails.
     pub fn unregisterName(self: *ExtractRegistry, name: []const u8) bool {
         const index = self.indexOf(name) orelse return false;
@@ -280,13 +302,20 @@ pub const ExtractRegistry = struct {
     }
 
     /// Runs every extractor against `world` and publishes the result atomically. Returns the new epoch and the number
-    /// of stale lanes. Errors: the first extractor error under `fail_frame` (nothing is published), `OutOfMemory`
-    /// from a `keep_previous` copy. The world is only read.
+    /// of stale lanes. Orphaned extractors are not run; they republish their last rows and are not counted as stale.
+    /// Errors: the first extractor error under `fail_frame` (nothing is published), `OutOfMemory` from a `keep_previous`
+    /// copy or an orphan copy. The world is only read.
     pub fn extractFrame(self: *ExtractRegistry, world: *const World) anyerror!FrameReport {
         self.last_failure = null;
         var stale: usize = 0;
         for (self.records.items) |*record| {
             record.back.ops.clear(record.back.ptr);
+            // An orphaned callback belongs to an unloaded owner and must not run. Its last rows are republished as they are;
+            // they are not counted as stale, because the teardown already reported the orphan once.
+            if (record.orphaned) {
+                try record.back.ops.copy(self.allocator, record.back.ptr, record.front.ptr);
+                continue;
+            }
             var context = ExtractionContext{ .world = world, .lane = &record.back };
             record.run(record.ctx, &context) catch |err| switch (record.failure) {
                 .fail_frame => {
@@ -304,11 +333,6 @@ pub const ExtractRegistry = struct {
         for (self.records.items) |*record| std.mem.swap(Lane, &record.front, &record.back);
         self.published_epoch += 1;
         return .{ .epoch = self.published_epoch, .stale_lanes = stale };
-    }
-
-    fn removeAt(self: *ExtractRegistry, index: usize) void {
-        const record = self.records.orderedRemove(index);
-        destroyRecord(self.allocator, record);
     }
 
     fn destroyRecord(allocator: std.mem.Allocator, record: Record) void {
