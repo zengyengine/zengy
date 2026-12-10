@@ -462,6 +462,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "assets", .mod = assets_mod },
     }, null);
+    addModuleTest(b, assets_tests_step, "src/assets/tests/asset_hot_reload_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
+    addModuleTest(b, assets_tests_step, "src/assets/tests/asset_request_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
     addModuleTest(b, assets_tests_step, "src/assets/tests/asset_template_format_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "assets", .mod = assets_mod },
