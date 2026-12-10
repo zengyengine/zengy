@@ -7,7 +7,8 @@
 //! 4. `UiTree.layoutTree` + `UiTree.paint` (1,000 nodes)
 //! 5. `Scene` 2D transform propagation (1,000 entities)
 //!
-//! Run with: `zig build run-bench -Doptimize=ReleaseFast`
+//! Run with: `zig build run-bench -Doptimize=ReleaseFast`. Add `-Dbench-quick=true` for smaller sizes in sections 21-25
+//! (the binary takes `--quick`; see `workload.zig`).
 
 const std = @import("std");
 const engine = @import("engine");
@@ -24,6 +25,12 @@ const scene_ir_bench = @import("scene_ir.zig");
 const render_extract_bench = @import("render_extract.zig");
 const asset_refs_bench = @import("asset_refs.zig");
 const animation_graph_bench = @import("animation_graph.zig");
+const ecs_scale_bench = @import("ecs_scale.zig");
+const ecs_churn_bench = @import("ecs_churn.zig");
+const reflection_bench = @import("reflection.zig");
+const prefab_instance_bench = @import("prefab_instance.zig");
+const hot_reload_bench = @import("hot_reload.zig");
+const workload = @import("workload.zig");
 
 const Position = struct { x: f32 = 0, y: f32 = 0 };
 const Velocity = struct { x: f32 = 1, y: f32 = 2 };
@@ -57,6 +64,7 @@ const PluginBenchTimes = struct {
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
+    const options = try workload.parseOptions(init.minimal.args);
 
     std.debug.print("=== Zengy Benchmark Suite ===\n", .{});
 
@@ -369,6 +377,11 @@ pub fn main(init: std.process.Init) !void {
     try render_extract_bench.run(allocator, io);
     try asset_refs_bench.run(allocator, io);
     try animation_graph_bench.run(allocator, io);
+    try ecs_scale_bench.run(allocator, io, options);
+    try ecs_churn_bench.run(allocator, io, options);
+    try reflection_bench.run(allocator, io, options);
+    try prefab_instance_bench.run(allocator, io, options);
+    try hot_reload_bench.run(allocator, io, options);
 }
 
 fn runPluginCompositionBenchmarks(allocator: std.mem.Allocator, io: std.Io) !void {
