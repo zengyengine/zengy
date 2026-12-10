@@ -460,6 +460,45 @@ test "a rejected scene leaves no entity and no lease behind" {
     try testing.expectEqual(@as(usize, 0), village.table.liveCount());
 }
 
+test "asset owner revocation releases live scene leases without affecting another owner" {
+    var village: Village = undefined;
+    try village.init(testing.allocator, 0);
+    defer village.deinit();
+    var instance = try loadScene(&village, testing.allocator, village_zsn);
+    defer instance.deinit();
+
+    const world = &village.app.world;
+    const player = instance.find("player").?;
+    const house = instance.find("house").?;
+    const player_lease = world.getConst(player, Player).?.model;
+    const house_lease = world.getConst(house, House).?.model;
+    const shared = try village.table.acquire(&village.service, 4999, assets.AssetRef(Mesh).init(player_uri));
+    try testing.expectEqual(@as(usize, 3), village.table.liveCount());
+    try testing.expectEqual(@as(u32, 2), village.service.refCount(player_lease.handle.raw));
+
+    // Revoking the village's live leases drops the house asset, but the second owner's player lease keeps
+    // that shared asset loaded. EntityAssetBindings retains stale tokens until the entities are despawned.
+    try testing.expectEqual(@as(usize, 2), try village.table.revokeOwner(&village.service, village_owner, true));
+    try testing.expectEqual(@as(usize, 1), village.table.liveCount());
+    try testing.expectEqual(@as(u32, 1), village.service.refCount(player_lease.handle.raw));
+    try testing.expect(village.service.getBytes(player_lease.handle.raw) != null);
+    try testing.expect(village.service.getBytes(house_lease.handle.raw) == null);
+    try testing.expectEqual(@as(usize, 1), village.scope.leaseCount(player));
+    try testing.expectEqual(@as(usize, 1), village.scope.leaseCount(house));
+
+    // Despawn observers must discard the now-revoked entity tokens without double releasing them.
+    try instance.despawn(world);
+    try testing.expectEqual(@as(usize, 0), world.entity_count);
+    try testing.expectEqual(@as(usize, 0), village.scope.boundEntityCount());
+    try testing.expectEqual(@as(usize, 1), village.table.liveCount());
+    try testing.expect(village.service.getBytes(player_lease.handle.raw) != null);
+
+    try village.table.release(&village.service, shared);
+    try testing.expectEqual(@as(u32, 0), village.service.refCount(player_lease.handle.raw));
+    try testing.expect(try village.service.unload(player_lease.handle.raw));
+    try testing.expect(village.service.getBytes(player_lease.handle.raw) == null);
+}
+
 test "the typed movement system moves only entities that hold a velocity" {
     var village: Village = undefined;
     try village.init(testing.allocator, 0);
