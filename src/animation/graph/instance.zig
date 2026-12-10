@@ -109,7 +109,8 @@ pub const GraphInstance = struct {
 
     /// Advances graph time by `delta_s`, refreshes clip payloads from their leases, and evaluates the plan
     /// once. Equivalent to `evaluateWithPose` with no Animator pose. Returns the graph result, valid until
-    /// the next call. The plan and asset are not mutated, and no heap allocation happens after `init`.
+    /// the next call. The plan and asset are not mutated. Without skeleton pins no heap allocation happens after
+    /// `init`; a skeleton plan allocates only when its skeleton storage grows (see `evaluateWithPose`).
     /// Errors: `InvalidDelta`, `ReleasedAsset` (a leased clip was force-unloaded), and evaluator errors.
     pub fn evaluate(self: *GraphInstance, delta_s: f32) InstanceError!graph.PinValue {
         return self.evaluateWithPose(delta_s, null);
@@ -118,13 +119,20 @@ pub const GraphInstance = struct {
     /// Like `evaluate`, and passes `pose_source` (an Animator pose, see `animation.graph_animator`) to the
     /// nodes of this evaluation. `pose_source` is borrowed for this call only and is never stored, so the
     /// caller keeps ownership and may free or reuse it afterwards. Pass `null` when no node reads a pose.
-    /// Errors: as `evaluate`, plus `MissingPoseSource` and `UnknownPoseTarget` from the evaluator.
+    /// A plan that produces a skeleton pose requires `pose_source`; its bone count sizes the skeleton storage,
+    /// which grows only on the first evaluation or when the bone count increases. Storage is sized before graph
+    /// time advances, so a failed growth leaves the instance unchanged.
+    /// Errors: as `evaluate`, plus `MissingPoseSource`, `UnknownPoseTarget` and `OutOfMemory` from the evaluator.
     pub fn evaluateWithPose(
         self: *GraphInstance,
         delta_s: f32,
         pose_source: ?*const pose_mod.PoseBuffer,
     ) InstanceError!graph.PinValue {
         if (!std.math.isFinite(delta_s) or delta_s < 0) return error.InvalidDelta;
+        if (self.plan.uses_skeleton) {
+            const source = pose_source orelse return error.MissingPoseSource;
+            try self.eval.reserveSkeleton(&self.plan, source.bone_count);
+        }
         self.time_s += delta_s;
         for (self.clip_leases, self.clip_payloads) |lease, *payload| {
             payload.* = if (lease.isBound())

@@ -1,8 +1,10 @@
 //! Runs a `CompiledPlan` over reusable value slots (A08.2).
 //!
-//! `prepare` sizes the slot buffer, and is the only allocation. `evaluate` gathers inputs into a
-//! fixed array owned by the evaluator, calls each node's callback, and writes the result into a
-//! slot. It performs no heap allocation, so repeated frames never grow memory.
+//! `prepare` sizes the slot buffer. `reserveSkeleton` sizes the skeleton-pose storage, and is the only
+//! other allocation: it runs for the first evaluation of a skeleton-producing plan and again only when the
+//! Animator's bone count grows. `evaluate` gathers inputs into a fixed array owned by the evaluator, calls
+//! each node's callback, and writes the result into a slot. In steady state it performs no heap allocation,
+//! so repeated frames never grow memory.
 
 const std = @import("std");
 const graph = @import("graph.zig");
@@ -18,15 +20,23 @@ pub const EvalError = node_registry.NodeError || error{
     ClipTableMismatch,
     /// A node with an output returned no value, or the plan has no output slot.
     MissingNodeOutput,
+    /// The plan produces a skeleton pose, so the evaluation needs an Animator pose to size it, and none was given.
+    /// Also reported by the skeleton source node when no pose is passed.
+    MissingPoseSource,
+    /// Growing the skeleton-pose storage failed. Nothing was evaluated; earlier evaluations are unaffected.
+    OutOfMemory,
 };
 
-/// Evaluates compiled plans. Owns its slot storage; one evaluator should serve one plan at a time.
+/// Evaluates compiled plans. Owns its slot and skeleton storage; one evaluator should serve one plan at a time.
 /// Not thread-safe.
 pub const Evaluator = struct {
-    /// Allocator used only by `prepare` and `deinit`.
+    /// Allocator used only by `prepare`, `reserveSkeleton` and `deinit`.
     allocator: std.mem.Allocator,
     /// Value slots, owned by the evaluator and sized by `prepare`.
     slots: []graph.PinValue = &.{},
+    /// Skeleton-pose storage, owned by the evaluator. It holds `plan.slot_count` regions of `bone_count` poses,
+    /// one region per slot, sized by `reserveSkeleton`. A region is valid for the output of its slot only.
+    skeleton_storage: []graph.BonePose = &.{},
     /// Scratch input array reused by every step. Entries are written before each callback reads them.
     input_buf: [graph.MAX_PINS_PER_NODE]?graph.PinValue = undefined,
 
@@ -35,10 +45,24 @@ pub const Evaluator = struct {
         return .{ .allocator = allocator };
     }
 
-    /// Frees slot storage.
+    /// Frees slot and skeleton storage.
     pub fn deinit(self: *Evaluator) void {
         if (self.slots.len > 0) self.allocator.free(self.slots);
+        if (self.skeleton_storage.len > 0) self.allocator.free(self.skeleton_storage);
         self.* = undefined;
+    }
+
+    /// Ensures skeleton storage covers `plan.slot_count` regions of `bone_count` poses. Allocates only when the
+    /// current storage is too small, so repeating the call for the same size is free. Call during setup or
+    /// prewarm; `evaluateWithPose` also calls it, so the first skeleton evaluation is the warm-up.
+    /// Errors: `error.OutOfMemory`; the previous storage is kept on failure.
+    pub fn reserveSkeleton(self: *Evaluator, plan: *const compiler.CompiledPlan, bone_count: usize) std.mem.Allocator.Error!void {
+        if (!plan.uses_skeleton) return;
+        const need = @as(usize, plan.slot_count) * bone_count;
+        if (self.skeleton_storage.len >= need) return;
+        const fresh = try self.allocator.alloc(graph.BonePose, need);
+        if (self.skeleton_storage.len > 0) self.allocator.free(self.skeleton_storage);
+        self.skeleton_storage = fresh;
     }
 
     /// Ensures slot storage covers `plan.slot_count`. Allocates only when the current storage is too
@@ -69,7 +93,9 @@ pub const Evaluator = struct {
 
     /// Like `evaluate`, and also makes `pose_source` available to nodes through `NodeContext.pose_source`.
     /// `pose_source` is borrowed for this call only; the evaluator never stores it. Pass `null` when no
-    /// node reads an Animator pose. Errors: `EvalError`, including `MissingPoseSource` and `UnknownPoseTarget`.
+    /// node reads an Animator pose. A plan with `uses_skeleton` needs `pose_source`: its bone count sizes the
+    /// skeleton storage (`reserveSkeleton`). Errors: `EvalError`, including `MissingPoseSource`,
+    /// `UnknownPoseTarget` and `OutOfMemory`.
     pub fn evaluateWithPose(
         self: *Evaluator,
         plan: *const compiler.CompiledPlan,
@@ -81,12 +107,21 @@ pub const Evaluator = struct {
         if (self.slots.len < plan.slot_count) return error.PlanNotPrepared;
         if (clips.len != 0 and clips.len != plan.steps.len) return error.ClipTableMismatch;
         if (plan.output_slot == graph.NO_SLOT) return error.MissingNodeOutput;
+        const bone_count: usize = if (plan.uses_skeleton) blk: {
+            const source = pose_source orelse return error.MissingPoseSource;
+            try self.reserveSkeleton(plan, source.bone_count);
+            break :blk source.bone_count;
+        } else 0;
 
         for (plan.steps, 0..) |step, k| {
             const inputs = self.input_buf[0..step.input_slots.len];
             for (step.input_slots, inputs) |slot, *dst| {
                 dst.* = if (slot == graph.NO_SLOT) null else self.slots[slot];
             }
+            const skeleton_out: ?[]graph.BonePose = if (step.output_type == graph.PinType.skeleton_pose)
+                self.skeletonRegion(step.output_slot, bone_count)
+            else
+                null;
             const ctx = node_registry.NodeContext{
                 .inputs = inputs,
                 .params = step.params,
@@ -94,12 +129,27 @@ pub const Evaluator = struct {
                 .delta_s = delta_s,
                 .time_s = time_s,
                 .pose_source = pose_source,
+                .skeleton_out = skeleton_out,
             };
             const produced = try step.evaluate(&ctx);
-            if (step.output_slot != graph.NO_SLOT) {
-                self.slots[step.output_slot] = produced orelse return error.MissingNodeOutput;
+            if (step.output_slot == graph.NO_SLOT) continue;
+            const value = produced orelse return error.MissingNodeOutput;
+            if (skeleton_out) |region| {
+                // The slot always points at the region the evaluator provided, whatever slice the callback
+                // returned, so a skeleton value can never alias storage that a later step will overwrite.
+                if (std.meta.activeTag(value) != .skeleton_pose) return error.ValueTypeMismatch;
+                self.slots[step.output_slot] = .{ .skeleton_pose = region };
+            } else {
+                self.slots[step.output_slot] = value;
             }
         }
         return self.slots[plan.output_slot];
+    }
+
+    /// Returns the skeleton region of `slot` for `bone_count` bones. The caller guarantees `reserveSkeleton`
+    /// covered `slot` with this bone count. Does not allocate.
+    fn skeletonRegion(self: *Evaluator, slot: u32, bone_count: usize) []graph.BonePose {
+        const start = @as(usize, slot) * bone_count;
+        return self.skeleton_storage[start..][0..bone_count];
     }
 };

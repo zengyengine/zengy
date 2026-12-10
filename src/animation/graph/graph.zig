@@ -33,20 +33,25 @@ pub const MAX_NAME_LEN: usize = 64;
 pub const NO_SLOT: u32 = std.math.maxInt(u32);
 
 /// Data type carried by a pin. The set is closed: a new pin type also needs a `PinValue` case.
-pub const PinType = enum { scalar, pose };
+pub const PinType = enum { scalar, pose, skeleton_pose };
 
 /// Runtime value carried along an edge. The active tag always matches the pin's `PinType`.
 pub const PinValue = union(PinType) {
     /// Plain floating-point value.
     scalar: f32,
-    /// Local-space bone pose.
+    /// Local-space pose of one bone.
     pose: BonePose,
+    /// Local-space pose of every bone of the skeleton, one `BonePose` per bone in Animator order.
+    /// The slice borrows storage owned by the evaluator and is valid until the next evaluation of the
+    /// same plan. Its length is the bone count of the Animator pose passed to that evaluation.
+    skeleton_pose: []const BonePose,
 
-    /// Returns the zero value of `pin_type`: scalar `0`, or the identity pose.
+    /// Returns the zero value of `pin_type`: scalar `0`, the identity bone pose, or an empty skeleton.
     pub fn zero(pin_type: PinType) PinValue {
         return switch (pin_type) {
             .scalar => .{ .scalar = 0 },
             .pose => .{ .pose = .{} },
+            .skeleton_pose => .{ .skeleton_pose = &.{} },
         };
     }
 };

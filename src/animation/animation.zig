@@ -143,8 +143,10 @@ pub const graph_animator = @import("graph/animator.zig");
 pub const animatorPoseSource = graph_animator.animatorPoseSource;
 /// Writes a graph pose result into one bone of a caller-owned `PoseBuffer`.
 pub const writeGraphBonePose = graph_animator.writeBonePose;
-/// Evaluates a `GraphInstance` for an Animator pose and writes the result into a caller-owned output pose.
+/// Evaluates a `GraphInstance` for an Animator pose and writes the result into one bone of a caller-owned output pose.
 pub const evaluateGraphForAnimator = graph_animator.evaluateForAnimator;
+/// Evaluates a skeleton-pose `GraphInstance` for an Animator pose and overwrites every bone of a caller-owned output pose.
+pub const evaluateGraphSkeletonForAnimator = graph_animator.evaluateSkeletonForAnimator;
 /// Creates a caller-owned output pose with the same bones as an Animator pose.
 pub const initGraphOutputPose = graph_animator.initOutputPose;
 /// Canonical text encoding of graph assets (A08.4): `write` and `read` are pure functions over bytes.
