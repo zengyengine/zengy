@@ -30,6 +30,8 @@ pub const CONSTANT_SCALAR_ID = "builtin.constant_scalar";
 pub const CONSTANT_POSE_ID = "builtin.constant_pose";
 /// Type ID of the clip sampler (`out: pose`, parameters `clip` and `target`). Samples at graph time, clamped to the clip duration.
 pub const CLIP_SAMPLE_ID = "builtin.clip_sample";
+/// Type ID of a no-output node that queues events crossed on its leased clip timeline.
+pub const CLIP_EVENTS_ID = "builtin.clip_events";
 /// Type ID of the weighted blend (`a`, `b`: pose required, `weight`: scalar optional, out: pose). Parameter `default_weight` is used when `weight` is unconnected.
 pub const BLEND_ID = "builtin.blend";
 /// Type ID of the additive composition (`base`, `additive`: pose required, `weight`: scalar optional, out: pose).
@@ -122,6 +124,10 @@ const constant_pose_params = [_]ParamDesc{
 const clip_sample_params = [_]ParamDesc{
     .{ .name = "clip", .kind = .clip },
     .{ .name = "target", .kind = .target },
+};
+const clip_events_params = [_]ParamDesc{
+    .{ .name = "clip", .kind = .clip },
+    .{ .name = "loop", .kind = .scalar, .default = .{ .scalar = 1 } },
 };
 const blend_inputs = [_]PinDesc{
     .{ .name = "a", .pin_type = .pose },
@@ -249,6 +255,12 @@ const clip_sample_desc: NodeDescriptor = .{
     .params = &clip_sample_params,
     .evaluate = evalClipSample,
 };
+const clip_events_desc: NodeDescriptor = .{
+    .id = CLIP_EVENTS_ID,
+    .params = &clip_events_params,
+    .evaluate = evalClipEvents,
+    .validate = validateClipEvents,
+};
 const blend_desc: NodeDescriptor = .{
     .id = BLEND_ID,
     .inputs = &blend_inputs,
@@ -361,6 +373,7 @@ pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.Reg
     _ = try registry.register(constant_scalar_desc);
     _ = try registry.register(constant_pose_desc);
     _ = try registry.register(clip_sample_desc);
+    _ = try registry.register(clip_events_desc);
     _ = try registry.register(blend_desc);
     _ = try registry.register(output_desc);
     _ = try registry.register(animator_pose_desc);
@@ -525,6 +538,19 @@ fn evalClipSample(ctx: *const NodeContext) NodeError!?PinValue {
         .rotation = sample.rotation,
         .scale = sample.scale,
     } };
+}
+
+fn evalClipEvents(_: *const NodeContext) NodeError!?PinValue {
+    return null;
+}
+
+fn validateClipEvents(params: []const graph.ParamValue) node_registry.ValidateError!void {
+    if (params.len != 2 or std.meta.activeTag(params[0]) != .clip) return error.InvalidParamValue;
+    const looping = switch (params[1]) {
+        .scalar => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    if (looping != 0 and looping != 1) return error.InvalidParamValue;
 }
 
 fn evalBlend(ctx: *const NodeContext) NodeError!?PinValue {

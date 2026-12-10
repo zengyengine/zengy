@@ -32,6 +32,7 @@ fn captureGraphTransition(user_data: ?*anyopaque, event: engine.EventEnvelope) v
 const owner: u64 = 9001;
 const dt: f32 = 0.25;
 const clip_uri = "project://anim/graph_driver.bin";
+const marker_clip_uri = "project://anim/markers.bin";
 const missing_uri = "project://anim/missing.bin";
 
 fn spineId() animation.TargetId {
@@ -61,6 +62,44 @@ fn decodeGraphClip(allocator: std.mem.Allocator, _: []const u8) anyerror!Clip {
 
 fn destroyGraphClip(_: std.mem.Allocator, clip: *Clip) void {
     clip.deinit();
+}
+
+fn decodeMarkerClip(allocator: std.mem.Allocator, bytes: []const u8) anyerror!Clip {
+    var clip = try Clip.init(allocator, 0.5, "markers");
+    errdefer clip.deinit();
+    if (std.mem.eql(u8, bytes, "many")) {
+        for (0..20) |index| {
+            const name = try std.fmt.allocPrint(allocator, "marker_{d}", .{index});
+            defer allocator.free(name);
+            const payload = try std.fmt.allocPrint(allocator, "payload_{d}", .{index});
+            defer allocator.free(payload);
+            try clip.addEvent(.{ .time_s = 0, .name = name, .payload = payload });
+        }
+    } else {
+        try clip.addEvent(.{ .time_s = 0, .name = "start", .payload = "payload_start" });
+        try clip.addEvent(.{ .time_s = 0.25, .name = "step", .payload = "payload_step" });
+        try clip.addEvent(.{ .time_s = 0.5, .name = "end", .payload = "payload_end" });
+    }
+    return clip;
+}
+
+const CapturedMarkerEvents = struct {
+    names: [8][64]u8 = @splat(@splat(0)),
+    name_lens: [8]u8 = @splat(0),
+    payloads: [8][128]u8 = @splat(@splat(0)),
+    payload_lens: [8]u8 = @splat(0),
+    count: usize = 0,
+};
+
+fn captureMarkerEvent(user_data: ?*anyopaque, event: engine.EventEnvelope) void {
+    const captured: *CapturedMarkerEvents = @ptrCast(@alignCast(user_data.?));
+    if (captured.count >= captured.names.len or event.name.len > 64 or event.payload.len > 128) return;
+    const index = captured.count;
+    @memcpy(captured.names[index][0..event.name.len], event.name);
+    @memcpy(captured.payloads[index][0..event.payload.len], event.payload);
+    captured.name_lens[index] = @intCast(event.name.len);
+    captured.payload_lens[index] = @intCast(event.payload.len);
+    captured.count += 1;
 }
 
 fn rawImport(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
@@ -797,6 +836,106 @@ test "Animator graph_handle evaluates once in the runtime advance and owns one e
     try testing.expectError(error.GraphHandleAlreadyBound, h.tick());
     // The first Animator still receives its one evaluation; the rejected second owner cannot advance the shared graph.
     try testing.expectEqual(@as(f64, 2 * dt), h.service().graphTime(handle).?);
+}
+
+test "Animator graph clip markers emit in deterministic order across loop boundaries without duplicates" {
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    try asset_svc.registerImporter(.{ .id = "test-raw", .extension = ".bin", .import_fn = rawImport });
+    _ = try asset_svc.loadTypedFromBytes(Clip, marker_clip_uri, "timeline", decodeMarkerClip, destroyGraphClip);
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+
+    var registry = try skeletonRegistry();
+    defer registry.deinit();
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildSkeletonOverAnimator(&b);
+    try b.addNode("markers", builtins.CLIP_EVENTS_ID, &.{
+        .{ .name = "clip", .value = .{ .clip = assets.AssetRef(Clip).init(marker_clip_uri) } },
+        .{ .name = "loop", .value = .{ .scalar = 1 } },
+    });
+    var asset = b.finish();
+    defer asset.deinit();
+    var instance = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner,
+        try animation.compileGraph(testing.allocator, &registry, &asset, null),
+    );
+    const handle = try h.service().assignGraphInstance(&h.app.world, h.rig, &instance);
+    var captured: CapturedMarkerEvents = .{};
+    _ = try h.app.events.subscribe(owner, "*", captureMarkerEvent, &captured);
+
+    try h.tick();
+    try h.tick();
+    try h.tick();
+    const expected_names = [_][]const u8{ "start", "step", "end", "start", "step" };
+    const expected_payloads = [_][]const u8{ "payload_start", "payload_step", "payload_end", "payload_start", "payload_step" };
+    try testing.expectEqual(expected_names.len, captured.count);
+    for (expected_names, expected_payloads, 0..) |name, payload, index| {
+        try testing.expectEqualStrings(name, captured.names[index][0..captured.name_lens[index]]);
+        try testing.expectEqualStrings(payload, captured.payloads[index][0..captured.payload_lens[index]]);
+    }
+    try testing.expectEqual(@as(f64, 3 * dt), h.service().graphTime(handle).?);
+}
+
+test "graph marker queue owns bounded names and payloads and drops newest on overflow" {
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    try asset_svc.registerImporter(.{ .id = "test-raw", .extension = ".bin", .import_fn = rawImport });
+    const marker_asset = try asset_svc.loadTypedFromBytes(Clip, marker_clip_uri, "many", decodeMarkerClip, destroyGraphClip);
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try b.addNode("pose", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = .{} } }});
+    try b.addNode("markers", builtins.CLIP_EVENTS_ID, &.{
+        .{ .name = "clip", .value = .{ .clip = assets.AssetRef(Clip).init(marker_clip_uri) } },
+        .{ .name = "loop", .value = .{ .scalar = 0 } },
+    });
+    try b.addNode("output", builtins.OUTPUT_ID, &.{});
+    try b.connect("pose", "out", "output", "in");
+    try b.setOutput("output");
+    var asset = b.finish();
+    defer asset.deinit();
+    var instance = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner,
+        try animation.compileGraph(testing.allocator, &registry, &asset, null),
+    );
+    var instance_live = true;
+    defer if (instance_live) {
+        _ = instance.deinit();
+    };
+
+    _ = try instance.evaluate(0);
+    try testing.expectEqual(@as(u64, 4), instance.dropped_events);
+    var copied_events: [16]animation.GraphInstance.ClipMarkerEvent = undefined;
+    for (0..16) |index| {
+        const event = instance.popEvent().?;
+        const marker = switch (event) {
+            .clip_marker => |payload| payload,
+            else => return error.TestUnexpectedResult,
+        };
+        copied_events[index] = marker;
+    }
+    try testing.expect(instance.popEvent() == null);
+    _ = instance.deinit();
+    instance_live = false;
+    try testing.expect(try asset_svc.unload(marker_asset.raw));
+
+    // The popped records are inline copies and remain readable after their instance and clip are gone.
+    for (copied_events, 0..) |marker, index| {
+        const expected_name = try std.fmt.allocPrint(testing.allocator, "marker_{d}", .{index});
+        defer testing.allocator.free(expected_name);
+        const expected_payload = try std.fmt.allocPrint(testing.allocator, "payload_{d}", .{index});
+        defer testing.allocator.free(expected_payload);
+        try testing.expectEqualStrings(expected_name, marker.name[0..marker.name_len]);
+        try testing.expectEqualStrings(expected_payload, marker.payload[0..marker.payload_len]);
+    }
 }
 
 test "Animator graph state adapter follows deterministic controller conditions and crossfades per instance" {

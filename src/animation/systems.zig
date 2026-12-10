@@ -45,6 +45,14 @@ pub const GraphStateTransitionEventPayload = struct {
     to_state: u32,
 };
 
+/// Fallback payload posted for graph clip markers without a user payload.
+pub const GraphClipMarkerEventPayload = struct {
+    animator: engine.EntityHandle,
+    node_hash: u64,
+    clip_hash: u64,
+    time_s: f32,
+};
+
 const TargetGatherEntry = struct {
     entity: engine.EntityHandle,
     target_id: clip_mod.TargetId,
@@ -2069,6 +2077,22 @@ fn drainGraphEvents(
             try ctx.events.post(.{
                 .name = "animation.graph_state_transition",
                 .payload = std.mem.asBytes(&payload),
+                .entity_handle = @bitCast(entity),
+            });
+        },
+        .clip_marker => |marker| {
+            const fallback = GraphClipMarkerEventPayload{
+                .animator = entity,
+                .node_hash = marker.node_hash,
+                .clip_hash = marker.clip_hash,
+                .time_s = marker.time_s,
+            };
+            try ctx.events.post(.{
+                .name = if (marker.name_len > 0) marker.name[0..marker.name_len] else "animation.graph_event",
+                .payload = if (marker.payload_len > 0)
+                    marker.payload[0..marker.payload_len]
+                else
+                    std.mem.asBytes(&fallback),
                 .entity_handle = @bitCast(entity),
             });
         },

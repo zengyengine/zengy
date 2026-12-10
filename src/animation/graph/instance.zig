@@ -12,6 +12,7 @@ const compiler = @import("compiler.zig");
 const evaluator = @import("evaluator.zig");
 const pose_mod = @import("../pose.zig");
 const player_mod = @import("../player.zig");
+const clip_mod = @import("../clip.zig");
 
 /// Errors reported by `GraphInstance.evaluate`.
 pub const InstanceError = error{
@@ -33,8 +34,22 @@ pub const InstanceError = error{
 /// outlive the instance, and `deinit` must run before the service is torn down.
 pub const GraphInstance = struct {
     const event_capacity = 16;
+    /// Maximum authored marker records inspected per evaluation, regardless of frame delta or clip length.
+    const marker_scan_budget = 256;
+    const max_event_name_bytes = 64;
+    const max_event_payload_bytes = 128;
+    pub const ClipMarkerEvent = struct {
+        name: [max_event_name_bytes]u8 = undefined,
+        name_len: u8 = 0,
+        payload: [max_event_payload_bytes]u8 = undefined,
+        payload_len: u8 = 0,
+        time_s: f32 = 0,
+        node_hash: u64 = 0,
+        clip_hash: u64 = 0,
+    };
     pub const Event = union(enum) {
         state_transition: struct { layer: u8, from_state: u32, to_state: u32 },
+        clip_marker: ClipMarkerEvent,
     };
     /// Allocator for the instance's arrays and evaluator storage.
     allocator: std.mem.Allocator,
@@ -62,9 +77,10 @@ pub const GraphInstance = struct {
     events: [event_capacity]Event = undefined,
     event_head: usize = 0,
     event_len: usize = 0,
-    /// Number of transition events dropped because the fixed queue was full.
+    /// Number of events dropped because the queue or payload bounds were exceeded, plus one for a scan-budget truncation.
     dropped_events: u64 = 0,
     observed_states: [4]?u32 = @splat(null),
+    has_evaluated: bool = false,
 
     /// Takes ownership of `plan` and acquires one lease per clip parameter, owned by `owner`.
     /// On error, `plan` is freed and every lease already acquired is released, so nothing leaks.
@@ -212,6 +228,7 @@ pub const GraphInstance = struct {
         }
         if (same_source) {
             self.time_s = old.time_s;
+            self.has_evaluated = old.has_evaluated;
             self.observed_states = old.observed_states;
             self.events = old.events;
             self.event_head = old.event_head;
@@ -290,6 +307,7 @@ pub const GraphInstance = struct {
             else
                 null;
         }
+        const previous_time_s = self.time_s;
         const value = try self.eval.evaluateWithPoseAndMasks(
             &self.plan,
             self.clip_payloads,
@@ -298,8 +316,81 @@ pub const GraphInstance = struct {
             delta_s,
             next_time_s,
         );
+        self.collectClipMarkers(previous_time_s, next_time_s, !self.has_evaluated);
         self.time_s = next_time_s;
+        self.has_evaluated = true;
         return value;
+    }
+
+    fn collectClipMarkers(self: *GraphInstance, previous_time_s: f64, next_time_s: f64, first_evaluation: bool) void {
+        var marker_visits: usize = 0;
+        for (self.plan.steps, 0..) |step, step_index| {
+            if (!std.mem.eql(u8, step.type_id, @import("builtins.zig").CLIP_EVENTS_ID)) continue;
+            const clip_ref: graph.AssetRef(graph.AnimationClip) = switch (step.params[0]) {
+                .clip => |ref| ref,
+                else => continue,
+            };
+            const looping = switch (step.params[1]) {
+                .scalar => |value| value == 1,
+                else => false,
+            };
+            const clip = self.clip_payloads[step_index] orelse continue;
+            const clip_hash = std.hash.Wyhash.hash(0, clip_ref.uri);
+            const node_hash = std.hash.Wyhash.hash(0, step.node_name);
+            if (looping and clip.duration_s > 0) {
+                var cycle = @floor(previous_time_s / @as(f64, clip.duration_s));
+                const last_cycle = @floor(next_time_s / @as(f64, clip.duration_s));
+                while (cycle <= last_cycle) : (cycle += 1) {
+                    for (clip.events.items) |marker| {
+                        marker_visits += 1;
+                        if (marker_visits > marker_scan_budget) {
+                            self.dropped_events += 1;
+                            return;
+                        }
+                        const absolute_time = cycle * @as(f64, clip.duration_s) + @as(f64, marker.time_s);
+                        const crossed = (first_evaluation and absolute_time == 0) or
+                            (absolute_time > previous_time_s and absolute_time <= next_time_s);
+                        if (crossed) self.queueClipMarker(marker, node_hash, clip_hash);
+                    }
+                }
+            } else {
+                for (clip.events.items) |marker| {
+                    marker_visits += 1;
+                    if (marker_visits > marker_scan_budget) {
+                        self.dropped_events += 1;
+                        return;
+                    }
+                    const absolute_time = @as(f64, marker.time_s);
+                    const crossed = (first_evaluation and absolute_time == 0) or
+                        (absolute_time > previous_time_s and absolute_time <= next_time_s);
+                    if (crossed) self.queueClipMarker(marker, node_hash, clip_hash);
+                }
+            }
+        }
+    }
+
+    /// Copies marker data into the fixed queue so it stays valid independently of clip leases.
+    fn queueClipMarker(self: *GraphInstance, marker: clip_mod.ClipEvent, node_hash: u64, clip_hash: u64) void {
+        if (self.event_len == event_capacity) {
+            self.dropped_events += 1;
+            return;
+        }
+        if (marker.name.len > max_event_name_bytes or marker.payload.len > max_event_payload_bytes) {
+            self.dropped_events += 1;
+            return;
+        }
+        var event = ClipMarkerEvent{
+            .name_len = @intCast(marker.name.len),
+            .payload_len = @intCast(marker.payload.len),
+            .time_s = marker.time_s,
+            .node_hash = node_hash,
+            .clip_hash = clip_hash,
+        };
+        @memcpy(event.name[0..marker.name.len], marker.name);
+        @memcpy(event.payload[0..marker.payload.len], marker.payload);
+        const tail = (self.event_head + self.event_len) % event_capacity;
+        self.events[tail] = .{ .clip_marker = event };
+        self.event_len += 1;
     }
 };
 
