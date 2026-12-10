@@ -299,6 +299,19 @@ pub const PrimitiveTopology = enum { point_list, line_list, line_strip, triangle
 pub const CullMode = enum { none, front, back };
 pub const FrontFace = enum { ccw, cw };
 pub const IndexFormat = enum { uint16, uint32 };
+/// ABI layout consumed by `drawIndexedIndirect`: five 32-bit index-draw arguments.
+pub const DrawIndexedIndirectArgs = extern struct {
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+};
+comptime {
+    if (@sizeOf(DrawIndexedIndirectArgs) != 20) @compileError("indexed indirect draw argument ABI must be 20 bytes");
+}
+
+pub const draw_indexed_indirect_args_size: u64 = @sizeOf(DrawIndexedIndirectArgs);
 pub const BlendFactor = enum { zero, one, src, one_minus_src, src_alpha, one_minus_src_alpha, dst, one_minus_dst, dst_alpha, one_minus_dst_alpha, constant, one_minus_constant };
 pub const BlendOperation = enum { add, subtract, reverse_subtract, min, max };
 
@@ -543,6 +556,7 @@ pub const Command = union(enum) {
     draw: struct { vertex_count: u32, instance_count: u32 = 1, first_vertex: u32 = 0, first_instance: u32 = 0 },
     draw_indexed: struct { index_count: u32, instance_count: u32 = 1, first_index: u32 = 0, base_vertex: i32 = 0, first_instance: u32 = 0 },
     draw_indirect: struct { buffer: BufferHandle, offset: u64 },
+    draw_indexed_indirect: struct { buffer: BufferHandle, offset: u64 },
     dispatch: struct { x: u32, y: u32 = 1, z: u32 = 1 },
     dispatch_indirect: struct { buffer: BufferHandle, offset: u64 },
     copy_buffer_to_buffer: struct { src: BufferHandle, src_offset: u64, dst: BufferHandle, dst_offset: u64, size: u64 },
@@ -686,6 +700,16 @@ pub const CommandRecorder = struct {
     pub fn drawIndirect(self: *CommandRecorder, buffer: BufferHandle, offset: u64) !void {
         if (!self.open_render_pass) return error.NoOpenRenderPass;
         try self.push(.{ .draw_indirect = .{ .buffer = buffer, .offset = offset } });
+    }
+
+    /// Records an indexed draw whose five 32-bit arguments are read from an indirect buffer.
+    /// `buffer` must have `.indirect` usage and contain a full `DrawIndexedIndirectArgs` at `offset`;
+    /// providers validate those properties when replaying the command. The offset must be 4-byte aligned.
+    pub fn drawIndexedIndirect(self: *CommandRecorder, buffer: BufferHandle, offset: u64) !void {
+        if (!self.open_render_pass) return error.NoOpenRenderPass;
+        if (offset % 4 != 0) return error.Unaligned;
+        if (offset > std.math.maxInt(u64) - draw_indexed_indirect_args_size) return error.OutOfBounds;
+        try self.push(.{ .draw_indexed_indirect = .{ .buffer = buffer, .offset = offset } });
     }
 
     pub fn dispatch(self: *CommandRecorder, x: u32, y: u32, z: u32) !void {
@@ -958,6 +982,23 @@ test "recorder enforces pass structure and copies borrowed slices" {
     try rec.endComputePass();
     try rec.finish();
     try std.testing.expectEqual(@as(u64, 8), rec.slice()[1].dispatch_indirect.offset);
+}
+
+test "recorder validates indexed indirect draw state, alignment and ABI size" {
+    var rec = CommandRecorder.init(std.testing.allocator);
+    defer rec.deinit();
+
+    const args_buffer: BufferHandle = .{ .index = 3, .generation = 2 };
+    try std.testing.expectEqual(@as(u64, 20), draw_indexed_indirect_args_size);
+    try std.testing.expectError(error.NoOpenRenderPass, rec.drawIndexedIndirect(args_buffer, 0));
+    try rec.beginRenderPass(.{ .color_attachments = &.{.{ .target = .swapchain }} });
+    try std.testing.expectError(error.Unaligned, rec.drawIndexedIndirect(args_buffer, 2));
+    try rec.drawIndexedIndirect(args_buffer, 4);
+    try rec.endRenderPass();
+    try rec.finish();
+
+    try std.testing.expectEqual(args_buffer, rec.slice()[1].draw_indexed_indirect.buffer);
+    try std.testing.expectEqual(@as(u64, 4), rec.slice()[1].draw_indexed_indirect.offset);
 }
 
 test "aligned row pitch and format sizes" {

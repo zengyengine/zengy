@@ -405,6 +405,96 @@ test "render pass draws a triangle into an offscreen texture" {
     try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, pixel(pixels, width, 98, 1)); // outside the triangle
 }
 
+test "indexed indirect draws replay with both index formats" {
+    var h = try Harness.init(std.testing.allocator);
+    defer h.deinit();
+
+    const vertices = [_]f32{
+        -0.7, -0.7, 0, 1, 0, 1,
+        0.7,  -0.7, 0, 1, 0, 1,
+        0.0,  0.7,  0, 1, 0, 1,
+    };
+    const vbo = try h.g.createBuffer(.{ .size = @sizeOf(@TypeOf(vertices)), .usage = .{ .vertex = true, .copy_dst = true } });
+    defer h.g.destroyBuffer(vbo);
+    try h.g.writeBuffer(vbo, 0, std.mem.sliceAsBytes(&vertices));
+
+    const pipeline_layout = try h.g.createPipelineLayout(.{ .bind_group_layouts = &.{} });
+    defer h.g.destroyPipelineLayout(pipeline_layout);
+    const shader = try h.g.createShaderModule(.{ .wgsl = triangle_wgsl });
+    defer h.g.destroyShaderModule(shader);
+    const pipeline = try h.g.createRenderPipeline(.{
+        .layout = pipeline_layout,
+        .shader = shader,
+        .vertex_buffers = &.{.{ .stride = 24, .attributes = &.{
+            .{ .format = .float32x2, .offset = 0, .shader_location = 0 },
+            .{ .format = .float32x4, .offset = 8, .shader_location = 1 },
+        } }},
+        .color_targets = &.{.{ .format = .rgba8_unorm }},
+    });
+    defer h.g.destroyRenderPipeline(pipeline);
+
+    inline for (.{ gpu.IndexFormat.uint16, gpu.IndexFormat.uint32 }) |format| {
+        const indices16 = [_]u16{ 0, 1, 2, 0 };
+        const indices32 = [_]u32{ 0, 1, 2 };
+        const index_bytes = if (format == .uint16) std.mem.sliceAsBytes(&indices16) else std.mem.sliceAsBytes(&indices32);
+        const index_buffer = try h.g.createBuffer(.{ .size = index_bytes.len, .usage = .{ .index = true, .copy_dst = true } });
+        defer h.g.destroyBuffer(index_buffer);
+        try h.g.writeBuffer(index_buffer, 0, index_bytes);
+
+        const indirect = try h.g.createBuffer(.{ .size = gpu.draw_indexed_indirect_args_size, .usage = .{ .indirect = true, .copy_dst = true } });
+        defer h.g.destroyBuffer(indirect);
+        const args = gpu.DrawIndexedIndirectArgs{ .index_count = 3, .instance_count = 1, .first_index = 0, .base_vertex = 0, .first_instance = 0 };
+        try h.g.writeBuffer(indirect, 0, std.mem.asBytes(&args));
+
+        const size: u32 = 32;
+        const target = try h.g.createTexture(.{ .width = size, .height = size, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+        defer h.g.destroyTexture(target);
+        const view = try h.g.createTextureView(.{ .texture = target });
+        defer h.g.destroyTextureView(view);
+
+        var rec = gpu.CommandRecorder.init(std.testing.allocator);
+        defer rec.deinit();
+        try rec.beginRenderPass(.{ .color_attachments = &.{.{ .target = .{ .view = view }, .clear_value = .{ .r = 0, .g = 0, .b = 1, .a = 1 } }} });
+        try rec.setRenderPipeline(pipeline);
+        try rec.setVertexBuffer(0, vbo, 0, 0);
+        try rec.setIndexBuffer(index_buffer, format, 0, 0);
+        try rec.drawIndexedIndirect(indirect, 0);
+        try rec.endRenderPass();
+        try h.g.submit(rec.slice());
+
+        const pixels = try h.readTexture(target, size, size, 4);
+        defer std.testing.allocator.free(pixels);
+        try std.testing.expectEqual([4]u8{ 0, 255, 0, 255 }, pixel(pixels, size, size / 2, size / 2));
+    }
+}
+
+test "indexed indirect replay rejects missing usage and truncated argument ranges" {
+    var h = try Harness.init(std.testing.allocator);
+    defer h.deinit();
+
+    const target = try h.g.createTexture(.{ .width = 4, .height = 4, .format = .rgba8_unorm, .usage = .{ .render_attachment = true } });
+    defer h.g.destroyTexture(target);
+    const view = try h.g.createTextureView(.{ .texture = target });
+    defer h.g.destroyTextureView(view);
+    const missing_usage = try h.g.createBuffer(.{ .size = gpu.draw_indexed_indirect_args_size, .usage = .{ .copy_dst = true } });
+    defer h.g.destroyBuffer(missing_usage);
+    const truncated = try h.g.createBuffer(.{ .size = gpu.draw_indexed_indirect_args_size, .usage = .{ .indirect = true } });
+    defer h.g.destroyBuffer(truncated);
+
+    var rec = gpu.CommandRecorder.init(std.testing.allocator);
+    defer rec.deinit();
+    try rec.beginRenderPass(.{ .color_attachments = &.{.{ .target = .{ .view = view } }} });
+    try rec.drawIndexedIndirect(missing_usage, 0);
+    try rec.endRenderPass();
+    try std.testing.expectError(error.MissingUsage, h.g.submit(rec.slice()));
+
+    rec.reset();
+    try rec.beginRenderPass(.{ .color_attachments = &.{.{ .target = .{ .view = view } }} });
+    try rec.drawIndexedIndirect(truncated, 4);
+    try rec.endRenderPass();
+    try std.testing.expectError(error.OutOfBounds, h.g.submit(rec.slice()));
+}
+
 const textured_wgsl =
     \\struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     \\@vertex fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
