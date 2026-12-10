@@ -71,3 +71,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: workload.Options) 
     workload.printRow(workload.summarize(name, updates, listeners, &ns, checksum));
     std.debug.print("   callback count and accumulated values checked for every sample\n", .{});
 }
+
+test "binding fan-out delivers every changed value to every listener" {
+    const sample = try runSample(std.testing.allocator, std.testing.io, 2, 3, 6, 12);
+    try std.testing.expectEqual(@as(u64, 6 ^ 12), sample.checksum);
+    try std.testing.expect(sample.ns_per_update >= 0);
+}
