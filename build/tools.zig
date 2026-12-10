@@ -67,6 +67,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     bench_mod.addImport("assets", assets_mod);
     bench_mod.addImport("animation", mods.animation_mod);
     bench_mod.addImport("prism", mods.prism_mod);
+    bench_mod.addImport("prefab", mods.prefab_mod);
 
     const bench_exe = b.addExecutable(.{
         .name = "zengy-bench",
@@ -74,6 +75,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     b.installArtifact(bench_exe);
     const run_bench = b.addRunArtifact(bench_exe);
+    // `zig build run-bench -Dbench-quick=true` runs the suite with the smaller sizes of the A10 sections (21-25).
+    if (b.option(bool, "bench-quick", "Run the benchmark suite with smaller sizes in sections 21-25") orelse false) {
+        run_bench.addArg("--quick");
+    }
     const run_bench_step = b.step("run-bench", "Run the engine microbenchmark suite");
     run_bench_step.dependOn(&run_bench.step);
 }

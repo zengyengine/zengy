@@ -25,6 +25,21 @@ check "propagate, chain depth 8000"      '^8\. Scene2D propagate'         '{ for
 check "CommandBuffer.apply"              '^9\. CommandBuffer.apply'       '{ for (i=1;i<=NF;i++) if ($i=="ns/entity") print $(i-1) }' 1500 "ns/entity"
 check "incremental propagate, idle"      '^10\. Incremental'              '{ for (i=1;i<=NF;i++) if ($i=="idle") print $(i+1) }' 1 "ms"
 
+# Sections 21-25 (A10 workloads) are measurements without thresholds. Their final row must be printed, so a crash
+# in a late section fails the job even though the pipeline in CI does not propagate the exit status.
+for pattern in \
+    '^   despawn, [0-9]+ entities' \
+    '^   holes: despawn\+spawn' \
+    '^   native toValue\+fromValue' \
+    '^   commit, [0-9]+ entities' \
+    '^   reload, [0-9]+ nodes, 100% changed'; do
+    if grep -qE "$pattern" "$file"; then
+        echo "ok    row present: $pattern"
+    else
+        echo "FAIL  row missing: $pattern"; status=1
+    fi
+done
+
 # Parallel speedup must be real on a multi-core runner (baseline ~2.5x on 4 cores).
 line=$(grep -E '^11\. Parallel' "$file" | head -n 1 || true)
 if [ -n "$line" ]; then

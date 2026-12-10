@@ -1,5 +1,6 @@
 //! Shared measurement helpers for the workload sections (`relationships.zig`, `entity_clone.zig`,
-//! `schedules.zig`, `scene_ir.zig`, `render_extract.zig`, `asset_refs.zig`, `animation_graph.zig`), run by
+//! `schedules.zig`, `scene_ir.zig`, `render_extract.zig`, `asset_refs.zig`, `animation_graph.zig`,
+//! `ecs_scale.zig`, `ecs_churn.zig`, `reflection.zig`, `prefab_instance.zig`, `hot_reload.zig`), run by
 //! `zig build run-bench`.
 //!
 //! Each workload runs one untimed warm-up, then `samples` timed samples. A sample reports its
@@ -8,11 +9,37 @@
 //! with `error.ChecksumMismatch`. This catches work that the optimizer removed and results that changed.
 //! Timing has no pass/fail thresholds. Figures vary between runs on a shared CPU, so report ranges over
 //! several runs.
+//!
+//! Options: `zig build run-bench -Dbench-quick=true` (or running the binary with `--quick`) shrinks the sizes and
+//! iteration counts of the sections that take it (`Options.quick`), for a fast local run. The default sizes are the
+//! ones that CI reports. Every other argument is rejected with `error.UnknownArgument`.
 
 const std = @import("std");
 
 /// Timed samples per workload, after one untimed warm-up.
 pub const samples = 5;
+
+/// Options that every workload section receives from `main`.
+pub const Options = struct {
+    /// Smallest sizes and fewest iterations, for a quick local run. The figures are not comparable with a full run.
+    quick: bool = false,
+};
+
+/// Reads the options from the process arguments. The first argument is the program name and is skipped.
+pub fn parseOptions(args: std.process.Args) error{UnknownArgument}!Options {
+    var options: Options = .{};
+    var it = args.iterate();
+    _ = it.next();
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--quick")) {
+            options.quick = true;
+        } else {
+            std.debug.print("unknown benchmark argument: {s}\n", .{arg});
+            return error.UnknownArgument;
+        }
+    }
+    return options;
+}
 
 /// One printed table row. The median and minimum are taken over the samples of one workload.
 pub const Row = struct {
