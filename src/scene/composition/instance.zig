@@ -274,6 +274,9 @@ const Step = union(enum) {
     spawned: EntityHandle,
     restored: struct { entity: EntityHandle, type_id: ComponentTypeId, bytes: []const u8 },
     added: struct { entity: EntityHandle, type_id: ComponentTypeId },
+    /// A parent link of `child` changed from `previous` (null for a root) to `parent`. Rollback removes the new edge
+    /// and restores the previous one, so the scene hierarchy is journaled like the other relation edges.
+    parent_link: struct { child: EntityHandle, parent: EntityHandle, previous: ?EntityHandle },
     connected: Edge,
     disconnected: Edge,
 };
@@ -319,7 +322,7 @@ fn reconcile(allocator: std.mem.Allocator, ctx: LoadContext, live: Live, next: *
 
     // Plan: decisions only. Allocations of this phase are scratch or lease storage that an abort releases.
     const plan = try buildPlan(scratch, ctx, live, next);
-    const hierarchy = try registerHierarchy(ctx.world);
+    try graph.registerHierarchy(ctx.world);
     try registerKinds(ctx, plan);
 
     const entities = try allocator.alloc(EntityHandle, next.nodes.len);
@@ -346,10 +349,10 @@ fn reconcile(allocator: std.mem.Allocator, ctx: LoadContext, live: Live, next: *
     // Reserve: every allocation the rollback and the commit can need, before the first World change.
     // A connect journals at most three steps: the new edge and the two edges a `.one` replacement removes.
     const steps = try scratch.alloc(Step, 2 * next.nodes.len + plan.writes.len + plan.disconnects.len + 3 * plan.connects.len);
-    try reserveWorld(ctx, scratch, next, plan, hierarchy, doomed.len, steps.len, &batch);
+    try reserveWorld(ctx, scratch, next, plan, doomed.len, steps.len, &batch);
 
     var count: usize = 0;
-    create(ctx, next, plan, entities, hierarchy, steps, &count) catch |err| {
+    create(ctx, next, plan, entities, steps, &count) catch |err| {
         rollback(ctx, steps[0..count]) catch {
             batch.abortAll();
             return error.RollbackFailed;
@@ -497,23 +500,8 @@ fn registerKinds(ctx: LoadContext, plan: Plan) !void {
     for (plan.disconnects) |edge| try edge.bound.register(ctx.relations, ctx.world);
 }
 
-/// Component ids of the hierarchy components, registered with the World before a reconcile reserves their storage.
-const HierarchyTypes = struct {
-    parent: ComponentTypeId,
-    links: ComponentTypeId,
-};
-
-/// Registers the hierarchy components (idempotent) and returns their ids. Errors: the registration errors of `World`.
-fn registerHierarchy(world: *engine.World) !HierarchyTypes {
-    return .{
-        .parent = try world.registerComponent(scene.Parent),
-        .links = try world.registerComponent(graph.HierarchyLinks),
-    };
-}
-
-/// Detaches `entity` from its parent's child list, so that its siblings keep a consistent list, and removes its
-/// `Parent`. An entity without a parent is left alone. `graph.reparent` to null allocates nothing here: the
-/// `HierarchyLinks` of an entity that has a parent already exist, and the removal records are reserved.
+/// Detaches `entity` from its parent, removing its `ChildOf` edge. An entity without a parent is left alone. The
+/// removal allocates nothing: the edge's index buckets stay, and the records of the removal are reserved.
 fn detachFromParent(world: *engine.World, entity: EntityHandle) !void {
     if (graph.parentOf(world, entity) == null) return;
     try graph.reparent(world, entity, null, .{});
@@ -729,7 +717,6 @@ fn reserveWorld(
     scratch: std.mem.Allocator,
     next: *const Definition,
     plan: Plan,
-    hierarchy: HierarchyTypes,
     doomed_count: usize,
     journal_capacity: usize,
     batch: *const Batch,
@@ -745,8 +732,6 @@ fn reserveWorld(
 
     var counts: std.AutoHashMapUnmanaged(ComponentTypeId, usize) = .empty;
     for (plan.writes) |write| try addCount(scratch, &counts, write.type_id, 1);
-    try addCount(scratch, &counts, hierarchy.parent, new_count);
-    try addCount(scratch, &counts, hierarchy.links, 2 * new_count);
     const total_slots = ctx.world.generations.items.len + new_count;
     if (total_slots > 0) {
         var iterator = counts.iterator();
@@ -807,7 +792,7 @@ fn collectDoomed(scratch: std.mem.Allocator, world: *const engine.World, live: L
 /// Create step: spawns and links new nodes, writes components, disconnects dropped edges, then connects new
 /// edges. Every change is journaled in `steps` (length `count`). After the reservation only template instancing and
 /// connecting can fail, and a failure leaves the journal complete for `rollback`.
-fn create(ctx: LoadContext, next: *const Definition, plan: Plan, entities: []EntityHandle, hierarchy: HierarchyTypes, steps: []Step, count: *usize) !void {
+fn create(ctx: LoadContext, next: *const Definition, plan: Plan, entities: []EntityHandle, steps: []Step, count: *usize) !void {
     for (next.nodes, plan.live_of, 0..) |node, maybe_live, i| {
         if (maybe_live != null) continue;
         entities[i] = if (node.template) |use| try instanceTemplate(ctx, use) else try ctx.world.spawn();
@@ -818,11 +803,9 @@ fn create(ctx: LoadContext, next: *const Definition, plan: Plan, entities: []Ent
         if (maybe_live != null) continue;
         const parent_id = node.parent orelse continue;
         const parent = entities[plan.index.get(parent_id).?];
-        const had_links = ctx.world.has(parent, graph.HierarchyLinks);
-        try graph.reparent(ctx.world, entities[i], parent, .{});
-        // Linking may give a kept parent its hierarchy component for the first time.
-        if (!had_links and ctx.world.has(parent, graph.HierarchyLinks)) {
-            push(steps, count, .{ .added = .{ .entity = parent, .type_id = hierarchy.links } });
+        const previous = try graph.reparentRecorded(ctx.world, entities[i], parent, .{});
+        if (previous == null or !std.meta.eql(previous.?, parent)) {
+            push(steps, count, .{ .parent_link = .{ .child = entities[i], .parent = parent, .previous = previous } });
         }
     }
 
@@ -878,6 +861,10 @@ fn rollback(ctx: LoadContext, steps: []const Step) !void {
             },
             .restored => |restore| try ctx.world.setRaw(restore.entity, restore.type_id, restore.bytes),
             .added => |added| _ = try ctx.world.removeRaw(added.entity, added.type_id),
+            .parent_link => |link| {
+                _ = try ctx.world.relations.disconnect(graph.ChildOf, link.child, link.parent);
+                if (link.previous) |previous| try graph.restoreParent(ctx.world, link.child, previous);
+            },
             .connected => |edge| _ = try edge.bound.disconnect(ctx.relations, edge.source, edge.target),
             .disconnected => |edge| _ = try edge.bound.restore(ctx.relations, edge.source, edge.target),
         }

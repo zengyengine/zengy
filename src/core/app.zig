@@ -18,7 +18,6 @@ const world_mod = @import("world.zig");
 const scheduler_mod = @import("scheduler.zig");
 const system_params_mod = @import("system_params.zig");
 const schedule_inspect_mod = @import("schedule_inspect.zig");
-const relationships_mod = @import("relationships.zig");
 const messages_mod = @import("messages.zig");
 const commands_mod = @import("commands.zig");
 const events_mod = @import("events.zig");
@@ -213,8 +212,6 @@ pub const App = struct {
     services: service_mod.ServiceRegistry,
     modules: module_mod.ModuleRegistry,
     types: reflection_mod.TypeRegistry,
-    /// Relationship sets, one per type registered with `registerRelationship`. Attached to `world`.
-    relationships: relationships_mod.Registry,
     /// Child containers created with `createSubApp`. Destroyed first in `deinit`.
     sub_apps: sub_app_mod.Registry,
     /// Read-only metadata blobs that children may attach. Freed after `sub_apps` in `deinit`.
@@ -253,7 +250,6 @@ pub const App = struct {
             .services = service_mod.ServiceRegistry.init(allocator),
             .modules = module_mod.ModuleRegistry.init(allocator),
             .types = reflection_mod.TypeRegistry.init(allocator),
-            .relationships = relationships_mod.Registry.init(allocator),
             .sub_apps = sub_app_mod.Registry.init(allocator),
             .shared_metadata = sub_app_mod.SharedMetadataRegistry.init(allocator),
             .diagnostics = diagnostics_mod.Diagnostics.init(allocator, config.log_capacity),
@@ -287,8 +283,6 @@ pub const App = struct {
         self.events.deinit();
         self.commands.deinit();
         self.scheduler.deinit();
-        // Sets detach from the world on free, so they must go before `world.deinit`.
-        self.relationships.deinit();
         if (self.parallel_io) |pio| {
             pio.deinit();
             self.allocator.destroy(pio);
@@ -836,9 +830,6 @@ pub const App = struct {
         self.diagnostics.log(.err, "schedule", message) catch {};
     }
 
-    /// Registers relationship type `T` (`pub const relationship = .{ ... }`) with this App's relationship
-    /// registry, attaching its edges to the App's world. Registering again does nothing. The App must
-    /// stay at this address after registration, because the sets keep a pointer to its world.
     /// Creates a child `SubApp` with its own world, resources, scheduler and buffers. The only data it can
     /// share with the parent is read-only metadata attached with `attachSharedMetadata`. A `manual` child runs
     /// only through `tickSubApp`; a `fixed_with_parent` child is ticked once per parent fixed step, inside
@@ -909,8 +900,11 @@ pub const App = struct {
         try sub_app_mod.SharedMetadataRegistry.detachFrom(target, id);
     }
 
+    /// Registers relationship type `T` (`pub const relationship = .{ ... }`) with this App's world's relation registry
+    /// (`World.relations`), attaching its edges to the world. Registering again does nothing. The App must stay at
+    /// this address after registration, because the sets keep a pointer to its world. Errors: `OutOfMemory`.
     pub fn registerRelationship(self: *App, comptime T: type) !void {
-        try self.relationships.register(T, &self.world);
+        try self.world.relations.register(T, &self.world);
     }
 
     /// Registers the message channel for `T` (see `core/messages.zig`) so that

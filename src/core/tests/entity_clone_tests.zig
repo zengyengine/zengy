@@ -112,9 +112,9 @@ const Tree = struct {
         const root = try app.world.spawn();
         const child = try app.world.spawn();
         const grandchild = try app.world.spawn();
-        _ = try app.relationships.connect(ChildOf, root, outside);
-        _ = try app.relationships.connect(ChildOf, child, root);
-        _ = try app.relationships.connect(ChildOf, grandchild, child);
+        _ = try app.world.relations.connect(ChildOf, root, outside);
+        _ = try app.world.relations.connect(ChildOf, child, root);
+        _ = try app.world.relations.connect(ChildOf, grandchild, child);
         try app.world.set(child, Aim, .{ .target = grandchild, .weight = 1 });
         try app.world.set(grandchild, Aim, .{ .target = outside, .weight = 2 });
         return .{ .outside = outside, .root = root, .child = child, .grandchild = grandchild };
@@ -216,15 +216,15 @@ test "subtree clone remaps internal references and keeps outside targets under k
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
     const tree = try Tree.build(&app);
-    const edges_before = try app.relationships.count(ChildOf);
+    const edges_before = try app.world.relations.count(ChildOf);
 
     var result = try app.world.cloneEntities(testing.allocator, .{
         .roots = &.{tree.root},
         .include_descendants = true,
-        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.world.relations),
         .external_refs = .keep_external,
         .components = &aim_rules,
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     });
     defer result.deinit(testing.allocator);
 
@@ -232,18 +232,18 @@ test "subtree clone remaps internal references and keeps outside targets under k
     const child_c = result.remap.get(tree.child).?;
     const grand_c = result.remap.get(tree.grandchild).?;
     try testing.expectEqual(@as(usize, 3), result.remap.count());
-    try testing.expect(try app.relationships.contains(ChildOf, root_c, tree.outside));
-    try testing.expect(try app.relationships.contains(ChildOf, child_c, root_c));
-    try testing.expect(try app.relationships.contains(ChildOf, grand_c, child_c));
-    try testing.expectEqual(edges_before + 3, try app.relationships.count(ChildOf));
+    try testing.expect(try app.world.relations.contains(ChildOf, root_c, tree.outside));
+    try testing.expect(try app.world.relations.contains(ChildOf, child_c, root_c));
+    try testing.expect(try app.world.relations.contains(ChildOf, grand_c, child_c));
+    try testing.expectEqual(edges_before + 3, try app.world.relations.count(ChildOf));
 
     try testing.expectEqual(grand_c.toU64(), app.world.getConst(child_c, Aim).?.target.toU64());
     try testing.expectEqual(tree.outside.toU64(), app.world.getConst(grand_c, Aim).?.target.toU64());
     try testing.expectEqual(@as(u32, 2), app.world.getConst(grand_c, Aim).?.weight);
 
     // The source subtree is untouched: its edges and references still point at its own entities.
-    try testing.expect(try app.relationships.contains(ChildOf, tree.root, tree.outside));
-    try testing.expect(try app.relationships.contains(ChildOf, tree.child, tree.root));
+    try testing.expect(try app.world.relations.contains(ChildOf, tree.root, tree.outside));
+    try testing.expect(try app.world.relations.contains(ChildOf, tree.child, tree.root));
     try testing.expectEqual(tree.grandchild.toU64(), app.world.getConst(tree.child, Aim).?.target.toU64());
     try testing.expectEqual(tree.outside.toU64(), app.world.getConst(tree.grandchild, Aim).?.target.toU64());
 }
@@ -252,26 +252,26 @@ test "clear policy drops outside edges and nulls stored references to outside en
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
     const tree = try Tree.build(&app);
-    const edges_before = try app.relationships.count(ChildOf);
+    const edges_before = try app.world.relations.count(ChildOf);
 
     var result = try app.world.cloneEntities(testing.allocator, .{
         .roots = &.{tree.root},
         .include_descendants = true,
-        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.world.relations),
         .external_refs = .clear,
         .components = &aim_rules,
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     });
     defer result.deinit(testing.allocator);
 
     const root_c = result.remap.get(tree.root).?;
     const child_c = result.remap.get(tree.child).?;
     const grand_c = result.remap.get(tree.grandchild).?;
-    var parents = app.relationships.relatedTo(ChildOf, root_c);
+    var parents = app.world.relations.relatedTo(ChildOf, root_c);
     try testing.expect(parents.next() == null);
-    try testing.expect(try app.relationships.contains(ChildOf, child_c, root_c));
-    try testing.expect(try app.relationships.contains(ChildOf, grand_c, child_c));
-    try testing.expectEqual(edges_before + 2, try app.relationships.count(ChildOf));
+    try testing.expect(try app.world.relations.contains(ChildOf, child_c, root_c));
+    try testing.expect(try app.world.relations.contains(ChildOf, grand_c, child_c));
+    try testing.expectEqual(edges_before + 2, try app.world.relations.count(ChildOf));
     try testing.expectEqual(grand_c.toU64(), app.world.getConst(child_c, Aim).?.target.toU64());
     try testing.expect(!app.world.getConst(grand_c, Aim).?.target.isValid());
 }
@@ -281,18 +281,18 @@ test "error policy rejects a component reference to an outside entity and leaves
     defer app.deinit();
     const tree = try Tree.build(&app);
     const entities_before = app.world.entity_count;
-    const edges_before = try app.relationships.count(ChildOf);
+    const edges_before = try app.world.relations.count(ChildOf);
 
     try testing.expectError(error.ExternalReference, app.world.cloneEntities(testing.allocator, .{
         .roots = &.{tree.root},
         .include_descendants = true,
-        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.world.relations),
         .external_refs = .@"error",
         .components = &aim_rules,
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     }));
     try testing.expectEqual(entities_before, app.world.entity_count);
-    try testing.expectEqual(edges_before, try app.relationships.count(ChildOf));
+    try testing.expectEqual(edges_before, try app.world.relations.count(ChildOf));
     try testing.expectEqual(tree.outside.toU64(), app.world.getConst(tree.grandchild, Aim).?.target.toU64());
 }
 
@@ -303,20 +303,20 @@ test "error policy rejects a relationship edge to an outside entity and rolls th
     const outside = try app.world.spawn();
     const root = try app.world.spawn();
     const child = try app.world.spawn();
-    _ = try app.relationships.connect(ChildOf, root, outside);
-    _ = try app.relationships.connect(ChildOf, child, root);
+    _ = try app.world.relations.connect(ChildOf, root, outside);
+    _ = try app.world.relations.connect(ChildOf, child, root);
     const entities_before = app.world.entity_count;
-    const edges_before = try app.relationships.count(ChildOf);
+    const edges_before = try app.world.relations.count(ChildOf);
 
     // No component is involved, so the only external reference is the edge root -> outside. The clones
     // of root and child are spawned before the edge is planned, and they must be despawned again.
     try testing.expectError(error.ExternalReference, app.world.cloneEntities(testing.allocator, .{
         .roots = &.{ root, child },
         .external_refs = .@"error",
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     }));
     try testing.expectEqual(entities_before, app.world.entity_count);
-    try testing.expectEqual(edges_before, try app.relationships.count(ChildOf));
+    try testing.expectEqual(edges_before, try app.world.relations.count(ChildOf));
 }
 
 test "self and cross references between cloned entities point at the clones" {
@@ -325,9 +325,9 @@ test "self and cross references between cloned entities point at the clones" {
     try app.registerRelationship(Likes);
     const a = try app.world.spawn();
     const b = try app.world.spawn();
-    _ = try app.relationships.connect(Likes, a, a);
-    _ = try app.relationships.connect(Likes, a, b);
-    _ = try app.relationships.connect(Likes, b, a);
+    _ = try app.world.relations.connect(Likes, a, a);
+    _ = try app.world.relations.connect(Likes, a, b);
+    _ = try app.world.relations.connect(Likes, b, a);
     try app.world.set(a, Aim, .{ .target = a, .weight = 0 });
     try app.world.set(b, Aim, .{ .target = a, .weight = 0 });
 
@@ -335,16 +335,16 @@ test "self and cross references between cloned entities point at the clones" {
         .roots = &.{ a, b },
         .external_refs = .@"error",
         .components = &aim_rules,
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     });
     defer result.deinit(testing.allocator);
 
     const a2 = result.remap.get(a).?;
     const b2 = result.remap.get(b).?;
-    try testing.expect(try app.relationships.contains(Likes, a2, a2));
-    try testing.expect(try app.relationships.contains(Likes, a2, b2));
-    try testing.expect(try app.relationships.contains(Likes, b2, a2));
-    try testing.expectEqual(@as(usize, 6), try app.relationships.count(Likes));
+    try testing.expect(try app.world.relations.contains(Likes, a2, a2));
+    try testing.expect(try app.world.relations.contains(Likes, a2, b2));
+    try testing.expect(try app.world.relations.contains(Likes, b2, a2));
+    try testing.expectEqual(@as(usize, 6), try app.world.relations.count(Likes));
     try testing.expectEqual(a2.toU64(), app.world.getConst(a2, Aim).?.target.toU64());
     try testing.expectEqual(a2.toU64(), app.world.getConst(b2, Aim).?.target.toU64());
     try testing.expectEqual(a.toU64(), app.world.getConst(a, Aim).?.target.toU64());
@@ -356,26 +356,26 @@ test "keeping an outside target of a one-target relation is a conflict; clearing
     try app.registerRelationship(Pilots);
     const pilot = try app.world.spawn();
     const ship = try app.world.spawn();
-    _ = try app.relationships.connect(Pilots, pilot, ship);
+    _ = try app.world.relations.connect(Pilots, pilot, ship);
     const entities_before = app.world.entity_count;
 
     try testing.expectError(error.RelationshipCardinalityConflict, app.world.cloneEntities(testing.allocator, .{
         .roots = &.{pilot},
         .external_refs = .keep_external,
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     }));
     try testing.expectEqual(entities_before, app.world.entity_count);
-    try testing.expectEqual(@as(usize, 1), try app.relationships.count(Pilots));
+    try testing.expectEqual(@as(usize, 1), try app.world.relations.count(Pilots));
 
     var result = try app.world.cloneEntities(testing.allocator, .{
         .roots = &.{pilot},
         .external_refs = .clear,
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     });
     defer result.deinit(testing.allocator);
     const copy = result.remap.get(pilot).?;
-    try testing.expectEqual(@as(usize, 1), try app.relationships.count(Pilots));
-    var pilots = app.relationships.relatedTo(Pilots, copy);
+    try testing.expectEqual(@as(usize, 1), try app.world.relations.count(Pilots));
+    var pilots = app.world.relations.relatedTo(Pilots, copy);
     try testing.expect(pilots.next() == null);
 }
 
@@ -388,28 +388,28 @@ test "deep hierarchies clone without recursion and keep every internal edge" {
     const chain_length: usize = 300;
     for (1..chain_length) |_| {
         const next = try app.world.spawn();
-        _ = try app.relationships.connect(ChildOf, next, previous);
+        _ = try app.world.relations.connect(ChildOf, next, previous);
         previous = next;
     }
     const leaf = previous;
-    try testing.expectEqual(chain_length - 1, try app.relationships.count(ChildOf));
+    try testing.expectEqual(chain_length - 1, try app.world.relations.count(ChildOf));
 
     var result = try app.world.cloneEntities(testing.allocator, .{
         .roots = &.{root},
         .include_descendants = true,
-        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.world.relations),
         .external_refs = .clear,
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     });
     defer result.deinit(testing.allocator);
 
     try testing.expectEqual(chain_length, result.remap.count());
-    try testing.expectEqual(2 * (chain_length - 1), try app.relationships.count(ChildOf));
-    var leaf_parents = app.relationships.relatedTo(ChildOf, leaf);
+    try testing.expectEqual(2 * (chain_length - 1), try app.world.relations.count(ChildOf));
+    var leaf_parents = app.world.relations.relatedTo(ChildOf, leaf);
     const leaf_parent = leaf_parents.next().?;
     const leaf_copy = result.remap.get(leaf).?;
     const parent_copy = result.remap.get(leaf_parent).?;
-    try testing.expect(try app.relationships.contains(ChildOf, leaf_copy, parent_copy));
+    try testing.expect(try app.world.relations.contains(ChildOf, leaf_copy, parent_copy));
 }
 
 test "clones fire insert hooks and inherit the source visibility gate" {
@@ -465,14 +465,14 @@ test "allocation failure at any step leaves no partial clone" {
     try app.world.set(tree.child, Health, .{ .current = 3, .max = 3 });
 
     const entities_before = app.world.entity_count;
-    const edges_before = try app.relationships.count(ChildOf);
+    const edges_before = try app.world.relations.count(ChildOf);
     const plan: engine.EntityClonePlan = .{
         .roots = &.{tree.root},
         .include_descendants = true,
-        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.world.relations),
         .external_refs = .keep_external,
         .components = &full_rules,
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     };
 
     // Attempt k fails the k-th allocation counted from the start of that attempt. The loop ends at the first
@@ -487,7 +487,7 @@ test "allocation failure at any step leaves no partial clone" {
         } else |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             try testing.expectEqual(entities_before, app.world.entity_count);
-            try testing.expectEqual(edges_before, try app.relationships.count(ChildOf));
+            try testing.expectEqual(edges_before, try app.world.relations.count(ChildOf));
             failures += 1;
             if (failures > 10_000) return error.TestUnexpectedResult;
         }
@@ -497,7 +497,7 @@ test "allocation failure at any step leaves no partial clone" {
 
     try testing.expect(failures > 10);
     try testing.expectEqual(entities_before + 3, app.world.entity_count);
-    try testing.expectEqual(edges_before + 3, try app.relationships.count(ChildOf));
+    try testing.expectEqual(edges_before + 3, try app.world.relations.count(ChildOf));
     const child_copy = result.remap.get(tree.child).?;
     try testing.expectEqual(@as(u32, 3), app.world.getConst(child_copy, Health).?.current);
     try testing.expectEqual(result.remap.get(tree.grandchild).?.toU64(), app.world.getConst(child_copy, Aim).?.target.toU64());
@@ -582,9 +582,9 @@ const Counts = struct {
 fn countsOf(app: *engine.App) !Counts {
     return .{
         .entities = app.world.entity_count,
-        .child_of = try app.relationships.count(ChildOf),
-        .likes = try app.relationships.count(Likes),
-        .pilots = try app.relationships.count(Pilots),
+        .child_of = try app.world.relations.count(ChildOf),
+        .likes = try app.world.relations.count(Likes),
+        .pilots = try app.world.relations.count(Pilots),
     };
 }
 
@@ -815,19 +815,19 @@ test "descendants are found through hidden edges: a hidden child is cloned with 
     var gate = engine.VisibilityGate{};
     const hidden_child = try app.world.spawnGated(&gate);
     const leaf = try app.world.spawn();
-    _ = try app.relationships.connect(ChildOf, hidden_child, root);
-    _ = try app.relationships.connect(ChildOf, leaf, hidden_child);
+    _ = try app.world.relations.connect(ChildOf, hidden_child, root);
+    _ = try app.world.relations.connect(ChildOf, leaf, hidden_child);
     try app.world.set(hidden_child, Health, .{ .current = 3, .max = 3 });
-    const edges_before = try app.relationships.count(ChildOf);
+    const edges_before = try app.world.relations.count(ChildOf);
 
     // The hierarchy walk (`childrenOf`) does not filter by visibility, so the hidden child and its leaf are cloned.
     var result = try app.world.cloneEntities(testing.allocator, .{
         .roots = &.{root},
         .include_descendants = true,
-        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.world.relations),
         .external_refs = .clear,
         .components = &full_rules,
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     });
     defer result.deinit(testing.allocator);
 
@@ -835,9 +835,9 @@ test "descendants are found through hidden edges: a hidden child is cloned with 
     const hidden_copy = result.remap.get(hidden_child).?;
     const leaf_c = result.remap.get(leaf).?;
     try testing.expectEqual(@as(usize, 3), result.remap.count());
-    try testing.expectEqual(edges_before + 2, try app.relationships.count(ChildOf));
-    try testing.expect(try app.relationships.contains(ChildOf, hidden_copy, root_c));
-    try testing.expect(try app.relationships.contains(ChildOf, leaf_c, hidden_copy));
+    try testing.expectEqual(edges_before + 2, try app.world.relations.count(ChildOf));
+    try testing.expect(try app.world.relations.contains(ChildOf, hidden_copy, root_c));
+    try testing.expect(try app.world.relations.contains(ChildOf, leaf_c, hidden_copy));
     try testing.expect(app.world.visibilityGateOf(hidden_copy) == &gate);
     try testing.expect(!app.world.isVisible(hidden_copy));
     try testing.expect(app.world.isVisible(root_c));
@@ -871,17 +871,17 @@ test "a self reference of a one-target relation clones to a self reference of th
     defer app.deinit();
     try app.registerRelationship(Pilots);
     const pilot = try app.world.spawn();
-    try testing.expect(try app.relationships.connect(Pilots, pilot, pilot));
+    try testing.expect(try app.world.relations.connect(Pilots, pilot, pilot));
 
     var result = try app.world.cloneEntities(testing.allocator, .{
         .roots = &.{pilot},
         .external_refs = .@"error",
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     });
     defer result.deinit(testing.allocator);
     const copy = result.remap.get(pilot).?;
-    try testing.expect(try app.relationships.contains(Pilots, copy, copy));
-    try testing.expectEqual(@as(usize, 2), try app.relationships.count(Pilots));
+    try testing.expect(try app.world.relations.contains(Pilots, copy, copy));
+    try testing.expectEqual(@as(usize, 2), try app.world.relations.count(Pilots));
 }
 
 test "one-to-many: a parent with several children clones every child under the copy of the parent" {
@@ -892,24 +892,24 @@ test "one-to-many: a parent with several children clones every child under the c
     var kids: [3]engine.EntityHandle = undefined;
     for (&kids) |*kid| {
         kid.* = try app.world.spawn();
-        try testing.expect(try app.relationships.connect(ChildOf, kid.*, root));
+        try testing.expect(try app.world.relations.connect(ChildOf, kid.*, root));
     }
 
     var result = try app.world.cloneEntities(testing.allocator, .{
         .roots = &.{root},
         .include_descendants = true,
-        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.world.relations),
         .external_refs = .clear,
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     });
     defer result.deinit(testing.allocator);
     const root_copy = result.remap.get(root).?;
     try testing.expectEqual(@as(usize, 4), result.remap.count());
-    try testing.expectEqual(@as(usize, 6), try app.relationships.count(ChildOf));
+    try testing.expectEqual(@as(usize, 6), try app.world.relations.count(ChildOf));
     for (kids) |kid| {
-        try testing.expect(try app.relationships.contains(ChildOf, result.remap.get(kid).?, root_copy));
+        try testing.expect(try app.world.relations.contains(ChildOf, result.remap.get(kid).?, root_copy));
     }
-    var copies = app.relationships.relatedFrom(ChildOf, root_copy);
+    var copies = app.world.relations.relatedFrom(ChildOf, root_copy);
     var found: usize = 0;
     while (copies.next()) |_| found += 1;
     try testing.expectEqual(@as(usize, 3), found);
@@ -922,19 +922,19 @@ test "many-to-many: a complete graph with self loops clones to a complete copy" 
     var nodes: [3]engine.EntityHandle = undefined;
     for (&nodes) |*node| node.* = try app.world.spawn();
     for (nodes) |from| {
-        for (nodes) |to| try testing.expect(try app.relationships.connect(Likes, from, to));
+        for (nodes) |to| try testing.expect(try app.world.relations.connect(Likes, from, to));
     }
 
     var result = try app.world.cloneEntities(testing.allocator, .{
         .roots = &nodes,
         .external_refs = .@"error",
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     });
     defer result.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 18), try app.relationships.count(Likes));
+    try testing.expectEqual(@as(usize, 18), try app.world.relations.count(Likes));
     for (nodes) |from| {
         for (nodes) |to| {
-            try testing.expect(try app.relationships.contains(Likes, result.remap.get(from).?, result.remap.get(to).?));
+            try testing.expect(try app.world.relations.contains(Likes, result.remap.get(from).?, result.remap.get(to).?));
         }
     }
 }
@@ -949,7 +949,7 @@ test "deep subtree: a chain of 2500 entities clones and keeps every edge" {
     defer testing.allocator.free(nodes);
     for (nodes) |*node| node.* = try app.world.spawn();
     for (nodes[0 .. length - 1], nodes[1..]) |child, parent| {
-        _ = try app.relationships.connect(ChildOf, child, parent);
+        _ = try app.world.relations.connect(ChildOf, child, parent);
     }
     // The bottom entity refers to the top one, so the copy must remap a stored handle across the whole chain.
     try app.world.set(nodes[0], Aim, .{ .target = nodes[length - 1], .weight = 7 });
@@ -957,17 +957,17 @@ test "deep subtree: a chain of 2500 entities clones and keeps every edge" {
     var result = try app.world.cloneEntities(testing.allocator, .{
         .roots = &.{nodes[length - 1]},
         .include_descendants = true,
-        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.world.relations),
         .external_refs = .clear,
         .components = &aim_rules,
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     });
     defer result.deinit(testing.allocator);
 
     try testing.expectEqual(length, result.remap.count());
-    try testing.expectEqual(2 * (length - 1), try app.relationships.count(ChildOf));
+    try testing.expectEqual(2 * (length - 1), try app.world.relations.count(ChildOf));
     for (nodes[0 .. length - 1], nodes[1..]) |child, parent| {
-        try testing.expect(try app.relationships.contains(ChildOf, result.remap.get(child).?, result.remap.get(parent).?));
+        try testing.expect(try app.world.relations.contains(ChildOf, result.remap.get(child).?, result.remap.get(parent).?));
     }
     const bottom_copy = result.remap.get(nodes[0]).?;
     try testing.expectEqual(result.remap.get(nodes[length - 1]).?.toU64(), app.world.getConst(bottom_copy, Aim).?.target.toU64());
@@ -986,13 +986,13 @@ test "allocation failure at every point of a multi-relation clone rolls back ent
     const root = try app.world.spawn();
     const child = try app.world.spawn();
     const leaf = try app.world.spawn();
-    _ = try app.relationships.connect(ChildOf, root, outside);
-    _ = try app.relationships.connect(ChildOf, child, root);
-    _ = try app.relationships.connect(ChildOf, leaf, child);
-    _ = try app.relationships.connect(Likes, root, root);
-    _ = try app.relationships.connect(Likes, child, leaf);
-    _ = try app.relationships.connect(Likes, leaf, child);
-    _ = try app.relationships.connect(Pilots, child, leaf);
+    _ = try app.world.relations.connect(ChildOf, root, outside);
+    _ = try app.world.relations.connect(ChildOf, child, root);
+    _ = try app.world.relations.connect(ChildOf, leaf, child);
+    _ = try app.world.relations.connect(Likes, root, root);
+    _ = try app.world.relations.connect(Likes, child, leaf);
+    _ = try app.world.relations.connect(Likes, leaf, child);
+    _ = try app.world.relations.connect(Pilots, child, leaf);
     try app.world.set(root, Health, .{ .current = 9, .max = 9 });
     try app.world.set(root, Aim, .{ .target = root, .weight = 1 });
     try app.world.set(child, Hooked, .{ .value = 4 });
@@ -1005,10 +1005,10 @@ test "allocation failure at every point of a multi-relation clone rolls back ent
     const plan: engine.EntityClonePlan = .{
         .roots = &.{root},
         .include_descendants = true,
-        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.world.relations),
         .external_refs = .clear,
         .components = &sweep_rules,
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     };
 
     // Attempt k fails the k-th allocation of that attempt, until an attempt succeeds, so every allocation point is hit.
@@ -1051,6 +1051,6 @@ test "allocation failure at every point of a multi-relation clone rolls back ent
     try testing.expectEqual(@as(u32, 9), app.world.getConst(root_copy, Health).?.current);
     try testing.expectEqual(@as(u32, 4), app.world.getConst(child_copy, Hooked).?.value);
     try testing.expect(!app.world.getConst(leaf_copy, Aim).?.target.isValid());
-    try testing.expect(try app.relationships.contains(ChildOf, child_copy, root_copy));
-    try testing.expect(try app.relationships.contains(Pilots, child_copy, leaf_copy));
+    try testing.expect(try app.world.relations.contains(ChildOf, child_copy, root_copy));
+    try testing.expect(try app.world.relations.contains(Pilots, child_copy, leaf_copy));
 }

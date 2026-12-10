@@ -637,9 +637,10 @@ fn reaches(allocator: std.mem.Allocator, set: anytype, from: EntityHandle, to: E
     return false;
 }
 
-/// Relationship sets of one `App`, one per relationship type. Each set is attached to the App's world,
-/// so despawning an entity removes its edges. Methods take the relationship type, so one registry
-/// holds any number of kinds.
+/// Relationship sets of one World, one per relationship type. Each set is attached to that World, so despawning an
+/// entity removes its edges. The World owns the registry (`World.relations`), and so does the scene hierarchy
+/// (`scene.graph.ChildOf`). Methods take the relationship type, so one registry holds any number of kinds.
+/// Ownership: `Registry.deinit` detaches and frees every set, and it must run while the World is alive.
 pub const Registry = struct {
     allocator: std.mem.Allocator,
     entries: std.AutoHashMapUnmanaged(usize, Entry) = .empty,

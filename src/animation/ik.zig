@@ -261,7 +261,7 @@ fn entityWorldRot(world: *const engine.World, entity: engine.EntityHandle, depth
     if (world.getConst(entity, LocalTransform3D)) |lxf| {
         local_rot = pose.normalizeQuat(lxf.rotation);
     }
-    if (world.getConst(entity, scene.Parent)) |p| {
+    if (scene.graph.parentView(world, entity)) |p| {
         const parent_rot = entityWorldRot(world, p.entity, depth + 1);
         return pose.normalizeQuat(pose.quatMul(parent_rot, local_rot));
     }
@@ -275,7 +275,7 @@ fn computeAndUpdateGlobal(world: *engine.World, entity: engine.EntityHandle, dep
         return null;
     };
     const lm = scene.incremental.trs4(local.*);
-    if (world.getConst(entity, scene.Parent)) |p| {
+    if (scene.graph.parentView(world, entity)) |p| {
         if (computeAndUpdateGlobal(world, p.entity, depth + 1)) |pm| {
             const m = scene.incremental.mul4(pm, lm);
             if (world.get(entity, GlobalTransform3D)) |g| g.m = m;
@@ -318,7 +318,7 @@ pub fn applyIKSystem(ctx: *engine.SystemContext) !void {
     var look_q = try ctx.query(.{
         .read = .{LookAtConstraintComponent},
         .write = .{LocalTransform3D},
-        .optional = .{ GlobalTransform3D, IKRig, scene.Parent },
+        .optional = .{ GlobalTransform3D, IKRig },
     });
     defer look_q.deinit();
 
@@ -340,7 +340,7 @@ pub fn applyIKSystem(ctx: *engine.SystemContext) !void {
         else
             comp.target_position;
 
-        const parent_rot: [4]f32 = if (ctx.world.getConst(row.entity, scene.Parent)) |p|
+        const parent_rot: [4]f32 = if (scene.graph.parentView(ctx.world, row.entity)) |p|
             entityWorldRot(ctx.world, p.entity, 0)
         else
             .{ 0.0, 0.0, 0.0, 1.0 };
@@ -388,7 +388,7 @@ pub fn applyIKSystem(ctx: *engine.SystemContext) !void {
         const res = TwoBoneIK.solveTwoBone(root_pos, mid_pos, end_pos, target, comp.pole_position);
 
         if (ctx.world.get(comp.root_entity, LocalTransform3D)) |rlxf| {
-            const root_parent_rot: [4]f32 = if (ctx.world.getConst(comp.root_entity, scene.Parent)) |p|
+            const root_parent_rot: [4]f32 = if (scene.graph.parentView(ctx.world, comp.root_entity)) |p|
                 entityWorldRot(ctx.world, p.entity, 0)
             else
                 .{ 0.0, 0.0, 0.0, 1.0 };
@@ -399,7 +399,7 @@ pub fn applyIKSystem(ctx: *engine.SystemContext) !void {
             _ = computeAndUpdateGlobal(ctx.world, comp.root_entity, 0);
         }
         if (ctx.world.get(comp.mid_entity, LocalTransform3D)) |mlxf| {
-            const mid_parent_rot: [4]f32 = if (ctx.world.getConst(comp.mid_entity, scene.Parent)) |p|
+            const mid_parent_rot: [4]f32 = if (scene.graph.parentView(ctx.world, comp.mid_entity)) |p|
                 entityWorldRot(ctx.world, p.entity, 0)
             else
                 .{ 0.0, 0.0, 0.0, 1.0 };

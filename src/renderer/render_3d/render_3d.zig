@@ -1155,7 +1155,7 @@ pub fn spawnGltfScene(
         for (node.children) |child_idx| {
             if (child_idx < node_entities.len) {
                 if (node_entities[child_idx]) |child_ent| {
-                    try world.set(child_ent, scene.Parent, .{ .entity = parent_ent });
+                    try scene.graph.reparent(world, child_ent, parent_ent, .{});
                 }
             }
         }
@@ -1229,7 +1229,7 @@ pub fn spawnGltfScene(
                         spawned_entities.appendAssumeCapacity(prim_ent);
                         try world.set(prim_ent, scene.incremental.LocalTransform3D, .{});
                         try world.set(prim_ent, scene.incremental.GlobalTransform3D, .{});
-                        try world.set(prim_ent, scene.Parent, .{ .entity = parent_ent });
+                        try scene.graph.reparent(world, prim_ent, parent_ent, .{});
                         if (node.skin != null) {
                             try world.set(prim_ent, scene.skin.SkinBinding, .{ .skeleton = parent_ent });
                         }
@@ -1239,7 +1239,6 @@ pub fn spawnGltfScene(
             }
         }
     }
-    try scene.graph.rebuildLinks(world);
 
     var root_entity: ?engine.EntityHandle = null;
     for (scene_root.nodes) |r_idx| {

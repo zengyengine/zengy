@@ -1508,11 +1508,8 @@ test "spawnGltfScene creates ECS hierarchy with SceneInstance, LocalTransform3D,
     }
 
     {
-        var parent_q = try world.query(.{ .read = .{scene.Parent} });
-        defer parent_q.deinit();
-        var parent_count: usize = 0;
-        while (parent_q.next()) |_| parent_count += 1;
-        try testing.expectEqual(@as(usize, 2), parent_count);
+        // One ChildOf edge per child link: the count is the number of parent links in the hierarchy.
+        try testing.expectEqual(@as(usize, 2), try world.relations.count(scene.graph.ChildOf));
     }
 
     {
@@ -1818,7 +1815,7 @@ test "P1-03: spawnGltfScene filters by scene_index and rolls back transactionall
     try testing.expect(world.getConst(imported_root, ImportedSceneMarker) != null);
     const imported_collider = inst0.findNodeByStableId("village.house.collider").?;
     const collider_transform = world.getConst(imported_collider, scene.incremental.LocalTransform3D).?;
-    try testing.expectEqual(imported_root, world.getConst(imported_collider, scene.Parent).?.entity);
+    try testing.expectEqual(imported_root, scene.graph.parentView(&world, imported_collider).?.entity);
     try testing.expectApproxEqAbs(@as(f32, 0.25), collider_transform.translation[0], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 1.5), collider_transform.translation[1], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, -0.5), collider_transform.translation[2], 1e-5);
@@ -2809,7 +2806,7 @@ test "debug UAL1_Standard Idle_Loop joint matrices" {
             const j6 = sm.joints[6];
             const j6_gt = app.world.getConst(j6, scene.incremental.GlobalTransform3D).?.m;
             const j6_lt = app.world.getConst(j6, scene.incremental.LocalTransform3D).?;
-            const j6_p = app.world.getConst(j6, scene.Parent);
+            const j6_p = scene.graph.parentView(&app.world, j6);
             std.debug.print("Head j6_gt trans=({d:.3},{d:.3},{d:.3}) lt_trans=({d:.3},{d:.3},{d:.3}) has_parent={} jm6=({d:.3},{d:.3},{d:.3})\n", .{
                 j6_gt[12],            j6_gt[13],            j6_gt[14],
                 j6_lt.translation[0], j6_lt.translation[1], j6_lt.translation[2],

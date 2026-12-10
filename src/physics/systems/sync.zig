@@ -216,10 +216,6 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
     try collectDirtyEntities(ctx, components.Sleeping, sleeping_dirty, svc.allocator);
     try collectDirtyEntities(ctx, components.BodyEnabled, enabled_dirty, svc.allocator);
     try collectDirtyEntities(ctx, components.Joint, joint_dirty, svc.allocator);
-    var parent_removed = ctx.removedSince(scene.Parent);
-    while (parent_removed.next()) |e| {
-        try body_dirty.put(svc.allocator, e, {});
-    }
     var retry_it = svc.pending_collider_retries.keyIterator();
     while (retry_it.next()) |ep| {
         try collider_dirty.put(svc.allocator, ep.*, {});
@@ -251,7 +247,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
         var body_id = svc.entity_to_body.get(e) orelse 0;
         if (body_id == 0) {
             // Reject unsupported hierarchy or non-unit scale explicitly rather than creating misaligned bodies.
-            if (ctx.world.has(e, scene.Parent) or !isUnitScale(xf.scale)) {
+            if ((scene.graph.parentOf(ctx.world, e) != null) or !isUnitScale(xf.scale)) {
                 ctx.diagnostics.log(.warn, "physics", "RigidBody entity has Parent or non-unit scale (unsupported in Phase 1); skipped") catch {};
                 try svc.failed_entities.put(svc.allocator, e, .{ .epoch = svc.backend_epoch, .reason = .invalid_hierarchy_or_scale });
                 try ctx.commands.set(e, components.PhysicsBodyHandle, .{
@@ -340,7 +336,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             }
         } else {
             // Runtime check: if Parent or non-unit scale was added after creation, destroy body and mark failed.
-            if (ctx.world.has(e, scene.Parent) or !isUnitScale(xf.scale)) {
+            if ((scene.graph.parentOf(ctx.world, e) != null) or !isUnitScale(xf.scale)) {
                 ctx.diagnostics.log(.warn, "physics", "RigidBody entity gained Parent or non-unit scale at runtime; body destroyed") catch {};
                 svc.destroyBodyInternal(body_id);
                 try svc.failed_entities.put(svc.allocator, e, .{ .epoch = svc.backend_epoch, .reason = .invalid_hierarchy_or_scale });

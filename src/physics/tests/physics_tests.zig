@@ -581,7 +581,7 @@ test "Physics optional component removal, ColliderOf reassignment, multi-collide
     try std.testing.expectEqual(b2, hit2.?.entity);
 
     // Runtime Parent addition destroys backend body and marks failed_entities.
-    try app.world.set(e, scene.Parent, .{ .entity = b1 });
+    try scene.graph.reparent(&app.world, e, b1, .{});
     try app.tickFixed();
     try std.testing.expect(svc.bodyHandleFor(e) == null);
     try std.testing.expect(svc.failed_entities.contains(e));

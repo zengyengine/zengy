@@ -28,6 +28,7 @@ const std = @import("std");
 const tasks_mod = @import("tasks.zig");
 const resources = @import("resources.zig");
 const entity_clone = @import("entity_clone.zig");
+const relationships = @import("relationships.zig");
 
 /// Generational identifier distinguishing separate `World` instances.
 pub const WorldId = packed struct(u64) {
@@ -431,6 +432,10 @@ pub const World = struct {
     despawn_observers: std.ArrayList(DespawnObserver),
     next_despawn_observer_id: DespawnObserverId = 1,
     despawn_observer_dispatch_depth: u32 = 0,
+    /// The relation registry of this World (`core/relationships.zig`). Its sets attach to this World, so a
+    /// despawn removes their edges without mutating the World. The scene hierarchy (`scene.graph.ChildOf`) and
+    /// App relations share this one registry. Owned by the World: `deinit` detaches and frees it.
+    relations: relationships.Registry,
     active_queries: u32,
     entity_count: usize,
     /// True while the scheduler runs systems concurrently: every mutating `World` API (including
@@ -465,6 +470,7 @@ pub const World = struct {
             .membership_words = 1,
             .name_to_type = .empty,
             .despawn_observers = .empty,
+            .relations = relationships.Registry.init(allocator),
             .active_queries = 0,
             .entity_count = 0,
             .gen_tag = (id.index & 0xFF) << 24,
@@ -474,6 +480,8 @@ pub const World = struct {
     /// Destroys all live entities (invoking hooks and observers) and frees all pools and bookkeeping.
     pub fn deinit(self: *World) void {
         self.destroyEntities();
+        // Relation sets detach their despawn observers here, before the observer list is checked and freed.
+        self.relations.deinit();
         std.debug.assert(self.despawn_observer_dispatch_depth == 0);
         std.debug.assert(self.despawn_observers.items.len == 0);
         var it = self.pools.valueIterator();

@@ -152,7 +152,7 @@ pub fn main(init: std.process.Init) !void {
     for (0..999) |_| {
         const c = try app.world.spawn();
         try app.world.set(c, scene.Transform2D, .{ .x = 1, .y = 1 });
-        try app.world.set(c, scene.Parent, .{ .entity = parent });
+        try scene.graph.reparent(&app.world, c, parent, .{});
     }
     const t_sc0 = std.Io.Clock.now(.awake, io);
     try app.run();
@@ -196,7 +196,7 @@ pub fn main(init: std.process.Init) !void {
         for (1..8000) |_| {
             const e = try deep_app.world.spawn();
             try deep_app.world.set(e, scene.Transform2D, .{ .x = 1 });
-            try deep_app.world.set(e, scene.Parent, .{ .entity = prev });
+            try scene.graph.reparent(&deep_app.world, e, prev, .{});
             prev = e;
         }
         const t0 = std.Io.Clock.now(.awake, io);
