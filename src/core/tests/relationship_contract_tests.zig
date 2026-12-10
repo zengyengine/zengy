@@ -611,3 +611,238 @@ test "a planned connect refuses to replace a one-end edge and leaves the graph u
     try testing.expect(try app.world.relations.contains(OwnedBy, s2, other));
     try testing.expect(!(try app.world.relations.contains(OwnedBy, s2, item)));
 }
+
+/// Relation whose owner cannot be unloaded while another owner shares an endpoint with one of its edges.
+const Guards = struct {
+    pub const relationship = .{ .on_owner_unload = .reject };
+};
+
+/// Relation registered by a plugin whose build fails after it.
+const PluginLink = struct {
+    pub const relationship = .{};
+};
+
+/// Relation registered by a plugin that is shut down.
+const ShutdownLink = struct {
+    pub const relationship = .{};
+};
+
+const plugin_a: u64 = 1001;
+const plugin_b: u64 = 1002;
+
+/// Collects the handles that `it` yields, in order, into `out`, and returns the filled prefix.
+fn collectHandles(it: anytype, out: []engine.EntityHandle) ![]engine.EntityHandle {
+    var iterator = it;
+    var count: usize = 0;
+    while (iterator.next()) |next_handle| {
+        if (count == out.len) return error.TooManyHandles;
+        out[count] = next_handle;
+        count += 1;
+    }
+    return out[0..count];
+}
+
+test "relatedTo and relatedFrom yield handles in attach order, also after a removal in the middle" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(Likes);
+    const relations = &app.world.relations;
+
+    const source = try app.world.spawn();
+    const t1 = try app.world.spawn();
+    const t2 = try app.world.spawn();
+    const t3 = try app.world.spawn();
+    const t4 = try app.world.spawn();
+    for ([_]engine.EntityHandle{ t1, t2, t3, t4 }) |target| {
+        try testing.expect(try relations.connect(Likes, source, target));
+    }
+    var buffer: [8]engine.EntityHandle = undefined;
+    try testing.expectEqualSlices(engine.EntityHandle, &.{ t1, t2, t3, t4 }, try collectHandles(relations.relatedTo(Likes, source), &buffer));
+
+    // Removing a middle edge keeps the order of the others; reconnecting it appends it at the end.
+    try testing.expect(try relations.disconnect(Likes, source, t2));
+    try testing.expectEqualSlices(engine.EntityHandle, &.{ t1, t3, t4 }, try collectHandles(relations.relatedTo(Likes, source), &buffer));
+    try testing.expect(try relations.connect(Likes, source, t2));
+    try testing.expectEqualSlices(engine.EntityHandle, &.{ t1, t3, t4, t2 }, try collectHandles(relations.relatedTo(Likes, source), &buffer));
+
+    // Incoming edges of t4 follow the same rule.
+    const other_a = try app.world.spawn();
+    const other_b = try app.world.spawn();
+    const other_c = try app.world.spawn();
+    try testing.expect(try relations.connect(Likes, other_a, t4));
+    try testing.expect(try relations.connect(Likes, other_b, t4));
+    try testing.expect(try relations.connect(Likes, other_c, t4));
+    try testing.expectEqualSlices(engine.EntityHandle, &.{ source, other_a, other_b, other_c }, try collectHandles(relations.relatedFrom(Likes, t4), &buffer));
+    try testing.expect(try relations.disconnect(Likes, other_b, t4));
+    try testing.expectEqualSlices(engine.EntityHandle, &.{ source, other_a, other_c }, try collectHandles(relations.relatedFrom(Likes, t4), &buffer));
+}
+
+test "relatedTo and relatedFrom iterate without allocating once the edges exist" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var app = engine.App.init(failing.allocator(), .{});
+    defer app.deinit();
+    try app.registerRelationship(Likes);
+    const relations = &app.world.relations;
+
+    const hub = try app.world.spawn();
+    const a = try app.world.spawn();
+    const b = try app.world.spawn();
+    const c = try app.world.spawn();
+    try testing.expect(try relations.connect(Likes, hub, a));
+    try testing.expect(try relations.connect(Likes, hub, b));
+    try testing.expect(try relations.connect(Likes, hub, c));
+    try testing.expect(try relations.connect(Likes, a, hub));
+    try testing.expect(try relations.connect(Likes, b, hub));
+
+    var buffer: [8]engine.EntityHandle = undefined;
+    // Every allocation from here on fails. The iterators take no allocator, so they still deliver every edge.
+    failing.fail_index = failing.alloc_index;
+    try testing.expectEqualSlices(engine.EntityHandle, &.{ a, b, c }, try collectHandles(relations.relatedTo(Likes, hub), &buffer));
+    try testing.expectEqualSlices(engine.EntityHandle, &.{ a, b }, try collectHandles(relations.relatedFrom(Likes, hub), &buffer));
+
+    // With allocations allowed, a full walk in both directions must not move the allocation counter.
+    failing.fail_index = std.math.maxInt(usize);
+    const before = failing.alloc_index;
+    var outgoing = relations.relatedTo(Likes, hub);
+    while (outgoing.next()) |_| {}
+    var incoming = relations.relatedFrom(Likes, hub);
+    while (incoming.next()) |_| {}
+    try testing.expectEqual(before, failing.alloc_index);
+}
+
+test "unloading an owner removes its edges and its type, and later despawns do not reach the removed set" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const relations = &app.world.relations;
+    try relations.registerOwned(Likes, &app.world, plugin_a);
+
+    const a = try app.world.spawn();
+    const b = try app.world.spawn();
+    const c = try app.world.spawn();
+    try testing.expect(try relations.connect(Likes, a, b));
+    try testing.expect(try relations.connect(Likes, b, c));
+    try testing.expect(try relations.connect(Likes, a, c));
+
+    try testing.expectEqual(@as(usize, 3), try relations.unloadOwner(plugin_a));
+    try testing.expect(!relations.isRegistered(Likes));
+    try testing.expectError(error.RelationshipNotRegistered, relations.count(Likes));
+    try testing.expectEqual(@as(usize, 0), try relations.unloadOwner(plugin_a));
+
+    // The type comes back empty: the removed edges are gone.
+    try relations.register(Likes, &app.world);
+    try testing.expectEqual(@as(usize, 0), try relations.count(Likes));
+    try testing.expect(!(try relations.contains(Likes, a, b)));
+
+    // The removed set's despawn observer is detached, so despawning its former endpoints is safe.
+    try testing.expect(try app.world.despawn(a));
+    try testing.expect(try app.world.despawn(b));
+    try testing.expect(try app.world.despawn(c));
+    try testing.expectEqual(@as(usize, 0), try relations.count(Likes));
+}
+
+test "a reject relation shared with another owner refuses its unload and keeps its edges" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const relations = &app.world.relations;
+    try relations.registerOwned(Guards, &app.world, plugin_a);
+    try relations.registerOwned(Likes, &app.world, plugin_b);
+
+    const a = try app.world.spawn();
+    const b = try app.world.spawn();
+    const c = try app.world.spawn();
+    try testing.expect(try relations.connect(Guards, a, b));
+    // Shares endpoint `a` with the Guards edge.
+    try testing.expect(try relations.connect(Likes, a, c));
+
+    try testing.expectError(error.RelationshipInUse, relations.unloadOwner(plugin_a));
+    try testing.expect(relations.isRegistered(Guards));
+    try testing.expect(try relations.contains(Guards, a, b));
+    try testing.expect(try relations.contains(Likes, a, c));
+
+    // The other owner's relation keeps the default .detach policy, so its unload removes the shared edge.
+    try testing.expectEqual(@as(usize, 1), try relations.unloadOwner(plugin_b));
+    try testing.expect(!relations.isRegistered(Likes));
+
+    // Nothing is shared now, so the reject relation unloads.
+    try testing.expectEqual(@as(usize, 1), try relations.unloadOwner(plugin_a));
+    try testing.expect(!relations.isRegistered(Guards));
+}
+
+test "unloadOwnerUnchecked removes a reject relation that another owner shares" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const relations = &app.world.relations;
+    try relations.registerOwned(Guards, &app.world, plugin_a);
+    try relations.registerOwned(Likes, &app.world, plugin_b);
+
+    const a = try app.world.spawn();
+    const b = try app.world.spawn();
+    const c = try app.world.spawn();
+    try testing.expect(try relations.connect(Guards, a, b));
+    try testing.expect(try relations.connect(Likes, a, c));
+
+    try testing.expectEqual(@as(usize, 1), try relations.unloadOwnerUnchecked(plugin_a));
+    try testing.expect(!relations.isRegistered(Guards));
+    try testing.expect(try relations.contains(Likes, a, c));
+}
+
+test "two plugins cannot share one relation type, while core registrations keep the type alive" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const relations = &app.world.relations;
+
+    // Two plugins: the first owns the type, a different plugin is refused, the same plugin is a no-op.
+    try relations.registerOwned(Likes, &app.world, plugin_a);
+    try relations.registerOwned(Likes, &app.world, plugin_a);
+    try testing.expectError(error.RelationshipOwnerConflict, relations.registerOwned(Likes, &app.world, plugin_b));
+
+    // A core registration makes the type core-owned, so unloading the plugin keeps it.
+    try relations.register(Likes, &app.world);
+    try testing.expectEqual(@as(usize, 0), try relations.unloadOwner(plugin_a));
+    try testing.expect(relations.isRegistered(Likes));
+
+    // The core registers first: a plugin registering the same type does nothing, and unloading it keeps the type.
+    try relations.register(Pilots, &app.world);
+    try relations.registerOwned(Pilots, &app.world, plugin_b);
+    try testing.expectEqual(@as(usize, 0), try relations.unloadOwner(plugin_b));
+    try testing.expect(relations.isRegistered(Pilots));
+}
+
+test "a plugin's relations are unregistered when a later plugin fails to build" {
+    const LinkPlugin = struct {
+        pub const id = "tests.a03.link";
+        pub fn build(app: *engine.App) !void {
+            try app.registerRelationship(PluginLink);
+        }
+    };
+    const FailingPlugin = struct {
+        pub const id = "tests.a03.failing";
+        pub fn build(_: *engine.App) !void {
+            return error.TestPluginBuildFailed;
+        }
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(LinkPlugin);
+    try app.addPlugin(FailingPlugin);
+    try testing.expectError(error.TestPluginBuildFailed, app.initialize());
+    try testing.expect(!app.world.relations.isRegistered(PluginLink));
+}
+
+test "a plugin's relations are unregistered by shutdown" {
+    const Plugin = struct {
+        pub const id = "tests.a03.shutdown";
+        pub fn build(app: *engine.App) !void {
+            try app.registerRelationship(ShutdownLink);
+        }
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(Plugin);
+    try app.initialize();
+    const a = try app.world.spawn();
+    const b = try app.world.spawn();
+    try testing.expect(try app.world.relations.connect(ShutdownLink, a, b));
+    try app.tryShutdown();
+    try testing.expect(!app.world.relations.isRegistered(ShutdownLink));
+}
