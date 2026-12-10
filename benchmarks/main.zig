@@ -295,15 +295,15 @@ pub fn main(init: std.process.Init) !void {
         var deep3d_app = engine.App.init(allocator, .{});
         defer deep3d_app.deinit();
         try deep3d_app.registerModule(scene.module());
-        const world = &deep3d_app.world;
-        const root = try world.spawn();
-        try world.set(root, scene.incremental.LocalTransform3D, .{ .translation = .{ 0, 0, 1 } });
-        var previous = root;
-        var leaf = root;
+        const deep3d_world = &deep3d_app.world;
+        const deep3d_root = try deep3d_world.spawn();
+        try deep3d_world.set(deep3d_root, scene.incremental.LocalTransform3D, .{ .translation = .{ 0, 0, 1 } });
+        var previous = deep3d_root;
+        var leaf = deep3d_root;
         for (0..depth) |_| {
-            const child = try world.spawn();
-            try world.set(child, scene.incremental.LocalTransform3D, .{ .translation = .{ 0, 0, 1 } });
-            try scene.graph.reparent(world, child, previous, .{});
+            const child = try deep3d_world.spawn();
+            try deep3d_world.set(child, scene.incremental.LocalTransform3D, .{ .translation = .{ 0, 0, 1 } });
+            try scene.graph.reparent(deep3d_world, child, previous, .{});
             previous = child;
             leaf = child;
         }
@@ -314,12 +314,12 @@ pub fn main(init: std.process.Init) !void {
         const t_idle = std.Io.Clock.now(.awake, io);
         try deep3d_app.tick(1.0 / 60.0);
         const idle_ns = elapsedNs(io, t_idle);
-        world.get(root, scene.incremental.LocalTransform3D).?.translation[2] = 2;
+        deep3d_world.get(deep3d_root, scene.incremental.LocalTransform3D).?.translation[2] = 2;
         const t_dirty = std.Io.Clock.now(.awake, io);
         try deep3d_app.tick(1.0 / 60.0);
         const dirty_ns = elapsedNs(io, t_dirty);
         const expected_z: f32 = @floatFromInt(depth + 2);
-        const actual_z = world.getConst(leaf, scene.incremental.GlobalTransform3D).?.m[14];
+        const actual_z = deep3d_world.getConst(leaf, scene.incremental.GlobalTransform3D).?.m[14];
         if (actual_z != expected_z) return error.Deep3DPropagationChecksumMismatch;
         std.debug.print(
             "10b. Incremental 3D propagate (depth {d}, {d} nodes): first {d:.3} ms, idle {d:.3} ms, dirty root {d:.3} ms; leaf z={d:.1}\n",
