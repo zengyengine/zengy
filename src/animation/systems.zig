@@ -26,6 +26,7 @@ pub const GraphHandle = u64;
 const GraphEntry = struct {
     instance: *graph_instance_mod.GraphInstance,
     owner_entity: ?u64 = null,
+    generation: u64 = 1,
 };
 
 /// Event payload posted to `EventBus` under `"animation.event"` when a clip event is crossed.
@@ -106,6 +107,7 @@ pub const AnimationService = struct {
         /// Separate frame-to-frame extractor for the final graph-produced root pose.
         graph_root_extractor: root_motion_mod.RootMotionExtractor = .{},
         graph_root_handle: ?GraphHandle = null,
+        graph_root_generation: u64 = 0,
         graph_root_target: clip_mod.TargetId = 0,
 
         /// Initializes an empty `AnimatorRuntime` with pose buffers backed by `allocator`.
@@ -236,10 +238,40 @@ pub const AnimationService = struct {
         self.allocator.destroy(entry.value.instance);
     }
 
+    /// Atomically replaces a registered graph plan while retaining its stable handle and Animator binding.
+    /// Compatible node state and runtime parameter overrides migrate. On allocation failure both instances and
+    /// the registry remain unchanged. Success consumes `replacement` and releases the old instance.
+    pub fn replaceGraphInstance(self: *AnimationService, handle: GraphHandle, replacement: *graph_instance_mod.GraphInstance) error{
+        UnknownGraphHandle,
+        GraphGenerationCapacityExceeded,
+        OutOfMemory,
+    }!void {
+        const entry = self.graph_instances.getPtr(handle) orelse return error.UnknownGraphHandle;
+        if (entry.generation == std.math.maxInt(u64)) return error.GraphGenerationCapacityExceeded;
+        const fresh = try self.allocator.create(graph_instance_mod.GraphInstance);
+        errdefer self.allocator.destroy(fresh);
+        fresh.* = replacement.*;
+        fresh.migrateCompatibleFrom(entry.instance);
+
+        const old = entry.instance;
+        entry.instance = fresh;
+        entry.generation += 1;
+        replacement.* = undefined;
+        _ = old.deinit();
+        self.allocator.destroy(old);
+    }
+
+    /// Returns the accumulated evaluation time of a registered graph, or null for an unknown handle.
     /// Returns the accumulated evaluation time of a registered graph, or null for an unknown handle.
     pub fn graphTime(self: *const AnimationService, handle: GraphHandle) ?f64 {
         const entry = self.graph_instances.get(handle) orelse return null;
         return entry.instance.time_s;
+    }
+
+    /// Returns the generation for a registered graph handle, incremented by every successful hot replacement.
+    pub fn graphGeneration(self: *const AnimationService, handle: GraphHandle) ?u64 {
+        const entry = self.graph_instances.get(handle) orelse return null;
+        return entry.generation;
     }
 
     /// Binds a graph instance to its first Animator and returns its mutable runtime.
@@ -1932,6 +1964,11 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
             if (rt.graph_root_handle != handle) {
                 rt.graph_root_extractor.reset();
                 rt.graph_root_handle = handle;
+            }
+            const graph_generation = svc.graphGeneration(handle) orelse return error.UnknownGraphHandle;
+            if (rt.graph_root_generation != graph_generation) {
+                rt.graph_root_extractor.reset();
+                rt.graph_root_generation = graph_generation;
             }
             if (rt.graph_root_target != anim.root_bone_target) {
                 rt.graph_root_extractor.reset();

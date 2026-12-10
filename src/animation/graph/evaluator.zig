@@ -185,4 +185,21 @@ pub const Evaluator = struct {
         const bytes = std.mem.sliceAsBytes(self.node_state_storage);
         return bytes[step.state_offset..][0..step.state_size];
     }
+
+    fn nodeStateConst(self: *const Evaluator, step: compiler.Step) []const u8 {
+        const bytes = std.mem.sliceAsBytes(self.node_state_storage);
+        return bytes[step.state_offset..][0..step.state_size];
+    }
+
+    /// Copies persistent bytes between matching steps. Caller validates node identity and declared state size.
+    pub fn copyStepStateFrom(
+        self: *Evaluator,
+        _: *const compiler.CompiledPlan,
+        destination: compiler.Step,
+        source_eval: *const Evaluator,
+        _: *const compiler.CompiledPlan,
+        source: compiler.Step,
+    ) void {
+        @memcpy(self.nodeState(destination), source_eval.nodeStateConst(source));
+    }
 };

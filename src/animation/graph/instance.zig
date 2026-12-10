@@ -52,8 +52,12 @@ pub const GraphInstance = struct {
     clip_leases: []assets.AssetLease(graph.AnimationClip),
     /// Clip payload per plan step, refreshed by each `evaluate` call.
     clip_payloads: []?*const graph.AnimationClip,
+    /// Runtime parameter override flags, flattened in plan-step/parameter order.
+    runtime_param_overrides: []bool,
     /// Accumulated graph time in seconds.
     time_s: f64 = 0,
+    /// Immutable fingerprint captured before runtime parameters are changed.
+    source_fingerprint: u64 = 0,
     runtime_masks: [4]?player_mod.AnimationMask = @splat(null),
     events: [event_capacity]Event = undefined,
     event_head: usize = 0,
@@ -86,6 +90,12 @@ pub const GraphInstance = struct {
         errdefer allocator.free(clip_payloads);
         @memset(clip_payloads, null);
 
+        var param_count: usize = 0;
+        for (owned_plan.steps) |step| param_count += step.params.len;
+        const runtime_param_overrides = try allocator.alloc(bool, param_count);
+        errdefer allocator.free(runtime_param_overrides);
+        @memset(runtime_param_overrides, false);
+
         var table = assets.LeaseTable.init(allocator);
         errdefer _ = table.deinit(service);
         for (owned_plan.steps, clip_leases) |step, *lease| {
@@ -96,6 +106,7 @@ pub const GraphInstance = struct {
                 }
             }
         }
+        const source_fingerprint = owned_plan.fingerprint();
 
         return .{
             .allocator = allocator,
@@ -106,6 +117,8 @@ pub const GraphInstance = struct {
             .eval = eval,
             .clip_leases = clip_leases,
             .clip_payloads = clip_payloads,
+            .runtime_param_overrides = runtime_param_overrides,
+            .source_fingerprint = source_fingerprint,
         };
     }
 
@@ -119,6 +132,7 @@ pub const GraphInstance = struct {
         const leaked = self.table.deinit(self.service);
         self.allocator.free(self.clip_leases);
         self.allocator.free(self.clip_payloads);
+        self.allocator.free(self.runtime_param_overrides);
         self.eval.deinit();
         self.plan.deinit();
         self.* = undefined;
@@ -162,6 +176,51 @@ pub const GraphInstance = struct {
         return true;
     }
 
+    /// Copies compatible per-instance state and runtime parameter overrides from `old`.
+    /// Stateful node bytes migrate only when the whole immutable source fingerprint matches, and then only when
+    /// node name, type ID, and declared state size match. This avoids retaining state across changed dependencies.
+    /// Graph time migrates only when the complete plan fingerprint matches; otherwise it starts at zero.
+    /// Authored parameter defaults in the new plan win unless the matching old value was set at runtime.
+    pub fn migrateCompatibleFrom(self: *GraphInstance, old: *const GraphInstance) void {
+        const same_source = self.source_fingerprint == old.source_fingerprint;
+        var new_param_offset: usize = 0;
+        for (self.plan.steps) |*new_step| {
+            if (findStep(&old.plan, new_step.node_name, new_step.type_id)) |old_step| {
+                if (same_source and new_step.state_size > 0 and new_step.state_size == old_step.state_size) {
+                    self.eval.copyStepStateFrom(&self.plan, new_step.*, &old.eval, &old.plan, old_step.*);
+                }
+                var old_param_offset: usize = 0;
+                for (old.plan.steps) |*step| {
+                    if (step == old_step) break;
+                    old_param_offset += step.params.len;
+                }
+                for (new_step.params, new_step.param_names, 0..) |*new_value, new_name, param_index| {
+                    for (old_step.params, old_step.param_names, 0..) |old_value, old_name, old_index| {
+                        if (!std.mem.eql(u8, new_name, old_name)) continue;
+                        if (std.meta.activeTag(new_value.*) != std.meta.activeTag(old_value)) break;
+                        if (std.meta.activeTag(old_value) == .clip) break;
+                        const old_dirty_index = old_param_offset + old_index;
+                        if (old_dirty_index < old.runtime_param_overrides.len and old.runtime_param_overrides[old_dirty_index]) {
+                            new_value.* = old_value;
+                            self.runtime_param_overrides[new_param_offset + param_index] = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            new_param_offset += new_step.params.len;
+        }
+        if (same_source) {
+            self.time_s = old.time_s;
+            self.observed_states = old.observed_states;
+            self.events = old.events;
+            self.event_head = old.event_head;
+            self.event_len = old.event_len;
+            self.dropped_events = old.dropped_events;
+        }
+        self.runtime_masks = old.runtime_masks;
+    }
+
     /// Refreshes clip payloads from their leases and evaluates the plan once at graph time plus `delta_s`.
     /// Equivalent to `evaluateWithPose` with no Animator pose. Returns the graph result, valid until
     /// the next call. The plan and asset are not mutated. Without skeleton pins no heap allocation happens after
@@ -181,17 +240,25 @@ pub const GraphInstance = struct {
         ParamKindMismatch,
         ClipParamImmutable,
     }!void {
+        var param_offset: usize = 0;
         for (self.plan.steps) |*step| {
-            if (!std.mem.eql(u8, step.node_name, node_name)) continue;
-            for (step.param_names, step.params) |name, *current| {
+            if (!std.mem.eql(u8, step.node_name, node_name)) {
+                param_offset += step.params.len;
+                continue;
+            }
+            for (step.param_names, step.params, 0..) |name, *current, param_index| {
                 if (!std.mem.eql(u8, name, param_name)) continue;
                 if (std.meta.activeTag(value) != std.meta.activeTag(current.*)) return error.ParamKindMismatch;
                 switch (value) {
                     .clip => return error.ClipParamImmutable,
-                    else => current.* = value,
+                    else => {
+                        current.* = value;
+                        self.runtime_param_overrides[param_offset + param_index] = true;
+                    },
                 }
                 return;
             }
+            return error.UnknownParam;
         }
         return error.UnknownParam;
     }
@@ -235,3 +302,10 @@ pub const GraphInstance = struct {
         return value;
     }
 };
+
+fn findStep(plan: *const compiler.CompiledPlan, node_name: []const u8, type_id: []const u8) ?*const compiler.Step {
+    for (plan.steps) |*step| {
+        if (std.mem.eql(u8, step.node_name, node_name) and std.mem.eql(u8, step.type_id, type_id)) return step;
+    }
+    return null;
+}

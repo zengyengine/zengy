@@ -678,6 +678,22 @@ fn rootMotionRegistry() !animation.NodeRegistry {
     return registry;
 }
 
+fn makeHotReloadGraph(allocator: std.mem.Allocator, crossfade_name: []const u8) !animation.AnimationGraphAsset {
+    var b = animation.GraphBuilder.init(allocator);
+    defer b.deinit();
+    try b.addNode("pose_idle", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = .{ .translation = .{ 0, 0, 0 } } } }});
+    try b.addNode("pose_run", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = .{ .translation = .{ 8, 0, 0 } } } }});
+    try b.addNode("selection", builtins.CONSTANT_SCALAR_ID, &.{.{ .name = "value", .value = .{ .scalar = 0 } }});
+    try b.addNode(crossfade_name, builtins.STATE_MACHINE_ID, &.{.{ .name = "crossfade_duration", .value = .{ .scalar = 0.4 } }});
+    try b.addNode("output", builtins.OUTPUT_ID, &.{});
+    try b.connect("pose_idle", "out", crossfade_name, "state0");
+    try b.connect("pose_run", "out", crossfade_name, "state1");
+    try b.connect("selection", "out", crossfade_name, "selection");
+    try b.connect(crossfade_name, "out", "output", "in");
+    try b.setOutput("output");
+    return b.finish();
+}
+
 /// Builds `result = skeleton_output(skeleton_offset(animator_skeleton()))`.
 fn buildSkeletonOverAnimator(b: *animation.GraphBuilder) !void {
     try b.addNode("src", builtins.ANIMATOR_SKELETON_ID, &.{});
@@ -959,6 +975,102 @@ test "graph skeleton layer nodes consume runtime masks and default to full body"
     try h.tick();
     try testing.expectApproxEqAbs(@as(f32, 10), pose.getPose(0).translation[0], 0.0001);
     try testing.expectApproxEqAbs(@as(f32, 20), pose.getPose(1).translation[0], 0.0001);
+}
+
+test "graph hot reload migrates compatible node state and runtime params with bounded fallback" {
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var old_asset = try makeHotReloadGraph(testing.allocator, "crossfade");
+    defer old_asset.deinit();
+    var old = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner,
+        try animation.compileGraph(testing.allocator, &registry, &old_asset, null),
+    );
+    defer _ = old.deinit();
+    const initial = try old.evaluate(0);
+    try testing.expectApproxEqAbs(@as(f32, 0), initial.pose.translation[0], 0.0001);
+    try old.setParam("selection", "value", .{ .scalar = 1 });
+    const first_blend = try old.evaluate(0.1);
+    try testing.expectApproxEqAbs(@as(f32, 2), first_blend.pose.translation[0], 0.0001);
+
+    var compatible_asset = try makeHotReloadGraph(testing.allocator, "crossfade");
+    defer compatible_asset.deinit();
+    var compatible = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner,
+        try animation.compileGraph(testing.allocator, &registry, &compatible_asset, null),
+    );
+    defer _ = compatible.deinit();
+    compatible.migrateCompatibleFrom(&old);
+    try testing.expectApproxEqAbs(@as(f64, 0.1), compatible.time_s, 0.000001);
+    const continued_blend = try compatible.evaluate(0.1);
+    try testing.expectApproxEqAbs(@as(f32, 4), continued_blend.pose.translation[0], 0.0001);
+
+    var incompatible_asset = try makeHotReloadGraph(testing.allocator, "renamed_crossfade");
+    defer incompatible_asset.deinit();
+    var incompatible = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner,
+        try animation.compileGraph(testing.allocator, &registry, &incompatible_asset, null),
+    );
+    defer _ = incompatible.deinit();
+    incompatible.migrateCompatibleFrom(&old);
+    try testing.expectEqual(@as(f64, 0), incompatible.time_s);
+    const fresh_state = try incompatible.evaluate(0.1);
+    try testing.expectApproxEqAbs(@as(f32, 8), fresh_state.pose.translation[0], 0.0001);
+}
+
+test "registered graph replacement rolls back on OOM and preserves handle on success" {
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var old_asset = try makeHotReloadGraph(testing.allocator, "crossfade");
+    defer old_asset.deinit();
+    var old = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner,
+        try animation.compileGraph(testing.allocator, &registry, &old_asset, null),
+    );
+    _ = try old.evaluate(0.25);
+    const service = h.service();
+    const handle = try service.registerGraphInstance(&old);
+    try testing.expectEqual(@as(u64, 1), service.graphGeneration(handle).?);
+
+    var replacement_asset = try makeHotReloadGraph(testing.allocator, "crossfade");
+    defer replacement_asset.deinit();
+    var replacement = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner,
+        try animation.compileGraph(testing.allocator, &registry, &replacement_asset, null),
+    );
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    service.allocator = failing.allocator();
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, service.replaceGraphInstance(handle, &replacement));
+    service.allocator = testing.allocator;
+    try testing.expectEqual(@as(u64, 1), service.graphGeneration(handle).?);
+    try testing.expectEqual(@as(f64, 0.25), service.graphTime(handle).?);
+    const replacement_still_owned = try replacement.evaluate(0.1);
+    try testing.expectApproxEqAbs(@as(f32, 0), replacement_still_owned.pose.translation[0], 0.0001);
+
+    try service.replaceGraphInstance(handle, &replacement);
+    try testing.expectEqual(@as(u64, 2), service.graphGeneration(handle).?);
+    try testing.expectEqual(@as(f64, 0.25), service.graphTime(handle).?);
+    try service.unregisterGraphInstance(handle);
 }
 
 test "skeleton size mismatch returns PoseSizeMismatch and leaves the pose buffer and graph time unchanged" {
