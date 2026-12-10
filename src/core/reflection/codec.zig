@@ -275,7 +275,8 @@ fn decodeValue(r: *Reader, depth: u32) DecodeError!ReflectValue {
     }
 }
 
-/// Encodes a native value of type `T` into a checksummed envelope owned by the caller.
+/// Encodes a native value of type `T` into a checksummed envelope owned by the caller. Fields that are
+/// transient or declare `serialize = false` are not written; decoding restores them to their defaults.
 pub fn encodeTyped(
     comptime T: type,
     allocator: std.mem.Allocator,
@@ -284,7 +285,8 @@ pub fn encodeTyped(
 ) ![]u8 {
     const identity = comptime native.identityOf(T);
 
-    var tree = try native.toValue(T, allocator, value);
+    // Transient and non-serialized fields are left out, so decoding restores their defaults.
+    var tree = try native.toPersistedValue(T, allocator, value);
     defer tree.deinit(allocator);
 
     var payload: std.ArrayList(u8) = .empty;

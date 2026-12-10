@@ -23,7 +23,10 @@
 //! };
 //! ```
 //! `namespace`, `name` and `version` identify the type for persistence. Per-field policies are
-//! `min`, `max` and `read_only`; unknown keys and unknown field names are compile errors.
+//! `min`, `max`, `read_only`, `transient`, `serialize`, `editable` and `script_visible`; unknown keys
+//! and unknown field names are compile errors. `transient` and `serialize = false` fields must declare
+//! a default, because persisted data restores them to it. `describeScript` returns the descriptor that
+//! remote and script consumers may see, and hides every field without `script_visible = true`.
 
 const std = @import("std");
 const core_reflection = @import("../reflection.zig");
@@ -57,7 +60,26 @@ pub const FieldPolicy = struct {
     max: ?f64 = null,
     /// When true, patches addressing this field (or anything inside it) are rejected.
     read_only: bool = false,
+    /// When true, the field is runtime-only: it is left out of persistent encodings and remote or script
+    /// patches cannot write it. Local patches still can. Persisted data restores the field's default.
+    transient: bool = false,
+    /// When false, the field stays in memory but is left out of persistent encodings: world snapshots,
+    /// component encodings (prefab blobs included) and the value codec. Restored values use its default.
+    serialize: bool = true,
+    /// When false, patches that address this field (or anything inside it) are rejected with
+    /// `NotEditable`, where `read_only` rejects with `ReadOnlyField`. Use it for fields that owning code
+    /// sets and that patches must not change. Native code can still write them directly.
+    editable: bool = true,
+    /// Exposure to remote and script consumers. Default deny: without `true`, the field is absent from
+    /// `describeScript`, and remote and script patches cannot address it (`PropertyNotFound`).
+    script_visible: bool = false,
 };
+
+/// True when a field with `policy` is written to persistent encodings. A transient field is never
+/// persisted, and a field with `serialize = false` is not persisted either.
+pub fn isPersisted(policy: FieldPolicy) bool {
+    return policy.serialize and !policy.transient;
+}
 
 /// One struct field of a described type.
 pub const Field = struct {
@@ -132,14 +154,27 @@ pub const Identity = struct {
 };
 
 /// Returns the static descriptor of `T`. The descriptor is built once per type and stays valid
-/// for the lifetime of the program.
+/// for the lifetime of the program. It lists every field, including fields hidden from scripts.
 pub fn describe(comptime T: type) *const TypeDescriptor {
-    return &Describer(T).descriptor;
+    return describeView(T, .full);
 }
 
-fn Describer(comptime T: type) type {
+/// Returns the descriptor of `T` as remote and script consumers may see it: fields without
+/// `script_visible = true` are omitted at every depth. Built once per type, like `describe`.
+pub fn describeScript(comptime T: type) *const TypeDescriptor {
+    return describeView(T, .script);
+}
+
+/// Which fields a descriptor lists: every field, or only the ones visible to scripts.
+const View = enum { full, script };
+
+fn describeView(comptime T: type, comptime view: View) *const TypeDescriptor {
+    return &Describer(T, view).descriptor;
+}
+
+fn Describer(comptime T: type, comptime view: View) type {
     return struct {
-        const descriptor: TypeDescriptor = buildDescriptor(T);
+        const descriptor: TypeDescriptor = buildDescriptor(T, view);
     };
 }
 
@@ -188,7 +223,7 @@ fn descriptorHasManaged(desc: *const TypeDescriptor) bool {
     return false;
 }
 
-fn buildDescriptor(comptime T: type) TypeDescriptor {
+fn buildDescriptor(comptime T: type, comptime view: View) TypeDescriptor {
     if (T == world_mod.EntityHandle) {
         @compileError("reflection: entity handles are not inferred as values; use an explicit entity reference adapter for " ++ @typeName(T));
     }
@@ -216,21 +251,21 @@ fn buildDescriptor(comptime T: type) TypeDescriptor {
         },
         .optional => |opt| {
             desc.kind = .optional;
-            desc.child = describe(opt.child);
+            desc.child = describeView(opt.child, view);
         },
         .array => |arr| {
             if (arr.sentinel_ptr != null) @compileError("reflection: sentinel-terminated arrays are not supported: " ++ @typeName(T));
             desc.kind = .array;
             desc.len = arr.len;
-            desc.child = describe(arr.child);
+            desc.child = describeView(arr.child, view);
         },
         .@"struct" => {
             desc.kind = .structure;
-            desc.fields = fieldsOf(T);
+            desc.fields = fieldsOf(T, view);
         },
         .@"union" => {
             desc.kind = .tagged_union;
-            desc.variants = variantsOf(T);
+            desc.variants = variantsOf(T, view);
         },
         else => @compileError("reflection: " ++ @typeName(T) ++ " is not a serializable value type"),
     }
@@ -245,31 +280,54 @@ fn enumNamesOf(comptime T: type) []const []const u8 {
     return &final;
 }
 
-fn fieldsOf(comptime T: type) []const Field {
+fn fieldsOf(comptime T: type, comptime view: View) []const Field {
     const info = @typeInfo(T).@"struct";
     if (info.is_tuple) @compileError("reflection: tuples are not supported: " ++ @typeName(T));
     validateMetadataKeys(T);
-    var out: [info.field_names.len]Field = undefined;
-    inline for (info.field_names, info.field_types, info.field_attrs, 0..) |name, FieldT, attrs, i| {
-        out[i] = .{
+    const count = comptime visibleFieldCount(T, view);
+    var out: [count]Field = undefined;
+    var index: usize = 0;
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldT, attrs| {
+        const policy = comptime policyOf(T, name);
+        comptime requireRestoreDefault(T, name, attrs.default_value_ptr != null);
+        if (comptime view == .script and !policy.script_visible) continue;
+        out[index] = .{
             .name = name,
-            .type_desc = describe(FieldT),
+            .type_desc = describeView(FieldT, view),
             .has_default = attrs.default_value_ptr != null,
-            .policy = policyOf(T, name),
+            .policy = policy,
         };
+        index += 1;
     }
     const final = out;
     return &final;
 }
 
-fn variantsOf(comptime T: type) []const Variant {
+/// Number of fields that `view` lists for `T`.
+fn visibleFieldCount(comptime T: type, comptime view: View) usize {
+    var count: usize = 0;
+    inline for (@typeInfo(T).@"struct".field_names) |name| {
+        if (view == .full or policyOf(T, name).script_visible) count += 1;
+    }
+    return count;
+}
+
+/// Rejects a transient or non-persisted field without a default, because persisted data restores it to
+/// that default. Checked for every field, so the rule holds whichever view is built first.
+fn requireRestoreDefault(comptime T: type, comptime field_name: []const u8, comptime has_default: bool) void {
+    if (!has_default and !isPersisted(policyOf(T, field_name))) {
+        @compileError("reflection: " ++ @typeName(T) ++ "." ++ field_name ++ " is transient or not serialized and must declare a default");
+    }
+}
+
+fn variantsOf(comptime T: type, comptime view: View) []const Variant {
     const info = @typeInfo(T).@"union";
     if (info.tag_type == null) @compileError("reflection: untagged union " ++ @typeName(T) ++ " cannot be reflected");
     var out: [info.field_names.len]Variant = undefined;
     inline for (info.field_names, info.field_types, 0..) |name, FieldT, i| {
         out[i] = .{
             .name = name,
-            .type_desc = if (FieldT == void) null else describe(FieldT),
+            .type_desc = if (FieldT == void) null else describeView(FieldT, view),
         };
     }
     const final = out;
@@ -315,11 +373,33 @@ fn policyOf(comptime T: type, comptime field_name: []const u8) FieldPolicy {
             policy.max = @as(f64, value);
         } else if (comptime std.mem.eql(u8, key, "read_only")) {
             policy.read_only = value;
+        } else if (comptime std.mem.eql(u8, key, "transient")) {
+            policy.transient = value;
+        } else if (comptime std.mem.eql(u8, key, "serialize")) {
+            policy.serialize = value;
+        } else if (comptime std.mem.eql(u8, key, "editable")) {
+            policy.editable = value;
+        } else if (comptime std.mem.eql(u8, key, "script_visible")) {
+            policy.script_visible = value;
         } else {
             @compileError("reflection: unknown field policy key '" ++ key ++ "' on " ++ @typeName(T) ++ "." ++ field_name);
         }
     }
     return policy;
+}
+
+/// True when the `mode` tree of `T` includes the field `name`.
+fn keepsField(comptime T: type, comptime name: []const u8, comptime mode: ValueMode) bool {
+    return mode == .live or isPersisted(policyOf(T, name));
+}
+
+/// Number of fields of struct `T` that the `mode` tree includes.
+fn keptFieldCount(comptime T: type, comptime mode: ValueMode) usize {
+    var count: usize = 0;
+    inline for (@typeInfo(T).@"struct".field_names) |name| {
+        if (keepsField(T, name, mode)) count += 1;
+    }
+    return count;
 }
 
 /// Reads the identity declared by `T.reflection` (`namespace`, `name` and `version`).
@@ -340,11 +420,22 @@ pub fn identityOf(comptime T: type) Identity {
 }
 
 /// Converts `value` into an owned `ReflectValue`. Release the result with `deinit(allocator)`.
+/// Every field is included, so patches can address transient and non-serialized fields.
 pub fn toValue(comptime T: type, allocator: std.mem.Allocator, value: T) ToValueError!ReflectValue {
-    return toValueAt(T, allocator, value, 0);
+    return toValueAt(T, allocator, value, 0, .live);
 }
 
-fn toValueAt(comptime T: type, allocator: std.mem.Allocator, value: T, depth: u32) ToValueError!ReflectValue {
+/// Like `toValue`, but leaves out the fields that are not persisted (`isPersisted` is false). The value
+/// codec uses this tree, so decoding restores those fields to their declared defaults. Release the
+/// result with `deinit(allocator)`.
+pub fn toPersistedValue(comptime T: type, allocator: std.mem.Allocator, value: T) ToValueError!ReflectValue {
+    return toValueAt(T, allocator, value, 0, .persisted);
+}
+
+/// `live` keeps every field. `persisted` keeps only the fields that `isPersisted` accepts.
+const ValueMode = enum { live, persisted };
+
+fn toValueAt(comptime T: type, allocator: std.mem.Allocator, value: T, depth: u32, comptime mode: ValueMode) ToValueError!ReflectValue {
     if (depth > max_depth) return error.DepthExceeded;
     if (comptime hasAdapter(T)) return adapterOf(T).encode(allocator, value);
     switch (@typeInfo(T)) {
@@ -359,7 +450,7 @@ fn toValueAt(comptime T: type, allocator: std.mem.Allocator, value: T, depth: u3
             const child = value orelse return .{ .optional = null };
             const ptr = try allocator.create(ReflectValue);
             errdefer allocator.destroy(ptr);
-            ptr.* = try toValueAt(opt.child, allocator, child, depth + 1);
+            ptr.* = try toValueAt(opt.child, allocator, child, depth + 1, mode);
             return .{ .optional = ptr };
         },
         .array => |arr| {
@@ -370,13 +461,13 @@ fn toValueAt(comptime T: type, allocator: std.mem.Allocator, value: T, depth: u3
                 allocator.free(items);
             }
             for (value, 0..) |item, i| {
-                items[i] = try toValueAt(arr.child, allocator, item, depth + 1);
+                items[i] = try toValueAt(arr.child, allocator, item, depth + 1, mode);
                 built += 1;
             }
             return .{ .array = items };
         },
         .@"struct" => |info| {
-            const fields = try allocator.alloc(ReflectValue.ObjectField, info.field_names.len);
+            const fields = try allocator.alloc(ReflectValue.ObjectField, comptime keptFieldCount(T, mode));
             var built: usize = 0;
             errdefer {
                 for (fields[0..built]) |*field| {
@@ -385,11 +476,12 @@ fn toValueAt(comptime T: type, allocator: std.mem.Allocator, value: T, depth: u3
                 }
                 allocator.free(fields);
             }
-            inline for (info.field_names, info.field_types, 0..) |name, FieldT, i| {
+            inline for (info.field_names, info.field_types) |name, FieldT| {
+                if (comptime !keepsField(T, name, mode)) continue;
                 const name_copy = try allocator.dupe(u8, name);
                 errdefer allocator.free(name_copy);
-                const field_value = try toValueAt(FieldT, allocator, @field(value, name), depth + 1);
-                fields[i] = .{ .name = name_copy, .value = field_value };
+                const field_value = try toValueAt(FieldT, allocator, @field(value, name), depth + 1, mode);
+                fields[built] = .{ .name = name_copy, .value = field_value };
                 built += 1;
             }
             return .{ .object = fields };
@@ -405,7 +497,7 @@ fn toValueAt(comptime T: type, allocator: std.mem.Allocator, value: T, depth: u3
                     } else {
                         const ptr = try allocator.create(ReflectValue);
                         errdefer allocator.destroy(ptr);
-                        ptr.* = try toValueAt(FieldT, allocator, @field(value, name), depth + 1);
+                        ptr.* = try toValueAt(FieldT, allocator, @field(value, name), depth + 1, mode);
                         return .{ .tagged = .{ .tag = tag_copy, .value = ptr } };
                     }
                 }
@@ -634,11 +726,13 @@ fn flatFields(comptime T: type) [@typeInfo(T).@"struct".field_names.len]core_ref
         if (@offsetOf(T, name) != cursor) {
             @compileError("reflection: " ++ @typeName(T) ++ " is not laid out sequentially at field '" ++ name ++ "'; declare it extern or order its fields by alignment");
         }
+        comptime requireRestoreDefault(T, name, attrs.default_value_ptr != null);
         out[i] = .{
             .name = name,
             .field_type = ft,
             .offset = cursor,
             .default_value = if (attrs.defaultValue(FieldT)) |default_value| flatDefault(FieldT, ft, default_value) else null,
+            .persisted = comptime isPersisted(policyOf(T, name)),
         };
         cursor += ft.byteSize();
     }
@@ -655,6 +749,8 @@ fn flatFields(comptime T: type) [@typeInfo(T).@"struct".field_names.len]core_ref
 /// sequential, are compile errors: such components can still be inspected through `describe`,
 /// `toValue` and `fromValue`, which do not depend on the flat layout. The schema is idempotent for
 /// identical declarations and conflicts with any other declaration under the same identity.
+/// Fields that are transient or declare `serialize = false` are registered as not persisted, so
+/// world snapshots and component encodings skip them and restore them to their default.
 pub fn registerFlatSchema(
     registry: *core_reflection.TypeRegistry,
     owner_id: u64,

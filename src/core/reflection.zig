@@ -82,11 +82,16 @@ pub const StoragePolicy = enum {
     blob,
 };
 
+/// One field of a component schema.
 pub const FieldDescriptor = struct {
     name: []const u8,
     field_type: FieldType,
     offset: usize = 0,
     default_value: ?FieldValue = null,
+    /// False when world snapshots and component encodings leave the field out. Such a field stays in
+    /// memory, and decoded components restore it to `default_value`. Native transient and
+    /// `serialize = false` fields are registered this way.
+    persisted: bool = true,
 };
 
 pub const SchemaId = u64;
@@ -575,6 +580,7 @@ pub const TypeRegistry = struct {
                 .field_type = f.field_type,
                 .offset = cursor,
                 .default_value = f.default_value,
+                .persisted = f.persisted,
             };
             initialized_fields += 1;
             cursor += f.field_type.byteSize();
@@ -635,7 +641,7 @@ pub const TypeRegistry = struct {
             cursor = std.mem.alignForward(usize, cursor, alignment);
             const registered = existing.fields[index];
             if (registered.field_type != field.field_type or registered.offset != cursor or
-                !std.mem.eql(u8, registered.name, field.name) or
+                !std.mem.eql(u8, registered.name, field.name) or registered.persisted != field.persisted or
                 !std.meta.eql(registered.default_value, field.default_value)) return false;
             cursor += field.field_type.byteSize();
         }
@@ -659,10 +665,7 @@ pub const TypeRegistry = struct {
             }
             const sid = owned_id orelse break;
             if (self.schemas.fetchRemove(sid)) |kv| {
-                self.allocator.free(kv.value.namespace);
-                self.allocator.free(kv.value.name);
-                for (kv.value.fields) |f| self.allocator.free(f.name);
-                self.allocator.free(kv.value.fields);
+                self.freeSchemaEntry(kv.value);
                 removed_count += 1;
             }
         }
@@ -682,6 +685,30 @@ pub const TypeRegistry = struct {
             _ = self.migrations.fetchRemove(key);
         }
 
+        self.rebuildSchemaIndexes();
+        return removed_count;
+    }
+
+    /// Removes the single schema `schema_id` and frees its metadata. Other schemas, including those of
+    /// the same owner, and all migrations stay registered. Returns false when no such schema exists.
+    /// Used to roll back a registration that created the schema before a later step failed.
+    pub fn unregisterSchema(self: *TypeRegistry, schema_id: SchemaId) bool {
+        const removed = self.schemas.fetchRemove(schema_id) orelse return false;
+        self.freeSchemaEntry(removed.value);
+        self.rebuildSchemaIndexes();
+        return true;
+    }
+
+    fn freeSchemaEntry(self: *TypeRegistry, schema: ComponentSchema) void {
+        self.allocator.free(schema.namespace);
+        self.allocator.free(schema.name);
+        for (schema.fields) |f| self.allocator.free(f.name);
+        self.allocator.free(schema.fields);
+    }
+
+    /// Recomputes the latest-version, stable-name and name indexes from the remaining schemas. The
+    /// maps only shrink, so the capacity reserved at registration is reused and nothing allocates.
+    fn rebuildSchemaIndexes(self: *TypeRegistry) void {
         self.latest_version.clearRetainingCapacity();
         self.stable_names.clearRetainingCapacity();
         var rem_it = self.schemas.valueIterator();
@@ -715,8 +742,6 @@ pub const TypeRegistry = struct {
                 self.allocator.free(key);
             }
         }
-
-        return removed_count;
     }
 
     /// Registers the upgrade from `from_version` to `from_version + 1` of `namespace.name`.
@@ -751,16 +776,21 @@ pub const TypeRegistry = struct {
         return self.getVersion(stable, v);
     }
 
-    /// Size of the canonical (little-endian, unpadded) encoding of `schema`'s fields.
+    /// Size of the canonical (little-endian, unpadded) encoding of `schema`'s persisted fields.
     pub fn encodedPayloadSize(schema: ComponentSchema) usize {
         var n: usize = 0;
-        for (schema.fields) |f| n += f.field_type.byteSize();
+        for (schema.fields) |f| {
+            if (f.persisted) n += f.field_type.byteSize();
+        }
         return n;
     }
 
     fn encodedWorldPayloadSize(schema: ComponentSchema) usize {
         var n: usize = 0;
-        for (schema.fields) |field| n += if (field.field_type == .entity_ref_t) @sizeOf(world_mod.EntityGuid) else field.field_type.byteSize();
+        for (schema.fields) |field| {
+            if (!field.persisted) continue;
+            n += if (field.field_type == .entity_ref_t) @sizeOf(world_mod.EntityGuid) else field.field_type.byteSize();
+        }
         return n;
     }
 
@@ -806,6 +836,7 @@ pub const TypeRegistry = struct {
         std.mem.writeInt(u32, hdr[20..24], @intCast(payload_len), .little);
         out.appendSliceAssumeCapacity(&hdr);
         for (schema.fields) |f| {
+            if (!f.persisted) continue;
             const slot = bytes[f.offset .. f.offset + f.field_type.byteSize()];
             switch (f.field_type) {
                 .bool_t => out.appendAssumeCapacity(if (slot[0] != 0) 1 else 0),
@@ -926,6 +957,7 @@ pub const TypeRegistry = struct {
         @memset(bytes, 0);
         var cursor: usize = 0;
         for (schema.fields) |f| {
+            if (!f.persisted) continue;
             const sz = f.field_type.byteSize();
             const dst = bytes[f.offset .. f.offset + sz];
             const wire_size = if (world_entity_refs and f.field_type == .entity_ref_t) @sizeOf(world_mod.EntityGuid) else sz;
@@ -956,6 +988,7 @@ pub const TypeRegistry = struct {
             cursor += wire_size;
         }
 
+        try restoreNonPersisted(schema, bytes);
         var v = version;
         while (v < latest) : (v += 1) {
             const migration = self.migrations.get(.{ .stable_id = stable_id, .from_version = v }) orelse return error.MissingMigration;
@@ -963,12 +996,20 @@ pub const TypeRegistry = struct {
             allocator.free(bytes);
             bytes = upgraded;
             schema = self.getVersion(stable_id, v + 1) orelse return error.UnknownSchema;
-            if (bytes.len != schema.byte_size) {
-                allocator.free(bytes);
-                return error.PayloadSizeMismatch;
-            }
+            // The errdefer above frees `bytes` on this path, so it is not freed here.
+            if (bytes.len != schema.byte_size) return error.PayloadSizeMismatch;
+            try restoreNonPersisted(schema, bytes);
         }
         return .{ .schema = schema, .bytes = bytes, .consumed = header_size + payload_len };
+    }
+
+    /// Writes the default of every non-persisted field of `schema` into `bytes`. Decoded components
+    /// therefore never keep zeroes or migrated bytes where the stored payload had no value.
+    fn restoreNonPersisted(schema: ComponentSchema, bytes: []u8) !void {
+        for (schema.fields) |f| {
+            if (f.persisted) continue;
+            if (f.default_value) |value| try setField(schema, bytes, f.name, value);
+        }
     }
 
     fn fromLe(comptime T: type, dst: []u8, src: []const u8) void {

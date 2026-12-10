@@ -642,9 +642,17 @@ pub const App = struct {
     /// Shutdown and module rollback destroy the world's entities before plugin stop hooks run, so the
     /// removal never leaves a live component without its schema.
     /// Outside plugin hooks the schema is owned by the core (owner 0) and lives until `TypeRegistry.deinit`.
+    /// The registration is transactional: when the World rejects the component, the schema this call
+    /// created (with its owner association) is removed again and the World error is returned. An identical
+    /// schema that was already registered is left in place, because this call did not create it.
     pub fn registerReflectedComponent(self: *App, comptime T: type) !world_mod.ComponentTypeId {
-        _ = try reflection_mod.native.registerFlatSchema(&self.types, self.currentPluginOwnerId() orelse 0, T);
-        return self.world.registerComponent(T);
+        const identity = comptime reflection_mod.native.identityOf(T);
+        const existed = self.types.getVersion(identity.stable_id, identity.version) != null;
+        const schema = try reflection_mod.native.registerFlatSchema(&self.types, self.currentPluginOwnerId() orelse 0, T);
+        return self.world.registerComponent(T) catch |err| {
+            if (!existed) _ = self.types.unregisterSchema(schema.schema_id);
+            return err;
+        };
     }
 
     /// Saves the resource `T` with the versioned reflection codec. Only types that declare `reflection`

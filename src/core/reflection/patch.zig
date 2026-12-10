@@ -12,6 +12,12 @@
 //! Types with a managed adapter (for example asset leases, see `native.containsManaged`) are refused by
 //! `apply`, `patchComponent` and `resetToDefault` with `error.ManagedWriteRequired`: a raw write cannot
 //! keep their runtime state consistent. The owning scope applies such patches with `applyManaged`.
+//!
+//! Field policies decide who may write what. Every origin rejects `read_only` and `editable = false`
+//! fields. A `remote` or `script` origin also sees only script-visible fields (default deny: a field
+//! without `script_visible = true` is `PropertyNotFound`) and may not write `transient` fields. The
+//! `local` origin, used by native engine code, sees every field, so `apply` and `patchComponent` keep
+//! their existing behaviour for fields that have no policy set.
 
 const std = @import("std");
 const native = @import("native.zig");
@@ -26,29 +32,39 @@ pub const Entry = struct {
     value: ReflectValue,
 };
 
-/// Errors reported when a path cannot be resolved against a type.
-pub const PathError = error{ EmptyPropertyPath, PropertyNotFound, InvalidArrayIndex, ReadOnlyField };
-/// Policies and type of the leaf addressed by a path.
+/// Where a patch comes from. `local` patches are issued by native engine code. `remote` and `script`
+/// patches are untrusted and follow the exposure policies of their fields.
+pub const Origin = enum { local, remote, script };
+
+/// Errors reported when a path cannot be resolved against a type, or when a write is not allowed.
+pub const PathError = error{ EmptyPropertyPath, PropertyNotFound, InvalidArrayIndex, ReadOnlyField, NotEditable, TransientField };
+/// Policies that apply to the leaf addressed by a path. A field on the way contributes its policy:
+/// `read_only`, `transient` and `editable = false` apply to everything below that field.
 pub const Access = struct {
-    /// True when any field on the way to the leaf is read-only.
+    /// True when any field on the path is `read_only`.
     read_only: bool,
+    /// False when any field on the path has `editable = false`.
+    editable: bool = true,
+    /// True when any field on the path is `transient`.
+    transient: bool = false,
     /// Descriptor of the addressed value; optionals are not unwrapped.
     type_desc: *const native.TypeDescriptor,
 };
 
-/// Resolves `path` against `desc` and reports whether any field on the way is read-only, together with
-/// the descriptor of the addressed value. Resolution only inspects types; it never touches a value.
+/// Resolves `path` against `desc` and reports the policies of the fields on the way.
 pub fn resolve(desc: *const native.TypeDescriptor, path: []const u8) PathError!Access {
     if (path.len == 0) return error.EmptyPropertyPath;
     var current = desc;
-    var read_only = false;
+    var access: Access = .{ .read_only = false, .type_desc = desc };
     var parts = std.mem.splitScalar(u8, path, '.');
     while (parts.next()) |part| {
         while (current.kind == .optional) current = current.child.?;
         switch (current.kind) {
             .structure => {
                 const field = findField(current, part) orelse return error.PropertyNotFound;
-                read_only = read_only or field.policy.read_only;
+                access.read_only = access.read_only or field.policy.read_only;
+                access.editable = access.editable and field.policy.editable;
+                access.transient = access.transient or field.policy.transient;
                 current = field.type_desc;
             },
             .array => {
@@ -62,7 +78,16 @@ pub fn resolve(desc: *const native.TypeDescriptor, path: []const u8) PathError!A
             else => return error.PropertyNotFound,
         }
     }
-    return .{ .read_only = read_only, .type_desc = current };
+    access.type_desc = current;
+    return access;
+}
+
+/// Checks the write policies of one resolved path for `origin`. Read-only and non-editable fields
+/// reject every origin. Remote and script origins also reject transient fields.
+fn checkWrite(origin: Origin, access: Access) PathError!void {
+    if (access.read_only) return error.ReadOnlyField;
+    if (!access.editable) return error.NotEditable;
+    if (origin != .local and access.transient) return error.TransientField;
 }
 
 fn findField(desc: *const native.TypeDescriptor, name: []const u8) ?*const native.Field {
@@ -85,11 +110,19 @@ fn findVariant(desc: *const native.TypeDescriptor, name: []const u8) ?*const nat
 /// fail, values that do not convert to the addressed type fail, and declared bounds are checked on
 /// the final value. On error nothing is returned, so callers never observe a half-applied patch.
 /// Errors: `ManagedWriteRequired` for a type with a managed field (checked before anything else),
-/// `ReadOnlyField`, `PropertyNotFound`, `InvalidArrayIndex`, `TypeMismatch`, `OutOfRange`, and others
-/// from the conversion.
+/// `ReadOnlyField`, `NotEditable`, `PropertyNotFound`, `InvalidArrayIndex`, `TypeMismatch`, `OutOfRange`,
+/// and others from the conversion. Equivalent to `applyFrom` with the `local` origin.
 pub fn apply(comptime T: type, allocator: std.mem.Allocator, base: T, entries: []const Entry) !T {
+    return applyFrom(T, .local, allocator, base, entries);
+}
+
+/// Like `apply`, for a patch that comes from `origin`. A `remote` or `script` patch resolves paths
+/// against `native.describeScript`, so fields without `script_visible = true` fail with
+/// `PropertyNotFound`, and transient fields fail with `TransientField`. The stored value is untouched
+/// on error, as with `apply`.
+pub fn applyFrom(comptime T: type, origin: Origin, allocator: std.mem.Allocator, base: T, entries: []const Entry) !T {
     if (comptime native.containsManaged(T)) return error.ManagedWriteRequired;
-    return applyUnchecked(T, allocator, base, entries);
+    return applyUnchecked(T, origin, allocator, base, entries);
 }
 
 /// Like `apply`, but accepts types with managed fields. Each managed field of the result carries the
@@ -97,17 +130,20 @@ pub fn apply(comptime T: type, allocator: std.mem.Allocator, base: T, entries: [
 /// caller must bind those fields under its own ownership protocol before the value is stored.
 /// Errors: as `apply`, except `ManagedWriteRequired` is never returned.
 pub fn applyManaged(comptime T: type, allocator: std.mem.Allocator, base: T, entries: []const Entry) !T {
-    return applyUnchecked(T, allocator, base, entries);
+    return applyUnchecked(T, .local, allocator, base, entries);
 }
 
-fn applyUnchecked(comptime T: type, allocator: std.mem.Allocator, base: T, entries: []const Entry) !T {
+fn applyUnchecked(comptime T: type, origin: Origin, allocator: std.mem.Allocator, base: T, entries: []const Entry) !T {
     var tree = try native.toValue(T, allocator, base);
     defer tree.deinit(allocator);
 
-    const desc = native.describe(T);
+    const desc = switch (origin) {
+        .local => native.describe(T),
+        .remote, .script => native.describeScript(T),
+    };
     for (entries) |*entry| {
         const access = try resolve(desc, entry.path);
-        if (access.read_only) return error.ReadOnlyField;
+        try checkWrite(origin, access);
         try tree.setPath(allocator, entry.path, &entry.value);
     }
 
@@ -127,17 +163,30 @@ pub fn patchComponent(
     comptime T: type,
     entries: []const Entry,
 ) !void {
+    return patchComponentFrom(allocator, .local, world, entity, T, entries);
+}
+
+/// Like `patchComponent`, for a patch that comes from `origin` (see `applyFrom`).
+pub fn patchComponentFrom(
+    allocator: std.mem.Allocator,
+    origin: Origin,
+    world: *world_mod.World,
+    entity: world_mod.EntityHandle,
+    comptime T: type,
+    entries: []const Entry,
+) !void {
     const current = world.get(entity, T) orelse return error.ComponentNotFound;
-    const next = try apply(T, allocator, current.*, entries);
+    const next = try applyFrom(T, origin, allocator, current.*, entries);
     try world.set(entity, T, next);
 }
 
 /// Returns a copy of `base` with each path in `paths` restored to the value `T`'s defaults declare.
 ///
 /// `T` must be default-initializable: every field needs a default. Read-only paths fail with
-/// `ReadOnlyField`, paths that do not resolve fail with `PropertyNotFound`, and a path through an
-/// optional that is absent in the defaults fails the same way. The result is validated like `apply`,
-/// and a type with a managed field fails with `ManagedWriteRequired`.
+/// `ReadOnlyField`, non-editable paths with `NotEditable`, paths that do not resolve fail with
+/// `PropertyNotFound`, and a path through an optional that is absent in the defaults fails the same
+/// way. The result is validated like `apply`, and a type with a managed field fails with
+/// `ManagedWriteRequired`.
 pub fn resetToDefault(comptime T: type, allocator: std.mem.Allocator, base: T, paths: []const []const u8) !T {
     if (comptime native.containsManaged(T)) return error.ManagedWriteRequired;
     const defaults: T = .{};
@@ -149,7 +198,7 @@ pub fn resetToDefault(comptime T: type, allocator: std.mem.Allocator, base: T, p
     const desc = native.describe(T);
     for (paths) |path| {
         const access = try resolve(desc, path);
-        if (access.read_only) return error.ReadOnlyField;
+        try checkWrite(.local, access);
         const source = default_tree.getPath(path) orelse return error.PropertyNotFound;
         try tree.setPath(allocator, path, source);
     }
