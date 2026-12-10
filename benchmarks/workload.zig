@@ -1,5 +1,6 @@
 //! Shared measurement helpers for the workload sections (`relationships.zig`, `entity_clone.zig`,
-//! `schedules.zig`, `scene_ir.zig`), run by `zig build run-bench`.
+//! `schedules.zig`, `scene_ir.zig`, `render_extract.zig`, `asset_refs.zig`, `animation_graph.zig`), run by
+//! `zig build run-bench`.
 //!
 //! Each workload runs one untimed warm-up, then `samples` timed samples. A sample reports its
 //! nanoseconds per operation and a checksum computed from the output of the timed operations. The

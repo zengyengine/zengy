@@ -21,6 +21,9 @@ const relationships_bench = @import("relationships.zig");
 const entity_clone_bench = @import("entity_clone.zig");
 const schedules_bench = @import("schedules.zig");
 const scene_ir_bench = @import("scene_ir.zig");
+const render_extract_bench = @import("render_extract.zig");
+const asset_refs_bench = @import("asset_refs.zig");
+const animation_graph_bench = @import("animation_graph.zig");
 
 const Position = struct { x: f32 = 0, y: f32 = 0 };
 const Velocity = struct { x: f32 = 1, y: f32 = 2 };
@@ -363,6 +366,9 @@ pub fn main(init: std.process.Init) !void {
     try entity_clone_bench.run(allocator, io);
     try schedules_bench.run(allocator, io);
     try scene_ir_bench.run(allocator, io);
+    try render_extract_bench.run(allocator, io);
+    try asset_refs_bench.run(allocator, io);
+    try animation_graph_bench.run(allocator, io);
 }
 
 fn runPluginCompositionBenchmarks(allocator: std.mem.Allocator, io: std.Io) !void {
