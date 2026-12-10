@@ -18,11 +18,13 @@ const graph = animation.graph;
 
 /// Canonical text of a constant pose feeding the output node. It reads cleanly, so every mutation starts from a valid document.
 const seed_text =
-    \\zengy-animation-graph 1
+    \\zengy-animation-graph 2
     \\revision 1
     \\node pose builtin.constant_pose
+    \\pin out out pose
     \\param value pose 3f800000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000
     \\node result builtin.output
+    \\pin in in pose
     \\edge pose out result in
     \\output result
     \\end
@@ -132,8 +134,8 @@ test "graph reader fuzz: 500 seeded mutations return an asset or an error withou
 test "a graph with more nodes than MAX_NODES is rejected with GraphTooLarge" {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(testing.allocator);
-    try text.appendSlice(testing.allocator, "zengy-animation-graph 1\nrevision 1\n");
-    for (0..graph.MAX_NODES + 1) |i| try text.print(testing.allocator, "node n{d} builtin.output\n", .{i});
+    try text.appendSlice(testing.allocator, "zengy-animation-graph 2\nrevision 1\n");
+    for (0..graph.MAX_NODES + 1) |i| try text.print(testing.allocator, "node n{d} builtin.output\npin in in pose\n", .{i});
     try text.appendSlice(testing.allocator, "output n0\nend\n");
 
     var registry = try builtinRegistry();

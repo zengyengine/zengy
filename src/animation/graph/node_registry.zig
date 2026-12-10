@@ -49,6 +49,20 @@ pub const NodeContext = struct {
 /// Callbacks must not allocate, must not mutate shared state, and must depend only on `ctx`.
 pub const NodeEvaluateFn = *const fn (ctx: *const NodeContext) NodeError!?graph.PinValue;
 
+/// Errors a parameter validator may return. `compileGraph` reports each name unchanged as a `CompileError`
+/// and names the node in `Diagnostics`; the validator itself never sees the graph.
+pub const ValidateError = error{
+    /// The parameters are each well typed but out of order, for example thresholds with `t0 > t1`.
+    UnsortedThresholds,
+    /// A parameter value is not usable, for example a NaN or non-finite threshold or span.
+    InvalidParamValue,
+};
+
+/// Compile-time check of one node's resolved parameters, in descriptor order. Called once per node by
+/// `compileGraph`, after overrides and defaults are applied and before any edge is checked. It must be pure:
+/// no allocation, no state, and the same bits for the same input. Returning an error rejects the graph.
+pub const NodeValidateFn = *const fn (params: []const graph.ParamValue) ValidateError!void;
+
 /// Input or output pin declaration.
 pub const PinDesc = struct {
     /// Pin name. Unique among the node's inputs; edges address pins by this name.
@@ -83,6 +97,9 @@ pub const NodeDescriptor = struct {
     params: []const ParamDesc = &.{},
     /// Evaluate callback invoked once per frame for each node of this type.
     evaluate: NodeEvaluateFn,
+    /// Optional compile-time check of the resolved parameters (see `NodeValidateFn`). `null` accepts every value.
+    /// The registry stores only the function pointer; it does not own the validator's state.
+    validate: ?NodeValidateFn = null,
 };
 
 /// Errors reported by `NodeRegistry.register`. A rejected descriptor leaves the registry unchanged.
@@ -182,6 +199,7 @@ pub const NodeRegistry = struct {
             .output = if (desc.output) |out| try dupePin(a, out) else null,
             .params = try dupeParams(a, desc.params),
             .evaluate = desc.evaluate,
+            .validate = desc.validate,
         };
         const index: u32 = @intCast(self.entries.items.len);
         self.entries.appendAssumeCapacity(owned);
