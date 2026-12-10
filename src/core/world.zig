@@ -420,6 +420,7 @@ pub const World = struct {
     free_indices: std.ArrayList(u32),
     free_list_rebuild_needed: bool = false,
     guids: std.ArrayList(EntityGuid),
+    guid_to_entity: std.AutoHashMapUnmanaged(EntityGuid, EntityHandle) = .empty,
     next_guid: u128,
     pending_entity_references: std.ArrayList(PendingEntityReference) = .empty,
     pools: std.AutoHashMapUnmanaged(ComponentTypeId, *ComponentPool),
@@ -462,6 +463,7 @@ pub const World = struct {
             .visibility_gates = .empty,
             .free_indices = .empty,
             .guids = .empty,
+            .guid_to_entity = .empty,
             .next_guid = 1,
             .pending_entity_references = .empty,
             .pools = .empty,
@@ -505,6 +507,7 @@ pub const World = struct {
         self.visibility_gates.deinit(self.allocator);
         self.free_indices.deinit(self.allocator);
         self.guids.deinit(self.allocator);
+        self.guid_to_entity.deinit(self.allocator);
         self.pending_entity_references.deinit(self.allocator);
     }
 
@@ -561,6 +564,7 @@ pub const World = struct {
                 word.* = 0;
             }
             self.alive_flags.items[index] = false;
+            _ = self.guid_to_entity.remove(self.guids.items[index]);
             self.visibility_gates.items[index] = null;
             var low = (self.generations.items[index] +% 1) & 0x00FF_FFFF;
             if (low == 0) low = 1;
@@ -856,6 +860,7 @@ pub const World = struct {
         try self.alive_flags.ensureUnusedCapacity(self.allocator, n);
         try self.visibility_gates.ensureUnusedCapacity(self.allocator, n);
         try self.guids.ensureUnusedCapacity(self.allocator, n);
+        try self.guid_to_entity.ensureUnusedCapacity(self.allocator, @intCast(n));
         try self.membership.ensureUnusedCapacity(self.allocator, try std.math.mul(usize, n, self.membership_words));
     }
 
@@ -929,6 +934,7 @@ pub const World = struct {
     fn spawnWithVisibilityGate(self: *World, gate: ?*VisibilityGate) !EntityHandle {
         try self.checkMutable();
         try self.rebuildFreeIndicesIfNeeded();
+        try self.guid_to_entity.ensureUnusedCapacity(self.allocator, 1);
 
         if (self.free_indices.pop()) |idx| {
             const guid = self.next_guid;
@@ -937,6 +943,7 @@ pub const World = struct {
             self.alive_flags.items[idx] = true;
             self.visibility_gates.items[idx] = gate;
             self.guids.items[idx] = guid;
+            self.guid_to_entity.putAssumeCapacity(guid, .{ .index = idx, .generation = gen });
             self.entity_count += 1;
             return .{ .index = idx, .generation = gen };
         }
@@ -945,6 +952,7 @@ pub const World = struct {
         try self.alive_flags.ensureUnusedCapacity(self.allocator, 1);
         try self.visibility_gates.ensureUnusedCapacity(self.allocator, 1);
         try self.guids.ensureUnusedCapacity(self.allocator, 1);
+        try self.guid_to_entity.ensureUnusedCapacity(self.allocator, 1);
         try self.membership.ensureUnusedCapacity(self.allocator, self.membership_words);
 
         const guid = self.next_guid;
@@ -955,6 +963,7 @@ pub const World = struct {
         self.alive_flags.appendAssumeCapacity(true);
         self.visibility_gates.appendAssumeCapacity(gate);
         self.guids.appendAssumeCapacity(guid);
+        self.guid_to_entity.putAssumeCapacity(guid, .{ .index = idx, .generation = self.generations.items[idx] });
         self.entity_count += 1;
         return .{ .index = idx, .generation = self.gen_tag | 1 };
     }
@@ -1030,6 +1039,7 @@ pub const World = struct {
             word.* = 0;
         }
 
+        _ = self.guid_to_entity.remove(self.guids.items[entity.index]);
         self.alive_flags.items[entity.index] = false;
         self.visibility_gates.items[entity.index] = null;
         // Only the low 24 bits count; the world tag stays put.
@@ -1074,6 +1084,22 @@ pub const World = struct {
     pub fn getGuid(self: *const World, entity: EntityHandle) ?EntityGuid {
         if (!self.isAlive(entity)) return null;
         return self.guids.items[entity.index];
+    }
+
+    /// Returns the live entity carrying `guid`, or null when the GUID is stale or belongs to another World.
+    /// Lookup is expected O(1); each World maintains its own index across spawn, despawn, restore and rollback.
+    pub fn findByGuid(self: *const World, guid: EntityGuid) ?EntityHandle {
+        const entity = self.guid_to_entity.get(guid) orelse return null;
+        return if (self.isAlive(entity) and self.guids.items[entity.index] == guid) entity else null;
+    }
+
+    fn rebuildGuidIndexAssumeCapacity(self: *World) void {
+        self.guid_to_entity.clearRetainingCapacity();
+        for (self.alive_flags.items, 0..) |alive, index| {
+            if (!alive) continue;
+            const entity = EntityHandle{ .index = @intCast(index), .generation = self.generations.items[index] };
+            self.guid_to_entity.putAssumeCapacity(self.guids.items[index], entity);
+        }
     }
 
     /// Returns the next GUID value the world will allocate.
@@ -1130,7 +1156,12 @@ pub const World = struct {
             next_guid = @max(next_guid, after_guid);
         }
 
-        for (records) |record| self.guids.items[record.entity.index] = record.guid;
+        try self.guid_to_entity.ensureUnusedCapacity(self.allocator, @intCast(records.len));
+        for (records) |record| _ = self.guid_to_entity.remove(self.guids.items[record.entity.index]);
+        for (records) |record| {
+            self.guids.items[record.entity.index] = record.guid;
+            self.guid_to_entity.putAssumeCapacity(record.guid, record.entity);
+        }
         self.next_guid = next_guid;
     }
 
@@ -1333,6 +1364,7 @@ pub const World = struct {
             try self.membership.ensureUnusedCapacity(self.allocator, membership_extra);
         }
         try self.free_indices.ensureUnusedCapacity(self.allocator, count);
+        try self.guid_to_entity.ensureUnusedCapacity(self.allocator, @intCast(count));
         return new_slots;
     }
 
@@ -1372,10 +1404,12 @@ pub const World = struct {
             i -= 1;
             const entity = handles[i];
             self.entity_count -= 1;
+            _ = self.guid_to_entity.remove(self.guids.items[entity.index]);
             if (i < reused) {
                 self.alive_flags.items[entity.index] = false;
                 self.visibility_gates.items[entity.index] = null;
                 self.guids.items[entity.index] = prior_guids[i];
+                self.guid_to_entity.putAssumeCapacity(prior_guids[i], entity);
                 self.free_indices.appendAssumeCapacity(entity.index);
             } else {
                 std.debug.assert(entity.index == self.generations.items.len - 1);
@@ -1657,6 +1691,7 @@ pub const World = struct {
             restoreItems(&world.free_indices, self.free_indices.items);
             world.free_list_rebuild_needed = self.free_list_rebuild_needed;
             restoreItems(&world.guids, self.guids.items);
+            world.rebuildGuidIndexAssumeCapacity();
             world.next_guid = self.next_guid;
             restoreItems(&world.pending_entity_references, self.pending_entity_references.items);
             world.entity_count = self.entity_count;

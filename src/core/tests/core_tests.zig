@@ -2323,6 +2323,58 @@ test "World.setGuidNamespace partitions GUIDs and is rejected once entities exis
     try testing.expectError(error.WorldNotEmpty, a.setGuidNamespace(0xC));
 }
 
+test "World.findByGuid is indexed, world-local, and tracks restore, rollback, despawn and teardown" {
+    var a = engine.World.init(testing.allocator, .{ .index = 10, .generation = 1 });
+    defer a.deinit();
+    var b = engine.World.init(testing.allocator, .{ .index = 11, .generation = 1 });
+    defer b.deinit();
+    try a.setGuidNamespace(0xA);
+    try b.setGuidNamespace(0xB);
+
+    const first = try a.spawn();
+    const second = try a.spawn();
+    const first_guid = a.getGuid(first).?;
+    const second_guid = a.getGuid(second).?;
+    try testing.expectEqual(first, a.findByGuid(first_guid).?);
+    try testing.expect(a.findByGuid(second_guid).? == second);
+    try testing.expect(b.findByGuid(first_guid) == null);
+    try testing.expect(a.findByGuid(b.getGuid(try b.spawn()).?) == null);
+
+    // Reject a GUID that duplicates an unchanged live entity without modifying the index.
+    const duplicate_restore = [_]engine.World.GuidRestoreRecord{.{ .entity = first, .guid = second_guid }};
+    try testing.expectError(error.DuplicateEntityGuid, a.restoreGuids(&duplicate_restore, null));
+    try testing.expectEqual(first, a.findByGuid(first_guid).?);
+    try testing.expectEqual(second, a.findByGuid(second_guid).?);
+
+    const restored_guid: engine.EntityGuid = (@as(u128, 0xC) << 64) | 77;
+    try a.restoreGuids(&.{.{ .entity = first, .guid = restored_guid }}, null);
+    try testing.expect(a.findByGuid(first_guid) == null);
+    try testing.expectEqual(first, a.findByGuid(restored_guid).?);
+
+    var snapshot = engine.World.Snapshot.init(testing.allocator);
+    defer snapshot.deinit();
+    try snapshot.capture(&a);
+    try testing.expect(try a.despawn(first));
+    try testing.expect(a.findByGuid(restored_guid) == null);
+    snapshot.restore(&a);
+    try testing.expectEqual(first, a.findByGuid(restored_guid).?);
+
+    a.destroyEntities();
+    try testing.expect(a.findByGuid(restored_guid) == null);
+    try testing.expect(a.findByGuid(second_guid) == null);
+}
+
+test "World GUID-index allocation failure leaves spawn unchanged" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var world = engine.World.init(failing.allocator(), .{ .index = 12, .generation = 1 });
+    defer world.deinit();
+
+    try testing.expectError(error.OutOfMemory, world.spawn());
+    try testing.expectEqual(@as(usize, 0), world.entity_count);
+    try testing.expectEqual(@as(usize, 0), world.guid_to_entity.count());
+    try testing.expect(world.findByGuid(1) == null);
+}
+
 test "handles from another World are rejected and generations keep the world tag" {
     var a = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
     defer a.deinit();

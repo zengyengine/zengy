@@ -168,3 +168,18 @@ test "scene_resolve rejects malformed and unassigned GUIDs" {
     // A well-formed GUID that no live entity carries is stale, not unknown.
     try expectErr(fx.call("engine.scene_resolve", &.{.{ .record = &.{.{ .string = "ffffffffffffffffffffffffffffffff" }} }}), .stale_reference);
 }
+
+test "scene_resolve does not resolve a GUID owned by another World" {
+    const fx = try Fixture.init(false);
+    defer fx.deinit();
+
+    var other = engine.App.init(testing.allocator, .{});
+    defer other.deinit();
+    try other.world.setGuidNamespace(0xBEEF);
+    const foreign = try other.world.spawn();
+    const guid = other.world.getGuid(foreign).?;
+    var buf: [32]u8 = undefined;
+    const foreign_node: api.Value = .{ .record = &.{.{ .string = try std.fmt.bufPrint(&buf, "{x:0>32}", .{guid}) }} };
+
+    try expectErr(fx.call("engine.scene_resolve", &.{foreign_node}), .stale_reference);
+}

@@ -135,13 +135,8 @@ fn sceneResolve(ctx: *api.CallContext, args: []const api.Value) api.HandlerError
         return ctx.fail(.unknown_reference, "scene node '{s}' is not a hexadecimal GUID", .{text});
     if (guid == 0) return ctx.fail(.unknown_reference, "scene node GUID zero is never assigned", .{});
 
-    // A linear scan over the alive slots: the world keeps no GUID index. Entities always carry a GUID.
     const world = &ctx.app.world;
-    for (world.alive_flags.items, 0..) |alive, index| {
-        if (!alive) continue;
-        const handle = engine.EntityHandle{ .index = @intCast(index), .generation = world.generations.items[index] };
-        if (world.getGuid(handle) == guid) return .{ .entity = handle.toU64() };
-    }
+    if (world.findByGuid(guid)) |handle| return .{ .entity = handle.toU64() };
     return ctx.fail(.stale_reference, "scene node {s} is not alive: its entity was destroyed or is not loaded", .{text});
 }
 
