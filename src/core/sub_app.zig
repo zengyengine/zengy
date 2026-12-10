@@ -33,8 +33,8 @@ pub const SubAppRunMode = enum {
     /// Each tick runs the child's fixed domain (its `.fixed_update` block and fixed-domain custom schedules) once,
     /// with the parent's fixed delta as `ctx.dt` and `ctx.fixedDeltaSeconds()`. The child's own accumulator is
     /// not used. The child's `startup` runs on its first tick. Host calls to `App.tickSubApp` are refused with
-    /// `error.SubAppRunModeMismatch`. Children run serially on the host thread. A failed step restores the child to
-    /// the state after its last completed step (see `Registry.tickParentSteps`).
+    /// `error.SubAppRunModeMismatch`. Children run serially on the host thread. A transactional child is restored to the
+    /// state after its last completed step when a step fails (see `Registry.tickParentSteps`).
     fixed_with_parent,
 };
 
@@ -67,6 +67,15 @@ pub const SubAppOptions = struct {
     event_queue_capacity: usize = 1024,
     event_overflow_policy: events_mod.OverflowPolicy = .drop_newest,
     log_capacity: usize = 256,
+    /// Opt-in transactional ticks, off by default. When true, every tick first captures the child's world (entities,
+    /// components, relation edges) and its scheduler cursors. A tick that fails restores them, so the child keeps its
+    /// state after the last completed tick, and relation edges cannot be removed while the tick runs
+    /// (`error.RelationRemovalRefused`). The capture is paid on every tick, failing or not: it copies the whole child
+    /// world. Measured in a Debug build with about 28 bytes of component data per entity: a transactional fixed tick
+    /// costs 2.5 ms at 100k entities, 0.22 ms at 10k and 29 us at 1k, while a default tick costs 1 to 2 us at every size
+    /// because it captures nothing. When false, no capture happens, and a failed tick keeps the direct writes its
+    /// systems made before the failure.
+    transactional: bool = false,
 };
 
 /// Read-only view of the parent that an extractor receives. Components are read through the
@@ -113,8 +122,11 @@ pub const SubApp = struct {
     owner_id: u64 = 0,
     /// Read-only views of parent-owned shared metadata. Released by `destroy`.
     metadata: std.ArrayList(MetadataAttachment) = .empty,
-    /// State after the last completed tick, restored when the next tick fails. Captured before every tick.
+    /// State after the last completed tick, restored when the next tick fails. Captured before every tick, and only
+    /// while `transactional` is set (see `SubAppOptions.transactional`).
     checkpoint: TickCheckpoint,
+    /// Whether ticks capture a checkpoint, freeze relation removals, and roll back on failure. Fixed by `createSubApp`.
+    transactional: bool = false,
 
     /// Lifecycle of a child: built on the first tick, `failed` when that build errors.
     pub const Phase = enum { created, ready, failed };
@@ -159,6 +171,7 @@ pub const SubApp = struct {
                 .world = world_mod.World.Snapshot.init(allocator),
                 .cursors = scheduler_mod.CursorSnapshot.init(allocator),
             },
+            .transactional = options.transactional,
         };
         return child;
     }
@@ -203,8 +216,9 @@ pub const SubApp = struct {
     /// Runs one child frame of `frame_dt` seconds, building the schedules and running `.startup` on the first
     /// call. Only `manual` children accept it: the parent's frame never calls it, and the host gets
     /// `error.SubAppRunModeMismatch` for a `fixed_with_parent` child. Errors: `SubAppBusy` (also while the child is
-    /// pending unload), `SubAppFailed`, `SubAppRunModeMismatch`, and the errors of the child's schedules. On an error
-    /// from the frame the child is restored to the state after its last completed tick, so no partial writes remain.
+    /// pending unload), `SubAppFailed`, `SubAppRunModeMismatch`, and the errors of the child's schedules. A transactional
+    /// child is restored to the state after its last completed tick on such an error. Any other child keeps the writes
+    /// its systems made before the error (see `SubAppOptions.transactional`).
     pub fn tick(self: *SubApp, frame_dt: f64) !void {
         if (self.busy or self.pending_unload) return error.SubAppBusy;
         if (self.run_mode != .manual) return error.SubAppRunModeMismatch;
@@ -213,10 +227,12 @@ pub const SubApp = struct {
         defer self.busy = false;
 
         try self.ensureStarted(self.scheduler.fixed_dt);
-        try self.captureCheckpoint();
+        if (self.transactional) try self.captureCheckpoint();
+        self.world.relations.removals_frozen = self.transactional;
+        defer self.world.relations.removals_frozen = false;
         var ctx = self.makeContext(@floatCast(frame_dt));
         _ = self.scheduler.stepFrame(frame_dt, &ctx) catch |err| {
-            self.restoreCheckpoint();
+            if (self.transactional) self.restoreCheckpoint();
             return err;
         };
     }
@@ -262,10 +278,12 @@ pub const SubApp = struct {
         defer self.busy = false;
 
         try self.ensureStarted(fixed_dt);
-        try self.captureCheckpoint();
+        if (self.transactional) try self.captureCheckpoint();
+        self.world.relations.removals_frozen = self.transactional;
+        defer self.world.relations.removals_frozen = false;
         var ctx = self.makeContext(@floatCast(fixed_dt));
         self.scheduler.stepFixedTickWith(fixed_dt, &ctx, null) catch |err| {
-            self.restoreCheckpoint();
+            if (self.transactional) self.restoreCheckpoint();
             return err;
         };
     }
@@ -436,17 +454,20 @@ pub const Registry = struct {
     /// Called by the parent's fixed loop through `fixedStepHook`, on the host thread, after that step's
     /// `.fixed_update` systems. The first child that fails ends the loop: its error is returned, so the parent's
     /// remaining fixed steps and its `update` entries of that frame do not run. Earlier children of that step
-    /// keep their tick. The failed child is restored to the state after its last completed step, so it stays readable
-    /// and its next successful step starts from that state:
+    /// keep their tick. A transactional child (`SubAppOptions.transactional`) is restored to the state after its last
+    /// completed step, so it stays readable and its next successful step starts from that state:
     ///   - the child's world is restored: entity lifetimes, component values, change and removal records, GUIDs and
-    ///     pool storage. Direct writes made by systems earlier in the failed step are undone too, as are spawns,
-    ///     despawns and component adds or removes. `SubApp.checkpoint` takes the snapshot before each step, so a
-    ///     successful step costs one copy of the child's world (see `World.Snapshot`);
+    ///     pool storage. Direct writes made by systems earlier in the failed step are undone too, as are spawns and
+    ///     component adds or removes. `SubApp` captures the checkpoint before each step, which costs one copy of the
+    ///     child's world on every step, failing or not (see `World.Snapshot`);
+    ///   - relation edges: a transactional step refuses every removal, so only the edges it added are undone. A despawn
+    ///     of an entity with edges fails with `error.RelationRemovalRefused` and changes nothing;
     ///   - the scheduler's change cursors and `Local` state are restored with it, so the next step does not skip
     ///     or replay changes;
-    ///   - not restored: resources, observer callbacks, relationship edges and other side effects outside the world.
+    ///   - not restored: resources, observer callbacks and other side effects outside the world.
     ///     Events queued before the failure stay queued and are dispatched by the child's next successful step;
     ///   - the failing lane's staged commands are discarded by the scheduler, as before.
+    /// A child that is not transactional (the default) keeps the direct writes of the failed step and pays no capture.
     /// Errors: `SubAppBusy`, `SubAppFailed`, and the errors of the child's schedules.
     pub fn tickParentSteps(self: *Registry, fixed_dt: f64) !void {
         for (self.slots.items) |slot| {

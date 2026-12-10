@@ -189,6 +189,17 @@ pub fn RelationshipSet(comptime Relation: type) type {
             return self.edges.items.len;
         }
 
+        /// Whether an edge starts or ends at `entity`, so that despawning it would remove that edge. Never allocates.
+        pub fn hasEdgesOf(self: *const Self, entity: EntityHandle) bool {
+            if (self.outgoing.entries.get(entity.toU64())) |indices| {
+                if (indices.items.len != 0) return true;
+            }
+            if (self.incoming.entries.get(entity.toU64())) |indices| {
+                if (indices.items.len != 0) return true;
+            }
+            return false;
+        }
+
         /// Returns whether the directed edge exists.
         pub fn contains(self: *const Self, source: EntityHandle, target: EntityHandle) bool {
             const indices = self.outgoing.entries.get(source.toU64()) orelse return false;
@@ -577,11 +588,32 @@ pub fn remapEdges(
 }
 
 /// Type-erased operations of one registered relationship, generated per type by `opsFor`.
+/// Copy of one registered relationship's state that a frozen tick can change: its edge count and its detach marks.
+/// `Registry.captureState` fills it and `Registry.restoreState` reads it back.
+pub const SetCopy = struct {
+    /// Type key of the relationship in its registry.
+    key: usize = 0,
+    /// Edges stored at capture time. Edges at or after this index were added later.
+    edge_count: usize = 0,
+    /// Detach marks at capture time, one slot per source index.
+    detached: std.ArrayListUnmanaged(EntityHandle) = .empty,
+    detached_count: usize = 0,
+    detached_cursor: usize = 0,
+
+    /// Frees the mark buffer. The copy must not be restored afterwards.
+    pub fn deinit(self: *SetCopy, allocator: std.mem.Allocator) void {
+        self.detached.deinit(allocator);
+    }
+};
+
 const EntryOps = struct {
     destroy: *const fn (std.mem.Allocator, *anyopaque) void,
     plan: *const fn (std.mem.Allocator, *anyopaque, *const EntryOps, *const EntityRemap, ExternalRefPolicy, *std.ArrayList(PlannedEdge)) RemapError!void,
     connect: *const fn (*anyopaque, EntityHandle, EntityHandle) ConnectError!bool,
     disconnect: *const fn (*anyopaque, EntityHandle, EntityHandle) bool,
+    has_edges: *const fn (*const anyopaque, EntityHandle) bool,
+    capture: *const fn (*const anyopaque, std.mem.Allocator, *SetCopy) std.mem.Allocator.Error!void,
+    restore: *const fn (*anyopaque, *const SetCopy) void,
 };
 
 /// One edge produced by `Registry.planRemap`: the relation it belongs to and its endpoints.
@@ -599,6 +631,9 @@ fn opsFor(comptime T: type) *const EntryOps {
             .plan = plan,
             .connect = connect,
             .disconnect = disconnect,
+            .has_edges = hasEdges,
+            .capture = capture,
+            .restore = restore,
         };
 
         fn destroy(allocator: std.mem.Allocator, raw: *anyopaque) void {
@@ -644,6 +679,42 @@ fn opsFor(comptime T: type) *const EntryOps {
         fn disconnect(raw: *anyopaque, source: EntityHandle, target: EntityHandle) bool {
             const set: *RelationshipSet(T) = @ptrCast(@alignCast(raw));
             return set.disconnect(source, target);
+        }
+
+        fn hasEdges(raw: *const anyopaque, entity: EntityHandle) bool {
+            const set: *const RelationshipSet(T) = @ptrCast(@alignCast(raw));
+            return set.hasEdgesOf(entity);
+        }
+
+        /// Records the edge count and the detach marks, the only parts of the set that a frozen tick can change.
+        fn capture(raw: *const anyopaque, allocator: std.mem.Allocator, copy: *SetCopy) std.mem.Allocator.Error!void {
+            const set: *const RelationshipSet(T) = @ptrCast(@alignCast(raw));
+            copy.edge_count = set.edges.items.len;
+            copy.detached_count = set.detached_count;
+            copy.detached_cursor = set.detached_cursor;
+            copy.detached.clearRetainingCapacity();
+            try copy.detached.appendSlice(allocator, set.detached.items);
+        }
+
+        /// Undoes a frozen tick. Removals are refused while frozen, so every edge before `edge_count` is still where it
+        /// was, and the edges past it are the ones the tick added: they are removed from the end. Then the marks are
+        /// restored. Never allocates: the buckets of removed edges are freed, not created, and the marks fit the capacity
+        /// that the set has kept since the capture.
+        fn restore(raw: *anyopaque, copy: *const SetCopy) void {
+            const set: *RelationshipSet(T) = @ptrCast(@alignCast(raw));
+            std.debug.assert(set.edges.items.len >= copy.edge_count);
+            while (set.edges.items.len > copy.edge_count) set.removeAt(@intCast(set.edges.items.len - 1), true);
+
+            std.debug.assert(set.detached.capacity >= copy.detached.items.len);
+            const live_marks = set.detached.items.len;
+            set.detached.clearRetainingCapacity();
+            set.detached.appendSliceAssumeCapacity(copy.detached.items);
+            // Slots past the captured length were unmarked at capture time.
+            if (live_marks > copy.detached.items.len) {
+                set.detached.appendNTimesAssumeCapacity(EntityHandle.invalid, live_marks - copy.detached.items.len);
+            }
+            set.detached_count = copy.detached_count;
+            set.detached_cursor = copy.detached_cursor;
         }
     }.table;
 }
@@ -708,6 +779,11 @@ fn reaches(allocator: std.mem.Allocator, set: anytype, from: EntityHandle, to: E
 pub const Registry = struct {
     allocator: std.mem.Allocator,
     entries: std.AutoHashMapUnmanaged(usize, Entry) = .empty,
+    /// When true, the registry refuses every change that could remove a stored edge, and refuses `register`:
+    /// `disconnect`, a `connect` that would replace a `.one` edge, and `World.despawn` of an entity with edges fail
+    /// with `error.RelationRemovalRefused`. A transactional sub-app tick sets it, so undoing the tick only has to remove
+    /// the edges it added (see `captureState` and `restoreState`). Off by default; nothing else sets it.
+    removals_frozen: bool = false,
 
     const Entry = struct {
         set: *anyopaque,
@@ -727,11 +803,13 @@ pub const Registry = struct {
     }
 
     /// Registers relationship `T` and attaches it to `world`. Registering the same type again does nothing.
-    /// Fails with `error.OutOfMemory` when the set cannot be allocated; nothing is left registered then.
+    /// Fails with `error.OutOfMemory` when the set cannot be allocated, and with `error.RelationRegistrationRefused`
+    /// while `removals_frozen` is set; nothing is left registered then.
     pub fn register(self: *Registry, comptime T: type, world: *world_mod.World) !void {
         _ = comptime optionsOf(T);
         const key = typeKey(T);
         if (self.entries.contains(key)) return;
+        if (self.removals_frozen) return error.RelationRegistrationRefused;
 
         const Set = RelationshipSet(T);
         const set = try self.allocator.create(Set);
@@ -768,7 +846,8 @@ pub const Registry = struct {
     /// and stays empty when the edge already existed or the call failed. Every fallible allocation that a later
     /// `restoreEdge` of a replaced edge can need is reserved before the first mutation, so after a successful call
     /// the caller can undo the replacement in reverse order without allocating. Errors: `RelationshipNotRegistered`,
-    /// `InvalidEntity`, `RelationshipCycle`, `RelationshipCapacityExceeded`, `OutOfMemory`; on error the graph is unchanged.
+    /// `InvalidEntity`, `RelationshipCycle`, `RelationshipCapacityExceeded`, `OutOfMemory`, and `RelationRemovalRefused`
+    /// when the call would replace an edge while `removals_frozen` is set; on error the graph is unchanged.
     pub fn connectReplacing(self: *Registry, comptime T: type, source: EntityHandle, target: EntityHandle, replaced: *Replaced) !bool {
         const options = comptime optionsOf(T);
         replaced.* = .{};
@@ -780,6 +859,9 @@ pub const Registry = struct {
         }
         const old_target: ?EntityHandle = if (options.source == .one) firstRelated(set, source, false) else null;
         const old_source: ?EntityHandle = if (options.target == .one) firstRelated(set, target, true) else null;
+
+        // A replacement removes an edge, which a frozen registry refuses before anything changes.
+        if (self.removals_frozen and (old_target != null or old_source != null)) return error.RelationRemovalRefused;
 
         // Reserve before the first mutation. The replaced edge's buckets already exist, so this only raises their
         // capacity; restoring the edge later then fits without allocation.
@@ -799,8 +881,10 @@ pub const Registry = struct {
     }
 
     /// Removes the edge `source -> target` for relationship `T`, returning whether it existed. Frees no index
-    /// bucket, so a journaled removal can be undone with `restoreEdge` after `reserveRestore`.
+    /// bucket, so a journaled removal can be undone with `restoreEdge` after `reserveRestore`. Fails with
+    /// `error.RelationRemovalRefused` while `removals_frozen` is set, even when the edge does not exist.
     pub fn disconnect(self: *Registry, comptime T: type, source: EntityHandle, target: EntityHandle) !bool {
+        if (self.removals_frozen) return error.RelationRemovalRefused;
         return (try self.setOf(T)).disconnect(source, target);
     }
 
@@ -865,5 +949,39 @@ pub const Registry = struct {
     ) RemapError!void {
         var it = self.entries.valueIterator();
         while (it.next()) |entry| try entry.ops.plan(allocator, entry.set, entry.ops, map, policy, out);
+    }
+
+    /// Whether any registered relationship has an edge that starts or ends at `entity`. Despawning such an entity
+    /// would remove those edges. Never allocates.
+    pub fn hasEdgesOf(self: *const Registry, entity: EntityHandle) bool {
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.ops.has_edges(entry.value_ptr.set, entity)) return true;
+        }
+        return false;
+    }
+
+    /// Copies, into `out`, the state that a frozen tick can change: one `SetCopy` per registered relationship, in
+    /// registry order. The copies keep their buffers between captures. Errors: `OutOfMemory`.
+    pub fn captureState(self: *const Registry, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(SetCopy)) std.mem.Allocator.Error!void {
+        // Relationships are never unregistered, so the copy list only grows to match the registry.
+        var it = self.entries.iterator();
+        var index: usize = 0;
+        while (it.next()) |entry| : (index += 1) {
+            if (index == out.items.len) try out.append(allocator, .{});
+            const copy = &out.items[index];
+            copy.key = entry.key_ptr.*;
+            try entry.value_ptr.ops.capture(entry.value_ptr.set, allocator, copy);
+        }
+        std.debug.assert(index == out.items.len);
+    }
+
+    /// Undoes the changes that a frozen tick made since `captureState` produced `copies`: removes the edges it added and
+    /// restores the detach marks. Never allocates. Call it after the tick, and only with copies of this registry.
+    pub fn restoreState(self: *const Registry, copies: []const SetCopy) void {
+        for (copies) |*copy| {
+            const entry = self.entries.get(copy.key) orelse unreachable;
+            entry.ops.restore(entry.set, copy);
+        }
     }
 };

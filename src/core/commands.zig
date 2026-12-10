@@ -208,6 +208,9 @@ pub const CommandBuffer = struct {
     /// Validates component layouts, reserves world/event storage up front, applies all queued mutations
     /// and events deterministically, and clears the buffer on completion.
     ///
+    /// While the world's relation registry is frozen (a transactional sub-app tick), a despawn of an entity that has
+    /// relation edges fails with `error.RelationRemovalRefused` in the preflight, before any mutation.
+    ///
     /// An `error.OutOfMemory` from this call leaves the world's entities, generations, GUID counter and
     /// change tick, and the event queue, unchanged. The one exception is a component type first introduced
     /// by this buffer, whose empty pool stays registered. Buffers are cleared on every return past
@@ -244,6 +247,11 @@ pub const CommandBuffer = struct {
                             return error.ComponentLayoutMismatch;
                         }
                     }
+                },
+                // Refused here, before any mutation: the despawn step below cannot fail half-way through a buffer.
+                .despawn => |entity| {
+                    if (world.relations.removals_frozen and !isPending(entity) and world.isAlive(entity) and
+                        world.relations.hasEdgesOf(entity)) return error.RelationRemovalRefused;
                 },
                 else => {},
             }

@@ -959,10 +959,13 @@ pub const World = struct {
     }
 
     /// Runs removal/despawn hooks and despawn observers, erases components, bumps generation, and
-    /// recycles the entity slot; returns `false` if `entity` is not alive.
+    /// recycles the entity slot; returns `false` if `entity` is not alive. While the relation registry is frozen
+    /// (a transactional sub-app tick), an entity that still has relation edges is refused with
+    /// `error.RelationRemovalRefused`, because despawning it would remove those edges. Nothing changes then.
     pub fn despawn(self: *World, entity: EntityHandle) !bool {
         try self.checkMutable();
         if (!self.isAlive(entity)) return false;
+        if (self.relations.removals_frozen and self.relations.hasEdgesOf(entity)) return error.RelationRemovalRefused;
 
         try self.free_indices.ensureUnusedCapacity(self.allocator, 1);
 
@@ -1517,8 +1520,12 @@ pub const World = struct {
     /// every pool's storage, change records and removal log. Membership bits are derived from the pools and are rebuilt
     /// on restore. A pool registered after the capture is emptied and keeps its index.
     ///
-    /// Not covered: the change-detection tick (it stays monotonic, so change stamps never repeat), relationship edges,
-    /// despawn observer callbacks and component hooks. Those are side effects, not component storage.
+    /// Relation edges: the snapshot records each relationship's edge count and detach marks. Restoring removes the
+    /// edges added after the capture. That is exact only while the registry refuses removals (`Registry.removals_frozen`,
+    /// which a transactional sub-app tick sets). Without it, an edge removed by the tick would not come back.
+    ///
+    /// Not covered: the change-detection tick (it stays monotonic, so change stamps never repeat), despawn observer
+    /// callbacks and component hooks. Those are side effects, not component storage.
     pub const Snapshot = struct {
         allocator: std.mem.Allocator,
         generations: std.ArrayList(u32) = .empty,
@@ -1532,6 +1539,8 @@ pub const World = struct {
         entity_count: usize = 0,
         /// One copy per pool, indexed by `ComponentPool.pool_index`.
         pools: std.ArrayList(PoolCopy) = .empty,
+        /// Edge count and detach marks of each relationship, from `relationships.Registry.captureState`.
+        relation_sets: std.ArrayListUnmanaged(relationships.SetCopy) = .empty,
 
         const PoolCopy = struct {
             tracked: bool = false,
@@ -1568,6 +1577,8 @@ pub const World = struct {
             self.pending_entity_references.deinit(allocator);
             for (self.pools.items) |*copy| copy.deinit(allocator);
             self.pools.deinit(allocator);
+            for (self.relation_sets.items) |*copy| copy.deinit(allocator);
+            self.relation_sets.deinit(allocator);
         }
 
         /// Copies the state of `world` into this snapshot, replacing an earlier capture. Allocates only while the
@@ -1583,6 +1594,7 @@ pub const World = struct {
             self.next_guid = world.next_guid;
             try copyItems(allocator, &self.pending_entity_references, world.pending_entity_references.items);
             self.entity_count = world.entity_count;
+            try world.relations.captureState(allocator, &self.relation_sets);
 
             // Pools are never removed, so the copy list only grows to match the registered pools.
             while (self.pools.items.len < world.pool_list.items.len) try self.pools.append(allocator, .{});
@@ -1601,6 +1613,7 @@ pub const World = struct {
         /// world's buffers already have room for everything captured. Call it only on a world that is not being
         /// iterated, and only after `capture` succeeded for that world.
         pub fn restore(self: *const Snapshot, world: *World) void {
+            world.relations.restoreState(self.relation_sets.items);
             for (world.pool_list.items, 0..) |pool, index| {
                 if (index < self.pools.items.len) {
                     restorePool(pool, &self.pools.items[index]);
