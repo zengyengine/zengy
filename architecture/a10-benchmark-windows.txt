@@ -138,3 +138,13 @@ TaskPool (median of 3 local runs; measurements, not guarantees): 10k no-op manua
    9 lifecycle callbacks/entity (10000 entities)      90000           31.5           31.0           31.5           32.7   0x00000000478860c0
    per-kind callback counts and entity-index digest verified for every sample
    allocator component hook churn: alloc=168, resize=0, remap=516, free=168, bytes=8541402, peak_live=1013823, live=0, untracked_free=0
+
+Hosted repeated matrix (run 48661823929, SDK code head 40a4fd7)
+  Ubuntu 24.04: three ReleaseFast repetitions; benchmark regression thresholds passed.
+  macOS 15: three ReleaseFast repetitions; workload-coverage checks passed.
+  Windows 2025: three ReleaseFast repetitions; workload-coverage checks passed.
+  Uploaded artifacts, retained through 2026-12-24:
+    benchmark-ubuntu-24.04: 16462878843
+    benchmark-macos-15: 16463714417
+    benchmark-windows-2025: 16463427414
+  The three hosted artifacts contain the full per-repetition outputs. The measurements above remain the earlier local Windows 11 / AMD Ryzen 7 7735HS run; compare timing values only on equivalent hardware and toolchain.
