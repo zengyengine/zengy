@@ -809,3 +809,38 @@ test "catalog JSON is deterministic and reflects registered metadata" {
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("entries").?.array.items.len > 10);
 }
+
+test "a function with a phase list runs only in those phases" {
+    const fx = try Fixture.init();
+    defer fx.deinit();
+    try fx.registry().register(owner_a, .{ .functions = &.{.{
+        .namespace = "stam",
+        .name = "tick",
+        .phases = &.{ .update, .fixed_update },
+        .handler = noop,
+    }} });
+
+    try expectErr(fx.callWith(.{ .phase = .event_callback }, "stam.tick", &.{}), .phase_not_permitted);
+    try expectErr(fx.callWith(.{ .phase = .reload }, "stam.tick", &.{}), .phase_not_permitted);
+    switch (fx.callWith(.{ .phase = .fixed_update }, "stam.tick", &.{})) {
+        .ok => {},
+        .err => return error.UnexpectedFailure,
+    }
+    switch (fx.callWith(.{ .phase = .update }, "stam.tick", &.{})) {
+        .ok => {},
+        .err => return error.UnexpectedFailure,
+    }
+}
+
+test "functions without a phase list keep the default phase rules" {
+    const fx = try Fixture.init();
+    defer fx.deinit();
+    try fx.registry().register(owner_a, .{ .functions = &.{.{ .namespace = "stam", .name = "free", .handler = noop }} });
+
+    for ([_]api.Phase{ .update, .fixed_update, .event_callback, .reload, .shutdown }) |phase| {
+        switch (fx.callWith(.{ .phase = phase }, "stam.free", &.{})) {
+            .ok => {},
+            .err => return error.UnexpectedFailure,
+        }
+    }
+}

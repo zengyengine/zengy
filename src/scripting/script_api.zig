@@ -122,6 +122,9 @@ pub const PropertyWriteFn = *const fn (arena: std.mem.Allocator, world: *engine.
 pub const PropertyBinding = struct {
     /// Whitelist of property paths (see `pathExposed`).
     exposed: []const []const u8 = exposed_all,
+    /// Entries of `exposed` that scripts may read but not write, because the reflected type marks the
+    /// field they name as read-only. Published in the catalog; the write path refuses them regardless.
+    read_only: []const []const u8 = &.{},
     read: PropertyReadFn,
     write: PropertyWriteFn,
 };
@@ -187,6 +190,10 @@ pub const ErrorCode = enum {
     handler_failed,
     invalid_result,
     unknown_event,
+    /// An asset URI, scene node or other textual reference names nothing that can be resolved.
+    unknown_reference,
+    /// A handle to an asset or scene node that was live when it was created but no longer is.
+    stale_reference,
 };
 
 /// Structured error returned to providers, which translate it into a language exception.
@@ -256,6 +263,9 @@ pub const FunctionDesc = struct {
     requires: ?Capability = null,
     /// Unsafe functions are callable only when the registry allows unsafe APIs.
     unsafe: bool = false,
+    /// Phases in which the function may run. Empty (the default) allows every phase that the access
+    /// rules allow. A call from any other phase fails with `phase_not_permitted` before the handler runs.
+    phases: []const Phase = &.{},
     handler: Handler,
     user_data: ?*anyopaque = null,
 };
@@ -689,6 +699,9 @@ pub const ApiRegistry = struct {
         if (f.access == .write and (info.phase == .shutdown or info.phase == .reload)) {
             return fail(arena, .phase_not_permitted, name, null, "'{s}' writes state and cannot run during {s}", .{ name, @tagName(info.phase) });
         }
+        if (f.phases.len != 0 and !containsPhase(f.phases, info.phase)) {
+            return fail(arena, .phase_not_permitted, name, null, "'{s}' cannot run during {s}", .{ name, @tagName(info.phase) });
+        }
         if (f.requires) |cap| {
             if (!self.app.services.hasService(cap.name, cap.major)) {
                 return fail(arena, .capability_unavailable, name, null, "'{s}' requires capability '{s}/{d}', which is not available", .{ name, cap.name, cap.major });
@@ -910,6 +923,16 @@ const Checker = struct {
         }
     }
 };
+
+fn containsPhase(phases: []const Phase, phase: Phase) bool {
+    for (phases) |allowed| if (allowed == phase) return true;
+    return false;
+}
+
+fn containsPath(paths: []const []const u8, path: []const u8) bool {
+    for (paths) |entry| if (std.mem.eql(u8, entry, path)) return true;
+    return false;
+}
 
 fn fail(arena: std.mem.Allocator, code: ErrorCode, function: []const u8, arg: ?u8, comptime fmt: []const u8, args: anytype) CallOutcome {
     const message = std.fmt.allocPrint(arena, fmt, args) catch "call failed";
@@ -1172,6 +1195,7 @@ pub const FunctionOptions = struct {
     affinity: engine.scheduler.ThreadAffinity = .main,
     requires: ?Capability = null,
     unsafe: bool = false,
+    phases: []const Phase = &.{},
     user_data: ?*anyopaque = null,
 };
 
@@ -1240,6 +1264,7 @@ pub fn functionFrom(comptime namespace: []const u8, comptime name: []const u8, c
         .affinity = opts.affinity,
         .requires = opts.requires,
         .unsafe = opts.unsafe,
+        .phases = opts.phases,
         .handler = S.thunk,
         .user_data = opts.user_data,
     };
@@ -1298,6 +1323,16 @@ pub fn writeCatalogJson(registry: *const ApiRegistry, allocator: std.mem.Allocat
                         try writer.print(",\"type\":\"{s}\"}}", .{@tagName(f.field_type)});
                     }
                 }
+                try writer.writeAll("],\"property_paths\":[");
+                if (d.property) |binding| {
+                    for (binding.exposed, 0..) |path, j| {
+                        if (j != 0) try writer.writeAll(",");
+                        const writable = d.writable and !containsPath(binding.read_only, path);
+                        try writer.writeAll("{\"path\":");
+                        try writeJsonString(writer, path);
+                        try writer.print(",\"read\":true,\"write\":{}}}", .{writable});
+                    }
+                }
                 try writer.writeAll("]");
             },
             .function => |d| {
@@ -1311,6 +1346,14 @@ pub fn writeCatalogJson(registry: *const ApiRegistry, allocator: std.mem.Allocat
                     try writer.writeAll(",\"requires\":");
                     try writeJsonString(writer, cap.name);
                     try writer.print(",\"requires_major\":{d}", .{cap.major});
+                }
+                if (d.phases.len != 0) {
+                    try writer.writeAll(",\"phases\":[");
+                    for (d.phases, 0..) |phase, j| {
+                        if (j != 0) try writer.writeAll(",");
+                        try writer.print("\"{s}\"", .{@tagName(phase)});
+                    }
+                    try writer.writeAll("]");
                 }
                 try writer.writeAll(",\"params\":[");
                 for (d.params, 0..) |param, j| {

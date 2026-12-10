@@ -8,6 +8,7 @@ const std = @import("std");
 const engine = @import("engine");
 const api = @import("script_api.zig");
 const host = @import("scripting_host.zig");
+const script_refs = @import("script_refs.zig");
 
 /// Owner id of the built-in descriptors (the scripting host module).
 pub const owner_id: u64 = host.MODULE_OWNER_ID;
@@ -254,7 +255,9 @@ const functions = [_]api.FunctionDesc{
     .{ .namespace = "engine", .name = "set_property", .doc = "Writes one whitelisted, writable property path through a validated transactional patch; a failed write leaves the component unchanged.", .params = &.{ p("entity", .entity), p("component", .string), p("path", .string), p("value", .any) }, .access = .write, .handler = setProperty },
 };
 
-/// Registers the built-in `engine` namespace. Called once by the scripting host module.
+/// Registers the built-in `engine` namespace, including the asset and scene handles. Called once by the
+/// scripting host module.
 pub fn register(registry: *api.ApiRegistry) api.RegisterError!void {
     try registry.register(owner_id, .{ .enums = &.{&log_level_enum}, .functions = &functions });
+    try script_refs.register(registry, owner_id);
 }

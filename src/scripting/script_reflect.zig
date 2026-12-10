@@ -449,6 +449,64 @@ fn valueToLeaf(arena: std.mem.Allocator, desc: *const native.TypeDescriptor, val
     };
 }
 
+/// The entries of `exposed` whose last named field the reflected type `T` marks `read_only` in its
+/// `pub const reflection` metadata. Index and `*` segments are skipped while walking into arrays and
+/// pointers, so `items.amount` is read-only when `Item.amount` is.
+fn readOnlyEntries(comptime T: type, comptime exposed: []const []const u8) []const []const u8 {
+    comptime {
+        var out: []const []const u8 = &.{};
+        for (exposed) |entry| {
+            if (readOnlyPath(T, entry)) out = out ++ &[_][]const u8{entry};
+        }
+        return out;
+    }
+}
+
+fn readOnlyPath(comptime T: type, comptime path: []const u8) bool {
+    comptime {
+        var current: type = T;
+        var it = std.mem.splitScalar(u8, path, '.');
+        while (it.next()) |segment| {
+            current = unwrapContainer(current);
+            if (isIndexSegment(segment)) continue;
+            if (@typeInfo(current) != .@"struct") return false;
+            if (it.peek() == null) return fieldReadOnly(current, segment);
+            if (!@hasField(current, segment)) return false;
+            current = @FieldType(current, segment);
+        }
+        return false;
+    }
+}
+
+fn unwrapContainer(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .array => |a| a.child,
+        .pointer => |p| p.child,
+        .optional => |o| o.child,
+        else => T,
+    };
+}
+
+fn isIndexSegment(comptime segment: []const u8) bool {
+    if (std.mem.eql(u8, segment, wildcard)) return true;
+    if (segment.len == 0) return false;
+    for (segment) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+fn fieldReadOnly(comptime T: type, comptime name: []const u8) bool {
+    comptime {
+        if (!@hasDecl(T, "reflection")) return false;
+        const meta = T.reflection;
+        if (!@hasField(@TypeOf(meta), "fields")) return false;
+        const fields = meta.fields;
+        if (!@hasField(@TypeOf(fields), name)) return false;
+        const field = @field(fields, name);
+        if (!@hasField(@TypeOf(field), "read_only")) return false;
+        return field.read_only;
+    }
+}
+
 /// Property binding for component `T`. Reads resolve `path` on a copy of the component through
 /// `ReflectValue.getPath`. Writes resolve it with `patch.resolve` and apply it with `patch.patchComponent`,
 /// so a type with a managed adapter is refused as read-only. `exposed` is the whitelist of paths scripts may
@@ -456,6 +514,7 @@ fn valueToLeaf(arena: std.mem.Allocator, desc: *const native.TypeDescriptor, val
 pub fn propertyBindingOf(comptime T: type, comptime exposed: []const []const u8) api.PropertyBinding {
     return .{
         .exposed = exposed,
+        .read_only = readOnlyEntries(T, exposed),
         .read = struct {
             fn read(arena: std.mem.Allocator, world: *engine.World, entity: engine.EntityHandle, path: []const u8) anyerror!api.Value {
                 const component = world.getConst(entity, T) orelse return error.ComponentNotFound;
