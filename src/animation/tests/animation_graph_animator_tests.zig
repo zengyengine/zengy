@@ -733,6 +733,22 @@ fn makeHotReloadGraph(allocator: std.mem.Allocator, crossfade_name: []const u8) 
     return b.finish();
 }
 
+fn makeRenamedHotReloadGraph(allocator: std.mem.Allocator) !animation.AnimationGraphAsset {
+    var b = animation.GraphBuilder.init(allocator);
+    defer b.deinit();
+    try b.addNode("pose_idle", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = .{ .translation = .{ 0, 0, 0 } } } }});
+    try b.addNode("pose_run", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = .{ .translation = .{ 8, 0, 0 } } } }});
+    try b.addNode("chooser", builtins.CONSTANT_SCALAR_ID, &.{.{ .name = "choice", .value = .{ .scalar = 0 } }});
+    try b.addNode("renamed_crossfade", builtins.STATE_MACHINE_ID, &.{.{ .name = "crossfade_duration", .value = .{ .scalar = 0.4 } }});
+    try b.addNode("output", builtins.OUTPUT_ID, &.{});
+    try b.connect("pose_idle", "out", "renamed_crossfade", "state0");
+    try b.connect("pose_run", "out", "renamed_crossfade", "state1");
+    try b.connect("chooser", "out", "renamed_crossfade", "selection");
+    try b.connect("renamed_crossfade", "out", "output", "in");
+    try b.setOutput("output");
+    return b.finish();
+}
+
 /// Builds `result = skeleton_output(skeleton_offset(animator_skeleton()))`.
 fn buildSkeletonOverAnimator(b: *animation.GraphBuilder) !void {
     try b.addNode("src", builtins.ANIMATOR_SKELETON_ID, &.{});
@@ -1176,6 +1192,51 @@ test "graph hot reload migrates compatible node state and runtime params with bo
     try testing.expectEqual(@as(f64, 0), incompatible.time_s);
     const fresh_state = try incompatible.evaluate(0.1);
     try testing.expectApproxEqAbs(@as(f32, 8), fresh_state.pose.translation[0], 0.0001);
+}
+
+test "edited graph migration copies only explicitly mapped runtime overrides" {
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var old_asset = try makeHotReloadGraph(testing.allocator, "crossfade");
+    defer old_asset.deinit();
+    var old = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, try animation.compileGraph(testing.allocator, &registry, &old_asset, null));
+    defer _ = old.deinit();
+    _ = try old.evaluate(0);
+    try old.setParam("selection", "value", .{ .scalar = 1 });
+    _ = try old.evaluate(0.1);
+
+    var edited_asset = try makeRenamedHotReloadGraph(testing.allocator);
+    defer edited_asset.deinit();
+    var edited = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, try animation.compileGraph(testing.allocator, &registry, &edited_asset, null));
+    defer _ = edited.deinit();
+    const migration = [_]animation.GraphInstance.ParamMigration{{
+        .from_node = "selection",
+        .from_param = "value",
+        .to_node = "chooser",
+        .to_param = "choice",
+    }};
+    try edited.migrateEditedFrom(&old, &migration);
+    try testing.expectEqual(@as(f64, 0), edited.time_s);
+    const migrated = try edited.evaluate(0.1);
+    try testing.expectApproxEqAbs(@as(f32, 2), migrated.pose.translation[0], 0.0001);
+
+    var rejected_asset = try makeRenamedHotReloadGraph(testing.allocator);
+    defer rejected_asset.deinit();
+    var rejected = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, try animation.compileGraph(testing.allocator, &registry, &rejected_asset, null));
+    defer _ = rejected.deinit();
+    const invalid = [_]animation.GraphInstance.ParamMigration{{
+        .from_node = "missing",
+        .from_param = "value",
+        .to_node = "chooser",
+        .to_param = "choice",
+    }};
+    try testing.expectError(error.UnknownSourceParam, rejected.migrateEditedFrom(&old, &invalid));
+    try testing.expectEqual(@as(f64, 0), rejected.time_s);
+    const untouched = try rejected.evaluate(0.1);
+    try testing.expectApproxEqAbs(@as(f32, 0), untouched.pose.translation[0], 0.0001);
 }
 
 test "registered graph replacement rolls back on OOM and preserves handle on success" {

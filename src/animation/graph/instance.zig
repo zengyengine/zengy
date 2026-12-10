@@ -52,6 +52,15 @@ pub const GraphInstance = struct {
         clip_marker: ClipMarkerEvent,
         graph_signal: struct { event_id: u32, time_s: f64, node_hash: u64 },
     };
+    /// Explicit mapping for preserving a runtime override across an edited graph plan.
+    /// The mapping never migrates node state or graph time; those remain guarded by the
+    /// immutable source fingerprint in `migrateCompatibleFrom`.
+    pub const ParamMigration = struct {
+        from_node: []const u8,
+        from_param: []const u8,
+        to_node: []const u8,
+        to_param: []const u8,
+    };
     /// Allocator for the instance's arrays and evaluator storage.
     allocator: std.mem.Allocator,
     /// Asset service that resolves the clip leases. Must outlive the instance.
@@ -242,6 +251,40 @@ pub const GraphInstance = struct {
         self.runtime_masks = old.runtime_masks;
     }
 
+    /// Migrates compatible state, plus explicitly mapped runtime parameter overrides.
+    /// Every mapping is validated before any state is changed. Source and destination
+    /// parameters must exist, have the same non-clip kind, and destinations must be unique.
+    /// Only values explicitly changed at runtime are copied; authored defaults in the new
+    /// plan otherwise remain authoritative. Incompatible graph time and node state stay fresh.
+    pub fn migrateEditedFrom(self: *GraphInstance, old: *const GraphInstance, mappings: []const ParamMigration) error{
+        UnknownSourceParam,
+        UnknownDestinationParam,
+        ParamKindMismatch,
+        ClipParamImmutable,
+        DuplicateDestination,
+    }!void {
+        for (mappings, 0..) |mapping, i| {
+            const source = findParam(&old.plan, mapping.from_node, mapping.from_param) orelse return error.UnknownSourceParam;
+            const destination = findParam(&self.plan, mapping.to_node, mapping.to_param) orelse return error.UnknownDestinationParam;
+            if (std.meta.activeTag(source.value) == .clip) return error.ClipParamImmutable;
+            if (std.meta.activeTag(source.value) != std.meta.activeTag(destination.value)) return error.ParamKindMismatch;
+            for (mappings[0..i]) |earlier| {
+                if (std.mem.eql(u8, earlier.to_node, mapping.to_node) and std.mem.eql(u8, earlier.to_param, mapping.to_param))
+                    return error.DuplicateDestination;
+            }
+        }
+
+        self.migrateCompatibleFrom(old);
+        for (mappings) |mapping| {
+            const source = findParam(&old.plan, mapping.from_node, mapping.from_param).?;
+            const destination = findParam(&self.plan, mapping.to_node, mapping.to_param).?;
+            if (source.override_index < old.runtime_param_overrides.len and old.runtime_param_overrides[source.override_index]) {
+                self.plan.steps[destination.step_index].params[destination.param_index] = source.value;
+                self.runtime_param_overrides[destination.override_index] = true;
+            }
+        }
+    }
+
     /// Refreshes clip payloads from their leases and evaluates the plan once at graph time plus `delta_s`.
     /// Equivalent to `evaluateWithPose` with no Animator pose. Returns the graph result, valid until
     /// the next call. The plan and asset are not mutated. Without skeleton pins no heap allocation happens after
@@ -429,6 +472,25 @@ pub const GraphInstance = struct {
         self.event_len += 1;
     }
 };
+
+const ParamLocation = struct {
+    value: graph.ParamValue,
+    step_index: usize,
+    param_index: usize,
+    override_index: usize,
+};
+
+fn findParam(plan: *const compiler.CompiledPlan, node_name: []const u8, param_name: []const u8) ?ParamLocation {
+    var override_index: usize = 0;
+    for (plan.steps, 0..) |step, step_index| {
+        for (step.param_names, step.params, 0..) |name, value, param_index| {
+            if (std.mem.eql(u8, step.node_name, node_name) and std.mem.eql(u8, name, param_name))
+                return .{ .value = value, .step_index = step_index, .param_index = param_index, .override_index = override_index };
+            override_index += 1;
+        }
+    }
+    return null;
+}
 
 fn findStep(plan: *const compiler.CompiledPlan, node_name: []const u8, type_id: []const u8) ?*const compiler.Step {
     for (plan.steps) |*step| {
