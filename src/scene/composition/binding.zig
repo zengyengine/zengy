@@ -47,6 +47,9 @@ pub const ManagedOps = struct {
     /// wrote) into the start of `out`, in declaration order, and returns their count. `out` needs `lease_count`
     /// entries. The copies do not borrow `bytes`. Pure: it touches no World, lease or asset state and cannot fail.
     uris: *const fn (bytes: []const u8, out: []assets.FixedUri) usize,
+    /// Copies the token of every bound lease field of `bytes` (a value `ComponentBinding.decode` wrote, after `bind`)
+    /// into the start of `out` and returns their count. `out` needs `lease_count` entries. Pure and cannot fail.
+    tokens: *const fn (bytes: []const u8, out: []assets.LeaseToken) usize,
 };
 
 /// Binding of one native component type `T`. Build it with `componentBinding`.
@@ -157,6 +160,24 @@ fn managedOpsOf(comptime T: type) ?ManagedOps {
                 return scope.removeComponent(entity, T);
             }
         }.remove,
+        .tokens = struct {
+            fn tokens(bytes: []const u8, out: []assets.LeaseToken) usize {
+                std.debug.assert(bytes.len == @sizeOf(T));
+                var value: T = undefined;
+                @memcpy(std.mem.asBytes(&value), bytes);
+                var count: usize = 0;
+                inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, F| {
+                    if (comptime assets.reference.isAssetLease(F)) {
+                        const lease: F = @field(value, field_name);
+                        if (lease.isBound()) {
+                            out[count] = lease.token;
+                            count += 1;
+                        }
+                    }
+                }
+                return count;
+            }
+        }.tokens,
         .uris = struct {
             fn uris(bytes: []const u8, out: []assets.FixedUri) usize {
                 std.debug.assert(bytes.len == @sizeOf(T));
@@ -190,8 +211,12 @@ pub const RelationBinding = struct {
     register: *const fn (registry: *relationships.Registry, world: *World) anyerror!void,
     /// Adds `source -> target`. Returns false when the edge already existed.
     connect: *const fn (registry: *relationships.Registry, source: engine.EntityHandle, target: engine.EntityHandle) anyerror!bool,
-    /// Removes `source -> target`. Returns false when the edge was absent.
+    /// Removes `source -> target`. Returns false when the edge was absent. Frees no storage, so the removal can be undone.
     disconnect: *const fn (registry: *relationships.Registry, source: engine.EntityHandle, target: engine.EntityHandle) anyerror!bool,
+    /// Reserves storage for `extra` restores of `source -> target` (see `restore`). Errors: `OutOfMemory`.
+    reserve_restore: *const fn (registry: *relationships.Registry, source: engine.EntityHandle, target: engine.EntityHandle, extra: usize) anyerror!void,
+    /// Re-adds an edge that `disconnect` removed. Allocation-free after `reserve_restore`. Returns false when it exists.
+    restore: *const fn (registry: *relationships.Registry, source: engine.EntityHandle, target: engine.EntityHandle) anyerror!bool,
 };
 
 /// Builds the binding of relationship type `T` under the IR identity `identity`.
@@ -216,6 +241,16 @@ pub fn relationBinding(comptime T: type, identity: TypeRef) RelationBinding {
                 return registry.disconnect(T, source, target);
             }
         }.disconnect,
+        .reserve_restore = struct {
+            fn reserveRestore(registry: *relationships.Registry, source: engine.EntityHandle, target: engine.EntityHandle, extra: usize) anyerror!void {
+                return registry.reserveRestore(T, source, target, extra);
+            }
+        }.reserveRestore,
+        .restore = struct {
+            fn restore(registry: *relationships.Registry, source: engine.EntityHandle, target: engine.EntityHandle) anyerror!bool {
+                return registry.restoreEdge(T, source, target);
+            }
+        }.restore,
     };
 }
 

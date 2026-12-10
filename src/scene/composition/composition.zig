@@ -145,6 +145,10 @@ pub fn canonicalize(allocator: std.mem.Allocator, base: *const Definition, catal
 /// owns bookkeeping only (see `SceneInstance`).
 pub const load = instance.load;
 
+/// Test seam of the rollback contract: `fail_step` makes the next rollback fail at a journal index, which must report
+/// `error.RollbackFailed`. Exists only in test builds (see `scene.composition.instance`).
+pub const test_rollback_seam = instance.test_rollback_seam;
+
 /// Lowers a definition into `world` without an asset scope. A definition with a template node fails with
 /// `error.UnresolvedTemplate`. Otherwise the same guarantees as `load`.
 pub const instantiate = instance.instantiate;

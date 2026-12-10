@@ -85,6 +85,24 @@ pub fn RelationshipSet(comptime Relation: type) type {
                 _ = self.entries.remove(key);
             }
 
+            /// Frees the bucket of `entity` when it exists and is empty. Never allocates.
+            fn dropIfEmpty(self: *Index, allocator: std.mem.Allocator, entity: EntityHandle) void {
+                const indices = self.entries.getPtr(entity.toU64()) orelse return;
+                if (indices.items.len == 0) self.removeEmpty(allocator, entity);
+            }
+
+            /// Makes room for `extra` more indices in the bucket of `entity`, creating an empty bucket when none exists.
+            fn reserveBucket(self: *Index, allocator: std.mem.Allocator, entity: EntityHandle, extra: usize) !void {
+                if (self.entries.getPtr(entity.toU64())) |indices| {
+                    try indices.ensureUnusedCapacity(allocator, extra);
+                    return;
+                }
+                try self.entries.ensureUnusedCapacity(allocator, 1);
+                var indices: std.ArrayListUnmanaged(u32) = .empty;
+                try indices.ensureTotalCapacity(allocator, extra);
+                self.entries.putAssumeCapacity(entity.toU64(), indices);
+            }
+
             fn deinit(self: *Index, allocator: std.mem.Allocator) void {
                 var values = self.entries.valueIterator();
                 while (values.next()) |indices| indices.deinit(allocator);
@@ -206,7 +224,8 @@ pub fn RelationshipSet(comptime Relation: type) type {
             return true;
         }
 
-        /// Removes a directed edge, returning whether it was present.
+        /// Removes a directed edge, returning whether it was present. The index buckets of both endpoints are kept,
+        /// so `restoreEdge` can re-add the edge without allocating. Buckets are freed when their entity is removed.
         pub fn disconnect(self: *Self, source: EntityHandle, target: EntityHandle) bool {
             const indices = self.outgoing.entries.get(source.toU64()) orelse return false;
             var edge_index: ?u32 = null;
@@ -217,25 +236,42 @@ pub fn RelationshipSet(comptime Relation: type) type {
                 }
             }
             if (edge_index) |index| {
-                self.removeAt(index);
+                self.removeAt(index, false);
                 return true;
             }
             return false;
         }
 
-        /// Removes every incoming and outgoing edge for an entity without allocation.
+        /// Reserves room so that `restoreEdge` for `source -> target` cannot allocate, for up to `extra` restores that
+        /// touch the same buckets. Requires both endpoints to be alive; a bucket that does not exist is created empty.
+        pub fn reserveRestore(self: *Self, source: EntityHandle, target: EntityHandle, extra: usize) !void {
+            try self.edges.ensureUnusedCapacity(self.allocator, extra);
+            try self.outgoing.reserveBucket(self.allocator, source, extra);
+            try self.incoming.reserveBucket(self.allocator, target, extra);
+        }
+
+        /// Re-adds an edge that a journaled `disconnect` removed. The cycle check is the caller's business: an edge
+        /// that was present before cannot close a cycle when the graph is restored in reverse order. Allocation-free
+        /// after `reserveRestore` covered it. Returns false when the edge already exists.
+        pub fn restoreEdge(self: *Self, source: EntityHandle, target: EntityHandle) !bool {
+            return self.connect(source, target);
+        }
+
+        /// Removes every incoming and outgoing edge for an entity and frees its buckets. Never allocates.
         pub fn removeEntity(self: *Self, entity: EntityHandle) usize {
             var removed: usize = 0;
             while (self.outgoing.entries.get(entity.toU64())) |indices| {
                 if (indices.items.len == 0) break;
-                self.removeAt(indices.items[0]);
+                self.removeAt(indices.items[0], true);
                 removed += 1;
             }
             while (self.incoming.entries.get(entity.toU64())) |indices| {
                 if (indices.items.len == 0) break;
-                self.removeAt(indices.items[0]);
+                self.removeAt(indices.items[0], true);
                 removed += 1;
             }
+            self.outgoing.dropIfEmpty(self.allocator, entity);
+            self.incoming.dropIfEmpty(self.allocator, entity);
             return removed;
         }
 
@@ -273,7 +309,8 @@ pub fn RelationshipSet(comptime Relation: type) type {
             _ = self.removeEntity(entity);
         }
 
-        fn removeAt(self: *Self, edge_index: u32) void {
+        /// Removes the edge at `edge_index`. Empty buckets of its endpoints are freed only when `release_empty` is set.
+        fn removeAt(self: *Self, edge_index: u32, release_empty: bool) void {
             const removed_edge = self.edges.items[edge_index];
             const last_index: u32 = @intCast(self.edges.items.len - 1);
             if (self.outgoing.removeIndexAt(removed_edge.source, removed_edge.source_position)) |moved_index| {
@@ -290,8 +327,10 @@ pub fn RelationshipSet(comptime Relation: type) type {
                 self.incoming.entries.getPtr(moved.target.toU64()).?.items[moved.target_position] = edge_index;
             }
             _ = self.edges.pop();
-            self.outgoing.removeEmpty(self.allocator, removed_edge.source);
-            self.incoming.removeEmpty(self.allocator, removed_edge.target);
+            if (release_empty) {
+                self.outgoing.dropIfEmpty(self.allocator, removed_edge.source);
+                self.incoming.dropIfEmpty(self.allocator, removed_edge.target);
+            }
         }
     };
 }
@@ -646,9 +685,23 @@ pub const Registry = struct {
         return true;
     }
 
-    /// Removes the edge `source -> target` for relationship `T`, returning whether it existed.
+    /// Removes the edge `source -> target` for relationship `T`, returning whether it existed. Frees no index
+    /// bucket, so a journaled removal can be undone with `restoreEdge` after `reserveRestore`.
     pub fn disconnect(self: *Registry, comptime T: type, source: EntityHandle, target: EntityHandle) !bool {
         return (try self.setOf(T)).disconnect(source, target);
+    }
+
+    /// Reserves the storage that `restoreEdge` needs for `extra` restores of relationship `T` between `source` and
+    /// `target` (see `RelationshipSet.reserveRestore`). Errors: `RelationshipNotRegistered`, `OutOfMemory`.
+    pub fn reserveRestore(self: *Registry, comptime T: type, source: EntityHandle, target: EntityHandle, extra: usize) !void {
+        return (try self.setOf(T)).reserveRestore(source, target, extra);
+    }
+
+    /// Re-adds `source -> target` for relationship `T` after a journaled removal. Skips the cycle check, which is
+    /// sound only when the registry is restored in reverse order of its removals. Allocation-free once
+    /// `reserveRestore` covered it. Errors: `RelationshipNotRegistered`, `InvalidEntity`.
+    pub fn restoreEdge(self: *Registry, comptime T: type, source: EntityHandle, target: EntityHandle) !bool {
+        return (try self.setOf(T)).restoreEdge(source, target);
     }
 
     /// Whether the edge `source -> target` exists for relationship `T`.

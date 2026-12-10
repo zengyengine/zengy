@@ -1,12 +1,14 @@
-//! Scene and asset fault injection and invariant sweeps (A10.2).
+//! Scene and asset fault injection and invariant sweeps (A10.2, A10 reservation).
 //!
 //! Covers, on CPU only and without threads:
 //! - scene instantiate, live patch, managed asset replacement through `EntityAssetBindings`, and managed clone,
 //!   each under a one-shot allocator that fails one allocation per run, sweeping every allocation of the
 //!   operation. After each failure the entity census, the lease count, the bound-entity count, the asset refcount
-//!   and the revision must match their values before the operation. The one-shot form matters: rollback is best
-//!   effort when the World's allocator keeps failing (see `scene.composition.instance`), which is documented and
-//!   not swept here.
+//!   and the revision must match their values before the operation.
+//! - persistent sweeps (A10): the allocator keeps failing from index N on, for every N up to the allocation count of a
+//!   successful load or patch. Rollback is allocation-free after the reservation of `scene.composition.instance`, so
+//!   each failed call must leave the entity, component, relation, lease and revision censuses exactly as they were.
+//! - the rollback failure contract: an undo that fails is reported as `error.RollbackFailed`, never as silence.
 //! - stale asset handles, which every `AssetService` entry point must reject without touching another asset.
 //! - ZSN parser fuzzing: a fixed seed, 700 mutated documents of at most 1024 bytes (the mutation never grows past
 //!   that), each returning a definition or an error, with `std.testing.allocator` checking for leaks.
@@ -61,6 +63,7 @@ const OwnedBy = struct {
 const model_ref: TypeRef = .{ .namespace = "test", .name = "Model" };
 const health_ref: TypeRef = .{ .namespace = "test", .name = "Health" };
 const owned_by_ref: TypeRef = .{ .namespace = "test", .name = "OwnedBy" };
+const weapon_ref: TypeRef = .{ .namespace = "test", .name = "Weapon" };
 
 const component_bindings = [_]composition.ComponentBinding{
     composition.componentBinding(Model),
@@ -138,13 +141,15 @@ fn loadMeshAt(svc: *assets.AssetService, uri: []const u8) !assets.TypedAssetHand
     return svc.loadTypedFromBytes(Mesh, uri, "mesh-bytes", decodeMesh, destroyMesh);
 }
 
-/// Fails exactly one allocation, the `fail_at`-th counted from `calls = 0`, and serves every other call from `backing`,
-/// including the rollback that follows the failure. `testing.FailingAllocator` keeps failing once its index is reached,
-/// which models exhaustion that outlasts the operation. `scene.composition.instance` documents rollback as best effort
-/// in that case, so these sweeps use a transient failure and test the rollback contract where that contract applies.
+/// Fails one allocation (`arm`), or every allocation from an index on (`armPersistent`), and serves the others from
+/// `backing`. `resize` and `remap` never grow or shrink in place: they count as an attempt and report failure, so the
+/// standard library moves the memory through `alloc`, which is counted and can fail. Every growth is therefore an
+/// `alloc` attempt, and the count does not depend on the backing allocator's layout. `calls` counts attempts since the
+/// last `arm`, which lets a test measure a successful run before it sweeps.
 const OneShotAllocator = struct {
     backing: std.mem.Allocator,
     fail_at: usize = std.math.maxInt(usize),
+    persistent: bool = false,
     calls: usize = 0,
 
     /// Returns the `std.mem.Allocator` view of this allocator. The allocator must outlive every allocation made through it.
@@ -155,22 +160,37 @@ const OneShotAllocator = struct {
         };
     }
 
+    /// Whether attempt `index` fails under the current arming.
+    fn shouldFail(self: *const OneShotAllocator, index: usize) bool {
+        return if (self.persistent) index >= self.fail_at else index == self.fail_at;
+    }
+
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *OneShotAllocator = @ptrCast(@alignCast(ctx));
         const index = self.calls;
         self.calls += 1;
-        if (index == self.fail_at) return null;
+        if (self.shouldFail(index)) return null;
         return self.backing.rawAlloc(len, alignment, ra);
     }
 
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        _ = memory;
+        _ = alignment;
+        _ = new_len;
+        _ = ra;
         const self: *OneShotAllocator = @ptrCast(@alignCast(ctx));
-        return self.backing.rawResize(memory, alignment, new_len, ra);
+        self.calls += 1;
+        return false;
     }
 
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        _ = memory;
+        _ = alignment;
+        _ = new_len;
+        _ = ra;
         const self: *OneShotAllocator = @ptrCast(@alignCast(ctx));
-        return self.backing.rawRemap(memory, alignment, new_len, ra);
+        self.calls += 1;
+        return null;
     }
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
@@ -178,10 +198,24 @@ const OneShotAllocator = struct {
         self.backing.rawFree(memory, alignment, ra);
     }
 
-    /// Arms the allocator so that the next operation fails at its `index`-th allocation (counted from zero).
+    /// Arms a single failure: the attempt at `index` (counted from zero since this call) fails, the others succeed.
     fn arm(self: *OneShotAllocator, index: usize) void {
         self.calls = 0;
         self.fail_at = index;
+        self.persistent = false;
+    }
+
+    /// Arms a persistent failure: every attempt from `index` on fails, which models exhaustion that outlasts the operation.
+    fn armPersistent(self: *OneShotAllocator, index: usize) void {
+        self.calls = 0;
+        self.fail_at = index;
+        self.persistent = true;
+    }
+
+    /// Stops injecting failures. `calls` keeps counting.
+    fn disarm(self: *OneShotAllocator) void {
+        self.fail_at = std.math.maxInt(usize);
+        self.persistent = false;
     }
 };
 
@@ -576,4 +610,304 @@ test "repeated scene loads of one ZSN document produce identical handles, GUIDs,
     try testing.expect(first_text.items.len > 0);
     try testing.expectEqualSlices(u128, first_handles.items, second_handles.items);
     try testing.expectEqualSlices(u8, first_text.items, second_text.items);
+}
+
+/// Number of live entities that hold `T`. A type that no entity ever held counts as zero.
+fn countOf(world: *engine.World, comptime T: type) !usize {
+    if (!world.pools.contains(engine.World.comptimeTypeId(T))) return 0;
+    var query = try world.query(.{ .read = .{T} });
+    defer query.deinit();
+    var n: usize = 0;
+    while (query.next()) |_| n += 1;
+    return n;
+}
+
+/// Number of `OwnedBy` edges, zero while the relation is not registered.
+fn ownedCount(relations: *engine.relationships.Registry) !usize {
+    if (!relations.isRegistered(OwnedBy)) return 0;
+    return relations.count(OwnedBy);
+}
+
+/// Everything a failed load or patch must leave as it found it: entity, component, edge and lease censuses, the asset
+/// refcounts, the revision, and the values the instance exposes (the managed tag and asset of `alpha`, and the health of
+/// `enemy`). `live` is false before an instance exists; the value fields are then zero.
+const Census = struct {
+    entities: usize = 0,
+    models: usize = 0,
+    healths: usize = 0,
+    weapons: usize = 0,
+    edges: usize = 0,
+    leases: usize = 0,
+    bound: usize = 0,
+    mesh_refs: u32 = 0,
+    other_refs: u32 = 0,
+    revision: u64 = 0,
+    model_tag: u32 = 0,
+    model_on_other: bool = false,
+    health_current: f32 = 0,
+};
+
+/// Reads the census of `env`. `instance` is null before a load succeeded.
+fn census(env: *Env, instance: ?*const composition.SceneInstance, mesh: assets.TypedAssetHandle(Mesh), other: assets.TypedAssetHandle(Mesh)) !Census {
+    var result: Census = .{
+        .entities = env.world.entity_count,
+        .models = try countOf(&env.world, Model),
+        .healths = try countOf(&env.world, Health),
+        .weapons = try countOf(&env.world, Weapon),
+        .edges = try ownedCount(&env.relations),
+        .leases = env.table.liveCount(),
+        .bound = env.scope.boundEntityCount(),
+        .mesh_refs = env.svc.refCount(mesh.raw),
+        .other_refs = env.svc.refCount(other.raw),
+    };
+    if (instance) |live| {
+        result.revision = live.revision;
+        if (live.find("alpha")) |alpha| {
+            if (env.world.getConst(alpha, Model)) |model| {
+                result.model_tag = model.tag;
+                result.model_on_other = std.mem.eql(u8, model.mesh.assetUri(), other_uri);
+            }
+        }
+        if (live.find("enemy")) |enemy| {
+            if (env.world.getConst(enemy, Health)) |health| result.health_current = health.current;
+        }
+    }
+    return result;
+}
+
+fn expectSameCensus(expected: Census, actual: Census) !void {
+    try testing.expectEqual(expected.entities, actual.entities);
+    try testing.expectEqual(expected.models, actual.models);
+    try testing.expectEqual(expected.healths, actual.healths);
+    try testing.expectEqual(expected.weapons, actual.weapons);
+    try testing.expectEqual(expected.edges, actual.edges);
+    try testing.expectEqual(expected.leases, actual.leases);
+    try testing.expectEqual(expected.bound, actual.bound);
+    try testing.expectEqual(expected.mesh_refs, actual.mesh_refs);
+    try testing.expectEqual(expected.other_refs, actual.other_refs);
+    try testing.expectEqual(expected.revision, actual.revision);
+    try testing.expectEqual(expected.model_tag, actual.model_tag);
+    try testing.expectEqual(expected.model_on_other, actual.model_on_other);
+    try testing.expectEqual(expected.health_current, actual.health_current);
+}
+
+/// A managed `alpha` on `uri`, and an `enemy` with Health and a child `weapon` owned through `OwnedBy`.
+fn buildMixed(allocator: std.mem.Allocator, uri: []const u8) !Definition {
+    var builder = try composition.Builder.init(allocator, "Mixed");
+    defer builder.deinit();
+    const alpha = try builder.entity("alpha", null);
+    try builder.component(alpha, Model{ .mesh = .{ .uri = try assets.FixedUri.normalized(uri) }, .tag = 1 });
+    const enemy = try builder.entity("enemy", null);
+    try builder.component(enemy, Health{ .current = 100, .maximum = 100 });
+    const weapon = try builder.entity("weapon", enemy);
+    try builder.component(weapon, Weapon{ .damage = 15 });
+    try builder.relation(weapon, owned_by_ref, enemy, .{});
+    try builder.assetDependency(uri);
+    return builder.finish();
+}
+
+test "a load that fails at any persistent allocation failure leaves no entity, component, edge or lease" {
+    // Count the attempts of a successful load first.
+    var allocations: usize = 0;
+    {
+        var env: Env = undefined;
+        try initEnv(&env);
+        defer deinitEnv(&env);
+        _ = try loadMesh(&env.svc, mesh_uri);
+        const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &catalog, .asset_scope = &env.scope };
+        var definition = try buildMixed(testing.allocator, mesh_uri);
+        defer definition.deinit();
+        env.oneshot.arm(std.math.maxInt(usize));
+        var instance = try composition.load(env.oneshot.allocator(), ctx, &definition);
+        allocations = env.oneshot.calls;
+        env.oneshot.disarm();
+        try testing.expectEqual(@as(usize, 3), instance.len());
+        try instance.despawn(&env.world);
+        instance.deinit();
+    }
+    try testing.expect(allocations > 0);
+
+    var fail_at: usize = 0;
+    while (fail_at < allocations) : (fail_at += 1) {
+        var env: Env = undefined;
+        try initEnv(&env);
+        defer deinitEnv(&env);
+        const mesh = try loadMesh(&env.svc, mesh_uri);
+        const other = try loadMeshAt(&env.svc, other_uri);
+        const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &catalog, .asset_scope = &env.scope };
+        var definition = try buildMixed(testing.allocator, mesh_uri);
+        defer definition.deinit();
+        const before = try census(&env, null, mesh, other);
+
+        env.oneshot.armPersistent(fail_at);
+        var loaded = composition.load(env.oneshot.allocator(), ctx, &definition) catch |err| {
+            env.oneshot.disarm();
+            try testing.expectEqual(error.OutOfMemory, err);
+            try expectSameCensus(before, try census(&env, null, mesh, other));
+            continue;
+        };
+        env.oneshot.disarm();
+        loaded.deinit();
+        return error.TestUnexpectedSuccess;
+    }
+
+    // The first attempt beyond the successful run is never reached, so the load completes with the full state.
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    _ = try loadMeshAt(&env.svc, other_uri);
+    const refs_before = env.svc.refCount(mesh.raw);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &catalog, .asset_scope = &env.scope };
+    var definition = try buildMixed(testing.allocator, mesh_uri);
+    defer definition.deinit();
+    env.oneshot.armPersistent(allocations);
+    var instance = try composition.load(env.oneshot.allocator(), ctx, &definition);
+    env.oneshot.disarm();
+    try testing.expectEqual(@as(usize, 3), env.world.entity_count);
+    try testing.expectEqual(@as(usize, 1), env.table.liveCount());
+    try testing.expectEqual(@as(usize, 1), env.scope.boundEntityCount());
+    try testing.expectEqual(@as(usize, 1), try ownedCount(&env.relations));
+    try testing.expectEqual(refs_before + 1, env.svc.refCount(mesh.raw));
+    try instance.despawn(&env.world);
+    instance.deinit();
+    try testing.expectEqual(@as(usize, 0), env.world.entity_count);
+    try testing.expectEqual(@as(usize, 0), env.table.liveCount());
+    try testing.expectEqual(refs_before, env.svc.refCount(mesh.raw));
+}
+
+/// Sweeps one patch batch over a loaded mixed scene. A reference run counts the attempts of a successful apply and
+/// records its census. Then, for every fail index below that count, the apply runs under a persistent failure from that
+/// index and must fail with `OutOfMemory`, leaving the census and the revision as they were. The first index beyond the
+/// count must let the apply finish, and reach the reference census.
+fn sweepPatch(patches: []const composition.Patch) !void {
+    var allocations: usize = 0;
+    var reference: Census = .{};
+    {
+        var env: Env = undefined;
+        try initEnv(&env);
+        defer deinitEnv(&env);
+        const mesh = try loadMesh(&env.svc, mesh_uri);
+        const other = try loadMeshAt(&env.svc, other_uri);
+        const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &catalog, .asset_scope = &env.scope };
+        var definition = try buildMixed(testing.allocator, mesh_uri);
+        defer definition.deinit();
+        var instance = try composition.load(env.oneshot.allocator(), ctx, &definition);
+        defer instance.deinit();
+        // Every run reads the census before it arms the allocator, so each apply starts from the same state.
+        const start = try census(&env, &instance, mesh, other);
+        env.oneshot.arm(std.math.maxInt(usize));
+        var undo = try instance.apply(ctx, .{}, patches);
+        allocations = env.oneshot.calls;
+        env.oneshot.disarm();
+        reference = try census(&env, &instance, mesh, other);
+        try testing.expectEqual(start.revision + 1, reference.revision);
+        undo.deinit();
+        try instance.despawn(&env.world);
+    }
+    try testing.expect(allocations > 0);
+
+    var fail_at: usize = 0;
+    while (fail_at < allocations) : (fail_at += 1) {
+        var env: Env = undefined;
+        try initEnv(&env);
+        defer deinitEnv(&env);
+        const mesh = try loadMesh(&env.svc, mesh_uri);
+        const other = try loadMeshAt(&env.svc, other_uri);
+        const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &catalog, .asset_scope = &env.scope };
+        var definition = try buildMixed(testing.allocator, mesh_uri);
+        defer definition.deinit();
+        var instance = try composition.load(env.oneshot.allocator(), ctx, &definition);
+        defer instance.deinit();
+        const before = try census(&env, &instance, mesh, other);
+
+        env.oneshot.armPersistent(fail_at);
+        var undo = instance.apply(ctx, .{}, patches) catch |err| {
+            env.oneshot.disarm();
+            try testing.expectEqual(error.OutOfMemory, err);
+            try expectSameCensus(before, try census(&env, &instance, mesh, other));
+            continue;
+        };
+        env.oneshot.disarm();
+        undo.deinit();
+        return error.TestUnexpectedSuccess;
+    }
+
+    var env: Env = undefined;
+    try initEnv(&env);
+    defer deinitEnv(&env);
+    const mesh = try loadMesh(&env.svc, mesh_uri);
+    const other = try loadMeshAt(&env.svc, other_uri);
+    const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &catalog, .asset_scope = &env.scope };
+    var definition = try buildMixed(testing.allocator, mesh_uri);
+    defer definition.deinit();
+    var instance = try composition.load(env.oneshot.allocator(), ctx, &definition);
+    defer instance.deinit();
+    _ = try census(&env, &instance, mesh, other);
+    env.oneshot.armPersistent(allocations);
+    var undo = try instance.apply(ctx, .{}, patches);
+    env.oneshot.disarm();
+    defer undo.deinit();
+    try expectSameCensus(reference, try census(&env, &instance, mesh, other));
+    try instance.despawn(&env.world);
+}
+
+test "a live patch that adds, removes and changes components and relations is atomic at every persistent allocation failure" {
+    var shield_fields = [_]engine.ReflectValue.ObjectField{.{ .name = @constCast("damage"), .value = .{ .unsigned = 3 } }};
+    const shield_components = [_]composition.Component{.{ .type_ref = weapon_ref, .value = .{ .object = &shield_fields } }};
+    const patches = [_]composition.Patch{
+        .{ .set = .{ .node = "alpha", .component = model_ref, .path = "mesh", .value = .{ .string = @constCast(other_uri) } } },
+        .{ .set = .{ .node = "alpha", .component = model_ref, .path = "tag", .value = .{ .unsigned = 9 } } },
+        .{ .set = .{ .node = "enemy", .component = health_ref, .path = "current", .value = .{ .float = 50 } } },
+        .{ .add_child = .{ .parent = "enemy", .id = "shield", .components = &shield_components } },
+        .{ .set_relation = .{ .relation = owned_by_ref, .source = "shield", .target = "enemy" } },
+        .{ .remove_child = "weapon" },
+    };
+    try sweepPatch(&patches);
+}
+
+test "a live patch that removes a managed component and adds one is atomic at every persistent allocation failure" {
+    var crate_fields = [_]engine.ReflectValue.ObjectField{
+        .{ .name = @constCast("mesh"), .value = .{ .string = @constCast(other_uri) } },
+        .{ .name = @constCast("tag"), .value = .{ .unsigned = 7 } },
+    };
+    const crate_components = [_]composition.Component{.{ .type_ref = model_ref, .value = .{ .object = &crate_fields } }};
+    const patches = [_]composition.Patch{
+        .{ .remove_component = .{ .node = "alpha", .component = model_ref } },
+        .{ .add_child = .{ .parent = "enemy", .id = "crate", .components = &crate_components } },
+    };
+    try sweepPatch(&patches);
+}
+
+test "a rollback that cannot complete is reported as RollbackFailed, never as silence" {
+    var reported = false;
+    var fail_at: usize = 0;
+    while (fail_at < 512 and !reported) : (fail_at += 1) {
+        var env: Env = undefined;
+        try initEnv(&env);
+        defer deinitEnv(&env);
+        _ = try loadMesh(&env.svc, mesh_uri);
+        const ctx: composition.LoadContext = .{ .world = &env.world, .relations = &env.relations, .catalog = &catalog, .asset_scope = &env.scope };
+        var definition = try buildMixed(testing.allocator, mesh_uri);
+        defer definition.deinit();
+
+        // Undo step 0 is the last one the rollback reaches, so the failure comes after every other undo has run.
+        composition.test_rollback_seam.fail_step = 0;
+        env.oneshot.armPersistent(fail_at);
+        const result = composition.load(env.oneshot.allocator(), ctx, &definition);
+        env.oneshot.disarm();
+        composition.test_rollback_seam.fail_step = null;
+
+        var loaded = result catch |err| {
+            if (err == error.RollbackFailed) {
+                reported = true;
+            } else {
+                try testing.expectEqual(error.OutOfMemory, err);
+            }
+            continue;
+        };
+        loaded.deinit();
+        return error.TestUnexpectedSuccess;
+    }
+    try testing.expect(reported);
 }

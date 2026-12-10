@@ -3,29 +3,46 @@
 //! One path moves the World. `reconcile` takes the live state (the nodes, relations and entities of the
 //! definition the World realizes) and a target definition, and makes the World match the target. `load`
 //! reconciles from an empty state; `SceneInstance.apply` reconciles from the instance's definition to the
-//! patched one. Both therefore share validation, template instancing, component encoding and rollback.
+//! patched one. Both therefore share validation, template instancing, component encoding, leases and rollback.
 //!
-//! Work order inside `reconcile`:
-//! 1. Create: spawn the new nodes (instancing their templates), link them under their parents, write
-//!    their unmanaged components, then write the managed components (components with asset leases)
-//!    through the asset scope in two phases: every lease is acquired first, then every value is committed.
-//!    Next disconnect the relation edges the target drops, then connect the new edges. Each step that changes
-//!    the World is journaled.
-//! 2. Remove: drop the components and the nodes the target no longer has, with their subtrees. A managed
-//!    component is removed through the scope, so its leases are released.
+//! Work order inside `reconcile` (A10 reservation design):
+//! 1. Plan: validate the target, decide every change, register the component and relation kinds it touches,
+//!    snapshot the previous bytes of kept components, and acquire the fresh leases of managed components with
+//!    their token lists (`LeasePlan`). Nothing in the World changes in this phase.
+//! 2. Reserve: `World.reserveSpawns`, `World.reserveDespawns`, `World.reserveComponentSlots` for every type the
+//!    change writes, `Registry.reserveRestore` for every edge it disconnects, and the lease entries of the new
+//!    token lists. After this phase the only fallible step left is the create step's connect and template work.
+//! 3. Create: spawn the new nodes (instancing their templates), link them, write their components, disconnect
+//!    the edges the target drops, then connect the new edges. Every step that changes the World is journaled.
+//! 4. Commit: swap the token lists of the lease plans (no allocation), remove the components and despawn the
+//!    nodes the target no longer has, then release the leases the swap dropped.
 //!
-//! A failure in step 1 rolls the journal back in reverse order: spawned entities are despawned (which
-//! releases the leases they hold), restored or added components are reverted, and edges are reverted. A
-//! managed component that was replaced is restored through the scope. Step 2 runs only after every fallible
-//! operation of step 1 has succeeded, so its failures are returned without rollback. Rollback itself is best
-//! effort when the World's own allocator or the asset provider fails.
-//! The relation registry may replace an edge at a `.one` end while connecting; such a replacement is not
-//! journaled and is not restored by a rollback.
+//! A failure in step 3 undoes the journal in reverse order and aborts the lease plans. Undo uses only the memory
+//! reserved in step 2: an entity is unlinked from its parent and despawned, a component is written back to its
+//! previous bytes, and an edge is restored with `Registry.restoreEdge`. Undo never allocates, so a failure in the
+//! allocator cannot leave a partial load behind. If an undo step fails anyway, the call returns
+//! `error.RollbackFailed` and the World state is unknown. Steps 4 and the removal part of step 4 run only after every
+//! fallible operation of step 3 has succeeded.
+//!
+//! Limits that remain (named, not hidden):
+//! - Registering a component kind or a relation kind creates its empty pool or edge set. That is schema state: it
+//!   adds no entity, component value, edge or lease, and it survives a failed call.
+//! - A relation may replace an edge at a `.one` end while connecting. Such a replacement is not journaled, so a
+//!   rollback does not restore it.
+//! - Template instancing (`AssetTemplate.instantiate`) keeps its own rollback. Its allocations are not reserved here.
+//! - Resolving an asset that is not loaded yet may load it through its provider, which allocates outside the
+//!   reservation. That happens in the plan step, before any change, so a failure there changes nothing.
+//! - An edge's index bucket is kept after the edge is disconnected, until its entity despawns. This keeps undo
+//!   allocation-free and costs memory only for entities that stay alive.
+//! - The removal step runs after the commit. An error there, which cannot happen after the reservation, leaves the
+//!   World in an unknown state and is returned as is.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const engine = @import("engine");
 const assets = @import("assets");
 const graph = @import("../graph.zig");
+const scene = @import("../scene.zig");
 const definition = @import("definition.zig");
 const binding = @import("binding.zig");
 const validate = @import("validate.zig");
@@ -39,6 +56,14 @@ const Relation = definition.Relation;
 const Component = definition.Component;
 const TypeRef = definition.TypeRef;
 const TemplateUse = definition.TemplateUse;
+
+/// Test seam for the rollback contract. In test builds, `fail_step` names a journal index: when the rollback reaches
+/// that index it fails with `error.InjectedRollbackFault`, and the load returns `error.RollbackFailed`. Outside test
+/// builds the struct is empty and the seam does not exist.
+pub const test_rollback_seam = if (builtin.is_test) struct {
+    /// Journal index whose undo fails. Null disables the seam.
+    pub var fail_step: ?usize = null;
+} else struct {};
 
 /// Everything a load or a patch takes from the caller. The pointers are borrowed for the call, and the
 /// World, the relation registry and the asset scope must outlive every instance created with them.
@@ -92,13 +117,14 @@ pub const SceneInstance = struct {
     /// stale `NodeId`, a missing component or field, a cycle or an invalid component value rejects the whole
     /// batch with no change. Nodes are addressed by `NodeId`; kept nodes keep their entities. The asset dependencies
     /// of the patched definition are recomputed from its values before the World changes (see `patch.variant`). On
-    /// success the revision increases by one. On error the World, the entities and the revision are unchanged.
+    /// success the revision increases by one. On error the World, the entities and the revision are unchanged, unless
+    /// the error is `RollbackFailed`, in which case the World state is unknown.
     ///
     /// Errors: every error of `patch_mod.Patch` operations (including `InvalidComponentValue` for a value the
     /// schema rejects), `UnnamedAssetDependency`, and of `definition.Error`, `StaleRevision`, `InstanceDespawned`,
-    /// the template and managed
-    /// component errors of `load` (`UnresolvedTemplate`, `MissingAssetScope`, `UnknownAsset`, ...), World and
-    /// relationship errors, and `OutOfMemory`.
+    /// the template and managed component errors of `load` (`UnresolvedTemplate`, `MissingAssetScope`,
+    /// `UnknownAsset`, `ManagedTemplateComponent`, ...), World and relationship errors, `RollbackFailed`, and
+    /// `OutOfMemory`.
     pub fn apply(self: *SceneInstance, ctx: LoadContext, options: ApplyOptions, patches: []const patch_mod.Patch) !patch_mod.Undo {
         if (self.despawned) return error.InstanceDespawned;
         if (options.expected_revision) |expected| {
@@ -152,10 +178,11 @@ pub const SceneInstance = struct {
 /// Errors: `InvalidComponentValue`, `UnknownComponentType`, `UnknownRelationType`, every structural error of
 /// `definition.Error`, `UnknownTemplate`, `UnresolvedTemplate` (a template node but no asset scope),
 /// `MissingAssetScope` (a managed component but no asset scope, or a scope whose observer is not attached),
-/// `DuplicateComponent` (a node declares the component its template writes), the asset errors of a template
-/// or a managed component (`MissingAssetBinding`, `UnknownAsset`, `UriTooLong`, `AssetTypeMismatch`, loader
-/// errors, `UndeclaredAssetField`), World and relationship errors, and `OutOfMemory`. On any error every entity,
-/// lease and edge the call created is released, and the World's entity count is restored.
+/// `ManagedTemplateComponent` (a template node that also declares a managed component), `DuplicateComponent`
+/// (a node declares the component its template writes), the asset errors of a template or a managed component
+/// (`MissingAssetBinding`, `UnknownAsset`, `UriTooLong`, `AssetTypeMismatch`, loader errors, `UndeclaredAssetField`),
+/// World and relationship errors, `RollbackFailed` (the World state is unknown), and `OutOfMemory`. On any other error
+/// every entity, lease and edge the call created is released, and the World's entity count is restored.
 pub fn load(allocator: std.mem.Allocator, ctx: LoadContext, source: *const Definition) !SceneInstance {
     var canonical = try patch_mod.variant(allocator, source, .{ .catalog = ctx.catalog });
     errdefer canonical.deinit();
@@ -190,8 +217,9 @@ const Write = struct {
     /// Index of the node in the target definition.
     node: usize,
     bound: *const binding.ComponentBinding,
+    /// Native bytes to store. For a managed component the leases are bound in place by the plan step.
     bytes: []u8,
-    /// Previous bytes of a component the kept node already had. Null for a new component.
+    /// Bytes the World held before the write, copied in the plan step. Null for a new component.
     previous: ?[]u8,
     /// True when the node is created by this reconcile, so its despawn undoes the write.
     fresh: bool,
@@ -244,23 +272,41 @@ const Step = union(enum) {
     spawned: EntityHandle,
     restored: struct { entity: EntityHandle, type_id: ComponentTypeId, bytes: []const u8 },
     added: struct { entity: EntityHandle, type_id: ComponentTypeId },
-    /// A managed component of a kept node was replaced. `bytes` is the previous value in pending form (URIs only).
-    managed_restored: struct { entity: EntityHandle, bound: *const binding.ComponentBinding, bytes: []const u8 },
-    /// A managed component was added to a kept node. Rollback removes it through the scope.
-    managed_added: struct { entity: EntityHandle, bound: *const binding.ComponentBinding },
     connected: Edge,
     disconnected: Edge,
 };
 
-/// One managed write of the create step after its leases were bound: the write, and the leases it acquired
-/// (not the ones it reused from the component it replaces). Until the write commits, these are owned by the reconcile.
-const BoundWrite = struct {
-    write: *const Write,
-    tokens: []assets.LeaseToken,
+/// The lease plans of one reconcile: one per target node whose managed components change. Plans are built in
+/// the plan step and committed or aborted as a group.
+const Batch = struct {
+    /// Scope that owns the leases. Null when the reconcile changes no managed component.
+    scope: ?*assets.EntityAssetBindings,
+    plans: []LeasePlan,
+    /// Target node index of each plan, parallel to `plans`.
+    nodes: []usize,
+    count: usize = 0,
+
+    /// Aborts every plan. Idempotent, and a no-op for committed plans.
+    fn abortAll(self: *Batch) void {
+        for (self.plans[0..self.count]) |*plan| plan.abort();
+    }
+
+    /// Installs every plan's token list. Requires every plan to have settled.
+    fn commitAll(self: *Batch, entities: []const EntityHandle) void {
+        for (self.plans[0..self.count], self.nodes[0..self.count]) |*plan, node| {
+            plan.bindEntity(entities[node]);
+            plan.commit();
+        }
+    }
+
+    /// Releases the leases each committed plan dropped. Never fails.
+    fn finishAll(self: *Batch) void {
+        for (self.plans[0..self.count]) |*plan| plan.finish();
+    }
 };
 
 /// Moves the World from `live` to `next` and returns the entity of each node of `next`, owned by `allocator`.
-/// On error the create step is rolled back, the removal step has not run, and `live` is unchanged.
+/// On error every change of the create step is undone, every lease plan is aborted, and `live` is unchanged.
 fn reconcile(allocator: std.mem.Allocator, ctx: LoadContext, live: Live, next: *const Definition) ![]EntityHandle {
     try validate.checkDefinition(allocator, next.structure(), ctx.catalog, null);
     try ctx.world.checkMutable();
@@ -269,34 +315,58 @@ fn reconcile(allocator: std.mem.Allocator, ctx: LoadContext, live: Live, next: *
     defer arena.deinit();
     const scratch = arena.allocator();
 
+    // Plan: decisions only. Allocations of this phase are scratch or lease storage that an abort releases.
     const plan = try buildPlan(scratch, ctx, live, next);
-
-    // Kinds are registered before anything is spawned. Registration is idempotent and survives a failure.
-    for (plan.writes) |*write| write.type_id = try write.bound.register(ctx.world);
-    for (plan.removals) |*removal| removal.type_id = try removal.bound.register(ctx.world);
-    for (plan.connects) |edge| try edge.bound.register(ctx.relations, ctx.world);
-    for (plan.disconnects) |edge| try edge.bound.register(ctx.relations, ctx.world);
+    const hierarchy = try registerHierarchy(ctx.world);
+    try registerKinds(ctx, plan);
 
     const entities = try allocator.alloc(EntityHandle, next.nodes.len);
     errdefer allocator.free(entities);
     for (entities, plan.live_of) |*slot, maybe_live| {
         slot.* = if (maybe_live) |j| live.entities[j] else EntityHandle.invalid;
     }
+    for (plan.writes) |*write| {
+        if (write.fresh or write.previous == null) continue;
+        write.previous = try scratch.dupe(u8, ctx.world.getRawConst(entities[write.node], write.type_id) orelse return error.InvalidEntity);
+    }
+    const doomed = try collectDoomed(scratch, ctx.world, live, plan.dropped);
 
-    // Every spawn, link, write and edge change journals at most one step, and links at most one per new node.
+    const affected = countAffected(plan, entities, next.nodes.len);
+    const scope: ?*assets.EntityAssetBindings = if (affected > 0) try requireScope(ctx) else null;
+    var batch: Batch = .{
+        .scope = scope,
+        .plans = try scratch.alloc(LeasePlan, affected),
+        .nodes = try scratch.alloc(usize, affected),
+    };
+    errdefer batch.abortAll();
+    try planLeases(scratch, ctx, next, plan, entities, &batch);
+
+    // Reserve: every allocation the rollback and the commit can need, before the first World change.
     const steps = try scratch.alloc(Step, 2 * next.nodes.len + plan.writes.len + plan.disconnects.len + plan.connects.len);
+    try reserveWorld(ctx, scratch, next, plan, hierarchy, doomed.len, steps.len, &batch);
+
     var count: usize = 0;
-    create(ctx, scratch, next, plan, entities, steps, &count) catch |err| {
-        rollback(ctx, scratch, steps[0..count]);
+    create(ctx, next, plan, entities, hierarchy, steps, &count) catch |err| {
+        rollback(ctx, steps[0..count]) catch {
+            batch.abortAll();
+            return error.RollbackFailed;
+        };
         return err;
     };
-    try removeDropped(ctx, live, plan);
+
+    // Commit: nothing here can fail after the reservation.
+    batch.commitAll(entities);
+    removeDropped(ctx, live, plan, doomed) catch |err| {
+        batch.finishAll();
+        return err;
+    };
+    batch.finishAll();
     return entities;
 }
 
 /// Decides every change of a reconcile without touching the World. Allocates only in `scratch`. Errors:
-/// `UnknownTemplate`, `UnresolvedTemplate`, `DuplicateComponent` for template nodes, `UnknownComponentType`,
-/// `UnknownRelationType`, `InvalidComponentValue`, `OutOfMemory`.
+/// `UnknownTemplate`, `UnresolvedTemplate`, `DuplicateComponent` and `ManagedTemplateComponent` for template nodes,
+/// `UnknownComponentType`, `UnknownRelationType`, `InvalidComponentValue`, `MissingAssetScope`, `OutOfMemory`.
 fn buildPlan(scratch: std.mem.Allocator, ctx: LoadContext, live: Live, next: *const Definition) !Plan {
     const live_index = try indexNodes(scratch, live.nodes);
     const next_index = try indexNodes(scratch, next.nodes);
@@ -333,12 +403,19 @@ fn buildPlan(scratch: std.mem.Allocator, ctx: LoadContext, live: Live, next: *co
         if (!is_used) try dropped.append(scratch, j);
     }
 
-    for (next.nodes, 0..) |node, i| {
-        if (live_of[i] != null) continue;
+    // A template node writes its own component, and its lease tokens cannot be planned before it is instanced.
+    // Such a node therefore declares no managed component of its own.
+    for (next.nodes, live_of) |node, maybe_live| {
         const use = node.template orelse continue;
-        if (ctx.asset_scope == null) return error.UnresolvedTemplate;
-        const template = ctx.catalog.template(use.uri) orelse return error.UnknownTemplate;
-        if (findComponent(node.components, template.component) != null) return error.DuplicateComponent;
+        if (maybe_live == null) {
+            if (ctx.asset_scope == null) return error.UnresolvedTemplate;
+            const template = ctx.catalog.template(use.uri) orelse return error.UnknownTemplate;
+            if (findComponent(node.components, template.component) != null) return error.DuplicateComponent;
+        }
+        for (node.components) |component| {
+            const bound = ctx.catalog.component(component.type_ref) orelse return error.UnknownComponentType;
+            if (bound.managed != null) return error.ManagedTemplateComponent;
+        }
     }
 
     var writes: std.ArrayList(Write) = .empty;
@@ -408,9 +485,326 @@ fn buildPlan(scratch: std.mem.Allocator, ctx: LoadContext, live: Live, next: *co
     };
 }
 
+/// Registers every component and relation kind the reconcile touches. Idempotent. Creates empty pools and edge
+/// sets when they are missing; that is schema state and survives a failed reconcile (see the file comment).
+fn registerKinds(ctx: LoadContext, plan: Plan) !void {
+    for (plan.writes) |*write| write.type_id = try write.bound.register(ctx.world);
+    for (plan.removals) |*removal| removal.type_id = try removal.bound.register(ctx.world);
+    for (plan.connects) |edge| try edge.bound.register(ctx.relations, ctx.world);
+    for (plan.disconnects) |edge| try edge.bound.register(ctx.relations, ctx.world);
+}
+
+/// Component ids of the hierarchy components, registered with the World before a reconcile reserves their storage.
+const HierarchyTypes = struct {
+    parent: ComponentTypeId,
+    links: ComponentTypeId,
+};
+
+/// Registers the hierarchy components (idempotent) and returns their ids. Errors: the registration errors of `World`.
+fn registerHierarchy(world: *engine.World) !HierarchyTypes {
+    return .{
+        .parent = try world.registerComponent(scene.Parent),
+        .links = try world.registerComponent(graph.HierarchyLinks),
+    };
+}
+
+/// Detaches `entity` from its parent's child list, so that its siblings keep a consistent list, and removes its
+/// `Parent`. An entity without a parent is left alone. `graph.reparent` to null allocates nothing here: the
+/// `HierarchyLinks` of an entity that has a parent already exist, and the removal records are reserved.
+fn detachFromParent(world: *engine.World, entity: EntityHandle) !void {
+    if (graph.parentOf(world, entity) == null) return;
+    try graph.reparent(world, entity, null, .{});
+}
+
+/// A managed token list of one entity, built before any World change and applied in two steps. The plan allocates
+/// the new list and the dropped list up front, `commit` only swaps them (the scope's own entry is updated directly,
+/// with the same invariants as `EntityAssetBindings`: one list per entity, the revision bumped on every change, the
+/// dropped leases released once by `finish`).
+const LeasePlan = struct {
+    scope: *assets.EntityAssetBindings,
+    /// Entity whose list the plan replaces. Invalid for a new entity until `bindEntity`.
+    entity: EntityHandle,
+    /// Tokens the entity owns after the commit. Allocated with the scope's allocator. Null when none.
+    owned: ?[]assets.LeaseToken = null,
+    /// Held tokens that the commit drops, released by `finish`. Null when none.
+    dropped: ?[]assets.LeaseToken = null,
+    /// The list the entity owned before the commit, freed by `finish`. Null when it owned none.
+    previous: ?[]assets.LeaseToken = null,
+    committed: bool = false,
+
+    /// Allocates room for `owned_count` tokens. The caller fills `owned`, then calls `settle`. Errors: `OutOfMemory`.
+    fn begin(scope: *assets.EntityAssetBindings, entity: EntityHandle, owned_count: usize) !LeasePlan {
+        var plan: LeasePlan = .{ .scope = scope, .entity = entity };
+        if (owned_count == 0) return plan;
+        const owned = try scope.allocator.alloc(assets.LeaseToken, owned_count);
+        @memset(owned, assets.LeaseToken{});
+        plan.owned = owned;
+        return plan;
+    }
+
+    /// Computes the held tokens that `owned` drops and allocates their list. On error the plan still needs `abort`.
+    fn settle(self: *LeasePlan) !void {
+        const owned: []const assets.LeaseToken = self.owned orelse &.{};
+        const held = heldTokens(self.scope, self.entity);
+        var count: usize = 0;
+        for (held) |token| {
+            if (!containsToken(owned, token)) count += 1;
+        }
+        if (count == 0) return;
+        const dropped = try self.scope.allocator.alloc(assets.LeaseToken, count);
+        var index: usize = 0;
+        for (held) |token| {
+            if (!containsToken(owned, token)) {
+                dropped[index] = token;
+                index += 1;
+            }
+        }
+        self.dropped = dropped;
+    }
+
+    /// Sets the entity of a plan that was begun for a new entity.
+    fn bindEntity(self: *LeasePlan, entity: EntityHandle) void {
+        std.debug.assert(!self.committed);
+        self.entity = entity;
+    }
+
+    /// Installs the owned list and keeps the replaced one for `finish`. Allocation-free when the scope's entry capacity
+    /// was reserved for a new entity. Requires `settle` to have succeeded.
+    fn commit(self: *LeasePlan) void {
+        std.debug.assert(!self.committed);
+        self.previous = swapOwned(self.scope, self.entity, self.owned);
+        self.owned = null;
+        self.committed = true;
+    }
+
+    /// Releases the dropped leases and frees the replaced list. Never fails. No-op for an uncommitted plan.
+    fn finish(self: *LeasePlan) void {
+        if (!self.committed) return;
+        if (self.dropped) |tokens| {
+            _ = assets.bindings.releaseTokens(self.scope.service, self.scope.leases, tokens);
+            self.scope.allocator.free(tokens);
+            self.dropped = null;
+        }
+        if (self.previous) |tokens| {
+            self.scope.allocator.free(tokens);
+            self.previous = null;
+        }
+    }
+
+    /// Discards an uncommitted plan: releases the owned leases the entity does not hold, and frees the storage.
+    /// Never fails. No-op for a committed plan.
+    fn abort(self: *LeasePlan) void {
+        if (self.committed) return;
+        if (self.owned) |tokens| {
+            const held = heldTokens(self.scope, self.entity);
+            for (tokens) |token| {
+                if (!containsToken(held, token)) _ = assets.bindings.releaseTokens(self.scope.service, self.scope.leases, &.{token});
+            }
+            self.scope.allocator.free(tokens);
+            self.owned = null;
+        }
+        if (self.dropped) |tokens| {
+            self.scope.allocator.free(tokens);
+            self.dropped = null;
+        }
+    }
+};
+
+/// The tokens the scope owns for `entity`. Valid until the next change of the scope.
+fn heldTokens(scope: *const assets.EntityAssetBindings, entity: EntityHandle) []const assets.LeaseToken {
+    return scope.entries.get(entity.toU64()) orelse &.{};
+}
+
+/// Replaces the token list of `entity` with `owned` (null removes the entry) and returns the list it replaces, which
+/// the caller owns. Allocation-free: a new entry needs capacity reserved by `reserveWorld`.
+fn swapOwned(scope: *assets.EntityAssetBindings, entity: EntityHandle, owned: ?[]assets.LeaseToken) ?[]assets.LeaseToken {
+    const key = entity.toU64();
+    scope.revision += 1;
+    if (owned) |tokens| {
+        if (scope.entries.getPtr(key)) |slot| {
+            const previous = slot.*;
+            slot.* = tokens;
+            return previous;
+        }
+        scope.entries.putAssumeCapacity(key, tokens);
+        return null;
+    }
+    const removed = scope.entries.fetchRemove(key) orelse return null;
+    return removed.value;
+}
+
+fn containsToken(tokens: []const assets.LeaseToken, token: assets.LeaseToken) bool {
+    for (tokens) |entry| {
+        if (std.meta.eql(entry, token)) return true;
+    }
+    return false;
+}
+
+/// Whether target node `i` changes a managed component: it writes one, or its entity loses one.
+fn managedChanged(plan: Plan, entities: []const EntityHandle, i: usize) bool {
+    for (plan.writes) |write| {
+        if (write.node == i and write.bound.managed != null) return true;
+    }
+    for (plan.removals) |removal| {
+        if (removal.bound.managed != null and std.meta.eql(removal.entity, entities[i])) return true;
+    }
+    return false;
+}
+
+/// Number of target nodes whose managed components change.
+fn countAffected(plan: Plan, entities: []const EntityHandle, node_count: usize) usize {
+    var count: usize = 0;
+    for (0..node_count) |i| {
+        if (managedChanged(plan, entities, i)) count += 1;
+    }
+    return count;
+}
+
+/// Plan step for managed components. For each affected target node it acquires the fresh leases of the node's
+/// managed writes, and collects the tokens of every managed component the node holds after the change. Each token
+/// list is planned, which allocates the held tokens the change drops. Errors: the lease errors of `bind`,
+/// `OutOfMemory`. On error the caller aborts the batch.
+fn planLeases(scratch: std.mem.Allocator, ctx: LoadContext, next: *const Definition, plan: Plan, entities: []const EntityHandle, batch: *Batch) !void {
+    const scope = batch.scope orelse return;
+    for (next.nodes, 0..) |node, i| {
+        if (!managedChanged(plan, entities, i)) continue;
+        const entity = entities[i];
+
+        var owned_count: usize = 0;
+        for (node.components) |component| {
+            const bound = ctx.catalog.component(component.type_ref) orelse return error.UnknownComponentType;
+            const ops = bound.managed orelse continue;
+            const source = try sourceBytes(ctx, plan, i, entity, bound);
+            const out = try scratch.alloc(assets.FixedUri, ops.lease_count);
+            owned_count += ops.uris(source.bytes, out);
+        }
+
+        const index = batch.count;
+        batch.plans[index] = try LeasePlan.begin(scope, entity, owned_count);
+        batch.nodes[index] = i;
+        batch.count += 1;
+        const lease_plan = &batch.plans[index];
+        const owned: []assets.LeaseToken = lease_plan.owned orelse &.{};
+
+        var filled: usize = 0;
+        for (node.components) |component| {
+            const bound = ctx.catalog.component(component.type_ref) orelse return error.UnknownComponentType;
+            const ops = bound.managed orelse continue;
+            const source = try sourceBytes(ctx, plan, i, entity, bound);
+            if (source.write) |write| {
+                const tokens = try scratch.alloc(assets.LeaseToken, ops.lease_count);
+                _ = try ops.bind(scope, entity, write.bytes, tokens);
+            }
+            filled += ops.tokens(source.bytes, owned[filled..]);
+        }
+        std.debug.assert(filled == owned.len);
+        try lease_plan.settle();
+    }
+}
+
+/// The bytes a managed component of a target node takes after the change, and the write that produced them. For a
+/// write, `bytes` aliases the write's storage, so a bind that fills the leases in place is visible through it.
+const SourceBytes = struct {
+    write: ?*Write,
+    bytes: []const u8,
+};
+
+/// Finds the write of `bound` on target node `i`, or the bytes the World holds for an unchanged component.
+fn sourceBytes(ctx: LoadContext, plan: Plan, i: usize, entity: EntityHandle, bound: *const binding.ComponentBinding) !SourceBytes {
+    for (plan.writes) |*write| {
+        if (write.node == i and write.bound == bound) return .{ .write = write, .bytes = write.bytes };
+    }
+    const type_id = try bound.register(ctx.world);
+    const bytes = ctx.world.getRawConst(entity, type_id) orelse return error.InvalidEntity;
+    return .{ .write = null, .bytes = bytes };
+}
+
+/// Reserves every World, relation and lease allocation that the create step, the rollback and the commit can need.
+/// Errors: `OutOfMemory`, `ComponentSizeOverflow`, and the registration errors of `World` and the relation registry.
+fn reserveWorld(
+    ctx: LoadContext,
+    scratch: std.mem.Allocator,
+    next: *const Definition,
+    plan: Plan,
+    hierarchy: HierarchyTypes,
+    doomed_count: usize,
+    journal_capacity: usize,
+    batch: *const Batch,
+) !void {
+    var new_count: usize = 0;
+    for (plan.live_of) |maybe_live| {
+        if (maybe_live == null) new_count += 1;
+    }
+    try ctx.world.reserveSpawns(new_count);
+    // Rollback despawns the new nodes and the commit despawns the doomed ones. Rollback removes at most one
+    // component per journal step, so the journal capacity bounds its removal records in every pool.
+    try ctx.world.reserveDespawns(new_count + doomed_count + plan.removals.len + journal_capacity);
+
+    var counts: std.AutoHashMapUnmanaged(ComponentTypeId, usize) = .empty;
+    for (plan.writes) |write| try addCount(scratch, &counts, write.type_id, 1);
+    try addCount(scratch, &counts, hierarchy.parent, new_count);
+    try addCount(scratch, &counts, hierarchy.links, 2 * new_count);
+    const total_slots = ctx.world.generations.items.len + new_count;
+    if (total_slots > 0) {
+        var iterator = counts.iterator();
+        while (iterator.next()) |entry| {
+            if (entry.value_ptr.* == 0) continue;
+            try ctx.world.reserveComponentSlots(entry.key_ptr.*, entry.value_ptr.*, @intCast(total_slots - 1));
+        }
+    }
+
+    for (plan.disconnects) |edge| {
+        try edge.bound.reserve_restore(ctx.relations, edge.source, edge.target, plan.disconnects.len);
+    }
+
+    if (batch.scope) |scope| {
+        // A new entity entry comes from a lease plan without a held list, or from a template instance (one each).
+        var absent: usize = 0;
+        for (batch.plans[0..batch.count]) |lease_plan| {
+            if (lease_plan.owned != null and heldTokens(scope, lease_plan.entity).len == 0) absent += 1;
+        }
+        for (next.nodes, plan.live_of) |node, maybe_live| {
+            if (maybe_live == null and node.template != null) absent += 1;
+        }
+        try scope.entries.ensureUnusedCapacity(scope.allocator, @intCast(absent));
+    }
+}
+
+/// Adds `amount` to the count of `tid`, allocating in `scratch`.
+fn addCount(scratch: std.mem.Allocator, counts: *std.AutoHashMapUnmanaged(ComponentTypeId, usize), tid: ComponentTypeId, amount: usize) !void {
+    const entry = try counts.getOrPut(scratch, tid);
+    if (!entry.found_existing) entry.value_ptr.* = 0;
+    entry.value_ptr.* += amount;
+}
+
+/// The entities a removal step despawns: every dropped live node with its subtree, deduplicated, roots first in
+/// breadth-first order. Read-only; the list is taken before the World changes.
+fn collectDoomed(scratch: std.mem.Allocator, world: *const engine.World, live: Live, dropped: []const usize) ![]EntityHandle {
+    var order: std.ArrayList(EntityHandle) = .empty;
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    for (dropped) |j| {
+        const root = live.entities[j];
+        if (!world.isAlive(root) or seen.contains(root.toU64())) continue;
+        const start = order.items.len;
+        try seen.put(scratch, root.toU64(), {});
+        try order.append(scratch, root);
+        var index = start;
+        while (index < order.items.len) : (index += 1) {
+            var it = graph.children(world, order.items[index]);
+            while (it.next()) |child| {
+                if (seen.contains(child.toU64())) continue;
+                try seen.put(scratch, child.toU64(), {});
+                try order.append(scratch, child);
+            }
+        }
+    }
+    return order.items;
+}
+
 /// Create step: spawns and links new nodes, writes components, disconnects dropped edges, then connects new
-/// edges. Every change that could fail after it was made is journaled in `steps` (length `count`).
-fn create(ctx: LoadContext, scratch: std.mem.Allocator, next: *const Definition, plan: Plan, entities: []EntityHandle, steps: []Step, count: *usize) !void {
+/// edges. Every change is journaled in `steps` (length `count`). After the reservation only template instancing and
+/// connecting can fail, and a failure leaves the journal complete for `rollback`.
+fn create(ctx: LoadContext, next: *const Definition, plan: Plan, entities: []EntityHandle, hierarchy: HierarchyTypes, steps: []Step, count: *usize) !void {
     for (next.nodes, plan.live_of, 0..) |node, maybe_live, i| {
         if (maybe_live != null) continue;
         entities[i] = if (node.template) |use| try instanceTemplate(ctx, use) else try ctx.world.spawn();
@@ -425,13 +819,13 @@ fn create(ctx: LoadContext, scratch: std.mem.Allocator, next: *const Definition,
         try graph.reparent(ctx.world, entities[i], parent, .{});
         // Linking may give a kept parent its hierarchy component for the first time.
         if (!had_links and ctx.world.has(parent, graph.HierarchyLinks)) {
-            const links = try ctx.world.registerComponent(graph.HierarchyLinks);
-            push(steps, count, .{ .added = .{ .entity = parent, .type_id = links } });
+            push(steps, count, .{ .added = .{ .entity = parent, .type_id = hierarchy.links } });
         }
     }
 
+    // Managed writes are stored here as plain bytes. Their leases are adopted by the commit of the lease plans, and
+    // until then the previous bytes (which carry the previous tokens) restore the World on rollback.
     for (plan.writes) |write| {
-        if (write.bound.managed != null) continue;
         const entity = entities[write.node];
         try ctx.world.setRaw(entity, write.type_id, write.bytes);
         if (write.fresh) continue;
@@ -441,7 +835,6 @@ fn create(ctx: LoadContext, scratch: std.mem.Allocator, next: *const Definition,
             push(steps, count, .{ .added = .{ .entity = entity, .type_id = write.type_id } });
         }
     }
-    try writeManaged(ctx, scratch, plan, entities, steps, count);
 
     for (plan.disconnects) |edge| {
         if (try edge.bound.disconnect(ctx.relations, edge.source, edge.target)) {
@@ -457,55 +850,55 @@ fn create(ctx: LoadContext, scratch: std.mem.Allocator, next: *const Definition,
     }
 }
 
-/// Managed writes of the create step, in two phases. Phase one binds the leases of every managed write, so an
-/// unknown or invalid URI fails before any managed component changes, and the leases bound so far are released.
-/// Phase two commits each write through the scope, which adopts its leases and releases the leases it replaces.
-/// A failed commit releases the leases of the writes it did not commit. Each committed write is journaled, so
-/// the caller's rollback restores it. Errors: `MissingAssetScope`, the lease errors of `ManagedOps.bind`, and the
-/// errors of `ManagedOps.commit`.
-fn writeManaged(ctx: LoadContext, scratch: std.mem.Allocator, plan: Plan, entities: []const EntityHandle, steps: []Step, count: *usize) !void {
-    var managed_count: usize = 0;
-    for (plan.writes) |write| {
-        if (write.bound.managed != null) managed_count += 1;
-    }
-    if (managed_count == 0) return;
-    const scope = try requireScope(ctx);
-
-    const bound = try scratch.alloc(BoundWrite, managed_count);
-    var bound_count: usize = 0;
-    for (plan.writes) |*write| {
-        const ops = write.bound.managed orelse continue;
-        const tokens = scratch.alloc(assets.LeaseToken, ops.lease_count) catch |err| {
-            releaseBound(scope, bound[0..bound_count]);
-            return err;
-        };
-        const acquired = ops.bind(scope, entities[write.node], write.bytes, tokens) catch |err| {
-            releaseBound(scope, bound[0..bound_count]);
-            return err;
-        };
-        bound[bound_count] = .{ .write = write, .tokens = tokens[0..acquired] };
-        bound_count += 1;
-    }
-
-    for (bound[0..bound_count], 0..) |item, index| {
-        const write = item.write;
-        const entity = entities[write.node];
-        write.bound.managed.?.commit(scope, entity, write.bytes) catch |err| {
-            releaseBound(scope, bound[index..bound_count]);
-            return err;
-        };
-        if (write.fresh) continue;
-        if (write.previous) |previous| {
-            push(steps, count, .{ .managed_restored = .{ .entity = entity, .bound = write.bound, .bytes = previous } });
-        } else {
-            push(steps, count, .{ .managed_added = .{ .entity = entity, .bound = write.bound } });
+/// Undoes the journaled steps, newest first. Uses only memory reserved by `reserveWorld`: a spawned node is
+/// unlinked from its parent and despawned, a component is written back to its previous bytes, and a removed
+/// edge is restored. Returns the first failed undo; the caller reports `error.RollbackFailed`, and the World state
+/// is then unknown.
+fn rollback(ctx: LoadContext, steps: []const Step) !void {
+    var index = steps.len;
+    while (index > 0) {
+        index -= 1;
+        if (builtin.is_test) {
+            if (test_rollback_seam.fail_step) |fail| {
+                if (fail == index) return error.InjectedRollbackFault;
+            }
+        }
+        switch (steps[index]) {
+            .spawned => |entity| {
+                try detachFromParent(ctx.world, entity);
+                _ = try ctx.world.despawn(entity);
+            },
+            .restored => |restore| try ctx.world.setRaw(restore.entity, restore.type_id, restore.bytes),
+            .added => |added| _ = try ctx.world.removeRaw(added.entity, added.type_id),
+            .connected => |edge| _ = try edge.bound.disconnect(ctx.relations, edge.source, edge.target),
+            .disconnected => |edge| _ = try edge.bound.restore(ctx.relations, edge.source, edge.target),
         }
     }
 }
 
-/// Releases the leases of writes that were bound but not committed. Never fails.
-fn releaseBound(scope: *assets.EntityAssetBindings, pending: []const BoundWrite) void {
-    for (pending) |item| _ = assets.bindings.releaseTokens(scope.service, scope.leases, item.tokens);
+/// Removal step, after the commit: drops the components of kept nodes that the target lacks, then despawns the
+/// dropped nodes with their subtrees, in the order `collectDoomed` took. Every allocation it needs is reserved.
+fn removeDropped(ctx: LoadContext, live: Live, plan: Plan, doomed: []const EntityHandle) !void {
+    for (plan.removals) |removal| {
+        _ = try ctx.world.removeRaw(removal.entity, removal.type_id);
+    }
+    for (plan.dropped) |j| {
+        const root = live.entities[j];
+        if (ctx.world.isAlive(root)) try detachFromParent(ctx.world, root);
+    }
+    var index = doomed.len;
+    while (index > 0) {
+        index -= 1;
+        _ = try ctx.world.despawn(doomed[index]);
+    }
+}
+
+/// Instances the template of `use` as one entity, binding its slots from the catalog and asset scope.
+/// Errors: `UnknownTemplate`, `UnresolvedTemplate`, and the errors of `AssetTemplate.instantiate`.
+fn instanceTemplate(ctx: LoadContext, use: TemplateUse) !EntityHandle {
+    const template = ctx.catalog.template(use.uri) orelse return error.UnknownTemplate;
+    const scope = ctx.asset_scope orelse return error.UnresolvedTemplate;
+    return template.instantiate(template.context, scope, .{ .entries = use.slots });
 }
 
 /// Returns the asset scope that owns the leases of managed components. Errors: `MissingAssetScope` when the
@@ -520,70 +913,6 @@ fn requireScope(ctx: LoadContext) !*assets.EntityAssetBindings {
 /// World change, so a rejected change leaves the World as it was.
 fn checkManaged(ctx: LoadContext, bound: *const binding.ComponentBinding) !void {
     if (bound.managed != null) _ = try requireScope(ctx);
-}
-
-/// Removal step: drops the components of kept nodes that the target lacks, then despawns the dropped nodes
-/// with their subtrees. A managed component is removed through the scope, which releases its leases. Runs after
-/// the create step succeeded and is not rolled back.
-fn removeDropped(ctx: LoadContext, live: Live, plan: Plan) !void {
-    for (plan.removals) |removal| {
-        if (removal.bound.managed) |ops| {
-            _ = try ops.remove(try requireScope(ctx), removal.entity);
-        } else {
-            _ = try ctx.world.removeRaw(removal.entity, removal.type_id);
-        }
-    }
-    for (plan.dropped) |j| {
-        try graph.despawnNode(ctx.world, live.entities[j], .cascade);
-    }
-}
-
-/// Undoes the journaled steps of a failed create step, newest first. Failures here are ignored: each
-/// operation is the inverse of one that just succeeded, except a managed restore, which re-acquires the
-/// previous URIs through the asset provider and is best effort.
-fn rollback(ctx: LoadContext, scratch: std.mem.Allocator, steps: []const Step) void {
-    var index = steps.len;
-    while (index > 0) {
-        index -= 1;
-        switch (steps[index]) {
-            .spawned => |entity| graph.despawnNode(ctx.world, entity, .cascade) catch {},
-            .restored => |restore| ctx.world.setRaw(restore.entity, restore.type_id, restore.bytes) catch {},
-            .added => |added| _ = ctx.world.removeRaw(added.entity, added.type_id) catch false,
-            .managed_restored => |restore| restoreManaged(ctx, scratch, restore.bound, restore.entity, restore.bytes),
-            .managed_added => |added| removeManaged(ctx, added.bound, added.entity),
-            .connected => |edge| _ = edge.bound.disconnect(ctx.relations, edge.source, edge.target) catch false,
-            .disconnected => |edge| _ = edge.bound.connect(ctx.relations, edge.source, edge.target) catch false,
-        }
-    }
-}
-
-/// Rollback of a managed component that the create step replaced: binds the previous value again and commits it.
-/// Best effort. It fails only when the asset provider can no longer resolve the previous URIs, or when the World
-/// fails, and then the component is left as the failed change left it.
-fn restoreManaged(ctx: LoadContext, scratch: std.mem.Allocator, bound: *const binding.ComponentBinding, entity: EntityHandle, previous: []const u8) void {
-    const ops = bound.managed orelse return;
-    const scope = requireScope(ctx) catch return;
-    const bytes = scratch.dupe(u8, previous) catch return;
-    const tokens = scratch.alloc(assets.LeaseToken, ops.lease_count) catch return;
-    const acquired = ops.bind(scope, entity, bytes, tokens) catch return;
-    ops.commit(scope, entity, bytes) catch {
-        _ = assets.bindings.releaseTokens(scope.service, scope.leases, tokens[0..acquired]);
-    };
-}
-
-/// Rollback of a managed component that the create step added: removes it through the scope. Best effort.
-fn removeManaged(ctx: LoadContext, bound: *const binding.ComponentBinding, entity: EntityHandle) void {
-    const ops = bound.managed orelse return;
-    const scope = requireScope(ctx) catch return;
-    _ = ops.remove(scope, entity) catch false;
-}
-
-/// Instances the template of `use` as one entity, binding its slots from the catalog and asset scope.
-/// Errors: `UnknownTemplate`, `UnresolvedTemplate`, and the errors of `AssetTemplate.instantiate`.
-fn instanceTemplate(ctx: LoadContext, use: TemplateUse) !EntityHandle {
-    const template = ctx.catalog.template(use.uri) orelse return error.UnknownTemplate;
-    const scope = ctx.asset_scope orelse return error.UnresolvedTemplate;
-    return template.instantiate(template.context, scope, .{ .entries = use.slots });
 }
 
 fn push(steps: []Step, count: *usize, step: Step) void {
