@@ -368,6 +368,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var allocation_counts = workload.CountingAllocator.init(allocator);
+    defer allocation_counts.deinit();
     const measured_allocator = allocation_counts.allocator();
 
     allocation_counts.reset();

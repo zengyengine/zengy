@@ -22,6 +22,7 @@ const std = @import("std");
 /// work rather than steady-state allocations inside only the timed loop.
 pub const CountingAllocator = struct {
     backing: std.mem.Allocator,
+    live_allocations: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     alloc_calls: u64 = 0,
     resize_calls: u64 = 0,
     remap_calls: u64 = 0,
@@ -42,6 +43,11 @@ pub const CountingAllocator = struct {
         return .{ .backing = backing };
     }
 
+    /// Releases the private allocation-size index. Call after every allocation made through this wrapper is freed.
+    pub fn deinit(self: *CountingAllocator) void {
+        self.live_allocations.deinit(self.backing);
+    }
+
     /// Returns an allocator that forwards memory operations and records successful traffic.
     pub fn allocator(self: *CountingAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
@@ -60,6 +66,10 @@ pub const CountingAllocator = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
         const memory = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.live_allocations.put(self.backing, @intFromPtr(memory), len) catch {
+            self.backing.rawFree(memory[0..len], alignment, ret_addr);
+            return null;
+        };
         self.alloc_calls += 1;
         self.recordGrowth(len);
         return memory;
@@ -67,25 +77,33 @@ pub const CountingAllocator = struct {
 
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const old_len = self.live_allocations.get(@intFromPtr(memory.ptr)) orelse memory.len;
+        self.live_allocations.ensureUnusedCapacity(self.backing, 1) catch return false;
         if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.live_allocations.putAssumeCapacity(@intFromPtr(memory.ptr), new_len);
         self.resize_calls += 1;
-        self.recordResize(memory.len, new_len);
+        self.recordResize(old_len, new_len);
         return true;
     }
 
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const old_len = self.live_allocations.get(@intFromPtr(memory.ptr)) orelse memory.len;
+        self.live_allocations.ensureUnusedCapacity(self.backing, 1) catch return null;
         const moved = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        _ = self.live_allocations.remove(@intFromPtr(memory.ptr));
+        self.live_allocations.putAssumeCapacity(@intFromPtr(moved), new_len);
         self.remap_calls += 1;
-        self.recordResize(memory.len, new_len);
+        self.recordResize(old_len, new_len);
         return moved;
     }
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const tracked_len = if (self.live_allocations.fetchRemove(@intFromPtr(memory.ptr))) |entry| entry.value else memory.len;
         self.backing.rawFree(memory, alignment, ret_addr);
         self.free_calls += 1;
-        self.live_bytes -= memory.len;
+        self.live_bytes -= tracked_len;
     }
 
     fn recordGrowth(self: *CountingAllocator, amount: usize) void {
@@ -247,6 +265,7 @@ test "summary percentiles use nearest rank on measured samples" {
 
 test "counting allocator reports successful allocation traffic and peak live bytes" {
     var counts = CountingAllocator.init(std.testing.allocator);
+    defer counts.deinit();
     const allocator = counts.allocator();
     const bytes = try allocator.alloc(u8, 17);
     allocator.free(bytes);
@@ -255,4 +274,17 @@ test "counting allocator reports successful allocation traffic and peak live byt
     try std.testing.expectEqual(@as(u64, 17), counts.total_allocated_bytes);
     try std.testing.expectEqual(@as(usize, 17), counts.peak_live_bytes);
     try std.testing.expectEqual(@as(usize, 0), counts.live_bytes);
+}
+
+test "counting allocator retains live allocation tracking when resize and remap are refused" {
+    var counts = CountingAllocator.init(std.testing.allocator);
+    defer counts.deinit();
+    const allocator = counts.allocator();
+    var bytes = try allocator.alloc(u8, 31);
+    if (allocator.resize(bytes, 19)) bytes = bytes.ptr[0..19];
+    if (allocator.remap(bytes, 7)) |moved| bytes = moved[0..7];
+    allocator.free(bytes);
+    try std.testing.expectEqual(@as(usize, 0), counts.live_bytes);
+    try std.testing.expectEqual(@as(usize, 31), counts.peak_live_bytes);
+    try std.testing.expectEqual(@as(usize, 0), counts.live_allocations.count());
 }
