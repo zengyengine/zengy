@@ -14,6 +14,8 @@ const scene = @import("scene");
 const assets = @import("assets");
 pub const animation = @import("animation");
 pub const math3d = @import("math3d.zig");
+/// Bounded GPU-driven sphere-culling workload and its deterministic CPU reference.
+pub const gpu_culling = @import("gpu_culling.zig");
 pub const brdf_math = @import("brdf_math.zig");
 pub const gltf = @import("gltf.zig");
 pub const gltf_asset_loader = @import("gltf_asset_loader.zig");

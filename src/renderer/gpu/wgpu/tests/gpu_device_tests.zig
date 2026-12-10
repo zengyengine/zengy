@@ -13,6 +13,7 @@ const std = @import("std");
 const graphics = @import("graphics");
 const wgpu_gpu = @import("wgpu_gpu");
 const gpu = graphics.gpu;
+const gpu_culling = @import("render_3d").gpu_culling;
 
 const Harness = struct {
     allocator: std.mem.Allocator,
@@ -233,6 +234,110 @@ test "compute dispatch writes a storage buffer" {
     var out: [200]u32 = undefined;
     try h.g.readBufferBlocking(staging, 0, std.mem.sliceAsBytes(&out));
     for (out, 0..) |value, i| try std.testing.expectEqual(@as(u32, @intCast(i)) * 2 + 1, value);
+}
+
+const indirect_triangle_wgsl =
+    \\@vertex fn vs_main(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
+    \\    let positions = array<vec2<f32>, 3>(vec2<f32>(-0.8, -0.8), vec2<f32>(0.8, -0.8), vec2<f32>(0.0, 0.8));
+    \\    return vec4<f32>(positions[vertex], 0.0, 1.0);
+    \\}
+    \\@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.2, 0.8, 0.4, 1.0); }
+;
+
+test "GPU-driven bounded sphere culling writes visible IDs and consumes its indirect draw record" {
+    var h = try Harness.init(std.testing.allocator);
+    defer h.deinit();
+
+    const frustum = gpu_culling.FrustumUniform{ .planes = .{
+        .{ 1, 0, 0, 1 }, .{ -1, 0, 0, 1 }, .{ 0, 1, 0, 1 },
+        .{ 0, -1, 0, 1 }, .{ 0, 0, 1, 1 }, .{ 0, 0, -1, 1 },
+    } };
+    const spheres = [_]gpu_culling.Sphere{
+        .{ .x = 0, .y = 0, .z = 0, .radius = 0.1 },
+        .{ .x = 3, .y = 0, .z = 0, .radius = 0.5 },
+        .{ .x = -0.5, .y = 0.5, .z = 0, .radius = 0.1 },
+        .{ .x = 0, .y = 0, .z = -1.25, .radius = 0.5 },
+    };
+    const input = try h.g.createBuffer(.{ .size = @sizeOf(@TypeOf(spheres)), .usage = .{ .storage = true, .copy_dst = true } });
+    defer h.g.destroyBuffer(input);
+    try h.g.writeBuffer(input, 0, std.mem.sliceAsBytes(&spheres));
+    const frustum_buffer = try h.g.createBuffer(.{ .size = @sizeOf(gpu_culling.FrustumUniform), .usage = .{ .uniform = true, .copy_dst = true } });
+    defer h.g.destroyBuffer(frustum_buffer);
+    try h.g.writeBuffer(frustum_buffer, 0, std.mem.asBytes(&frustum));
+
+    const output_size = @sizeOf(gpu_culling.DrawIndirectArgs) + spheres.len * @sizeOf(u32);
+    const output = try h.g.createBuffer(.{ .size = output_size, .usage = .{ .storage = true, .indirect = true, .copy_src = true, .copy_dst = true } });
+    defer h.g.destroyBuffer(output);
+    const initial: [8]u32 = .{ 3, 0, 0, 0, 0, 0, 0, 0 };
+    try h.g.writeBuffer(output, 0, std.mem.sliceAsBytes(&initial));
+    const staging = try h.g.createBuffer(.{ .size = output_size, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer h.g.destroyBuffer(staging);
+
+    const bind_layout = try h.g.createBindGroupLayout(.{ .entries = &.{
+        .{ .binding = 0, .visibility = .{ .compute = true }, .kind = .{ .buffer = .{ .type = .read_only_storage, .min_binding_size = @sizeOf(@TypeOf(spheres)) } } },
+        .{ .binding = 1, .visibility = .{ .compute = true }, .kind = .{ .buffer = .{ .type = .uniform, .min_binding_size = @sizeOf(gpu_culling.FrustumUniform) } } },
+        .{ .binding = 2, .visibility = .{ .compute = true }, .kind = .{ .buffer = .{ .type = .storage, .min_binding_size = output_size } } },
+    } });
+    defer h.g.destroyBindGroupLayout(bind_layout);
+    const compute_layout = try h.g.createPipelineLayout(.{ .bind_group_layouts = &.{bind_layout} });
+    defer h.g.destroyPipelineLayout(compute_layout);
+    const compute_shader = try h.g.createShaderModule(.{ .wgsl = gpu_culling.wgsl });
+    defer h.g.destroyShaderModule(compute_shader);
+    const compute_pipeline = try h.g.createComputePipeline(.{ .layout = compute_layout, .shader = compute_shader });
+    defer h.g.destroyComputePipeline(compute_pipeline);
+    const group = try h.g.createBindGroup(.{ .layout = bind_layout, .entries = &.{
+        .{ .binding = 0, .resource = .{ .buffer = .{ .buffer = input } } },
+        .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = frustum_buffer } } },
+        .{ .binding = 2, .resource = .{ .buffer = .{ .buffer = output } } },
+    } });
+    defer h.g.destroyBindGroup(group);
+
+    const target = try h.g.createTexture(.{ .width = 16, .height = 16, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer h.g.destroyTexture(target);
+    const view = try h.g.createTextureView(.{ .texture = target });
+    defer h.g.destroyTextureView(view);
+    const render_layout = try h.g.createPipelineLayout(.{ .bind_group_layouts = &.{} });
+    defer h.g.destroyPipelineLayout(render_layout);
+    const render_shader = try h.g.createShaderModule(.{ .wgsl = indirect_triangle_wgsl });
+    defer h.g.destroyShaderModule(render_shader);
+    const render_pipeline = try h.g.createRenderPipeline(.{
+        .layout = render_layout,
+        .shader = render_shader,
+        .vertex_entry = "vs_main",
+        .fragment_entry = "fs_main",
+        .color_targets = &.{.{ .format = .rgba8_unorm }},
+    });
+    defer h.g.destroyRenderPipeline(render_pipeline);
+
+    var rec = gpu.CommandRecorder.init(std.testing.allocator);
+    defer rec.deinit();
+    try rec.beginComputePass(.{ .label = "gpu-driven sphere cull" });
+    try rec.setComputePipeline(compute_pipeline);
+    try rec.setBindGroup(0, group, &.{});
+    try rec.dispatch(@intCast((spheres.len + 63) / 64), 1, 1);
+    try rec.endComputePass();
+    try rec.copyBufferToBuffer(output, 0, staging, 0, output_size);
+    try rec.beginRenderPass(.{ .color_attachments = &.{.{ .target = .{ .view = view }, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 1 } }} });
+    try rec.setRenderPipeline(render_pipeline);
+    try rec.drawIndirect(output, 0);
+    try rec.endRenderPass();
+    try rec.finish();
+    try h.g.submit(rec.slice());
+
+    var gpu_words: [8]u32 = undefined;
+    try h.g.readBufferBlocking(staging, 0, std.mem.sliceAsBytes(&gpu_words));
+    try std.testing.expectEqual(@as(u32, 3), gpu_words[0]);
+    try std.testing.expectEqual(@as(u32, 3), gpu_words[1]);
+    var seen: [spheres.len]bool = @splat(false);
+    for (gpu_words[4 .. 4 + gpu_words[1]]) |id| {
+        try std.testing.expect(id < spheres.len);
+        try std.testing.expect(!seen[id]);
+        seen[id] = true;
+    }
+    try std.testing.expectEqual([4]bool{ true, false, true, true }, seen);
+    const pixels = try h.readTexture(target, 16, 16, 4);
+    defer std.testing.allocator.free(pixels);
+    try std.testing.expect(pixel(pixels, 16, 8, 8)[1] > 100);
 }
 
 const triangle_wgsl =

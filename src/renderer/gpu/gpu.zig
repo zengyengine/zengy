@@ -682,9 +682,21 @@ pub const CommandRecorder = struct {
         try self.push(.{ .draw_indexed = .{ .index_count = index_count, .instance_count = instance_count, .first_index = first_index, .base_vertex = base_vertex, .first_instance = first_instance } });
     }
 
+    /// Records a non-indexed indirect draw. `buffer` must have `.indirect` usage and contain a 16-byte draw record.
+    pub fn drawIndirect(self: *CommandRecorder, buffer: BufferHandle, offset: u64) !void {
+        if (!self.open_render_pass) return error.NoOpenRenderPass;
+        try self.push(.{ .draw_indirect = .{ .buffer = buffer, .offset = offset } });
+    }
+
     pub fn dispatch(self: *CommandRecorder, x: u32, y: u32, z: u32) !void {
         if (!self.open_compute_pass) return error.NoOpenComputePass;
         try self.push(.{ .dispatch = .{ .x = x, .y = y, .z = z } });
+    }
+
+    /// Records an indirect compute dispatch. `buffer` must have `.indirect` usage and contain a 12-byte dispatch record.
+    pub fn dispatchIndirect(self: *CommandRecorder, buffer: BufferHandle, offset: u64) !void {
+        if (!self.open_compute_pass) return error.NoOpenComputePass;
+        try self.push(.{ .dispatch_indirect = .{ .buffer = buffer, .offset = offset } });
     }
 
     pub fn copyBufferToBuffer(self: *CommandRecorder, src: BufferHandle, src_offset: u64, dst: BufferHandle, dst_offset: u64, size: u64) !void {
@@ -919,7 +931,9 @@ test "recorder enforces pass structure and copies borrowed slices" {
     defer rec.deinit();
 
     try std.testing.expectError(error.NoOpenRenderPass, rec.draw(3, 1, 0, 0));
+    try std.testing.expectError(error.NoOpenRenderPass, rec.drawIndirect(.{ .index = 0, .generation = 1 }, 0));
     try std.testing.expectError(error.NoOpenComputePass, rec.dispatch(1, 1, 1));
+    try std.testing.expectError(error.NoOpenComputePass, rec.dispatchIndirect(.{ .index = 0, .generation = 1 }, 0));
 
     {
         var attachments = [_]ColorAttachment{.{ .target = .swapchain }};
@@ -928,15 +942,22 @@ test "recorder enforces pass structure and copies borrowed slices" {
     }
     try std.testing.expectError(error.PassAlreadyOpen, rec.beginComputePass(.{}));
     try rec.draw(3, 1, 0, 0);
+    try rec.drawIndirect(.{ .index = 4, .generation = 2 }, 16);
     try std.testing.expectError(error.PassStillOpen, rec.finish());
     try rec.endRenderPass();
     try rec.finish();
 
-    try std.testing.expectEqual(@as(usize, 3), rec.slice().len);
+    try std.testing.expectEqual(@as(usize, 4), rec.slice().len);
     try std.testing.expectEqual(LoadOp.clear, rec.slice()[0].begin_render_pass.color_attachments[0].load);
 
     rec.reset();
     try std.testing.expectEqual(@as(usize, 0), rec.slice().len);
+
+    try rec.beginComputePass(.{});
+    try rec.dispatchIndirect(.{ .index = 5, .generation = 1 }, 8);
+    try rec.endComputePass();
+    try rec.finish();
+    try std.testing.expectEqual(@as(u64, 8), rec.slice()[1].dispatch_indirect.offset);
 }
 
 test "aligned row pitch and format sizes" {
