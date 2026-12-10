@@ -43,6 +43,10 @@ fn headId() animation.TargetId {
     return animation.targetIdFromName("Head");
 }
 
+fn footId() animation.TargetId {
+    return animation.targetIdFromName("Foot");
+}
+
 /// Animator clip: Spine moves from x = 0 to x = 2 and Head from y = 0 to y = 4 over one second.
 fn makeRigClip(allocator: std.mem.Allocator) !Clip {
     var clip = try Clip.init(allocator, 1.0, "rig_idle");
@@ -375,6 +379,70 @@ test "skeleton graph result replaces the existing Animator runtime pose" {
     try testing.expectApproxEqAbs(@as(f32, 1), head_pose.translation[0], 1e-5);
     try testing.expectEqual(root_motion_before, h.animator().root_motion);
     try testing.expectEqual(@as(f64, dt), instance.time_s);
+}
+
+test "two bone IK rejects disconnected skeleton targets and accepts a direct chain" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    const foot = try h.spawnBone(footId());
+    try h.tick();
+
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    var builder = animation.GraphBuilder.init(testing.allocator);
+    defer builder.deinit();
+    try builder.addNode("base", builtins.ANIMATOR_SKELETON_ID, &.{});
+    try builder.addNode("target", builtins.CONSTANT_POSE_ID, &.{.{
+        .name = "value",
+        .value = .{ .pose = .{ .translation = .{ 1, 1, 0 } } },
+    }});
+    try builder.addNode("pole", builtins.CONSTANT_POSE_ID, &.{.{
+        .name = "value",
+        .value = .{ .pose = .{ .translation = .{ 0, 0, 1 } } },
+    }});
+    try builder.addNode("ik", builtins.TWO_BONE_IK_ID, &.{
+        .{ .name = "root", .value = .{ .target = spineId() } },
+        .{ .name = "mid", .value = .{ .target = headId() } },
+        .{ .name = "end", .value = .{ .target = footId() } },
+        .{ .name = "default_weight", .value = .{ .scalar = 1 } },
+    });
+    try builder.addNode("result", builtins.SKELETON_OUTPUT_ID, &.{});
+    try builder.connect("base", "out", "ik", "base");
+    try builder.connect("target", "out", "ik", "target");
+    try builder.connect("pole", "out", "ik", "pole");
+    try builder.connect("ik", "out", "result", "in");
+    try builder.setOutput("result");
+    var asset = builder.finish();
+    defer asset.deinit();
+    var instance = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner,
+        try animation.compileGraph(testing.allocator, &registry, &asset, null),
+    );
+    defer _ = instance.deinit();
+
+    const source = try h.source();
+    var out = try animation.initGraphOutputPose(testing.allocator, source);
+    defer out.deinit();
+    try testing.expectError(error.InvalidPoseHierarchy, animation.evaluateGraphSkeletonForAnimator(&instance, source, &out, dt));
+
+    try scene.graph.registerHierarchy(&h.app.world);
+    try scene.graph.restoreParent(&h.app.world, h.head, h.spine);
+    try scene.graph.restoreParent(&h.app.world, foot, h.head);
+    try h.tick();
+    const linked_source = try h.source();
+    const mid_index = linked_source.findBoneByTargetId(headId()).?;
+    const end_index = linked_source.findBoneByTargetId(footId()).?;
+    try testing.expect(linked_source.hasParentInfo(mid_index));
+    try testing.expectEqual(linked_source.findBoneByTargetId(spineId()), linked_source.parentIndex(mid_index));
+    try testing.expectEqual(linked_source.findBoneByTargetId(headId()), linked_source.parentIndex(end_index));
+    try animation.evaluateGraphSkeletonForAnimator(&instance, linked_source, &out, dt);
+    try testing.expect(out.hasParentInfo(mid_index));
+    try testing.expectEqual(linked_source.parentIndex(mid_index), out.parentIndex(mid_index));
 }
 
 test "graph clip sample overlays one bone of the Animator pose at graph time" {

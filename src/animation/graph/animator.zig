@@ -198,12 +198,14 @@ pub fn evaluateGraphIntoAnimator(
     runtime.pose_buffer.copyFrom(&runtime.blend_pose_a) catch unreachable;
 }
 
-/// Copies every bone of `src` into `dst`, including rest poses, target ids and written flags.
+/// Copies every bone of `src` into `dst`, including rest poses, target ids, hierarchy and written flags.
 /// The caller guarantees equal bone counts. Does not allocate.
 fn copyPoseInto(dst: *pose_mod.PoseBuffer, src: *const pose_mod.PoseBuffer) void {
     const n = src.bone_count;
     @memcpy(dst.poses[0..n], src.poses[0..n]);
     @memcpy(dst.rest_poses[0..n], src.rest_poses[0..n]);
     @memcpy(dst.target_ids[0..n], src.target_ids[0..n]);
+    @memcpy(dst.parent_indices[0..n], src.parent_indices[0..n]);
     @memcpy(dst.written[0..n], src.written[0..n]);
+    @memcpy(dst.parent_info_known[0..n], src.parent_info_known[0..n]);
 }

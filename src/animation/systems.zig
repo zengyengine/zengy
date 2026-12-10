@@ -1492,6 +1492,14 @@ const TargetRestEntry = struct {
     rest_pose: pose_mod.BonePose,
 };
 
+fn parentBoneIndex(binding: *const SkeletonBinding, bone_idx: usize) ?usize {
+    const parent = binding.parent_entities.items[bone_idx] orelse return null;
+    for (binding.entities.items, 0..) |entity, index| {
+        if (std.meta.eql(entity, parent)) return index;
+    }
+    return null;
+}
+
 fn wrapClipTime(c: *const clip_mod.AnimationClip, time_s: f32, looping: bool) f32 {
     if (!std.math.isFinite(c.duration_s) or c.duration_s <= 0.0) return 0.0;
     if (!std.math.isFinite(time_s)) return 0.0;
@@ -1826,18 +1834,25 @@ fn syncRuntimeBones(
     try rt.ensureBoneCount(targets.len);
     for (targets, 0..) |entry, idx| {
         const rest = rt.binding.rest_poses.items[idx];
+        const parent_idx = parentBoneIndex(&rt.binding, idx);
         rt.pose_buffer.setTargetId(idx, entry.target_id);
         rt.pose_buffer.setRestPose(idx, rest);
+        rt.pose_buffer.setParentIndex(idx, parent_idx);
         rt.layer_pose.setTargetId(idx, entry.target_id);
         rt.layer_pose.setRestPose(idx, rest);
+        rt.layer_pose.setParentIndex(idx, parent_idx);
         rt.from_pose.setTargetId(idx, entry.target_id);
         rt.from_pose.setRestPose(idx, rest);
+        rt.from_pose.setParentIndex(idx, parent_idx);
         rt.to_pose.setTargetId(idx, entry.target_id);
         rt.to_pose.setRestPose(idx, rest);
+        rt.to_pose.setParentIndex(idx, parent_idx);
         rt.blend_pose_a.setTargetId(idx, entry.target_id);
         rt.blend_pose_a.setRestPose(idx, rest);
+        rt.blend_pose_a.setParentIndex(idx, parent_idx);
         rt.blend_pose_b.setTargetId(idx, entry.target_id);
         rt.blend_pose_b.setRestPose(idx, rest);
+        rt.blend_pose_b.setParentIndex(idx, parent_idx);
     }
 }
 

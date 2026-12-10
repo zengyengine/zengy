@@ -123,6 +123,7 @@ pub const SKELETON_SET_BONE_ID = "builtin.skeleton_set_bone";
 /// Type ID of a scalar-triggered rising-edge graph signal node.
 pub const EVENT_SIGNAL_ID = "builtin.event_signal";
 /// Type ID of the built-in skeleton pose modifier that solves a direct root-mid-end two-bone chain.
+/// Evaluation requires parent metadata for the mid and end bones and returns `InvalidPoseHierarchy` otherwise.
 /// Plugins can add other pose modifiers by registering `NodeDescriptor`s with skeleton pose input/output pins.
 pub const TWO_BONE_IK_ID = "builtin.two_bone_ik";
 
@@ -504,6 +505,11 @@ fn evalTwoBoneIK(ctx: *const NodeContext) NodeError!?PinValue {
     const mid_idx = source.findBoneByTargetId(try targetParam(ctx, 1)) orelse return error.UnknownPoseTarget;
     const end_idx = source.findBoneByTargetId(try targetParam(ctx, 2)) orelse return error.UnknownPoseTarget;
     if (root_idx == mid_idx or mid_idx == end_idx or root_idx == end_idx) return error.InvalidParamValue;
+    if (!source.hasParentInfo(mid_idx) or !source.hasParentInfo(end_idx) or
+        source.parentIndex(mid_idx) != root_idx or source.parentIndex(end_idx) != mid_idx)
+    {
+        return error.InvalidPoseHierarchy;
+    }
 
     const raw_weight = if (ctx.inputs[3]) |value| try requiredScalar(value) else try scalarParam(ctx, 3);
     const weight = if (std.math.isFinite(raw_weight)) std.math.clamp(raw_weight, 0.0, 1.0) else 0.0;

@@ -22,6 +22,8 @@ pub const NodeError = error{
     MissingPoseSource,
     /// The Animator pose supplied to the evaluation has no bone for the node's target.
     UnknownPoseTarget,
+    /// A hierarchy-dependent modifier was evaluated without a direct parent chain in its pose source.
+    InvalidPoseHierarchy,
     /// A stateful node did not receive the per-instance storage declared by its descriptor.
     MissingNodeState,
     /// A stateful node received a runtime parameter value outside its supported range.
