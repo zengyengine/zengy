@@ -539,6 +539,49 @@ test "single-byte mutations never panic and never leak" {
     }
 }
 
+test "extended seeded codec byte-edit corpus never panics, leaks, or reports allocator failure" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xA010_0480_0D);
+    const random = prng.random();
+
+    for (0..8_192) |_| {
+        var mutated: std.ArrayList(u8) = .empty;
+        defer mutated.deinit(allocator);
+        try mutated.appendSlice(allocator, prop_text);
+
+        switch (random.uintLessThan(u8, 4)) {
+            0 => {
+                const index = random.uintLessThan(usize, mutated.items.len);
+                mutated.items[index] = random.int(u8);
+            },
+            1 => if (mutated.items.len < 512) {
+                const index = random.uintLessThan(usize, mutated.items.len + 1);
+                const old_len = mutated.items.len;
+                try mutated.append(allocator, 0);
+                std.mem.copyBackwards(u8, mutated.items[index + 1 .. old_len + 1], mutated.items[index..old_len]);
+                mutated.items[index] = random.int(u8);
+            },
+            2 => {
+                const index = random.uintLessThan(usize, mutated.items.len);
+                const old_len = mutated.items.len;
+                std.mem.copyForwards(u8, mutated.items[index .. old_len - 1], mutated.items[index + 1 .. old_len]);
+                mutated.items = mutated.items[0 .. old_len - 1];
+            },
+            else => {
+                const keep = random.uintLessThan(usize, mutated.items.len + 1);
+                mutated.items = mutated.items[0..keep];
+            },
+        }
+
+        const parsed = format.read(allocator, Prop, mutated.items, null) catch |err| {
+            try testing.expect(err != error.OutOfMemory);
+            continue;
+        };
+        var owned = parsed;
+        owned.deinit();
+    }
+}
+
 test "writer refuses non-finite defaults, which the reader would reject" {
     var tpl = try assets.AssetTemplate(Counter).init(testing.allocator, "nan", .{ .rate = std.math.nan(f32) });
     defer tpl.deinit();
