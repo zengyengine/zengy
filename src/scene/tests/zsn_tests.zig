@@ -1526,6 +1526,31 @@ test "a patch changes only its named fields of an included node" {
     try expectRoundTrip(&patched);
 }
 
+test "a v2 patch can target a node through multiple include aliases" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    const source =
+        \\zsn 2;
+        \\scene Outer {
+        \\    include "project://scenes/middle.zsn#Middle" as base;
+        \\    patch base/inner/leaf test.Weapon { damage: 31 }
+        \\}
+    ;
+    var composed = try parseComposed(source, &documents);
+    defer composed.deinit();
+    const flattened =
+        \\zsn 1;
+        \\scene Outer {
+        \\    entity "base.inner.leaf" { test.Weapon { damage: 31 } }
+        \\}
+    ;
+    var expected = try parseSource(flattened);
+    defer expected.deinit();
+    try expectSameFingerprint(&expected, &composed);
+    try testing.expectEqual(@as(usize, 1), composed.source_document.?.patches.len);
+    try testing.expectEqualStrings("base/inner/leaf", composed.source_document.?.patches[0].target);
+    try expectRoundTrip(&composed);
+}
+
 test "parsed ZSN provenance preserves include calls and imported-node patches without duplicating nodes" {
     var documents: TestDocuments = .{ .entries = &document_entries };
     var parsed = try parseComposed(elite_patched_source, &documents);
