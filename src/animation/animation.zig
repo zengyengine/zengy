@@ -77,6 +77,7 @@ pub const BlendResult2D = blend_space.BlendResult2D;
 pub const BlendSpace2D = blend_space.BlendSpace2D;
 
 pub const ConditionOp = state_machine.ConditionOp;
+pub const ConditionMode = state_machine.ConditionMode;
 pub const TransitionCondition = state_machine.TransitionCondition;
 pub const TransitionMode = state_machine.TransitionMode;
 pub const StateTransition = state_machine.StateTransition;

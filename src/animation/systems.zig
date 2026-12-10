@@ -514,6 +514,7 @@ pub const AnimationService = struct {
                     .duration_s = tr.duration_s,
                     .can_interrupt = tr.can_interrupt,
                     .mode = tr.mode,
+                    .condition_mode = tr.condition_mode,
                     .conditions = try a.dupe(state_machine_mod.TransitionCondition, tr.conditions),
                 };
             }
@@ -723,6 +724,12 @@ fn jsonAsString(val: std.json.Value) ![]const u8 {
     };
 }
 
+fn parseConditionMode(s: []const u8) !state_machine_mod.ConditionMode {
+    if (std.mem.eql(u8, s, "all")) return .all;
+    if (std.mem.eql(u8, s, "any")) return .any;
+    return error.InvalidAnimCtrlJson;
+}
+
 fn parseConditionOp(s: []const u8) !state_machine_mod.ConditionOp {
     if (std.mem.eql(u8, s, "eq")) return .eq;
     if (std.mem.eql(u8, s, "neq")) return .neq;
@@ -905,6 +912,10 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
                     const exit_time: ?f32 = if (tobj.get("exit_time")) |etv| (if (etv == .null) null else try jsonAsF32(etv)) else null;
                     const duration_s = if (tobj.get("duration_s")) |dv| try jsonAsF32(dv) else 0.0;
                     const can_interrupt = if (tobj.get("can_interrupt")) |civ| try jsonAsBool(civ) else true;
+                    const condition_mode: state_machine_mod.ConditionMode = if (tobj.get("condition_mode")) |cmv|
+                        try parseConditionMode(try jsonAsString(cmv))
+                    else
+                        .all;
                     const mode: state_machine_mod.TransitionMode = if (tobj.get("mode")) |mv| blk: {
                         const ms = try jsonAsString(mv);
                         if (std.mem.eql(u8, ms, "crossfade")) break :blk .crossfade;
@@ -960,6 +971,7 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
                         .duration_s = duration_s,
                         .can_interrupt = can_interrupt,
                         .mode = mode,
+                        .condition_mode = condition_mode,
                         .conditions = conds,
                     };
                 }

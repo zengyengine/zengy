@@ -18,6 +18,9 @@ pub const ConditionOp = enum {
     triggered,
 };
 
+/// How transition conditions are combined. `.all` preserves the legacy AND semantics.
+pub const ConditionMode = enum { all, any };
+
 /// Single parameter condition gating a `StateTransition`.
 pub const TransitionCondition = struct {
     param_id: u32,
@@ -100,6 +103,9 @@ pub const StateTransition = struct {
     can_interrupt: bool = true,
     /// How the outgoing state's pose and events behave during the transition.
     mode: TransitionMode = .crossfade,
+    /// `.all` requires every listed condition; `.any` requires at least one.
+    /// Empty condition lists retain legacy unconditional behavior in `.all` mode.
+    condition_mode: ConditionMode = .all,
     conditions: []const TransitionCondition = &.{},
 };
 
@@ -292,14 +298,7 @@ pub const StateMachineRuntime = struct {
                 if (self.state_time < et) continue;
             }
 
-            var all_met = true;
-            for (tr.conditions) |cond| {
-                if (!cond.evaluate(params)) {
-                    all_met = false;
-                    break;
-                }
-            }
-            if (!all_met) continue;
+            if (!conditionsMet(tr, params)) continue;
 
             if (best_idx == null or tr.priority > best_priority) {
                 best_idx = idx;
@@ -359,3 +358,52 @@ pub const StateMachineRuntime = struct {
         return result;
     }
 };
+
+fn conditionsMet(tr: StateTransition, params: *const ParameterSet) bool {
+    switch (tr.condition_mode) {
+        .all => {
+            for (tr.conditions) |condition| {
+                if (!condition.evaluate(params)) return false;
+            }
+            return true;
+        },
+        .any => {
+            for (tr.conditions) |condition| {
+                if (condition.evaluate(params)) return true;
+            }
+            return false;
+        },
+    }
+}
+
+test "any condition mode transitions on a match and consumes a matching trigger" {
+    const defs = [_]parameters.ParameterDef{
+        .{ .id = 1, .name = "grounded", .default_value = .{ .bool_ = false } },
+        .{ .id = 2, .name = "jump", .default_value = .{ .trigger = false } },
+    };
+    var params = try ParameterSet.initFromDefs(&defs);
+    try std.testing.expect(params.setTrigger(2));
+    const conditions = [_]TransitionCondition{
+        .{ .param_id = 1, .op = .is_true },
+        .{ .param_id = 2, .op = .triggered },
+    };
+    const states = [_]AnimationState{
+        .{ .id = 1, .name = "idle", .kind = .{ .clip = 1 } },
+        .{ .id = 2, .name = "jump", .kind = .{ .clip = 2 } },
+    };
+    const transitions = [_]StateTransition{.{
+        .from_state = 1,
+        .to_state = 2,
+        .condition_mode = .any,
+        .conditions = &conditions,
+    }};
+    const machine = AnimationStateMachine{
+        .states = &states,
+        .transitions = &transitions,
+        .initial_state_id = 1,
+    };
+    var runtime = StateMachineRuntime.init(&machine);
+    _ = runtime.step(&machine, &params, 0);
+    try std.testing.expectEqual(@as(u32, 2), runtime.current_state);
+    try std.testing.expect(!params.isTriggered(2));
+}
