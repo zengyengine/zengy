@@ -277,6 +277,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, core_tests_step, "examples/sub-app/main.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
+    // The custom-schedules example (A04) is a test root: a plugin's manual schedule and its teardown run headless.
+    addModuleTest(b, core_tests_step, "examples/custom-schedules/main.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
+    // The relationships example (A03.4) is a test root: custom relations, a subtree clone and stale handles run headless.
+    addModuleTest(b, core_tests_step, "examples/relationships/main.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
     // Compile-fail contracts: each case must be rejected with its diagnostic. A case that compiles,
     // or fails with a different message, fails this step. The build runner matches a diagnostic line
     // by its end, so each expected text is the suffix of the message that identifies the case.
