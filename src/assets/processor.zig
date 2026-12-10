@@ -294,12 +294,17 @@ pub const CookedAsset = struct {
     }
 
     /// Validates and deserializes a `"ZAST"` binary buffer into an owned `CookedAsset`.
+    /// Errors: `CookedFormatTooOld` for a version below `format_version` (re-cook from source; the layout of an
+    /// older file is not read), `UnsupportedCookedVersion` for a newer one, and `CookedAssetCorrupted` on a CRC-32
+    /// mismatch. A format change must bump `format_version`; the cook writer never replaces a published file with
+    /// different bytes unless asked (see `cook.commitPublish`).
     pub fn loadCooked(allocator: std.mem.Allocator, bytes: []const u8) !CookedAsset {
         // Minimum: magic(4) + version(4) + hash(8) + proc_ver(4) + settings_hash(8) + kind_len(4) + dep_count(4) + payload_len(4) + crc(4) = 44
         if (bytes.len < 44) return error.InvalidCookedAsset;
         if (!std.mem.eql(u8, bytes[0..4], &magic)) return error.InvalidCookedMagic;
 
         const version = std.mem.readInt(u32, bytes[4..8], .little);
+        if (version < format_version) return error.CookedFormatTooOld;
         if (version != format_version) return error.UnsupportedCookedVersion;
 
         const data_end = bytes.len - 4;

@@ -50,6 +50,8 @@ pub const template = @import("template.zig");
 pub const template_format = @import("template_format.zig");
 /// A05 entity-scoped lease release on despawn (see `bindings.zig`).
 pub const bindings = @import("bindings.zig");
+/// A05.4 cook cache keys, dependency diagnostics, versioned publishing and relocatable export (see `cook.zig`).
+pub const cook = @import("cook.zig");
 /// Persistable URI reference of asset type `T`; see `reference.AssetRef`.
 pub const AssetRef = reference.AssetRef;
 /// Retained lease on an asset of type `T`; see `reference.AssetLease`.
@@ -92,10 +94,12 @@ pub const MODULE_OWNER_ID: u64 = 2006;
 pub const ImportFn = *const fn (allocator: std.mem.Allocator, uri: []const u8, raw_source: []const u8) anyerror!AssetArtifact;
 
 /// Importer plugin contract registered by official or community asset packages.
+/// `version` is part of the cook cache key: bump it whenever the importer's output changes for the same input.
 pub const ImporterDescriptor = struct {
     id: []const u8,
     extension: []const u8,
     priority: u32 = 100,
+    version: u32 = 1,
     owner_id: u64 = 0,
     import_fn: ImportFn,
 };
@@ -886,6 +890,7 @@ pub const AssetService = struct {
             .id = id_copy,
             .extension = ext_copy,
             .priority = desc.priority,
+            .version = desc.version,
             .owner_id = desc.owner_id,
             .import_fn = desc.import_fn,
         });
@@ -2920,9 +2925,26 @@ pub const AssetService = struct {
     /// `AssetProcessorDescriptor` is registered), and serializes `handle` into the `"ZAST"`
     /// binary cooked format. Caller owns the returned slice.
     pub fn cookAsset(self: *const AssetService, allocator: std.mem.Allocator, handle: AssetHandle) ![]u8 {
-        if (handle.index >= self.assets.items.len) return error.InvalidAssetHandle;
-        const slot = &self.assets.items[handle.index];
-        if (!slot.alive or slot.generation != handle.generation) return error.InvalidAssetHandle;
+        const slot = self.liveSlot(handle) orelse return error.InvalidAssetHandle;
+        const dep_uris = try allocator.alloc([]const u8, slot.dependencies.items.len);
+        defer allocator.free(dep_uris);
+        for (slot.dependencies.items, 0..) |dep_h, i| {
+            const dep_slot = self.liveSlot(dep_h) orelse return error.InvalidCookedDependency;
+            dep_uris[i] = dep_slot.uri;
+        }
+        return self.cookAssetWithDependencies(allocator, handle, dep_uris);
+    }
+
+    /// Same encoding as `cookAsset`, but the cooked dependency list is `dependency_uris` instead of the graph
+    /// dependencies of `handle`. The export uses it to write relocatable references. The strings are copied into
+    /// the output and are not retained. Errors: `InvalidAssetHandle`, `AssetCodecNotFound`, or allocation failure.
+    pub fn cookAssetWithDependencies(
+        self: *const AssetService,
+        allocator: std.mem.Allocator,
+        handle: AssetHandle,
+        dependency_uris: []const []const u8,
+    ) ![]u8 {
+        const slot = self.liveSlot(handle) orelse return error.InvalidAssetHandle;
 
         var encoded_bytes: ?[]u8 = null;
         defer if (encoded_bytes) |eb| allocator.free(eb);
@@ -2952,16 +2974,82 @@ pub const AssetService = struct {
             proc_version = proc.version;
         }
 
-        var dep_uris = try allocator.alloc([]const u8, slot.dependencies.items.len);
-        defer allocator.free(dep_uris);
+        return CookedAsset.cookWithMeta(allocator, out_kind, slot.content_hash, proc_version, slot.settings_hash, dependency_uris, out_bytes);
+    }
+
+    /// Errors reported by `cookCacheKey`.
+    pub const CacheKeyError = error{
+        /// Scratch memory for the key computation could not be allocated.
+        OutOfMemory,
+        /// The handle is stale, out of range, or names a dependency that is no longer live.
+        InvalidAssetHandle,
+        /// The dependency graph is deeper than the number of slots, so it is corrupt.
+        DependencyCycle,
+    };
+
+    /// Cook cache key of `handle` (see `cook.cacheKey`). It combines the content hash, the import settings hash, the
+    /// id and version of the loader (or of the importer when no loader matches the URI, as in `loadWithSettings`),
+    /// the id and version of the processor that `cookAsset` would run for the kind, and the cache keys of every
+    /// dependency. Only the registries as they are now are read, so a key changes when any of those inputs
+    /// changes, and it is stable otherwise. The caller owns nothing. Scratch memory is freed before returning.
+    pub fn cookCacheKey(self: *const AssetService, allocator: std.mem.Allocator, handle: AssetHandle) CacheKeyError!u64 {
+        var memo: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+        defer memo.deinit(allocator);
+        return self.cookCacheKeyMemo(allocator, &memo, handle, 0);
+    }
+
+    fn cookCacheKeyMemo(
+        self: *const AssetService,
+        allocator: std.mem.Allocator,
+        memo: *std.AutoHashMapUnmanaged(u64, u64),
+        handle: AssetHandle,
+        depth: usize,
+    ) CacheKeyError!u64 {
+        // `addDependency` rejects cycles, so a chain longer than the slot count means the graph is corrupt.
+        if (depth > self.assets.items.len) return error.DependencyCycle;
+        const slot = self.liveSlot(handle) orelse return error.InvalidAssetHandle;
+        const memo_key: u64 = @bitCast(handle);
+        if (memo.get(memo_key)) |known| return known;
+
+        const deps = try allocator.alloc(cook.DependencyKey, slot.dependencies.items.len);
+        defer allocator.free(deps);
         for (slot.dependencies.items, 0..) |dep_h, i| {
-            if (dep_h.index >= self.assets.items.len) return error.InvalidCookedDependency;
-            const dep_slot = &self.assets.items[dep_h.index];
-            if (!dep_slot.alive or dep_slot.generation != dep_h.generation) return error.InvalidCookedDependency;
-            dep_uris[i] = dep_slot.uri;
+            const dep_slot = self.liveSlot(dep_h) orelse return error.InvalidAssetHandle;
+            deps[i] = .{
+                .uri = dep_slot.uri,
+                .key = try self.cookCacheKeyMemo(allocator, memo, dep_h, depth + 1),
+            };
         }
 
-        return CookedAsset.cookWithMeta(allocator, out_kind, slot.content_hash, proc_version, slot.settings_hash, dep_uris, out_bytes);
+        // The load path prefers a registered loader over an importer (see `loadWithSettings`), so the key does too.
+        const loader_stage: cook.StageVersion = if (self.resolveLoader(slot.uri)) |ldr|
+            .{ .id = ldr.id, .version = ldr.version }
+        else if (self.resolveImporter(slot.uri)) |imp|
+            .{ .id = imp.id, .version = imp.version }
+        else
+            .{};
+        const processor_stage: cook.StageVersion = if (self.resolveProcessor(slot.kind)) |proc|
+            .{ .id = proc.id, .version = proc.version }
+        else
+            .{};
+
+        const key = try cook.cacheKey(allocator, .{
+            .content_hash = slot.content_hash,
+            .loader = loader_stage,
+            .processor = processor_stage,
+            .settings_hash = slot.settings_hash,
+            .dependencies = deps,
+        });
+        try memo.put(allocator, memo_key, key);
+        return key;
+    }
+
+    /// Returns the slot of a live handle, or `null` when the handle is out of range, stale, or dead.
+    fn liveSlot(self: *const AssetService, handle: AssetHandle) ?*const AssetSlot {
+        if (handle.index >= self.assets.items.len) return null;
+        const slot = &self.assets.items[handle.index];
+        if (!slot.alive or slot.generation != handle.generation) return null;
+        return slot;
     }
 
     /// Deserializes a `"ZAST"` cooked asset buffer, validates/loads all listed dependencies
@@ -3144,6 +3232,12 @@ pub const AssetService = struct {
         const slot = &self.assets.items[handle.index];
         if (!slot.alive or slot.generation != handle.generation) return null;
         return slot.version;
+    }
+
+    /// Returns the kind of the live asset `handle`, borrowed from the slot, or `null` for a stale handle.
+    pub fn kindOf(self: *const AssetService, handle: AssetHandle) ?[]const u8 {
+        const slot = self.liveSlot(handle) orelse return null;
+        return slot.kind;
     }
 
     fn getSlotMut(self: *AssetService, handle: AssetHandle) ?*AssetSlot {
