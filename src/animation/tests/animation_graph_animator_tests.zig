@@ -63,6 +63,7 @@ fn evalScalarSink(_: *const animation.node_registry.NodeContext) animation.node_
 }
 
 const OffsetSkeletonId = "test.offset_skeleton";
+const TimePoseId = "test.time_pose";
 const offset_skeleton_inputs = [_]animation.node_registry.PinDesc{
     .{ .name = "in", .pin_type = .skeleton_pose },
 };
@@ -72,6 +73,15 @@ const offset_skeleton_desc: animation.NodeDescriptor = .{
     .output = .{ .name = "out", .pin_type = .skeleton_pose },
     .evaluate = evalOffsetSkeleton,
 };
+const time_pose_desc: animation.NodeDescriptor = .{
+    .id = TimePoseId,
+    .output = .{ .name = "out", .pin_type = .pose },
+    .evaluate = evalTimePose,
+};
+
+fn evalTimePose(ctx: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+    return animation.graph.PinValue{ .pose = .{ .translation = .{ @floatCast(ctx.time_s), 0, 0 } } };
+}
 
 fn evalOffsetSkeleton(ctx: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
     const source = ctx.inputs[0] orelse return error.MissingInput;
@@ -649,6 +659,13 @@ fn skeletonRegistry() !animation.NodeRegistry {
     return registry;
 }
 
+fn rootMotionRegistry() !animation.NodeRegistry {
+    var registry = try builtinRegistry();
+    errdefer registry.deinit();
+    _ = try registry.register(time_pose_desc);
+    return registry;
+}
+
 /// Builds `result = skeleton_output(skeleton_offset(animator_skeleton()))`.
 fn buildSkeletonOverAnimator(b: *animation.GraphBuilder) !void {
     try b.addNode("src", builtins.ANIMATOR_SKELETON_ID, &.{});
@@ -819,6 +836,48 @@ test "Animator graph state adapter follows deterministic controller conditions a
     try h.tick();
     try testing.expectApproxEqAbs(@as(f32, 8), h.service().getAnimatorPose(h.rig).?.getPose(0).translation[0], 0.0001);
     try testing.expectEqual(@as(f64, 3 * dt), h.service().graphTime(handle).?);
+}
+
+test "graph root motion composes once with controller motion and clears visual root displacement" {
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    h.animator().root_bone_target = spineId();
+
+    var registry = try rootMotionRegistry();
+    defer registry.deinit();
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try b.addNode("clock", TimePoseId, &.{});
+    try b.addNode("base", builtins.ANIMATOR_SKELETON_ID, &.{});
+    try b.addNode("root", builtins.SKELETON_SET_BONE_ID, &.{.{ .name = "target", .value = .{ .target = spineId() } }});
+    try b.addNode("result", builtins.SKELETON_OUTPUT_ID, &.{});
+    try b.connect("base", "out", "root", "base");
+    try b.connect("clock", "out", "root", "pose");
+    try b.connect("root", "out", "result", "in");
+    try b.setOutput("result");
+    var graph_asset = b.finish();
+    defer graph_asset.deinit();
+    var instance = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner,
+        try animation.compileGraph(testing.allocator, &registry, &graph_asset, null),
+    );
+    const handle = try h.service().registerGraphInstance(&instance);
+    h.animator().graph_handle = handle;
+
+    try h.tick();
+    try testing.expectApproxEqAbs(@as(f32, 0), h.animator().root_motion.translation[0], 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 0), h.service().getAnimatorPose(h.rig).?.getPose(0).translation[0], 0.0001);
+
+    try h.tick();
+    // Controller motion is +0.5 over the first two frames; graph time moves its root +0.25 on the second frame.
+    try testing.expectApproxEqAbs(@as(f32, 0.75), h.animator().root_motion.translation[0], 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 0), h.service().getAnimatorPose(h.rig).?.getPose(0).translation[0], 0.0001);
+    try testing.expectEqual(@as(f64, 2 * dt), h.service().graphTime(handle).?);
 }
 
 test "skeleton size mismatch returns PoseSizeMismatch and leaves the pose buffer and graph time unchanged" {

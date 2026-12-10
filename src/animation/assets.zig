@@ -190,6 +190,8 @@ pub const Animator = struct {
     params: parameters.ParameterSet = .{},
     layers: [MAX_LAYERS]layers.AnimationLayer = @splat(.{}),
     layer_count: usize = 0,
+    /// Per-update controller delta plus the optional graph's delta. The selected root bone is reset visually to rest;
+    /// consumers should apply this displacement once to the owning transform to avoid double motion.
     root_motion: root_motion.RootMotionDelta = .{},
     /// Optional `TargetId` of the root bone for root-motion extraction and visual root zeroing.
     root_bone_target: clip.TargetId = 0,

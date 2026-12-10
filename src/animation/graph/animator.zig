@@ -21,6 +21,9 @@
 //! Schedule: manual evaluate functions run after Animator advance and before consumers read the output. Registered
 //! graph handles are evaluated once by `animatorAdvanceSystem`; use either the automatic handle or a manual helper
 //! for a given Animator in a frame.
+//! If an automatic graph Animator has `root_bone_target` set, its graph root delta is accumulated once into
+//! `Animator.root_motion` alongside the controller delta, and the sampled root displacement is cleared from the
+//! final pose before `animatorApplySystem` writes transforms. Manual graph helpers do not extract root motion.
 //!
 //! Thread safety: not thread-safe. Every function here reads or writes the animation service and the
 //! world, so call them from the thread that runs the Animator systems.
