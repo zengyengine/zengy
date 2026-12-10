@@ -140,18 +140,27 @@ pub fn RelationshipSet(comptime Relation: type) type {
         incoming: Index = .{},
         attached_world: ?*world_mod.World = null,
         despawn_observer_id: ?world_mod.World.DespawnObserverId = null,
+        /// Detach marks indexed by source entity index: the source of an edge whose target was despawned, until
+        /// `takeDetached` returns it. An unmarked slot holds `EntityHandle.invalid`. A slot is reserved before the first
+        /// edge of its source is connected, so the despawn observer only writes into existing storage.
+        detached: std.ArrayListUnmanaged(EntityHandle) = .empty,
+        /// Number of valid marks in `detached`.
+        detached_count: usize = 0,
+        /// Scan position of `takeDetached`; it returns to 0 whenever a scan ends.
+        detached_cursor: usize = 0,
 
         /// Initializes an empty relationship set.
         pub fn init(allocator: std.mem.Allocator) Self {
             return .{ .allocator = allocator };
         }
 
-        /// Releases edges and both indexes. The allocator must outlive the set.
+        /// Releases edges, both indexes and the detach marks. The allocator must outlive the set.
         pub fn deinit(self: *Self) void {
             self.detach();
             self.edges.deinit(self.allocator);
             self.outgoing.deinit(self.allocator);
             self.incoming.deinit(self.allocator);
+            self.detached.deinit(self.allocator);
         }
 
         /// Attaches this set to one World so entity despawns automatically remove its edges.
@@ -203,6 +212,7 @@ pub fn RelationshipSet(comptime Relation: type) type {
 
             // Reserve every fallible allocation before changing the logical graph.
             try self.edges.ensureUnusedCapacity(self.allocator, 1);
+            try self.reserveMark(source.index);
             var outgoing_bucket = try self.outgoing.prepare(self.allocator, source, 1);
             defer outgoing_bucket.deinit(self.allocator);
             var incoming_bucket = try self.incoming.prepare(self.allocator, target, 1);
@@ -248,6 +258,7 @@ pub fn RelationshipSet(comptime Relation: type) type {
             try self.edges.ensureUnusedCapacity(self.allocator, extra);
             try self.outgoing.reserveBucket(self.allocator, source, extra);
             try self.incoming.reserveBucket(self.allocator, target, extra);
+            try self.reserveMark(source.index);
         }
 
         /// Re-adds an edge that a journaled `disconnect` removed. The cycle check is the caller's business: an edge
@@ -258,7 +269,9 @@ pub fn RelationshipSet(comptime Relation: type) type {
         }
 
         /// Removes every incoming and outgoing edge for an entity and frees its buckets. Never allocates.
+        /// The source of each removed incoming edge is marked as detached, so `takeDetached` returns it once.
         pub fn removeEntity(self: *Self, entity: EntityHandle) usize {
+            self.clearMark(entity);
             var removed: usize = 0;
             while (self.outgoing.entries.get(entity.toU64())) |indices| {
                 if (indices.items.len == 0) break;
@@ -267,12 +280,63 @@ pub fn RelationshipSet(comptime Relation: type) type {
             }
             while (self.incoming.entries.get(entity.toU64())) |indices| {
                 if (indices.items.len == 0) break;
+                const source = self.edges.items[indices.items[0]].source;
                 self.removeAt(indices.items[0], true);
+                self.markDetached(source);
                 removed += 1;
             }
             self.outgoing.dropIfEmpty(self.allocator, entity);
             self.incoming.dropIfEmpty(self.allocator, entity);
             return removed;
+        }
+
+        /// Returns the next source that lost an edge because its target was despawned, and clears its mark, or null
+        /// when none is left. Sources are taken in index order. A call that returns null ends a scan and restarts the next
+        /// one from the first slot, so a consumer must drain to null: a scan stopped early delays the rest to the next
+        /// drain. Never allocates. A source is marked again only by a later despawn of its target.
+        pub fn takeDetached(self: *Self) ?EntityHandle {
+            if (self.detached_count == 0) {
+                self.detached_cursor = 0;
+                return null;
+            }
+            while (self.detached_cursor < self.detached.items.len) {
+                const slot = &self.detached.items[self.detached_cursor];
+                self.detached_cursor += 1;
+                if (!slot.isValid()) continue;
+                const source = slot.*;
+                slot.* = EntityHandle.invalid;
+                self.detached_count -= 1;
+                return source;
+            }
+            self.detached_cursor = 0;
+            return null;
+        }
+
+        /// Makes room for the detach mark of `index`. Mark slots follow the source index, so a later mark only writes.
+        fn reserveMark(self: *Self, index: u32) !void {
+            const needed: usize = @as(usize, index) + 1;
+            if (self.detached.items.len >= needed) return;
+            try self.detached.ensureTotalCapacity(self.allocator, needed);
+            self.detached.appendNTimesAssumeCapacity(EntityHandle.invalid, needed - self.detached.items.len);
+        }
+
+        /// Marks `source` as detached. The slot exists because `connect` or `reserveRestore` reserved it, so this never
+        /// allocates. A mark already present is replaced, which keeps the count exact for a reused slot.
+        fn markDetached(self: *Self, source: EntityHandle) void {
+            std.debug.assert(source.index < self.detached.items.len);
+            const slot = &self.detached.items[source.index];
+            const was_marked = slot.isValid();
+            slot.* = source;
+            if (!was_marked) self.detached_count += 1;
+        }
+
+        /// Drops the detach mark of `entity`, if any. A despawned source must not be taken later.
+        fn clearMark(self: *Self, entity: EntityHandle) void {
+            if (entity.index >= self.detached.items.len) return;
+            const slot = &self.detached.items[entity.index];
+            if (!slot.isValid()) return;
+            slot.* = EntityHandle.invalid;
+            self.detached_count -= 1;
         }
 
         /// Iterates targets of edges that start at `source`. The gate is not applied: hidden targets are returned.
@@ -751,6 +815,14 @@ pub const Registry = struct {
     /// `reserveRestore` covered it. Errors: `RelationshipNotRegistered`, `InvalidEntity`.
     pub fn restoreEdge(self: *Registry, comptime T: type, source: EntityHandle, target: EntityHandle) !bool {
         return (try self.setOf(T)).restoreEdge(source, target);
+    }
+
+    /// Returns the next source of relationship `T` that lost its target to a despawn and has not been taken yet, or null
+    /// when none is left or `T` is not registered. Drain it to null in one pass (see `RelationshipSet.takeDetached`).
+    /// Never allocates. The despawn observer only records the marks, so a consumer takes them outside the observer.
+    pub fn takeDetached(self: *Registry, comptime T: type) ?EntityHandle {
+        const set = self.setOf(T) catch return null;
+        return set.takeDetached();
     }
 
     /// Whether the edge `source -> target` exists for relationship `T`.

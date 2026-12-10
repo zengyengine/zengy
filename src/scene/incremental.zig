@@ -8,8 +8,9 @@
 //!
 //! Descendants and parents are read from the `graph.ChildOf` relation. A hierarchy edit made through `scene.graph`
 //! (`reparent`, `despawnNode`) marks the moved entity's local transform changed, so its subtree is recomputed. A raw
-//! despawn of a parent removes the child's link without a change mark: the child keeps its last global transform
-//! until its local transform changes.
+//! despawn of a parent removes the child's link inside the registry's despawn observer, which may not mutate
+//! components. The `scene.mark_detached_children` system takes those children in the next `post_update`, before both
+//! propagators, and marks their local transforms changed. Each detached child is then recomputed once as a root.
 //! A global is rewritten only when its value actually changes.
 
 const std = @import("std");
@@ -213,7 +214,19 @@ fn Propagator(comptime Local: type, comptime Global: type, comptime compose: any
 pub const propagateLocal2DSystem = Propagator(LocalTransform2D, GlobalTransform2D, composeGlobal2D, "bootstrapped_2d").run;
 pub const propagateLocal3DSystem = Propagator(LocalTransform3D, GlobalTransform3D, composeGlobal3D, "bootstrapped_3d").run;
 
-/// Registers the components, enables change tracking, and installs both systems.
+/// Marks the local transforms of the children that a raw despawn of their parent detached since the previous run.
+/// The change mark is what makes both propagators recompute such a child as a root: they select entities by `changed`.
+/// Only the system's own change tick is stamped, so no component value changes. As with `graph.reparent`, a `.changed`
+/// filter on `LocalTransform2D/3D` sees the child in that update. Marks are cleared as they are taken, so each detach is
+/// consumed by exactly one run. Costs one comparison when nothing was detached.
+fn markDetachedChildren(ctx: *engine.SystemContext) !void {
+    while (ctx.world.relations.takeDetached(graph.ChildOf)) |child| {
+        ctx.markChanged(child, LocalTransform2D);
+        ctx.markChanged(child, LocalTransform3D);
+    }
+}
+
+/// Registers the components, enables change tracking, and installs the detach marker and both propagation systems.
 pub fn install(app: *engine.App) !void {
     _ = try app.registerComponent(LocalTransform2D);
     _ = try app.registerComponent(GlobalTransform2D);
@@ -223,11 +236,19 @@ pub fn install(app: *engine.App) !void {
     try app.world.enableChangeTracking(LocalTransform3D);
     try app.resources.insert(PropagationState, .{});
     try app.addSystem(.{
+        .name = "scene.mark_detached_children",
+        .stage = .post_update,
+        .thread_affinity = .main,
+        .writes = engine.access.components(.{ LocalTransform2D, LocalTransform3D }),
+        .run = markDetachedChildren,
+    });
+    try app.addSystem(.{
         .name = "scene.propagate_local_2d",
         .stage = .post_update,
         .thread_affinity = .main,
         .reads = &.{engine.access.components(.{LocalTransform2D})[0]},
         .writes = &.{ engine.access.components(.{GlobalTransform2D})[0], engine.access.resources(.{PropagationState})[0] },
+        .after = &.{"scene.mark_detached_children"},
         .run = propagateLocal2DSystem,
     });
     try app.addSystem(.{
@@ -236,6 +257,7 @@ pub fn install(app: *engine.App) !void {
         .thread_affinity = .main,
         .reads = &.{engine.access.components(.{LocalTransform3D})[0]},
         .writes = &.{ engine.access.components(.{GlobalTransform3D})[0], engine.access.resources(.{PropagationState})[0] },
+        .after = &.{"scene.mark_detached_children"},
         .run = propagateLocal3DSystem,
     });
 }

@@ -805,3 +805,113 @@ test "scene despawn of a middle node leaves no dangling child link, as relation 
     try testing.expect(from_leaf.next() == null);
     try testing.expectEqual(@as(usize, 1), try app.world.relations.count(ChildOf));
 }
+
+var detach_changed_locals: u32 = 0;
+var detach_changed_globals: u32 = 0;
+fn observeDetachChanges(ctx: *engine.SystemContext) !void {
+    detach_changed_locals = 0;
+    detach_changed_globals = 0;
+    {
+        var q = try ctx.query(.{ .read = .{inc.LocalTransform2D}, .changed = .{inc.LocalTransform2D} });
+        defer q.deinit();
+        while (q.next()) |_| detach_changed_locals += 1;
+    }
+    {
+        var q = try ctx.query(.{ .read = .{inc.GlobalTransform2D}, .changed = .{inc.GlobalTransform2D} });
+        defer q.deinit();
+        while (q.next()) |_| detach_changed_globals += 1;
+    }
+}
+
+test "incremental raw World.despawn of a parent recomputes the detached child as a root on the next propagation" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    const w = &app.world;
+
+    const parent = try spawnLocal(w, 100, 0);
+    const child = try spawnLocal(w, 10, 5);
+    const kept_root = try spawnLocal(w, 7, 0);
+    const kept = try spawnLocal(w, 3, 0);
+    try scene.graph.reparent(w, child, parent, .{});
+    try scene.graph.reparent(w, kept, kept_root, .{});
+    try app.tick(1.0 / 60.0);
+    try testing.expectApproxEqAbs(@as(f32, 110), w.getConst(child, inc.GlobalTransform2D).?.tx, 0.001);
+
+    // The detach runs inside the registry observer and touches no component, so the global is stale until the next propagation.
+    try testing.expect(try w.despawn(parent));
+    try testing.expect(scene.graph.parentOf(w, child) == null);
+    try app.tick(1.0 / 60.0);
+
+    const g = w.getConst(child, inc.GlobalTransform2D).?;
+    try testing.expectApproxEqAbs(@as(f32, 10), g.tx, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 5), g.ty, 0.001);
+    // A child that was never detached keeps its global transform.
+    try testing.expectApproxEqAbs(@as(f32, 10), w.getConst(kept, inc.GlobalTransform2D).?.tx, 0.001);
+}
+
+test "incremental raw World.despawn recomputes a detached 3D child as a root on the next propagation" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    const w = &app.world;
+
+    const parent = try w.spawn();
+    try w.set(parent, inc.LocalTransform3D, .{ .translation = .{ 100, 0, 0 } });
+    const child = try w.spawn();
+    try w.set(child, inc.LocalTransform3D, .{ .translation = .{ 10, 2, 3 } });
+    try scene.graph.reparent(w, child, parent, .{});
+    try app.tick(1.0 / 60.0);
+    try testing.expectApproxEqAbs(@as(f32, 110), w.getConst(child, inc.GlobalTransform3D).?.m[12], 0.001);
+
+    try testing.expect(try w.despawn(parent));
+    try app.tick(1.0 / 60.0);
+
+    const g = w.getConst(child, inc.GlobalTransform3D).?;
+    try testing.expectApproxEqAbs(@as(f32, 10), g.m[12], 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 2), g.m[13], 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 3), g.m[14], 0.001);
+}
+
+test "a detached child is marked once, recomputed once, and not again on later propagations" {
+    detach_changed_locals = 0;
+    detach_changed_globals = 0;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.world.enableChangeTracking(inc.GlobalTransform2D);
+    try app.addSystem(.{ .name = "test.observe_detach", .stage = .post_update, .run = observeDetachChanges, .after = &.{"scene.propagate_local_2d"} });
+    const w = &app.world;
+
+    const parent = try spawnLocal(w, 100, 0);
+    const child = try spawnLocal(w, 10, 0);
+    try scene.graph.reparent(w, child, parent, .{});
+    try app.tick(1.0 / 60.0);
+
+    try testing.expect(try w.despawn(parent));
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 1), detach_changed_locals); // one mark for the one detached child
+    try testing.expectEqual(@as(u32, 1), detach_changed_globals); // one recompute, which changed the global
+    try testing.expectApproxEqAbs(@as(f32, 10), w.getConst(child, inc.GlobalTransform2D).?.tx, 0.001);
+
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 0), detach_changed_locals); // no second mark
+    try testing.expectEqual(@as(u32, 0), detach_changed_globals); // no second recompute
+}
+
+test "scene despawnNode orphan keeps the preserved global and leaves no detach mark" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    const w = &app.world;
+
+    const parent = try spawnLocal(w, 100, 0);
+    const child = try spawnLocal(w, 10, 0);
+    try scene.graph.reparent(w, child, parent, .{});
+    try app.tick(1.0 / 60.0);
+
+    try scene.graph.despawnNode(w, parent, .orphan);
+    try testing.expect(w.relations.takeDetached(scene.graph.ChildOf) == null);
+    try app.tick(1.0 / 60.0);
+    try testing.expectApproxEqAbs(@as(f32, 110), w.getConst(child, inc.GlobalTransform2D).?.tx, 0.001);
+}
