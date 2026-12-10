@@ -1538,6 +1538,140 @@ test "GltfRuntimeBridge texture hot reload swaps GPU payload in place and preser
     try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(texture_asset).?);
 }
 
+test "external glTF image replacement revalidates materials and parent reload removes texture assets" {
+    const MockGpu = struct {
+        next_handle: u64 = 800,
+        uploaded_markers: std.ArrayList(u8) = .empty,
+        destroyed: std.ArrayList(u64) = .empty,
+
+        fn uploadTexture(
+            ctx: *anyopaque,
+            _: *const render_3d.gltf.GltfTexture,
+            image: ?*const render_3d.gltf.GltfImage,
+            _: render_3d.ColorSpace,
+        ) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const data = (image orelse return error.MissingImage).data orelse return error.MissingImage;
+            if (data.len == 0) return error.MissingImage;
+            try self.uploaded_markers.append(testing.allocator, data[0]);
+            const result = self.next_handle;
+            self.next_handle += 1;
+            return result;
+        }
+
+        fn destroyTexture(ctx: *anyopaque, handle: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed.append(testing.allocator, handle) catch unreachable;
+        }
+
+        fn hooks(self: *@This()) render_3d.GpuResourceHooks {
+            return .{
+                .context = self,
+                .upload_mesh = struct {
+                    fn upload(_: *anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
+                        return 1;
+                    }
+                }.upload,
+                .destroy_mesh = struct {
+                    fn destroy(_: *anyopaque, _: u64) void {}
+                }.destroy,
+                .upload_texture = uploadTexture,
+                .destroy_texture = destroyTexture,
+            };
+        }
+    };
+
+    const ImageImporter = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, source: []const u8) !assets.AssetArtifact {
+            return .{
+                .kind = try allocator.dupe(u8, "image/png"),
+                .bytes = try allocator.dupe(u8, source),
+            };
+        }
+    };
+
+    const scene_v1 =
+        \\{"asset":{"version":"2.0"},"images":[{"uri":"albedo.png"}],"textures":[{"source":0}],"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0.2}}]}
+    ;
+    const scene_v2 =
+        \\{"asset":{"version":"2.0"},"images":[{"uri":"albedo.png"}],"textures":[{"source":0}],"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0.8}}]}
+    ;
+    const scene_without_assets =
+        \\{"asset":{"version":"2.0"}}
+    ;
+
+    var source = assets.MemoryAssetSource.init(testing.allocator);
+    defer source.deinit();
+    try source.put("models/albedo.png", &.{0x11, 0x22});
+    try source.put("models/external.gltf", scene_v1);
+
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    try service.registerSource(source.descriptor("mem", "memory", 100, 0));
+    try service.registerImporter(.{ .id = "image", .extension = ".png", .import_fn = ImageImporter.importFn });
+    try render_3d.registerGltfLoaders(&service, render_3d.MODULE_OWNER_ID);
+
+    var materials = try pbr.MaterialRegistry.init(testing.allocator);
+    defer materials.deinit();
+    var gpu = MockGpu{};
+    defer gpu.uploaded_markers.deinit(testing.allocator);
+    defer gpu.destroyed.deinit(testing.allocator);
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+    try bridge.setGpuHooks(gpu.hooks());
+
+    const scene_handle = try service.load(render_3d.gltf.GltfScene, "memory://models/external.gltf");
+    const image_handle = try service.loadUri("memory://models/albedo.png");
+    const texture_asset = service.getSubAsset(scene_handle.raw, "Texture0").?;
+    const material_asset = service.getSubAsset(scene_handle.raw, "Material0").?;
+    try testing.expectEqual(@as(usize, 1), service.dependenciesOf(scene_handle.raw).len);
+    try bridge.uploadScene(&service, &materials, scene_handle.raw);
+    _ = try bridge.pollEvents(&service, &materials);
+
+    const texture_id = bridge.getTextureId(texture_asset).?;
+    const first_gpu_texture = bridge.getGpuTextureHandle(texture_id).?;
+    const material_handle = bridge.getMaterialHandle(material_asset).?;
+    const material_before = materials.getConst(material_handle).?;
+    try testing.expectEqual(@as(f32, 0.2), material_before.metallic);
+    try testing.expectEqual(texture_id, material_before.base_color_tex);
+    try testing.expectEqualSlices(u8, &.{0x11}, gpu.uploaded_markers.items);
+
+    // Replacing the external dependency invalidates its glTF parent. Reloading that parent
+    // then refreshes the typed scene sub-assets and lets the bridge update both cached resources.
+    try source.put("models/albedo.png", &.{0x33, 0x44});
+    try service.reloadUri("memory://models/albedo.png");
+    try testing.expect(service.getVersion(scene_handle.raw).? > 1);
+    try source.put("models/external.gltf", scene_v2);
+    try service.reloadUri("memory://models/external.gltf");
+    _ = try bridge.pollEvents(&service, &materials);
+
+    try testing.expectEqual(image_handle, service.dependenciesOf(scene_handle.raw)[0]);
+    try testing.expectEqual(texture_asset, service.getSubAsset(scene_handle.raw, "Texture0").?);
+    try testing.expectEqual(material_asset, service.getSubAsset(scene_handle.raw, "Material0").?);
+    try testing.expectEqual(texture_id, bridge.getTextureId(texture_asset).?);
+    try testing.expectEqual(material_handle, bridge.getMaterialHandle(material_asset).?);
+    try testing.expectEqual(@as(f32, 0.8), materials.getConst(material_handle).?.metallic);
+    try testing.expectEqual(texture_id, materials.getConst(material_handle).?.base_color_tex);
+    const second_gpu_texture = bridge.getGpuTextureHandle(texture_id).?;
+    try testing.expect(second_gpu_texture != first_gpu_texture);
+    try testing.expectEqualSlices(u8, &.{ 0x11, 0x33 }, gpu.uploaded_markers.items);
+    try testing.expectEqualSlices(u64, &.{first_gpu_texture}, gpu.destroyed.items);
+
+    // Removing the glTF references on the next parent reload removes their sub-assets and
+    // releases the material and GPU texture mappings owned by the bridge.
+    try source.put("models/external.gltf", scene_without_assets);
+    try service.reloadUri("memory://models/external.gltf");
+    _ = try bridge.pollEvents(&service, &materials);
+    try testing.expectEqual(@as(usize, 0), service.dependenciesOf(scene_handle.raw).len);
+    try testing.expect(service.getSubAsset(scene_handle.raw, "Texture0") == null);
+    try testing.expect(service.getSubAsset(scene_handle.raw, "Material0") == null);
+    try testing.expect(bridge.getTextureId(texture_asset) == null);
+    try testing.expect(bridge.getMaterialHandle(material_asset) == null);
+    try testing.expect(materials.getConst(material_handle) == null);
+    try testing.expect(bridge.getGpuTextureHandle(texture_id) == null);
+    try testing.expectEqualSlices(u64, &.{ first_gpu_texture, second_gpu_texture }, gpu.destroyed.items);
+}
+
 test "AssetService.cookAsset + loadCookedBytes round-trips typed gltf.MeshData and GltfMeshAsset preserves skinning" {
     const glb_bytes = try buildTestCharacterGlb(testing.allocator);
     defer testing.allocator.free(glb_bytes);
