@@ -100,6 +100,42 @@ pub const Relation = struct {
     required: bool = false,
 };
 
+/// One parsed include call retained beside the flattened runtime definition.
+pub const SourceInclude = struct {
+    reference: []const u8,
+    alias: []const u8,
+    parent: ?NodeId = null,
+    arguments: []const SourceArgument = &.{},
+};
+
+/// One named argument supplied to a parsed include.
+pub const SourceArgument = struct {
+    name: []const u8,
+    value: ReflectValue,
+};
+
+/// One parsed field assignment in a ZSN v2 patch statement.
+pub const SourcePatchSet = struct {
+    path: []const u8,
+    value: ReflectValue,
+};
+
+/// One parsed ZSN v2 patch statement, preserving its authored target and operation order.
+pub const SourcePatch = struct {
+    target: []const u8,
+    component: TypeRef,
+    sets: []const SourcePatchSet = &.{},
+};
+
+/// Source-level ZSN metadata retained for tools that need to preserve v2 includes and patches.
+/// `Definition.nodes` and `Definition.relations` remain the flattened runtime view.
+pub const SourceDocument = struct {
+    version: u32,
+    text: []const u8,
+    includes: []const SourceInclude = &.{},
+    patches: []const SourcePatch = &.{},
+};
+
 /// Untyped asset or template URI. Only the URI syntax is checked here (`AssetRef.validate`); the
 /// asset type is decided when the reference is resolved.
 pub const AssetReference = assets.reference.AssetRef(AnyAsset);
@@ -193,6 +229,9 @@ pub const Definition = struct {
     asset_dependencies: []const AssetReference = &.{},
     /// Templates instanced by nodes of the scene. Every `Node.template` URI must appear here.
     template_refs: []const AssetReference = &.{},
+    /// Parsed source provenance, when this definition came from ZSN. It does not affect validation,
+    /// fingerprints, or lowering; it exists for source-preserving tools and writers.
+    source_document: ?SourceDocument = null,
 
     /// Releases the arena and therefore every node, value and string of the definition.
     pub fn deinit(self: *Definition) void {

@@ -63,7 +63,17 @@ pub const WriteError = definition.Error || error{
     InvalidValue,
     /// An include URI, alias, parent, or argument cannot be represented by the ZSN grammar.
     InvalidInclude,
+    /// The definition was not parsed from ZSN and has no source-level document to preserve.
+    MissingSourceDocument,
 };
+
+/// Returns the authored ZSN document retained by `zsn.parse`, including version 2 include and patch syntax.
+/// This preserves source provenance exactly; use `writeAlloc` for canonical serialization of a flattened Definition.
+/// The caller owns the returned bytes and frees them with `allocator`. Errors: `MissingSourceDocument`, `OutOfMemory`.
+pub fn writeParsed(allocator: std.mem.Allocator, def: *const Definition) WriteError![]u8 {
+    const source = def.source_document orelse return error.MissingSourceDocument;
+    return allocator.dupe(u8, source.text);
+}
 
 /// Options of the writer.
 pub const Options = struct {

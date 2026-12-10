@@ -291,6 +291,11 @@ const Scene = struct {
     nodes: std.ArrayList(DraftNode) = .empty,
     index: std.StringHashMapUnmanaged(u32) = .empty,
     relations: std.ArrayList(DraftRelation) = .empty,
+    /// Source-level operations authored by this document. Expanded child documents keep their own lists;
+    /// they are not merged into the caller's source provenance.
+    source_includes: std.ArrayList(definition.SourceInclude) = .empty,
+    source_patches: std.ArrayList(definition.SourcePatch) = .empty,
+    version: u32 = version_1,
     /// Every `@asset` URI of the scene, once each, in order of first appearance.
     uris: std.ArrayList([]const u8) = .empty,
     uri_seen: std.StringHashMapUnmanaged(void) = .empty,
@@ -511,9 +516,59 @@ const Session = struct {
         validate.checkDefinition(self.scratch, built.structure(), self.catalog, &detail) catch |err| {
             return self.reportRoot(err, subjectOffset(root, detail.subject), "scene failed catalog checks", "");
         };
+        built.source_document = try copySourceDocument(built.arena.allocator(), self.root_source, root);
         return built;
     }
 };
+
+fn copySourceDocument(allocator: std.mem.Allocator, source: []const u8, scene: *const Scene) ParseError!definition.SourceDocument {
+    const includes = try allocator.alloc(definition.SourceInclude, scene.source_includes.items.len);
+    for (scene.source_includes.items, includes) |include, *copy| {
+        const arguments = try allocator.alloc(definition.SourceArgument, include.arguments.len);
+        for (include.arguments, arguments) |argument, *argument_copy| {
+            argument_copy.* = .{
+                .name = try allocator.dupe(u8, argument.name),
+                .value = try cloneSourceValue(allocator, &argument.value),
+            };
+        }
+        copy.* = .{
+            .reference = try allocator.dupe(u8, include.reference),
+            .alias = try allocator.dupe(u8, include.alias),
+            .parent = if (include.parent) |parent| try allocator.dupe(u8, parent) else null,
+            .arguments = arguments,
+        };
+    }
+
+    const patches = try allocator.alloc(definition.SourcePatch, scene.source_patches.items.len);
+    for (scene.source_patches.items, patches) |patch, *copy| {
+        const sets = try allocator.alloc(definition.SourcePatchSet, patch.sets.len);
+        for (patch.sets, sets) |set, *set_copy| {
+            set_copy.* = .{ .path = try allocator.dupe(u8, set.path), .value = try cloneSourceValue(allocator, &set.value) };
+        }
+        copy.* = .{
+            .target = try allocator.dupe(u8, patch.target),
+            .component = .{
+                .namespace = try allocator.dupe(u8, patch.component.namespace),
+                .name = try allocator.dupe(u8, patch.component.name),
+                .version = patch.component.version,
+            },
+            .sets = sets,
+        };
+    }
+    return .{
+        .version = scene.version,
+        .text = try allocator.dupe(u8, source),
+        .includes = includes,
+        .patches = patches,
+    };
+}
+
+fn cloneSourceValue(allocator: std.mem.Allocator, value: *const ReflectValue) ParseError!ReflectValue {
+    return value.clone(allocator) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidComponentValue,
+    };
+}
 
 /// Adds every string inside `value` to `out`. The keys borrow from `value`, which the scene keeps alive.
 fn collectStrings(allocator: std.mem.Allocator, value: *const ReflectValue, out: *std.StringHashMapUnmanaged(void)) ParseError!void {
@@ -602,6 +657,7 @@ const Parser = struct {
         }
         self.scene = try self.scratch().create(Scene);
         self.scene.* = .{ .name = name_token.text, .offset = scene_offset };
+        self.scene.version = version;
 
         if (self.token.tag == .left_paren) {
             try self.requireVersion2();
@@ -1128,6 +1184,16 @@ const Parser = struct {
         });
         _ = session.stack.pop();
         try self.merge(included, alias_token.text, statement, host);
+        const source_arguments = try self.scratch().alloc(definition.SourceArgument, arguments.items.len);
+        for (arguments.items, source_arguments) |argument, *source_argument| {
+            source_argument.* = .{ .name = argument.name, .value = argument.value };
+        }
+        try self.scene.source_includes.append(self.scratch(), .{
+            .reference = reference,
+            .alias = alias_token.text,
+            .parent = if (host) |entity| self.scene.nodes.items[entity.node].id else null,
+            .arguments = source_arguments,
+        });
     }
 
     /// Adds the nodes, relations and dependencies of an expanded scene under the alias `alias`. At the top level
@@ -1200,12 +1266,14 @@ const Parser = struct {
 
         _ = try self.expect(.left_brace, "expected '{' after the patch type");
         var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var source_sets: std.ArrayList(definition.SourcePatchSet) = .empty;
         while (self.token.tag != .right_brace) {
             const key = try self.parsePatchKey();
             if (seen.contains(key.text)) return self.fail(error.DuplicateField, key.offset, "field is set more than once", key.written);
             try seen.put(self.scratch(), key.text, {});
             _ = try self.expect(.colon, "expected ':' after the field path");
             const value = try self.parseValue(1);
+            try source_sets.append(self.scratch(), .{ .path = key.text, .value = value });
             try self.patchField(node_index, component_index, key, value);
             if (self.token.tag == .comma) {
                 try self.advance();
@@ -1214,6 +1282,11 @@ const Parser = struct {
             }
         }
         try self.advance();
+        try self.scene.source_patches.append(self.scratch(), .{
+            .target = try self.scratch().dupe(u8, self.source[path_start.offset..path_end]),
+            .component = type_ref,
+            .sets = try source_sets.toOwnedSlice(self.scratch()),
+        });
     }
 
     /// Reads a patch field path: a NAME, then any number of `.NAME` and `[INTEGER]` steps. The result is the

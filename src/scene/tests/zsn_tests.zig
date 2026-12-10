@@ -1526,6 +1526,47 @@ test "a patch changes only its named fields of an included node" {
     try expectRoundTrip(&patched);
 }
 
+test "parsed ZSN provenance preserves include calls and imported-node patches without duplicating nodes" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    var parsed = try parseComposed(elite_patched_source, &documents);
+    defer parsed.deinit();
+
+    const source_doc = parsed.source_document.?;
+    try testing.expectEqual(zsn.version_2, source_doc.version);
+    try testing.expectEqualStrings(elite_patched_source, source_doc.text);
+    try testing.expectEqual(@as(usize, 1), source_doc.includes.len);
+    try testing.expectEqualStrings(enemy_reference, source_doc.includes[0].reference);
+    try testing.expectEqualStrings("base", source_doc.includes[0].alias);
+    try testing.expect(source_doc.includes[0].parent == null);
+    try testing.expectEqual(@as(usize, 1), source_doc.includes[0].arguments.len);
+    try testing.expectEqualStrings("health", source_doc.includes[0].arguments[0].name);
+    try testing.expectEqual(@as(u64, 500), source_doc.includes[0].arguments[0].value.unsigned);
+    try testing.expectEqual(@as(usize, 1), source_doc.patches.len);
+    try testing.expectEqualStrings("base/weapon", source_doc.patches[0].target);
+    try testing.expectEqualStrings("test", source_doc.patches[0].component.namespace);
+    try testing.expectEqualStrings("Weapon", source_doc.patches[0].component.name);
+    try testing.expectEqualStrings("damage", source_doc.patches[0].sets[0].path);
+    try testing.expectEqual(@as(u64, 40), source_doc.patches[0].sets[0].value.unsigned);
+
+    const preserved = try zsn_writer.writeParsed(testing.allocator, &parsed);
+    defer testing.allocator.free(preserved);
+    try testing.expectEqualStrings(elite_patched_source, preserved);
+
+    var round_tripped = try parseComposed(preserved, &documents);
+    defer round_tripped.deinit();
+    try expectSameFingerprint(&parsed, &round_tripped);
+    try testing.expectEqual(parsed.nodes.len, round_tripped.nodes.len);
+    try testing.expectEqual(@as(usize, 2), round_tripped.nodes.len);
+    try expectRoundTrip(&parsed);
+
+    const flat = try buildPairScene(testing.allocator, false);
+    defer {
+        var mutable = flat;
+        mutable.deinit();
+    }
+    try testing.expectError(error.MissingSourceDocument, zsn_writer.writeParsed(testing.allocator, &flat));
+}
+
 test "patch errors name the node, component or field with a span" {
     var documents: TestDocuments = .{ .entries = &document_entries };
     const head =
