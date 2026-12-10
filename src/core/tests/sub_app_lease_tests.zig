@@ -278,3 +278,90 @@ test "A04 lease: an app torn down with a live lease frees the child copy and the
     try app.tickSubApp(child, 1.0 / 60.0);
     try testing.expectEqual(@as(u32, 4), app.resources.get(Counter).?.value);
 }
+
+/// The child's copy and the parent's value, as the child's shutdown stage reads them during `App.deinit`.
+var shutdown_saw_child: ?u32 = null;
+var shutdown_saw_parent: ?u32 = null;
+
+fn shutdownReadsLeaseSystem(ctx: *engine.SystemContext) !void {
+    shutdown_saw_child = if (ctx.resources.getConst(Counter)) |copy| copy.value else null;
+    shutdown_saw_parent = if (test_app.?.resources.getConst(Counter)) |source| source.value else null;
+}
+
+test "A04 lease: app teardown destroys a leased child before the parent resource is freed" {
+    shutdown_saw_child = null;
+    shutdown_saw_parent = null;
+    var app = engine.App.init(testing.allocator, .{});
+    try app.resources.insert(Counter, .{ .value = 3 });
+    try app.initialize();
+    test_app = &app;
+
+    const child = try app.createSubApp(.{ .name = "lease.teardown" });
+    try app.setSubAppExtractor(child, noopExtract);
+    try app.subApp(child).?.addSystem(.{ .name = "lease.teardown.shutdown", .stage = .shutdown, .run = shutdownReadsLeaseSystem });
+    _ = try app.leaseResourceToSubApp(child, Counter, .read_only_snapshot);
+    try app.extractSubApp(child);
+    // One completed tick starts the child, so that its `.shutdown` stage runs when it is destroyed.
+    try app.tickSubApp(child, 1.0 / 60.0);
+
+    // `deinit` destroys the child before it frees the parent's resources, so both copies are still readable there.
+    app.deinit();
+    test_app = null;
+    try testing.expectEqual(@as(?u32, 3), shutdown_saw_child);
+    try testing.expectEqual(@as(?u32, 3), shutdown_saw_parent);
+}
+
+test "A04 lease: a leased resource cannot be removed from the parent until every lease on it ends" {
+    const Other = struct { value: u32 };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(Counter, .{ .value = 1 });
+    try app.resources.insert(Other, .{ .value = 2 });
+    try app.initialize();
+
+    // Two children may each hold a copy of the same type, but one child cannot hold the type twice.
+    const first = try app.createSubApp(.{ .name = "lease.remove.first" });
+    const second = try app.createSubApp(.{ .name = "lease.remove.second" });
+    const first_lease = try app.leaseResourceToSubApp(first, Counter, .read_only_snapshot);
+    const second_lease = try app.leaseResourceToSubApp(second, Counter, .handoff);
+    try testing.expectError(error.SubAppLeaseAlreadyHeld, app.leaseResourceToSubApp(first, Counter, .handoff));
+
+    // Refused while either child holds it, and the refusal changes nothing.
+    try testing.expectError(error.ResourceLeasedToSubApp, app.removeResource(Counter));
+    try testing.expectEqual(@as(u32, 1), app.resources.getConst(Counter).?.value);
+    try app.releaseSubAppLease(first_lease);
+    try testing.expectError(error.ResourceLeasedToSubApp, app.removeResource(Counter));
+
+    // Removing the second child ends its lease, which is the last one on the type.
+    try app.removeSubApp(second);
+    try testing.expectError(error.StaleSubAppLeaseId, app.releaseSubAppLease(second_lease));
+    try testing.expect(try app.removeResource(Counter));
+    try testing.expect(!app.resources.contains(Counter));
+    try testing.expect(!(try app.removeResource(Counter)));
+
+    // A type that no child leases is removed at once.
+    try testing.expect(try app.removeResource(Other));
+    try app.tryShutdown();
+    try testing.expect(app.state == .stopped);
+}
+
+test "A04 lease: a leased resource removed through the raw registry fails the holding child's next extract and tick" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(Counter, .{ .value = 1 });
+    try app.initialize();
+
+    const child = try app.createSubApp(.{ .name = "lease.raw_remove" });
+    try app.setSubAppExtractor(child, noopExtract);
+    const lease = try app.leaseResourceToSubApp(child, Counter, .read_only_snapshot);
+    try app.extractSubApp(child);
+
+    // The raw registry does not check leases, so the removal goes through. The backstop reports it on the next run.
+    try testing.expect(app.resources.remove(Counter));
+    try testing.expectError(error.LeasedResourceMissing, app.extractSubApp(child));
+    try testing.expectError(error.LeasedResourceMissing, app.tickSubApp(child, 1.0 / 60.0));
+
+    try app.releaseSubAppLease(lease);
+    try app.tryShutdown();
+    try testing.expect(app.subApp(child) == null);
+}

@@ -880,6 +880,7 @@ pub const App = struct {
     /// `SubApp.extract`.
     pub fn extractSubApp(self: *App, id: sub_app_mod.SubAppId) !void {
         const child = self.sub_apps.find(id) orelse return error.StaleSubAppId;
+        if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
         try self.sub_apps.checkLeases(id, &self.resources);
         try child.extract(.{ .world = &self.world });
         try self.sub_apps.refreshLeases(id, &self.resources);
@@ -888,9 +889,11 @@ pub const App = struct {
     /// Advances a `manual` child by one frame of `frame_dt` seconds. Host-driven: parent frames never tick it.
     /// A child whose plugin unload was deferred while it ran is destroyed when this call returns. When the tick
     /// completes without error, the copies of the child's `handoff` leases are published to the parent.
-    /// Errors: `StaleSubAppId`, `SubAppRunModeMismatch` for a `fixed_with_parent` child, `LeasedResourceMissing`, and those of `SubApp.tick`.
+    /// Errors: `StaleSubAppId`, `SubAppBusy` while any child is inside a tick or an extract (a nested run is refused),
+    /// `SubAppRunModeMismatch` for a `fixed_with_parent` child, `LeasedResourceMissing`, and those of `SubApp.tick`.
     pub fn tickSubApp(self: *App, id: sub_app_mod.SubAppId, frame_dt: f64) !void {
         const child = self.sub_apps.find(id) orelse return error.StaleSubAppId;
+        if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
         defer self.sub_apps.flushDeferredRemovals(self.scheduler.in_fixed_loop);
         try self.sub_apps.checkLeases(id, &self.resources);
         try child.tick(frame_dt);
@@ -908,7 +911,8 @@ pub const App = struct {
     /// `read_only_snapshot` copies are refreshed by `extractSubApp` and their writes are never published. `handoff`
     /// copies are refreshed the same way and published back after each successful child tick (`tickSubApp`, or the
     /// child's fixed step). The parent must not write `T` between an extract and the next tick of a `handoff` child.
-    /// Shutdown is refused while the lease lives (`tryShutdown`); `releaseSubAppLease` or `removeSubApp` ends it.
+    /// Shutdown is refused while the lease lives (`tryShutdown`), and so is removing `T` from this app (`removeResource`);
+    /// `releaseSubAppLease` or `removeSubApp` ends it.
     /// `T` must be a plain value without `deinit`. Errors: `InvalidAppState` (the app is not initialized or running),
     /// `StaleSubAppId`, `SubAppBusy`, `SubAppLeaseAlreadyHeld`, `LeaseResourceConflict`, `LeasedResourceMissing`,
     /// `TooManySubAppLeases`, `OutOfMemory`.
@@ -922,6 +926,16 @@ pub const App = struct {
     /// (the child is running or extracting).
     pub fn releaseSubAppLease(self: *App, lease: sub_app_mod.SubAppLeaseId) !void {
         try self.sub_apps.releaseLease(lease);
+    }
+
+    /// Removes resource `T` from this app and returns whether it was present. Refused with `error.ResourceLeasedToSubApp`
+    /// while any child holds a lease on `T`, since the child's copy would outlive its source: the removal goes through
+    /// once every such lease ends (`releaseSubAppLease`, or `removeSubApp` of the child). This is the checked path. A raw
+    /// `resources.remove` is not checked, and the holding child's next extract or tick then fails with
+    /// `error.LeasedResourceMissing`.
+    pub fn removeResource(self: *App, comptime T: type) !bool {
+        if (self.sub_apps.leasesType(T)) return error.ResourceLeasedToSubApp;
+        return self.resources.remove(T);
     }
 
     /// Copies `bytes` into read-only storage owned by this app, for children to attach. The blob lives until
@@ -1244,8 +1258,10 @@ pub const App = struct {
     }
 
     /// Advances the application by one frame of duration `frame_dt` seconds. A child whose plugin unload was deferred
-    /// during the frame is destroyed when the frame ends.
+    /// during the frame is destroyed when the frame ends. Refused with `error.SubAppBusy` while a child is inside a tick
+    /// or an extract: a frame never nests inside another child's run (see the header of `sub_app.zig`).
     pub fn tick(self: *App, frame_dt: f64) !void {
+        if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
         if (self.state == .created or self.state == .configured) {
             try self.initialize();
         }
@@ -1277,8 +1293,10 @@ pub const App = struct {
 
     /// Runs `.pre_update` state barriers, then advances exactly one `.fixed_update` tick. Each `.fixed_with_parent`
     /// child ticks once after that block, since this call is one parent fixed step. A child whose plugin unload was
-    /// deferred during the call is destroyed when the call ends.
+    /// deferred during the call is destroyed when the call ends. Refused with `error.SubAppBusy` while a child is inside
+    /// a tick or an extract (see `tick`).
     pub fn tickFixed(self: *App) !void {
+        if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
         if (self.state == .created or self.state == .configured) {
             try self.initialize();
         }

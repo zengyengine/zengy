@@ -1035,3 +1035,57 @@ test "a failing manual tick restores the child world the same way" {
     try testing.expectEqual(@as(u32, 101), child.world.getConst(child_tally_entity, Tally).?.value);
     try testing.expectEqual(@as(usize, 2), liveCount(&child.world));
 }
+
+// ---- A04 nested runs: a running child asks the app for another run, and every such call is refused ----------------
+
+var nested_sibling: engine.SubAppId = .{ .index = 0, .generation = 0 };
+var nested_tick_result: anyerror!void = {};
+var nested_extract_result: anyerror!void = {};
+var nested_frame_result: anyerror!void = {};
+var nested_fixed_result: anyerror!void = {};
+
+// Runs inside the outer child's tick. Each call is one kind of nested run, and each result is recorded for the test.
+fn nestedRunSystem(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    nested_tick_result = test_app.?.tickSubApp(nested_sibling, 1.0 / 60.0);
+    nested_extract_result = test_app.?.extractSubApp(nested_sibling);
+    nested_frame_result = test_app.?.tick(1.0 / 60.0);
+    nested_fixed_result = test_app.?.tickFixed();
+}
+
+fn noopSiblingExtract(parent: engine.SubAppParentView, staging: *engine.commands.CommandBuffer) !void {
+    _ = parent;
+    _ = staging;
+}
+
+test "A04 a nested run is refused: a running child cannot start a sibling tick or extract, or a parent frame or fixed step" {
+    child_runs = 0;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.initialize();
+    test_app = &app;
+    defer test_app = null;
+
+    const outer = try app.createSubApp(.{ .name = "nested.outer" });
+    const sibling = try app.createSubApp(.{ .name = "nested.sibling" });
+    try app.setSubAppExtractor(sibling, noopSiblingExtract);
+    try app.subApp(sibling).?.addSystem(.{ .name = "nested.sibling.count", .stage = .update, .run = countingSystem });
+    try app.subApp(outer).?.addSystem(.{ .name = "nested.outer.run", .stage = .update, .run = nestedRunSystem });
+    nested_sibling = sibling;
+
+    try app.tickSubApp(outer, 1.0 / 60.0);
+    try testing.expectError(error.SubAppBusy, nested_tick_result);
+    try testing.expectError(error.SubAppBusy, nested_extract_result);
+    try testing.expectError(error.SubAppBusy, nested_frame_result);
+    try testing.expectError(error.SubAppBusy, nested_fixed_result);
+    // The refused calls changed nothing: the sibling's system never ran, and the app did not leave `initialized`.
+    try testing.expectEqual(@as(u32, 0), child_runs);
+    try testing.expect(app.state == .initialized);
+
+    // Once the outer tick has returned, the host may run the sibling and the frame again.
+    try app.tickSubApp(sibling, 1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 1), child_runs);
+    try app.extractSubApp(sibling);
+    try app.tick(1.0 / 60.0);
+    try testing.expect(app.state == .running);
+}

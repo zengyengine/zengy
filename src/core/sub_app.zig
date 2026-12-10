@@ -10,6 +10,22 @@
 //!   - resource leases: the parent leases one of its resources to a child (`App.leaseResourceToSubApp`). The child
 //!     gets its own copy, refreshed by every extract, and a `handoff` lease also publishes the copy back after each
 //!     successful child tick. A live lease blocks shutdown (`App.tryShutdown`), and removing the child ends its leases.
+//!     A leased resource type stays in the parent: `App.removeResource` returns `error.ResourceLeasedToSubApp` while any
+//!     child holds a lease on it. The check is on that path only. A raw `App.resources.remove` is not checked, and the
+//!     holding child's next extract or tick then fails with `error.LeasedResourceMissing`.
+//!
+//! Plugin unload (the choice): a plugin's children are destroyed by its stop or rollback, and the entry points that unload
+//! plugins refuse before any stop runs. `App.tryShutdown` and `App.initialize` return `error.SubAppBusy` while a child is
+//! running or extracting, or while a `fixed_with_parent` child is live during the parent's fixed loop. They return
+//! `error.SubAppLeaseHeld` while a child holds a lease. The stop path cannot return an error, so there an idle child is
+//! destroyed at once. A child that is running is marked `pending_unload` instead: it takes no more ticks and is destroyed
+//! when its tick or the parent's frame ends (`Registry.flushDeferredRemovals`). A child's leases end with the child, so no
+//! consumer of a plugin outlives the plugin.
+//!
+//! Nested runs (the choice): a run never starts while another child is running. `App.tick`, `App.tickFixed`,
+//! `App.tickSubApp` and `App.extractSubApp` return `error.SubAppBusy` while any child is inside a tick or an extract, so a
+//! child's system cannot run a sibling child or a parent frame. Only the parent creates children (see the header above),
+//! so a child never owns another child.
 const std = @import("std");
 const world_mod = @import("world.zig");
 const scheduler_mod = @import("scheduler.zig");
@@ -566,6 +582,17 @@ pub const Registry = struct {
     /// leaves a child with a copy of a resource that is going away.
     pub fn hasLeases(self: *const Registry) bool {
         return self.live_leases != 0;
+    }
+
+    /// True while any child holds a lease on resource type `T`, whichever policy it has. `App.removeResource` refuses to
+    /// remove such a type, so the parent never loses the value a child copies.
+    pub fn leasesType(self: *const Registry, comptime T: type) bool {
+        const type_key = resources_mod.typeId(T);
+        for (self.leases.items) |slot| {
+            const lease = slot.lease orelse continue;
+            if (lease.type_key == type_key and std.mem.eql(u8, lease.type_name, @typeName(T))) return true;
+        }
+        return false;
     }
 
     /// Leases the parent's resource `T` to child `child_id` under `policy`, and returns the lease id. `parent` is the
