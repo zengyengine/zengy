@@ -2,6 +2,8 @@ const std = @import("std");
 const engine = @import("engine");
 const testing = std.testing;
 const params = engine.system_params;
+const OwnedByAccess = struct {};
+const LikesAccess = struct {};
 
 // Counters are file-level so each system can record what it saw. Every test resets the ones it uses.
 var manual_runs: u32 = 0;
@@ -19,6 +21,11 @@ var parallel_a: u32 = 0;
 var parallel_b: u32 = 0;
 var app_handle: ?*engine.App = null;
 var inner_id: engine.ScheduleId = engine.ScheduleId.invalid;
+
+const ReplayA = struct { value: u64 = 0xA11CE };
+const ReplayB = struct { value: u64 = 0xB0B };
+const ReplayCombined = struct { value: u64 = 0xC0FFEE };
+var replay_entity: engine.EntityHandle = undefined;
 
 fn manualSystem(ctx: *engine.SystemContext) !void {
     manual_runs += 1;
@@ -103,6 +110,74 @@ fn parallelA(ctx: *engine.SystemContext) !void {
 fn parallelB(ctx: *engine.SystemContext) !void {
     _ = ctx;
     parallel_b += 1;
+}
+
+fn replaySystemA(ctx: *engine.SystemContext) !void {
+    const state = ctx.world.get(replay_entity, ReplayA) orelse return error.ReplayStateMissing;
+    const dt: u64 = @intFromFloat(ctx.deltaSeconds() * 1_000_000);
+    state.value = state.value *% 6_364_136_223_846_793_005 +% dt +% 1;
+}
+
+fn replaySystemB(ctx: *engine.SystemContext) !void {
+    const state = ctx.world.get(replay_entity, ReplayB) orelse return error.ReplayStateMissing;
+    const dt: u64 = @intFromFloat(ctx.deltaSeconds() * 1_000_000);
+    state.value = state.value *% 2_862_933_555_777_941_757 +% (dt ^ 0x9E37);
+}
+
+fn replaySystemCombine(ctx: *engine.SystemContext) !void {
+    const a = ctx.world.get(replay_entity, ReplayA) orelse return error.ReplayStateMissing;
+    const b = ctx.world.get(replay_entity, ReplayB) orelse return error.ReplayStateMissing;
+    const combined = ctx.world.get(replay_entity, ReplayCombined) orelse return error.ReplayStateMissing;
+    combined.value = combined.value *% 0x100_0000_01B3 ^ (a.value +% std.math.rotl(u64, b.value, 17));
+}
+
+const ReplayResult = struct { a: u64, b: u64, combined: u64 };
+
+fn runReplay(parallel: bool) !ReplayResult {
+    var app = engine.App.init(testing.allocator, .{
+        .enable_parallel = parallel,
+        .parallel_threads = if (parallel) 2 else null,
+    });
+    defer app.deinit();
+
+    replay_entity = try app.world.spawn();
+    try app.world.set(replay_entity, ReplayA, .{});
+    try app.world.set(replay_entity, ReplayB, .{});
+    try app.world.set(replay_entity, ReplayCombined, .{});
+
+    const schedule = try app.registerSchedule(.{ .name = "replay.deterministic", .execution = .manual });
+    try app.addSystemToSchedule(schedule, .{
+        .name = "replay.a",
+        .run = replaySystemA,
+        .writes = &.{"ReplayA"},
+        .thread_affinity = .worker,
+    });
+    try app.addSystemToSchedule(schedule, .{
+        .name = "replay.b",
+        .run = replaySystemB,
+        .writes = &.{"ReplayB"},
+        .thread_affinity = .worker,
+    });
+    try app.addSystemToSchedule(schedule, .{
+        .name = "replay.combine",
+        .run = replaySystemCombine,
+        .reads = &.{ "ReplayA", "ReplayB" },
+        .writes = &.{"ReplayCombined"},
+        .after = &.{ "replay.a", "replay.b" },
+    });
+    try app.initialize();
+
+    for (0..32) |frame| {
+        const dt = @as(f64, @floatFromInt(frame + 1)) / 120.0;
+        try app.runSchedule(schedule, .{ .delta_seconds = dt });
+    }
+    if (parallel) try testing.expect(app.scheduler.stats.parallel_runs > 0);
+
+    return .{
+        .a = app.world.get(replay_entity, ReplayA).?.value,
+        .b = app.world.get(replay_entity, ReplayB).?.value,
+        .combined = app.world.get(replay_entity, ReplayCombined).?.value,
+    };
 }
 
 /// A package outside core: it owns a manual schedule and one system, with no edit to the core enum.
@@ -404,6 +479,62 @@ test "parallel and serial runs of a manual schedule give equal results" {
     try testing.expectEqual(@as(u32, 5), parallel_a);
     try testing.expectEqual(@as(u32, 5), parallel_b);
     try testing.expect(app.scheduler.stats.parallel_runs > 0);
+}
+
+test "deterministic schedule replay matches between fresh serial and parallel runs" {
+    const serial_first = try runReplay(false);
+    const serial_replay = try runReplay(false);
+    const parallel_first = try runReplay(true);
+    const parallel_replay = try runReplay(true);
+
+    try testing.expectEqual(serial_first, serial_replay);
+    try testing.expectEqual(parallel_first, parallel_replay);
+    try testing.expectEqual(serial_first, parallel_first);
+}
+
+test "relationship access keys separate relation types and conflict across reads and writes" {
+    var sched = engine.scheduler.Scheduler.init(testing.allocator);
+    defer sched.deinit();
+    const owned_access = engine.access.relationships(.{OwnedByAccess});
+    const likes_access = engine.access.relationships(.{LikesAccess});
+    try testing.expectEqualStrings(owned_access[0], engine.access.relationships(.{OwnedByAccess})[0]);
+    try testing.expect(!std.mem.eql(u8, owned_access[0], likes_access[0]));
+    try testing.expect(std.mem.startsWith(u8, owned_access[0], "relationship:"));
+
+    const noop = struct {
+        fn run(_: *engine.SystemContext) !void {}
+    }.run;
+    try sched.addSystem(.{
+        .name = "relation.write",
+        .run = noop,
+        .writes = owned_access,
+        .thread_affinity = .worker,
+    });
+    try sched.addSystem(.{
+        .name = "other_relation.write",
+        .run = noop,
+        .writes = likes_access,
+        .thread_affinity = .worker,
+    });
+    try sched.addSystem(.{
+        .name = "relation.read_a",
+        .run = noop,
+        .reads = owned_access,
+        .thread_affinity = .worker,
+    });
+    try sched.addSystem(.{
+        .name = "relation.read_b",
+        .run = noop,
+        .reads = owned_access,
+        .thread_affinity = .worker,
+    });
+
+    var plan = try sched.parallelBatches(.update);
+    defer plan.deinit();
+    try testing.expectEqual(@as(usize, 2), plan.batchCount());
+    try testing.expectEqualSlices(usize, &.{ 0, 1 }, plan.batch(0));
+    // The write runs before both readers in serial fallback order; the readers can share a parallel batch.
+    try testing.expectEqualSlices(usize, &.{ 2, 3 }, plan.batch(1));
 }
 
 fn trace_reset() void {
