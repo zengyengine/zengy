@@ -217,6 +217,59 @@ test "present optionals are transparent to paths: writes and reads address the i
     try std.testing.expectEqual(@as(u64, 1), amount.unsigned);
 }
 
+/// Struct whose first field name contains a dot, written with Zig's quoted identifier syntax.
+const Dotted = struct {
+    @"item.count": u32 = 1,
+    items: [2]Item = .{ .{}, .{} },
+};
+
+test "field names with separators are escaped in paths, patches and diffs" {
+    const allocator = std.testing.allocator;
+    const edits = [_]patch.Entry{
+        .{ .path = "item\\.count", .value = .{ .unsigned = 5 } },
+        .{ .path = "items[1].amount", .value = .{ .unsigned = 9 } },
+    };
+    const next = try patch.apply(Dotted, allocator, .{}, &edits);
+    try std.testing.expectEqual(@as(u32, 5), next.@"item.count");
+    try std.testing.expectEqual(@as(u32, 9), next.items[1].amount);
+
+    var before = try native.toValue(Dotted, allocator, .{});
+    defer before.deinit(allocator);
+    var after = try native.toValue(Dotted, allocator, next);
+    defer after.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 5), after.getPath("item\\.count").?.unsigned);
+    // Unescaped, the dot separates two segments, so the field is not found.
+    try std.testing.expect(after.getPath("item.count") == null);
+
+    // Each reported change is a path that resolves back to the changed value.
+    var changes = try ReflectValue.diff(allocator, &before, &after);
+    defer changes.deinit();
+    try std.testing.expectEqual(@as(usize, 2), changes.paths.len);
+    try std.testing.expectEqualStrings("item\\.count", changes.paths[0]);
+    try std.testing.expectEqualStrings("items.1.amount", changes.paths[1]);
+    for (changes.paths) |changed| try std.testing.expect(after.getPath(changed) != null);
+}
+
+test "paths beyond the byte or depth limits fail before they resolve" {
+    const allocator = std.testing.allocator;
+    // 33 one-letter segments: one more than the deepest accepted path.
+    var too_deep: [65]u8 = undefined;
+    for (0..33) |index| {
+        too_deep[2 * index] = 'v';
+        if (index < 32) too_deep[2 * index + 1] = '.';
+    }
+    const deep_edit = [_]patch.Entry{.{ .path = &too_deep, .value = .{ .unsigned = 1 } }};
+    try std.testing.expectError(error.PathTooDeep, patch.apply(Inventory, allocator, Inventory{}, &deep_edit));
+
+    var too_long: [513]u8 = @splat('x');
+    const long_edit = [_]patch.Entry{.{ .path = &too_long, .value = .{ .unsigned = 1 } }};
+    try std.testing.expectError(error.PathTooLong, patch.apply(Inventory, allocator, Inventory{}, &long_edit));
+
+    var tree = try native.toValue(Inventory, allocator, Inventory{});
+    defer tree.deinit(allocator);
+    try std.testing.expect(tree.getPath(&too_deep) == null);
+}
+
 test "patchComponent commits validated patches through the world" {
     var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
     defer app.deinit();
@@ -340,6 +393,37 @@ test "App registers reflected components in the world and the registry" {
     const entity = try app.world.spawn();
     try app.world.set(entity, Health, .{ .current = 40 });
     try std.testing.expectEqual(@as(f32, 40), app.world.get(entity, Health).?.current);
+}
+
+test "reflected components registered once are present in world snapshots and restore into a fresh world" {
+    const allocator = std.testing.allocator;
+
+    var source = engine.App.init(allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
+    defer source.deinit();
+    _ = try source.registerReflectedComponent(Health);
+    try source.initialize();
+    defer source.shutdown();
+    const entity = try source.world.spawn();
+    try source.world.set(entity, Health, .{ .current = 40 });
+
+    var snapshot: std.ArrayList(u8) = .empty;
+    defer snapshot.deinit(allocator);
+    try source.types.serializeWorld(allocator, &source.world, &snapshot);
+
+    var target = engine.App.init(allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
+    defer target.deinit();
+    _ = try target.registerReflectedComponent(Health);
+    try target.initialize();
+    defer target.shutdown();
+    try std.testing.expectEqual(@as(usize, 1), try target.types.deserializeWorld(allocator, &target.world, snapshot.items, .{}));
+
+    var restored: ?f32 = null;
+    for (target.world.generations.items, 0..) |gen, idx| {
+        const handle = engine.EntityHandle{ .index = @intCast(idx), .generation = gen };
+        if (!target.world.isAlive(handle)) continue;
+        if (target.world.get(handle, Health)) |health| restored = health.current;
+    }
+    try std.testing.expectEqual(@as(f32, 40), restored orelse return error.TestUnexpectedResult);
 }
 
 /// Plugin that registers `Health` through the reflected path, so its schema is owned by the plugin.
@@ -707,11 +791,11 @@ test "world snapshots omit transient and non-serialized fields but keep them in 
     defer reg.deinit();
     const schema = try native.registerFlatSchema(&reg, 0, Session);
 
-    // Snapshots write the pool registered under the schema's full name, as the core snapshot tests do.
+    // The schema names the pool that `World.registerComponent(Session)` creates, which snapshots read.
     var source = engine.World.init(allocator, .{ .index = 0, .generation = 1 });
     defer source.deinit();
     try source.setGuidNamespace(2);
-    _ = try source.registerDynamicComponent("game.Session", schema.byte_size);
+    _ = try source.registerComponent(Session);
     const entity = try source.spawn();
     const bytes = try allocator.alloc(u8, schema.byte_size);
     defer allocator.free(bytes);
@@ -732,7 +816,7 @@ test "world snapshots omit transient and non-serialized fields but keep them in 
     var target = engine.World.init(allocator, .{ .index = 2, .generation = 1 });
     defer target.deinit();
     try target.setGuidNamespace(1);
-    _ = try target.registerDynamicComponent("game.Session", schema.byte_size);
+    _ = try target.registerComponent(Session);
     try std.testing.expectEqual(@as(usize, 1), try reg.deserializeWorld(allocator, &target, snapshot.items, .{}));
 
     var restored_bytes: ?[]const u8 = null;
@@ -830,4 +914,195 @@ test "script descriptors filter nested fields at every depth" {
     try std.testing.expectError(error.PropertyNotFound, patch.resolve(script, "count"));
     try std.testing.expectError(error.PropertyNotFound, patch.resolve(script, "session.hidden"));
     try std.testing.expectEqual(@as(usize, 5), native.describe(Wrapper).fields[0].type_desc.fields.len);
+}
+
+/// Fields with presentation metadata. The `range` is display-only, so it must not reject values.
+const Tuned = struct {
+    pub const reflection = .{
+        .namespace = "game",
+        .name = "Tuned",
+        .version = 1,
+        .fields = .{
+            .speed = .{ .label = "Top speed", .units = "m/s", .range = .{ .min = 0, .max = 50 }, .min = 0 },
+            .limit = .{ .label = "Limit", .editable = false, .max = 10 },
+        },
+    };
+    speed: f32 = 10,
+    limit: u32 = 3,
+};
+
+test "field metadata describes presentation without changing validation" {
+    const allocator = std.testing.allocator;
+    const desc = native.describe(Tuned);
+    const speed = desc.fields[0].metadata;
+    try std.testing.expectEqualStrings("Top speed", speed.label.?);
+    try std.testing.expectEqualStrings("m/s", speed.units.?);
+    try std.testing.expectEqual(@as(f64, 0), speed.range.?.min.?);
+    try std.testing.expectEqual(@as(f64, 50), speed.range.?.max.?);
+    try std.testing.expect(speed.editable);
+
+    // `range` is a display hint: a value above it is still accepted, and `min` keeps rejecting below zero.
+    const above = [_]patch.Entry{.{ .path = "speed", .value = .{ .float = 120 } }};
+    const next = try patch.apply(Tuned, allocator, .{}, &above);
+    try std.testing.expectEqual(@as(f32, 120), next.speed);
+    const below = [_]patch.Entry{.{ .path = "speed", .value = .{ .float = -1 } }};
+    try std.testing.expectError(error.OutOfRange, patch.apply(Tuned, allocator, .{}, &below));
+
+    // `editable` is declared once: the metadata reports what patches enforce.
+    const limit = desc.fields[1].metadata;
+    try std.testing.expectEqualStrings("Limit", limit.label.?);
+    try std.testing.expect(limit.range == null and limit.units == null);
+    try std.testing.expect(!limit.editable);
+    const edit_limit = [_]patch.Entry{.{ .path = "limit", .value = .{ .unsigned = 2 } }};
+    try std.testing.expectError(error.NotEditable, patch.apply(Tuned, allocator, .{}, &edit_limit));
+}
+
+test "TypeKind names the descriptor kinds and TypeRef identifies one registered version" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(native.Kind == native.TypeKind);
+    try std.testing.expectEqual(native.TypeKind.structure, native.describe(Health).kind);
+
+    var registry = engine.TypeRegistry.init(allocator);
+    defer registry.deinit();
+    const schema = try native.registerFlatSchema(&registry, 0, Health);
+    const ref = engine.reflection.TypeRef.of(Health);
+    try std.testing.expectEqual(schema.schema_id, ref.resolve(&registry).?.schema_id);
+
+    // The same identity at another version is a different reference that does not resolve here.
+    const other_version = engine.reflection.TypeRef{ .id = ref.id, .version = 2 };
+    try std.testing.expect(other_version.resolve(&registry) == null);
+    try std.testing.expect(!ref.eql(other_version));
+    try std.testing.expect(ref.eql(.{ .id = ref.id, .version = 1 }));
+}
+
+/// Custom adapter for a type that stores an entity by index. It declares every optional table operation.
+const Link = struct {
+    target: u32 = 0,
+
+    pub const reflection_adapter = struct {
+        pub fn encode(allocator: std.mem.Allocator, value: Link) std.mem.Allocator.Error!ReflectValue {
+            _ = allocator;
+            return .{ .unsigned = value.target };
+        }
+        pub fn decode(value: *const ReflectValue) native.ConvertError!Link {
+            return switch (value.*) {
+                .unsigned => |v| .{ .target = std.math.cast(u32, v) orelse return error.OutOfRange },
+                else => error.TypeMismatch,
+            };
+        }
+        pub fn clone(value: *const Link, allocator: std.mem.Allocator) std.mem.Allocator.Error!Link {
+            _ = allocator;
+            return value.*;
+        }
+        pub fn destroy(value: *Link, allocator: std.mem.Allocator) void {
+            _ = allocator;
+            value.target = std.math.maxInt(u32);
+        }
+        pub fn remapEntities(value: *Link, mapper: native.EntityMapper) void {
+            const old = engine.EntityHandle{ .index = value.target, .generation = 1 };
+            if (mapper.map(old)) |new| value.target = new.index;
+        }
+    };
+};
+
+/// Plain structure that holds a custom adapter, so its table has a remap callback.
+const Holder = struct {
+    link: Link = .{},
+    amount: u32 = 0,
+};
+
+/// Managed adapter: its value refers to runtime state that a raw write cannot rebuild.
+const Lease = struct {
+    id: u32 = 0,
+
+    pub const reflection_adapter = struct {
+        pub const managed = true;
+        pub fn encode(allocator: std.mem.Allocator, value: Lease) std.mem.Allocator.Error!ReflectValue {
+            _ = allocator;
+            return .{ .unsigned = value.id };
+        }
+        pub fn decode(value: *const ReflectValue) native.ConvertError!Lease {
+            return switch (value.*) {
+                .unsigned => |v| .{ .id = std.math.cast(u32, v) orelse return error.OutOfRange },
+                else => error.TypeMismatch,
+            };
+        }
+    };
+};
+
+/// Counts the mapper calls and maps every handle to the same generation with a shifted index.
+const Remapper = struct {
+    calls: usize = 0,
+
+    fn map(context: *anyopaque, old: engine.EntityHandle) ?engine.EntityHandle {
+        const self: *Remapper = @ptrCast(@alignCast(context));
+        self.calls += 1;
+        return .{ .index = old.index + 10, .generation = old.generation };
+    }
+};
+
+test "type operations read, write, clone and destroy through the table" {
+    const allocator = std.testing.allocator;
+    const ops = native.operationsOf(Item);
+    var source = Item{ .id = 5, .amount = 2 };
+
+    var tree = try ops.read(allocator, &source);
+    defer tree.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 2), tree.getPath("amount").?.unsigned);
+
+    var target = Item{};
+    try ops.write(&target, &tree);
+    try std.testing.expect(std.meta.eql(source, target));
+
+    var bad = ReflectValue{ .boolean = true };
+    try std.testing.expectError(error.TypeMismatch, ops.write(&target, &bad));
+    try std.testing.expectEqual(@as(u32, 2), target.amount);
+
+    // Without an adapter clone the copy is bitwise, and destroy has nothing to release.
+    var copy: Item = undefined;
+    try ops.clone(allocator, &source, &copy);
+    try std.testing.expect(std.meta.eql(source, copy));
+    ops.destroy(allocator, &copy);
+
+    // A custom adapter provides clone and destroy, which replace the defaults.
+    const link_ops = native.operationsOf(Link);
+    var link = Link{ .target = 4 };
+    var link_copy: Link = undefined;
+    try link_ops.clone(allocator, &link, &link_copy);
+    try std.testing.expectEqual(@as(u32, 4), link_copy.target);
+    link_ops.destroy(allocator, &link_copy);
+    try std.testing.expectEqual(std.math.maxInt(u32), link_copy.target);
+
+    // A managed type refuses raw writes and copies that its adapter cannot perform.
+    const lease_ops = native.operationsOf(Lease);
+    var lease = Lease{ .id = 9 };
+    var lease_tree = try lease_ops.read(allocator, &lease);
+    defer lease_tree.deinit(allocator);
+    try std.testing.expectError(error.ManagedWriteRequired, lease_ops.write(&lease, &lease_tree));
+    var lease_copy: Lease = undefined;
+    try std.testing.expectError(error.ManagedWriteRequired, lease_ops.clone(allocator, &lease, &lease_copy));
+}
+
+test "type operations: a custom adapter remaps its entity handles while the default path never calls the mapper" {
+    var remapper: Remapper = .{};
+    const mapper = native.EntityMapper{ .context = &remapper, .map_fn = Remapper.map };
+
+    // Default path: a type without entity handles has no remap callback, and remapping it never reaches the mapper.
+    try std.testing.expect(native.operationsOf(Item).remap_entities == null);
+    var item = Item{};
+    native.remapEntities(Item, &item, mapper);
+    try std.testing.expectEqual(@as(usize, 0), remapper.calls);
+
+    // The custom adapter provides remapEntities. The table exposes it through a structure that holds it.
+    var holder = Holder{ .link = .{ .target = 3 }, .amount = 7 };
+    const remap = native.operationsOf(Holder).remap_entities orelse return error.TestUnexpectedResult;
+    remap(&holder, mapper);
+    try std.testing.expectEqual(@as(usize, 1), remapper.calls);
+    try std.testing.expectEqual(@as(u32, 13), holder.link.target);
+    try std.testing.expectEqual(@as(u32, 7), holder.amount);
+
+    // The type-level helper reaches the same adapter through the structure, so the mapper runs once more.
+    native.remapEntities(Holder, &holder, mapper);
+    try std.testing.expectEqual(@as(usize, 2), remapper.calls);
+    try std.testing.expectEqual(@as(u32, 23), holder.link.target);
 }

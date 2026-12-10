@@ -5,9 +5,10 @@
 //! to the native type, and declared bounds are validated. Only a fully valid result is returned,
 //! so a failing patch never leaves a partially modified value behind.
 //!
-//! Paths use `.` between struct fields and numeric indexes for arrays, for example
-//! `inventory.items.0.amount`. Optionals are transparent in paths. Patches do not run user code,
-//! perform I/O or mutate other state while they are validated.
+//! Paths use `.` between struct fields and array indexes written as `[n]` or `.n`, for example
+//! `inventory.items[0].amount`. A field name containing `.`, `[`, `]` or `\` is escaped with a backslash, and
+//! malformed, too long or too deep paths fail (see `reflection/path.zig`). Optionals are transparent in paths.
+//! Patches do not run user code, perform I/O or mutate other state while they are validated.
 //!
 //! Types with a managed adapter (for example asset leases, see `native.containsManaged`) are refused by
 //! `apply`, `patchComponent` and `resetToDefault` with `error.ManagedWriteRequired`: a raw write cannot
@@ -21,6 +22,7 @@
 
 const std = @import("std");
 const native = @import("native.zig");
+const path_mod = @import("path.zig");
 const world_mod = @import("../world.zig");
 const core_reflection = @import("../reflection.zig");
 
@@ -36,8 +38,9 @@ pub const Entry = struct {
 /// patches are untrusted and follow the exposure policies of their fields.
 pub const Origin = enum { local, remote, script };
 
-/// Errors reported when a path cannot be resolved against a type, or when a write is not allowed.
-pub const PathError = error{ EmptyPropertyPath, PropertyNotFound, InvalidArrayIndex, ReadOnlyField, NotEditable, TransientField };
+/// Errors reported when a path cannot be parsed or resolved against a type, or when a write is not allowed.
+/// The parse errors come from `reflection/path.zig`.
+pub const PathError = path_mod.ParseError || error{ PropertyNotFound, InvalidArrayIndex, ReadOnlyField, NotEditable, TransientField };
 /// Policies that apply to the leaf addressed by a path. A field on the way contributes its policy:
 /// `read_only`, `transient` and `editable = false` apply to everything below that field.
 pub const Access = struct {
@@ -51,13 +54,14 @@ pub const Access = struct {
     type_desc: *const native.TypeDescriptor,
 };
 
-/// Resolves `path` against `desc` and reports the policies of the fields on the way.
-pub fn resolve(desc: *const native.TypeDescriptor, path: []const u8) PathError!Access {
-    if (path.len == 0) return error.EmptyPropertyPath;
+/// Resolves the canonical path `text` (see `reflection/path.zig`) against `desc` and reports the policies
+/// of the fields on the way.
+pub fn resolve(desc: *const native.TypeDescriptor, text: []const u8) PathError!Access {
+    const parsed = try path_mod.parse(text);
     var current = desc;
     var access: Access = .{ .read_only = false, .type_desc = desc };
-    var parts = std.mem.splitScalar(u8, path, '.');
-    while (parts.next()) |part| {
+    for (0..parsed.len()) |index| {
+        const part = parsed.segment(index);
         while (current.kind == .optional) current = current.child.?;
         switch (current.kind) {
             .structure => {

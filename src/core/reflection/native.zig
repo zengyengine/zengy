@@ -9,6 +9,8 @@
 //! A type that needs a different representation declares `pub const reflection_adapter` with
 //! `encode(allocator, value)` and `decode(value)`. The adapter owns that type's conversion and
 //! invariants, and the type becomes a leaf: paths do not reach inside it and `validate` skips it.
+//! The adapter may also declare `clone`, `destroy` and `remapEntities`, which `operationsOf` returns as the
+//! `TypeOperations` callback table; a type without an adapter uses the structural defaults.
 //!
 //! Metadata is declared once next to the type and never duplicated:
 //! ```zig
@@ -27,6 +29,7 @@
 //! and unknown field names are compile errors. `transient` and `serialize = false` fields must declare
 //! a default, because persisted data restores them to it. `describeScript` returns the descriptor that
 //! remote and script consumers may see, and hides every field without `script_visible = true`.
+//! Presentation keys `label`, `units` and `range` only fill `FieldMetadata` for UI; they validate nothing.
 
 const std = @import("std");
 const core_reflection = @import("../reflection.zig");
@@ -38,7 +41,7 @@ const ReflectValue = core_reflection.ReflectValue;
 pub const max_depth: u32 = 32;
 
 /// Kinds of value types a `TypeDescriptor` can describe.
-pub const Kind = enum {
+pub const TypeKind = enum {
     boolean,
     signed,
     unsigned,
@@ -51,6 +54,9 @@ pub const Kind = enum {
     /// Explicit adapter: a leaf whose representation is provided by `reflection_adapter`.
     custom,
 };
+
+/// The previous name of `TypeKind`, kept so existing code keeps compiling. New code uses `TypeKind`.
+pub const Kind = TypeKind;
 
 /// Policy declared for one struct field in the owning type's `reflection.fields` table.
 pub const FieldPolicy = struct {
@@ -81,6 +87,30 @@ pub fn isPersisted(policy: FieldPolicy) bool {
     return policy.serialize and !policy.transient;
 }
 
+/// Presentation metadata of one field, for tools and UI. Nothing here is validated, converted or enforced:
+/// the values only describe how a field is shown. Invariants stay in `FieldPolicy`, so `range` never rejects
+/// a value; use `min` and `max` for that. Declared in the field's `reflection.fields` entry with the keys
+/// `label`, `units` and `range`, for example `.label = "Max health", .units = "hp", .range = .{ .min = 0, .max = 1000 }`.
+pub const FieldMetadata = struct {
+    /// Text that a UI shows instead of the field name.
+    label: ?[]const u8 = null,
+    /// Unit name shown next to the value, such as `m/s`. Values are never converted.
+    units: ?[]const u8 = null,
+    /// Display bounds for a slider or a bar. Not a validator.
+    range: ?Range = null,
+    /// Whether an editor should be offered. Taken from `FieldPolicy.editable`, which patches enforce, so the
+    /// UI and the patch rules read one declaration.
+    editable: bool = true,
+
+    /// Display bounds of a field. Either side may be omitted.
+    pub const Range = struct {
+        /// Lower display bound.
+        min: ?f64 = null,
+        /// Upper display bound.
+        max: ?f64 = null,
+    };
+};
+
 /// One struct field of a described type.
 pub const Field = struct {
     name: []const u8,
@@ -88,6 +118,8 @@ pub const Field = struct {
     /// True when the Zig field declares a default value.
     has_default: bool,
     policy: FieldPolicy,
+    /// Presentation metadata for tools and UI. Not enforced; see `FieldMetadata`.
+    metadata: FieldMetadata = .{},
 };
 
 /// One variant of a described tagged union.
@@ -99,7 +131,7 @@ pub const Variant = struct {
 
 /// Recursive description of a native value type, generated at compile time.
 pub const TypeDescriptor = struct {
-    kind: Kind,
+    kind: TypeKind,
     /// Zig type name, for diagnostics only. It is never a persistent identity.
     type_name: []const u8,
     size: usize,
@@ -296,6 +328,7 @@ fn fieldsOf(comptime T: type, comptime view: View) []const Field {
             .type_desc = describeView(FieldT, view),
             .has_default = attrs.default_value_ptr != null,
             .policy = policy,
+            .metadata = comptime metadataOf(T, name),
         };
         index += 1;
     }
@@ -381,11 +414,57 @@ fn policyOf(comptime T: type, comptime field_name: []const u8) FieldPolicy {
             policy.editable = value;
         } else if (comptime std.mem.eql(u8, key, "script_visible")) {
             policy.script_visible = value;
+        } else if (comptime isMetadataKey(key)) {
+            // Presentation keys are read by `metadataOf`; they never change behaviour.
         } else {
             @compileError("reflection: unknown field policy key '" ++ key ++ "' on " ++ @typeName(T) ++ "." ++ field_name);
         }
     }
     return policy;
+}
+
+/// True for the field-entry keys that describe presentation (`FieldMetadata`) rather than policy.
+fn isMetadataKey(comptime key: []const u8) bool {
+    return isOneOf(key, &.{ "label", "units", "range" });
+}
+
+/// Builds the presentation metadata of `T.field_name`. `editable` mirrors the policy declaration.
+fn metadataOf(comptime T: type, comptime field_name: []const u8) FieldMetadata {
+    var meta: FieldMetadata = .{ .editable = policyOf(T, field_name).editable };
+    if (!@hasDecl(T, "reflection")) return meta;
+    const declared = T.reflection;
+    if (!@hasField(@TypeOf(declared), "fields")) return meta;
+    if (!@hasField(@TypeOf(declared.fields), field_name)) return meta;
+    const entry = @field(declared.fields, field_name);
+    inline for (@typeInfo(@TypeOf(entry)).@"struct".field_names) |key| {
+        const value = @field(entry, key);
+        if (comptime std.mem.eql(u8, key, "label")) {
+            meta.label = @as([]const u8, value);
+        } else if (comptime std.mem.eql(u8, key, "units")) {
+            meta.units = @as([]const u8, value);
+        } else if (comptime std.mem.eql(u8, key, "range")) {
+            meta.range = rangeOf(T, field_name, value);
+        }
+    }
+    return meta;
+}
+
+/// Reads a `range = .{ .min = ..., .max = ... }` declaration, rejecting unknown sides and an inverted range.
+fn rangeOf(comptime T: type, comptime field_name: []const u8, comptime value: anytype) FieldMetadata.Range {
+    var range: FieldMetadata.Range = .{};
+    inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |side| {
+        if (comptime std.mem.eql(u8, side, "min")) {
+            range.min = @as(f64, @field(value, side));
+        } else if (comptime std.mem.eql(u8, side, "max")) {
+            range.max = @as(f64, @field(value, side));
+        } else {
+            @compileError("reflection: range of " ++ @typeName(T) ++ "." ++ field_name ++ " accepts only min and max");
+        }
+    }
+    if (range.min != null and range.max != null and range.min.? > range.max.?) {
+        @compileError("reflection: range of " ++ @typeName(T) ++ "." ++ field_name ++ " has min above max");
+    }
+    return range;
 }
 
 /// True when the `mode` tree of `T` includes the field `name`.
@@ -751,6 +830,8 @@ fn flatFields(comptime T: type) [@typeInfo(T).@"struct".field_names.len]core_ref
 /// identical declarations and conflicts with any other declaration under the same identity.
 /// Fields that are transient or declare `serialize = false` are registered as not persisted, so
 /// world snapshots and component encodings skip them and restore them to their default.
+/// The schema's pool id is `World.comptimeTypeId(T)`, the pool that `World.registerComponent(T)` uses,
+/// so snapshots and raw access reach the component registered through `App.registerReflectedComponent`.
 pub fn registerFlatSchema(
     registry: *core_reflection.TypeRegistry,
     owner_id: u64,
@@ -758,14 +839,176 @@ pub fn registerFlatSchema(
 ) !core_reflection.ComponentSchema {
     const identity = comptime identityOf(T);
     const fields = comptime flatFields(T);
-    return registry.registerSchemaWithOwner(
+    return registry.registerSchemaWithPool(
         owner_id,
         identity.namespace,
         identity.name,
         identity.version,
         .blittable,
         &fields,
+        world_mod.World.comptimeTypeId(T),
     );
+}
+
+/// Errors of `TypeOperations.write`: the conversion and bounds errors of `fromValue` and `validate`, or
+/// `ManagedWriteRequired` for a type with managed state, which a raw write cannot rebuild.
+pub const WriteError = ConvertError || ValidateError || error{ManagedWriteRequired};
+
+/// Errors of `TypeOperations.clone`: allocation failure, or `ManagedWriteRequired` for a managed type whose
+/// adapter does not provide `clone`.
+pub const CloneError = std.mem.Allocator.Error || error{ManagedWriteRequired};
+
+/// Maps entity handles for a remap. Entity cloning and similar operations provide the mapping; the remap
+/// callbacks of reflected types ask it for the new handle of every old handle they hold.
+pub const EntityMapper = struct {
+    /// Opaque state owned by the mapping's creator, passed to `map_fn`.
+    context: *anyopaque,
+    /// Returns the new handle of `old`, or null when `old` is not part of the mapping.
+    map_fn: *const fn (context: *anyopaque, old: world_mod.EntityHandle) ?world_mod.EntityHandle,
+
+    /// Returns the new handle of `old`, or null when `old` is not part of the mapping.
+    pub fn map(self: EntityMapper, old: world_mod.EntityHandle) ?world_mod.EntityHandle {
+        return self.map_fn(self.context, old);
+    }
+};
+
+/// Callback table of one reflected type: the runtime form of its conversion, copy and remap rules, for
+/// tools and for custom adapters. Every callback takes pointers to values of the type that `operationsOf`
+/// was built for, passed as `*anyopaque`. Types that need nothing special use the structural defaults;
+/// an adapter replaces `clone`, `destroy` and `remap_entities` by declaring `clone`, `destroy` and
+/// `remapEntities` (see `operationsOf`).
+pub const TypeOperations = struct {
+    /// Encodes the value at `value` as an owned `ReflectValue`. The caller releases it.
+    read: *const fn (allocator: std.mem.Allocator, value: *const anyopaque) ToValueError!ReflectValue,
+    /// Decodes `tree`, validates the result and stores it at `value`. `value` is unchanged on error.
+    write: *const fn (value: *anyopaque, tree: *const ReflectValue) WriteError!void,
+    /// Stores an independent copy of the value at `source` in `destination`. `destination` must hold no
+    /// owned resources, because the copy overwrites it without releasing them.
+    clone: *const fn (allocator: std.mem.Allocator, source: *const anyopaque, destination: *anyopaque) CloneError!void,
+    /// Releases the resources the value at `value` owns. A no-op for plain values.
+    destroy: *const fn (allocator: std.mem.Allocator, value: *anyopaque) void,
+    /// Rewrites the entity handles that the value at `value` holds, through `mapper`. Null for types that
+    /// hold none, so the default path never calls a remap.
+    remap_entities: ?*const fn (value: *anyopaque, mapper: EntityMapper) void,
+};
+
+/// True when `T` declares `reflection_adapter` with the optional operation `name`.
+fn adapterDeclares(comptime T: type, comptime name: []const u8) bool {
+    if (!hasAdapter(T)) return false;
+    return @hasDecl(T.reflection_adapter, name);
+}
+
+/// True when the values of `T` hold entity handles that a remap must rewrite: an adapter declaring
+/// `remapEntities`, or a structure, array, optional or tagged union with such a part.
+fn hasRemap(comptime T: type) bool {
+    if (adapterDeclares(T, "remapEntities")) return true;
+    if (hasAdapter(T)) return false;
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| inline for (info.field_types) |FieldT| {
+            if (hasRemap(FieldT)) return true;
+        },
+        .@"union" => |info| inline for (info.field_types) |FieldT| {
+            if (FieldT != void and hasRemap(FieldT)) return true;
+        },
+        .array => |arr| return hasRemap(arr.child),
+        .optional => |opt| return hasRemap(opt.child),
+        else => {},
+    }
+    return false;
+}
+
+/// Rewrites the handles of `value` through `mapper`, visiting only the parts that hold a remapping adapter.
+fn remapValue(comptime T: type, value: *T, mapper: EntityMapper) void {
+    if (comptime adapterDeclares(T, "remapEntities")) {
+        T.reflection_adapter.remapEntities(value, mapper);
+        return;
+    }
+    if (comptime hasAdapter(T)) return;
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| inline for (info.field_names, info.field_types) |name, FieldT| {
+            if (comptime hasRemap(FieldT)) remapValue(FieldT, &@field(value.*, name), mapper);
+        },
+        .optional => |opt| {
+            if (comptime hasRemap(opt.child)) {
+                if (value.*) |*child| remapValue(opt.child, child, mapper);
+            }
+        },
+        .array => |arr| {
+            if (comptime hasRemap(arr.child)) {
+                for (value) |*item| remapValue(arr.child, item, mapper);
+            }
+        },
+        .@"union" => |info| inline for (info.field_names, info.field_types) |name, FieldT| {
+            if (comptime FieldT != void and hasRemap(FieldT)) {
+                if (std.meta.activeTag(value.*) == @field(std.meta.Tag(T), name)) remapValue(FieldT, &@field(value.*, name), mapper);
+            }
+        },
+        else => {},
+    }
+}
+
+/// Rewrites the entity handles held by `value` through `mapper`. Values without a remapping part are left
+/// alone and never reach `mapper`.
+pub fn remapEntities(comptime T: type, value: *T, mapper: EntityMapper) void {
+    if (comptime !hasRemap(T)) return;
+    remapValue(T, value, mapper);
+}
+
+/// Returns the callback table of `T`. Types without a `reflection_adapter` get the structural rules:
+/// `read` and `write` use `toValue`, `fromValue` and `validate`, `clone` copies the value, `destroy` does
+/// nothing and `remap_entities` is null when no part of the type holds an entity handle.
+///
+/// An adapter may refine the table with declarations that take the adapter's own value type:
+/// `pub fn clone(value: *const T, allocator: std.mem.Allocator) std.mem.Allocator.Error!T` replaces the
+/// bitwise copy, which is only valid for values that own no memory, `pub fn destroy(value: *T, allocator:
+/// std.mem.Allocator) void` releases owned memory, and `pub fn remapEntities(value: *T, mapper: EntityMapper)
+/// void` rewrites the entity handles the adapter stores. Without `clone`, a managed adapter refuses the copy
+/// with `ManagedWriteRequired`. `write` always refuses managed types, as `patch.apply` does.
+pub fn operationsOf(comptime T: type) TypeOperations {
+    const Ops = struct {
+        fn read(allocator: std.mem.Allocator, value: *const anyopaque) ToValueError!ReflectValue {
+            const typed: *const T = @ptrCast(@alignCast(value));
+            return toValue(T, allocator, typed.*);
+        }
+
+        fn write(value: *anyopaque, tree: *const ReflectValue) WriteError!void {
+            if (comptime containsManaged(T)) return error.ManagedWriteRequired;
+            const typed: *T = @ptrCast(@alignCast(value));
+            const next = try fromValue(T, tree);
+            try validate(T, &next);
+            typed.* = next;
+        }
+
+        fn clone(allocator: std.mem.Allocator, source: *const anyopaque, destination: *anyopaque) CloneError!void {
+            const from: *const T = @ptrCast(@alignCast(source));
+            const to: *T = @ptrCast(@alignCast(destination));
+            if (comptime adapterDeclares(T, "clone")) {
+                to.* = try T.reflection_adapter.clone(from, allocator);
+            } else {
+                if (comptime containsManaged(T)) return error.ManagedWriteRequired;
+                to.* = from.*;
+            }
+        }
+
+        fn destroy(allocator: std.mem.Allocator, value: *anyopaque) void {
+            if (comptime adapterDeclares(T, "destroy")) {
+                const typed: *T = @ptrCast(@alignCast(value));
+                T.reflection_adapter.destroy(typed, allocator);
+            }
+        }
+
+        fn remap(value: *anyopaque, mapper: EntityMapper) void {
+            const typed: *T = @ptrCast(@alignCast(value));
+            remapValue(T, typed, mapper);
+        }
+    };
+    return .{
+        .read = &Ops.read,
+        .write = &Ops.write,
+        .clone = &Ops.clone,
+        .destroy = &Ops.destroy,
+        .remap_entities = if (comptime hasRemap(T)) &Ops.remap else null,
+    };
 }
 
 test "describe exposes nested struct, array and optional structure" {
