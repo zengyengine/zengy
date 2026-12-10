@@ -18,6 +18,7 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 - [`src/ui/binding.zig`](https://github.com/zengyengine/zengy/blob/main/src/ui/binding.zig)
 - [`src/ui/behavior.zig`](https://github.com/zengyengine/zengy/blob/main/src/ui/behavior.zig)
 - [`src/ui/template.zig`](https://github.com/zengyengine/zengy/blob/main/src/ui/template.zig)
+- [`src/ui/composition_bridge.zig`](https://github.com/zengyengine/zengy/blob/main/src/ui/composition_bridge.zig)
 - [`src/ui/theme.zig`](https://github.com/zengyengine/zengy/blob/main/src/ui/theme.zig)
 - [`src/ui/world_anchor.zig`](https://github.com/zengyengine/zengy/blob/main/src/ui/world_anchor.zig)
 - [`src/ui/widgets/ui_widgets.zig`](https://github.com/zengyengine/zengy/blob/main/src/ui/widgets/ui_widgets.zig)
@@ -25,6 +26,7 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 - [`src/ui/test_harness.zig`](https://github.com/zengyengine/zengy/blob/main/src/ui/test_harness.zig)
 - [`src/ui/tests/ui_core_tests.zig`](https://github.com/zengyengine/zengy/blob/main/src/ui/tests/ui_core_tests.zig)
 - [`src/ui/tests/ui_integration_tests.zig`](https://github.com/zengyengine/zengy/blob/main/src/ui/tests/ui_integration_tests.zig)
+- [`src/ui/tests/composition_bridge_tests.zig`](https://github.com/zengyengine/zengy/blob/main/src/ui/tests/composition_bridge_tests.zig)
 
 ## Optional integrations
 
@@ -34,4 +36,4 @@ Resolve their actual revisions from the consumer lockfile before reading these s
 
 ## Working procedure and verification
 
-Check coordinate spaces, layout, scaling, ownership, focus/capture, routing and state updates. Do not invent markup syntax or DOM/CSS support. Use the UI harness and validate real desktop rendering separately.
+Check coordinate spaces, layout, scaling, ownership, focus/capture, routing and state updates. `zengy.ui_composition.Bridge.remount` is an explicit replacement operation: it keeps the old mount if replacement fails, transfers the stable key, and restores focus or scroll only for matching scoped IDs that remain compatible. It does not watch source files or migrate arbitrary widget state such as text cursors. Do not invent markup syntax or DOM/CSS support. Use the UI harness and validate real desktop rendering separately.

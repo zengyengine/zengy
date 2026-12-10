@@ -15,6 +15,7 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 - [`src/renderer/camera/camera.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/camera/camera.zig)
 - [`src/renderer/render_2d/render_2d.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_2d/render_2d.zig)
 - [`src/renderer/render_3d/render_3d.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/render_3d.zig)
+- [`src/renderer/render_3d/gpu_culling.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/gpu_culling.zig)
 - [`src/renderer/render_3d/materials.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/materials.zig)
 - [`src/renderer/render_3d/gpu/pbr/renderer.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/gpu/pbr/renderer.zig)
 - [`src/renderer/prism/prism.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/prism/prism.zig)
@@ -25,4 +26,4 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 
 ## Working procedure and verification
 
-Trace extraction, passes, resource allocation and submission. Check formats, color spaces, pipeline layouts, lifetime, ordering and resize. Distinguish software adapters, physical GPUs and headless tests. Investigate timeouts rather than suppressing regressions.
+Trace extraction, passes, resource allocation and submission. The bounded GPU-driven sphere-culling workload is an opt-in reference path, not production `Render3DService` integration; do not claim a renderer fallback, arbitrary workload scaling or cross-adapter performance from it. Check formats, color spaces, pipeline layouts, lifetime, ordering and resize. Distinguish software adapters, physical GPUs and headless tests. Investigate timeouts rather than suppressing regressions.

@@ -12,6 +12,7 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 - [`src/renderer/render_3d/shaders.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/shaders.zig)
 - [`src/renderer/render_3d/wesl_library.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/wesl_library.zig)
 - [`src/renderer/render_3d/materials.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/materials.zig)
+- [`src/renderer/render_3d/material_layout.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/material_layout.zig)
 - [`src/renderer/render_3d/shader_buffer.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/shader_buffer.zig)
 - [`src/renderer/prism/resources/shader_catalog.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/prism/resources/shader_catalog.zig)
 - [`src/renderer/prism/core/extensions.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/prism/core/extensions.zig)
@@ -22,4 +23,4 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 
 ## Working procedure and verification
 
-Inspect host code and shader together. Check material registration, vertex attributes, binding groups, alignment and resource lifetime. Compile real variants and verify pixels and cleanup; do not invent arbitrary pass-injection support.
+Inspect host code and shader together. `material_layout.validateWgslBindings` validates the material-generated binding/layout subset; it is not a complete WGSL compiler or a substitute for GPU pipeline creation. Check material registration, vertex attributes, binding groups, alignment and resource lifetime. Compile real variants and verify pixels and cleanup; do not invent arbitrary pass-injection support.

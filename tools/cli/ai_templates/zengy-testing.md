@@ -15,6 +15,9 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 - [`src/testing/render_regression.zig`](https://github.com/zengyengine/zengy/blob/main/src/testing/render_regression.zig)
 - [`src/testing/tests/testing_tests.zig`](https://github.com/zengyengine/zengy/blob/main/src/testing/tests/testing_tests.zig)
 - [`build/tests.zig`](https://github.com/zengyengine/zengy/blob/main/build/tests.zig)
+- [`benchmarks/main.zig`](https://github.com/zengyengine/zengy/blob/main/benchmarks/main.zig)
+- [`benchmarks/workload.zig`](https://github.com/zengyengine/zengy/blob/main/benchmarks/workload.zig)
+- [`tests/projects/architecture-village/main.zig`](https://github.com/zengyengine/zengy/blob/main/tests/projects/architecture-village/main.zig)
 - [`build/official_integrations.zig`](https://github.com/zengyengine/zengy/blob/main/build/official_integrations.zig)
 - [`tests/integration/project-runtime/build.zig`](https://github.com/zengyengine/zengy/blob/main/tests/integration/project-runtime/build.zig)
 - [`tools/cli/project_operation.zig`](https://github.com/zengyengine/zengy/blob/main/tools/cli/project_operation.zig)
@@ -23,4 +26,4 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 
 ## Working procedure and verification
 
-Choose tests appropriate to the claim: unit, deterministic headless, clean consumer, software adapter, real GPU or distributed bundle. Record commands, revision, exit codes and untested scenarios. Never count skipped/cancelled jobs as passed.
+Choose tests appropriate to the claim: unit, deterministic headless, clean consumer, software adapter, real GPU or distributed bundle. Benchmark counters report the allocator work performed in each measured workload section, including that section's setup and teardown; they are not steady-state-only counts. Record whether a run used quick or full mode, plus the revision, machine/adapter, commands, exit codes and untested scenarios. Never count skipped/cancelled jobs as passed.

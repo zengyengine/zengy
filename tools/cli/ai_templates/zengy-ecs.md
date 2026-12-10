@@ -11,6 +11,8 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 
 - [`src/core/world.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/world.zig)
 - [`src/core/app.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/app.zig)
+- [`src/core/system_params.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/system_params.zig)
+- [`src/core/messages.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/messages.zig)
 - [`src/core/access.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/access.zig)
 - [`src/core/commands.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/commands.zig)
 - [`src/core/scheduler.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/scheduler.zig)
@@ -25,9 +27,14 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 - [`src/core/reflection/codec.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/reflection/codec.zig)
 - [`examples/reflection/main.zig`](https://github.com/zengyengine/zengy/blob/main/examples/reflection/main.zig)
 - [`src/core/tests/world_evolution_tests.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/tests/world_evolution_tests.zig)
+- [`src/core/tests/system_params_tests.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/tests/system_params_tests.zig)
+- [`src/core/tests/relationship_policy_tests.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/tests/relationship_policy_tests.zig)
+- [`src/core/tests/entity_clone_tests.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/tests/entity_clone_tests.zig)
 - [`src/core/tests/scheduler_plugin_tests.zig`](https://github.com/zengyengine/zengy/blob/main/src/core/tests/scheduler_plugin_tests.zig)
 
 ## Working procedure and verification
+
+For SDK revisions that export `system_params`, inspect `App.addTypedSystem`: `Res`, `ResMut`, `OptionalRes`, `Query`, `Commands`, `Local`, `MessageReader`, `MessageWriter` and `Group` derive scheduler access from the function signature. Register message channels with `App.addMessageChannel(T)` first. A `Group` is the supported parameter-composition API; do not assume `ParamSet` exists. Raw systems still need explicit access metadata, including `access.relationships` for relation registry reads or writes. `App.registerRelationship` assigns ownership to the active plugin, or to the core outside plugin hooks; verify unload and cross-World clone behavior.
 
 Find actual component registration and query examples. Verify generational handles, resource ownership, access restrictions, deferred mutations, scheduler phases and task completion. Test deterministic headless ticks, stale handles and teardown.
 
