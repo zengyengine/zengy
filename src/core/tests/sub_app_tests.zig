@@ -359,7 +359,7 @@ fn shutdownFromChildSystem(ctx: *engine.SystemContext) !void {
     _ = ctx;
     refusal_result = test_app.?.tryShutdown();
     test_app.?.shutdown();
-    owner_result = test_app.?.sub_apps.removeOwnedBy(test_owner);
+    owner_result = test_app.?.sub_apps.removeOwnedBy(test_owner, false);
 }
 
 fn initializeFromChildSystem(ctx: *engine.SystemContext) !void {
@@ -471,4 +471,222 @@ test "app teardown releases child metadata views before the blobs are freed" {
     try app.attachSharedMetadata(id, meta);
     // No explicit release: the testing allocator fails the test if the view or the blob leaks.
     app.deinit();
+}
+
+// `fixed_with_parent` children (A04.3). The systems below append one letter per call to `frame_log`, so a test
+// reads the order of one frame: p = pre_update, f = parent fixed step, c = child fixed tick, u = update,
+// o = post_update. Every log and record is bounded, so steady-state frames never overflow them.
+const parent_fixed_step: f64 = 0.25; // a power of two, so the accumulator takes whole steps exactly
+const Tally = struct { value: u32 = 0 };
+var frame_log: [32]u8 = undefined;
+var frame_log_len: usize = 0;
+var child_fixed_runs: u32 = 0;
+var child_deltas: [8]f32 = undefined;
+var child_fixed_deltas: [8]f32 = undefined;
+var child_delta_count: usize = 0;
+var child_fail_next: bool = false;
+var child_tally_entity: engine.EntityHandle = .{ .index = 0, .generation = 0 };
+
+fn logMark(mark: u8) void {
+    if (frame_log_len == frame_log.len) return;
+    frame_log[frame_log_len] = mark;
+    frame_log_len += 1;
+}
+
+fn resetParentLog() void {
+    frame_log_len = 0;
+    child_fixed_runs = 0;
+    child_delta_count = 0;
+}
+
+fn logPreUpdate(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    logMark('p');
+}
+
+fn logParentFixed(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    logMark('f');
+}
+
+fn logUpdate(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    logMark('u');
+}
+
+fn logPostUpdate(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    logMark('o');
+}
+
+// Child fixed system: records its deltas and bumps the tally in place. When `child_fail_next` is set it first
+// stages a write, then fails, so the test can check that the staged write never reaches the child.
+fn childFixedSystem(ctx: *engine.SystemContext) !void {
+    logMark('c');
+    child_fixed_runs += 1;
+    if (child_delta_count < child_deltas.len) {
+        child_deltas[child_delta_count] = ctx.deltaSeconds();
+        child_fixed_deltas[child_delta_count] = ctx.fixedDeltaSeconds();
+        child_delta_count += 1;
+    }
+    if (child_fail_next) {
+        try ctx.commands.set(child_tally_entity, Tally, .{ .value = 99 });
+        return error.ChildTickFailed;
+    }
+    const tally = ctx.get(child_tally_entity, Tally) orelse return error.MissingTally;
+    tally.value += 1;
+}
+
+// Builds a parent with one logging system per default stage and one `fixed_with_parent` child whose fixed
+// system uses the `Tally` entity. Returns the child id.
+fn setupFixedChild(app: *engine.App) !engine.SubAppId {
+    try app.addSystem(.{ .name = "parent.pre", .stage = .pre_update, .run = logPreUpdate });
+    try app.addSystem(.{ .name = "parent.fixed", .stage = .fixed_update, .run = logParentFixed });
+    try app.addSystem(.{ .name = "parent.update", .stage = .update, .run = logUpdate });
+    try app.addSystem(.{ .name = "parent.post", .stage = .post_update, .run = logPostUpdate });
+    const id = try app.createSubApp(.{ .name = "physics.preview", .run_mode = .fixed_with_parent });
+    const child = app.subApp(id).?;
+    try child.addSystem(.{ .name = "preview.fixed", .stage = .fixed_update, .run = childFixedSystem });
+    child_tally_entity = try child.world.spawn();
+    try child.world.set(child_tally_entity, Tally, .{ .value = 0 });
+    return id;
+}
+
+test "a fixed_with_parent child ticks once per parent fixed step, in frames with 0, 1 and 3 steps" {
+    resetParentLog();
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    const id = try setupFixedChild(&app);
+
+    try app.tick(0.0);
+    try testing.expectEqual(@as(u32, 0), child_fixed_runs);
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 1), child_fixed_runs);
+    try app.tick(3.0 * parent_fixed_step);
+    try testing.expectEqual(@as(u32, 4), child_fixed_runs);
+    // A host fixed tick is one parent fixed step too.
+    try app.tickFixed();
+    try testing.expectEqual(@as(u32, 5), child_fixed_runs);
+
+    // The host cannot tick this child itself: its run mode belongs to the parent's fixed loop.
+    try testing.expectError(error.SubAppRunModeMismatch, app.tickSubApp(id, parent_fixed_step));
+    try testing.expectEqual(@as(u32, 5), child_fixed_runs);
+}
+
+test "a fixed_with_parent child runs at the parent's fixed delta, not at the frame delta" {
+    resetParentLog();
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    _ = try setupFixedChild(&app);
+
+    try app.tick(3.0 * parent_fixed_step);
+    try testing.expectEqual(@as(usize, 3), child_delta_count);
+    for (child_deltas[0..3]) |dt| try testing.expectEqual(@as(f32, parent_fixed_step), dt);
+    for (child_fixed_deltas[0..3]) |dt| try testing.expectEqual(@as(f32, parent_fixed_step), dt);
+}
+
+test "the child tick runs after each parent fixed step's systems and before update and post_update" {
+    resetParentLog();
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    _ = try setupFixedChild(&app);
+
+    try app.tick(2.0 * parent_fixed_step);
+    try testing.expectEqualStrings("pfcfcuo", frame_log[0..frame_log_len]);
+}
+
+test "a failing child tick ends the parent frame with its error and the child keeps its last completed state" {
+    resetParentLog();
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    const id = try setupFixedChild(&app);
+    const child = app.subApp(id).?;
+
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 1), child.world.getConst(child_tally_entity, Tally).?.value);
+
+    resetParentLog();
+    child_fail_next = true;
+    defer child_fail_next = false;
+    try testing.expectError(error.ChildTickFailed, app.tick(2.0 * parent_fixed_step));
+    // The first step ran the parent's fixed systems and then the failing child. No second step and no update ran.
+    try testing.expectEqualStrings("pfc", frame_log[0..frame_log_len]);
+    // The staged write of the failed tick was discarded, so the last completed value is still readable.
+    try testing.expectEqual(@as(u32, 1), child.world.getConst(child_tally_entity, Tally).?.value);
+
+    // The parent reset its accumulator on the error, so the next frame runs exactly one step and the child resumes.
+    child_fail_next = false;
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 2), child.world.getConst(child_tally_entity, Tally).?.value);
+}
+
+test "removing a fixed_with_parent child from its parent's fixed step is refused with SubAppBusy" {
+    resetParentLog();
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    test_app = &app;
+    defer test_app = null;
+    const id = try setupFixedChild(&app);
+    self_id = id;
+    try app.addSystem(.{ .name = "parent.remove", .stage = .fixed_update, .run = removeSelfSystem });
+
+    reentry_result = {};
+    try app.tick(parent_fixed_step);
+    try testing.expectError(error.SubAppBusy, reentry_result);
+    // The refused removal left the child in place, and the step still ticked it.
+    try testing.expect(app.subApp(id) != null);
+    try testing.expectEqual(@as(u32, 1), child_fixed_runs);
+
+    // Outside the fixed loop the same child is removable.
+    try app.removeSubApp(id);
+    try testing.expect(app.subApp(id) == null);
+}
+
+test "manual children are never ticked by parent fixed steps and stay removable during one" {
+    child_runs = 0;
+    reentry_result = {};
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    test_app = &app;
+    defer test_app = null;
+
+    const manual = try app.createSubApp(.{ .name = "manual.preview", .run_mode = .manual });
+    try app.subApp(manual).?.addSystem(.{ .name = "manual.count", .stage = .update, .run = countingSystem });
+    // Systems can only be added before the app starts, so the removal system is registered now. Until the last
+    // frame it targets a stale id, so the earlier frames only exercise the parent's fixed loop.
+    self_id = .{ .index = std.math.maxInt(u32), .generation = 0 };
+    try app.addSystem(.{ .name = "parent.remove.manual", .stage = .fixed_update, .run = removeSelfSystem });
+
+    try app.tick(3.0 * parent_fixed_step);
+    try testing.expectEqual(@as(u32, 0), child_runs);
+    try app.tickSubApp(manual, parent_fixed_step);
+    try testing.expectEqual(@as(u32, 1), child_runs);
+
+    // A manual child that is idle may be removed from a fixed step: only fixed_with_parent children are tied to it.
+    self_id = manual;
+    reentry_result = {};
+    try app.tick(parent_fixed_step);
+    try reentry_result;
+    try testing.expect(app.subApp(manual) == null);
+}
+
+test "a steady parent frame with a fixed_with_parent child allocates nothing after warm-up" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var app = engine.App.init(failing.allocator(), .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    _ = try setupFixedChild(&app);
+    resetParentLog();
+
+    // Warm-up: the first frames start the child, build both schedule plans and grow every buffer once.
+    try app.tick(3.0 * parent_fixed_step);
+    try app.tick(parent_fixed_step);
+    const allocations_before = failing.alloc_index;
+    var frame: usize = 0;
+    while (frame < 16) : (frame += 1) {
+        // Cycles through 0, 1, 2 and 3 fixed steps.
+        try app.tick(@as(f64, @floatFromInt(frame % 4)) * parent_fixed_step);
+    }
+    try testing.expectEqual(allocations_before, failing.alloc_index);
+    // 4 warm-up steps and 4 cycles of 0 + 1 + 2 + 3 steps.
+    try testing.expectEqual(@as(u32, 28), child_fixed_runs);
 }

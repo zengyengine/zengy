@@ -578,7 +578,7 @@ pub const App = struct {
         _ = self.scheduler.removeSystemsByOwner(owner_id);
         // Unload entry points (`tryShutdown`, `initializeWithPreStart`) refuse while a child runs, so no child of
         // this owner can be busy here. A busy child reaching this point would be freed under its own tick.
-        _ = self.sub_apps.removeOwnedBy(owner_id) catch |err| {
+        _ = self.sub_apps.removeOwnedBy(owner_id, self.scheduler.in_fixed_loop) catch |err| {
             std.debug.panic("plugin unload reached a running sub app: {s}", .{@errorName(err)});
         };
         if (self.scheduler.removeSchedulesByOwner(owner_id)) |removal| {
@@ -840,8 +840,10 @@ pub const App = struct {
     /// registry, attaching its edges to the App's world. Registering again does nothing. The App must
     /// stay at this address after registration, because the sets keep a pointer to its world.
     /// Creates a child `SubApp` with its own world, resources, scheduler and buffers. The only data it can
-    /// share with the parent is read-only metadata attached with `attachSharedMetadata`. The child runs only
-    /// through `tickSubApp`. Errors: `TooManySubApps`, `OutOfMemory`.
+    /// share with the parent is read-only metadata attached with `attachSharedMetadata`. A `manual` child runs
+    /// only through `tickSubApp`; a `fixed_with_parent` child is ticked once per parent fixed step, inside
+    /// `tick` and `tickFixed` (see `SubAppRunMode`). The run mode is fixed here. Errors: `TooManySubApps`,
+    /// `OutOfMemory`.
     pub fn createSubApp(self: *App, options: sub_app_mod.SubAppOptions) !sub_app_mod.SubAppId {
         return self.sub_apps.create(options, self.active_plugin_owner_id);
     }
@@ -865,15 +867,17 @@ pub const App = struct {
         try child.extract(.{ .world = &self.world });
     }
 
-    /// Advances the child by one frame of `frame_dt` seconds. Host-driven: parent frames never tick children.
+    /// Advances a `manual` child by one frame of `frame_dt` seconds. Host-driven: parent frames never tick it.
+    /// Errors: `StaleSubAppId`, `SubAppRunModeMismatch` for a `fixed_with_parent` child, and those of `SubApp.tick`.
     pub fn tickSubApp(self: *App, id: sub_app_mod.SubAppId, frame_dt: f64) !void {
         const child = self.sub_apps.find(id) orelse return error.StaleSubAppId;
         try child.tick(frame_dt);
     }
 
-    /// Destroys the child and retires `id`. Refused while the child is running or extracting.
+    /// Destroys the child and retires `id`. Refused with `SubAppBusy` while the child is running or extracting,
+    /// and while it is `fixed_with_parent` and this app's fixed loop runs (a system of a fixed step calls this).
     pub fn removeSubApp(self: *App, id: sub_app_mod.SubAppId) !void {
-        try self.sub_apps.remove(id);
+        try self.sub_apps.remove(id, self.scheduler.in_fixed_loop);
     }
 
     /// Copies `bytes` into read-only storage owned by this app, for children to attach. The blob lives until
@@ -1208,7 +1212,8 @@ pub const App = struct {
             clocks.setFixedDelta(@floatCast(self.scheduler.fixed_dt));
         }
         var ctx = self.makeSystemContext(@floatCast(frame_dt));
-        _ = try self.scheduler.stepFrame(frame_dt, &ctx);
+        // Each fixed step ticks the `fixed_with_parent` children after that step's fixed systems and before `update`.
+        _ = try self.scheduler.stepFrameHooked(frame_dt, &ctx, self.sub_apps.fixedStepHook());
         // Advance after every stage so the window does not depend on the order of systems.
         for (self.message_advancers.items) |advance| advance(&self.resources);
         self.diagnostics.frame_count += 1;
@@ -1217,7 +1222,8 @@ pub const App = struct {
         }
     }
 
-    /// Runs `.pre_update` state barriers, then advances exactly one `.fixed_update` tick.
+    /// Runs `.pre_update` state barriers, then advances exactly one `.fixed_update` tick. Each `.fixed_with_parent`
+    /// child ticks once after that block, since this call is one parent fixed step.
     pub fn tickFixed(self: *App) !void {
         if (self.state == .created or self.state == .configured) {
             try self.initialize();
@@ -1236,7 +1242,7 @@ pub const App = struct {
         }
         var ctx = self.makeSystemContext(@floatCast(self.scheduler.fixed_dt));
         try self.scheduler.runFramePre(&ctx);
-        try self.scheduler.stepFixedTick(&ctx);
+        try self.scheduler.stepFixedTickWith(self.scheduler.fixed_dt, &ctx, self.sub_apps.fixedStepHook());
         self.diagnostics.frame_count += 1;
     }
 

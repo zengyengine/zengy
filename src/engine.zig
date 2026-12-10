@@ -52,7 +52,7 @@ pub const sub_app = @import("core/sub_app.zig");
 pub const SubAppId = sub_app.SubAppId;
 /// Configuration passed to `App.createSubApp`.
 pub const SubAppOptions = sub_app.SubAppOptions;
-/// Execution policy of a child `SubApp`; `manual` is the only one in 0.4.
+/// Execution policy of a child `SubApp`, fixed at creation: `manual` (host ticks) or `fixed_with_parent` (parent fixed steps).
 pub const SubAppRunMode = sub_app.SubAppRunMode;
 /// Read-only parent view handed to a `SubAppExtractor`.
 pub const SubAppParentView = sub_app.ParentView;

@@ -1,6 +1,7 @@
 //! Minimal `SubApp`: an isolated child container (world, resources, scheduler, buffers) owned by a
-//! parent `App`. Children are addressed by `SubAppId`, run only when the host calls `App.tickSubApp`,
-//! and share nothing implicitly. Nesting is not representable: `SubApp` exposes no way to create
+//! parent `App`. Children are addressed by `SubAppId` and share nothing implicitly. A `manual` child runs
+//! only when the host calls `App.tickSubApp`; a `fixed_with_parent` child is ticked by the parent's fixed
+//! steps (see `SubAppRunMode`). Nesting is not representable: `SubApp` exposes no way to create
 //! children, so only the parent owns the child list.
 //!
 //! The one shared resource is read-only metadata: the parent creates a blob, attaches it to a child,
@@ -22,10 +23,18 @@ pub const SubAppId = packed struct(u64) {
     generation: u32,
 };
 
-/// Execution policy of a child. Only host-driven execution exists in 0.4.
+/// Execution policy of a child. It is fixed by `App.createSubApp`; no API changes it afterwards.
 pub const SubAppRunMode = enum {
     /// The child runs only when the host calls `App.tickSubApp`; parent frames never tick it.
     manual,
+    /// The parent ticks the child once per parent fixed step, so the child's tick count equals the parent's
+    /// fixed-step count. Placement: inside the parent's fixed loop, after that step's `.fixed_update` systems
+    /// and before the frame's `update` entries (`App.tick`); `App.tickFixed` ticks it after its one fixed block.
+    /// Each tick runs the child's fixed domain (its `.fixed_update` block and fixed-domain custom schedules) once,
+    /// with the parent's fixed delta as `ctx.dt` and `ctx.fixedDeltaSeconds()`. The child's own accumulator is
+    /// not used. The child's `startup` runs on its first tick. Host calls to `App.tickSubApp` are refused with
+    /// `error.SubAppRunModeMismatch`. Children run serially on the host thread.
+    fixed_with_parent,
 };
 
 /// Stable handle to parent-owned, read-only metadata that children can attach. Slots are never reused,
@@ -48,7 +57,8 @@ const MetadataAttachment = struct {
     entry: *SharedMetadataEntry,
 };
 
-/// Configuration for `App.createSubApp`. The child copies `name`.
+/// Configuration for `App.createSubApp`. The child copies `name`. `fixed_dt` drives a `manual` child's own
+/// accumulator; a `fixed_with_parent` child ticks at the parent's fixed delta and ignores it.
 pub const SubAppOptions = struct {
     name: []const u8,
     run_mode: SubAppRunMode = .manual,
@@ -169,28 +179,52 @@ pub const SubApp = struct {
         try self.addSystem(system_params_mod.descriptor(func, options));
     }
 
-    /// Runs one child frame of `frame_dt` seconds, building the schedules and running `.startup`
-    /// on the first call. The parent's frame never calls this on its own.
+    /// Runs one child frame of `frame_dt` seconds, building the schedules and running `.startup` on the first
+    /// call. Only `manual` children accept it: the parent's frame never calls it, and the host gets
+    /// `error.SubAppRunModeMismatch` for a `fixed_with_parent` child. Errors: `SubAppBusy`, `SubAppFailed`,
+    /// `SubAppRunModeMismatch`, and the errors of the child's schedules.
     pub fn tick(self: *SubApp, frame_dt: f64) !void {
+        if (self.busy) return error.SubAppBusy;
+        if (self.run_mode != .manual) return error.SubAppRunModeMismatch;
+        if (self.phase == .failed) return error.SubAppFailed;
+        self.busy = true;
+        defer self.busy = false;
+
+        try self.ensureStarted(self.scheduler.fixed_dt);
+        var ctx = self.makeContext(@floatCast(frame_dt));
+        _ = try self.scheduler.stepFrame(frame_dt, &ctx);
+    }
+
+    /// Builds the schedules and runs `.startup` once, on the first tick of either run mode. `fixed_dt` is the
+    /// fixed delta the startup systems see. A failure here leaves the child `.failed` for good.
+    fn ensureStarted(self: *SubApp, fixed_dt: f64) !void {
+        if (self.phase != .created) return;
+        self.scheduler.buildAll() catch |err| {
+            self.phase = .failed;
+            return err;
+        };
+        var startup = self.makeContext(0.0);
+        startup.fixed_dt = @floatCast(fixed_dt);
+        self.scheduler.runStage(.startup, &startup) catch |err| {
+            self.phase = .failed;
+            return err;
+        };
+        self.phase = .ready;
+    }
+
+    /// One parent fixed step of a `fixed_with_parent` child: starts it on the first call, then runs its fixed
+    /// domain once at `fixed_dt`. Only `Registry.tickParentSteps` calls it, inside the parent's fixed loop.
+    /// Errors: `SubAppBusy`, `SubAppFailed`, and the errors of the child's schedules. See `Registry.tickParentSteps`
+    /// for what a failure leaves behind.
+    fn tickParentStep(self: *SubApp, fixed_dt: f64) !void {
         if (self.busy) return error.SubAppBusy;
         if (self.phase == .failed) return error.SubAppFailed;
         self.busy = true;
         defer self.busy = false;
 
-        if (self.phase == .created) {
-            self.scheduler.buildAll() catch |err| {
-                self.phase = .failed;
-                return err;
-            };
-            var startup = self.makeContext(0.0);
-            self.scheduler.runStage(.startup, &startup) catch |err| {
-                self.phase = .failed;
-                return err;
-            };
-            self.phase = .ready;
-        }
-        var ctx = self.makeContext(@floatCast(frame_dt));
-        _ = try self.scheduler.stepFrame(frame_dt, &ctx);
+        try self.ensureStarted(fixed_dt);
+        var ctx = self.makeContext(@floatCast(fixed_dt));
+        try self.scheduler.stepFixedTickWith(fixed_dt, &ctx, null);
     }
 
     /// Runs the extractor against `parent`, then applies its staged commands to the child world.
@@ -291,12 +325,15 @@ pub const Registry = struct {
 
     /// Destroys every child created by plugin `owner_id` and retires their ids, returning how many were
     /// destroyed. Owner 0 (the app itself) matches nothing. Returns `error.SubAppBusy` without removing
-    /// anything when one of those children is running or extracting.
-    pub fn removeOwnedBy(self: *Registry, owner_id: u64) !usize {
+    /// anything when one of those children is running or extracting, or is `fixed_with_parent` while the
+    /// parent's fixed loop runs (`parent_fixed_loop`).
+    pub fn removeOwnedBy(self: *Registry, owner_id: u64, parent_fixed_loop: bool) !usize {
         if (owner_id == 0) return 0;
         for (self.slots.items) |slot| {
             const child = slot.child orelse continue;
-            if (child.owner_id == owner_id and child.busy) return error.SubAppBusy;
+            if (child.owner_id == owner_id and (child.busy or refusedByParentLoop(child, parent_fixed_loop))) {
+                return error.SubAppBusy;
+            }
         }
         var removed: usize = 0;
         for (self.slots.items) |*slot| {
@@ -310,16 +347,53 @@ pub const Registry = struct {
         return removed;
     }
 
-    /// Destroys the child and retires its id. Refused while the child is running or extracting.
-    pub fn remove(self: *Registry, id: SubAppId) !void {
+    /// Destroys the child and retires its id. Refused with `SubAppBusy` while the child is running or extracting,
+    /// and while the child is `fixed_with_parent` and the parent's fixed loop runs (`parent_fixed_loop`).
+    /// Errors: `StaleSubAppId`, `SubAppBusy`.
+    pub fn remove(self: *Registry, id: SubAppId, parent_fixed_loop: bool) !void {
         const child = self.find(id) orelse return error.StaleSubAppId;
-        if (child.busy) return error.SubAppBusy;
+        if (child.busy or refusedByParentLoop(child, parent_fixed_loop)) return error.SubAppBusy;
         child.destroy();
         const slot = &self.slots.items[id.index];
         slot.child = null;
         slot.generation +%= 1;
     }
+
+    /// Ticks every live `fixed_with_parent` child once, in slot order, for one parent fixed step of `fixed_dt`.
+    /// Called by the parent's fixed loop through `fixedStepHook`, on the host thread, after that step's
+    /// `.fixed_update` systems. The first child that fails ends the loop: its error is returned, so the parent's
+    /// remaining fixed steps and its `update` entries of that frame do not run. Earlier children of that step
+    /// keep their tick. The failed child keeps its last completed state:
+    ///   - the failing lane's staged commands are discarded by the scheduler, so they never reach a later tick;
+    ///   - events queued before the failure stay queued and are dispatched by the child's next successful tick;
+    ///   - direct world writes made by systems before the failure are NOT rolled back. Systems that need
+    ///     all-or-nothing results must stage them through `SystemContext.commands`.
+    /// Errors: `SubAppBusy`, `SubAppFailed`, and the errors of the child's schedules.
+    pub fn tickParentSteps(self: *Registry, fixed_dt: f64) !void {
+        for (self.slots.items) |slot| {
+            const child = slot.child orelse continue;
+            if (child.run_mode != .fixed_with_parent) continue;
+            try child.tickParentStep(fixed_dt);
+        }
+    }
+
+    /// Returns the hook that `App` passes to `Scheduler.stepFrameHooked` and `Scheduler.stepFixedTickWith`, so
+    /// the parent's fixed loop calls `tickParentSteps`. The hook borrows `self`, which must not move while it runs.
+    pub fn fixedStepHook(self: *Registry) scheduler_mod.FixedStepHook {
+        return .{ .context = self, .run = runFixedStepHook };
+    }
+
+    fn runFixedStepHook(context: *anyopaque, fixed_dt: f64) anyerror!void {
+        const registry: *Registry = @ptrCast(@alignCast(context));
+        try registry.tickParentSteps(fixed_dt);
+    }
 };
+
+/// True when removing `child` now would take it out from under the parent's fixed loop. Only
+/// `fixed_with_parent` children are tied to that loop; `manual` children may be removed at any time they are idle.
+fn refusedByParentLoop(child: *const SubApp, parent_fixed_loop: bool) bool {
+    return parent_fixed_loop and child.run_mode == .fixed_with_parent;
+}
 
 /// Owns the shared metadata blobs of one parent `App`. A child keeps a pointer to each blob it has a view of,
 /// so the parent must destroy its children before `deinit`; `App.deinit` does that.

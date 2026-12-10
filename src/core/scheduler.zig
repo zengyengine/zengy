@@ -331,6 +331,15 @@ pub const OwnerRemoval = struct {
     foreign_edges: usize = 0,
 };
 
+/// Callback that `Scheduler.stepFrameHooked` and `Scheduler.stepFixedTickWith` run once after the systems of
+/// each `.fixed_update` block, before the next fixed tick and before the frame's `update` entries. `dt` is the
+/// fixed delta of that block. An error stops the frame at that block, as a failing stage does. `context` is
+/// borrowed for the call only; the hook must not mutate the scheduler that runs it.
+pub const FixedStepHook = struct {
+    context: *anyopaque,
+    run: *const fn (context: *anyopaque, dt: f64) anyerror!void,
+};
+
 /// Deterministic stage-based system scheduler with fixed-timestep accumulator.
 pub const Scheduler = struct {
     /// Default budget for inline event storage and growth headroom in one parallel system batch.
@@ -381,6 +390,9 @@ pub const Scheduler = struct {
     plan_issue: ?ScheduleId = null,
     /// True while a lane runs. A nested run, or a registry change during a run, fails.
     executing: bool = false,
+    /// True from the first fixed block of a parent step until its hook returns (see `stepFrameHooked`).
+    /// `App` reads it to refuse removing a `.fixed_with_parent` child in the middle of that loop.
+    in_fixed_loop: bool = false,
 
     /// Initializes a `Scheduler` with `fixed_dt = 1/60` s, `max_fixed_steps = 8`, and serial execution.
     pub fn init(allocator: std.mem.Allocator) Scheduler {
@@ -1448,6 +1460,14 @@ pub const Scheduler = struct {
     /// `post_update`, optional `render_extract`), drains `ctx.events`, and returns the fixed step count. Frame
     /// entries run from the compiled frame plan; `.fixed` schedules run once per fixed tick.
     pub fn stepFrame(self: *Scheduler, frame_dt: f64, ctx: *SystemContext) !u32 {
+        return self.stepFrameHooked(frame_dt, ctx, null);
+    }
+
+    /// `stepFrame` with an optional `hook`. The hook runs once per fixed step, right after that step's
+    /// `.fixed_update` systems, so it sees the state of the step before the frame's `update` entries run.
+    /// Hooks run in step order and the returned count equals their number. Errors: those of `stepFrame`,
+    /// plus any error from the hook, which ends the frame at that step and resets the accumulator.
+    pub fn stepFrameHooked(self: *Scheduler, frame_dt: f64, ctx: *SystemContext, hook: ?FixedStepHook) !u32 {
         if (!std.math.isFinite(frame_dt) or frame_dt < 0.0) {
             return error.InvalidDeltaTime;
         }
@@ -1463,10 +1483,15 @@ pub const Scheduler = struct {
         self.accumulator += frame_dt;
         var fixed_steps: u32 = 0;
         ctx.dt = @floatCast(self.fixed_dt);
-        while (self.accumulator >= self.fixed_dt and fixed_steps < self.max_fixed_steps) {
-            try self.runEntries(plan.fixed(), ctx);
-            self.accumulator -= self.fixed_dt;
-            fixed_steps += 1;
+        {
+            self.in_fixed_loop = true;
+            defer self.in_fixed_loop = false;
+            while (self.accumulator >= self.fixed_dt and fixed_steps < self.max_fixed_steps) {
+                try self.runEntries(plan.fixed(), ctx);
+                if (hook) |h| try h.run(h.context, self.fixed_dt);
+                self.accumulator -= self.fixed_dt;
+                fixed_steps += 1;
+            }
         }
         if (fixed_steps == self.max_fixed_steps and self.accumulator >= self.fixed_dt) {
             // Prevent spiral of death by clamping excess accumulator
@@ -1485,16 +1510,30 @@ pub const Scheduler = struct {
 
     /// Executes exactly one fixed-domain tick deterministically (no accumulator): the `.fixed_update` block of
     /// the frame plan, including fixed-domain custom schedules. Frame-domain entries keep their change cursors
-    /// current but do not run. Drains any events emitted during the tick.
+    /// current but do not run. Drains any events emitted during the tick. Uses the scheduler's `fixed_dt`.
     pub fn stepFixedTick(self: *Scheduler, ctx: *SystemContext) !void {
         try self.validateFixedTimestep();
-        ctx.dt = @floatCast(self.fixed_dt);
-        ctx.fixed_dt = @floatCast(self.fixed_dt);
+        try self.stepFixedTickWith(self.fixed_dt, ctx, null);
+    }
+
+    /// `stepFixedTick` with an explicit step delta `dt` (set as `ctx.dt` and `ctx.fixed_dt`) and an optional `hook`
+    /// that runs after the tick's `.fixed_update` systems. The accumulator is not used. Fails with
+    /// `InvalidFixedTimestep` unless `dt` is finite and positive. A parent app uses it to run a `.fixed_with_parent`
+    /// child at the parent's fixed delta.
+    pub fn stepFixedTickWith(self: *Scheduler, dt: f64, ctx: *SystemContext, hook: ?FixedStepHook) !void {
+        if (!std.math.isFinite(dt) or dt <= 0.0) return error.InvalidFixedTimestep;
+        ctx.dt = @floatCast(dt);
+        ctx.fixed_dt = @floatCast(dt);
         ctx.fixed_alpha = 1.0;
         const plan = try self.framePlan();
         self.advanceEntries(plan.pre(), ctx.world.tick);
         self.advanceEntries(plan.post(), ctx.world.tick);
-        try self.runEntries(plan.fixed(), ctx);
+        {
+            self.in_fixed_loop = true;
+            defer self.in_fixed_loop = false;
+            try self.runEntries(plan.fixed(), ctx);
+            if (hook) |h| try h.run(h.context, dt);
+        }
         _ = ctx.events.drain();
     }
 };
