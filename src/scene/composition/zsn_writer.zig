@@ -117,6 +117,25 @@ pub fn writeSourceBundle(allocator: std.mem.Allocator, source: SourceBundle) err
     return .{ .arena = arena, .root_uri = root_uri, .documents = documents };
 }
 
+/// Creates a lossless bundle from a parsed definition and the source documents its resolver fetched.
+/// The caller supplies the stable URI of the root document; included-document URIs are captured from each
+/// authored include reference. Text for the root and every included document is copied into the owned result.
+/// Errors: `MissingSourceDocument`, `InvalidSourceBundle`, `OutOfMemory`.
+pub fn writeParsedSourceBundle(
+    allocator: std.mem.Allocator,
+    root_uri: []const u8,
+    def: *const Definition,
+) error{ MissingSourceDocument, InvalidSourceBundle, OutOfMemory }!OwnedSourceBundle {
+    const source = def.source_document orelse return error.MissingSourceDocument;
+    const documents = try allocator.alloc(SourceBundleDocument, source.included_documents.len + 1);
+    defer allocator.free(documents);
+    documents[0] = .{ .uri = root_uri, .text = source.text };
+    for (source.included_documents, documents[1..]) |included, *document| {
+        document.* = .{ .uri = included.uri, .text = included.text };
+    }
+    return writeSourceBundle(allocator, .{ .root_uri = root_uri, .documents = documents });
+}
+
 /// Owned result of `writeSourceBundle`.
 pub const OwnedSourceBundle = struct {
     arena: std.heap.ArenaAllocator,

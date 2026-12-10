@@ -138,11 +138,20 @@ pub const SourceRelationRemoval = struct {
     target: []const u8,
 };
 
-/// Source-level ZSN metadata retained for tools that need to preserve v2 includes, patches and relation removals.
-/// `Definition.nodes` and `Definition.relations` remain the flattened runtime view.
+/// One included document fetched while parsing a ZSN source, retained separately from the flattened definition.
+/// `uri` is the path portion of the authored include reference (the scene fragment is excluded).
+pub const ResolvedSourceDocument = struct {
+    uri: []const u8,
+    text: []const u8,
+};
+
+/// Source-level ZSN metadata retained for tools that need to preserve the root document, fetched include texts,
+/// v2 include calls, patches and relation removals. `Definition.nodes` and `Definition.relations` remain flattened.
 pub const SourceDocument = struct {
     version: u32,
     text: []const u8,
+    /// Included authored documents, deduplicated by their path portion and kept in first-resolution order.
+    included_documents: []const ResolvedSourceDocument = &.{},
     includes: []const SourceInclude = &.{},
     patches: []const SourcePatch = &.{},
     relation_removals: []const SourceRelationRemoval = &.{},

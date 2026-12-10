@@ -1658,6 +1658,9 @@ test "parsed ZSN provenance preserves include calls and imported-node patches wi
     try testing.expectEqual(@as(usize, 1), source_doc.includes[0].arguments.len);
     try testing.expectEqualStrings("health", source_doc.includes[0].arguments[0].name);
     try testing.expectEqual(@as(u64, 500), source_doc.includes[0].arguments[0].value.unsigned);
+    try testing.expectEqual(@as(usize, 1), source_doc.included_documents.len);
+    try testing.expectEqualStrings("project://scenes/enemy.zsn", source_doc.included_documents[0].uri);
+    try testing.expectEqualStrings(enemy_document, source_doc.included_documents[0].text);
     try testing.expectEqual(@as(usize, 1), source_doc.patches.len);
     try testing.expectEqualStrings("base/weapon", source_doc.patches[0].target);
     try testing.expectEqualStrings("test", source_doc.patches[0].component.namespace);
@@ -1676,12 +1679,38 @@ test "parsed ZSN provenance preserves include calls and imported-node patches wi
     try testing.expectEqual(@as(usize, 2), round_tripped.nodes.len);
     try expectRoundTrip(&parsed);
 
+    var bundle = try zsn_writer.writeParsedSourceBundle(testing.allocator, "project://scenes/outer.zsn", &parsed);
+    defer bundle.deinit();
+    try testing.expectEqualStrings("project://scenes/outer.zsn", bundle.root_uri);
+    try testing.expectEqual(@as(usize, 2), bundle.documents.len);
+    try testing.expectEqualStrings(elite_patched_source, bundle.documents[0].text);
+    try testing.expectEqualStrings("project://scenes/enemy.zsn", bundle.documents[1].uri);
+    try testing.expectEqualStrings(enemy_document, bundle.documents[1].text);
+
     const flat = try buildPairScene(testing.allocator, false);
     defer {
         var mutable = flat;
         mutable.deinit();
     }
     try testing.expectError(error.MissingSourceDocument, zsn_writer.writeParsed(testing.allocator, &flat));
+}
+
+test "source bundle deduplicates multiple scene references to one included document" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    const source =
+        \\zsn 2;
+        \\scene Outer {
+        \\    include "project://scenes/enemy.zsn#Enemy" as first;
+        \\    include "project://scenes/enemy.zsn#Enemy" as second;
+        \\}
+    ;
+    var parsed = try parseComposed(source, &documents);
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 2), parsed.source_document.?.includes.len);
+    try testing.expectEqual(@as(usize, 1), parsed.source_document.?.included_documents.len);
+    var bundle = try zsn_writer.writeParsedSourceBundle(testing.allocator, "project://scenes/outer.zsn", &parsed);
+    defer bundle.deinit();
+    try testing.expectEqual(@as(usize, 2), bundle.documents.len);
 }
 
 test "source bundle retains included documents independently with include provenance" {

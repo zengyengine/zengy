@@ -416,6 +416,8 @@ const Session = struct {
     root_source: []const u8,
     /// Includes being expanded, outermost first. Drives the cycle check and the trace.
     stack: std.ArrayList(IncludeFrame) = .empty,
+    /// Authored include documents resolved during this parse, in first-resolution order.
+    resolved_documents: std.ArrayList(definition.ResolvedSourceDocument) = .empty,
     /// Include statements expanded so far in this parse.
     include_count: u32 = 0,
 
@@ -523,12 +525,21 @@ const Session = struct {
         validate.checkDefinition(self.scratch, built.structure(), self.catalog, &detail) catch |err| {
             return self.reportRoot(err, subjectOffset(root, detail.subject), "scene failed catalog checks", "");
         };
-        built.source_document = try copySourceDocument(built.arena.allocator(), self.root_source, root);
+        built.source_document = try copySourceDocument(built.arena.allocator(), self.root_source, root, self.resolved_documents.items);
         return built;
     }
 };
 
-fn copySourceDocument(allocator: std.mem.Allocator, source: []const u8, scene: *const Scene) ParseError!definition.SourceDocument {
+fn copySourceDocument(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    scene: *const Scene,
+    resolved_documents: []const definition.ResolvedSourceDocument,
+) ParseError!definition.SourceDocument {
+    const included_documents = try allocator.alloc(definition.ResolvedSourceDocument, resolved_documents.len);
+    for (resolved_documents, included_documents) |resolved, *copy| {
+        copy.* = .{ .uri = try allocator.dupe(u8, resolved.uri), .text = try allocator.dupe(u8, resolved.text) };
+    }
     const includes = try allocator.alloc(definition.SourceInclude, scene.source_includes.items.len);
     for (scene.source_includes.items, includes) |include, *copy| {
         const arguments = try allocator.alloc(definition.SourceArgument, include.arguments.len);
@@ -578,6 +589,7 @@ fn copySourceDocument(allocator: std.mem.Allocator, source: []const u8, scene: *
     return .{
         .version = scene.version,
         .text = try allocator.dupe(u8, source),
+        .included_documents = included_documents,
         .includes = includes,
         .patches = patches,
         .relation_removals = relation_removals,
@@ -1198,6 +1210,18 @@ const Parser = struct {
             };
             return self.fail(mapped, reference_token.offset, "the include resolver could not provide the referenced document", raw);
         };
+
+        // Retain the authored document separately from the flattened runtime scene. Multiple scene fragments
+        // in one file share a single source-bundle entry; include calls and aliases remain in SourceDocument.includes.
+        const document_uri = reference[0..hash_at];
+        var already_recorded = false;
+        for (session.resolved_documents.items) |resolved| {
+            if (std.mem.eql(u8, resolved.uri, document_uri)) {
+                already_recorded = true;
+                break;
+            }
+        }
+        if (!already_recorded) try session.resolved_documents.append(self.scratch(), .{ .uri = document_uri, .text = text });
 
         try session.stack.append(self.scratch(), .{ .reference = reference, .raw = raw });
         const included = try session.parseDocument(text, raw, scene_name, .{
