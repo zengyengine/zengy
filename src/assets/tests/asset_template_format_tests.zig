@@ -541,36 +541,42 @@ test "single-byte mutations never panic and never leak" {
 
 test "extended seeded codec byte-edit corpus never panics, leaks, or reports allocator failure" {
     const allocator = testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0xA010_0480_0D);
+    var prng = std.Random.DefaultPrng.init(fuzzEnv("ZENGY_FUZZ_SEED", 0xA010_0480_0D));
     const random = prng.random();
+    const steps = @min(fuzzEnv("ZENGY_FUZZ_STEPS", 65_536), 1_000_000);
 
-    for (0..8_192) |_| {
+    for (0..steps) |_| {
         var mutated: std.ArrayList(u8) = .empty;
         defer mutated.deinit(allocator);
         try mutated.appendSlice(allocator, prop_text);
 
-        switch (random.uintLessThan(u8, 4)) {
-            0 => {
-                const index = random.uintLessThan(usize, mutated.items.len);
-                mutated.items[index] = random.int(u8);
-            },
-            1 => if (mutated.items.len < 512) {
-                const index = random.uintLessThan(usize, mutated.items.len + 1);
-                const old_len = mutated.items.len;
-                try mutated.append(allocator, 0);
-                std.mem.copyBackwards(u8, mutated.items[index + 1 .. old_len + 1], mutated.items[index..old_len]);
-                mutated.items[index] = random.int(u8);
-            },
-            2 => {
-                const index = random.uintLessThan(usize, mutated.items.len);
-                const old_len = mutated.items.len;
-                std.mem.copyForwards(u8, mutated.items[index .. old_len - 1], mutated.items[index + 1 .. old_len]);
-                mutated.items = mutated.items[0 .. old_len - 1];
-            },
-            else => {
-                const keep = random.uintLessThan(usize, mutated.items.len + 1);
-                mutated.items = mutated.items[0..keep];
-            },
+        // Each sample applies one to four edits to its own copy. This exercises interactions
+        // between edits while keeping parser input bounded and every run reproducible.
+        const edits = 1 + random.uintLessThan(u8, 4);
+        for (0..edits) |_| {
+            switch (random.uintLessThan(u8, 4)) {
+                0 => if (mutated.items.len != 0) {
+                    const index = random.uintLessThan(usize, mutated.items.len);
+                    mutated.items[index] = random.int(u8);
+                },
+                1 => if (mutated.items.len < 512) {
+                    const index = random.uintLessThan(usize, mutated.items.len + 1);
+                    const old_len = mutated.items.len;
+                    try mutated.append(allocator, 0);
+                    std.mem.copyBackwards(u8, mutated.items[index + 1 .. old_len + 1], mutated.items[index..old_len]);
+                    mutated.items[index] = random.int(u8);
+                },
+                2 => if (mutated.items.len != 0) {
+                    const index = random.uintLessThan(usize, mutated.items.len);
+                    const old_len = mutated.items.len;
+                    std.mem.copyForwards(u8, mutated.items[index .. old_len - 1], mutated.items[index + 1 .. old_len]);
+                    mutated.items = mutated.items[0 .. old_len - 1];
+                },
+                else => {
+                    const keep = random.uintLessThan(usize, mutated.items.len + 1);
+                    mutated.items = mutated.items[0..keep];
+                },
+            }
         }
 
         const parsed = format.read(allocator, Prop, mutated.items, null) catch |err| {
@@ -580,6 +586,13 @@ test "extended seeded codec byte-edit corpus never panics, leaks, or reports all
         var owned = parsed;
         owned.deinit();
     }
+}
+
+/// Reads optional deterministic fuzz controls; the corpus loop separately caps its maximum size.
+fn fuzzEnv(key: []const u8, default: u64) u64 {
+    const raw = testing.environ.getAlloc(testing.allocator, key) catch return default;
+    defer testing.allocator.free(raw);
+    return std.fmt.parseInt(u64, raw, 10) catch default;
 }
 
 test "writer refuses non-finite defaults, which the reader would reject" {
