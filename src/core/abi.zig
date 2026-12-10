@@ -505,6 +505,8 @@ pub const PluginHost = struct {
     }
 
     /// Validates `struct_size`, `abi_major`, and required lifecycle callbacks before invoking a plugin.
+    /// A `struct_size` below `sizeof(AEPluginApi)` is rejected as `.unsupported_abi` before any field is read.
+    /// A larger `struct_size` is accepted and the bytes beyond the known layout are ignored, never read.
     pub fn validatePluginApi(api: *const AEPluginApi) AEStatus {
         // Check prefix size before dereferencing full struct
         if (api.struct_size < @sizeOf(AEPluginApi)) return .unsupported_abi;
@@ -600,8 +602,13 @@ pub const PluginHost = struct {
     }
 
     /// Revokes plugin-owned event subscriptions, services, and schemas, then runs `stop` -> `unload` and closes `lib`.
+    /// The plugin is marked inactive before `stop` runs, so registrations attempted from `stop` or `unload`
+    /// are rejected (`AEStatus.invalid_handle` for schemas, `AEStatus.permission_denied` for services).
+    /// No plugin callback runs once this returns; a stale handle returns `AEStatus.invalid_handle`.
     pub fn unloadPlugin(self: *PluginHost, handle: PluginHandle) AEStatus {
         const plugin = self.getPluginMut(handle) orelse return .invalid_handle;
+        // Inactive first: schema registration resolves its owner through `active`.
+        plugin.active = false;
 
         // Quiesce: revoke event subscriptions, services, and reflection schemas owned by this plugin first.
         _ = self.host_ctx.events.unsubscribeByOwner(plugin.owner_id);
@@ -614,7 +621,6 @@ pub const PluginHost = struct {
         }
         plugin.api.unload.?(plugin.state);
         plugin.state = null;
-        plugin.active = false;
         plugin.generation +%= 1;
 
         if (plugin.plugin_id.len > 0) {

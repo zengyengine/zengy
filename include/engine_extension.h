@@ -134,6 +134,8 @@ typedef struct AEReflectionApiV1 {
 /**
  * Host capability table passed to `AEPluginApi.load()`.
  * Allows plugins to log diagnostics and resolve registered engine services.
+ * The host always passes its full table (`struct_size` = sizeof(AEHostApi)); a consumer built
+ * against an older minor reads only the prefix it declares and never the appended fields.
  */
 typedef struct AEHostApi {
     uint32_t struct_size;
@@ -142,7 +144,11 @@ typedef struct AEHostApi {
     void *host_context;
     /** Emits a structured log message into the host's Diagnostics ring buffer. */
     void (*log)(void *host_context, uint32_t level, AEStringView message);
-    /** Resolves a service API pointer by capability ID and major version. */
+    /**
+     * Resolves a service API pointer by capability ID and major version.
+     * An unknown ID or an unimplemented major returns AE_MISSING_SERVICE and leaves both
+     * out parameters unchanged, so no part of the requested capability is exposed.
+     */
     AEStatus (*get_service)(
         void *host_context,
         AEStringView service_id,
@@ -165,6 +171,9 @@ typedef struct AEHostApi {
 /**
  * Plugin entrypoint descriptor exported by external shared libraries.
  * Lifecycle order: load() -> start() -> stop() -> unload().
+ * The host rejects a `struct_size` smaller than this layout before any callback runs, and ignores
+ * any bytes a consumer appends beyond it. Services and schemas are revoked before stop(); a
+ * registration attempted from stop() or unload() is rejected, and no callback runs after unload().
  */
 typedef struct AEPluginApi {
     uint32_t struct_size;
