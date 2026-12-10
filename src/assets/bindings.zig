@@ -190,6 +190,13 @@ pub const EntityAssetBindings = struct {
         return self.leases.acquire(self.service, self.owner, providers.ProviderRef(T).init(provider, uri));
     }
 
+    /// Like `bind`, but routes `uri` by its scheme: a registered provider named after the scheme resolves it, and any
+    /// other URI uses default resolution (see `providers.RoutedRef`). `registry` may be `null`.
+    /// Errors: those of `providers.RoutedRef.resolve`, plus `UriTooLong` and `error.OutOfMemory`.
+    pub fn bindRouted(self: *EntityAssetBindings, comptime T: type, registry: ?*const providers.ProviderRegistry, uri: []const u8) !AssetLease(T) {
+        return self.leases.acquire(self.service, self.owner, providers.RoutedRef(T).init(registry, uri));
+    }
+
     /// Releases the leases owned by `entity` now. Returns how many were released; tokens that
     /// were already released or revoked are skipped without error.
     pub fn releaseEntity(self: *EntityAssetBindings, entity: engine.EntityHandle) usize {

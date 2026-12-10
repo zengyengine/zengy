@@ -5,10 +5,15 @@
 //! URI to the handle of a loaded asset. Core implements no provider, performs no file IO and holds no loader:
 //! the host registers the functions it needs, and each one may use the `AssetService` it is given. A slot
 //! that names a provider is resolved through it; a slot without one uses `AssetRef` resolution.
+//!
+//! Routing by scheme: a URI whose scheme equals the name of a registered provider is resolved by that provider
+//! (`RoutedRef`, `routeFor`). Any other URI uses `AssetRef` resolution. The provider name is the scheme, so
+//! `cooked-meshes://models/crate.bin` goes to the `cooked-meshes` provider.
 
 const std = @import("std");
 const assets = @import("assets.zig");
 const reference = @import("reference.zig");
+const sources = @import("sources.zig");
 
 const AssetService = assets.AssetService;
 const AssetHandle = assets.AssetHandle;
@@ -65,6 +70,46 @@ pub fn ProviderRef(comptime T: type) type {
         pub fn resolve(self: Self, service: *AssetService) !TypedAssetHandle(T) {
             const handle = try self.provider.resolve(self.provider.context, service, self.uri);
             return reference.validateHandle(T, service, handle);
+        }
+    };
+}
+
+/// Returns the provider whose name is the scheme of `uri`, or `null` when there is no registry, the URI does not
+/// parse, or no provider has that name. The scheme comparison is exact, as provider names are.
+pub fn routeFor(registry: ?*const ProviderRegistry, uri: []const u8) ?Provider {
+    const reg = registry orelse return null;
+    const parsed = sources.AssetUri.parse(uri) catch return null;
+    return reg.find(parsed.scheme);
+}
+
+/// Reference whose URI is resolved by the provider named after its scheme when one is registered, and by the default
+/// `AssetRef` resolution otherwise. `LeaseTable.acquire` accepts it like any other reference.
+///
+/// Errors of `resolve`: a provider's own errors when one is routed; otherwise the errors of `AssetRef.resolve`, where
+/// a scheme with no source and an asset that is not loaded report `UnknownAsset`. A binding diagnostic names the URI.
+pub fn RoutedRef(comptime T: type) type {
+    return struct {
+        /// Registry consulted for a provider named by the scheme. `null` means that no provider routes.
+        registry: ?*const ProviderRegistry,
+        /// Author-written or normalized URI. Borrowed.
+        uri: []const u8,
+
+        /// Asset type this reference expects.
+        pub const Asset = T;
+
+        const Self = @This();
+
+        /// Pairs `registry` with `uri`. Nothing is copied or loaded.
+        pub fn init(registry: ?*const ProviderRegistry, uri: []const u8) Self {
+            return .{ .registry = registry, .uri = uri };
+        }
+
+        /// Resolves the URI through its routed provider, or by default resolution. Retains nothing.
+        pub fn resolve(self: Self, service: *AssetService) !TypedAssetHandle(T) {
+            if (routeFor(self.registry, self.uri)) |provider| {
+                return ProviderRef(T).init(provider, self.uri).resolve(service);
+            }
+            return reference.AssetRef(T).init(self.uri).resolve(service);
         }
     };
 }

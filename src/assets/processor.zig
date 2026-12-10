@@ -181,15 +181,25 @@ pub const ProcessorRegistry = struct {
     }
 };
 
-/// Binary cooked asset container (`"ZAST"` magic, format version 2, trailing CRC-32).
+/// Binary cooked asset container (`"ZAST"` magic, format version 3, trailing CRC-32).
+///
+/// Version 3 added `cache_key` to the header: the cook cache key of the asset (see `cook.cacheKey`) at the time it was
+/// cooked. A loader that knows the key of the current inputs compares it with the header and rejects a stale file.
+/// A zero key means the file was cooked without one (`cook`, `cookWithMeta`). A checked load compares it like any other
+/// key, so it is refused unless the expected key is zero too.
 pub const CookedAsset = struct {
     pub const magic: [4]u8 = .{ 'Z', 'A', 'S', 'T' };
-    pub const format_version: u32 = 2;
+    /// Current layout. Files of an older version are not read; re-cook them from source.
+    pub const format_version: u32 = 3;
+    /// Bytes before the kind: magic, version, content hash, processor version, settings hash and cache key.
+    const header_bytes: usize = 4 + 4 + 8 + 4 + 8 + 8;
 
     kind: []u8,
     content_hash: u64,
     processor_version: u32 = 1,
     settings_hash: u64 = 0,
+    /// Cook cache key recorded when the file was cooked, or `0` when it has none.
+    cache_key: u64 = 0,
     dependencies: [][]u8,
     payload: []u8,
 
@@ -214,13 +224,38 @@ pub const CookedAsset = struct {
     }
 
     /// Serializes an asset into the `"ZAST"` binary format with `processor_version`,
-    /// `settings_hash`, and a trailing CRC-32 checksum.
+    /// `settings_hash`, no cache key (zero), and a trailing CRC-32 checksum.
     pub fn cookWithMeta(
         allocator: std.mem.Allocator,
         kind: []const u8,
         content_hash: u64,
         processor_version: u32,
         settings_hash: u64,
+        dependencies: []const []const u8,
+        payload: []const u8,
+    ) ![]u8 {
+        return cookKeyed(allocator, kind, .{
+            .content_hash = content_hash,
+            .processor_version = processor_version,
+            .settings_hash = settings_hash,
+        }, dependencies, payload);
+    }
+
+    /// Header fields of a cooked file, as `cookKeyed` writes them. `cache_key` is the cook cache key of the inputs
+    /// that produced the payload, or `0` for none.
+    pub const Meta = struct {
+        content_hash: u64,
+        processor_version: u32 = 1,
+        settings_hash: u64 = 0,
+        cache_key: u64 = 0,
+    };
+
+    /// Serializes an asset into the `"ZAST"` binary format with the header of `meta`, the dependency URIs or paths in
+    /// `dependencies` (in order), and a trailing CRC-32 checksum. Errors: `CookedAssetTooLarge`, `OutOfMemory`.
+    pub fn cookKeyed(
+        allocator: std.mem.Allocator,
+        kind: []const u8,
+        meta: Meta,
         dependencies: []const []const u8,
         payload: []const u8,
     ) ![]u8 {
@@ -231,7 +266,7 @@ pub const CookedAsset = struct {
             return error.CookedAssetTooLarge;
         }
 
-        var total_len: usize = 4 + 4 + 8 + 4 + 8 + 4 + kind.len + 4 + 4 + payload.len + 4;
+        var total_len: usize = header_bytes + 4 + kind.len + 4 + 4 + payload.len + 4;
         for (dependencies) |dep| {
             if (dep.len > std.math.maxInt(u32)) return error.CookedAssetTooLarge;
             total_len += 4 + dep.len;
@@ -251,15 +286,19 @@ pub const CookedAsset = struct {
         cursor += 4;
 
         // Content hash
-        std.mem.writeInt(u64, out[cursor..][0..8], content_hash, .little);
+        std.mem.writeInt(u64, out[cursor..][0..8], meta.content_hash, .little);
         cursor += 8;
 
         // Processor version
-        std.mem.writeInt(u32, out[cursor..][0..4], processor_version, .little);
+        std.mem.writeInt(u32, out[cursor..][0..4], meta.processor_version, .little);
         cursor += 4;
 
         // Settings hash
-        std.mem.writeInt(u64, out[cursor..][0..8], settings_hash, .little);
+        std.mem.writeInt(u64, out[cursor..][0..8], meta.settings_hash, .little);
+        cursor += 8;
+
+        // Cook cache key
+        std.mem.writeInt(u64, out[cursor..][0..8], meta.cache_key, .little);
         cursor += 8;
 
         // Kind
@@ -299,8 +338,8 @@ pub const CookedAsset = struct {
     /// mismatch. A format change must bump `format_version`; the cook writer never replaces a published file with
     /// different bytes unless asked (see `cook.commitPublish`).
     pub fn loadCooked(allocator: std.mem.Allocator, bytes: []const u8) !CookedAsset {
-        // Minimum: magic(4) + version(4) + hash(8) + proc_ver(4) + settings_hash(8) + kind_len(4) + dep_count(4) + payload_len(4) + crc(4) = 44
-        if (bytes.len < 44) return error.InvalidCookedAsset;
+        // Minimum: header(header_bytes) + kind_len(4) + dep_count(4) + payload_len(4) + crc(4)
+        if (bytes.len < header_bytes + 16) return error.InvalidCookedAsset;
         if (!std.mem.eql(u8, bytes[0..4], &magic)) return error.InvalidCookedMagic;
 
         const version = std.mem.readInt(u32, bytes[4..8], .little);
@@ -320,6 +359,9 @@ pub const CookedAsset = struct {
         cursor += 4;
 
         const settings_hash = std.mem.readInt(u64, bytes[cursor..][0..8], .little);
+        cursor += 8;
+
+        const cache_key = std.mem.readInt(u64, bytes[cursor..][0..8], .little);
         cursor += 8;
 
         if (cursor + 4 > data_end) return error.InvalidCookedAsset;
@@ -366,6 +408,7 @@ pub const CookedAsset = struct {
             .content_hash = content_hash,
             .processor_version = processor_version,
             .settings_hash = settings_hash,
+            .cache_key = cache_key,
             .dependencies = deps,
             .payload = payload,
         };

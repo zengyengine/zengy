@@ -15,12 +15,18 @@
 //!
 //! A slot may name a provider (`DeclareOptions.provider`). Such a slot is resolved by the provider registered under
 //! that name in `BindingTable.registry`, and a missing name fails with `UnknownProvider` that names the provider.
+//! A slot that names no provider routes its URI by scheme: when `BindingTable.registry` has a provider named after the
+//! URI's scheme, that provider resolves it (see `providers.RoutedRef`). Otherwise the URI uses default resolution, and a
+//! URI that names nothing loadable fails with `UnknownAsset`, with the slot and URI in the report.
 //!
 //! Failures can be explained per slot: when `BindingTable.report` is set, a failed instancing records the template,
 //! the component, the field and the URI that failed. A successful call leaves the report cleared.
 //!
-//! Out of scope for this slice: hot reload, cook pipeline, prefab/scene/ZSN adapters, and declared-or-discovered
-//! dependency graphs. Those belong to the resolver of the later phases.
+//! Asynchronous instancing is `template_request.TemplateRequest`, which prepares the same slots on a task pool and
+//! commits them only when every slot holds a lease.
+//!
+//! Out of scope for this slice: hot reload, prefab/scene/ZSN adapters, and declared-or-discovered dependency graphs.
+//! Those belong to the resolver of the later phases.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -125,7 +131,8 @@ pub fn AssetTemplate(comptime T: type) type {
         };
 
         /// Resolved source of one slot for one instancing: the URI and, when set, the provider that resolves it.
-        const Target = struct {
+        /// Public for `template_request.TemplateRequest`, which resolves slots the same way.
+        pub const Target = struct {
             uri: []const u8,
             provider: ?[]const u8,
         };
@@ -190,7 +197,7 @@ pub fn AssetTemplate(comptime T: type) type {
         /// hand the tokens to the scope. If any step fails, every lease acquired so far is released and no entity remains.
         /// When `table.report` is set it is cleared first, and a failure fills it with the failing slot, or with only
         /// the template and component when the failure is not tied to a slot.
-        /// Errors: `UndeclaredAssetField`, `MissingAssetBinding`, `UnknownProvider`, `UnknownAsset`,
+        /// Errors: `UndeclaredAssetField`, `MissingAssetBinding`, `UnknownProvider`, `UnknownAsset`, `SubAssetNotFound`,
         /// `AssetTypeMismatch`, loader errors, `UriTooLong`, `error.OutOfMemory`, and World errors from `spawn` or `set`.
         pub fn instantiate(self: *const Self, scope: *bindings.EntityAssetBindings, table: BindingTable) !engine.EntityHandle {
             if (table.report) |out| out.* = .{};
@@ -264,7 +271,8 @@ pub fn AssetTemplate(comptime T: type) type {
 
         /// Source of the asset field `field`: the table binding, else the slot default, together with the slot's
         /// provider. `null` means the slot is optional and stays unbound. Errors: `UndeclaredAssetField`, `MissingAssetBinding`.
-        fn effectiveTarget(self: *const Self, table: BindingTable, field: []const u8) AssetTemplateError!?Target {
+        /// Public for `template_request.TemplateRequest`, so that both instancing paths resolve slots identically.
+        pub fn effectiveTarget(self: *const Self, table: BindingTable, field: []const u8) AssetTemplateError!?Target {
             const slot = self.findSlot(field) orelse return error.UndeclaredAssetField;
             if (table.find(field)) |uri| return Target{ .uri = uri, .provider = slot.provider };
             if (slot.uri) |uri| return Target{ .uri = uri, .provider = slot.provider };
@@ -272,13 +280,16 @@ pub fn AssetTemplate(comptime T: type) type {
             return null;
         }
 
-        /// Acquires the lease of one resolved slot: through the provider it names, or through default URI resolution.
-        /// Errors: `UnknownProvider` when the name is not registered in `table.registry`, and the scope's errors.
+        /// Acquires the lease of one resolved slot. A slot that names a provider is resolved by that provider, which must
+        /// be registered in `table.registry`. Any other slot routes its URI by scheme (see `EntityAssetBindings.bindRouted`).
+        /// Errors: `UnknownProvider` when the name is not registered, and the scope's errors.
         fn bindTarget(table: BindingTable, scope: *bindings.EntityAssetBindings, comptime FieldType: type, target: Target) !FieldType {
-            const name = target.provider orelse return scope.bind(FieldType.Asset, target.uri);
-            const registry = table.registry orelse return error.UnknownProvider;
-            const provider = registry.find(name) orelse return error.UnknownProvider;
-            return scope.bindVia(FieldType.Asset, provider, target.uri);
+            if (target.provider) |name| {
+                const registry = table.registry orelse return error.UnknownProvider;
+                const provider = registry.find(name) orelse return error.UnknownProvider;
+                return scope.bindVia(FieldType.Asset, provider, target.uri);
+            }
+            return scope.bindRouted(FieldType.Asset, table.registry, target.uri);
         }
 
         fn findSlot(self: *const Self, field: []const u8) ?*const Slot {

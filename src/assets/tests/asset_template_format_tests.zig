@@ -48,7 +48,7 @@ const Prop = struct {
 
 const mesh_uri = "project://models/crate.bin";
 const material_uri = "project://materials/wood.bin";
-const texture_uri = "project://textures/crate.bin#Main";
+const texture_uri = "project://textures/crate.bin";
 const owner: u64 = 93;
 
 /// Canonical text of `crate(.{})`. Any change to the format or to the defaults must update this text on purpose.

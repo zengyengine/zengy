@@ -25,8 +25,12 @@
 //! `cancel` and `deinit` join the loads they cancel, which waits for cooperative cancellation to finish. Cancelling
 //! while a load is running therefore may take as long as that loader takes to observe its token.
 //!
-//! Not covered: asynchronous `AssetTemplate` instancing (templates still instance synchronously), dependency
-//! graphs declared by templates, and provider-resolved references.
+//! Labels: a `#label` reference loads its base asset on the pool and resolves the label in `poll`, once the base is
+//! committed. A label the loader does not produce fails the request with `SubAssetNotFound`. Two labels of one asset
+//! share one load.
+//!
+//! Not covered: provider-resolved references (they need the owner thread and a registry, see `TemplateRequest`),
+//! and dependency graphs declared by templates. Asynchronous template instancing is `template_request.TemplateRequest`.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -110,8 +114,10 @@ pub fn ReferenceRequest(comptime T: type) type {
                     entry.lease = try scope.leases.acquire(scope.service, scope.owner, refs[index]);
                     continue;
                 }
-                if (earlierHas(self.entries.items[0..index], text)) continue;
-                const load = scope.service.requestLoad(pool, text) catch |err| {
+                // A duplicate, or another label of an asset that an earlier reference loads, waits for that load.
+                if (earlierLoads(self.entries.items[0..index], baseText(text))) continue;
+                // Loads are whole assets, so a `#label` loads its base asset here and resolves the label in `poll`.
+                const load = scope.service.requestLoad(pool, baseText(text)) catch |err| {
                     // The base asset is live but this label is not: resolve it synchronously, which reports a missing label.
                     if (err != error.AssetAlreadyLoaded) return err;
                     entry.lease = try scope.leases.acquire(scope.service, scope.owner, refs[index]);
@@ -156,8 +162,8 @@ pub fn ReferenceRequest(comptime T: type) type {
                     load.deinit();
                     entry.load = null;
                     _ = outcome catch |err| return self.fail(err);
-                } else if ((service.findByUri(entry.uri.text()) catch |err| return self.fail(err)) == null) {
-                    // A duplicate waits for its first occurrence, which is earlier in this loop and holds the load.
+                } else if ((service.findByUri(baseText(entry.uri.text())) catch |err| return self.fail(err)) == null) {
+                    // A duplicate waits for the load of its base asset, which an earlier reference started and holds.
                     waiting = true;
                     continue;
                 }
@@ -226,11 +232,18 @@ pub fn ReferenceRequest(comptime T: type) type {
             }
         }
 
-        fn earlierHas(earlier: []const Entry, text: []const u8) bool {
+        /// Whether an earlier reference holds a load of the base asset `base`.
+        fn earlierLoads(earlier: []const Entry, base: []const u8) bool {
             for (earlier) |entry| {
-                if (std.mem.eql(u8, entry.uri.text(), text)) return true;
+                if (entry.load != null and std.mem.eql(u8, baseText(entry.uri.text()), base)) return true;
             }
             return false;
         }
     };
+}
+
+/// The normalized URI without its `#label`. Normalized text is `scheme://path[#label]`, so the base is a prefix.
+/// Shared with `template_request.zig`, which loads and deduplicates by base asset the same way.
+pub fn baseText(text: []const u8) []const u8 {
+    return if (std.mem.indexOfScalar(u8, text, '#')) |index| text[0..index] else text;
 }
