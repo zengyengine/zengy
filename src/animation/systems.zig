@@ -41,12 +41,20 @@ pub const AnimationEventPayload = struct {
     weight: f32,
 };
 
-/// Payload posted as `animation.graph_state_transition` after automatic graph evaluation.
+/// Payload posted as `animation.graph_state_transition` after automatic graph evaluation. The optional transition
+/// details identify the exact controller transition selected on that tick; they remain empty for externally
+/// changed Animator states that did not come from a controller transition.
 pub const GraphStateTransitionEventPayload = struct {
     animator: engine.EntityHandle,
     layer: u8,
     from_state: u32,
     to_state: u32,
+    has_transition: bool = false,
+    /// Controller transition index, or `maxInt(u32)` if the selected index does not fit.
+    transition_index: u32 = std.math.maxInt(u32),
+    /// Configured duration in seconds; zero means an immediate switch.
+    transition_duration_s: f32 = 0,
+    transition_mode: state_machine_mod.TransitionMode = .crossfade,
 };
 
 /// Fallback payload posted for graph clip markers without a user payload.
@@ -1947,6 +1955,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
         anim.root_motion = root_motion_mod.RootMotionDelta.zero;
 
         const layer_count = @min(anim.layer_count, controller.state_machines.len);
+        var graph_transition_contexts: [assets_mod.Animator.MAX_LAYERS]?graph_instance_mod.GraphInstance.TransitionContext = @splat(null);
         for (0..layer_count) |li| {
             const layer = &anim.layers[li];
             const sm = &controller.state_machines[li];
@@ -1991,6 +2000,13 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
 
             if (sm_rt.current_state != prev_state_id) {
                 rt.root_extractors[li].reset();
+                if (step_res.chosen_transition) |chosen| {
+                    graph_transition_contexts[li] = .{
+                        .index = std.math.cast(u32, chosen.index) orelse std.math.maxInt(u32),
+                        .duration_s = chosen.duration_s,
+                        .mode = chosen.mode,
+                    };
+                }
             }
 
             // Emit clip events for the active state and any outgoing state interval.
@@ -2099,7 +2115,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
             for (anim.layers, 0..) |layer, index| {
                 _ = graph_instance.setRuntimeMask(index, if (index < anim.layer_count) layer.mask else null);
             }
-            try updateAnimatorGraphState(graph_instance, anim, controller);
+            try updateAnimatorGraphState(graph_instance, anim, controller, &graph_transition_contexts);
             if (rt.graph_root_handle != handle) {
                 rt.graph_root_extractor.reset();
                 rt.graph_root_handle = handle;
@@ -2145,6 +2161,7 @@ fn updateAnimatorGraphState(
     instance: *graph_instance_mod.GraphInstance,
     animator: *const assets_mod.Animator,
     controller: *const assets_mod.AnimationControllerAsset,
+    transition_contexts: *const [assets_mod.Animator.MAX_LAYERS]?graph_instance_mod.GraphInstance.TransitionContext,
 ) !void {
     for (instance.plan.steps) |step| {
         if (!std.mem.eql(u8, step.type_id, graph_builtins.ANIMATOR_STATE_ID)) continue;
@@ -2170,7 +2187,7 @@ fn updateAnimatorGraphState(
         }
         const selected = state_index orelse return error.InvalidAnimatorGraphState;
         if (selected >= 7) return error.GraphStateCapacityExceeded;
-        _ = instance.observeAnimatorState(@intCast(layer_index), current_state);
+        _ = instance.observeAnimatorStateWithContext(@intCast(layer_index), current_state, transition_contexts[layer_index]);
         try instance.setParam(step.node_name, "state_index", .{ .scalar = @floatFromInt(selected) });
     }
 }
@@ -2187,6 +2204,10 @@ fn drainGraphEvents(
                 .layer = transition.layer,
                 .from_state = transition.from_state,
                 .to_state = transition.to_state,
+                .has_transition = transition.transition != null,
+                .transition_index = if (transition.transition) |details| details.index else std.math.maxInt(u32),
+                .transition_duration_s = if (transition.transition) |details| details.duration_s else 0,
+                .transition_mode = if (transition.transition) |details| details.mode else .crossfade,
             };
             try ctx.events.post(.{
                 .name = "animation.graph_state_transition",

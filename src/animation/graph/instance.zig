@@ -13,6 +13,7 @@ const evaluator = @import("evaluator.zig");
 const pose_mod = @import("../pose.zig");
 const player_mod = @import("../player.zig");
 const clip_mod = @import("../clip.zig");
+const state_machine_mod = @import("../state_machine.zig");
 
 /// Errors reported by `GraphInstance.evaluate`.
 pub const InstanceError = error{
@@ -47,8 +48,19 @@ pub const GraphInstance = struct {
         node_hash: u64 = 0,
         clip_hash: u64 = 0,
     };
+    /// Controller transition context copied into the fixed event queue without allocation.
+    pub const TransitionContext = struct {
+        index: u32,
+        duration_s: f32,
+        mode: state_machine_mod.TransitionMode,
+    };
     pub const Event = union(enum) {
-        state_transition: struct { layer: u8, from_state: u32, to_state: u32 },
+        state_transition: struct {
+            layer: u8,
+            from_state: u32,
+            to_state: u32,
+            transition: ?TransitionContext = null,
+        },
         clip_marker: ClipMarkerEvent,
         graph_signal: struct { event_id: u32, time_s: f64, node_hash: u64 },
     };
@@ -170,7 +182,22 @@ pub const GraphInstance = struct {
 
     /// Records a state change once per Animator layer. The bounded queue drops newest events when full.
     /// Does not allocate. Returns whether a transition event was queued.
-    pub fn observeAnimatorState(self: *GraphInstance, layer: u8, state_id: u32) bool {
+    pub fn observeAnimatorState(
+        self: *GraphInstance,
+        layer: u8,
+        state_id: u32,
+    ) bool {
+        return self.observeAnimatorStateWithContext(layer, state_id, null);
+    }
+
+    /// Records a state change and includes the exact selected controller transition when available.
+    /// The bounded queue drops newest events when full. Does not allocate.
+    pub fn observeAnimatorStateWithContext(
+        self: *GraphInstance,
+        layer: u8,
+        state_id: u32,
+        transition: ?TransitionContext,
+    ) bool {
         if (layer >= self.observed_states.len) return false;
         const previous = self.observed_states[layer];
         self.observed_states[layer] = state_id;
@@ -181,7 +208,14 @@ pub const GraphInstance = struct {
                 return false;
             }
             const tail = (self.event_head + self.event_len) % event_capacity;
-            self.events[tail] = .{ .state_transition = .{ .layer = layer, .from_state = from, .to_state = state_id } };
+            self.events[tail] = .{
+                .state_transition = .{
+                    .layer = layer,
+                    .from_state = from,
+                    .to_state = state_id,
+                    .transition = transition,
+                },
+            };
             self.event_len += 1;
             return true;
         }

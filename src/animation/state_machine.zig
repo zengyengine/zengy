@@ -195,6 +195,15 @@ pub const EventInterval = struct {
 pub const StepResult = struct {
     outgoing_interval: ?EventInterval = null,
     active_interval: ?EventInterval = null,
+    /// Exact transition chosen this step, including zero-duration changes.
+    chosen_transition: ?ChosenTransition = null,
+};
+
+/// Details of the selected transition, captured before runtime state can clear it.
+pub const ChosenTransition = struct {
+    index: usize,
+    duration_s: f32,
+    mode: TransitionMode,
 };
 
 /// Mutable runtime execution state for an `AnimationStateMachine` (pure value type, zero heap allocations).
@@ -308,6 +317,11 @@ pub const StateMachineRuntime = struct {
 
         if (best_idx) |chosen_idx| {
             const tr = sm.transitions[chosen_idx];
+            result.chosen_transition = .{
+                .index = chosen_idx,
+                .duration_s = if (std.math.isFinite(tr.duration_s) and tr.duration_s > 0.0) tr.duration_s else 0.0,
+                .mode = tr.mode,
+            };
             // Consume triggers ONLY for the chosen transition.
             for (tr.conditions) |cond| {
                 if (cond.op == .triggered) {

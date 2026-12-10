@@ -1059,7 +1059,8 @@ test "Animator graph state adapter follows deterministic controller conditions a
         .{ .param_id = 77, .op = .is_true },
     };
     const transitions = [_]animation.StateTransition{
-        .{ .from_state = 10, .to_state = 20, .duration_s = 0.4, .conditions = &conditions },
+        .{ .from_state = 10, .to_state = 20, .duration_s = 0.4, .priority = 1, .conditions = &conditions },
+        .{ .from_state = 10, .to_state = 20, .duration_s = 0.8, .mode = .frozen_pose, .conditions = &conditions },
     };
     const state_machines = [_]animation.AnimationStateMachine{
         .{ .states = &states, .transitions = &transitions, .initial_state_id = 10 },
@@ -1117,6 +1118,10 @@ test "Animator graph state adapter follows deterministic controller conditions a
     try testing.expectEqual(@as(u32, 10), captured_transition.payload.from_state);
     try testing.expectEqual(@as(u32, 20), captured_transition.payload.to_state);
     try testing.expectEqual(@as(u8, 0), captured_transition.payload.layer);
+    try testing.expect(captured_transition.payload.has_transition);
+    try testing.expectEqual(@as(u32, 0), captured_transition.payload.transition_index);
+    try testing.expectApproxEqAbs(@as(f32, 0.4), captured_transition.payload.transition_duration_s, 0.0001);
+    try testing.expectEqual(animation.TransitionMode.crossfade, captured_transition.payload.transition_mode);
     try testing.expectApproxEqAbs(@as(f32, 5), h.service().getAnimatorPose(h.rig).?.getPose(0).translation[0], 0.0001);
     try testing.expectApproxEqAbs(@as(f32, 0), h.service().getAnimatorPose(h.rig).?.getPose(1).translation[0], 0.0001);
 
