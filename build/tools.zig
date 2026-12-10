@@ -64,6 +64,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     bench_mod.addImport("ui_core", ui_core_mod);
     bench_mod.addImport("scene", scene_mod);
     bench_mod.addImport("json_format", json_format_mod);
+    bench_mod.addImport("assets", assets_mod);
+    bench_mod.addImport("animation", mods.animation_mod);
+    bench_mod.addImport("prism", mods.prism_mod);
 
     const bench_exe = b.addExecutable(.{
         .name = "zengy-bench",
