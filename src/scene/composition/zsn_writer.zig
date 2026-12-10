@@ -192,7 +192,7 @@ const Plan = struct {
     fn emit(self: *Plan, out: *Out) WriteError!void {
         @memset(self.dependency_used, false);
         try out.bytes("zsn ");
-        try out.decimal(u32, zsn.supported_version);
+        try out.decimal(u32, zsn.version_1);
         try out.bytes(";\nscene ");
         try out.bytes(self.def.name);
         const roots = self.childRange(null);

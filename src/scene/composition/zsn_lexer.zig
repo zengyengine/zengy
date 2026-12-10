@@ -37,6 +37,12 @@ pub const Tag = enum {
     dot,
     arrow,
     at,
+    /// `/` between the segments of a patch target. A `//` comment never reaches this token.
+    slash,
+    /// `$` in front of a parameter name (grammar version 2).
+    dollar,
+    /// `=` before a parameter default (grammar version 2).
+    equals,
     eof,
 };
 
@@ -84,6 +90,9 @@ pub const Lexer = struct {
             ',' => return self.punct(.comma, 1),
             '.' => return self.punct(.dot, 1),
             '@' => return self.punct(.at, 1),
+            '/' => return self.punct(.slash, 1),
+            '$' => return self.punct(.dollar, 1),
+            '=' => return self.punct(.equals, 1),
             '-' => {
                 if (self.byteAt(start + 1) == '>') return self.punct(.arrow, 2);
                 return self.number();
