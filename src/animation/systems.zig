@@ -15,6 +15,7 @@ const parameters_mod = @import("parameters.zig");
 const blend_space_mod = @import("blend_space.zig");
 const layers_mod = @import("layers.zig");
 const graph_instance_mod = @import("graph/instance.zig");
+const graph_builtins = @import("graph/builtins.zig");
 
 pub const SetAdvance = engine.scheduler.SystemSet("animation.advance");
 pub const SetApply = engine.scheduler.SystemSet("animation.apply");
@@ -1912,9 +1913,51 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
         // exactly once, so the ordinary apply system observes the final pose without a second graph schedule.
         if (anim.graph_handle) |handle| {
             const graph_instance = try svc.graphForAnimator(handle, row.entity);
+            try updateAnimatorGraphState(graph_instance, anim, controller);
             try evaluateRegisteredGraph(graph_instance, &rt.pose_buffer, &rt.blend_pose_a, eff_dt);
         }
     }
+}
+
+/// Supplies the existing controller state selected by its conditions to any graph Animator-state adapter nodes.
+fn updateAnimatorGraphState(
+    instance: *graph_instance_mod.GraphInstance,
+    animator: *const assets_mod.Animator,
+    controller: *const assets_mod.AnimationControllerAsset,
+) !void {
+    for (instance.plan.steps) |step| {
+        if (!std.mem.eql(u8, step.type_id, graph_builtins.ANIMATOR_STATE_ID)) continue;
+        const layer_param = paramValue(step.param_names, step.params, "layer") orelse return error.InvalidAnimatorGraphState;
+        const layer_value = switch (layer_param) {
+            .scalar => |value| value,
+            else => return error.InvalidAnimatorGraphState,
+        };
+        if (!std.math.isFinite(layer_value) or layer_value < 0 or layer_value > 3 or @trunc(layer_value) != layer_value) {
+            return error.InvalidAnimatorGraphState;
+        }
+        const layer_index: usize = @intFromFloat(layer_value);
+        if (layer_index >= animator.layer_count or layer_index >= controller.state_machines.len) return error.InvalidAnimatorGraphState;
+
+        const sm = &controller.state_machines[layer_index];
+        const current_state = animator.layers[layer_index].state_machine.current_state;
+        var state_index: ?usize = null;
+        for (sm.states, 0..) |state, index| {
+            if (state.id == current_state) {
+                state_index = index;
+                break;
+            }
+        }
+        const selected = state_index orelse return error.InvalidAnimatorGraphState;
+        if (selected >= 7) return error.GraphStateCapacityExceeded;
+        try instance.setParam(step.node_name, "state_index", .{ .scalar = @floatFromInt(selected) });
+    }
+}
+
+fn paramValue(names: []const []const u8, values: []const @import("graph/graph.zig").ParamValue, wanted: []const u8) ?@import("graph/graph.zig").ParamValue {
+    for (names, values) |name, value| {
+        if (std.mem.eql(u8, name, wanted)) return value;
+    }
+    return null;
 }
 
 /// Evaluates a registered skeleton graph over the just-composed controller pose and replaces the pose atomically.

@@ -3,11 +3,10 @@
 //! The set is deliberately small: constant sources, a clip sampler, a weighted pose blend, an additive pose
 //! composition, a one-dimensional blend space, a four-sample two-dimensional blend space that wraps
 //! `blend_space.BlendSpace2D`, an Animator bone source (A08.3), a whole-skeleton Animator source and sink,
-//! and the graph output, plus the override and additive layer nodes, which wrap `layers.composeBone`. Built-ins go
-//! through `NodeRegistry.register` like any other node type. The state machine is not wrapped: it needs per-instance
-//! node state, a parameter set for its conditions and a serializable transition definition, none of which the graph
-//! has yet. IK solvers are not wrapped either: their public functions take world-space vectors, not poses. Layer
-//! masks and retargeting are not part of this slice.
+//! and the graph output, plus the override, additive, state-selection and skeleton-edit nodes. The Animator state
+//! adapter feeds the existing deterministic controller state machine's selected state to the graph's per-instance
+//! crossfade node; controller transitions remain the source of conditions and priorities. IK solvers are not wrapped
+//! because their public functions take world-space vectors, not poses. Layer masks and retargeting are not part of this slice.
 
 const std = @import("std");
 const graph = @import("graph.zig");
@@ -103,6 +102,10 @@ pub const LAYER_OVERRIDE_ID = "builtin.layer_override";
 pub const LAYER_ADDITIVE_ID = "builtin.layer_additive";
 /// Type ID of the per-instance state machine node. It selects one of seven pose inputs and crossfades on change.
 pub const STATE_MACHINE_ID = "builtin.state_machine";
+/// Type ID of the Animator state index source, updated by the Animator graph integration each frame.
+pub const ANIMATOR_STATE_ID = "builtin.animator_state";
+/// Type ID of the skeleton node that copies a base skeleton and replaces one target with a pose input.
+pub const SKELETON_SET_BONE_ID = "builtin.skeleton_set_bone";
 
 const constant_scalar_params = [_]ParamDesc{
     .{ .name = "value", .kind = .scalar, .default = .{ .scalar = 0 } },
@@ -191,6 +194,17 @@ const state_machine_inputs = [_]PinDesc{
 };
 const state_machine_params = [_]ParamDesc{
     .{ .name = "crossfade_duration", .kind = .scalar, .default = .{ .scalar = 0.2 } },
+};
+const animator_state_params = [_]ParamDesc{
+    .{ .name = "layer", .kind = .scalar, .default = .{ .scalar = 0 } },
+    .{ .name = "state_index", .kind = .scalar, .default = .{ .scalar = 0 } },
+};
+const skeleton_set_bone_inputs = [_]PinDesc{
+    .{ .name = "base", .pin_type = .skeleton_pose },
+    .{ .name = "pose", .pin_type = .pose },
+};
+const skeleton_set_bone_params = [_]ParamDesc{
+    .{ .name = "target", .kind = .target },
 };
 const layer_params = [_]ParamDesc{
     .{ .name = "default_weight", .kind = .scalar, .default = .{ .scalar = 1.0 } },
@@ -288,6 +302,20 @@ const state_machine_desc: NodeDescriptor = .{
     .evaluate = evalStateMachine,
     .validate = validateStateMachine,
 };
+const animator_state_desc: NodeDescriptor = .{
+    .id = ANIMATOR_STATE_ID,
+    .output = .{ .name = "out", .pin_type = .scalar },
+    .params = &animator_state_params,
+    .evaluate = evalAnimatorState,
+    .validate = validateAnimatorState,
+};
+const skeleton_set_bone_desc: NodeDescriptor = .{
+    .id = SKELETON_SET_BONE_ID,
+    .inputs = &skeleton_set_bone_inputs,
+    .output = .{ .name = "out", .pin_type = .skeleton_pose },
+    .params = &skeleton_set_bone_params,
+    .evaluate = evalSkeletonSetBone,
+};
 
 /// Registers every built-in node type in `registry`, in the order listed in this file. The newest types come
 /// last so the registry indices of older types do not change.
@@ -307,6 +335,8 @@ pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.Reg
     _ = try registry.register(layer_override_desc);
     _ = try registry.register(layer_additive_desc);
     _ = try registry.register(state_machine_desc);
+    _ = try registry.register(animator_state_desc);
+    _ = try registry.register(skeleton_set_bone_desc);
 }
 
 const StateMachineNodeState = struct {
@@ -367,6 +397,40 @@ fn evalStateMachine(ctx: *const NodeContext) NodeError!?PinValue {
     state.last_pose = result;
     if (alpha >= 1) state.transitioning = false;
     return PinValue{ .pose = result };
+}
+
+fn validateAnimatorState(params: []const graph.ParamValue) node_registry.ValidateError!void {
+    const layer = switch (params[0]) {
+        .scalar => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    const state_index = switch (params[1]) {
+        .scalar => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    if (!std.math.isFinite(layer) or layer < 0 or layer > 3 or @trunc(layer) != layer) return error.InvalidParamValue;
+    if (!std.math.isFinite(state_index) or state_index < 0 or state_index > 6 or @trunc(state_index) != state_index) return error.InvalidParamValue;
+}
+
+fn evalAnimatorState(ctx: *const NodeContext) NodeError!?PinValue {
+    return PinValue{ .scalar = try scalarParam(ctx, 1) };
+}
+
+fn evalSkeletonSetBone(ctx: *const NodeContext) NodeError!?PinValue {
+    const base = switch (ctx.inputs[0] orelse return error.MissingInput) {
+        .skeleton_pose => |poses| poses,
+        else => return error.ValueTypeMismatch,
+    };
+    const pose = try requiredPose(ctx, 1);
+    const source = ctx.pose_source orelse return error.MissingPoseSource;
+    const target = try targetParam(ctx, 0);
+    if (base.len != source.bone_count) return error.ValueTypeMismatch;
+    const output = ctx.skeleton_out orelse return error.ValueTypeMismatch;
+    if (output.len != base.len) return error.ValueTypeMismatch;
+    const bone = source.findBoneByTargetId(target) orelse return error.UnknownPoseTarget;
+    @memcpy(output, base);
+    output[bone] = pose;
+    return PinValue{ .skeleton_pose = output };
 }
 
 fn scalarParam(ctx: *const NodeContext, index: usize) NodeError!f32 {

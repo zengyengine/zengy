@@ -742,6 +742,85 @@ test "Animator graph_handle evaluates once in the runtime advance and owns one e
     try testing.expectEqual(@as(f64, 2 * dt), h.service().graphTime(handle).?);
 }
 
+test "Animator graph state adapter follows deterministic controller conditions and crossfades per instance" {
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+
+    const clip_id = try h.service().registerClip(try makeRigClip(testing.allocator));
+    const parameters = [_]animation.parameters.ParameterDef{
+        .{ .id = 77, .name = "go", .default_value = .{ .bool_ = false } },
+    };
+    const states = [_]animation.AnimationState{
+        .{ .id = 10, .name = "idle", .kind = .{ .clip = clip_id } },
+        .{ .id = 20, .name = "run", .kind = .{ .clip = clip_id } },
+    };
+    const conditions = [_]animation.TransitionCondition{
+        .{ .param_id = 77, .op = .is_true },
+    };
+    const transitions = [_]animation.StateTransition{
+        .{ .from_state = 10, .to_state = 20, .duration_s = 0.4, .conditions = &conditions },
+    };
+    const state_machines = [_]animation.AnimationStateMachine{
+        .{ .states = &states, .transitions = &transitions, .initial_state_id = 10 },
+    };
+    const controller = try h.service().registerController(.{
+        .name = "conditioned_graph_controller",
+        .parameters = &parameters,
+        .state_machines = &state_machines,
+    });
+    h.animator().controller_id = controller;
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    const start_pose = BonePose{ .translation = .{ 0, 0, 0 } };
+    const run_pose = BonePose{ .translation = .{ 8, 0, 0 } };
+    try b.addNode("idle", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = start_pose } }});
+    try b.addNode("run", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = run_pose } }});
+    try b.addNode("selected", builtins.ANIMATOR_STATE_ID, &.{
+        .{ .name = "layer", .value = .{ .scalar = 0 } },
+        .{ .name = "state_index", .value = .{ .scalar = 0 } },
+    });
+    try b.addNode("crossfade", builtins.STATE_MACHINE_ID, &.{.{ .name = "crossfade_duration", .value = .{ .scalar = 0.4 } }});
+    try b.addNode("base", builtins.ANIMATOR_SKELETON_ID, &.{});
+    try b.addNode("replace", builtins.SKELETON_SET_BONE_ID, &.{.{ .name = "target", .value = .{ .target = spineId() } }});
+    try b.addNode("result", builtins.SKELETON_OUTPUT_ID, &.{});
+    try b.connect("idle", "out", "crossfade", "state0");
+    try b.connect("run", "out", "crossfade", "state1");
+    try b.connect("selected", "out", "crossfade", "selection");
+    try b.connect("base", "out", "replace", "base");
+    try b.connect("crossfade", "out", "replace", "pose");
+    try b.connect("replace", "out", "result", "in");
+    try b.setOutput("result");
+    var graph_asset = b.finish();
+    defer graph_asset.deinit();
+    var instance = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner,
+        try animation.compileGraph(testing.allocator, &registry, &graph_asset, null),
+    );
+    const handle = try h.service().registerGraphInstance(&instance);
+    h.animator().graph_handle = handle;
+
+    try h.tick();
+    try testing.expectApproxEqAbs(@as(f32, 0), h.service().getAnimatorPose(h.rig).?.getPose(0).translation[0], 0.0001);
+    try testing.expect(h.animator().params.setBool(77, true));
+
+    try h.tick();
+    try testing.expectEqual(@as(u32, 20), h.animator().layers[0].state_machine.current_state);
+    try testing.expectApproxEqAbs(@as(f32, 5), h.service().getAnimatorPose(h.rig).?.getPose(0).translation[0], 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 0), h.service().getAnimatorPose(h.rig).?.getPose(1).translation[0], 0.0001);
+
+    try h.tick();
+    try testing.expectApproxEqAbs(@as(f32, 8), h.service().getAnimatorPose(h.rig).?.getPose(0).translation[0], 0.0001);
+    try testing.expectEqual(@as(f64, 3 * dt), h.service().graphTime(handle).?);
+}
+
 test "skeleton size mismatch returns PoseSizeMismatch and leaves the pose buffer and graph time unchanged" {
     var h: Harness = undefined;
     try h.init(testing.allocator);
