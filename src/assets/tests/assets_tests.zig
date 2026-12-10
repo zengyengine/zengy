@@ -554,6 +554,86 @@ test "relative asset path normalization reports allocation failures without part
     try testing.expect(saw_success);
 }
 
+test "AssetUri normalization is idempotent for bounded seeded URI mutations" {
+    var prng = std.Random.DefaultPrng.init(0xA55E7_004);
+    const random = prng.random();
+    const segment_names = [_][]const u8{ "models", "hero", "mesh.glb", "textures", "albedo.png" };
+    for (0..192) |_| {
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(testing.allocator);
+        if (random.boolean()) {
+            const scheme = if (random.boolean()) "Project" else "MEMORY";
+            try raw.appendSlice(testing.allocator, scheme);
+            try raw.appendSlice(testing.allocator, "://");
+        }
+
+        var depth: usize = 0;
+        const count = 1 + random.uintLessThan(usize, 8);
+        for (0..count) |index| {
+            if (index > 0) {
+                const separator: u8 = if (random.boolean()) '/' else '\\';
+                try raw.append(testing.allocator, separator);
+                if (random.boolean()) try raw.append(testing.allocator, separator);
+            }
+            switch (random.uintLessThan(u8, 5)) {
+                0 => try raw.appendSlice(testing.allocator, "."),
+                1 => if (depth > 0) {
+                    try raw.appendSlice(testing.allocator, "..");
+                    depth -= 1;
+                } else {
+                    const name = segment_names[random.uintLessThan(usize, segment_names.len)];
+                    try raw.appendSlice(testing.allocator, name);
+                    depth += 1;
+                },
+                else => {
+                    const name = segment_names[random.uintLessThan(usize, segment_names.len)];
+                    try raw.appendSlice(testing.allocator, name);
+                    depth += 1;
+                },
+            }
+        }
+        if (depth == 0) try raw.appendSlice(testing.allocator, "/models/fallback.bin");
+        if (random.boolean()) {
+            try raw.append(testing.allocator, '#');
+            try raw.appendSlice(testing.allocator, if (random.boolean()) "Mesh0" else "material_main");
+        }
+        try testing.expect(raw.items.len < 256);
+
+        const normalized = try assets.AssetUri.normalize(testing.allocator, raw.items);
+        defer testing.allocator.free(normalized);
+        const parsed = try assets.AssetUri.parse(normalized);
+        try testing.expect(std.mem.eql(u8, parsed.scheme, "project") or std.mem.eql(u8, parsed.scheme, "memory"));
+        try testing.expect(parsed.path.len > 0);
+        const normalized_again = try assets.AssetUri.normalize(testing.allocator, normalized);
+        defer testing.allocator.free(normalized_again);
+        try testing.expectEqualStrings(normalized, normalized_again);
+    }
+}
+
+test "AssetUri normalization reports allocation failures and retries cleanly" {
+    const uri = "Project://models/characters/./hero/../hero.glb#Mesh0";
+    const expected = try assets.AssetUri.normalize(testing.allocator, uri);
+    defer testing.allocator.free(expected);
+
+    var completed = false;
+    var fail_at: usize = 0;
+    while (fail_at < 64 and !completed) : (fail_at += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        if (assets.AssetUri.normalize(failing.allocator(), uri)) |normalized| {
+            defer failing.allocator().free(normalized);
+            try testing.expectEqualStrings(expected, normalized);
+            completed = true;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            failing.fail_index = std.math.maxInt(usize);
+            const retry = try assets.AssetUri.normalize(failing.allocator(), uri);
+            defer failing.allocator().free(retry);
+            try testing.expectEqualStrings(expected, retry);
+        }
+    }
+    try testing.expect(completed);
+}
+
 test "AssetLoaderVTable, sub-assets, relative dependencies, ImportSettings, diagnostics, and rollback" {
     const MaterialData = struct {
         scale: u32,

@@ -608,6 +608,78 @@ test "reflection codec fuzz: 800 seeded mutations decode to a value or an error 
     try testing.expect(rejected > 0);
 }
 
+test "reflection codec seeded values round-trip across reflected shapes" {
+    var prng = std.Random.DefaultPrng.init(0xC0DEC0DE);
+    const random = prng.random();
+    for (0..192) |_| {
+        const value = FuzzStore{
+            .capacity = random.int(u8),
+            .items = .{
+                .{ .id = random.int(u32), .amount = random.int(u32) },
+                .{ .id = random.int(u32), .amount = random.int(u32) },
+            },
+            .slot = switch (random.uintLessThan(u8, 3)) {
+                0 => .empty,
+                1 => .{ .item = .{ .id = random.int(u32), .amount = random.int(u32) } },
+                else => .{ .count = random.int(u16) },
+            },
+            .owner = if (random.boolean()) .{ .id = random.int(u32), .amount = random.int(u32) } else null,
+            // Use finite exactly representable values so equality checks the serialized value, not NaN semantics.
+            .weight = @as(f32, @floatFromInt(random.int(i16))) / 16.0,
+        };
+        const bytes = try codec.encodeTyped(FuzzStore, testing.allocator, value, .{});
+        defer testing.allocator.free(bytes);
+        const restored = try codec.decodeTyped(FuzzStore, testing.allocator, bytes, .{});
+        try testing.expectEqualDeep(value, restored);
+    }
+}
+
+test "reflection codec encode and decode return OOM at every allocator failure and retry" {
+    const value = FuzzStore{
+        .capacity = 17,
+        .items = .{ .{ .id = 0x12345678, .amount = 9 }, .{ .id = 11, .amount = 0xabcdef01 } },
+        .slot = .{ .count = 65500 },
+        .owner = .{ .id = 99, .amount = 101 },
+        .weight = 2.25,
+    };
+    const bytes = try codec.encodeTyped(FuzzStore, testing.allocator, value, .{});
+    defer testing.allocator.free(bytes);
+
+    var encode_completed = false;
+    var encode_fail_at: usize = 0;
+    while (encode_fail_at < 256 and !encode_completed) : (encode_fail_at += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = encode_fail_at });
+        if (codec.encodeTyped(FuzzStore, failing.allocator(), value, .{})) |encoded| {
+            defer failing.allocator().free(encoded);
+            try testing.expectEqualSlices(u8, bytes, encoded);
+            encode_completed = true;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            failing.fail_index = std.math.maxInt(usize);
+            const retry = try codec.encodeTyped(FuzzStore, failing.allocator(), value, .{});
+            defer failing.allocator().free(retry);
+            try testing.expectEqualSlices(u8, bytes, retry);
+        }
+    }
+    try testing.expect(encode_completed);
+
+    var decode_completed = false;
+    var decode_fail_at: usize = 0;
+    while (decode_fail_at < 256 and !decode_completed) : (decode_fail_at += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = decode_fail_at });
+        if (codec.decodeTyped(FuzzStore, failing.allocator(), bytes, .{})) |decoded| {
+            try testing.expectEqualDeep(value, decoded);
+            decode_completed = true;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            failing.fail_index = std.math.maxInt(usize);
+            const retry = try codec.decodeTyped(FuzzStore, failing.allocator(), bytes, .{});
+            try testing.expectEqualDeep(value, retry);
+        }
+    }
+    try testing.expect(decode_completed);
+}
+
 test "codec rejects an oversized payload or element count before allocating" {
     const bytes = try codec.encodeTyped(FuzzStore, testing.allocator, .{}, .{});
     defer testing.allocator.free(bytes);
