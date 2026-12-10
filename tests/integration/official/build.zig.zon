@@ -6,7 +6,7 @@
     .dependencies = .{
         .character_pkg = .{
             .url = "https://github.com/zengyengine/character/archive/refs/tags/v0.2.0.tar.gz",
-            .hash = "N-V-__8AAAUIAgBanI2hW-pRuMSUTg5_UY-EvWRBf8r55sfN",
+            .hash = "character-0.2.0-nz3rAQUIAgAur5D-LrTyLS-n-bK1tNs7if2TMYJnSNom",
             .lazy = true,
         },
         .navigation_pkg = .{
