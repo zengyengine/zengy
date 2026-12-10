@@ -104,6 +104,8 @@ pub const applyIKSystem = ik.applyIKSystem;
 pub const ControllerValidationError = assets.ControllerValidationError;
 pub const AnimationControllerAsset = assets.AnimationControllerAsset;
 pub const Animator = assets.Animator;
+/// Stable handle of a per-Animator graph instance registered with `AnimationService`.
+pub const GraphHandle = systems.GraphHandle;
 
 // Extensible animation graph framework (A08): graph asset, registry, compiler, evaluator and instance.
 /// Shared pin, parameter and limit types of the animation graph framework.

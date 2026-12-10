@@ -184,6 +184,9 @@ pub const Animator = struct {
     pub const MAX_LAYERS: usize = 4;
 
     controller_id: u64 = 0,
+    /// Optional handle of a per-Animator `GraphInstance` registered in `AnimationService`.
+    /// The instance is evaluated once after the controller pose is composed and before Animator apply.
+    graph_handle: ?u64 = null,
     params: parameters.ParameterSet = .{},
     layers: [MAX_LAYERS]layers.AnimationLayer = @splat(.{}),
     layer_count: usize = 0,

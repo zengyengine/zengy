@@ -14,11 +14,13 @@
 //! - The output pose is caller-owned. Create it once with `initOutputPose` and reuse it every frame.
 //!   Both evaluate functions copy into it without resizing. The first skeleton evaluation of a graph may
 //!   allocate the evaluator's skeleton storage (warm-up); later ones do not, unless the bone count grows.
-//! - The result is transient. It is not written back into the Animator's pose or into `LocalTransform3D`.
-//!   The caller decides what consumes it.
+//! - `evaluateForAnimator` and `evaluateSkeletonForAnimator` write into caller-owned output. The optional
+//!   `Animator.graph_handle` path instead runs a registered skeleton graph inside the normal advance system,
+//!   replacing the runtime pose that `animatorApplySystem` later writes to `LocalTransform3D`.
 //!
-//! Schedule: call `evaluateForAnimator` or `evaluateSkeletonForAnimator` after the Animator advance system of
-//! the frame and before any code that reads the output pose. Evaluate each graph at most once per entity per frame.
+//! Schedule: manual evaluate functions run after Animator advance and before consumers read the output. Registered
+//! graph handles are evaluated once by `animatorAdvanceSystem`; use either the automatic handle or a manual helper
+//! for a given Animator in a frame.
 //!
 //! Thread safety: not thread-safe. Every function here reads or writes the animation service and the
 //! world, so call them from the thread that runs the Animator systems.
@@ -170,6 +172,8 @@ pub fn evaluateSkeletonForAnimator(
 /// exactly once and its root-motion accumulator is left unchanged; this function does not extract or apply root motion.
 /// The instance remains caller-owned. The Animator output buffer is reused without allocation; a skeleton graph may
 /// still grow its own evaluator storage on the first call, as documented by `GraphInstance.evaluateWithPose`.
+/// Use this manual path only when `Animator.graph_handle` is null; a registered handle is already evaluated by the
+/// normal Animator advance system.
 /// Errors: `PoseSourceError`, `AnimatorRuntimeUnavailable`, `OutputTypeMismatch`, pose-size errors and graph evaluator
 /// errors (`InvalidDelta`, `ReleasedAsset`, `MissingPoseSource`, `OutOfMemory`, or node callback errors).
 pub fn evaluateGraphIntoAnimator(

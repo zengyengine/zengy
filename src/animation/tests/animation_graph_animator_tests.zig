@@ -703,6 +703,45 @@ test "skeleton pose output drives the Animator whole pose and every bone matches
     for (before, 0..) |pose, bone| try expectSameBits(pose, source.getPose(bone));
 }
 
+test "Animator graph_handle evaluates once in the runtime advance and owns one entity instance" {
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    var h: Harness = undefined;
+    try h.init(testing.allocator);
+    defer h.deinit();
+    try h.tickFrames(2);
+
+    var registry = try skeletonRegistry();
+    defer registry.deinit();
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildSkeletonOverAnimator(&b);
+    var asset = b.finish();
+    defer asset.deinit();
+    var instance = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner,
+        try animation.compileGraph(testing.allocator, &registry, &asset, null),
+    );
+    const handle = try h.service().registerGraphInstance(&instance);
+    h.animator().graph_handle = handle;
+
+    try h.tick();
+    try testing.expectEqual(@as(f64, dt), h.service().graphTime(handle).?);
+    const pose = h.service().getAnimatorPose(h.rig).?;
+    try testing.expectEqual(@as(usize, 2), pose.bone_count);
+    // At t=0.75 the controller puts Spine at x=1.5; the graph adds ten to each bone slot.
+    try testing.expectApproxEqAbs(@as(f32, 11.5), pose.getPose(0).translation[0], 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 20.0), pose.getPose(1).translation[0], 0.0001);
+
+    const second_owner = try h.app.world.spawn();
+    try h.app.world.set(second_owner, animation.Animator, .{ .controller_id = h.clip_ctrl, .graph_handle = handle });
+    try testing.expectError(error.GraphHandleAlreadyBound, h.tick());
+    // The first Animator still receives its one evaluation; the rejected second owner cannot advance the shared graph.
+    try testing.expectEqual(@as(f64, 2 * dt), h.service().graphTime(handle).?);
+}
+
 test "skeleton size mismatch returns PoseSizeMismatch and leaves the pose buffer and graph time unchanged" {
     var h: Harness = undefined;
     try h.init(testing.allocator);

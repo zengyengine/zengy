@@ -14,9 +14,18 @@ const root_motion_mod = @import("root_motion.zig");
 const parameters_mod = @import("parameters.zig");
 const blend_space_mod = @import("blend_space.zig");
 const layers_mod = @import("layers.zig");
+const graph_instance_mod = @import("graph/instance.zig");
 
 pub const SetAdvance = engine.scheduler.SystemSet("animation.advance");
 pub const SetApply = engine.scheduler.SystemSet("animation.apply");
+
+/// Stable key assigned to a registered graph instance. A graph instance is bound to one Animator entity on first use.
+pub const GraphHandle = u64;
+
+const GraphEntry = struct {
+    instance: *graph_instance_mod.GraphInstance,
+    owner_entity: ?u64 = null,
+};
 
 /// Event payload posted to `EventBus` under `"animation.event"` when a clip event is crossed.
 pub const AnimationEventPayload = struct {
@@ -152,6 +161,8 @@ pub const AnimationService = struct {
     next_controller_id: u64 = 1,
     animator_runtimes: std.AutoHashMapUnmanaged(u64, AnimatorRuntime) = .empty,
     scratch_gather: std.AutoHashMapUnmanaged(u64, std.ArrayList(TargetGatherEntry)) = .empty,
+    graph_instances: std.AutoHashMapUnmanaged(GraphHandle, GraphEntry) = .empty,
+    next_graph_handle: GraphHandle = 1,
 
     /// Initializes an empty `AnimationService` backed by `allocator`.
     pub fn init(allocator: std.mem.Allocator) AnimationService {
@@ -160,6 +171,13 @@ pub const AnimationService = struct {
 
     /// Releases all animator runtimes, controller arenas, registered clips, and scratch gather buffers.
     pub fn deinit(self: *AnimationService) void {
+        var git = self.graph_instances.valueIterator();
+        while (git.next()) |entry| {
+            _ = entry.instance.deinit();
+            self.allocator.destroy(entry.instance);
+        }
+        self.graph_instances.deinit(self.allocator);
+
         var rit = self.animator_runtimes.valueIterator();
         while (rit.next()) |rt| rt.deinit(self.allocator);
         self.animator_runtimes.deinit(self.allocator);
@@ -179,6 +197,51 @@ pub const AnimationService = struct {
         var sit = self.scratch_gather.valueIterator();
         while (sit.next()) |list| list.deinit(self.allocator);
         self.scratch_gather.deinit(self.allocator);
+    }
+
+    /// Registers and takes ownership of one graph `instance`, returning its stable handle.
+    /// Each handle may be bound to at most one Animator entity. On allocation failure `instance` stays caller-owned;
+    /// on success it is invalidated and released with this service or `unregisterGraphInstance`.
+    /// The graph instance's AssetService must outlive this service. Errors: `OutOfMemory`, `GraphHandleCapacityExceeded`.
+    pub fn registerGraphInstance(self: *AnimationService, instance: *graph_instance_mod.GraphInstance) !GraphHandle {
+        if (self.next_graph_handle == 0 or self.next_graph_handle == std.math.maxInt(GraphHandle)) return error.GraphHandleCapacityExceeded;
+        const holder = try self.allocator.create(graph_instance_mod.GraphInstance);
+        errdefer self.allocator.destroy(holder);
+        holder.* = instance.*;
+        try self.graph_instances.put(self.allocator, self.next_graph_handle, .{ .instance = holder });
+        const handle = self.next_graph_handle;
+        self.next_graph_handle += 1;
+        instance.* = undefined;
+        return handle;
+    }
+
+    /// Releases a registered graph instance. Clear the Animator's `graph_handle` before calling this.
+    /// Errors: `UnknownGraphHandle`.
+    pub fn unregisterGraphInstance(self: *AnimationService, handle: GraphHandle) error{UnknownGraphHandle}!void {
+        const entry = self.graph_instances.fetchRemove(handle) orelse return error.UnknownGraphHandle;
+        _ = entry.value.instance.deinit();
+        self.allocator.destroy(entry.value.instance);
+    }
+
+    /// Returns the accumulated evaluation time of a registered graph, or null for an unknown handle.
+    pub fn graphTime(self: *const AnimationService, handle: GraphHandle) ?f64 {
+        const entry = self.graph_instances.get(handle) orelse return null;
+        return entry.instance.time_s;
+    }
+
+    /// Binds a graph instance to its first Animator and returns its mutable runtime.
+    fn graphForAnimator(self: *AnimationService, handle: GraphHandle, entity: engine.EntityHandle) error{
+        UnknownGraphHandle,
+        GraphHandleAlreadyBound,
+    }!*graph_instance_mod.GraphInstance {
+        const entry = self.graph_instances.getPtr(handle) orelse return error.UnknownGraphHandle;
+        const key: u64 = @bitCast(entity);
+        if (entry.owner_entity) |owner_entity| {
+            if (owner_entity != key) return error.GraphHandleAlreadyBound;
+        } else {
+            entry.owner_entity = key;
+        }
+        return entry.instance;
     }
 
     /// Transfers ownership of `clip` into the registry with ref_count = 1 and returns its `clip_id`.
@@ -1844,7 +1907,35 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                 }
             }
         }
+
+        // An optional graph is the final pose producer for this Animator. It runs in this same advance system,
+        // exactly once, so the ordinary apply system observes the final pose without a second graph schedule.
+        if (anim.graph_handle) |handle| {
+            const graph_instance = try svc.graphForAnimator(handle, row.entity);
+            try evaluateRegisteredGraph(graph_instance, &rt.pose_buffer, &rt.blend_pose_a, eff_dt);
+        }
     }
+}
+
+/// Evaluates a registered skeleton graph over the just-composed controller pose and replaces the pose atomically.
+fn evaluateRegisteredGraph(
+    instance: *graph_instance_mod.GraphInstance,
+    pose: *pose_mod.PoseBuffer,
+    scratch: *pose_mod.PoseBuffer,
+    dt: f32,
+) !void {
+    if (instance.plan.output_type != .skeleton_pose) return error.GraphOutputTypeMismatch;
+    if (scratch.bone_count != pose.bone_count) return error.GraphPoseSizeMismatch;
+    const value = try instance.evaluateWithPose(dt, pose);
+    const graph_pose = switch (value) {
+        .skeleton_pose => |poses| poses,
+        else => return error.GraphOutputTypeMismatch,
+    };
+    if (graph_pose.len != pose.bone_count) return error.GraphPoseSizeMismatch;
+
+    scratch.copyFrom(pose) catch unreachable;
+    for (graph_pose, 0..) |bone_pose, index| scratch.setPose(index, bone_pose);
+    pose.copyFrom(scratch) catch unreachable;
 }
 
 fn computeAndUpdateGlobal(world: *engine.World, entity: engine.EntityHandle, depth: usize) ?[16]f32 {
