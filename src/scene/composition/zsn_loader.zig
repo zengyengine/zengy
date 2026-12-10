@@ -72,7 +72,11 @@ pub fn parseSourceWithResolver(
     var state: ResolveState = .{ .allocator = scratch.allocator(), .inner = resolver };
     var scene = zsn.parse(allocator, source, catalog, .{
         .source_name = name,
-        .resolver = if (resolver != null) .{ .context = &state, .resolve = resolveAndRecord } else null,
+        .resolver = if (resolver != null) .{
+            .context = &state,
+            .resolve = resolveAndRecord,
+            .resolve_document = resolveAndRecordDocument,
+        } else null,
     }, null) catch |err| {
         if (state.out_of_memory) return error.OutOfMemory;
         return err;
@@ -94,9 +98,18 @@ const ResolveState = struct {
 };
 
 fn resolveAndRecord(context: ?*anyopaque, reference: []const u8) zsn.ResolveError![]const u8 {
+    return (try resolveAndRecordDocument(context, reference)).text;
+}
+
+fn resolveAndRecordDocument(context: ?*anyopaque, reference: []const u8) zsn.ResolveError!zsn.ResolvedDocument {
     const state: *ResolveState = if (context) |raw| @ptrCast(@alignCast(raw)) else return error.Unreadable;
     const inner = state.inner orelse return error.NotFound;
-    const text = try inner.resolve(inner.context, reference);
+    const resolved = if (inner.resolve_document) |resolve_document|
+        try resolve_document(inner.context, reference)
+    else blk: {
+        const hash_at = std.mem.indexOfScalar(u8, reference, '#') orelse reference.len;
+        break :blk .{ .uri = reference[0..hash_at], .text = try inner.resolve(inner.context, reference) };
+    };
     const copy = state.allocator.dupe(u8, reference) catch {
         state.out_of_memory = true;
         return error.Unreadable;
@@ -105,7 +118,7 @@ fn resolveAndRecord(context: ?*anyopaque, reference: []const u8) zsn.ResolveErro
         state.out_of_memory = true;
         return error.Unreadable;
     };
-    return text;
+    return resolved;
 }
 
 const vtable: assets.AssetLoaderVTable = .{ .load = load };

@@ -139,7 +139,7 @@ pub const SourceRelationRemoval = struct {
 };
 
 /// One included document fetched while parsing a ZSN source, retained separately from the flattened definition.
-/// `uri` is the path portion of the authored include reference (the scene fragment is excluded).
+/// `uri` is the resolver's stable document identity, or the authored reference path for legacy resolvers.
 pub const ResolvedSourceDocument = struct {
     uri: []const u8,
     text: []const u8,

@@ -139,6 +139,17 @@ pub const ResolveError = error{
     Unreadable,
 };
 
+/// Text and stable asset identity returned by an identity-aware resolver. `uri` identifies the document itself,
+/// without a scene fragment; it is retained in `Definition.source_document.included_documents`.
+pub const ResolvedDocument = struct {
+    uri: []const u8,
+    text: []const u8,
+};
+
+fn noLegacyResolver(_: ?*anyopaque, _: []const u8) ResolveError![]const u8 {
+    return error.Unreadable;
+}
+
 /// Supplies the text of included documents. The parser calls `resolve` with the whole reference, such as
 /// `project://scenes/enemy.zsn#Enemy`, and the resolver decides how to find the document. The parser
 /// never performs IO itself.
@@ -147,7 +158,11 @@ pub const Resolver = struct {
     context: ?*anyopaque = null,
     /// Returns the ZSN text of the document named by `reference`. The text must stay valid until the
     /// top-level `parse` call returns, because the parser keeps slices of it.
-    resolve: *const fn (context: ?*anyopaque, reference: []const u8) ResolveError![]const u8,
+    resolve: *const fn (context: ?*anyopaque, reference: []const u8) ResolveError![]const u8 = noLegacyResolver,
+    /// Optional identity-aware resolver. When present, the parser uses this callback instead of `resolve` and
+    /// records the returned canonical document URI in source provenance. Existing resolvers may omit it; their
+    /// authored include path remains the fallback identity.
+    resolve_document: ?*const fn (context: ?*anyopaque, reference: []const u8) ResolveError!ResolvedDocument = null,
 };
 
 /// Options of `parse`.
@@ -1203,17 +1218,34 @@ const Parser = struct {
         const resolver = session.resolver orelse {
             return self.fail(error.NoIncludeResolver, reference_token.offset, "no include resolver was supplied to parse this document", raw);
         };
-        const text = resolver.resolve(resolver.context, reference) catch |err| {
-            const mapped: ParseError = switch (err) {
-                error.NotFound => error.IncludeNotFound,
-                error.Unreadable => error.IncludeUnreadable,
+        const resolved_document = if (resolver.resolve_document) |resolve_document|
+            resolve_document(resolver.context, reference) catch |err| {
+                const mapped: ParseError = switch (err) {
+                    error.NotFound => error.IncludeNotFound,
+                    error.Unreadable => error.IncludeUnreadable,
+                };
+                return self.fail(mapped, reference_token.offset, "the include resolver could not provide the referenced document", raw);
+            }
+        else
+            .{
+                .uri = reference[0..hash_at],
+                .text = resolver.resolve(resolver.context, reference) catch |err| {
+                    const mapped: ParseError = switch (err) {
+                        error.NotFound => error.IncludeNotFound,
+                        error.Unreadable => error.IncludeUnreadable,
+                    };
+                    return self.fail(mapped, reference_token.offset, "the include resolver could not provide the referenced document", raw);
+                },
             };
-            return self.fail(mapped, reference_token.offset, "the include resolver could not provide the referenced document", raw);
-        };
+
+        if (resolved_document.uri.len == 0 or std.mem.indexOfScalar(u8, resolved_document.uri, '#') != null) {
+            return self.fail(error.IncludeUnreadable, reference_token.offset, "the include resolver returned an invalid document identity", raw);
+        }
+        const text = resolved_document.text;
 
         // Retain the authored document separately from the flattened runtime scene. Multiple scene fragments
         // in one file share a single source-bundle entry; include calls and aliases remain in SourceDocument.includes.
-        const document_uri = reference[0..hash_at];
+        const document_uri = resolved_document.uri;
         var already_recorded = false;
         for (session.resolved_documents.items) |resolved| {
             if (std.mem.eql(u8, resolved.uri, document_uri)) {

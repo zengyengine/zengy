@@ -118,8 +118,9 @@ pub fn writeSourceBundle(allocator: std.mem.Allocator, source: SourceBundle) err
 }
 
 /// Creates a lossless bundle from a parsed definition and the source documents its resolver fetched.
-/// The caller supplies the stable URI of the root document; included-document URIs are captured from each
-/// authored include reference. Text for the root and every included document is copied into the owned result.
+/// The caller supplies the stable URI of the root document; included-document URIs come from the resolver's
+/// identity callback when available, otherwise from the authored include path. Text for the root and every
+/// included document is copied into the owned result.
 /// Errors: `MissingSourceDocument`, `InvalidSourceBundle`, `OutOfMemory`.
 pub fn writeParsedSourceBundle(
     allocator: std.mem.Allocator,

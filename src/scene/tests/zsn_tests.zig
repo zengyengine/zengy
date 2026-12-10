@@ -1362,6 +1362,15 @@ const TestDocuments = struct {
     fn resolver(self: *TestDocuments) zsn.Resolver {
         return .{ .context = self, .resolve = resolve };
     }
+
+    fn resolveCanonical(context: ?*anyopaque, reference: []const u8) zsn.ResolveError!zsn.ResolvedDocument {
+        const text = try resolve(context, reference);
+        return .{ .uri = "project://canonical/enemy.zsn", .text = text };
+    }
+
+    fn identityResolver(self: *TestDocuments) zsn.Resolver {
+        return .{ .context = self, .resolve_document = resolveCanonical };
+    }
 };
 
 /// Parameterised enemy. Health feeds both Health fields, and the weapon keeps its literal damage.
@@ -1711,6 +1720,24 @@ test "source bundle deduplicates multiple scene references to one included docum
     var bundle = try zsn_writer.writeParsedSourceBundle(testing.allocator, "project://scenes/outer.zsn", &parsed);
     defer bundle.deinit();
     try testing.expectEqual(@as(usize, 2), bundle.documents.len);
+}
+
+test "source bundle uses canonical resolver identity when provided" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    const source =
+        \\zsn 2;
+        \\scene Outer {
+        \\    include "project://scenes/enemy.zsn#Enemy" as enemy;
+        \\}
+    ;
+    var parsed = try zsn.parse(testing.allocator, source, &catalog, .{ .resolver = documents.identityResolver() }, null);
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 1), parsed.source_document.?.included_documents.len);
+    try testing.expectEqualStrings("project://canonical/enemy.zsn", parsed.source_document.?.included_documents[0].uri);
+    var bundle = try zsn_writer.writeParsedSourceBundle(testing.allocator, "project://scenes/outer.zsn", &parsed);
+    defer bundle.deinit();
+    try testing.expectEqualStrings("project://canonical/enemy.zsn", bundle.documents[1].uri);
+    try testing.expectEqualStrings(enemy_document, bundle.documents[1].text);
 }
 
 test "source bundle retains included documents independently with include provenance" {
