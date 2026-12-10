@@ -246,6 +246,65 @@ test "override layer over an Animator bone reads the source pose through the eva
     try expectSameBits(animation.blendPose(posed(3), posed(8), 0.25), try evaluateWith(&asset, &source));
 }
 
+test "graph-authored skeleton target mask blends only its selected bone and round-trips" {
+    const spine = animation.targetIdFromName("Spine");
+    const leg = animation.targetIdFromName("Leg");
+    const foot = animation.targetIdFromName("Foot");
+    var source = try animation.PoseBuffer.init(testing.allocator, 3);
+    defer source.deinit();
+    source.setTargetId(0, spine);
+    source.setTargetId(1, leg);
+    source.setTargetId(2, foot);
+    source.setPose(0, posed(3));
+    source.setPose(1, posed(4));
+    source.setPose(2, posed(6));
+
+    var b = GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try b.addNode("base", builtins.ANIMATOR_SKELETON_ID, &.{});
+    try b.addNode("layer_base", builtins.ANIMATOR_SKELETON_ID, &.{});
+    try addPoseConst(&b, "spine_layer", posed(8));
+    try b.addNode("layer_pose", builtins.SKELETON_SET_BONE_ID, &.{.{ .name = "target", .value = .{ .target = spine } }});
+    try addPoseConst(&b, "leg_layer", posed(9));
+    try b.addNode("layer_pose_b", builtins.SKELETON_SET_BONE_ID, &.{.{ .name = "target", .value = .{ .target = leg } }});
+    try b.addNode("mask", builtins.SKELETON_MASK_OVERRIDE_ID, &.{.{ .name = "target", .value = .{ .target = spine } }});
+    try b.addNode("mask_b", builtins.SKELETON_MASK_OVERRIDE_ID, &.{.{ .name = "target", .value = .{ .target = leg } }});
+    try b.addNode("result", builtins.SKELETON_OUTPUT_ID, &.{});
+    try b.connect("layer_base", "out", "layer_pose", "base");
+    try b.connect("spine_layer", "out", "layer_pose", "pose");
+    try b.connect("layer_pose", "out", "layer_pose_b", "base");
+    try b.connect("leg_layer", "out", "layer_pose_b", "pose");
+    try b.connect("base", "out", "mask", "base");
+    try b.connect("layer_pose_b", "out", "mask", "layer");
+    try b.connect("mask", "out", "mask_b", "base");
+    try b.connect("layer_pose_b", "out", "mask_b", "layer");
+    try b.connect("mask_b", "out", "result", "in");
+    try b.setOutput("result");
+    var asset = b.finish();
+    defer asset.deinit();
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    const encoded = try format.write(testing.allocator, &registry, &asset);
+    defer testing.allocator.free(encoded);
+    var restored = try format.read(testing.allocator, &registry, encoded, null);
+    defer restored.deinit();
+
+    var plan = try animation.compileGraph(testing.allocator, &registry, &restored, null);
+    defer plan.deinit();
+    var evaluator = animation.GraphEvaluator.init(testing.allocator);
+    defer evaluator.deinit();
+    try evaluator.prepare(&plan);
+    const value = try evaluator.evaluateWithPose(&plan, &.{}, &source, 1.0 / 60.0, 1.0 / 60.0);
+    const poses = switch (value) {
+        .skeleton_pose => |skeleton| skeleton,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(f32, 8), poses[0].translation[0]);
+    try testing.expectEqual(@as(f32, 9), poses[1].translation[0]);
+    try testing.expectEqual(@as(f32, 6), poses[2].translation[0]);
+}
+
 test "override layer rejects an unconnected layer pin and names it" {
     var b = GraphBuilder.init(testing.allocator);
     defer b.deinit();

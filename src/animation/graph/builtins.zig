@@ -109,6 +109,8 @@ pub const LAYER_ADDITIVE_ID = "builtin.layer_additive";
 pub const SKELETON_LAYER_OVERRIDE_ID = "builtin.skeleton_layer_override";
 /// Type ID of a full-skeleton additive layer that consumes the selected Animator runtime layer mask.
 pub const SKELETON_LAYER_ADDITIVE_ID = "builtin.skeleton_layer_additive";
+/// Type ID of an authored full-skeleton override mask. Chain one node per target to form an allow-list.
+pub const SKELETON_MASK_OVERRIDE_ID = "builtin.skeleton_mask_override";
 /// Type ID of the per-instance state machine node. It selects one of seven pose inputs and crossfades on change.
 pub const STATE_MACHINE_ID = "builtin.state_machine";
 /// Type ID of the Animator state index source, updated by the Animator graph integration each frame.
@@ -351,6 +353,18 @@ const skeleton_layer_additive_desc: NodeDescriptor = .{
     .evaluate = evalSkeletonLayerAdditive,
     .validate = validateSkeletonLayer,
 };
+const skeleton_mask_override_params = [_]ParamDesc{
+    .{ .name = "target", .kind = .target },
+    .{ .name = "default_weight", .kind = .scalar, .default = .{ .scalar = 1.0 } },
+};
+const skeleton_mask_override_desc: NodeDescriptor = .{
+    .id = SKELETON_MASK_OVERRIDE_ID,
+    .inputs = &skeleton_layer_override_inputs,
+    .output = .{ .name = "out", .pin_type = .skeleton_pose },
+    .params = &skeleton_mask_override_params,
+    .evaluate = evalSkeletonMaskOverride,
+    .validate = validateSkeletonMaskOverride,
+};
 const state_machine_desc: NodeDescriptor = .{
     .id = STATE_MACHINE_ID,
     .inputs = &state_machine_inputs,
@@ -403,6 +417,7 @@ pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.Reg
     _ = try registry.register(layer_additive_desc);
     _ = try registry.register(skeleton_layer_override_desc);
     _ = try registry.register(skeleton_layer_additive_desc);
+    _ = try registry.register(skeleton_mask_override_desc);
     _ = try registry.register(state_machine_desc);
     _ = try registry.register(animator_state_desc);
     _ = try registry.register(skeleton_set_bone_desc);
@@ -703,6 +718,31 @@ fn evalSkeletonLayerAdditive(ctx: *const NodeContext) NodeError!?PinValue {
         else
             base_bone;
     }
+    return PinValue{ .skeleton_pose = output };
+}
+
+fn validateSkeletonMaskOverride(params: []const graph.ParamValue) node_registry.ValidateError!void {
+    if (params.len != 2 or std.meta.activeTag(params[0]) != .target) return error.InvalidParamValue;
+    const weight = switch (params[1]) {
+        .scalar => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    if (!std.math.isFinite(weight)) return error.InvalidParamValue;
+}
+
+fn evalSkeletonMaskOverride(ctx: *const NodeContext) NodeError!?PinValue {
+    const base = try requiredSkeleton(ctx, 0);
+    const layer_pose = try requiredSkeleton(ctx, 1);
+    const weight = if (ctx.inputs[2]) |value| try requiredScalar(value) else try scalarParam(ctx, 1);
+    const source = ctx.pose_source orelse return error.MissingPoseSource;
+    const target = try targetParam(ctx, 0);
+    const bone = source.findBoneByTargetId(target) orelse return error.UnknownPoseTarget;
+    const output = ctx.skeleton_out orelse return error.ValueTypeMismatch;
+    if (base.len != source.bone_count or layer_pose.len != base.len or output.len != base.len) return error.ValueTypeMismatch;
+    const base_bone = base[bone];
+    const layer_bone = layer_pose[bone];
+    for (base, output) |base_value, *dst| dst.* = base_value;
+    output[bone] = layers.composeBone(.override, base_bone, layer_bone, base_bone, weight);
     return PinValue{ .skeleton_pose = output };
 }
 
