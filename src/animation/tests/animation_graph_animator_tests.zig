@@ -386,6 +386,8 @@ test "two bone IK rejects disconnected skeleton targets and accepts a direct cha
     try h.init(testing.allocator);
     defer h.deinit();
     const foot = try h.spawnBone(footId());
+    try h.app.world.set(h.head, LocalTransform3D, .{ .translation = .{ 0, 1, 0 } });
+    try h.app.world.set(foot, LocalTransform3D, .{ .translation = .{ 0, 1, 0 } });
     try h.tick();
 
     var asset_svc = assets.AssetService.init(testing.allocator);
@@ -443,6 +445,25 @@ test "two bone IK rejects disconnected skeleton targets and accepts a direct cha
     try animation.evaluateGraphSkeletonForAnimator(&instance, linked_source, &out, dt);
     try testing.expect(out.hasParentInfo(mid_index));
     try testing.expectEqual(linked_source.parentIndex(mid_index), out.parentIndex(mid_index));
+
+    // The modifier is a weighted layer over the source skeleton: weight zero is a bit-exact
+    // pass-through, while full weight changes the selected joints and leaves the chain end intact.
+    try instance.setParam("ik", "default_weight", .{ .scalar = 0 });
+    try animation.evaluateGraphSkeletonForAnimator(&instance, linked_source, &out, dt);
+    for (0..linked_source.bone_count) |bone| {
+        try testing.expectEqual(linked_source.getPose(bone), out.getPose(bone));
+    }
+
+    try instance.setParam("ik", "default_weight", .{ .scalar = 1 });
+    try animation.evaluateGraphSkeletonForAnimator(&instance, linked_source, &out, dt);
+    const root_index = linked_source.findBoneByTargetId(spineId()).?;
+    const root_before = linked_source.getPose(root_index);
+    const root_after = out.getPose(root_index);
+    const mid_before = linked_source.getPose(mid_index);
+    const mid_after = out.getPose(mid_index);
+    try testing.expect(!std.mem.eql(f32, root_before.rotation[0..], root_after.rotation[0..]));
+    try testing.expect(!std.mem.eql(f32, mid_before.rotation[0..], mid_after.rotation[0..]));
+    try testing.expectEqual(linked_source.getPose(end_index), out.getPose(end_index));
 }
 
 test "graph clip sample overlays one bone of the Animator pose at graph time" {
