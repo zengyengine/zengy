@@ -603,6 +603,12 @@ pub const App = struct {
             cleanup.run();
             self.active_plugin_hook_phase = previous_phase;
         }
+        // Cleanup callbacks above may still read the plugin's relations, so they are removed last. The unchecked unload
+        // is sound here: every entity is destroyed before a plugin's stop or rollback runs (see `unloadOwnerUnchecked`).
+        // Removals are frozen only inside a transactional sub-app tick, which already refuses shutdown and initialization.
+        if (self.world.relations.unloadOwnerUnchecked(owner_id)) |_| {} else |_| {
+            self.diagnostics.log(.err, "relation", "plugin relations were not removed: relation removals are frozen") catch {};
+        }
     }
 
     /// Returns the active plugin owner when extension registrations are still permitted.
@@ -910,10 +916,12 @@ pub const App = struct {
     }
 
     /// Registers relationship type `T` (`pub const relationship = .{ ... }`) with this App's world's relation registry
-    /// (`World.relations`), attaching its edges to the world. Registering again does nothing. The App must stay at
-    /// this address after registration, because the sets keep a pointer to its world. Errors: `OutOfMemory`.
+    /// (`World.relations`), attaching its edges to the world. The owner is the plugin being built, or the core (owner 0)
+    /// outside plugin hooks; a plugin's relations are unloaded with it (see `relationships.Registry.unloadOwner`). Registering
+    /// the same type again for the same owner does nothing. The App must stay at this address after registration, because
+    /// the sets keep a pointer to its world. Errors: `OutOfMemory`, `RelationshipOwnerConflict`.
     pub fn registerRelationship(self: *App, comptime T: type) !void {
-        try self.world.relations.register(T, &self.world);
+        try self.world.relations.registerOwned(T, &self.world, self.active_plugin_owner_id);
     }
 
     /// Registers the message channel for `T` (see `core/messages.zig`) so that

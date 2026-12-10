@@ -13,9 +13,9 @@ const EntityHandle = world_mod.EntityHandle;
 
 /// Creates a relationship set with compile-time identity `Relation`.
 ///
-/// Edges are directed and unique by `(source, target)`. Iteration order follows the internal dense
-/// edge order, which is deterministic for the same sequence of operations. Structural changes
-/// invalidate active iterators. Failed `connect` calls leave the logical graph unchanged.
+/// Edges are directed and unique by `(source, target)`. `relatedTo` and `relatedFrom` iterate in attach order, which is
+/// deterministic for the same sequence of operations (see `Iterator`). Structural changes invalidate active iterators.
+/// Failed `connect` calls leave the logical graph unchanged.
 pub fn RelationshipSet(comptime Relation: type) type {
     return struct {
         const Self = @This();
@@ -68,13 +68,17 @@ pub fn RelationshipSet(comptime Relation: type) type {
                 return self.entries.getPtr(key).?;
             }
 
-            fn removeIndexAt(self: *Index, entity: EntityHandle, position: u32) ?u32 {
+            /// Removes the entry at `position` of `entity`'s bucket. The later entries shift left, so the bucket keeps attach
+            /// order, and the position field of each shifted edge (`position_field`) is updated. Never allocates; costs the
+            /// shift of the entries after `position`.
+            fn removeEntry(self: *Index, edges: []Edge, entity: EntityHandle, position: u32, comptime position_field: []const u8) void {
                 const indices = self.entries.getPtr(entity.toU64()).?;
                 const slot: usize = position;
                 std.debug.assert(slot < indices.items.len);
-                const moved = if (slot + 1 < indices.items.len) indices.items[indices.items.len - 1] else null;
-                _ = indices.swapRemove(slot);
-                return moved;
+                _ = indices.orderedRemove(slot);
+                for (indices.items[slot..], slot..) |edge_index, index| {
+                    @field(edges[edge_index], position_field) = @intCast(index);
+                }
             }
 
             fn removeEmpty(self: *Index, allocator: std.mem.Allocator, entity: EntityHandle) void {
@@ -110,17 +114,24 @@ pub fn RelationshipSet(comptime Relation: type) type {
             }
         };
 
-        /// Lazy iterator over the edges of one entity, in the set's dense order. It borrows the set and
-        /// is invalidated by any structural change (`connect`, `disconnect`, `removeEntity`, or despawn of an endpoint).
-        /// Hidden entities are iterated like visible ones.
+        /// Lazy iterator over the edges of one entity, in attach order: the edges that currently exist, in the order
+        /// they were connected. Removing an edge keeps the order of the others; a re-connected edge goes to the end.
+        ///
+        /// The iterator borrows the set and takes no allocation. Any structural change of the set invalidates it:
+        /// an edge added or removed (`connect`, `disconnect`, `removeEntity`, `removeAllEdges`, a despawn of an endpoint,
+        /// `restoreEdge`). Advancing an invalidated iterator would skip or repeat edges, so Debug and ReleaseSafe builds
+        /// assert that the set has not changed since the iterator was created. Hidden entities are iterated like visible ones.
         pub const Iterator = struct {
             set: *const Self,
             entity: EntityHandle,
             reverse: bool,
             cursor: usize = 0,
+            /// `set.generation` when the iterator was created.
+            generation: u64,
 
-            /// Returns the next target, or source when iterating incoming edges.
+            /// Returns the next target, or source when iterating incoming edges. Null when none is left.
             pub fn next(self: *Iterator) ?EntityHandle {
+                std.debug.assert(self.generation == self.set.generation);
                 const index = if (self.reverse) &self.set.incoming else &self.set.outgoing;
                 const indices = index.entries.get(self.entity.toU64()) orelse return null;
                 if (self.cursor >= indices.items.len) return null;
@@ -138,6 +149,8 @@ pub fn RelationshipSet(comptime Relation: type) type {
         edges: std.ArrayListUnmanaged(Edge) = .empty,
         outgoing: Index = .{},
         incoming: Index = .{},
+        /// Incremented by every edge insertion and removal. Iterators record it to detect invalidation.
+        generation: u64 = 0,
         attached_world: ?*world_mod.World = null,
         despawn_observer_id: ?world_mod.World.DespawnObserverId = null,
         /// Detach marks indexed by source entity index: the source of an edge whose target was despawned, until
@@ -242,6 +255,7 @@ pub fn RelationshipSet(comptime Relation: type) type {
             });
             source_indices.appendAssumeCapacity(edge_index);
             target_indices.appendAssumeCapacity(edge_index);
+            self.generation += 1;
             return true;
         }
 
@@ -274,30 +288,44 @@ pub fn RelationshipSet(comptime Relation: type) type {
 
         /// Re-adds an edge that a journaled `disconnect` removed. The cycle check is the caller's business: an edge
         /// that was present before cannot close a cycle when the graph is restored in reverse order. Allocation-free
-        /// after `reserveRestore` covered it. Returns false when the edge already exists.
+        /// after `reserveRestore` covered it. Returns false when the edge already exists. The edge is attached again,
+        /// so it goes to the end of its buckets; attach order follows the restore.
         pub fn restoreEdge(self: *Self, source: EntityHandle, target: EntityHandle) !bool {
             return self.connect(source, target);
         }
 
         /// Removes every incoming and outgoing edge for an entity and frees its buckets. Never allocates.
         /// The source of each removed incoming edge is marked as detached, so `takeDetached` returns it once.
+        /// Edges leave from the back of each bucket, so the order of the remaining edges is kept at O(1) per edge.
         pub fn removeEntity(self: *Self, entity: EntityHandle) usize {
             self.clearMark(entity);
             var removed: usize = 0;
             while (self.outgoing.entries.get(entity.toU64())) |indices| {
                 if (indices.items.len == 0) break;
-                self.removeAt(indices.items[0], true);
+                self.removeAt(indices.items[indices.items.len - 1], true);
                 removed += 1;
             }
             while (self.incoming.entries.get(entity.toU64())) |indices| {
                 if (indices.items.len == 0) break;
-                const source = self.edges.items[indices.items[0]].source;
-                self.removeAt(indices.items[0], true);
+                const edge_index = indices.items[indices.items.len - 1];
+                const source = self.edges.items[edge_index].source;
+                self.removeAt(edge_index, true);
                 self.markDetached(source);
                 removed += 1;
             }
             self.outgoing.dropIfEmpty(self.allocator, entity);
             self.incoming.dropIfEmpty(self.allocator, entity);
+            return removed;
+        }
+
+        /// Removes every edge of the set through `removeEntity`, the path a despawn takes, and returns how many were removed.
+        /// Used when the relation is unloaded; the detach marks are dropped together with the set.
+        pub fn removeAllEdges(self: *Self) usize {
+            var removed: usize = 0;
+            while (self.edges.items.len > 0) {
+                const source = self.edges.items[self.edges.items.len - 1].source;
+                removed += self.removeEntity(source);
+            }
             return removed;
         }
 
@@ -350,16 +378,16 @@ pub fn RelationshipSet(comptime Relation: type) type {
             self.detached_count -= 1;
         }
 
-        /// Iterates targets of edges that start at `source`. The gate is not applied: hidden targets are returned.
-        /// The iterator borrows the set and is invalidated by structural changes.
+        /// Iterates targets of edges that start at `source`, in attach order. The gate is not applied: hidden targets are
+        /// returned. The iterator borrows the set and is invalidated by any structural change (see `Iterator`).
         pub fn relatedTo(self: *const Self, source: EntityHandle) Iterator {
-            return .{ .set = self, .entity = source, .reverse = false };
+            return .{ .set = self, .entity = source, .reverse = false, .generation = self.generation };
         }
 
-        /// Iterates sources of edges that end at `target`. The gate is not applied: hidden sources are returned.
-        /// The iterator borrows the set and is invalidated by structural changes.
+        /// Iterates sources of edges that end at `target`, in attach order. The gate is not applied: hidden sources are
+        /// returned. The iterator borrows the set and is invalidated by any structural change (see `Iterator`).
         pub fn relatedFrom(self: *const Self, target: EntityHandle) Iterator {
-            return .{ .set = self, .entity = target, .reverse = true };
+            return .{ .set = self, .entity = target, .reverse = true, .generation = self.generation };
         }
 
         /// Fails with `error.InvalidEntity` when a handle is invalid or, for an attached set, not alive in its World.
@@ -386,14 +414,12 @@ pub fn RelationshipSet(comptime Relation: type) type {
 
         /// Removes the edge at `edge_index`. Empty buckets of its endpoints are freed only when `release_empty` is set.
         fn removeAt(self: *Self, edge_index: u32, release_empty: bool) void {
+            self.generation += 1;
             const removed_edge = self.edges.items[edge_index];
             const last_index: u32 = @intCast(self.edges.items.len - 1);
-            if (self.outgoing.removeIndexAt(removed_edge.source, removed_edge.source_position)) |moved_index| {
-                self.edges.items[moved_index].source_position = removed_edge.source_position;
-            }
-            if (self.incoming.removeIndexAt(removed_edge.target, removed_edge.target_position)) |moved_index| {
-                self.edges.items[moved_index].target_position = removed_edge.target_position;
-            }
+            // Bucket positions are fixed first, so the edge moved into `edge_index` below carries correct positions.
+            self.outgoing.removeEntry(self.edges.items, removed_edge.source, removed_edge.source_position, "source_position");
+            self.incoming.removeEntry(self.edges.items, removed_edge.target, removed_edge.target_position, "target_position");
 
             if (edge_index != last_index) {
                 const moved = self.edges.items[last_index];
@@ -417,6 +443,10 @@ pub const Cardinality = enum { one, many };
 /// implemented; the other values are rejected at compile time until their semantics are complete.
 pub const TargetDespawnPolicy = enum { detach, cascade, reject };
 
+/// What unloading a relation's owner does when another owner's relation shares an endpoint with one of this relation's
+/// edges (see `Registry.unloadOwner`). `.detach` removes the edges anyway; `.reject` refuses the unload.
+pub const OwnerUnloadPolicy = enum { detach, reject };
+
 /// Options a relationship type declares in `pub const relationship = .{ ... }`. Missing fields use these defaults.
 pub const Options = struct {
     /// Edges per source. `.one` makes a new target replace the source's previous target.
@@ -426,6 +456,8 @@ pub const Options = struct {
     on_target_despawn: TargetDespawnPolicy = .detach,
     /// When false, `connect` rejects an edge that would close a cycle, including a self edge.
     allow_cycles: bool = true,
+    /// Policy for unloading the owner of this relation while another owner's relation shares an endpoint with its edges.
+    on_owner_unload: OwnerUnloadPolicy = .detach,
 };
 
 /// Reads and validates `T.relationship`. Unknown options and unsupported policies are compile errors.
@@ -445,6 +477,7 @@ pub fn optionsOf(comptime T: type) Options {
     if (@hasField(Decl, "target")) out.target = decl.target;
     if (@hasField(Decl, "on_target_despawn")) out.on_target_despawn = decl.on_target_despawn;
     if (@hasField(Decl, "allow_cycles")) out.allow_cycles = decl.allow_cycles;
+    if (@hasField(Decl, "on_owner_unload")) out.on_owner_unload = decl.on_owner_unload;
     if (out.on_target_despawn != .detach) {
         @compileError(@typeName(T) ++ ": on_target_despawn = ." ++ @tagName(out.on_target_despawn) ++ " is not implemented yet; use .detach");
     }
@@ -612,6 +645,9 @@ const EntryOps = struct {
     connect: *const fn (*anyopaque, EntityHandle, EntityHandle) ConnectError!bool,
     disconnect: *const fn (*anyopaque, EntityHandle, EntityHandle) bool,
     has_edges: *const fn (*const anyopaque, EntityHandle) bool,
+    edge_count: *const fn (*const anyopaque) usize,
+    edge_endpoints: *const fn (*const anyopaque, usize) EdgeEndpoints,
+    remove_all: *const fn (*anyopaque) usize,
     capture: *const fn (*const anyopaque, std.mem.Allocator, *SetCopy) std.mem.Allocator.Error!void,
     restore: *const fn (*anyopaque, *const SetCopy) void,
 };
@@ -632,6 +668,9 @@ fn opsFor(comptime T: type) *const EntryOps {
             .connect = connect,
             .disconnect = disconnect,
             .has_edges = hasEdges,
+            .edge_count = edgeCount,
+            .edge_endpoints = edgeEndpoints,
+            .remove_all = removeAll,
             .capture = capture,
             .restore = restore,
         };
@@ -684,6 +723,22 @@ fn opsFor(comptime T: type) *const EntryOps {
         fn hasEdges(raw: *const anyopaque, entity: EntityHandle) bool {
             const set: *const RelationshipSet(T) = @ptrCast(@alignCast(raw));
             return set.hasEdgesOf(entity);
+        }
+
+        fn edgeCount(raw: *const anyopaque) usize {
+            const set: *const RelationshipSet(T) = @ptrCast(@alignCast(raw));
+            return set.edges.items.len;
+        }
+
+        fn edgeEndpoints(raw: *const anyopaque, index: usize) EdgeEndpoints {
+            const set: *const RelationshipSet(T) = @ptrCast(@alignCast(raw));
+            const edge = set.edges.items[index];
+            return .{ .source = edge.source, .target = edge.target };
+        }
+
+        fn removeAll(raw: *anyopaque) usize {
+            const set: *RelationshipSet(T) = @ptrCast(@alignCast(raw));
+            return set.removeAllEdges();
         }
 
         /// Records the edge count and the detach marks, the only parts of the set that a frozen tick can change.
@@ -772,6 +827,10 @@ fn reaches(allocator: std.mem.Allocator, set: anytype, from: EntityHandle, to: E
     return false;
 }
 
+/// Failures of `Registry.unloadOwner`: `RelationshipInUse` when a `.reject` relation of the owner shares an endpoint with a
+/// relation of another owner, and `RelationRemovalRefused` while `removals_frozen` is set.
+pub const UnloadError = error{ RelationshipInUse, RelationRemovalRefused };
+
 /// Relationship sets of one World, one per relationship type. Each set is attached to that World, so despawning an
 /// entity removes its edges. The World owns the registry (`World.relations`), and so does the scene hierarchy
 /// (`scene.graph.ChildOf`). Methods take the relationship type, so one registry holds any number of kinds.
@@ -788,6 +847,10 @@ pub const Registry = struct {
     const Entry = struct {
         set: *anyopaque,
         ops: *const EntryOps,
+        /// Owner given at registration: a plugin's id, or 0 for the core. `unloadOwner` removes the entries of one owner.
+        owner: u64,
+        /// The relation's `on_owner_unload` option, read at registration.
+        unload_policy: OwnerUnloadPolicy,
     };
 
     /// Creates an empty registry whose sets allocate with `allocator`.
@@ -802,13 +865,29 @@ pub const Registry = struct {
         self.entries.deinit(self.allocator);
     }
 
-    /// Registers relationship `T` and attaches it to `world`. Registering the same type again does nothing.
-    /// Fails with `error.OutOfMemory` when the set cannot be allocated, and with `error.RelationRegistrationRefused`
-    /// while `removals_frozen` is set; nothing is left registered then.
+    /// Registers relationship `T` for the core (owner 0) and attaches it to `world`. See `registerOwned`.
     pub fn register(self: *Registry, comptime T: type, world: *world_mod.World) !void {
-        _ = comptime optionsOf(T);
+        return self.registerOwned(T, world, 0);
+    }
+
+    /// Registers relationship `T` for `owner` (a plugin's id, or 0 for the core) and attaches it to `world`. Registering
+    /// the same type again for the same owner does nothing. Ownership: the core (owner 0) never unloads, so a core
+    /// registration of a type that a plugin registered makes the type core-owned, and the core's own code keeps working
+    /// after that plugin unloads. A plugin's registration of a type that the core or the same plugin owns does nothing.
+    /// A type owned by one plugin and registered by a different plugin fails with `error.RelationshipOwnerConflict`.
+    /// Fails with `error.OutOfMemory`, with `error.RelationRegistrationRefused` while `removals_frozen` is set (nothing is
+    /// left registered then), and with `error.RelationshipOwnerConflict`.
+    pub fn registerOwned(self: *Registry, comptime T: type, world: *world_mod.World, owner: u64) !void {
+        const options = comptime optionsOf(T);
         const key = typeKey(T);
-        if (self.entries.contains(key)) return;
+        if (self.entries.getPtr(key)) |existing| {
+            if (owner == 0) {
+                existing.owner = 0;
+            } else if (existing.owner != 0 and existing.owner != owner) {
+                return error.RelationshipOwnerConflict;
+            }
+            return;
+        }
         if (self.removals_frozen) return error.RelationRegistrationRefused;
 
         const Set = RelationshipSet(T);
@@ -817,7 +896,12 @@ pub const Registry = struct {
         set.* = Set.init(self.allocator);
         errdefer set.deinit();
         try set.attach(world);
-        try self.entries.put(self.allocator, key, .{ .set = set, .ops = opsFor(T) });
+        try self.entries.put(self.allocator, key, .{
+            .set = set,
+            .ops = opsFor(T),
+            .owner = owner,
+            .unload_policy = options.on_owner_unload,
+        });
     }
 
     /// Whether relationship `T` has been registered.
@@ -919,17 +1003,17 @@ pub const Registry = struct {
         return (try self.setOf(T)).count();
     }
 
-    /// Iterates the targets of `source` for relationship `T`. Panics when `T` is not registered.
+    /// Iterates the targets of `source` for relationship `T` in attach order. Panics when `T` is not registered.
     /// Hidden targets are returned: the visibility gate does not filter edges. The iterator borrows the
-    /// registry's set and is invalidated by structural changes.
+    /// registry's set, takes no allocation, and is invalidated by any structural change of `T` (see `RelationshipSet.Iterator`).
     pub fn relatedTo(self: *const Registry, comptime T: type, source: EntityHandle) RelationshipSet(T).Iterator {
         const set = self.setOf(T) catch std.debug.panic("relationship {s} is not registered", .{@typeName(T)});
         return set.relatedTo(source);
     }
 
-    /// Iterates the sources of `target` for relationship `T`. Panics when `T` is not registered.
+    /// Iterates the sources of `target` for relationship `T` in attach order. Panics when `T` is not registered.
     /// Hidden sources are returned: the visibility gate does not filter edges. The iterator borrows the
-    /// registry's set and is invalidated by structural changes.
+    /// registry's set, takes no allocation, and is invalidated by any structural change of `T` (see `RelationshipSet.Iterator`).
     pub fn relatedFrom(self: *const Registry, comptime T: type, target: EntityHandle) RelationshipSet(T).Iterator {
         const set = self.setOf(T) catch std.debug.panic("relationship {s} is not registered", .{@typeName(T)});
         return set.relatedFrom(target);
@@ -949,6 +1033,67 @@ pub const Registry = struct {
     ) RemapError!void {
         var it = self.entries.valueIterator();
         while (it.next()) |entry| try entry.ops.plan(allocator, entry.set, entry.ops, map, policy, out);
+    }
+
+    /// Unloads every relation registered for `owner`: its edges are removed through the despawn path, its World observer
+    /// is detached and the type is unregistered, so no edge or callback of it survives. Returns the number of edges removed.
+    ///
+    /// Unload rule: a relation with `on_owner_unload = .detach` (the default) is removed with its owner even when another
+    /// owner's relation shares an endpoint with its edges. A relation with `on_owner_unload = .reject` refuses the unload
+    /// with `error.RelationshipInUse` while any relation of another owner, the core (owner 0) included, has an edge that
+    /// shares an endpoint with one of its edges. Nothing changes on refusal. Fails with `error.RelationRemovalRefused` while
+    /// `removals_frozen` is set and the owner has relations.
+    pub fn unloadOwner(self: *Registry, owner: u64) UnloadError!usize {
+        if (self.removals_frozen and self.findOwned(owner) != null) return error.RelationRemovalRefused;
+        if (self.isSharedWithOtherOwner(owner)) return error.RelationshipInUse;
+        return self.removeOwned(owner);
+    }
+
+    /// Same as `unloadOwner` without the `.reject` rule: every relation of `owner` is removed even when another owner still
+    /// shares an endpoint with it. Used where all owners leave together: App shutdown and failed initialization destroy every
+    /// entity before plugin stop and rollback hooks run, so no edge is left for the rule to refuse, and those hooks cannot
+    /// return an error. Fails with `error.RelationRemovalRefused` while `removals_frozen` is set and the owner has relations.
+    pub fn unloadOwnerUnchecked(self: *Registry, owner: u64) error{RelationRemovalRefused}!usize {
+        if (self.removals_frozen and self.findOwned(owner) != null) return error.RelationRemovalRefused;
+        return self.removeOwned(owner);
+    }
+
+    /// Removes every entry of `owner` without any check; the caller has validated the unload.
+    fn removeOwned(self: *Registry, owner: u64) usize {
+        var removed: usize = 0;
+        while (self.findOwned(owner)) |key| {
+            const entry = self.entries.fetchRemove(key).?.value;
+            removed += entry.ops.remove_all(entry.set);
+            entry.ops.destroy(self.allocator, entry.set);
+        }
+        return removed;
+    }
+
+    /// Key of the first entry registered for `owner`, or null.
+    fn findOwned(self: *const Registry, owner: u64) ?usize {
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.owner == owner) return entry.key_ptr.*;
+        }
+        return null;
+    }
+
+    /// Whether a `.reject` relation of `owner` has an edge whose endpoint is also an endpoint of an edge of another owner's
+    /// relation. Never allocates.
+    fn isSharedWithOtherOwner(self: *const Registry, owner: u64) bool {
+        var owned_it = self.entries.valueIterator();
+        while (owned_it.next()) |owned| {
+            if (owned.owner != owner or owned.unload_policy != .reject) continue;
+            for (0..owned.ops.edge_count(owned.set)) |index| {
+                const edge = owned.ops.edge_endpoints(owned.set, index);
+                var other_it = self.entries.valueIterator();
+                while (other_it.next()) |other| {
+                    if (other.owner == owner) continue;
+                    if (other.ops.has_edges(other.set, edge.source) or other.ops.has_edges(other.set, edge.target)) return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// Whether any registered relationship has an edge that starts or ends at `entity`. Despawning such an entity
