@@ -122,8 +122,10 @@ pub const SourcePatchSet = struct {
 
 /// One parsed ZSN v2 patch statement, preserving its authored target and operation order.
 pub const SourcePatch = struct {
+    pub const Operation = enum { set_fields, remove_component };
     target: []const u8,
     component: TypeRef,
+    operation: Operation = .set_fields,
     sets: []const SourcePatchSet = &.{},
 };
 

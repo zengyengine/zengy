@@ -1017,6 +1017,30 @@ test "ZSN writer round-trips variants and prints the canonical text of values th
     try expectRoundTrip(&reshaped);
 }
 
+test "ZSN v2 writer emits and parses component-removal structural patches" {
+    var base = try buildEnemyScene(testing.allocator, 100);
+    defer base.deinit();
+    const patches = [_]composition.Patch{.{ .remove_component = .{ .node = "enemy", .component = health_ref } }};
+    const text = try zsn_writer.writeAlloc(testing.allocator, &catalog, &base, .{
+        .version = .v2,
+        .patches = &patches,
+    });
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "patch enemy remove test.Health@1;") != null);
+
+    var parsed = try zsn.parse(testing.allocator, text, &catalog, .{}, null);
+    defer parsed.deinit();
+    var expected = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &patches });
+    defer expected.deinit();
+    try expectSameFingerprint(&expected, &parsed);
+    try testing.expect(parsed.source_document.?.patches[0].operation == .remove_component);
+
+    try testing.expectError(error.UnsupportedPatch, zsn_writer.writeAlloc(testing.allocator, &catalog, &base, .{
+        .version = .v2,
+        .patches = &.{.{ .remove_relation = .{ .relation = owned_by_ref, .source = "enemy", .target = "weapon" } }},
+    }));
+}
+
 test "a variant's fingerprint equals the fingerprint of the canonical ZSN text it writes" {
     var base = try buildLabelScene(testing.allocator, Label{});
     defer base.deinit();

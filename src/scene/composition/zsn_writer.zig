@@ -1,7 +1,7 @@
 //! Canonical writer for ZSN, the textual scene notation (A06.4). It writes version 1 by default and
-//! accepts explicit version 2 include and field-set operations when callers still own that source data.
+//! accepts explicit version 2 include, field-set, and component-removal operations.
 //!
-//! The output is canonical, so one definition always gives the same bytes:
+//! The output is canonical, so one definition and one ordered patch list always give the same bytes:
 //! - Entities are written depth first. Roots and the children of each entity follow the byte order of
 //!   their ids. Inside an entity come its components (by kind), its outgoing relations (by kind, then
 //!   target) and its child entities.
@@ -17,7 +17,7 @@
 //!   A relation is written inside its source entity, and its target may be declared later.
 //!
 //! A `Definition` does not retain include or patch provenance. Version 2 operations therefore come from explicit
-//! writer options: the base definition is written first, then includes, then field-set patches in order.
+//! writer options: the base definition is written first, then includes, then field-set and component-removal patches.
 //!
 //! Not every definition has a ZSN version 1 form. The writer rejects template use, template references
 //! and asset dependencies that no component value names, because the grammar has no way to write them.
@@ -83,7 +83,7 @@ pub const Options = struct {
     version: Version = .v1,
     /// Includes to emit. Each one is placed at scene scope or inside `parent`.
     includes: []const IncludeUse = &.{},
-    /// Ordered `.set` patches to emit after includes. Other patch kinds are not represented by current ZSN syntax.
+    /// Ordered field-set and component-removal patches to emit after includes. Other patch kinds are not yet written.
     patches: []const patch_mod.Patch = &.{},
 };
 
@@ -184,7 +184,7 @@ fn cloneIncludes(allocator: std.mem.Allocator, def: *const Definition, source: [
     return result;
 }
 
-fn cloneSetPatches(allocator: std.mem.Allocator, source: []const patch_mod.Patch) WriteError![]const patch_mod.Patch {
+fn clonePatches(allocator: std.mem.Allocator, def: *const Definition, source: []const patch_mod.Patch) WriteError![]const patch_mod.Patch {
     const result = try allocator.alloc(patch_mod.Patch, source.len);
     for (source, result) |operation, *dst| switch (operation) {
         .set => |set| {
@@ -200,6 +200,18 @@ fn cloneSetPatches(allocator: std.mem.Allocator, source: []const patch_mod.Patch
                 },
                 .path = try allocator.dupe(u8, set.path),
                 .value = value,
+            } };
+        },
+        .remove_component => |selector| {
+            if (!definitionHasNode(def, selector.node) or std.mem.indexOfScalar(u8, selector.node, '/') != null) return error.InvalidValue;
+            if (!isKindWritable(selector.component, &.{ "entity", "relation", "include", "patch", "remove" })) return error.InvalidValue;
+            dst.* = .{ .remove_component = .{
+                .node = try allocator.dupe(u8, selector.node),
+                .component = .{
+                    .namespace = try allocator.dupe(u8, selector.component.namespace),
+                    .name = try allocator.dupe(u8, selector.component.name),
+                    .version = selector.component.version,
+                },
             } };
         },
         else => return error.UnsupportedPatch,
@@ -269,7 +281,7 @@ const Plan = struct {
         if (options.version == .v1 and (options.includes.len != 0 or options.patches.len != 0)) return error.UnsupportedFeature;
         if (options.includes.len > options.limits.max_includes) return error.LimitExceeded;
         const includes = try cloneIncludes(arena, def, options.includes);
-        const patches = try cloneSetPatches(arena, options.patches);
+        const patches = try clonePatches(arena, def, options.patches);
         var extra_dependencies: []const definition.AssetReference = &.{};
         if (patches.len != 0) {
             var effective = try patch_mod.variant(arena, def, .{ .catalog = catalog, .patches = patches });
@@ -464,6 +476,14 @@ const Plan = struct {
                 try out.bytes(": ");
                 try self.writeValue(out, &set.value, depth + 2);
                 try out.bytes(" }\n");
+            },
+            .remove_component => |selector| {
+                try out.indent(depth);
+                try out.bytes("patch ");
+                try writeNodeId(out, selector.node);
+                try out.bytes(" remove ");
+                try writeKind(out, selector.component);
+                try out.bytes(";\n");
             },
             else => return error.UnsupportedPatch,
         };

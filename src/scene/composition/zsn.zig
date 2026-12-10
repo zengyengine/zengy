@@ -552,6 +552,7 @@ fn copySourceDocument(allocator: std.mem.Allocator, source: []const u8, scene: *
                 .name = try allocator.dupe(u8, patch.component.name),
                 .version = patch.component.version,
             },
+            .operation = patch.operation,
             .sets = sets,
         };
     }
@@ -1255,6 +1256,27 @@ const Parser = struct {
             const as_written = self.source[path_start.offset..path_end];
             return self.fail(error.UnknownNodeReference, path_start.offset, "patch target names no node of this scene", as_written);
         };
+
+        if (isWord(self.token, "remove")) {
+            const remove_offset = self.token.offset;
+            try self.advance();
+            if (self.token.tag != .identifier) return self.unexpected("expected a component type after 'remove'");
+            const first = self.token;
+            try self.advance();
+            const type_ref = try self.parseTypeRef(first);
+            _ = try self.expect(.semicolon, "expected ';' after the remove-component patch");
+            const components = &self.scene.nodes.items[node_index].components;
+            const component_index = findComponent(components.items, type_ref) orelse {
+                return self.fail(error.ComponentNotFound, remove_offset, "node has no component of this type to remove", type_ref.name);
+            };
+            _ = components.orderedRemove(component_index);
+            try self.scene.source_patches.append(self.scratch(), .{
+                .target = try self.scratch().dupe(u8, self.source[path_start.offset..path_end]),
+                .component = type_ref,
+                .operation = .remove_component,
+            });
+            return;
+        }
 
         if (self.token.tag != .identifier) return self.unexpected("expected a component type after the patch target");
         const first = self.token;
