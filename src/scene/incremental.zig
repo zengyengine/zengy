@@ -6,8 +6,10 @@
 //! descendants, so a frame where nothing moved does no transform work, and consumers can filter
 //! `.changed = .{GlobalTransform2D}` to see exactly what moved.
 //!
-//! Descendants are found through `graph.HierarchyLinks`, so hierarchy edits must go through
-//! `scene.graph` (`reparent`, `despawnNode`, or `rebuildLinks` after raw `Parent` writes).
+//! Descendants and parents are read from the `graph.ChildOf` relation. A hierarchy edit made through `scene.graph`
+//! (`reparent`, `despawnNode`) marks the moved entity's local transform changed, so its subtree is recomputed. A raw
+//! despawn of a parent removes the child's link without a change mark: the child keeps its last global transform
+//! until its local transform changes.
 //! A global is rewritten only when its value actually changes.
 
 const std = @import("std");
@@ -158,16 +160,6 @@ fn Propagator(comptime Local: type, comptime Global: type, comptime compose: any
                 defer q.deinit();
                 while (q.next()) |row| try dirty.append(allocator, row.entity);
             }
-            {
-                var q = try ctx.query(.{ .read = .{ Local, scene.Parent }, .changed = .{scene.Parent} });
-                defer q.deinit();
-                while (q.next()) |row| try dirty.append(allocator, row.entity);
-            }
-            // Entities whose Parent was removed become roots and must be recomputed.
-            var removed = ctx.removedSince(scene.Parent);
-            while (removed.next()) |gone| {
-                if (world.isAlive(gone) and world.has(gone, Local)) try dirty.append(allocator, gone);
-            }
             // Components that existed before change tracking was enabled carry tick 0 and are never
             // "changed"; sweep them in once.
             if (!@field(state, bootstrap_field)) {
@@ -229,17 +221,12 @@ pub fn install(app: *engine.App) !void {
     _ = try app.registerComponent(GlobalTransform3D);
     try app.world.enableChangeTracking(LocalTransform2D);
     try app.world.enableChangeTracking(LocalTransform3D);
-    try app.world.enableChangeTracking(scene.Parent);
     try app.resources.insert(PropagationState, .{});
     try app.addSystem(.{
         .name = "scene.propagate_local_2d",
         .stage = .post_update,
         .thread_affinity = .main,
-        .reads = &.{
-            engine.access.components(.{ LocalTransform2D, scene.Parent, graph.HierarchyLinks })[0],
-            engine.access.components(.{ LocalTransform2D, scene.Parent, graph.HierarchyLinks })[1],
-            engine.access.components(.{ LocalTransform2D, scene.Parent, graph.HierarchyLinks })[2],
-        },
+        .reads = &.{engine.access.components(.{LocalTransform2D})[0]},
         .writes = &.{ engine.access.components(.{GlobalTransform2D})[0], engine.access.resources(.{PropagationState})[0] },
         .run = propagateLocal2DSystem,
     });
@@ -247,11 +234,7 @@ pub fn install(app: *engine.App) !void {
         .name = "scene.propagate_local_3d",
         .stage = .post_update,
         .thread_affinity = .main,
-        .reads = &.{
-            engine.access.components(.{ LocalTransform3D, scene.Parent, graph.HierarchyLinks })[0],
-            engine.access.components(.{ LocalTransform3D, scene.Parent, graph.HierarchyLinks })[1],
-            engine.access.components(.{ LocalTransform3D, scene.Parent, graph.HierarchyLinks })[2],
-        },
+        .reads = &.{engine.access.components(.{LocalTransform3D})[0]},
         .writes = &.{ engine.access.components(.{GlobalTransform3D})[0], engine.access.resources(.{PropagationState})[0] },
         .run = propagateLocal3DSystem,
     });

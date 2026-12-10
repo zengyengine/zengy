@@ -1502,7 +1502,7 @@ fn buildTopoOrder(
             stack.items[stack.items.len - 1].expanded = true;
 
             const ent = binding.entities.items[top.idx];
-            if (world.getConst(ent, scene.Parent)) |p| {
+            if (scene.graph.parentView(world, ent)) |p| {
                 const p_key: u64 = @bitCast(p.entity);
                 if (entity_to_idx.get(p_key)) |p_idx| {
                     if (state[p_idx] == 0) {
@@ -1524,7 +1524,7 @@ fn syncRuntimeBones(
         targets.len != rt.binding.parent_entities.items.len);
     if (!changed) {
         for (targets, rt.binding.entities.items, rt.binding.target_ids.items, rt.binding.parent_entities.items) |entry, ent, tid, prev_parent| {
-            const cur_parent: ?engine.EntityHandle = if (world.getConst(ent, scene.Parent)) |p| p.entity else null;
+            const cur_parent: ?engine.EntityHandle = if (scene.graph.parentView(world, ent)) |p| p.entity else null;
             if (!std.meta.eql(entry.entity, ent) or entry.target_id != tid or !std.meta.eql(cur_parent, prev_parent)) {
                 changed = true;
                 break;
@@ -1569,7 +1569,7 @@ fn syncRuntimeBones(
     for (targets) |entry| {
         rt.binding.entities.appendAssumeCapacity(entry.entity);
         rt.binding.target_ids.appendAssumeCapacity(entry.target_id);
-        const cur_parent: ?engine.EntityHandle = if (world.getConst(entry.entity, scene.Parent)) |p| p.entity else null;
+        const cur_parent: ?engine.EntityHandle = if (scene.graph.parentView(world, entry.entity)) |p| p.entity else null;
         rt.binding.parent_entities.appendAssumeCapacity(cur_parent);
     }
 
@@ -1853,7 +1853,7 @@ fn computeAndUpdateGlobal(world: *engine.World, entity: engine.EntityHandle, dep
         return null;
     };
     const lm = scene.incremental.trs4(local.*);
-    if (world.getConst(entity, scene.Parent)) |p| {
+    if (scene.graph.parentView(world, entity)) |p| {
         if (computeAndUpdateGlobal(world, p.entity, depth + 1)) |pm| {
             const m = scene.incremental.mul4(pm, lm);
             if (world.get(entity, GlobalTransform3D)) |g| g.m = m;
@@ -1884,7 +1884,7 @@ pub fn propagateSkeletonGlobals(ctx: *engine.SystemContext) !void {
             if (!ctx.world.isAlive(bone_ent)) continue;
             const lxf = ctx.world.getConst(bone_ent, LocalTransform3D) orelse continue;
             const lm = scene.incremental.trs4(lxf.*);
-            const global_m = if (ctx.world.getConst(bone_ent, scene.Parent)) |p| blk: {
+            const global_m = if (scene.graph.parentView(ctx.world, bone_ent)) |p| blk: {
                 if (ctx.world.isAlive(p.entity)) {
                     const parent_is_same_rig = if (ctx.world.getConst(p.entity, player_mod.AnimationTarget)) |pt|
                         std.meta.eql(pt.player, arow.entity)
@@ -1945,7 +1945,7 @@ test "syncRuntimeBones detects parent hierarchy changes" {
 
     const bone_a = try world.spawn();
     const bone_b = try world.spawn();
-    try world.insert(bone_b, scene.Parent{ .entity = bone_a });
+    try scene.graph.reparent(&world, bone_b, bone_a, .{});
 
     var rt = AnimationService.AnimatorRuntime.init(alloc);
     defer rt.deinit();
@@ -1962,8 +1962,8 @@ test "syncRuntimeBones detects parent hierarchy changes" {
     try std.testing.expectEqual(@as(usize, 1), rt.binding.topo_order.items[1]);
 
     // Reparent: bone_a is now child of bone_b
-    try world.remove(bone_b, scene.Parent);
-    try world.insert(bone_a, scene.Parent{ .entity = bone_b });
+    try scene.graph.reparent(&world, bone_b, null, .{});
+    try scene.graph.reparent(&world, bone_a, bone_b, .{});
 
     try syncRuntimeBones(&world, alloc, &rt, &targets);
     // bone_b (idx 1) must now precede bone_a (idx 0)

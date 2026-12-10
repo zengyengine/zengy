@@ -78,24 +78,24 @@ fn buildCast(app: *engine.App) !Cast {
     }
     // Each member is a child of the squad. ChildOf keeps one parent per child.
     for ([_]engine.EntityHandle{ cast.ana, cast.bo, cast.sword, cast.shield, cast.spare_bow }) |child| {
-        try testing.expect(try app.relationships.connect(ChildOf, child, cast.squad));
+        try testing.expect(try app.world.relations.connect(ChildOf, child, cast.squad));
     }
     return cast;
 }
 
 /// Equips `shield` and `sword` to `ana`, moves `sword` to `bo`, and gives `spare_bow` to the external `camp`.
 fn equipCast(app: *engine.App, cast: Cast) !void {
-    try testing.expect(try app.relationships.connect(Equipped, cast.shield, cast.ana));
-    try testing.expect(try app.relationships.connect(Equipped, cast.sword, cast.ana));
-    try testing.expect(try app.relationships.connect(Equipped, cast.sword, cast.bo));
-    try testing.expect(try app.relationships.connect(Equipped, cast.spare_bow, cast.camp));
+    try testing.expect(try app.world.relations.connect(Equipped, cast.shield, cast.ana));
+    try testing.expect(try app.world.relations.connect(Equipped, cast.sword, cast.ana));
+    try testing.expect(try app.world.relations.connect(Equipped, cast.sword, cast.bo));
+    try testing.expect(try app.world.relations.connect(Equipped, cast.spare_bow, cast.camp));
 }
 
 /// Joins `ana` to `guild` and `rebels`, and `bo` to `guild`.
 fn joinFactions(app: *engine.App, cast: Cast) !void {
-    try testing.expect(try app.relationships.connect(Faction, cast.ana, cast.guild));
-    try testing.expect(try app.relationships.connect(Faction, cast.ana, cast.rebels));
-    try testing.expect(try app.relationships.connect(Faction, cast.bo, cast.guild));
+    try testing.expect(try app.world.relations.connect(Faction, cast.ana, cast.guild));
+    try testing.expect(try app.world.relations.connect(Faction, cast.ana, cast.rebels));
+    try testing.expect(try app.world.relations.connect(Faction, cast.bo, cast.guild));
 }
 
 /// Clones the squad subtree with its relations. External targets are kept, so the copies still reach `camp` and `guild`.
@@ -104,10 +104,10 @@ fn cloneSquad(app: *engine.App, cast: Cast) !engine.CloneResult {
     return app.world.cloneEntities(testing.allocator, .{
         .roots = &.{cast.squad},
         .include_descendants = true,
-        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.relationships),
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.world.relations),
         .external_refs = .keep_external,
         .components = &.{engine.entity_clone.rule(Label, .{ .copy = &.{} })},
-        .relations = &app.relationships,
+        .relations = &app.world.relations,
     });
 }
 
@@ -124,18 +124,18 @@ test "one-to-many: equipping an item to a new holder replaces its previous holde
     defer app.deinit();
     const cast = try buildCast(&app);
 
-    try testing.expect(try app.relationships.connect(Equipped, cast.shield, cast.ana));
-    try testing.expect(try app.relationships.connect(Equipped, cast.sword, cast.ana));
-    try testing.expectEqual(@as(usize, 2), try app.relationships.count(Equipped));
-    try testing.expectEqual(@as(usize, 2), countEdges(app.relationships.relatedFrom(Equipped, cast.ana)));
+    try testing.expect(try app.world.relations.connect(Equipped, cast.shield, cast.ana));
+    try testing.expect(try app.world.relations.connect(Equipped, cast.sword, cast.ana));
+    try testing.expectEqual(@as(usize, 2), try app.world.relations.count(Equipped));
+    try testing.expectEqual(@as(usize, 2), countEdges(app.world.relations.relatedFrom(Equipped, cast.ana)));
 
     // Moving `sword` to `bo` replaces its holder: the edge to `ana` goes, and the total stays at two.
-    try testing.expect(try app.relationships.connect(Equipped, cast.sword, cast.bo));
-    try testing.expectEqual(@as(usize, 2), try app.relationships.count(Equipped));
-    try testing.expect(!(try app.relationships.contains(Equipped, cast.sword, cast.ana)));
-    try testing.expectEqual(@as(usize, 1), countEdges(app.relationships.relatedFrom(Equipped, cast.ana)));
+    try testing.expect(try app.world.relations.connect(Equipped, cast.sword, cast.bo));
+    try testing.expectEqual(@as(usize, 2), try app.world.relations.count(Equipped));
+    try testing.expect(!(try app.world.relations.contains(Equipped, cast.sword, cast.ana)));
+    try testing.expectEqual(@as(usize, 1), countEdges(app.world.relations.relatedFrom(Equipped, cast.ana)));
 
-    var bo_items = app.relationships.relatedFrom(Equipped, cast.bo);
+    var bo_items = app.world.relations.relatedFrom(Equipped, cast.bo);
     try testing.expectEqual(cast.sword.toU64(), bo_items.next().?.toU64());
     try testing.expect(bo_items.next() == null);
 }
@@ -146,12 +146,12 @@ test "many-to-many: an entity joins several factions, and a duplicate join repor
     const cast = try buildCast(&app);
 
     try joinFactions(&app, cast);
-    try testing.expect(!(try app.relationships.connect(Faction, cast.bo, cast.guild)));
-    try testing.expectEqual(@as(usize, 3), try app.relationships.count(Faction));
+    try testing.expect(!(try app.world.relations.connect(Faction, cast.bo, cast.guild)));
+    try testing.expectEqual(@as(usize, 3), try app.world.relations.count(Faction));
 
     // `guild` has two members; `ana` belongs to two factions.
-    try testing.expectEqual(@as(usize, 2), countEdges(app.relationships.relatedFrom(Faction, cast.guild)));
-    try testing.expectEqual(@as(usize, 2), countEdges(app.relationships.relatedTo(Faction, cast.ana)));
+    try testing.expectEqual(@as(usize, 2), countEdges(app.world.relations.relatedFrom(Faction, cast.guild)));
+    try testing.expectEqual(@as(usize, 2), countEdges(app.world.relations.relatedTo(Faction, cast.ana)));
 }
 
 test "despawning a target detaches its edges and leaves the other end alive" {
@@ -163,10 +163,10 @@ test "despawning a target detaches its edges and leaves the other end alive" {
 
     // `rebels` is the target of one Faction edge. Despawning it removes that edge and nothing else.
     try testing.expect(try app.world.despawn(cast.rebels));
-    try testing.expectEqual(@as(usize, 2), try app.relationships.count(Faction));
-    try testing.expectEqual(@as(usize, 1), countEdges(app.relationships.relatedTo(Faction, cast.ana)));
+    try testing.expectEqual(@as(usize, 2), try app.world.relations.count(Faction));
+    try testing.expectEqual(@as(usize, 1), countEdges(app.world.relations.relatedTo(Faction, cast.ana)));
     try testing.expect(app.world.isAlive(cast.ana));
-    try testing.expectEqual(@as(usize, 3), try app.relationships.count(Equipped));
+    try testing.expectEqual(@as(usize, 3), try app.world.relations.count(Equipped));
 }
 
 test "cloning a subtree remaps its internal relations and keeps its external ones" {
@@ -192,23 +192,23 @@ test "cloning a subtree remaps its internal relations and keeps its external one
     try testing.expect(app.world.has(squad2, Label));
 
     // Internal relations point at the copies, never back at the source subtree.
-    try testing.expect(try app.relationships.contains(ChildOf, ana2, squad2));
-    try testing.expect(try app.relationships.contains(Equipped, sword2, bo2));
-    try testing.expect(try app.relationships.contains(Equipped, shield2, ana2));
-    try testing.expect(!(try app.relationships.contains(Equipped, sword2, cast.bo)));
+    try testing.expect(try app.world.relations.contains(ChildOf, ana2, squad2));
+    try testing.expect(try app.world.relations.contains(Equipped, sword2, bo2));
+    try testing.expect(try app.world.relations.contains(Equipped, shield2, ana2));
+    try testing.expect(!(try app.world.relations.contains(Equipped, sword2, cast.bo)));
 
     // External targets are kept under `.keep_external`: the copies still reach `camp`, `guild` and `rebels`.
-    try testing.expect(try app.relationships.contains(Equipped, spare2, cast.camp));
-    try testing.expect(try app.relationships.contains(Faction, ana2, cast.guild));
-    try testing.expect(try app.relationships.contains(Faction, ana2, cast.rebels));
-    try testing.expect(try app.relationships.contains(Faction, bo2, cast.guild));
+    try testing.expect(try app.world.relations.contains(Equipped, spare2, cast.camp));
+    try testing.expect(try app.world.relations.contains(Faction, ana2, cast.guild));
+    try testing.expect(try app.world.relations.contains(Faction, ana2, cast.rebels));
+    try testing.expect(try app.world.relations.contains(Faction, bo2, cast.guild));
 
     // The source entities keep their own edges, and each relation gained exactly the copied edges:
     // Equipped 3 + 3, Faction (ana: guild, rebels; bo: guild) 3 + 3, ChildOf 5 + 5.
-    try testing.expect(try app.relationships.contains(Equipped, cast.sword, cast.bo));
-    try testing.expectEqual(@as(usize, 6), try app.relationships.count(Equipped));
-    try testing.expectEqual(@as(usize, 6), try app.relationships.count(Faction));
-    try testing.expectEqual(@as(usize, 10), try app.relationships.count(ChildOf));
+    try testing.expect(try app.world.relations.contains(Equipped, cast.sword, cast.bo));
+    try testing.expectEqual(@as(usize, 6), try app.world.relations.count(Equipped));
+    try testing.expectEqual(@as(usize, 6), try app.world.relations.count(Faction));
+    try testing.expectEqual(@as(usize, 10), try app.world.relations.count(ChildOf));
 }
 
 test "a stale handle is rejected by connect and by clone, and despawning a target detaches the clone's edges too" {
@@ -220,16 +220,16 @@ test "a stale handle is rejected by connect and by clone, and despawning a targe
 
     var clone = try cloneSquad(&app, cast);
     defer clone.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 6), try app.relationships.count(Equipped));
+    try testing.expectEqual(@as(usize, 6), try app.world.relations.count(Equipped));
 
     // Despawning `camp` detaches both edges that point at it: the source's and the copy's.
     try testing.expect(try app.world.despawn(cast.camp));
-    try testing.expectEqual(@as(usize, 4), try app.relationships.count(Equipped));
+    try testing.expectEqual(@as(usize, 4), try app.world.relations.count(Equipped));
     try testing.expect(!app.world.isAlive(cast.camp));
 
     // The stale handle is rejected by connect, and the rejected call changes nothing.
-    try testing.expectError(error.InvalidEntity, app.relationships.connect(Equipped, cast.sword, cast.camp));
-    try testing.expectEqual(@as(usize, 4), try app.relationships.count(Equipped));
+    try testing.expectError(error.InvalidEntity, app.world.relations.connect(Equipped, cast.sword, cast.camp));
+    try testing.expectEqual(@as(usize, 4), try app.world.relations.count(Equipped));
 
     // A clone cannot start from a stale root either.
     try testing.expectError(error.InvalidEntity, app.world.cloneEntities(testing.allocator, .{

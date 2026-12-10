@@ -30,7 +30,6 @@ fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
 
     _ = try app.registerComponent(scene.Name);
-    _ = try app.registerComponent(scene.Parent);
     _ = try app.registerComponent(LocalTransform3D);
     _ = try app.registerComponent(GlobalTransform3D);
     _ = try app.registerComponent(player.AnimationPlayer);
@@ -110,7 +109,7 @@ fn buildModule(raw_app: *anyopaque) !void {
         .sets = &.{systems.SetApply.name},
         .stage = .update,
         .after = &.{"animation.apply_frame"},
-        .reads = accessPair(.{ player.AnimationTarget, assets.Animator, scene.Parent }, .{systems.AnimationService}),
+        .reads = accessPair(.{ player.AnimationTarget, assets.Animator }, .{systems.AnimationService}),
         .writes = engine.access.components(.{ LocalTransform3D, GlobalTransform3D }),
         .run = systems.animatorApplySystem,
     });
@@ -119,7 +118,7 @@ fn buildModule(raw_app: *anyopaque) !void {
         .stage = .update,
         .after_sets = &.{systems.SetApply.name},
         .before = &.{"animation.sync_attachments"},
-        .reads = accessPair(.{ ik.LookAtConstraintComponent, ik.TwoBoneIKConstraint, ik.IKRig, scene.Parent, assets.Animator, player.AnimationTarget }, .{systems.AnimationService}),
+        .reads = accessPair(.{ ik.LookAtConstraintComponent, ik.TwoBoneIKConstraint, ik.IKRig, assets.Animator, player.AnimationTarget }, .{systems.AnimationService}),
         .writes = engine.access.components(.{ LocalTransform3D, GlobalTransform3D }),
         .run = ik.applyIKSystem,
     });
@@ -127,7 +126,7 @@ fn buildModule(raw_app: *anyopaque) !void {
         .name = "animation.sync_attachments",
         .stage = .update,
         .after_sets = &.{systems.SetApply.name},
-        .reads = engine.access.components(.{ attachments.BoneAttachment, scene.Parent }),
+        .reads = engine.access.components(.{attachments.BoneAttachment}),
         .writes = engine.access.components(.{ LocalTransform3D, GlobalTransform3D }),
         .run = attachments.syncBoneAttachmentsSystem,
     });

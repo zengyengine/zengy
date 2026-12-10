@@ -704,7 +704,7 @@ test "BoneAttachment converts to parent-local space when Parent is present" {
     holder_gxf.m[12] = 4.0;
     try app.world.set(holder, scene.incremental.GlobalTransform3D, holder_gxf);
 
-    try app.world.set(sword, scene.Parent, .{ .entity = holder });
+    try scene.graph.reparent(&app.world, sword, holder, .{});
     try app.world.set(sword, scene.incremental.LocalTransform3D, .{});
     try app.world.set(sword, scene.incremental.GlobalTransform3D, .{});
     try app.world.set(sword, animation.BoneAttachment, .{
@@ -1046,7 +1046,7 @@ test "Parented rotated IK (90 deg and 180 deg) converts to parent-local space wi
     try app.world.set(rig, animation.Animator, .{ .controller_id = ctrl_id });
 
     const head = try app.world.spawn();
-    try app.world.set(head, scene.Parent, .{ .entity = parent });
+    try scene.graph.reparent(&app.world, head, parent, .{});
     try app.world.set(head, scene.incremental.LocalTransform3D, .{ .translation = .{ 0, 1, 0 } });
     try app.world.set(head, scene.incremental.GlobalTransform3D, .{});
     try app.world.set(head, animation.AnimationTarget, .{ .id = head_tid, .player = rig });
@@ -1556,7 +1556,7 @@ test "P1-08 & P2-01: Arbitrary bone spawn order (Child before Parent) computes e
     const parent = try app.world.spawn();
     const sword = try app.world.spawn();
 
-    try app.world.set(child, scene.Parent, .{ .entity = parent });
+    try scene.graph.reparent(&app.world, child, parent, .{});
     try app.world.set(child, scene.incremental.LocalTransform3D, .{});
     try app.world.set(child, scene.incremental.GlobalTransform3D, .{});
     try app.world.set(child, animation.AnimationTarget, .{ .id = child_tid, .player = rig });

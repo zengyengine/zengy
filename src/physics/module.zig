@@ -29,7 +29,6 @@ fn buildModule(raw_app: *anyopaque) !void {
 
     _ = try app.registerComponent(LocalTransform3D);
     _ = try app.registerComponent(scene.incremental.PresentationTransform3D);
-    _ = try app.registerComponent(scene.Parent);
     _ = try app.registerComponent(components.RigidBody);
     _ = try app.registerComponent(components.Collider);
     _ = try app.registerComponent(components.ColliderOf);
@@ -58,7 +57,6 @@ fn buildModule(raw_app: *anyopaque) !void {
     try app.world.enableChangeTracking(components.RigidBody);
     try app.world.enableChangeTracking(components.Collider);
     try app.world.enableChangeTracking(components.ColliderOf);
-    try app.world.enableChangeTracking(scene.Parent);
     try app.world.enableChangeTracking(components.Velocity);
     try app.world.enableChangeTracking(components.GravityScale);
     try app.world.enableChangeTracking(components.MassProperties);
@@ -135,7 +133,6 @@ fn buildModule(raw_app: *anyopaque) !void {
         .reads = engine.access.components(.{
             components.RigidBody,
             LocalTransform3D,
-            scene.Parent,
             components.PhysicsBodyHandle,
             components.PhysicsJointHandle,
             components.Collider,

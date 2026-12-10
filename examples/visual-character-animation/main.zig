@@ -1238,7 +1238,7 @@ pub fn main(init: std.process.Init) !void {
     try app.world.set(player_visual_root, scene.incremental.LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
     try app.world.set(player_visual_root, scene.incremental.GlobalTransform3D, .{});
     if (player_scene.root_entity) |re| {
-        try app.world.set(re, scene.Parent, .{ .entity = player_visual_root });
+        try scene.graph.reparent(&app.world, re, player_visual_root, .{});
     }
 
     const player_anim = player_scene.player_entity.?;
@@ -1267,9 +1267,8 @@ pub fn main(init: std.process.Init) !void {
     try app.world.set(npc_visual_root, scene.incremental.LocalTransform3D, .{ .translation = .{ 7.5, 0, -4.0 } });
     try app.world.set(npc_visual_root, scene.incremental.GlobalTransform3D, .{});
     if (npc_scene.root_entity) |re| {
-        try app.world.set(re, scene.Parent, .{ .entity = npc_visual_root });
+        try scene.graph.reparent(&app.world, re, npc_visual_root, .{});
     }
-    try scene.graph.rebuildLinks(&app.world);
 
     const npc_anim = npc_scene.player_entity.?;
     try app.world.set(npc_anim, animation.Animator, .{ .controller_id = controller_id });

@@ -118,13 +118,13 @@ test "SkinnedMesh and JointMatrices compute palette from animated joint hierarch
     const joint = try app.world.spawn();
     try app.world.set(joint, LocalTransform3D, .{});
     try app.world.set(joint, scene.incremental.GlobalTransform3D, .{});
-    try app.world.set(joint, scene.Parent, .{ .entity = root });
+    try scene.graph.reparent(&app.world, joint, root, .{});
     try app.world.set(joint, animation.AnimationTarget, .{ .id = joint_tid, .player = root });
 
     const mesh_ent = try app.world.spawn();
     try app.world.set(mesh_ent, LocalTransform3D, .{});
     try app.world.set(mesh_ent, scene.incremental.GlobalTransform3D, .{});
-    try app.world.set(mesh_ent, scene.Parent, .{ .entity = root });
+    try scene.graph.reparent(&app.world, mesh_ent, root, .{});
     var sm = try scene.skin.SkinnedMesh.init(std.testing.allocator, &.{joint}, &.{scene.incremental.identity4});
     errdefer sm.deinit();
     var jm = try scene.skin.JointMatrices.init(std.testing.allocator, 1);

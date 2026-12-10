@@ -39,7 +39,8 @@ pub const Transform2D = struct {
     world_scale_y: f32 = 1,
 };
 
-/// Parent link component forming a 2D scene hierarchy.
+/// Read-only view of a scene parent link (`graph.parentView`). It is not a component: the link is the `graph.ChildOf`
+/// edge of the World's relation registry, so it is changed only through `graph.reparent` and removed with its endpoints.
 pub const Parent = struct {
     entity: engine.EntityHandle,
 };
@@ -84,7 +85,7 @@ pub const SceneSnapshot = struct {
 
         while (q.next()) |row| {
             const guid = world.getGuid(row.entity) orelse 0;
-            const parent_guid: ?engine.EntityGuid = if (world.getConst(row.entity, Parent)) |p|
+            const parent_guid: ?engine.EntityGuid = if (graph.parentView(world, row.entity)) |p|
                 world.getGuid(p.entity)
             else
                 null;
@@ -97,10 +98,10 @@ pub const SceneSnapshot = struct {
         return snap;
     }
 
-    /// Restores captured entities, persistent GUIDs, transforms, and `Parent` hierarchy into `target_world`.
+    /// Restores captured entities, persistent GUIDs, transforms, and the parent hierarchy into `target_world`, which
+    /// must be a world whose entities this call may create. Parent links are made with `graph.reparent`.
     pub fn restore(self: *const SceneSnapshot, target_world: *engine.World) !usize {
         _ = try target_world.registerComponent(Transform2D);
-        _ = try target_world.registerComponent(Parent);
 
         var guid_map = std.AutoHashMapUnmanaged(engine.EntityGuid, engine.EntityHandle).empty;
         defer guid_map.deinit(self.allocator);
@@ -123,10 +124,9 @@ pub const SceneSnapshot = struct {
             const child_e = guid_map.get(rec.guid) orelse continue;
             const parent_e = guid_map.get(p_guid) orelse continue;
             if (!std.meta.eql(child_e, parent_e)) {
-                try target_world.set(child_e, Parent, .{ .entity = parent_e });
+                try graph.reparent(target_world, child_e, parent_e, .{});
             }
         }
-        try graph.rebuildLinks(target_world);
         return self.records.items.len;
     }
 };
@@ -304,7 +304,7 @@ fn resolveChain(
         }
         state[idx] = node_in_progress;
         try stack.append(allocator, cur);
-        const parent = world.getConst(cur, Parent) orelse break;
+        const parent = graph.parentView(world, cur) orelse break;
         // A parent without Transform2D acts as a root, matching previous behaviour.
         if (world.getConst(parent.entity, Transform2D) == null) break;
         cur = parent.entity;
@@ -327,7 +327,6 @@ fn resolveChain(
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     _ = try app.registerComponent(Transform2D);
-    _ = try app.registerComponent(Parent);
     try incremental.install(app);
     _ = try app.registerComponent(skin.SkinnedMesh);
     _ = try app.registerComponent(skin.JointMatrices);
