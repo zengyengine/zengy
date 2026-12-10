@@ -128,6 +128,7 @@ pub const EntityClonePlan = struct {
     hierarchy: ?Hierarchy = null,
     /// Treatment of references whose target is a live entity outside the clone set. A stale reference, whose target is
     /// no longer alive, is never copied under any policy (see `ExternalRefPolicy`). Required, so the caller always chooses it.
+    /// `.defer_resolution` is refused with `error.DeferredResolutionUnsupported`: a clone has no loader to hold the pending reference.
     external_refs: ExternalRefPolicy,
     /// Component rules. A cloned entity holding a component without a rule fails the clone.
     components: []const ComponentRule = &.{},
@@ -161,6 +162,8 @@ const Record = struct {
 /// Implements `World.cloneEntities`. See the file comment for the contract.
 pub fn clone(world: *World, allocator: std.mem.Allocator, plan: EntityClonePlan) !CloneResult {
     try world.checkMutable();
+    // Refused before any allocation or spawn: only a load owns a pending list for deferred references.
+    if (plan.external_refs == .defer_resolution) return error.DeferredResolutionUnsupported;
     try validateRules(plan.components);
 
     var remap: EntityRemap = .{};
@@ -323,10 +326,12 @@ fn collectSources(
 /// fails with `error.StaleExternalReference`. Every other handle goes through `relationships.remapHandle`, so a live
 /// external target keeps the usual policy behaviour. Reads the world only; allocates nothing.
 fn mapStoredHandle(world: *const World, remap: *const EntityRemap, handle: EntityHandle, policy: ExternalRefPolicy) relationships.RemapError!EntityHandle {
+    if (policy == .defer_resolution) return error.DeferredResolutionUnsupported;
     if (handle.isValid() and !remap.contains(handle) and !world.isAlive(handle)) {
         return switch (policy) {
             .keep_external, .clear => EntityHandle.invalid,
             .@"error" => error.StaleExternalReference,
+            .defer_resolution => unreachable,
         };
     }
     return relationships.remapHandle(remap, handle, policy);

@@ -1054,3 +1054,25 @@ test "allocation failure at every point of a multi-relation clone rolls back ent
     try testing.expect(try app.world.relations.contains(ChildOf, child_copy, root_copy));
     try testing.expect(try app.world.relations.contains(Pilots, child_copy, leaf_copy));
 }
+
+test "defer_resolution is refused by clones and remaps before anything is created" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const source = try app.world.spawn();
+    try app.world.set(source, Health, .{ .current = 1, .max = 1 });
+    const before = app.world.entity_count;
+
+    // Only a load owns a pending list for deferred references, so a clone fails with the policy's own error.
+    try testing.expectError(error.DeferredResolutionUnsupported, app.world.cloneEntities(testing.allocator, .{
+        .roots = &.{source},
+        .external_refs = .defer_resolution,
+        .components = &full_rules,
+    }));
+    try testing.expectEqual(before, app.world.entity_count);
+
+    // The same refusal applies to a single handle remap, even when the handle is mapped.
+    var remap: engine.relationships.EntityRemap = .{};
+    defer remap.deinit(testing.allocator);
+    try remap.put(testing.allocator, source, source);
+    try testing.expectError(error.DeferredResolutionUnsupported, engine.relationships.remapHandle(&remap, source, .defer_resolution));
+}

@@ -505,6 +505,10 @@ fn typeKey(comptime T: type) usize {
 /// value that `.clear` writes, so the clone holds no dangling handle. Under `.error` it fails with
 /// `error.StaleExternalReference`. Relation edges never hold a stale endpoint, because an attached set removes the
 /// edges of a despawned entity.
+///
+/// `.defer_resolution` only has meaning for a load that owns a pending list (the scene snapshot restore, see
+/// `scene.SceneSnapshot.restoreWithPolicy`). Clones, remaps and prefab instantiation have no such owner, so they fail
+/// with `error.DeferredResolutionUnsupported` before they change anything.
 pub const ExternalRefPolicy = enum {
     /// The copy keeps a live external target unchanged. A stale target is not copied: it becomes `EntityHandle.invalid`.
     keep_external,
@@ -513,13 +517,17 @@ pub const ExternalRefPolicy = enum {
     /// The remap fails and produces nothing: `error.ExternalReference` for a live external target and
     /// `error.StaleExternalReference` for a stale one.
     @"error",
+    /// Load only: a reference whose target is not present yet is recorded as pending in the loader and connected once the
+    /// target exists. A pending reference that is never resolved is reported when the load finishes, never dropped.
+    defer_resolution,
 };
 
 /// Remap failures: `error.ExternalReference` and `error.StaleExternalReference` for policy `.error` (a live or a stale
 /// external target), `error.RelationshipCardinalityConflict` when keeping an external target would give a `.one`
-/// target a second source, and `error.OutOfMemory`. `StaleExternalReference` is produced by the World-aware clone,
+/// target a second source, `error.DeferredResolutionUnsupported` for policy `.defer_resolution` (no loader owns a
+/// pending list here), and `error.OutOfMemory`. `StaleExternalReference` is produced by the World-aware clone,
 /// which is the only caller that can tell a stale handle from a live one.
-pub const RemapError = std.mem.Allocator.Error || error{ ExternalReference, StaleExternalReference, RelationshipCardinalityConflict };
+pub const RemapError = std.mem.Allocator.Error || error{ ExternalReference, StaleExternalReference, RelationshipCardinalityConflict, DeferredResolutionUnsupported };
 
 /// Failures of connecting one edge: invalid endpoints, a full edge index, allocation failure, and, for a planned
 /// connect only, `RelationshipCardinalityConflict` (a `.one` end already has an edge; planned connects never replace).
@@ -572,12 +580,15 @@ pub const EntityRemap = struct {
 /// `error.ExternalReference`. This function does not check liveness. `entity_clone` applies the stale rule of
 /// `ExternalRefPolicy` to stored component handles before it calls this function.
 pub fn remapHandle(map: *const EntityRemap, handle: EntityHandle, policy: ExternalRefPolicy) RemapError!EntityHandle {
+    // Refused before the mapping is consulted, so the policy fails the same way for every handle.
+    if (policy == .defer_resolution) return error.DeferredResolutionUnsupported;
     if (!handle.isValid()) return handle;
     if (map.get(handle)) |replacement| return replacement;
     return switch (policy) {
         .keep_external => handle,
         .clear => EntityHandle.invalid,
         .@"error" => error.ExternalReference,
+        .defer_resolution => unreachable,
     };
 }
 
@@ -605,6 +616,7 @@ pub fn remapEdges(
     out: *std.ArrayList(EdgeEndpoints),
 ) RemapError!void {
     const options = comptime optionsOf(Relation);
+    if (policy == .defer_resolution) return error.DeferredResolutionUnsupported;
     const start = out.items.len;
     errdefer out.shrinkRetainingCapacity(start);
     for (set.edges.items) |edge| {
@@ -1031,6 +1043,7 @@ pub const Registry = struct {
         policy: ExternalRefPolicy,
         out: *std.ArrayList(PlannedEdge),
     ) RemapError!void {
+        if (policy == .defer_resolution) return error.DeferredResolutionUnsupported;
         var it = self.entries.valueIterator();
         while (it.next()) |entry| try entry.ops.plan(allocator, entry.set, entry.ops, map, policy, out);
     }
