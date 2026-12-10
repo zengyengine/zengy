@@ -24,7 +24,8 @@
 //!
 //! Limits: `text_prop` and `action_prop` take string props only, because `TemplateNodeDesc` text is a string.
 //! Numeric and boolean props reach the UI through `visible_prop`, `disabled_prop` and `bg_color_prop`, or
-//! through the literal values passed at mount time. Hot reload, focus and scroll preservation are not handled.
+//! through the literal values passed at mount time. `remount` replaces a template transactionally and carries
+//! focus and scroll state only between matching, compatible scoped IDs.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -140,6 +141,8 @@ pub const Error = error{
     PropertyNotFound,
     /// A mount has bindings but no `MountOptions.source`.
     MissingSource,
+    /// The requested mount is not live.
+    UnknownMount,
 } || std.mem.Allocator.Error;
 
 /// Generated UI-side field that a prop drives.
@@ -365,6 +368,69 @@ pub const Bridge = struct {
         _ = self.registry.unmount(self.tree, mount_id);
         self.destroyMount(removed.value);
         return true;
+    }
+
+    /// Replaces a live mount with `component_id` under the same UI parent, keeping its stable key by default.
+    /// The replacement is fully validated and mounted before the old UI is removed; on any returned error the
+    /// old mount remains usable. Focus is restored only when its stable `scoped_id` remains focusable, and scroll
+    /// offsets are copied only where the same `scoped_id` remains scrollable. Returns the replacement `MountId`.
+    /// `options.stable_key`, when supplied, replaces the old registry key; when omitted, the old key is retained.
+    pub fn remount(
+        self: *Bridge,
+        mount_id: MountId,
+        component_id: ComponentId,
+        options: MountOptions,
+    ) !MountId {
+        if (!self.mounts.contains(mount_id)) return error.UnknownMount;
+        if (component_id >= self.components.items.len) return error.UnknownComponent;
+        const old_instance = self.registry.getInstance(mount_id) orelse return error.UnknownMount;
+        const old_root_idx = self.tree.resolveId(old_instance.root_id) orelse return error.UnknownMount;
+        const parent_idx = self.tree.nodes.items[old_root_idx].parent;
+        const old_stable_key = old_instance.stable_key;
+
+        var replacement_options = options;
+        // The registry key is transferred after the new scope exists, avoiding a duplicate-key window.
+        replacement_options.stable_key = null;
+        const replacement_id = try self.mount(component_id, parent_idx, replacement_options);
+        errdefer _ = self.unmount(replacement_id);
+
+        const requested_key = options.stable_key orelse old_stable_key;
+        try self.registry.transferStableKey(mount_id, replacement_id, requested_key);
+
+        const new_instance = self.registry.getInstance(replacement_id).?;
+        self.transferInteractionState(old_instance, new_instance);
+
+        // The old registry and bridge entries are removed only after the replacement is complete.
+        _ = self.unmount(mount_id);
+        return replacement_id;
+    }
+
+    fn transferInteractionState(
+        self: *Bridge,
+        old_instance: *const template.ComponentInstance,
+        new_instance: *const template.ComponentInstance,
+    ) void {
+        const old_focus = self.tree.focused_node;
+        var focus_target: ?usize = null;
+        var old_focus_was_scoped = false;
+        var ids = old_instance.scope.id_map.iterator();
+        while (ids.next()) |entry| {
+            const old_idx = self.tree.resolveId(entry.value_ptr.*) orelse continue;
+            const new_id = new_instance.scope.find(entry.key_ptr.*) orelse continue;
+            const new_idx = self.tree.resolveId(new_id) orelse continue;
+            const old_node = &self.tree.nodes.items[old_idx];
+            const new_node = &self.tree.nodes.items[new_idx];
+            if (old_node.scrollable and new_node.scrollable) {
+                new_node.scroll_x = old_node.scroll_x;
+                new_node.scroll_y = old_node.scroll_y;
+            }
+            if (old_focus == old_idx) {
+                old_focus_was_scoped = true;
+                if (old_node.focusable and new_node.focusable and !new_node.disabled and
+                    self.tree.isEffectivelyVisible(new_idx)) focus_target = new_idx;
+            }
+        }
+        if (old_focus_was_scoped) self.tree.setFocus(focus_target, self.tree.focus_visible);
     }
 
     /// Brings the mounts bound to `source` up to date. A mount is read only when `source.revision` differs from

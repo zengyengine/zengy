@@ -260,6 +260,98 @@ test "mount feeds reflected values into the generated template as typed props" {
     try testing.expectEqual(enemy.toU64(), h.bridge.anchorOf(mount_id).?.toU64());
 }
 
+test "remount preserves compatible focus and scroll by scoped id and clears removed ids" {
+    const old_spec: bridge_mod.ComponentSpec = .{
+        .name = "remount.old",
+        .root = .{ .scoped_id = "root", .kind = .panel, .children = &.{
+            .{ .scoped_id = "scroll", .kind = .virtual_list, .children = &.{.{ .scoped_id = "removed", .kind = .label }} },
+            .{ .scoped_id = "focus", .kind = .button, .focusable = true, .text = "Old" },
+        } },
+    };
+    const new_spec: bridge_mod.ComponentSpec = .{
+        .name = "remount.new",
+        .root = .{ .scoped_id = "root", .kind = .panel, .children = &.{
+            .{ .scoped_id = "scroll", .kind = .virtual_list, .children = &.{.{ .scoped_id = "added", .kind = .label }} },
+            .{ .scoped_id = "focus", .kind = .button, .focusable = true, .text = "Reloaded" },
+        } },
+    };
+
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    const old_component = try h.bridge.register(old_spec);
+    const new_component = try h.bridge.register(new_spec);
+    const old_mount = try h.bridge.mount(old_component, null, .{ .stable_key = "main-screen" });
+    const old_scroll = try nodeIdx(&h, old_mount, "scroll");
+    const old_focus = try nodeIdx(&h, old_mount, "focus");
+    h.tree.nodes.items[old_scroll].scroll_x = 7;
+    h.tree.nodes.items[old_scroll].scroll_y = 42;
+    h.tree.setFocus(old_focus, true);
+
+    const new_mount = try h.bridge.remount(old_mount, new_component, .{});
+    try testing.expect(new_mount != old_mount);
+    try testing.expect(h.registry.getInstance(old_mount) == null);
+    try testing.expect(!h.bridge.unmount(old_mount));
+    try testing.expectEqual(new_mount, h.registry.findByKey("main-screen").?.scope.scope_id);
+    const new_scroll = try nodeIdx(&h, new_mount, "scroll");
+    const new_focus = try nodeIdx(&h, new_mount, "focus");
+    try testing.expectEqual(@as(f32, 7), h.tree.nodes.items[new_scroll].scroll_x);
+    try testing.expectEqual(@as(f32, 42), h.tree.nodes.items[new_scroll].scroll_y);
+    try testing.expectEqual(new_focus, h.tree.focused_node.?);
+    try testing.expect(h.tree.focus_visible);
+    try testing.expect(h.registry.findInScope(new_mount, "removed") == null);
+    try testing.expect(h.registry.findInScope(new_mount, "added") != null);
+
+    const renamed_mount = try h.bridge.remount(new_mount, new_component, .{ .stable_key = "main-screen-v2" });
+    try testing.expect(h.registry.getInstance(new_mount) == null);
+    try testing.expect(h.registry.findByKey("main-screen") == null);
+    try testing.expectEqual(renamed_mount, h.registry.findByKey("main-screen-v2").?.scope.scope_id);
+    try testing.expectEqual(try nodeIdx(&h, renamed_mount, "focus"), h.tree.focused_node.?);
+}
+
+test "failed remount validation and allocation leave the previous UI mount intact" {
+    const original_spec: bridge_mod.ComponentSpec = .{
+        .name = "remount.original",
+        .root = .{ .scoped_id = "root", .kind = .panel, .children = &.{.{ .scoped_id = "focus", .kind = .button, .focusable = true }} },
+    };
+    const requires_text: bridge_mod.ComponentSpec = .{
+        .name = "remount.requires_text",
+        .props = &.{.{ .name = "title", .kind = .string }},
+        .root = .{ .scoped_id = "root", .text_prop = "title" },
+    };
+
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    const original_id = try h.bridge.register(original_spec);
+    const invalid_id = try h.bridge.register(requires_text);
+    const old_mount = try h.bridge.mount(original_id, null, .{ .stable_key = "main-screen" });
+    const old_root = h.registry.getInstance(old_mount).?.root_id;
+    const old_root_idx = h.tree.resolveId(old_root).?;
+
+    try testing.expectError(error.PropTypeMismatch, h.bridge.remount(old_mount, invalid_id, .{
+        .props = &.{.{ .name = "title", .value = .{ .int = 4 } }},
+    }));
+    try testing.expect(h.registry.getInstance(old_mount) != null);
+    try testing.expect(h.tree.resolveId(old_root) != null);
+    try testing.expectEqual(old_mount, h.registry.findByKey("main-screen").?.scope.scope_id);
+    try testing.expectEqual(@as(usize, 1), h.registry.instances.count());
+    try testing.expectEqual(old_root_idx, h.tree.resolveId(h.registry.getInstance(old_mount).?.root_id).?);
+
+    // The first registry allocation creates the replacement registry scope. Failing the next allocation
+    // targets stable-key transfer after the replacement tree has mounted.
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    const original_allocator = h.registry.allocator;
+    h.registry.allocator = failing.allocator();
+    defer h.registry.allocator = original_allocator;
+    try testing.expectError(error.OutOfMemory, h.bridge.remount(old_mount, original_id, .{ .stable_key = "main-screen-v2" }));
+    try testing.expect(h.registry.getInstance(old_mount) != null);
+    try testing.expect(h.tree.resolveId(old_root) != null);
+    try testing.expectEqual(old_mount, h.registry.findByKey("main-screen").?.scope.scope_id);
+    try testing.expect(h.registry.findByKey("main-screen-v2") == null);
+    try testing.expectEqual(@as(usize, 1), h.registry.instances.count());
+}
+
 test "a wrongly typed or unresolvable binding is rejected before any UI node is created" {
     var h: Harness = undefined;
     h.init();
