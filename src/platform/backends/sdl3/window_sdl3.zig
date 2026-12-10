@@ -45,6 +45,7 @@ const SdlState = struct {
     pixel_h: u32,
     dpi_scale: f32,
     owns_sdl: bool,
+    applied_text_input_area: ?window.TextInputArea = null,
     applied_cursor: window.CursorShape = .default,
     cursors: [7]?*c.SDL_Cursor = .{ null, null, null, null, null, null, null },
     relative_mouse: bool = false,
@@ -337,6 +338,28 @@ pub fn pollEvents(app: *engine.App) void {
         }
     }
     syncModifiers(state, c.SDL_GetModState());
+    applyTextInputArea(state);
+}
+
+fn applyTextInputArea(state: *SdlState) void {
+    const area = state.input_svc.text_input_area;
+    if (std.meta.eql(area, state.applied_text_input_area)) return;
+    if (area) |value| {
+        const rect = c.SDL_Rect{
+            .x = value.x,
+            .y = value.y,
+            .w = @max(1, value.width),
+            .h = @max(1, value.height),
+        };
+        if (!c.SDL_SetTextInputArea(state.sdl_window, &rect, value.cursor_x)) {
+            std.log.warn("SDL_SetTextInputArea failed: {s}", .{std.mem.span(c.SDL_GetError())});
+            return;
+        }
+    } else if (!c.SDL_SetTextInputArea(state.sdl_window, null, 0)) {
+        std.log.warn("SDL_SetTextInputArea failed while clearing area: {s}", .{std.mem.span(c.SDL_GetError())});
+        return;
+    }
+    state.applied_text_input_area = area;
 }
 
 /// Enables or disables relative mouse mode (hides and captures cursor for 3D camera look).

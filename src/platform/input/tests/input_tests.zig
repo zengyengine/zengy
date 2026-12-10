@@ -212,6 +212,15 @@ test "IME preedit is separate from committed text, bounded at UTF-8 boundaries, 
     try std.testing.expectEqual(@as(i32, -1), service.text_editing_selection_len);
 }
 
+test "IME candidate area is independently set and cleared" {
+    var service: window.InputService = .{};
+    const area = window.TextInputArea{ .x = 24, .y = 40, .width = 180, .height = 28, .cursor_x = 62 };
+    service.setTextInputArea(area);
+    try std.testing.expectEqual(area, service.text_input_area.?);
+    service.setTextInputArea(null);
+    try std.testing.expect(service.text_input_area == null);
+}
+
 test "input recording restores gamepad state without replacing the active backend" {
     var source: window.InputService = .{};
     var source_gamepads: input.Gamepads = .{};

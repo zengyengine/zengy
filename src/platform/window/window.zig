@@ -59,6 +59,17 @@ pub const CursorShape = enum {
     crosshair,
 };
 
+/// Window-relative geometry used to place the platform IME candidate window.
+/// Coordinates use SDL window units; `cursor_x` is the caret's horizontal offset
+/// from `x`, also in window units.
+pub const TextInputArea = struct {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    cursor_x: i32 = 0,
+};
+
 /// Keyboard modifier flags active during the current frame.
 pub const KeyModifiers = packed struct(u8) {
     shift: bool = false,
@@ -126,6 +137,8 @@ pub const InputService = struct {
     /// SDL-compatible composition cursor start and selection length; -1 means unspecified.
     text_editing_start: i32 = -1,
     text_editing_selection_len: i32 = -1,
+    /// Current focused text editor geometry for platform IME placement, if known.
+    text_input_area: ?TextInputArea = null,
 
     pub fn beginFrame(self: *InputService) void {
         self.mouse_clicked = .{ false, false, false };
@@ -227,6 +240,11 @@ pub const InputService = struct {
         self.text_editing_len = copy_len;
         self.text_editing_start = start;
         self.text_editing_selection_len = selection_len;
+    }
+
+    /// Sets or clears the window-relative area used to position native IME UI.
+    pub fn setTextInputArea(self: *InputService, area: ?TextInputArea) void {
+        self.text_input_area = area;
     }
 
     pub fn isMouseDown(self: *const InputService, button: MouseButton) bool {
