@@ -535,7 +535,7 @@ test "relations to unknown nodes, unknown kinds and cycles are rejected" {
 }
 
 test "reserved constructs fail explicitly until A06.5 and unknown versions are rejected" {
-    _ = try parseFailure("zsn 2; scene S {}", error.UnsupportedVersion);
+    _ = try parseFailure("zsn 3; scene S {}", error.UnsupportedVersion);
     _ = try parseFailure("zsn 1; scene S { include \"project://scenes/enemy.zsn#Enemy\" as base; }", error.UnsupportedFeature);
     _ = try parseFailure("zsn 1; scene S { entity e { patch base/weapon test.Weapon { damage: 40 } } }", error.UnsupportedFeature);
     _ = try parseFailure("zsn 1; scene S(health: f32 = 100) {}", error.UnsupportedFeature);
@@ -1298,4 +1298,502 @@ test "a failing allocator at every allocation makes the writer fail without outp
         }
     }
     try testing.expect(succeeded);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Grammar version 2: parameters, include and patch (A06.4)
+// ---------------------------------------------------------------------------------------------
+
+/// Documents served by reference, as a caller's resolver would serve them. Counts the requests.
+const TestDocuments = struct {
+    entries: []const Entry,
+    /// A reference that exists but cannot be read, to test the `IncludeUnreadable` mapping.
+    unreadable: []const u8 = "",
+    requests: usize = 0,
+
+    const Entry = struct {
+        reference: []const u8,
+        text: []const u8,
+    };
+
+    fn resolve(context: ?*anyopaque, reference: []const u8) zsn.ResolveError![]const u8 {
+        const documents: *TestDocuments = @ptrCast(@alignCast(context.?));
+        documents.requests += 1;
+        if (std.mem.eql(u8, documents.unreadable, reference)) return error.Unreadable;
+        for (documents.entries) |entry| {
+            if (std.mem.eql(u8, entry.reference, reference)) return entry.text;
+        }
+        return error.NotFound;
+    }
+
+    fn resolver(self: *TestDocuments) zsn.Resolver {
+        return .{ .context = self, .resolve = resolve };
+    }
+};
+
+/// Parameterised enemy. Health feeds both Health fields, and the weapon keeps its literal damage.
+const enemy_document =
+    \\zsn 2;
+    \\scene Enemy(health: f32 = 100) {
+    \\    entity enemy {
+    \\        test.Health { current: $health, maximum: $health }
+    \\        entity weapon {
+    \\            test.Weapon { damage: 15 }
+    \\            relation required test.OwnedBy -> @entity("enemy");
+    \\        }
+    \\    }
+    \\}
+;
+
+/// Requires its health from the include that instances it.
+const needs_document =
+    \\zsn 2;
+    \\scene Needs(health: f32) {
+    \\    entity needy { test.Health { current: $health, maximum: $health } }
+    \\}
+;
+
+/// Two scenes that include each other.
+const cycle_a_document =
+    \\zsn 2;
+    \\scene A { include "project://scenes/cycle_b.zsn#B" as b; }
+;
+const cycle_b_document =
+    \\zsn 2;
+    \\scene B { include "project://scenes/cycle_a.zsn#A" as a; }
+;
+
+/// Two levels of includes: Middle includes Leaf under the alias `inner`.
+const leaf_document =
+    \\zsn 2;
+    \\scene Leaf { entity leaf { test.Weapon { damage: 3 } } }
+;
+const middle_document =
+    \\zsn 2;
+    \\scene Middle { include "project://scenes/leaf.zsn#Leaf" as inner; }
+;
+
+const body_document =
+    \\zsn 2;
+    \\scene Body {
+    \\    entity body { test.MeshRenderer { mesh: @asset("project://models/a.glb") } }
+    \\}
+;
+
+const enemy_reference = "project://scenes/enemy.zsn#Enemy";
+
+const document_entries = [_]TestDocuments.Entry{
+    .{ .reference = enemy_reference, .text = enemy_document },
+    .{ .reference = "project://scenes/enemy.zsn#Missing", .text = enemy_document },
+    .{ .reference = "project://scenes/needs.zsn#Needs", .text = needs_document },
+    .{ .reference = "project://scenes/cycle_a.zsn#A", .text = cycle_a_document },
+    .{ .reference = "project://scenes/cycle_b.zsn#B", .text = cycle_b_document },
+    .{ .reference = "project://scenes/leaf.zsn#Leaf", .text = leaf_document },
+    .{ .reference = "project://scenes/middle.zsn#Middle", .text = middle_document },
+    .{ .reference = "project://scenes/body.zsn#Body", .text = body_document },
+};
+
+/// Parses `source` with the documents as resolver, failing the test on any error.
+fn parseComposed(source: []const u8, documents: *TestDocuments) !Definition {
+    return zsn.parse(testing.allocator, source, &catalog, .{ .resolver = documents.resolver() }, null);
+}
+
+/// Parses `source` with the documents as resolver and requires `expected`, returning the diagnostic.
+fn composedFailure(source: []const u8, documents: *TestDocuments, expected: zsn.ParseError) !zsn.ParseDiagnostic {
+    var diagnostic: zsn.ParseDiagnostic = .{};
+    try testing.expectError(expected, zsn.parse(testing.allocator, source, &catalog, .{ .resolver = documents.resolver() }, &diagnostic));
+    return diagnostic;
+}
+
+/// Line and column (1-based) of the first occurrence of `needle` in `source`.
+fn spanOf(source: []const u8, needle: []const u8) !struct { line: u32, column: u32 } {
+    const offset = std.mem.indexOf(u8, source, needle) orelse return error.TestNeedleMissing;
+    var line: u32 = 1;
+    var line_start: usize = 0;
+    for (source[0..offset], 0..) |byte, index| {
+        if (byte == '\n') {
+            line += 1;
+            line_start = index + 1;
+        }
+    }
+    return .{ .line = line, .column = @intCast(offset - line_start + 1) };
+}
+
+/// Requires the diagnostic to point at the first occurrence of `needle` in `source`.
+fn expectSpan(diagnostic: zsn.ParseDiagnostic, source: []const u8, needle: []const u8) !void {
+    const span = try spanOf(source, needle);
+    try testing.expectEqual(span.line, diagnostic.line);
+    try testing.expectEqual(span.column, diagnostic.column);
+}
+
+/// The Elite scene written with literal values: the included enemy with health 500, under the ids `base.*`.
+const elite_flat_source =
+    \\zsn 1;
+    \\scene Elite {
+    \\    entity "base.enemy" {
+    \\        test.Health { current: 500, maximum: 500 }
+    \\        entity "base.weapon" {
+    \\            test.Weapon { damage: 15 }
+    \\            relation required test.OwnedBy -> @entity("base.enemy");
+    \\        }
+    \\    }
+    \\}
+;
+
+/// The Elite scene with its weapon patched to damage 40.
+const elite_patched_source =
+    \\zsn 2;
+    \\scene Elite {
+    \\    include "project://scenes/enemy.zsn#Enemy" as base(health: 500);
+    \\    patch base/weapon test.Weapon { damage: 40 }
+    \\}
+;
+
+test "scene parameters resolve to the definition of the same scene written with literal values" {
+    var parameterised = try parseSource(enemy_document);
+    defer parameterised.deinit();
+    var literal = try parseSource(enemy_source);
+    defer literal.deinit();
+    try expectSameFingerprint(&literal, &parameterised);
+
+    const literal_text = try writeText(&literal);
+    defer testing.allocator.free(literal_text);
+    const parameterised_text = try writeText(&parameterised);
+    defer testing.allocator.free(parameterised_text);
+    try testing.expectEqualStrings(literal_text, parameterised_text);
+}
+
+test "an include argument overrides the parameter and the definition equals the flattened literal scene" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    var composed = try parseComposed(
+        \\zsn 2;
+        \\scene Elite {
+        \\    include "project://scenes/enemy.zsn#Enemy" as base(health: 500);
+        \\}
+    , &documents);
+    defer composed.deinit();
+    var flat = try parseSource(elite_flat_source);
+    defer flat.deinit();
+    try expectSameFingerprint(&flat, &composed);
+    try testing.expect(documents.requests > 0);
+    try expectRoundTrip(&composed);
+}
+
+test "the parameter default applies when an include gives no argument" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    var composed = try parseComposed(
+        \\zsn 2;
+        \\scene Elite {
+        \\    include "project://scenes/enemy.zsn#Enemy" as base;
+        \\}
+    , &documents);
+    defer composed.deinit();
+    var flat = try parseSource(
+        \\zsn 1;
+        \\scene Elite {
+        \\    entity "base.enemy" {
+        \\        test.Health { current: 100, maximum: 100 }
+        \\        entity "base.weapon" {
+        \\            test.Weapon { damage: 15 }
+        \\            relation required test.OwnedBy -> @entity("base.enemy");
+        \\        }
+        \\    }
+        \\}
+    );
+    defer flat.deinit();
+    try expectSameFingerprint(&flat, &composed);
+}
+
+test "a patch changes only its named fields of an included node" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    var patched = try parseComposed(elite_patched_source, &documents);
+    defer patched.deinit();
+    const flat_patched =
+        \\zsn 1;
+        \\scene Elite {
+        \\    entity "base.enemy" {
+        \\        test.Health { current: 500, maximum: 500 }
+        \\        entity "base.weapon" {
+        \\            test.Weapon { damage: 40 }
+        \\            relation required test.OwnedBy -> @entity("base.enemy");
+        \\        }
+        \\    }
+        \\}
+    ;
+    var flat = try parseSource(flat_patched);
+    defer flat.deinit();
+    try expectSameFingerprint(&flat, &patched);
+    try expectRoundTrip(&patched);
+}
+
+test "patch errors name the node, component or field with a span" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    const head =
+        \\zsn 2;
+        \\scene Elite {
+        \\    include "project://scenes/enemy.zsn#Enemy" as base(health: 500);
+        \\
+    ;
+    const unknown_node = head ++ "    patch base/ghost test.Weapon { damage: 1 }\n}\n";
+    var diagnostic = try composedFailure(unknown_node, &documents, error.UnknownNodeReference);
+    try expectSpan(diagnostic, unknown_node, "base/ghost");
+    try testing.expectEqualStrings("base/ghost", diagnostic.subject);
+
+    const missing_component = head ++ "    patch base/weapon test.Health { current: 1 }\n}\n";
+    diagnostic = try composedFailure(missing_component, &documents, error.ComponentNotFound);
+    try expectSpan(diagnostic, missing_component, "test.Health");
+
+    const unknown_field = head ++ "    patch base/weapon test.Weapon { rate: 1 }\n}\n";
+    diagnostic = try composedFailure(unknown_field, &documents, error.PropertyNotFound);
+    try expectSpan(diagnostic, unknown_field, "rate");
+
+    const out_of_range = head ++ "    patch base/weapon test.Weapon { damage: 2000 }\n}\n";
+    diagnostic = try composedFailure(out_of_range, &documents, error.InvalidComponentValue);
+    try expectSpan(diagnostic, out_of_range, "damage: 2000");
+
+    const before_include =
+        \\zsn 2;
+        \\scene Elite {
+        \\    patch base/weapon test.Weapon { damage: 1 }
+        \\    include "project://scenes/enemy.zsn#Enemy" as base(health: 500);
+        \\}
+    ;
+    diagnostic = try composedFailure(before_include, &documents, error.UnknownNodeReference);
+    try expectSpan(diagnostic, before_include, "base/weapon");
+}
+
+test "include arguments and parameter declarations are type checked with spans" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+
+    const wrong_type =
+        \\zsn 2;
+        \\scene Elite {
+        \\    include "project://scenes/enemy.zsn#Enemy" as base(health: "low");
+        \\}
+    ;
+    var diagnostic = try composedFailure(wrong_type, &documents, error.TypeMismatch);
+    try expectSpan(diagnostic, wrong_type, "health: \"low\"");
+    try testing.expectEqualStrings("health", diagnostic.subject);
+    try testing.expectEqualStrings("f32", diagnostic.expected_type);
+
+    const unknown_argument =
+        \\zsn 2;
+        \\scene Elite {
+        \\    include "project://scenes/enemy.zsn#Enemy" as base(hp: 5);
+        \\}
+    ;
+    diagnostic = try composedFailure(unknown_argument, &documents, error.UnknownParameter);
+    try expectSpan(diagnostic, unknown_argument, "hp: 5");
+
+    const repeated_argument =
+        \\zsn 2;
+        \\scene Elite {
+        \\    include "project://scenes/enemy.zsn#Enemy" as base(health: 1, health: 2);
+        \\}
+    ;
+    diagnostic = try composedFailure(repeated_argument, &documents, error.DuplicateParameter);
+    try expectSpan(diagnostic, repeated_argument, "health: 2");
+
+    const missing_argument =
+        \\zsn 2;
+        \\scene Elite {
+        \\    include "project://scenes/needs.zsn#Needs" as n;
+        \\}
+    ;
+    diagnostic = try composedFailure(missing_argument, &documents, error.MissingParameter);
+    try expectSpan(diagnostic, missing_argument, "include");
+
+    _ = try parseFailure("zsn 2; scene S(health: f32 = \"x\") {}", error.TypeMismatch);
+    _ = try parseFailure("zsn 2; scene S(n: u8 = 300) {}", error.TypeMismatch);
+    _ = try parseFailure("zsn 2; scene S(n: i8 = 200) {}", error.TypeMismatch);
+    var negative = try parseSource("zsn 2; scene S(n: i8 = -5) { entity e { test.Label { layer: $n } } }");
+    negative.deinit();
+    _ = try parseFailure("zsn 2; scene S(x: f99 = 1) {}", error.UnknownParameterType);
+    _ = try parseFailure("zsn 2; scene S(a: u8 = 1, a: u8 = 2) {}", error.DuplicateParameter);
+    _ = try parseFailure("zsn 2; scene S(x: u8) {}", error.MissingParameter);
+    _ = try parseFailure("zsn 2; scene S { entity e { test.Health { current: $nope, maximum: 1 } } }", error.UnknownParameter);
+    _ = try parseFailure("zsn 2; scene S(flag: bool = true) { entity e { test.Health { current: $flag, maximum: 1 } } }", error.InvalidComponentValue);
+
+    const bad_default = "zsn 2; scene S(health: f32 = \"x\") {}";
+    diagnostic = try parseFailure(bad_default, error.TypeMismatch);
+    try expectSpan(diagnostic, bad_default, "\"x\"");
+}
+
+test "include failures name the reference, the resolver outcome and the include trace" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    const enemy_include = "zsn 2; scene S { include \"project://scenes/enemy.zsn#Enemy\" as base; }";
+
+    _ = try parseFailure(enemy_include, error.NoIncludeResolver);
+    _ = try parseFailure("zsn 2; scene S { entity a { include \"project://scenes/enemy.zsn#Enemy\" as base; } }", error.UnknownKeyword);
+    _ = try parseFailure("zsn 2; scene S { include \"project://scenes/enemy.zsn\" as base; }", error.InvalidIncludeReference);
+    _ = try parseFailure("zsn 2; scene S { include \"project://scenes/enemy.zsn#\" as base; }", error.InvalidIncludeReference);
+
+    const missing = "zsn 2; scene S { include \"project://scenes/missing.zsn#Enemy\" as base; }";
+    var diagnostic = try composedFailure(missing, &documents, error.IncludeNotFound);
+    try testing.expectEqual(@as(u32, 0), diagnostic.trace_len);
+    try expectSpan(diagnostic, missing, "\"project");
+
+    var locked: TestDocuments = .{ .entries = &document_entries, .unreadable = enemy_reference };
+    _ = try composedFailure(enemy_include, &locked, error.IncludeUnreadable);
+
+    const wrong_scene = "zsn 2; scene S { include \"project://scenes/enemy.zsn#Missing\" as base; }";
+    diagnostic = try composedFailure(wrong_scene, &documents, error.UnknownScene);
+    try testing.expectEqualStrings("project://scenes/enemy.zsn#Missing", diagnostic.source_name);
+    try testing.expectEqual(@as(u32, 1), diagnostic.trace_len);
+    try testing.expectEqualStrings("project://scenes/enemy.zsn#Missing", diagnostic.trace[0]);
+
+    const duplicate_alias =
+        \\zsn 2;
+        \\scene Elite {
+        \\    include "project://scenes/enemy.zsn#Enemy" as base;
+        \\    include "project://scenes/enemy.zsn#Enemy" as base;
+        \\}
+    ;
+    diagnostic = try composedFailure(duplicate_alias, &documents, error.DuplicateAlias);
+    try expectSpan(diagnostic, duplicate_alias, "base;\n}");
+}
+
+test "include cycles fail with the include trace that closes the loop" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    const source = "zsn 2; scene Top { include \"project://scenes/cycle_a.zsn#A\" as a; }";
+    const diagnostic = try composedFailure(source, &documents, error.IncludeCycle);
+    try testing.expectEqual(@as(u32, 3), diagnostic.trace_len);
+    try testing.expectEqualStrings("project://scenes/cycle_a.zsn#A", diagnostic.trace[0]);
+    try testing.expectEqualStrings("project://scenes/cycle_b.zsn#B", diagnostic.trace[1]);
+    try testing.expectEqualStrings("project://scenes/cycle_a.zsn#A", diagnostic.trace[2]);
+    try testing.expectEqualStrings("project://scenes/cycle_b.zsn#B", diagnostic.source_name);
+}
+
+test "include depth, include count, parameter count and node count are bounded by named limits" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    const deep = "zsn 2; scene Top { include \"project://scenes/middle.zsn#Middle\" as m; }";
+    var within = try zsn.parse(testing.allocator, deep, &catalog, .{
+        .resolver = documents.resolver(),
+        .limits = .{ .max_include_depth = 2 },
+    }, null);
+    within.deinit();
+    var diagnostic: zsn.ParseDiagnostic = .{};
+    try testing.expectError(error.LimitExceeded, zsn.parse(testing.allocator, deep, &catalog, .{
+        .resolver = documents.resolver(),
+        .limits = .{ .max_include_depth = 1 },
+    }, &diagnostic));
+    try testing.expectEqual(@as(u32, 1), diagnostic.trace_len);
+
+    const twice = "zsn 2; scene Top { include \"project://scenes/enemy.zsn#Enemy\" as a; include \"project://scenes/enemy.zsn#Enemy\" as b; }";
+    try testing.expectError(error.LimitExceeded, zsn.parse(testing.allocator, twice, &catalog, .{
+        .resolver = documents.resolver(),
+        .limits = .{ .max_includes = 1 },
+    }, null));
+
+    try testing.expectError(error.LimitExceeded, zsn.parse(testing.allocator, enemy_document, &catalog, .{
+        .limits = .{ .max_parameters = 0 },
+    }, null));
+
+    try testing.expectError(error.LimitExceeded, zsn.parse(testing.allocator, elite_patched_source, &catalog, .{
+        .resolver = documents.resolver(),
+        .limits = .{ .max_nodes = 1 },
+    }, null));
+}
+
+test "nested includes keep each alias scope and patches address them with a path" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    var composed = try parseComposed(
+        \\zsn 2;
+        \\scene Top {
+        \\    include "project://scenes/middle.zsn#Middle" as outer;
+        \\    patch outer/inner/leaf test.Weapon { damage: 4 }
+        \\}
+    , &documents);
+    defer composed.deinit();
+    var flat = try parseSource(
+        \\zsn 1;
+        \\scene Top {
+        \\    entity "outer.inner.leaf" { test.Weapon { damage: 4 } }
+        \\}
+    );
+    defer flat.deinit();
+    try expectSameFingerprint(&flat, &composed);
+}
+
+test "a patch that replaces the last use of an asset URI drops its dependency" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    var composed = try parseComposed(
+        \\zsn 2;
+        \\scene Model {
+        \\    include "project://scenes/body.zsn#Body" as base;
+        \\    patch base/body test.MeshRenderer { mesh: @asset("project://models/b.glb") }
+        \\}
+    , &documents);
+    defer composed.deinit();
+    var flat = try parseSource(
+        \\zsn 1;
+        \\scene Model {
+        \\    entity "base.body" { test.MeshRenderer { mesh: @asset("project://models/b.glb") } }
+        \\}
+    );
+    defer flat.deinit();
+    try expectSameFingerprint(&flat, &composed);
+    try testing.expectEqual(@as(usize, 1), composed.asset_dependencies.len);
+    try testing.expectEqualStrings("project://models/b.glb", composed.asset_dependencies[0].uri);
+}
+
+test "relations may target an included node by its alias id" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    var composed = try parseComposed(
+        \\zsn 2;
+        \\scene Guarded {
+        \\    include "project://scenes/enemy.zsn#Enemy" as base(health: 300);
+        \\    entity guard {
+        \\        test.Weapon { damage: 1 }
+        \\        relation test.OwnedBy -> @entity("base.enemy");
+        \\    }
+        \\}
+    , &documents);
+    defer composed.deinit();
+    var flat = try parseSource(
+        \\zsn 1;
+        \\scene Guarded {
+        \\    entity "base.enemy" {
+        \\        test.Health { current: 300, maximum: 300 }
+        \\        entity "base.weapon" {
+        \\            test.Weapon { damage: 15 }
+        \\            relation required test.OwnedBy -> @entity("base.enemy");
+        \\        }
+        \\    }
+        \\    entity guard {
+        \\        test.Weapon { damage: 1 }
+        \\        relation test.OwnedBy -> @entity("base.enemy");
+        \\    }
+        \\}
+    );
+    defer flat.deinit();
+    try expectSameFingerprint(&flat, &composed);
+}
+
+test "a failing allocator at every allocation returns OutOfMemory for a composed scene" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    var succeeded = false;
+    var fail_index: usize = 0;
+    while (fail_index < 4096 and !succeeded) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const allocator = failing.allocator();
+        if (zsn.parse(allocator, elite_patched_source, &catalog, .{ .resolver = documents.resolver() }, null)) |parsed| {
+            var owned = parsed;
+            owned.deinit();
+            succeeded = true;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try testing.expect(succeeded);
+}
+
+test "every truncation of a composed document parses or fails without panicking or leaking" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    for (0..elite_patched_source.len + 1) |length| {
+        if (zsn.parse(testing.allocator, elite_patched_source[0..length], &catalog, .{ .resolver = documents.resolver() }, null)) |parsed| {
+            var owned = parsed;
+            owned.deinit();
+        } else |_| {}
+    }
 }
