@@ -119,7 +119,8 @@ pub const ExtractFn = *const fn (ctx: ?*anyopaque, context: *ExtractionContext) 
 pub const ExtractDescriptor = struct {
     /// Unique name among extractors. It is also the name of the render resource the lane publishes.
     name: []const u8,
-    /// Owner id: 0 for the host, otherwise the extension. Used by `ExtractRegistry.unregisterOwner`.
+    /// Owner id: 0 for the host, otherwise the extension. A plugin teardown removes its extractors only through the pass
+    /// graph (`RenderGraph.teardownOwner`), which keeps any lane that a remaining pass still reads.
     owner_id: u64 = 0,
     /// What happens when `run` fails.
     failure: ExtractFailurePolicy = .fail_frame,
@@ -249,7 +250,7 @@ pub const ExtractRegistry = struct {
     }
 
     /// Returns the published lane of the extractor named `name`, or null. The pointer is invalidated by `register`,
-    /// `unregisterName` and `unregisterOwner`; its rows change after every successful `extractFrame`.
+    /// `unregisterName` and `removeAt`; its rows change after every successful `extractFrame`.
     pub fn lane(self: *const ExtractRegistry, name: []const u8) ?*const Lane {
         const index = self.indexOf(name) orelse return null;
         return &self.records.items[index].front;
@@ -284,21 +285,6 @@ pub const ExtractRegistry = struct {
         const index = self.indexOf(name) orelse return false;
         self.removeAt(index);
         return true;
-    }
-
-    /// Removes every extractor owned by `owner_id` and frees its lanes. Returns how many were removed. Never fails.
-    pub fn unregisterOwner(self: *ExtractRegistry, owner_id: u64) usize {
-        var removed: usize = 0;
-        var i: usize = 0;
-        while (i < self.records.items.len) {
-            if (self.records.items[i].owner_id == owner_id) {
-                self.removeAt(i);
-                removed += 1;
-            } else {
-                i += 1;
-            }
-        }
-        return removed;
     }
 
     /// Runs every extractor against `world` and publishes the result atomically. Returns the new epoch and the number

@@ -714,3 +714,90 @@ test "shutdown tears down a plugin's render hook and keeps its pass that another
     }
     try testing.expect(warned);
 }
+
+/// Owner id of `BuiltinReaderPlugin`, captured during its build because the App reports it only then.
+var builtin_reader_owner: u64 = 0;
+
+/// Plugin with a render hook, so that its unload runs the pass graph cleanup for its owner.
+const BuiltinReaderPlugin = struct {
+    pub const id = "tests.render_builtin_reader";
+    pub fn build(app: *engine.App) !void {
+        builtin_reader_owner = try app.requirePluginRegistrationOwner();
+        try prism.registerPluginHook(app, .{
+            .id = "tests.builtin_reader.hook",
+            .owner_id = 0,
+            .point = .after_opaque,
+            .execute = noopHook,
+        });
+    }
+};
+
+/// Returns the position of the pass named `name` in the compiled order.
+fn compiledPosition(graph: *const RenderGraph, name: []const u8) !usize {
+    for (graph.compiled(), 0..) |step, index| {
+        if (std.mem.eql(u8, graph.stepName(step), name)) return index;
+    }
+    return error.MissingCompiledPass;
+}
+
+test "built-in passes are attached when the service starts, and a plugin teardown never removes them" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    // The App has no render.extract schedule, so the service installs the default one when it starts.
+    try app.registerModule(prism.module());
+    try app.addPlugin(BuiltinReaderPlugin);
+    try app.initialize();
+
+    const state = app.resources.get(ExtractState).?;
+    const svc = app.resources.get(prism.PrismService).?;
+    try testing.expect(svc.extensions.passes == &state.graph);
+    try expectBuiltinOrder(&state.graph);
+    try testing.expectEqual(@as(usize, 1), svc.extensions.count());
+
+    // The plugin reads a built-in output, so its pass is validated against the built-in graph and joins the order.
+    try svc.extensions.registerPass(pass("tests.builtin_reader", builtin_reader_owner, &.{"hdr_color"}, &.{}));
+    try testing.expectEqual(pass_kinds.table.len + 1, state.graph.passCount());
+
+    // The service is gone after shutdown, so `svc` must not be read past this call. The graph belongs to the schedule.
+    app.shutdown();
+    // The plugin's pass is gone. Owner 0 is not touched: every built-in pass remains, in table order, unorphaned.
+    try testing.expectEqual(pass_kinds.table.len, state.graph.passCount());
+    try expectBuiltinOrder(&state.graph);
+    for (pass_kinds.table) |entry| try testing.expect(!state.graph.isOrphanedPass(entry.name));
+}
+
+test "a plugin pass that reads a built-in output is validated against the built-in graph, and unknown names fail" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(prism.module());
+    try app.initialize();
+
+    const state = app.resources.get(ExtractState).?;
+    const svc = app.resources.get(prism.PrismService).?;
+    const graph = &state.graph;
+
+    // A read of a built-in output is accepted and runs after every built-in pass that writes it.
+    try svc.extensions.registerPass(pass("weather.tonemap_probe", 9, &.{"hdr_color"}, &.{}));
+    const probe = try compiledPosition(graph, "weather.tonemap_probe");
+    for (pass_kinds.table) |entry| {
+        if (containsName(entry.outputs, "hdr_color")) try testing.expect(try compiledPosition(graph, entry.name) < probe);
+    }
+
+    // Ordering against a built-in pass name is validated as well.
+    var ordered = pass("weather.after_forward", 9, &.{}, &.{});
+    ordered.after = &.{"Forward+"};
+    try svc.extensions.registerPass(ordered);
+    try testing.expect(try compiledPosition(graph, "weather.after_forward") > try compiledPosition(graph, "Forward+"));
+
+    // Unknown names and conflicts with the built-in graph are rejected, and the graph keeps its passes.
+    const before = graph.passCount();
+    try testing.expectError(error.UnknownResource, svc.extensions.registerPass(pass("weather.bad_read", 9, &.{"no_such_output"}, &.{})));
+    var unknown_after = pass("weather.bad_after", 9, &.{}, &.{});
+    unknown_after.after = &.{"No Such Pass"};
+    try testing.expectError(error.UnknownPass, svc.extensions.registerPass(unknown_after));
+    try testing.expectError(error.ProtectedResourceWrite, svc.extensions.registerPass(pass("weather.swap", 9, &.{}, &.{"swapchain_color"})));
+    try testing.expectError(error.DuplicateWriterWithoutOrder, svc.extensions.registerPass(pass("weather.second_hdr", 9, &.{}, &.{"hdr_color"})));
+    try testing.expectError(error.InvalidOwner, svc.extensions.registerPass(pass("weather.host", 0, &.{"hdr_color"}, &.{})));
+    try testing.expectEqual(before, graph.passCount());
+    for (pass_kinds.table) |entry| try testing.expect(!graph.isOrphanedPass(entry.name));
+}

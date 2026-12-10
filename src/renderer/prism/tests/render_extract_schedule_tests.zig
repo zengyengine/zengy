@@ -314,3 +314,75 @@ test "steady-state frames allocate nothing once both lane buffers have grown" {
     try testing.expectEqual(allocations_after_warmup, counting.allocations);
     try testing.expectEqual(@as(usize, 64), publishedRows(WindUniform, &app, "weather.wind").len);
 }
+
+/// Owner id of `OrphanPlugin`, captured during its build because the App reports it only then.
+var orphan_plugin_owner: u64 = 0;
+
+/// Plugin that registers the extractor `weather.wind` through the schedule, as any plugin does.
+const OrphanPlugin = struct {
+    pub const id = "tests.render_extract_orphan";
+    pub fn build(app: *engine.App) !void {
+        orphan_plugin_owner = try app.requirePluginRegistrationOwner();
+        try schedule.registerExtractor(app, Wind.descriptor("weather.wind", 0), &.{});
+    }
+};
+
+/// Pass body of the cleanup tests. Nothing runs the passes there, so it does nothing.
+fn noopPass(_: ?*anyopaque, _: *const extract.ExtractRegistry) anyerror!void {}
+
+test "a plugin extractor that a kept pass still reads survives the extract_schedule cleanup, is orphaned, and warns" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    _ = try schedule.install(&app, .{});
+    try app.addPlugin(OrphanPlugin);
+    try app.initialize();
+    _ = try spawnWind(&app, 2);
+    try app.tick(dt);
+
+    // The plugin's pass reads its lane and writes `weather.fog`, which owner 9 reads. Both are kept on unload.
+    const state = app.resources.get(ExtractState).?;
+    const graph = &state.graph;
+    try graph.declareResource(.{ .name = "weather.fog", .owner_id = orphan_plugin_owner });
+    try graph.registerPass(.{
+        .name = "weather.fog_overlay",
+        .owner_id = orphan_plugin_owner,
+        .inputs = &.{"weather.wind"},
+        .outputs = &.{"weather.fog"},
+        .execute = noopPass,
+    });
+    try graph.declareResource(.{ .name = "post.out", .owner_id = 9 });
+    try graph.registerPass(.{
+        .name = "post.process",
+        .owner_id = 9,
+        .inputs = &.{"weather.fog"},
+        .outputs = &.{"post.out"},
+        .execute = noopPass,
+    });
+
+    app.shutdown();
+    try testing.expect(state.registry.isOrphaned("weather.wind"));
+    try testing.expect(state.registry.lane("weather.wind") != null);
+    try testing.expectEqual(@as(usize, 1), state.registry.lane("weather.wind").?.count());
+    try testing.expect(graph.isOrphanedPass("weather.fog_overlay"));
+    try testing.expect(!graph.isOrphanedPass("post.process"));
+    try testing.expect(diagnosticLogged(&app, prism.extensions.teardown_subsystem, "warn", "kept 2 orphaned pass or extractor(s)"));
+}
+
+test "a plugin extractor that no pass reads is removed by the extract_schedule cleanup, without a warning" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    _ = try schedule.install(&app, .{});
+    try app.addPlugin(OrphanPlugin);
+    try app.initialize();
+    _ = try spawnWind(&app, 2);
+    try app.tick(dt);
+
+    const state = app.resources.get(ExtractState).?;
+    try testing.expect(state.registry.lane("weather.wind") != null);
+    try testing.expectEqual(@as(usize, 1), state.graph.compiled().len);
+
+    app.shutdown();
+    try testing.expect(state.registry.lane("weather.wind") == null);
+    try testing.expectEqual(@as(usize, 0), state.graph.compiled().len);
+    try testing.expect(!diagnosticLogged(&app, prism.extensions.teardown_subsystem, "warn", "kept"));
+}
