@@ -801,6 +801,20 @@ fn buildTestCharacterGlb(allocator: std.mem.Allocator) ![]u8 {
 }
 
 fn buildTestCharacterGlbWithImageByte(allocator: std.mem.Allocator, image_first_byte: u8) ![]u8 {
+    return buildTestCharacterGlbVariant(allocator, image_first_byte, "Idle");
+}
+
+fn buildTestCharacterGlbVariant(allocator: std.mem.Allocator, image_first_byte: u8, animation_name: ?[]const u8) ![]u8 {
+    const animations_json = if (animation_name) |name|
+        try std.fmt.allocPrint(
+            allocator,
+            "[{{\"name\":\"{s}\",\"samplers\":[{{\"input\":7,\"output\":8,\"interpolation\":\"LINEAR\"}}],\"channels\":[{{\"sampler\":0,\"target\":{{\"node\":2,\"path\":\"translation\"}}}}]}}]",
+            .{name},
+        )
+    else
+        try allocator.dupe(u8, "[]");
+    defer allocator.free(animations_json);
+
     var bin: std.ArrayList(u8) = .empty;
     defer bin.deinit(allocator);
 
@@ -915,13 +929,9 @@ fn buildTestCharacterGlbWithImageByte(allocator: std.mem.Allocator, image_first_
         \\    }}] }}
         \\  ],
         \\  "skins": [{{ "name": "Armature", "skeleton": 2, "joints": [2, 3], "inverseBindMatrices": 6 }}],
-        \\  "animations": [{{
-        \\    "name": "Idle",
-        \\    "samplers": [{{ "input": 7, "output": 8, "interpolation": "LINEAR" }}],
-        \\    "channels": [{{ "sampler": 0, "target": {{ "node": 2, "path": "translation" }} }}]
-        \\  }}]
+        \\  "animations": {s}
         \\}}
-    , .{ bin.items.len, pos_off, norm_off, uv_off, joints_off, weights_off, idx_off, ibm_off, time_off, anim_val_off, img_off });
+    , .{ bin.items.len, pos_off, norm_off, uv_off, joints_off, weights_off, idx_off, ibm_off, time_off, anim_val_off, img_off, animations_json });
     defer allocator.free(json);
 
     const json_pad = (4 - (json.len % 4)) % 4;
@@ -1421,6 +1431,78 @@ test "Real GLB hot-reload preserves #Mesh0/Primitive0 handle, adds #Mesh1/Primit
     try testing.expect(bridge.removed_count >= 1);
 }
 
+test "Real GLB hot-reload updates and removes animation labels while invalidating cached runtime clips" {
+    const glb_idle = try buildTestCharacterGlbVariant(testing.allocator, 0x89, "Idle");
+    defer testing.allocator.free(glb_idle);
+    const glb_walk = try buildTestCharacterGlbVariant(testing.allocator, 0x89, "Walk");
+    defer testing.allocator.free(glb_walk);
+    const glb_no_animation = try buildTestCharacterGlbVariant(testing.allocator, 0x89, null);
+    defer testing.allocator.free(glb_no_animation);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/animated.glb", glb_idle);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var mat_reg = try pbr.MaterialRegistry.init(testing.allocator);
+    defer mat_reg.deinit();
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+    var anim_svc = render_3d.animation.AnimationService.init(testing.allocator);
+    defer anim_svc.deinit();
+    var world = engine.World.init(testing.allocator, @bitCast(@as(u64, 1)));
+    defer world.deinit();
+
+    const scene_h = try svc.load(render_3d.gltf.GltfScene, "memory://models/animated.glb");
+    const scene_root_before = svc.getSubAsset(scene_h.raw, "Scene0").?;
+    const animation_before = svc.getSubAssetTyped(render_3d.gltf.GltfAnimation, scene_h.raw, "Animation0").?;
+    try testing.expectEqualStrings("Idle", animation_before.get(&svc).?.name.?);
+
+    var idle_instance = try render_3d.spawnGltfScene(testing.allocator, &world, &svc, &bridge, scene_h.raw, .{
+        .animations = true,
+        .animation_service = &anim_svc,
+    });
+    const idle_clip = idle_instance.clips[0];
+    try testing.expectEqualStrings("Idle", anim_svc.getClip(idle_clip).?.name.?);
+    try testing.expectEqual(@as(u32, 2), anim_svc.clips.get(idle_clip).?.ref_count);
+
+    try mem_src.put("models/animated.glb", glb_walk);
+    _ = try svc.pollHotReload();
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+    try testing.expectEqual(@as(usize, 0), bridge.scene_clips.count());
+    try testing.expectEqual(@as(u32, 1), anim_svc.clips.get(idle_clip).?.ref_count);
+    try testing.expectEqual(scene_root_before, svc.getSubAsset(scene_h.raw, "Scene0").?);
+    const animation_after = svc.getSubAssetTyped(render_3d.gltf.GltfAnimation, scene_h.raw, "Animation0").?;
+    try testing.expectEqual(animation_before, animation_after);
+    try testing.expectEqualStrings("Walk", animation_after.get(&svc).?.name.?);
+
+    var walk_instance = try render_3d.spawnGltfScene(testing.allocator, &world, &svc, &bridge, scene_h.raw, .{
+        .animations = true,
+        .animation_service = &anim_svc,
+    });
+    const walk_clip = walk_instance.clips[0];
+    try testing.expect(walk_clip != idle_clip);
+    try testing.expectEqualStrings("Walk", anim_svc.getClip(walk_clip).?.name.?);
+    try testing.expectEqual(@as(usize, 1), bridge.scene_clips.count());
+
+    try mem_src.put("models/animated.glb", glb_no_animation);
+    _ = try svc.pollHotReload();
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+    try testing.expectEqual(@as(usize, 0), bridge.scene_clips.count());
+    try testing.expect(svc.getSubAsset(scene_h.raw, "Animation0") == null);
+    try testing.expectEqual(scene_root_before, svc.getSubAsset(scene_h.raw, "Scene0").?);
+    try testing.expectEqual(@as(u32, 1), anim_svc.clips.get(walk_clip).?.ref_count);
+
+    walk_instance.deinit(&world, &svc);
+    try testing.expect(anim_svc.getClip(walk_clip) == null);
+    idle_instance.deinit(&world, &svc);
+    try testing.expect(anim_svc.getClip(idle_clip) == null);
+}
+
 test "GltfRuntimeBridge texture hot reload swaps GPU payload in place and preserves the previous texture on upload failure" {
     const MockGpu = struct {
         next_texture: u64 = 500,
@@ -1602,7 +1684,7 @@ test "external glTF image replacement revalidates materials and parent reload re
 
     var source = assets.MemoryAssetSource.init(testing.allocator);
     defer source.deinit();
-    try source.put("models/albedo.png", &.{0x11, 0x22});
+    try source.put("models/albedo.png", &.{ 0x11, 0x22 });
     try source.put("models/external.gltf", scene_v1);
 
     var service = assets.AssetService.init(testing.allocator);
@@ -1638,7 +1720,7 @@ test "external glTF image replacement revalidates materials and parent reload re
 
     // Replacing the external dependency invalidates its glTF parent. Reloading that parent
     // then refreshes the typed scene sub-assets and lets the bridge update both cached resources.
-    try source.put("models/albedo.png", &.{0x33, 0x44});
+    try source.put("models/albedo.png", &.{ 0x33, 0x44 });
     try service.reloadUri("memory://models/albedo.png");
     try testing.expect(service.getVersion(scene_handle.raw).? > 1);
     try source.put("models/external.gltf", scene_v2);
