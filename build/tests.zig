@@ -258,6 +258,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, core_tests_step, "src/core/tests/relationship_contract_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
+    // Relation ids, the snapshot's full edge copy, and the cascade and reject target despawn policies (A03.1).
+    addModuleTest(b, core_tests_step, "src/core/tests/relationship_policy_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
     addModuleTest(b, core_tests_step, "src/core/tests/entity_clone_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
@@ -313,8 +317,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .file = "invalid_callback.zig", .expected = "typed system must be a function, found comptime_int" },
         .{ .file = "group_conflict.zig", .expected = "conflicting access to resource:group_conflict.Score" },
         .{ .file = "group_pointer_member.zig", .expected = "must be a value parameter, not a pointer" },
-        .{ .file = "relationship_cascade.zig", .expected = "is not implemented yet; use .detach" },
-        .{ .file = "relationship_reject.zig", .expected = "is not implemented yet; use .detach" },
+        .{ .file = "relationship_empty_id.zig", .expected = "relationship id must not be empty" },
+        .{ .file = "relationship_long_id.zig", .expected = "relationship id is longer than 128 bytes" },
     };
     for (compile_fail_cases) |case| {
         const case_mod = b.createModule(.{

@@ -6,6 +6,29 @@
 //! Visibility gates do not filter the relationship graph. `connect`, `contains`, the traversal
 //! iterators, the cycle check and the clone planner see a hidden entity's edges exactly like a visible
 //! entity's. A `VisibilityGate` only hides entities from ECS queries (`World.query`).
+//!
+//! ## Relation ids
+//!
+//! Every relation type has a stable id. `pub const relationship = .{ .id = "..." }` names it explicitly; without that
+//! option the id is `@typeName(T)`. The id comes from the declaration alone, never from the order of registration, so
+//! snapshots and saved data can name a relation across runs. An id is non-empty and at most `max_id_len` bytes.
+//! A Registry refuses a second type with an id that is already registered (`error.DuplicateRelationshipId`), and an id
+//! is free again once its owner unloads. The default follows the Zig type name, which changes when the type is moved or
+//! renamed, so data that must outlive such a change needs an explicit id. The Registry keys types by their in-process
+//! address, which is never persisted: the id is what identifies a relation outside the process.
+//!
+//! ## Target despawn policies
+//!
+//! `on_target_despawn` says what despawning a target does to the sources of its edges:
+//!   - `.detach` (default): the edges are removed and each source is marked for `RelationshipSet.takeDetached`.
+//!   - `.cascade`: each source is despawned too, transitively through every relation that cascades. No edge is left
+//!     dangling, and a cycle of cascades is removed once. Sources are despawned before the target.
+//!   - `.reject`: the despawn fails with `error.RelationshipTargetInUse` while the target has any source, and changes nothing.
+//!
+//! The policies apply to `World.despawn`. Terminal cleanup (`World.destroyEntities`) removes every entity, so it ignores them.
+//! The plan of a despawn is computed before anything changes, so a refusal leaves the World unchanged. In a transactional
+//! tick (`Registry.removals_frozen`) a despawn that would remove an edge fails with `error.RelationRemovalRefused`. A
+//! `.reject` refusal removes nothing, so it is reported first and needs no freeze rule of its own.
 
 const std = @import("std");
 const world_mod = @import("world.zig");
@@ -211,6 +234,19 @@ pub fn RelationshipSet(comptime Relation: type) type {
                 if (indices.items.len != 0) return true;
             }
             return false;
+        }
+
+        /// Whether an edge ends at `entity`, so that despawning it would affect that target's sources. Never allocates.
+        pub fn hasIncoming(self: *const Self, entity: EntityHandle) bool {
+            const indices = self.incoming.entries.get(entity.toU64()) orelse return false;
+            return indices.items.len != 0;
+        }
+
+        /// Appends the source of every edge that ends at `entity`, in attach order. Allocates only for `out`.
+        fn appendSources(self: *const Self, allocator: std.mem.Allocator, entity: EntityHandle, out: *std.ArrayList(EntityHandle)) std.mem.Allocator.Error!void {
+            const indices = self.incoming.entries.get(entity.toU64()) orelse return;
+            try out.ensureUnusedCapacity(allocator, indices.items.len);
+            for (indices.items) |index| out.appendAssumeCapacity(self.edges.items[index].source);
         }
 
         /// Returns whether the directed edge exists.
@@ -439,9 +475,11 @@ pub fn RelationshipSet(comptime Relation: type) type {
 /// Cardinality of one end of a relationship. `.one` allows a single edge at that end; `.many` allows any number.
 pub const Cardinality = enum { one, many };
 
-/// What happens to a relationship's edges when their target is despawned. Only `.detach` is
-/// implemented; the other values are rejected at compile time until their semantics are complete.
+/// What happens to a relationship's edges when their target is despawned (see the module doc for the rules).
 pub const TargetDespawnPolicy = enum { detach, cascade, reject };
+
+/// Longest accepted relation id, in bytes. Ids name relations in snapshots, so they stay short.
+pub const max_id_len = 128;
 
 /// What unloading a relation's owner does when another owner's relation shares an endpoint with one of this relation's
 /// edges (see `Registry.unloadOwner`). `.detach` removes the edges anyway; `.reject` refuses the unload.
@@ -449,6 +487,8 @@ pub const OwnerUnloadPolicy = enum { detach, reject };
 
 /// Options a relationship type declares in `pub const relationship = .{ ... }`. Missing fields use these defaults.
 pub const Options = struct {
+    /// Stable relation id (see the module doc). Empty means the default, `@typeName(T)`.
+    id: []const u8 = "",
     /// Edges per source. `.one` makes a new target replace the source's previous target.
     source: Cardinality = .many,
     /// Edges per target. `.one` makes a new source replace the target's previous source.
@@ -460,7 +500,7 @@ pub const Options = struct {
     on_owner_unload: OwnerUnloadPolicy = .detach,
 };
 
-/// Reads and validates `T.relationship`. Unknown options and unsupported policies are compile errors.
+/// Reads and validates `T.relationship`. Unknown options, an empty or overlong id and unknown enum values are compile errors.
 pub fn optionsOf(comptime T: type) Options {
     if (!@hasDecl(T, "relationship")) {
         @compileError(@typeName(T) ++ " must declare `pub const relationship = .{ ... }`");
@@ -473,15 +513,24 @@ pub fn optionsOf(comptime T: type) Options {
         }
     }
     var out: Options = .{};
+    if (@hasField(Decl, "id")) {
+        const id: []const u8 = decl.id;
+        if (id.len == 0) @compileError(@typeName(T) ++ ": relationship id must not be empty");
+        if (id.len > max_id_len) @compileError(@typeName(T) ++ ": relationship id is longer than " ++ std.fmt.comptimePrint("{d}", .{max_id_len}) ++ " bytes");
+        out.id = id;
+    }
     if (@hasField(Decl, "source")) out.source = decl.source;
     if (@hasField(Decl, "target")) out.target = decl.target;
     if (@hasField(Decl, "on_target_despawn")) out.on_target_despawn = decl.on_target_despawn;
     if (@hasField(Decl, "allow_cycles")) out.allow_cycles = decl.allow_cycles;
     if (@hasField(Decl, "on_owner_unload")) out.on_owner_unload = decl.on_owner_unload;
-    if (out.on_target_despawn != .detach) {
-        @compileError(@typeName(T) ++ ": on_target_despawn = ." ++ @tagName(out.on_target_despawn) ++ " is not implemented yet; use .detach");
-    }
     return out;
+}
+
+/// The stable id of relation `T`: its explicit `.id`, or `@typeName(T)` when it declares none. Compile-time only.
+pub fn relationIdOf(comptime T: type) []const u8 {
+    const options = comptime optionsOf(T);
+    return if (options.id.len != 0) options.id else @typeName(T);
 }
 
 /// Unique address per relationship type, used as the registry key.
@@ -532,6 +581,10 @@ pub const RemapError = std.mem.Allocator.Error || error{ ExternalReference, Stal
 /// Failures of connecting one edge: invalid endpoints, a full edge index, allocation failure, and, for a planned
 /// connect only, `RelationshipCardinalityConflict` (a `.one` end already has an edge; planned connects never replace).
 pub const ConnectError = error{ InvalidEntity, RelationshipCapacityExceeded, RelationshipCardinalityConflict, OutOfMemory };
+
+/// Failures of planning a target despawn: `RelationshipTargetInUse` when a `.reject` relation still has a source of an
+/// entity the despawn would remove, and `OutOfMemory`.
+pub const TargetDespawnError = error{RelationshipTargetInUse} || std.mem.Allocator.Error;
 
 /// Edges that one replacing connect removed at its `.one` ends. `source_end` is `source -> previous target` and
 /// `target_end` is `previous source -> target`; either is null when that end had no edge to replace. Both edges are
@@ -632,31 +685,36 @@ pub fn remapEdges(
     }
 }
 
-/// Type-erased operations of one registered relationship, generated per type by `opsFor`.
-/// Copy of one registered relationship's state that a frozen tick can change: its edge count and its detach marks.
+/// Copy of one registered relationship's state: its stable id, every edge in dense order and its detach marks.
 /// `Registry.captureState` fills it and `Registry.restoreState` reads it back.
 pub const SetCopy = struct {
-    /// Type key of the relationship in its registry.
+    /// Type key of the relationship in its registry. In-process only; `id` is the name that outlives the process.
     key: usize = 0,
-    /// Edges stored at capture time. Edges at or after this index were added later.
-    edge_count: usize = 0,
+    /// Stable relation id at capture time (see the module doc).
+    id: []const u8 = "",
+    /// Every edge at capture time, in the set's dense order. Restoring keeps this list as a prefix of the live edges.
+    edges: std.ArrayListUnmanaged(EdgeEndpoints) = .empty,
     /// Detach marks at capture time, one slot per source index.
     detached: std.ArrayListUnmanaged(EntityHandle) = .empty,
     detached_count: usize = 0,
     detached_cursor: usize = 0,
 
-    /// Frees the mark buffer. The copy must not be restored afterwards.
+    /// Frees the edge and mark buffers. The copy must not be restored afterwards.
     pub fn deinit(self: *SetCopy, allocator: std.mem.Allocator) void {
+        self.edges.deinit(allocator);
         self.detached.deinit(allocator);
     }
 };
 
+/// Type-erased operations of one registered relationship, generated per type by `opsFor`.
 const EntryOps = struct {
     destroy: *const fn (std.mem.Allocator, *anyopaque) void,
     plan: *const fn (std.mem.Allocator, *anyopaque, *const EntryOps, *const EntityRemap, ExternalRefPolicy, *std.ArrayList(PlannedEdge)) RemapError!void,
     connect: *const fn (*anyopaque, EntityHandle, EntityHandle) ConnectError!bool,
     disconnect: *const fn (*anyopaque, EntityHandle, EntityHandle) bool,
     has_edges: *const fn (*const anyopaque, EntityHandle) bool,
+    has_sources: *const fn (*const anyopaque, EntityHandle) bool,
+    append_sources: *const fn (*const anyopaque, std.mem.Allocator, EntityHandle, *std.ArrayList(EntityHandle)) std.mem.Allocator.Error!void,
     edge_count: *const fn (*const anyopaque) usize,
     edge_endpoints: *const fn (*const anyopaque, usize) EdgeEndpoints,
     remove_all: *const fn (*anyopaque) usize,
@@ -680,6 +738,8 @@ fn opsFor(comptime T: type) *const EntryOps {
             .connect = connect,
             .disconnect = disconnect,
             .has_edges = hasEdges,
+            .has_sources = hasSources,
+            .append_sources = appendSources,
             .edge_count = edgeCount,
             .edge_endpoints = edgeEndpoints,
             .remove_all = removeAll,
@@ -737,6 +797,16 @@ fn opsFor(comptime T: type) *const EntryOps {
             return set.hasEdgesOf(entity);
         }
 
+        fn hasSources(raw: *const anyopaque, entity: EntityHandle) bool {
+            const set: *const RelationshipSet(T) = @ptrCast(@alignCast(raw));
+            return set.hasIncoming(entity);
+        }
+
+        fn appendSources(raw: *const anyopaque, allocator: std.mem.Allocator, entity: EntityHandle, out: *std.ArrayList(EntityHandle)) std.mem.Allocator.Error!void {
+            const set: *const RelationshipSet(T) = @ptrCast(@alignCast(raw));
+            return set.appendSources(allocator, entity, out);
+        }
+
         fn edgeCount(raw: *const anyopaque) usize {
             const set: *const RelationshipSet(T) = @ptrCast(@alignCast(raw));
             return set.edges.items.len;
@@ -753,24 +823,32 @@ fn opsFor(comptime T: type) *const EntryOps {
             return set.removeAllEdges();
         }
 
-        /// Records the edge count and the detach marks, the only parts of the set that a frozen tick can change.
+        /// Records every edge and the detach marks: the state that a frozen tick can change.
         fn capture(raw: *const anyopaque, allocator: std.mem.Allocator, copy: *SetCopy) std.mem.Allocator.Error!void {
             const set: *const RelationshipSet(T) = @ptrCast(@alignCast(raw));
-            copy.edge_count = set.edges.items.len;
+            copy.edges.clearRetainingCapacity();
+            try copy.edges.ensureTotalCapacity(allocator, set.edges.items.len);
+            for (set.edges.items) |edge| copy.edges.appendAssumeCapacity(.{ .source = edge.source, .target = edge.target });
             copy.detached_count = set.detached_count;
             copy.detached_cursor = set.detached_cursor;
             copy.detached.clearRetainingCapacity();
             try copy.detached.appendSlice(allocator, set.detached.items);
         }
 
-        /// Undoes a frozen tick. Removals are refused while frozen, so every edge before `edge_count` is still where it
-        /// was, and the edges past it are the ones the tick added: they are removed from the end. Then the marks are
-        /// restored. Never allocates: the buckets of removed edges are freed, not created, and the marks fit the capacity
-        /// that the set has kept since the capture.
+        /// Undoes a frozen tick. Removals are refused while frozen, so the captured edges are still the first edges of the
+        /// set, in the same order and at the same bucket positions. The edges past them are the ones the tick added: they
+        /// are removed from the end, last added first, which leaves the bucket positions of the captured edges unchanged.
+        /// Then the marks are restored. Never allocates: the buckets of removed edges are freed, not created, and the marks
+        /// fit the capacity that the set has kept since the capture. A safe build checks the prefix; a live edge missing from
+        /// the captured list means a removal happened outside the freeze, which this restore cannot undo without allocating.
         fn restore(raw: *anyopaque, copy: *const SetCopy) void {
             const set: *RelationshipSet(T) = @ptrCast(@alignCast(raw));
-            std.debug.assert(set.edges.items.len >= copy.edge_count);
-            while (set.edges.items.len > copy.edge_count) set.removeAt(@intCast(set.edges.items.len - 1), true);
+            const saved = copy.edges.items;
+            std.debug.assert(set.edges.items.len >= saved.len);
+            for (saved, set.edges.items[0..saved.len]) |want, have| {
+                std.debug.assert(want.source.toU64() == have.source.toU64() and want.target.toU64() == have.target.toU64());
+            }
+            while (set.edges.items.len > saved.len) set.removeAt(@intCast(set.edges.items.len - 1), true);
 
             std.debug.assert(set.detached.capacity >= copy.detached.items.len);
             const live_marks = set.detached.items.len;
@@ -863,6 +941,10 @@ pub const Registry = struct {
         owner: u64,
         /// The relation's `on_owner_unload` option, read at registration.
         unload_policy: OwnerUnloadPolicy,
+        /// Stable relation id, fixed at registration (see the module doc).
+        id: []const u8,
+        /// The relation's `on_target_despawn` option, read at registration.
+        target_policy: TargetDespawnPolicy,
     };
 
     /// Creates an empty registry whose sets allocate with `allocator`.
@@ -888,9 +970,11 @@ pub const Registry = struct {
     /// after that plugin unloads. A plugin's registration of a type that the core or the same plugin owns does nothing.
     /// A type owned by one plugin and registered by a different plugin fails with `error.RelationshipOwnerConflict`.
     /// Fails with `error.OutOfMemory`, with `error.RelationRegistrationRefused` while `removals_frozen` is set (nothing is
-    /// left registered then), and with `error.RelationshipOwnerConflict`.
+    /// left registered then), with `error.RelationshipOwnerConflict`, and with `error.DuplicateRelationshipId` when another
+    /// registered type already has this type's stable id (see the module doc). A refused registration changes nothing.
     pub fn registerOwned(self: *Registry, comptime T: type, world: *world_mod.World, owner: u64) !void {
         const options = comptime optionsOf(T);
+        const id = comptime relationIdOf(T);
         const key = typeKey(T);
         if (self.entries.getPtr(key)) |existing| {
             if (owner == 0) {
@@ -901,6 +985,11 @@ pub const Registry = struct {
             return;
         }
         if (self.removals_frozen) return error.RelationRegistrationRefused;
+        // The key is new here, so any entry with this id belongs to another type.
+        var registered = self.entries.valueIterator();
+        while (registered.next()) |entry| {
+            if (std.mem.eql(u8, entry.id, id)) return error.DuplicateRelationshipId;
+        }
 
         const Set = RelationshipSet(T);
         const set = try self.allocator.create(Set);
@@ -913,7 +1002,60 @@ pub const Registry = struct {
             .ops = opsFor(T),
             .owner = owner,
             .unload_policy = options.on_owner_unload,
+            .id = id,
+            .target_policy = options.on_target_despawn,
         });
+    }
+
+    /// Whether some relation with a target policy other than `.detach` has an edge that ends at `entity`. When this is
+    /// false, despawning `entity` needs no plan and removes its edges as `.detach` does. Never allocates.
+    pub fn hasTargetPolicyEdges(self: *const Registry, entity: EntityHandle) bool {
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| {
+            if (entry.target_policy != .detach and entry.ops.has_sources(entry.set, entity)) return true;
+        }
+        return false;
+    }
+
+    /// Computes everything that despawning `root` removes under the target policies, and writes it to `out`: `root`
+    /// first, then the sources that `.cascade` pulls in, each once, in discovery order. The cascade is transitive and
+    /// terminates on cycles. Only plans: no edge, entity or mark changes, so a failed plan leaves the World unchanged.
+    /// Fails with `error.RelationshipTargetInUse` when an entity in the plan is the target of a `.reject` relation, and
+    /// with `error.OutOfMemory`.
+    pub fn planTargetDespawn(self: *const Registry, allocator: std.mem.Allocator, root: EntityHandle, out: *std.ArrayList(EntityHandle)) TargetDespawnError!void {
+        out.clearRetainingCapacity();
+        try out.append(allocator, root);
+        // Relations are visited in stable-id order, so the plan does not follow the hash order of `entries`, which depends
+        // on the addresses of the relation types.
+        var ordered: std.ArrayList(*const Entry) = .empty;
+        defer ordered.deinit(allocator);
+        var all = self.entries.valueIterator();
+        while (all.next()) |entry| try ordered.append(allocator, entry);
+        std.mem.sort(*const Entry, ordered.items, {}, lessById);
+
+        var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer visited.deinit(allocator);
+        try visited.put(allocator, root.toU64(), {});
+        var sources: std.ArrayList(EntityHandle) = .empty;
+        defer sources.deinit(allocator);
+        var cursor: usize = 0;
+        while (cursor < out.items.len) : (cursor += 1) {
+            const entity = out.items[cursor];
+            for (ordered.items) |entry| {
+                if (entry.target_policy == .detach or !entry.ops.has_sources(entry.set, entity)) continue;
+                if (entry.target_policy == .reject) return error.RelationshipTargetInUse;
+                sources.clearRetainingCapacity();
+                try entry.ops.append_sources(entry.set, allocator, entity, &sources);
+                for (sources.items) |source| {
+                    const found = try visited.getOrPut(allocator, source.toU64());
+                    if (!found.found_existing) try out.append(allocator, source);
+                }
+            }
+        }
+    }
+
+    fn lessById(_: void, lhs: *const Entry, rhs: *const Entry) bool {
+        return std.mem.order(u8, lhs.id, rhs.id) == .lt;
     }
 
     /// Whether relationship `T` has been registered.
@@ -1119,8 +1261,9 @@ pub const Registry = struct {
         return false;
     }
 
-    /// Copies, into `out`, the state that a frozen tick can change: one `SetCopy` per registered relationship, in
-    /// registry order. The copies keep their buffers between captures. Errors: `OutOfMemory`.
+    /// Copies, into `out`, the state that a frozen tick can change: every edge and the detach marks of each registered
+    /// relationship, one `SetCopy` per relationship in registry order, each tagged with its stable id. The copies keep
+    /// their buffers between captures. Errors: `OutOfMemory`.
     pub fn captureState(self: *const Registry, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(SetCopy)) std.mem.Allocator.Error!void {
         // Relationships are never unregistered, so the copy list only grows to match the registry.
         var it = self.entries.iterator();
@@ -1129,16 +1272,19 @@ pub const Registry = struct {
             if (index == out.items.len) try out.append(allocator, .{});
             const copy = &out.items[index];
             copy.key = entry.key_ptr.*;
+            copy.id = entry.value_ptr.id;
             try entry.value_ptr.ops.capture(entry.value_ptr.set, allocator, copy);
         }
         std.debug.assert(index == out.items.len);
     }
 
     /// Undoes the changes that a frozen tick made since `captureState` produced `copies`: removes the edges it added and
-    /// restores the detach marks. Never allocates. Call it after the tick, and only with copies of this registry.
+    /// restores the detach marks. Never allocates. Call it after the tick, and only with copies of this registry; a copy
+    /// whose id differs from its entry's id is a caller bug.
     pub fn restoreState(self: *const Registry, copies: []const SetCopy) void {
         for (copies) |*copy| {
             const entry = self.entries.get(copy.key) orelse unreachable;
+            std.debug.assert(std.mem.eql(u8, entry.id, copy.id));
             entry.ops.restore(entry.set, copy);
         }
     }

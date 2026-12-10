@@ -526,7 +526,8 @@ pub const World = struct {
         for (self.alive_flags.items, 0..) |alive, index| {
             if (!alive) continue;
             const entity = EntityHandle{ .index = @intCast(index), .generation = self.generations.items[index] };
-            _ = self.despawn(entity) catch unreachable;
+            // Every entity goes, so the relation target policies (cascade, reject) do not apply here.
+            _ = self.despawnUnchecked(entity) catch unreachable;
         }
     }
 
@@ -959,11 +960,38 @@ pub const World = struct {
     }
 
     /// Runs removal/despawn hooks and despawn observers, erases components, bumps generation, and
-    /// recycles the entity slot; returns `false` if `entity` is not alive. While the relation registry is frozen
-    /// (a transactional sub-app tick), an entity that still has relation edges is refused with
-    /// `error.RelationRemovalRefused`, because despawning it would remove those edges. Nothing changes then.
+    /// recycles the entity slot; returns `false` if `entity` is not alive. Relation target policies apply first
+    /// (see `core/relationships.zig`): a `.cascade` relation also despawns the sources of `entity`, transitively, and a
+    /// `.reject` relation refuses the despawn with `error.RelationshipTargetInUse` while `entity` has such a source.
+    /// The whole plan is checked and its capacity reserved before the first change, so a refusal or an allocation
+    /// failure leaves the World unchanged. While the relation registry is frozen (a transactional sub-app tick), a
+    /// despawn that would remove relation edges is refused with `error.RelationRemovalRefused`. Nothing changes then.
     pub fn despawn(self: *World, entity: EntityHandle) !bool {
         try self.checkMutable();
+        if (!self.isAlive(entity)) return false;
+        if (!self.relations.hasTargetPolicyEdges(entity)) return self.despawnUnchecked(entity);
+        return self.despawnWithTargetPolicies(entity);
+    }
+
+    /// Despawns `root` together with the entities its target policies remove (see `Registry.planTargetDespawn`).
+    fn despawnWithTargetPolicies(self: *World, root: EntityHandle) !bool {
+        var removals: std.ArrayList(EntityHandle) = .empty;
+        defer removals.deinit(self.allocator);
+        try self.relations.planTargetDespawn(self.allocator, root, &removals);
+        if (self.relations.removals_frozen) return error.RelationRemovalRefused;
+        try self.reserveDespawns(removals.items.len);
+        // The plan lists the root first and each source after its target, so the reverse order despawns sources first.
+        var index = removals.items.len;
+        while (index > 0) {
+            index -= 1;
+            _ = try self.despawnUnchecked(removals.items[index]);
+        }
+        return true;
+    }
+
+    /// The despawn itself, without the target policies: the frozen check, hooks, observers, component erasure and slot
+    /// recycling. Returns `false` when `entity` is not alive, which also covers an entity a hook already despawned.
+    fn despawnUnchecked(self: *World, entity: EntityHandle) !bool {
         if (!self.isAlive(entity)) return false;
         if (self.relations.removals_frozen and self.relations.hasEdgesOf(entity)) return error.RelationRemovalRefused;
 
@@ -1520,9 +1548,11 @@ pub const World = struct {
     /// every pool's storage, change records and removal log. Membership bits are derived from the pools and are rebuilt
     /// on restore. A pool registered after the capture is emptied and keeps its index.
     ///
-    /// Relation edges: the snapshot records each relationship's edge count and detach marks. Restoring removes the
-    /// edges added after the capture. That is exact only while the registry refuses removals (`Registry.removals_frozen`,
-    /// which a transactional sub-app tick sets). Without it, an edge removed by the tick would not come back.
+    /// Relation edges: the snapshot records every edge of each relationship (source, target, and the relationship's
+    /// stable id) and its detach marks. Restoring removes the edges added after the capture, so the captured edges come
+    /// back exactly, in order and with their marks. That needs the registry to refuse removals (`Registry.removals_frozen`,
+    /// which a transactional sub-app tick sets): a removed edge would need an allocation to come back, and restore cannot
+    /// allocate. A safe build checks that the captured edges are still a prefix of the live ones.
     ///
     /// Not covered: the change-detection tick (it stays monotonic, so change stamps never repeat), despawn observer
     /// callbacks and component hooks. Those are side effects, not component storage.
@@ -1539,7 +1569,7 @@ pub const World = struct {
         entity_count: usize = 0,
         /// One copy per pool, indexed by `ComponentPool.pool_index`.
         pools: std.ArrayList(PoolCopy) = .empty,
-        /// Edge count and detach marks of each relationship, from `relationships.Registry.captureState`.
+        /// Every edge and the detach marks of each relationship, from `relationships.Registry.captureState`.
         relation_sets: std.ArrayListUnmanaged(relationships.SetCopy) = .empty,
 
         const PoolCopy = struct {
