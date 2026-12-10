@@ -17,14 +17,18 @@
 //! Under `keep_previous` the frame publishes and the diagnostics log a warning with the number of stale lanes. A frame
 //! without stale lanes logs nothing.
 //!
-//! Ownership: the `ExtractState` resource owns the registry and its lanes, and frees them when the App deinitializes.
-//! Extractor callbacks and their `ctx` are borrowed from the registrant and must stay valid until the extractor is
-//! removed. An extractor registered from a plugin build is removed when that plugin is unloaded. Threading: the
-//! schedule runs on the App's host thread like the other stages, so the registry needs no lock.
+//! Ownership: the `ExtractState` resource owns the registry, its lanes and the render pass graph that borrows the
+//! registry, and frees them when the App deinitializes. Every extractor is registered on that graph, so the graph is the
+//! one owner that decides its removal: an extractor registered from a plugin build is removed by the graph's teardown
+//! when that plugin unloads, and a lane that a remaining pass still reads is kept and marked orphaned. Extractor
+//! callbacks and their `ctx` are borrowed from the registrant and must stay valid until the extractor is removed.
+//! Threading: the schedule runs on the App's host thread like the other stages, so the registry needs no lock.
 
 const std = @import("std");
 const engine = @import("engine");
 const extract = @import("extract.zig");
+const render_graph = @import("render_graph.zig");
+const extensions = @import("extensions.zig");
 
 const App = engine.App;
 const ScheduleId = engine.ScheduleId;
@@ -44,16 +48,23 @@ const gate_set = "render.extract.gates";
 /// Gate that always exists, so the `after_sets` of the publish system resolves before any extractor has edges.
 const anchor_gate_name = "render.extract.anchor";
 
-/// Resource of the render extraction schedule. Owns the extractors of one App and their published lanes.
+/// Resource of the render extraction schedule. Owns the extractors of one App, their published lanes and the pass graph
+/// that holds them.
 pub const ExtractState = struct {
     /// Owner-scoped extractors and their lanes. Read a published lane with `registry.lane(name)` from a system ordered
     /// after `publish_system_name`, so that the lane belongs to the frame that is running.
     registry: ExtractRegistry,
+    /// Pass graph that borrows `registry`. Every extractor of the App is registered on it, and it is the only path that
+    /// removes an owner's extractors. The renderer registers its built-in passes on it and attaches it to the
+    /// `PrismService` extension registry when the service starts.
+    graph: render_graph.RenderGraph,
     /// Id of the `render.extract` schedule.
     schedule: ScheduleId,
 
-    /// Frees the registry and every lane. Called when the resource is replaced or removed, and at App deinit.
+    /// Frees the pass graph, which removes the extractors it registered, and then the registry with every lane. Called
+    /// when the resource is replaced or removed, and at App deinit.
     pub fn deinit(self: *ExtractState) void {
+        self.graph.deinit();
         self.registry.deinit();
     }
 };
@@ -78,21 +89,31 @@ pub fn install(app: *App, options: InstallOptions) !ScheduleId {
     errdefer app.removeSchedule(id) catch {};
     try app.addTypedSystemToSchedule(id, publishExtracts, .{ .name = publish_system_name, .after_sets = &.{gate_set} });
     try app.addSystemToSchedule(id, .{ .name = anchor_gate_name, .sets = &.{gate_set}, .run = noopGate });
-    try app.resources.insert(ExtractState, .{ .registry = ExtractRegistry.init(app.allocator), .schedule = id });
+    try app.resources.insert(ExtractState, .{
+        .registry = ExtractRegistry.init(app.allocator),
+        // Set below: the graph borrows the registry, so it needs the resource's final address.
+        .graph = undefined,
+        .schedule = id,
+    });
     // Declared after the resource so that the errdefers unwind in order: the placement edge is never left behind.
     errdefer _ = app.resources.remove(ExtractState);
+    const state = app.resources.get(ExtractState).?;
+    state.graph = render_graph.RenderGraph.init(app.allocator, &state.registry);
     if (options.execution == .automatic) try app.insertScheduleAfter(id, engine.scheduler.stageId(.update));
     return id;
 }
 
-/// Registers extractor `desc` in the extraction schedule of `app`. The extractor runs in the publish system of the
-/// frame, after every name in `after`. Each name must be a system of `render.extract`; the edge is checked when the App
-/// initializes, so an unknown name fails `initialize` with `UnknownSystemDependency`. An empty `after` keeps the
-/// extractor free of system edges. The edges are checked when the schedule is next built: at `initialize`, or at the
-/// next frame for an extractor registered later. An unknown name then fails with `UnknownSystemDependency`, and a
-/// cycle with `DependencyCycle`. Owner: inside a plugin hook the active plugin, which replaces `desc.owner_id`, and the
-/// extractor is unregistered when that plugin unloads. Outside plugin hooks `desc.owner_id` is kept. Errors: `ExtractScheduleNotInstalled`, `InvalidExtractorName`, `DuplicateExtractor`,
-/// `OutOfMemory`, and `PluginRegistrationClosed` while the owning plugin is tearing down. On error nothing is registered.
+/// Registers extractor `desc` in the extraction schedule of `app`, on the pass graph of the App
+/// (`ExtractState.graph`), so that passes can read its lane by name. The extractor runs in the publish system of the
+/// frame, after every name in `after`. Each name must be a system of `render.extract`; the edge is checked when the App initializes, so an unknown
+/// name fails `initialize` with `UnknownSystemDependency`. An empty `after` keeps the extractor free of system edges.
+/// The edges are checked when the schedule is next built: at `initialize`, or at the next frame for an extractor
+/// registered later. An unknown name then fails with `UnknownSystemDependency`, and a cycle with `DependencyCycle`.
+/// Owner: inside a plugin hook the active plugin, which replaces `desc.owner_id`, and the extractor is removed by the
+/// graph's teardown when that plugin unloads, keeping any lane a remaining pass still reads. Outside plugin hooks
+/// `desc.owner_id` is kept. Errors: `ExtractScheduleNotInstalled`, `InvalidExtractorName`, `DuplicateExtractor`,
+/// `DuplicateResource`, `OutOfMemory`, and `PluginRegistrationClosed` while the owning plugin is tearing down. On error
+/// nothing is registered.
 pub fn registerExtractor(app: *App, desc: ExtractDescriptor, after: ExtractOrder) !void {
     const state = app.resources.get(ExtractState) orelse return error.ExtractScheduleNotInstalled;
     var owned = desc;
@@ -104,9 +125,9 @@ pub fn registerExtractor(app: *App, desc: ExtractDescriptor, after: ExtractOrder
         error.NotBuildingPlugin => {},
         else => return err,
     }
-    try state.registry.register(owned);
-    errdefer _ = state.registry.unregisterName(owned.name);
-    if (after.len == 0) return;
+    // The registry's duplicate error is reported here, because the graph would check the resource name first.
+    if (state.registry.indexOf(owned.name) != null) return error.DuplicateExtractor;
+    if (after.len == 0) return state.graph.registerExtractor(owned);
     const gate_name = try std.fmt.allocPrint(app.allocator, "{s}.after.{s}", .{ schedule_name, owned.name });
     defer app.allocator.free(gate_name);
     try app.addSystemToSchedule(state.schedule, .{
@@ -116,6 +137,10 @@ pub fn registerExtractor(app: *App, desc: ExtractDescriptor, after: ExtractOrder
         .owner_id = owned.owner_id,
         .run = noopGate,
     });
+    // A refused extractor must not leave its gate behind. The scheduler removes it at once, whereas `App.removeSystem`
+    // would queue the removal for the next initialize.
+    errdefer _ = app.scheduler.removeSystem(gate_name);
+    try state.graph.registerExtractor(owned);
 }
 
 /// Typed publish system. Extracts every registered extractor from `ctx.world` and publishes the frame in one step.
@@ -143,9 +168,11 @@ fn noopGate(ctx: *SystemContext) anyerror!void {
     _ = ctx;
 }
 
-/// Plugin cleanup: unregisters the extractors of `owner_id`. `context` is the App that owns the `ExtractState`.
+/// Plugin cleanup: the graph teardown of `owner_id`, the same path as the hook cleanup of `prism`. It removes the owner's
+/// extractors that no remaining pass reads, and keeps and orphans the others with a warning. `context` is the App that
+/// owns the `ExtractState`.
 fn unregisterPluginOwner(context: *anyopaque, owner_id: u64) void {
     const app: *App = @ptrCast(@alignCast(context));
     const state = app.resources.get(ExtractState) orelse return;
-    _ = state.registry.unregisterOwner(owner_id);
+    extensions.teardownGraph(&state.graph, owner_id, &app.diagnostics);
 }

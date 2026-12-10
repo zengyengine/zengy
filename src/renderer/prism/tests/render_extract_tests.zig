@@ -160,8 +160,9 @@ test "extractor registration validates names and rejects duplicates without chan
     try registry.register(WithoutHidden.descriptor("weather.wind", 0));
     try testing.expectError(error.DuplicateExtractor, registry.register(WithOther.descriptor("weather.wind", 1)));
     try testing.expectEqual(@as(usize, 1), registry.count());
-    try testing.expectEqual(@as(usize, 0), registry.unregisterOwner(9));
-    try testing.expectEqual(@as(usize, 1), registry.unregisterOwner(0));
+    // Owner removal is not a registry operation any more: plugin teardown goes through the pass graph.
+    try testing.expect(!registry.unregisterName("weather.none"));
+    try testing.expect(registry.unregisterName("weather.wind"));
     try testing.expect(registry.lane("weather.wind") == null);
 }
 

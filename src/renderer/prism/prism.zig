@@ -321,9 +321,6 @@ pub const GraphExecution = struct {
 
 fn noopPassHandler(_: ?*anyopaque, _: RenderViewId, _: PassDesc) anyerror!void {}
 
-/// Diagnostics subsystem of the render extension teardown messages.
-const extension_diagnostics = "render.extension";
-
 /// Registers a render hook under the stable ID of the plugin currently building in `app`.
 /// The owner cleanup is attached to the app lifecycle, so the hook is revoked on rollback or stop, together with the
 /// passes and extractors the plugin registered in the attached graph.
@@ -338,30 +335,15 @@ pub fn registerPluginHook(app: *engine.App, hook: RenderExtensionHook) !void {
     try app.registerPluginCleanup(app, cleanupPluginHooks);
 }
 
-/// Plugin cleanup: runs `ExtensionRegistry.teardownOwner` for `owner_id`. It never refuses. Nodes that other passes still
-/// read stay as orphans, and the cleanup logs them as a warning. `context` is the App that owns the `PrismService`.
+/// Plugin cleanup: removes the hooks of `owner_id`, then runs the graph teardown of the owner through
+/// `extensions.teardownGraph`. It never refuses. Nodes that other passes still read stay as orphans, and the cleanup logs
+/// them as a warning. The built-in passes (owner 0) are never removed. `context` is the App that owns the `PrismService`.
 fn cleanupPluginHooks(context: *anyopaque, owner_id: u64) void {
     const app: *engine.App = @ptrCast(@alignCast(context));
     const service = app.resources.get(PrismService) orelse return;
-    const report = service.extensions.teardownOwner(owner_id) catch |err| {
-        var buffer: [160]u8 = undefined;
-        const message: []const u8 = std.fmt.bufPrint(
-            &buffer,
-            "render extension teardown failed: {s}; the owner's nodes are orphaned",
-            .{@errorName(err)},
-        ) catch "render extension teardown failed";
-        app.diagnostics.log(.err, extension_diagnostics, message) catch {};
-        return;
-    };
-    const kept = report.passes.orphaned_passes + report.passes.orphaned_extractors;
-    if (kept == 0) return;
-    var buffer: [160]u8 = undefined;
-    const message: []const u8 = std.fmt.bufPrint(
-        &buffer,
-        "kept {d} orphaned pass or extractor(s) that other owners still read (OwnerInUse)",
-        .{kept},
-    ) catch "kept orphaned passes that other owners still read (OwnerInUse)";
-    app.diagnostics.log(.warn, extension_diagnostics, message) catch {};
+    _ = service.extensions.unregisterByOwner(owner_id);
+    const graph = service.extensions.passes orelse return;
+    extensions.teardownGraph(graph, owner_id, &app.diagnostics);
 }
 
 /// Static resource-access tables for `buildDefaultForwardPlusGraph`.
@@ -491,14 +473,22 @@ pub fn buildDefaultForwardPlusGraph(allocator: std.mem.Allocator, opts: ForwardP
     return g;
 }
 
+/// Starts the service: registers the built-in passes on the pass graph of the render.extract schedule and attaches that
+/// graph to the extension registry. The built-ins are owner 0 and stay for the life of the App (see `ExtensionRegistry`).
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    // The passes read the lanes that render.extract publishes. An App that installed the schedule keeps its options;
+    // otherwise the service installs the default automatic schedule here, so it always has a pass graph to attach to.
+    if (!app.resources.contains(extract_schedule.ExtractState)) _ = try extract_schedule.install(app, .{});
+    const extract_state = app.resources.get(extract_schedule.ExtractState).?;
+    try pass_kinds.registerBuiltins(&extract_state.graph);
     var service = PrismService.init(app.allocator);
     var transferred = false;
     errdefer if (!transferred) service.deinit();
     try app.resources.insert(PrismService, service);
     transferred = true;
     const svc = app.resources.get(PrismService).?;
+    svc.extensions.attachPasses(&extract_state.graph);
     if (app.resources.get(RenderViewSettings)) |settings| {
         svc.views.default_settings = settings.*;
     }
@@ -519,7 +509,10 @@ fn stopModule(raw_app: *anyopaque) void {
     _ = app.resources.remove(PrismService);
 }
 
-/// Returns the `official.render.prism` module descriptor.
+/// Returns the `official.render.prism` module descriptor. Starting the service needs the `render.extract` schedule.
+/// Install it with `extract_schedule.install` before `App.initialize` to choose its execution. When the App has not
+/// installed it, the service installs the default automatic schedule at start, and a later `install` then fails with
+/// `ExtractScheduleAlreadyInstalled`.
 pub fn module() engine.Module {
     return .{
         .descriptor = .{
