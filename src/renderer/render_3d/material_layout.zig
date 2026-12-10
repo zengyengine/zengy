@@ -827,6 +827,80 @@ test "WGSL validation reports unsupported uniform members instead of guessing th
     try testing.expectError(error.UnsupportedWgslUniformType, validateWgslBindings(testing.allocator, &layout, &.{source}));
 }
 
+test "WGSL validation rejects bounded malformed binding mutations explicitly" {
+    const params = [_]ParamDesc{.{ .name = "value", .kind = .f32 }};
+    const textures = [_]TextureSlotDesc{.{ .name = "albedo" }};
+    var layout = try generate(testing.allocator, .{ .name = "simple", .params = &params, .textures = &textures }, .{
+        .group = 0,
+        .uniform_binding = 3,
+        .texture_first_binding = 4,
+    });
+    defer layout.deinit();
+
+    const cases = .{
+        .{ "@group(x) @binding(3) var<uniform> params: Params;", error.MalformedWgslBinding },
+        .{ "@group(0) @binding(-1) var<uniform> params: Params;", error.MalformedWgslBinding },
+        .{ "@group(0) @binding(3) var<uniform params: Params;", error.MalformedWgslBinding },
+        .{ "@group(0) @binding(3) var params: Params;", error.WgslUniformAddressSpaceMismatch },
+        .{ "@group(0) @binding(4) var albedo: unsupported; @group(0) @binding(5) var albedo_sampler: sampler;", error.WgslBindingKindMismatch },
+        .{ "@group(0) @binding(3) var<uniform> params: Missing;", error.MissingWgslUniformStruct },
+        .{ "@group(0) @binding(3) var<uniform> params: Params; struct Params { value: array<f32>, }", error.UnsupportedWgslUniformType },
+        .{ "@group(0) @binding(4) var albedo: texture_2d<bad>; @group(0) @binding(5) var albedo_sampler: sampler;", error.WgslBindingKindMismatch },
+        .{ "@group(0) @binding(4) var albedo: texture_2d<f32;", error.MalformedWgslBinding },
+        .{ "@group(0) @binding(4) var albedo: texture_2d<f32>;", error.MissingWgslBinding },
+    };
+    inline for (cases) |case| {
+        try testing.expectError(case[1], validateWgslBindings(testing.allocator, &layout, &.{case[0]}));
+    }
+}
+
+test "WGSL validation handles bounded large comments and nested irrelevant types" {
+    const params = [_]ParamDesc{.{ .name = "value", .kind = .f32 }};
+    var layout = try generate(testing.allocator, .{ .name = "simple", .params = &params }, .{
+        .group = 0,
+        .uniform_binding = 3,
+        .texture_first_binding = 4,
+    });
+    defer layout.deinit();
+
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator, "/*");
+    try source.appendNTimes(testing.allocator, 'x', 2048);
+    try source.appendSlice(testing.allocator, "*/ @group(7) @binding(9) var data: array<");
+    for (0..64) |_| try source.appendSlice(testing.allocator, "array<");
+    try source.appendSlice(testing.allocator, "u32");
+    for (0..64) |_| try source.append(testing.allocator, '>');
+    try source.appendSlice(testing.allocator, ">; @group(0) @binding(3) var<uniform> params: Params; struct Params { value: f32, }");
+    try testing.expect(source.items.len < 4096);
+    try validateWgslBindings(testing.allocator, &layout, &.{source.items});
+}
+
+test "WGSL validation reports every injected allocation failure and retries" {
+    const params = [_]ParamDesc{.{ .name = "value", .kind = .f32 }};
+    var layout = try generate(testing.allocator, .{ .name = "simple", .params = &params }, .{
+        .group = 0,
+        .uniform_binding = 3,
+        .texture_first_binding = 4,
+    });
+    defer layout.deinit();
+    const source = "struct Params { value: f32, } @group(0) @binding(3) var<uniform> params: Params;";
+
+    var completed = false;
+    var fail_at: usize = 0;
+    while (fail_at < 128 and !completed) : (fail_at += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        if (validateWgslBindings(failing.allocator(), &layout, &.{source})) {
+            completed = true;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            failing.fail_index = std.math.maxInt(usize);
+            try validateWgslBindings(failing.allocator(), &layout, &.{source});
+        }
+    }
+    try testing.expect(completed);
+}
+
 test "equal descriptions share a fingerprint regardless of declaration order" {
     const params_a = [_]ParamDesc{ .{ .name = "a", .kind = .f32 }, .{ .name = "b", .kind = .vec2f } };
     const params_b = [_]ParamDesc{ .{ .name = "b", .kind = .vec2f }, .{ .name = "a", .kind = .f32 } };
