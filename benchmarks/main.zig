@@ -287,6 +287,44 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
+    // 10b. Deep 3D hierarchy propagation: initial bootstrap, idle tick, and one dirty root.
+    {
+        const depth: usize = 8_000;
+        var app = engine.App.init(allocator, .{});
+        defer app.deinit();
+        try app.registerModule(scene.module());
+        const world = &app.world;
+        const root = try world.spawn();
+        try world.set(root, scene.incremental.LocalTransform3D, .{ .translation = .{ 0, 0, 1 } });
+        var previous = root;
+        var leaf = root;
+        for (0..depth) |_| {
+            const child = try world.spawn();
+            try world.set(child, scene.incremental.LocalTransform3D, .{ .translation = .{ 0, 0, 1 } });
+            try scene.graph.reparent(world, child, previous, .{});
+            previous = child;
+            leaf = child;
+        }
+
+        const t_first = std.Io.Clock.now(.awake, io);
+        try app.tick(1.0 / 60.0);
+        const first_ns = elapsedNs(io, t_first);
+        const t_idle = std.Io.Clock.now(.awake, io);
+        try app.tick(1.0 / 60.0);
+        const idle_ns = elapsedNs(io, t_idle);
+        world.get(root, scene.incremental.LocalTransform3D).?.translation[2] = 2;
+        const t_dirty = std.Io.Clock.now(.awake, io);
+        try app.tick(1.0 / 60.0);
+        const dirty_ns = elapsedNs(io, t_dirty);
+        const expected_z: f32 = @floatFromInt(depth + 2);
+        const actual_z = world.getConst(leaf, scene.incremental.GlobalTransform3D).?.m[14];
+        if (actual_z != expected_z) return error.Deep3DPropagationChecksumMismatch;
+        std.debug.print(
+            "10b. Incremental 3D propagate (depth {d}, {d} nodes): first {d:.3} ms, idle {d:.3} ms, dirty root {d:.3} ms; leaf z={d:.1}\n",
+            .{ depth, depth + 1, @as(f64, @floatFromInt(first_ns)) / 1e6, @as(f64, @floatFromInt(idle_ns)) / 1e6, @as(f64, @floatFromInt(dirty_ns)) / 1e6, actual_z },
+        );
+    }
+
     // 11. Parallel scheduler: 4 independent systems over 100k entities, serial vs 3 worker threads
     {
         const W1 = struct { v: f32 = 1 };
