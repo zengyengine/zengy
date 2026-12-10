@@ -113,6 +113,8 @@ pub const SKELETON_LAYER_ADDITIVE_ID = "builtin.skeleton_layer_additive";
 pub const SKELETON_MASK_OVERRIDE_ID = "builtin.skeleton_mask_override";
 /// Type ID of the per-instance state machine node. It selects one of seven pose inputs and crossfades on change.
 pub const STATE_MACHINE_ID = "builtin.state_machine";
+/// Type ID of a declarative scalar-threshold state selector. Connect its output to `builtin.state_machine.selection`.
+pub const STATE_CONDITION_ID = "builtin.state_condition";
 /// Type ID of the Animator state index source, updated by the Animator graph integration each frame.
 pub const ANIMATOR_STATE_ID = "builtin.animator_state";
 /// Type ID of the skeleton node that copies a base skeleton and replaces one target with a pose input.
@@ -222,6 +224,14 @@ const state_machine_inputs = [_]PinDesc{
 };
 const state_machine_params = [_]ParamDesc{
     .{ .name = "crossfade_duration", .kind = .scalar, .default = .{ .scalar = 0.2 } },
+};
+const state_condition_inputs = [_]PinDesc{
+    .{ .name = "value", .pin_type = .scalar },
+};
+const state_condition_params = [_]ParamDesc{
+    .{ .name = "threshold", .kind = .scalar, .default = .{ .scalar = 0.5 } },
+    .{ .name = "below_state", .kind = .scalar, .default = .{ .scalar = 0 } },
+    .{ .name = "at_or_above_state", .kind = .scalar, .default = .{ .scalar = 1 } },
 };
 const animator_state_params = [_]ParamDesc{
     .{ .name = "layer", .kind = .scalar, .default = .{ .scalar = 0 } },
@@ -374,6 +384,14 @@ const state_machine_desc: NodeDescriptor = .{
     .evaluate = evalStateMachine,
     .validate = validateStateMachine,
 };
+const state_condition_desc: NodeDescriptor = .{
+    .id = STATE_CONDITION_ID,
+    .inputs = &state_condition_inputs,
+    .output = .{ .name = "out", .pin_type = .scalar },
+    .params = &state_condition_params,
+    .evaluate = evalStateCondition,
+    .validate = validateStateCondition,
+};
 const animator_state_desc: NodeDescriptor = .{
     .id = ANIMATOR_STATE_ID,
     .output = .{ .name = "out", .pin_type = .scalar },
@@ -419,6 +437,7 @@ pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.Reg
     _ = try registry.register(skeleton_layer_additive_desc);
     _ = try registry.register(skeleton_mask_override_desc);
     _ = try registry.register(state_machine_desc);
+    _ = try registry.register(state_condition_desc);
     _ = try registry.register(animator_state_desc);
     _ = try registry.register(skeleton_set_bone_desc);
     _ = try registry.register(event_signal_desc);
@@ -507,6 +526,38 @@ fn evalStateMachine(ctx: *const NodeContext) NodeError!?PinValue {
     state.last_pose = result;
     if (alpha >= 1) state.transitioning = false;
     return PinValue{ .pose = result };
+}
+
+fn validateStateCondition(params: []const graph.ParamValue) node_registry.ValidateError!void {
+    const threshold = switch (params[0]) {
+        .scalar => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    if (!std.math.isFinite(threshold)) return error.InvalidParamValue;
+
+    for (params[1..]) |param| {
+        const state = switch (param) {
+            .scalar => |value| value,
+            else => return error.InvalidParamValue,
+        };
+        if (!std.math.isFinite(state) or state < 0 or state > 6 or @trunc(state) != state)
+            return error.InvalidParamValue;
+    }
+}
+
+fn evalStateCondition(ctx: *const NodeContext) NodeError!?PinValue {
+    const value = try requiredScalar(ctx.inputs[0] orelse return error.MissingInput);
+    const threshold = try scalarParam(ctx, 0);
+    const below_state = try scalarParam(ctx, 1);
+    const at_or_above_state = try scalarParam(ctx, 2);
+    if (!std.math.isFinite(threshold) or
+        !std.math.isFinite(below_state) or below_state < 0 or below_state > 6 or @trunc(below_state) != below_state or
+        !std.math.isFinite(at_or_above_state) or at_or_above_state < 0 or at_or_above_state > 6 or @trunc(at_or_above_state) != at_or_above_state)
+    {
+        return error.InvalidParamValue;
+    }
+    const selected = if (std.math.isFinite(value) and value >= threshold) at_or_above_state else below_state;
+    return PinValue{ .scalar = selected };
 }
 
 fn validateAnimatorState(params: []const graph.ParamValue) node_registry.ValidateError!void {

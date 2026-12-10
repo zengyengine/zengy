@@ -187,6 +187,47 @@ test "state machine graph node keeps per-instance state and crossfades selected 
     try testing.expectApproxEqAbs(@as(f32, 10), (try first.evaluate(0.25)).pose.translation[0], 1e-5);
 }
 
+test "declarative threshold condition selects a state and drives its crossfade" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try addConstPose(&b, "idle", 0);
+    try addConstPose(&b, "walk", 10);
+    try b.addNode("speed", builtins.CONSTANT_SCALAR_ID, &.{.{ .name = "value", .value = .{ .scalar = 0.25 } }});
+    try b.addNode("condition", builtins.STATE_CONDITION_ID, &.{
+        .{ .name = "threshold", .value = .{ .scalar = 0.5 } },
+        .{ .name = "below_state", .value = .{ .scalar = 0 } },
+        .{ .name = "at_or_above_state", .value = .{ .scalar = 1 } },
+    });
+    try b.addNode("machine", builtins.STATE_MACHINE_ID, &.{.{ .name = "crossfade_duration", .value = .{ .scalar = 0.5 } }});
+    try b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try b.connect("idle", "out", "machine", "state0");
+    try b.connect("walk", "out", "machine", "state1");
+    try b.connect("speed", "out", "condition", "value");
+    try b.connect("condition", "out", "machine", "selection");
+    try b.connect("machine", "out", "result", "in");
+    try b.setOutput("result");
+    var asset = b.finish();
+    defer asset.deinit();
+
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var instance = try animation.GraphInstance.init(testing.allocator, &svc, owner, plan);
+    defer _ = instance.deinit();
+
+    try testing.expectApproxEqAbs(@as(f32, 0), (try instance.evaluate(0)).pose.translation[0], 1e-5);
+    try instance.setParam("speed", "value", .{ .scalar = 0.75 });
+    try testing.expectApproxEqAbs(@as(f32, 5), (try instance.evaluate(0.25)).pose.translation[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 10), (try instance.evaluate(0.25)).pose.translation[0], 1e-5);
+
+    try instance.setParam("condition", "at_or_above_state", .{ .scalar = 7 });
+    try testing.expectError(error.InvalidParamValue, instance.evaluate(0.1));
+}
+
 test "scalar weight pin overrides the default_weight parameter" {
     var registry = try builtinRegistry();
     defer registry.deinit();
