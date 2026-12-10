@@ -118,6 +118,8 @@ pub const SourceArgument = struct {
 pub const SourcePatchSet = struct {
     path: []const u8,
     value: ReflectValue,
+    /// True when the source used the v2 `reset PATH` form. `value` stores the resulting normalized value.
+    reset: bool = false,
 };
 
 /// One parsed ZSN v2 patch statement, preserving its authored target and operation order.

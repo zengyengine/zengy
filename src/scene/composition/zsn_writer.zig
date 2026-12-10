@@ -1,5 +1,5 @@
 //! Canonical writer for ZSN, the textual scene notation (A06.4). It writes version 1 by default and
-//! accepts explicit version 2 include, field-set, component-removal and relation-removal operations.
+//! accepts explicit version 2 include, field-set/reset, component-removal and relation-removal operations.
 //!
 //! The output is canonical, so one definition and one ordered patch list always give the same bytes:
 //! - Entities are written depth first. Roots and the children of each entity follow the byte order of
@@ -17,7 +17,7 @@
 //!   A relation is written inside its source entity, and its target may be declared later.
 //!
 //! A `Definition` does not retain include or patch provenance. Version 2 operations therefore come from explicit
-//! writer options: the base definition is written first, then includes, then field-set, component-removal and
+//! writer options: the base definition is written first, then includes, then field-set/reset, component-removal and
 //! relation-removal patches in order.
 //!
 //! Not every definition has a ZSN version 1 form. The writer rejects template use, template references
@@ -84,7 +84,7 @@ pub const Options = struct {
     version: Version = .v1,
     /// Includes to emit. Each one is placed at scene scope or inside `parent`.
     includes: []const IncludeUse = &.{},
-    /// Ordered field-set, component-removal and relation-removal patches to emit after includes. Other patch kinds are unsupported.
+    /// Ordered field-set/reset, component-removal and relation-removal patches to emit after includes. Other patch kinds are unsupported.
     patches: []const patch_mod.Patch = &.{},
 };
 
@@ -203,6 +203,20 @@ fn clonePatches(allocator: std.mem.Allocator, def: *const Definition, source: []
                 .value = value,
             } };
         },
+        .reset => |reset| {
+            if (!isZsnResetPath(reset.path)) return error.InvalidValue;
+            if (!definitionHasNode(def, reset.node) or std.mem.indexOfScalar(u8, reset.node, '/') != null) return error.InvalidValue;
+            if (!isKindWritable(reset.component, &.{ "entity", "relation", "include", "patch", "remove" })) return error.InvalidValue;
+            dst.* = .{ .reset = .{
+                .node = try allocator.dupe(u8, reset.node),
+                .component = .{
+                    .namespace = try allocator.dupe(u8, reset.component.namespace),
+                    .name = try allocator.dupe(u8, reset.component.name),
+                    .version = reset.component.version,
+                },
+                .path = try allocator.dupe(u8, reset.path),
+            } };
+        },
         .remove_component => |selector| {
             if (!definitionHasNode(def, selector.node) or std.mem.indexOfScalar(u8, selector.node, '/') != null) return error.InvalidValue;
             if (!isKindWritable(selector.component, &.{ "entity", "relation", "include", "patch", "remove" })) return error.InvalidValue;
@@ -262,6 +276,12 @@ fn isZsnPatchPath(path: []const u8) bool {
         }
         if (i == path.len) return true;
     }
+}
+
+/// ZSN reset patches remove object fields, matching `composition.Patch.reset`; array elements are not fields.
+fn isZsnResetPath(path: []const u8) bool {
+    if (!isZsnPatchPath(path) or std.mem.indexOfScalar(u8, path, '[') != null) return false;
+    return true;
 }
 
 /// Everything the writer needs, computed once. Values are normalized and checked in `init`, so the
@@ -489,6 +509,16 @@ const Plan = struct {
                 try out.bytes(set.path);
                 try out.bytes(": ");
                 try self.writeValue(out, &set.value, depth + 2);
+                try out.bytes(" }\n");
+            },
+            .reset => |reset| {
+                try out.indent(depth);
+                try out.bytes("patch ");
+                try writeNodeId(out, reset.node);
+                try out.byte(' ');
+                try writeKind(out, reset.component);
+                try out.bytes(" { reset ");
+                try out.bytes(reset.path);
                 try out.bytes(" }\n");
             },
             .remove_component => |selector| {

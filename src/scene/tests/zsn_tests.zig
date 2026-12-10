@@ -1035,10 +1035,19 @@ test "ZSN v2 writer emits and parses component-removal structural patches" {
     try expectSameFingerprint(&expected, &parsed);
     try testing.expect(parsed.source_document.?.patches[0].operation == .remove_component);
 
-    try testing.expectError(error.UnsupportedPatch, zsn_writer.writeAlloc(testing.allocator, &catalog, &base, .{
+    const reset = [_]composition.Patch{.{ .reset = .{ .node = "enemy", .component = health_ref, .path = "current" } }};
+    const reset_text = try zsn_writer.writeAlloc(testing.allocator, &catalog, &base, .{
         .version = .v2,
-        .patches = &.{.{ .reset = .{ .node = "enemy", .component = health_ref, .path = "current" } }},
-    }));
+        .patches = &reset,
+    });
+    defer testing.allocator.free(reset_text);
+    try testing.expect(std.mem.indexOf(u8, reset_text, "patch enemy test.Health@1 { reset current }") != null);
+    var parsed_reset = try zsn.parse(testing.allocator, reset_text, &catalog, .{}, null);
+    defer parsed_reset.deinit();
+    var expected_reset = try composition.variant(testing.allocator, &base, .{ .catalog = &catalog, .patches = &reset });
+    defer expected_reset.deinit();
+    try expectSameFingerprint(&expected_reset, &parsed_reset);
+    try testing.expect(parsed_reset.source_document.?.patches[0].sets[0].reset);
 }
 
 test "a variant's fingerprint equals the fingerprint of the canonical ZSN text it writes" {
@@ -2160,11 +2169,7 @@ test "version 2 writer emits relation-removal patches and preserves the fingerpr
     defer expected.deinit();
     try expectSameFingerprint(&expected, &parsed);
 
-    const unsupported = [_]composition.Patch{.{ .reset = .{
-        .node = "alpha",
-        .component = weapon_ref,
-        .path = "damage",
-    } }};
+    const unsupported = [_]composition.Patch{.{ .add_child = .{ .parent = "alpha", .id = "child" } }};
     try testing.expectError(error.UnsupportedPatch, zsn_writer.writeAlloc(testing.allocator, &catalog, &base, .{
         .version = .v2,
         .patches = &unsupported,

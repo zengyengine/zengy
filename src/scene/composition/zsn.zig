@@ -16,7 +16,7 @@
 //! include     = "include" STRING "as" NAME ["(" [arg ("," arg)* [","]] ")"] ";"   version 2
 //! arg         = NAME ":" value
 //! patch       = "patch" NODE_PATH TYPE "{" [patch_field ("," patch_field)* [","]] "}"   version 2
-//! patch_field = FIELD_PATH ":" value
+//! patch_field = FIELD_PATH ":" value | "reset" FIELD_PATH
 //! unrelation  = "unrelation" NODE_PATH TYPE "->" "@entity" "(" NODE_PATH ")" ";" version 2
 //! FIELD_PATH  = NAME ("." NAME | "[" INTEGER "]")*        "." reaches a nested object field, "[n]" element n
 //! NODE_PATH   = NODE_ID ("/" NODE_ID)*
@@ -65,6 +65,7 @@
 //!   field or element fails with `PropertyNotFound` at the start of the path. Patches apply in document
 //!   order, so a patch sees only the nodes declared or included above it. The patched component is
 //!   normalized and checked against the schema again, so a bad value fails with `InvalidComponentValue`.
+//!   `reset path` restores the schema default for that field.
 //! - `unrelation source Relation.Kind -> @entity(target);` removes one previously declared edge. Both
 //!   endpoints may use slash-separated include aliases, which resolve to flattened dotted node ids.
 //!   A missing endpoint fails with `UnknownNodeReference`; an absent edge fails with `RelationNotFound`.
@@ -549,7 +550,7 @@ fn copySourceDocument(allocator: std.mem.Allocator, source: []const u8, scene: *
     for (scene.source_patches.items, patches) |patch, *copy| {
         const sets = try allocator.alloc(definition.SourcePatchSet, patch.sets.len);
         for (patch.sets, sets) |set, *set_copy| {
-            set_copy.* = .{ .path = try allocator.dupe(u8, set.path), .value = try cloneSourceValue(allocator, &set.value) };
+            set_copy.* = .{ .path = try allocator.dupe(u8, set.path), .value = try cloneSourceValue(allocator, &set.value), .reset = set.reset };
         }
         copy.* = .{
             .target = try allocator.dupe(u8, patch.target),
@@ -1312,13 +1313,20 @@ const Parser = struct {
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         var source_sets: std.ArrayList(definition.SourcePatchSet) = .empty;
         while (self.token.tag != .right_brace) {
+            const resetting = isWord(self.token, "reset");
+            if (resetting) try self.advance();
             const key = try self.parsePatchKey();
             if (seen.contains(key.text)) return self.fail(error.DuplicateField, key.offset, "field is set more than once", key.written);
             try seen.put(self.scratch(), key.text, {});
-            _ = try self.expect(.colon, "expected ':' after the field path");
-            const value = try self.parseValue(1);
-            try source_sets.append(self.scratch(), .{ .path = key.text, .value = value });
-            try self.patchField(node_index, component_index, key, value);
+            if (resetting) {
+                const value = try self.resetPatchField(node_index, component_index, key);
+                try source_sets.append(self.scratch(), .{ .path = key.text, .value = value, .reset = true });
+            } else {
+                _ = try self.expect(.colon, "expected ':' after the field path");
+                const value = try self.parseValue(1);
+                try source_sets.append(self.scratch(), .{ .path = key.text, .value = value });
+                try self.patchField(node_index, component_index, key, value);
+            }
             if (self.token.tag == .comma) {
                 try self.advance();
             } else if (self.token.tag != .right_brace) {
@@ -1510,6 +1518,70 @@ const Parser = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return self.fail(error.InvalidComponentValue, key.offset, "patched value does not match its schema (wrong type or out of range)", key.written),
         };
+    }
+
+    /// Restores one field from the component schema defaults and returns the normalized value retained in provenance.
+    fn resetPatchField(self: *Parser, node_index: u32, component_index: usize, key: PatchKey) ParseError!ReflectValue {
+        const component = &self.scene.nodes.items[node_index].components.items[component_index];
+        const bound = self.session.catalog.component(component.type_ref) orelse {
+            return self.fail(error.UnknownComponentType, key.offset, "component type is not registered in the catalog", component.type_ref.name);
+        };
+        if (!isResetPath(key.text)) return self.fail(error.InvalidPatchPath, key.offset, "reset paths address object fields only", key.written);
+        var candidate = component.value.clone(self.scratch()) catch |err| return self.scratchFailure(err, key.offset, key.written);
+        removePatchPath(self.scratch(), &candidate, key.text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.PropertyNotFound => return self.fail(error.PropertyNotFound, key.offset, "field path names no field of this component", key.written),
+            else => return self.fail(error.InvalidPatchPath, key.offset, "field path could not be reset", key.written),
+        };
+        component.value = bound.normalize(self.scratch(), &candidate) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.fail(error.InvalidComponentValue, key.offset, "reset value does not match its schema", key.written),
+        };
+        if (component.value.getPath(key.text)) |value| return value.*;
+        return .null;
+    }
+
+    fn isResetPath(path: []const u8) bool {
+        if (path.len == 0 or std.mem.indexOfScalar(u8, path, '[') != null or std.mem.indexOfScalar(u8, path, ']') != null) return false;
+        for (path) |byte| if (!(std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '.')) return false;
+        return true;
+    }
+
+    fn removePatchPath(allocator: std.mem.Allocator, root: *ReflectValue, path: []const u8) anyerror!void {
+        if (path.len == 0) return error.InvalidPatchPath;
+        var current = root;
+        while (std.meta.activeTag(current.*) == .optional) current = current.optional orelse return error.PropertyNotFound;
+        if (std.mem.indexOfScalar(u8, path, '.')) |dot| {
+            switch (current.*) {
+                .object => |fields| {
+                    for (fields) |*field| if (std.mem.eql(u8, field.name, path[0..dot])) {
+                        return removePatchPath(allocator, &field.value, path[dot + 1 ..]);
+                    };
+                    return error.PropertyNotFound;
+                },
+                .tagged => |*tagged| {
+                    if (!std.mem.eql(u8, tagged.tag, path[0..dot])) return error.PropertyNotFound;
+                    const payload = tagged.value orelse return error.PropertyNotFound;
+                    return removePatchPath(allocator, payload, path[dot + 1 ..]);
+                },
+                else => return error.InvalidPatchPath,
+            }
+        }
+        switch (current.*) {
+            .object => |fields| {
+                var found: ?usize = null;
+                for (fields, 0..) |field, index| if (std.mem.eql(u8, field.name, path)) {
+                    found = index;
+                    break;
+                };
+                const index = found orelse return error.PropertyNotFound;
+                const result = try allocator.alloc(ReflectValue.ObjectField, fields.len - 1);
+                @memcpy(result[0..index], fields[0..index]);
+                @memcpy(result[index..], fields[index + 1 ..]);
+                current.* = .{ .object = result };
+            },
+            else => return error.InvalidPatchPath,
+        }
     }
 
     /// Maps an allocation failure of a scratch copy to `OutOfMemory`, and any other failure to `InvalidComponentValue`.
