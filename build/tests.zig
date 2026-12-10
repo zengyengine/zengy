@@ -444,6 +444,11 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "assets", .mod = assets_mod },
     }, null);
+    // The asset-templates example (A05) is a test root: instancing, the cooked round trip and per-slot diagnostics run headless.
+    addModuleTest(b, assets_tests_step, "examples/asset-templates/main.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
 
     addModuleTest(b, assets_tests_step, "src/scene/prefab/tests/prefab_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
