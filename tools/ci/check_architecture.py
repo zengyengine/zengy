@@ -288,7 +288,7 @@ def check_catalog(root, errors):
 
 OWNER_ID_DECL = re.compile(r'\b([A-Za-z_]*OWNER_ID)\s*(?::\s*u64)?\s*=\s*(\d+)\s*;')
 SDK_OWNER_ID_FLOOR = 2000  # SDK module owner IDs start here; smaller literals are not module owners.
-OWNER_ID_SKIP_DIRS = {".git", ".deps", ".zig-cache", "zig-out", "third_party"}
+OWNER_ID_SKIP_DIRS = {".git", ".deps", ".zig-cache", "zig-out", "zig-pkg", "third_party"}
 
 
 def check_owner_ids(root, errors):

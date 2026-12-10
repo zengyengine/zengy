@@ -91,3 +91,31 @@ The current suite thoroughly measures micro-kernels (`World`, 2-component query,
 | **Asset & Prefab Streaming** | None (`test-assets` / `streaming` unit tests only) | `"ZPFB"` v2 prefab decode/instantiate + `CellStreamer` budgeted ticks with dependency readiness | Stable per-frame millisecond budget, zero leak under GPA |
 | **Prism Render Extraction** | None (`render_2d` / `render_3d` unit tests only) | Headless extraction sorting, frustum culling, `RenderLayers` filtering, `PassGraph` DAG build (`10k+` drawables) | Bounded CPU extraction budget fitting 60/120 Hz frame envelopes |
 | **UI Layout & Reactive Bindings** | `UiTree` layout+paint (`1k` nodes) | `BindingStore` fan-out reactivity, virtualized scrolling grid updates, deep flex containers | Consistent sub-millisecond UI update/layout cost |
+
+## 5. A10 Continuation Snapshot (Windows)
+
+This supplementary run records the implementation-branch benchmark state; it does not replace the original three-run Linux baseline above and should not be compared directly across machines.
+
+| Parameter | Value |
+| :--- | :--- |
+| Date | `2026-12-10` |
+| Host | Windows 11 Pro, build 26300 |
+| CPU | AMD Ryzen 7 7735HS |
+| Compiler | Zig `0.17.1` |
+| Command | `zig build run-bench -Doptimize=ReleaseFast` |
+| Raw output | [`a10-benchmark-windows.txt`](./a10-benchmark-windows.txt) |
+
+The full workload completed successfully and recorded p50/p95 timing rows for relationships, entity cloning, schedules, scene IR, render extraction, asset references, animation graphs, ECS scaling/churn, reflection, prefab instancing and scene hot reload. The `CountingAllocator` now tracks live allocation lengths by pointer across allocation, resize, remap and free; all emitted peak-live values in this run are finite. The timing output is a single local run, not a regression threshold or a cross-platform claim.
+
+| Added workload | p50 | p95 |
+| :--- | ---: | ---: |
+| Hierarchy walk to root (10k entities) | `619,300 ns` | `795,460 ns` |
+| Hierarchy BFS descent | `198,860 ns` | `233,960 ns` |
+| Entity subtree clone (1k entities) | `1,671,850 ns` | `1,792,212.5 ns` |
+| Scene IR lower (1k nodes) | `21,587,166.7 ns` | `22,348,366.7 ns` |
+| ZSN parse + write (235,517 bytes) | `22,334,720 ns` | `22,574,440 ns` |
+| Render extract (10k instances, 100% dirty) | `113,859.5 ns` | `124,987.5 ns` |
+| Prefab commit (1k entities) | `10,241,175 ns` | `12,199,825 ns` |
+| Scene hot reload (1k nodes, 100% changed) | `7,220,740 ns` | `7,845,830 ns` |
+
+The added suite closes the first-pass gaps for relationships, clone, frame scheduling, scene IR, render extraction, asset leases, animation evaluation, ECS scale/churn, reflection, prefab instance prepare/commit and scene reload. Wide filtered queries, hook-heavy churn, deep 3D transform propagation, cell-streaming budgets, Prism pass-graph scaling, reactive UI fan-out, and repeated-run/platform matrices still need dedicated evidence.

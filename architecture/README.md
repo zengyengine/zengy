@@ -17,6 +17,7 @@ This directory holds the living architectural specification, system inventory, m
 - [inventory.md](./inventory.md) — **A00.1** Verified multi-repo baseline inventory, SDK module graph, subsystem maturity matrix, Bevy `v0.19.0` comparison, and baseline discrepancies.
 - [migration-matrix.md](./migration-matrix.md) — **A00.2** Breaking vs. additive change matrix (`A00`–`A11`), capability/ABI impact, and consumer migration policies.
 - [baseline.md](./baseline.md) — **A00.3** Quantitative toolchain, test, doc-check, and multi-run `ReleaseFast` benchmark baseline plus A10 expansion targets.
+- [implementation-tracking.md](./implementation-tracking.md) — Current 0.4 continuation evidence, SHAs, validation and explicit remaining gates.
 - [Consumer Smoke Fixture (`tests/integration/architecture-consumer/`)](../tests/integration/architecture-consumer/README.md) — **A00.4** Standalone external package/consumer smoke fixture wired into `test-core`.
 
 ### Architecture Decision Records (ADRs)
@@ -40,17 +41,17 @@ This directory holds the living architectural specification, system inventory, m
 
 | Milestone | Title | Dependencies | Website & AI Template Sync Gate | Current Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **A00** | Architecture Baseline & Contracts | None | None (internal baseline & fixture only) | **In Progress (PR on `docs/architecture-a00-baseline`)** |
-| **A01** | Advanced Reflection Framework | A00 | `reference/reflection.md`, `reference/components.md`, `reference/resources.md`, custom adapter guide; `zengy-ecs`, `zengy-sdk`, `zengy-native-abi` | **In Progress** (native slice: descriptors, flat registration, transactional patch, diff and reset, versioned codec with migration chain, explicit adapters, plugin revocation, `examples/reflection`; DoD open: opt-in resource reflection; website docs and AI templates are updated, and revocation runs after live entities are destroyed) |
-| **A02** | Typed System Parameters & Scheduling Safety | A00, A01 (type identity) | Scheduler/system docs; `zengy-ecs` | Planned |
-| **A03** | ECS Relationships & Entity Cloning | A01, A02 | Relationship docs; `zengy-ecs` | Planned |
-| **A04** | App-Named Schedules & Subapps | A02 | Scheduler and subapp docs; `zengy-ecs` | Planned |
-| **A05** | Asset Templates, References & Ownership | A01 | Asset pipeline docs; `zengy-assets-scenes` | Planned |
-| **A06** | Zengy Scene Notation & Composition | A01, A03, A05 | Scene notation and prefab docs; `zengy-assets-scenes` | Planned |
-| **A07** | Prism Render Extensibility & Material Ergonomics | A02, A04, A05 | Rendering and materials docs; `zengy-rendering`, `zengy-shaders-materials` | Planned |
-| **A08** | Extensible Animation Graph Framework | A01, A05 | Animation and UI docs; `zengy-animation`, `zengy-ui-core` | Planned |
-| **A09** | UI, Scripting & Remote Integration | A01–A08, per feature | `zengy-scripting`, `zengy-ui-core`, `remote` docs and protocol reference | Planned |
-| **A10** | Performance Hardening & Ecosystem Validation | Incremental; final A01–A09 | Benchmark and CI docs | Planned |
-| **A11** | Documentation Migration & Release Readiness | A10 | Full website and AI template audit; release gates (`RELEASING.md`) | Planned |
+| **A00** | Architecture Baseline & Contracts | None | None (internal baseline & fixture only) | **Baseline refreshed locally** — candidate SHA, Windows measurements and focused evidence are tracked; PR #23 remains open for maintainer review. |
+| **A01** | Advanced Reflection Framework | A00 | `reference/reflection.md`, `reference/components.md`, `reference/resources.md`, custom adapter guide; `zengy-ecs`, `zengy-sdk`, `zengy-native-abi` | **Implemented with property hardening** — migration/live-value lifecycle, seeded codec/URI round trips and OOM retry sweeps are present; final integrated suite remains. |
+| **A02** | Typed System Parameters & Scheduling Safety | A00, A01 (type identity) | Scheduler/system docs; `zengy-ecs` | **Implemented** — typed resources, queries, commands, messages, groups and a timer-to-message example; `ParamSet` remains excluded by decision. |
+| **A03** | ECS Relationships & Entity Cloning | A01, A02 | Relationship docs; `zengy-ecs` | **Implemented with added world-scope checks** — final integrated validation remains. |
+| **A04** | App-Named Schedules & Subapps | A02 | Scheduler and subapp docs; `zengy-ecs` | **Implemented with deterministic replay and owner metadata coverage** — final integrated validation remains. |
+| **A05** | Asset Templates, References & Ownership | A01 | Asset pipeline docs; `zengy-assets-scenes` | **Advanced** — batched requests, glTF labels, texture/external image replacement, material refresh and removal coverage are present; integrated package/platform matrix remains. |
+| **A06** | Zengy Scene Notation & Composition | A01, A03, A05 | Scene notation and prefab docs; `zengy-assets-scenes` | **Advanced** — lifecycle wrappers, parsed v2 provenance, nested include patches, component removal and relation removal are covered; canonical include-document resolution and other patch variants remain. |
+| **A07** | Prism Render Extensibility & Material Ergonomics | A02, A04, A05 | Rendering and materials docs; `zengy-rendering`, `zengy-shaders-materials` | **Advanced** — material reflection/WGSL checks, opt-in culling and indexed-indirect GPU commands are present; the production renderer candidate seam remains. |
+| **A08** | Extensible Animation Graph Framework | A01, A05 | Animation and UI docs; `zengy-animation`, `zengy-ui-core` | **In progress** — Animator graph assignment/evaluation, state and clip-marker events, exactly-once root motion, runtime masks and compatible hot-reload migration are present; IK/PoseModifier, graph-authored masks, schema migration and asset-driven loading remain. |
+| **A09** | UI, Scripting & Remote Integration | A01–A08, per feature | `zengy-scripting`, `zengy-ui-core`, `remote` docs and protocol reference | **In progress** — UI remount, IME preedit, O(1) script GUID resolution and website API docs are updated; package fixes are local while exact 0.4 archive convergence remains. |
+| **A10** | Performance Hardening & Ecosystem Validation | Incremental; final A01–A09 | Benchmark and CI docs | **In progress** — full local benchmark, corrected allocation counters, Edge/GPU runs and Linux/macOS Debug/ReleaseSafe CI matrix are recorded; hosted matrix results and remaining workloads are pending. |
+| **A11** | Documentation Migration & Release Readiness | A10 | Full website and AI template audit; release gates (`RELEASING.md`) | **Documentation synchronized locally** — website and CLI AI templates reflect the current SDK APIs; hosted CI, pin convergence, maintainer review and explicit release authorization remain. No release artifacts were published. |
 
-> Numbering follows the 0.4 plan (`A01` Reflection through `A11` Release). Some ADR, inventory and migration-matrix passages written during `A00` still use the earlier draft numbering (for example, relationships under `A02`); they are pending a sweep and do not change the gates above.
+> Numbering follows the current 0.4 plan (`A01` Reflection through `A11` Release). The inventory and ADRs preserve the original A00 baseline and its draft-plan references; use [implementation-tracking.md](./implementation-tracking.md) and the current migration matrix for present-day status.
