@@ -134,19 +134,20 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     ui_plume_mod.addImport("ui_core", ui_core_mod);
     ui_plume_mod.addImport("ui_widgets", ui_widgets_mod);
 
-    const scripting_host_mod = b.addModule("scripting_host", .{
-        .root_source_file = b.path("src/scripting/scripting_host.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    scripting_host_mod.addImport("engine", engine_mod);
-
     const assets_mod = b.createModule(.{
         .root_source_file = b.path("src/assets/assets.zig"),
         .target = target,
         .optimize = optimize,
     });
     assets_mod.addImport("engine", engine_mod);
+
+    const scripting_host_mod = b.addModule("scripting_host", .{
+        .root_source_file = b.path("src/scripting/scripting_host.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    scripting_host_mod.addImport("engine", engine_mod);
+    scripting_host_mod.addImport("assets", assets_mod);
 
     const scene_mod = b.addModule("scene", .{
         .root_source_file = b.path("src/scene/scene.zig"),
