@@ -145,6 +145,15 @@ test "grammar v1 rejects include, so the parser reports no include for the loade
     ));
 }
 
+test "the loader parses without an include resolver, so a version 2 include fails until the host supplies one" {
+    try testing.expectError(error.NoIncludeResolver, composition.zsn_loader.parseSource(
+        testing.allocator,
+        "zsn 2; scene Child { include \"project://scenes/base.zsn#Base\" as base; }",
+        &catalog,
+        "child.zsn",
+    ));
+}
+
 test "the loader's scene is the same canonical definition as the parser's" {
     var parsed = try composition.zsn_loader.parseSource(testing.allocator, enemy_zsn, &catalog, "enemy.zsn");
     defer parsed.definition.deinit();

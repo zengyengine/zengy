@@ -31,9 +31,10 @@ pub const source_kind = "zengy.zsn.source";
 /// Kind string of every named scene sub-asset.
 pub const scene_kind = "zengy.scene.composition";
 
-/// One scene that a document includes from another document. Grammar v1 has no include syntax, so `parseSource`
-/// never reports one. A grammar that adds includes fills `ParsedSource.includes`, and the loader loads each through
-/// the host, which is the resolver.
+/// One scene that a document includes from another document. `parseSource` never fills `ParsedSource.includes`:
+/// it passes no include resolver to `zsn.parse`, so a version 2 `include` fails with `NoIncludeResolver`.
+/// Deferred: resolving includes through the asset host. The host's dependency loads must run before the parse
+/// can read the included text, which needs an AssetLoadContext change outside the A06 batch that added the syntax.
 pub const Include = struct {
     /// Asset URI of the included scene, with its `#label`.
     uri: []const u8,
@@ -43,7 +44,8 @@ pub const Include = struct {
 pub const ParsedSource = struct {
     /// The scene of the document. The caller owns it and releases it with `deinit`.
     definition: Definition,
-    /// Scenes the document includes. Borrowed from the parse: valid until `definition` is released. Always empty for grammar v1.
+    /// Scenes the document includes. Borrowed from the parse: valid until `definition` is released. Always empty
+    /// today, because the loader supplies no include resolver (see `Include`).
     includes: []const Include = &.{},
 };
 

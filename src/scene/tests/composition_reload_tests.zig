@@ -234,6 +234,163 @@ fn expectDigest(allocator: std.mem.Allocator, expected: composition.Fingerprint,
     try testing.expectEqualSlices(u8, &expected, &actual);
 }
 
+/// Included documents served from memory, standing in for the files an include names. The entries can change
+/// between two parses, which is how a changed file reaches a reload.
+const MemoryDocuments = struct {
+    entries: []Entry,
+
+    const Entry = struct {
+        reference: []const u8,
+        text: []const u8,
+    };
+
+    fn resolve(context: ?*anyopaque, reference: []const u8) composition.zsn.ResolveError![]const u8 {
+        const documents: *MemoryDocuments = @ptrCast(@alignCast(context.?));
+        for (documents.entries) |entry| {
+            if (std.mem.eql(u8, entry.reference, reference)) return entry.text;
+        }
+        return error.NotFound;
+    }
+
+    fn resolver(self: *MemoryDocuments) composition.zsn.Resolver {
+        return .{ .context = self, .resolve = resolve };
+    }
+};
+
+const include_reference = "project://scenes/enemy.zsn#Enemy";
+
+/// The included enemy as it is first loaded: a weapon of damage 15.
+const enemy_on_disk =
+    \\zsn 2;
+    \\scene Enemy(health: f32 = 100) {
+    \\    entity enemy {
+    \\        test.Health@1 { current: $health, maximum: $health }
+    \\        entity weapon {
+    \\            test.Weapon@1 { damage: 15 }
+    \\            relation required test.OwnedBy@1 -> @entity("enemy");
+    \\        }
+    \\    }
+    \\}
+;
+
+/// The same file after its author saved a new weapon damage.
+const enemy_changed_on_disk =
+    \\zsn 2;
+    \\scene Enemy(health: f32 = 100) {
+    \\    entity enemy {
+    \\        test.Health@1 { current: $health, maximum: $health }
+    \\        entity weapon {
+    \\            test.Weapon@1 { damage: 20 }
+    \\            relation required test.OwnedBy@1 -> @entity("enemy");
+    \\        }
+    \\    }
+    \\}
+;
+
+/// The top-level scene includes the enemy at its top level.
+const elite_with_include =
+    \\zsn 2;
+    \\scene Elite {
+    \\    include "project://scenes/enemy.zsn#Enemy" as base(health: 150);
+    \\}
+;
+
+/// The same include placed inside an entity, so its root becomes a child of `guard`.
+const guarded_with_include =
+    \\zsn 2;
+    \\scene Guarded {
+    \\    entity guard {
+    \\        include "project://scenes/enemy.zsn#Enemy" as base(health: 150);
+    \\    }
+    \\}
+;
+
+/// Parses `text` with the in-memory documents as its include resolver. The caller releases the definition.
+fn parseWithIncludes(allocator: std.mem.Allocator, text: []const u8, documents: *MemoryDocuments) !Definition {
+    return composition.zsn.parse(allocator, text, &catalog, .{ .resolver = documents.resolver() }, null);
+}
+
+test "an include whose file changes on disk reloads into the live instance" {
+    var h = Harness.init(testing.allocator);
+    defer h.deinit();
+    var entries = [_]MemoryDocuments.Entry{.{ .reference = include_reference, .text = enemy_on_disk }};
+    var documents: MemoryDocuments = .{ .entries = &entries };
+    var base = try parseWithIncludes(testing.allocator, elite_with_include, &documents);
+    defer base.deinit();
+    var instance = try composition.load(testing.allocator, h.ctx(), &base);
+    defer instance.deinit();
+    const weapon = instance.find("base.weapon").?;
+    try testing.expectEqual(@as(u32, 15), h.world.getConst(weapon, Weapon).?.damage);
+
+    // The included file changes, and the scene is parsed again through the same resolver.
+    entries[0].text = enemy_changed_on_disk;
+    var next = try parseWithIncludes(testing.allocator, elite_with_include, &documents);
+    defer next.deinit();
+    var report = composition.ReloadReport.init(testing.allocator);
+    defer report.deinit();
+    try instance.reload(h.ctx(), &next, .{}, &report);
+
+    try testing.expectEqual(@as(u32, 20), h.world.getConst(weapon, Weapon).?.damage);
+    try testing.expectEqual(@as(usize, 0), report.conflicts.items.len);
+    try testing.expectEqual(@as(u64, 1), instance.revision);
+    try expectDigest(testing.allocator, try next.fingerprint(testing.allocator), &instance.authored);
+}
+
+test "a local override of an included field survives a change to the include on disk and is reported" {
+    var h = Harness.init(testing.allocator);
+    defer h.deinit();
+    var entries = [_]MemoryDocuments.Entry{.{ .reference = include_reference, .text = enemy_on_disk }};
+    var documents: MemoryDocuments = .{ .entries = &entries };
+    var base = try parseWithIncludes(testing.allocator, elite_with_include, &documents);
+    defer base.deinit();
+    var instance = try composition.load(testing.allocator, h.ctx(), &base);
+    defer instance.deinit();
+    const weapon = instance.find("base.weapon").?;
+
+    var local = try instance.apply(h.ctx(), .{}, &.{.{ .set = .{
+        .node = "base.weapon",
+        .component = weapon_ref,
+        .path = "damage",
+        .value = .{ .unsigned = 33 },
+    } }});
+    local.deinit();
+
+    entries[0].text = enemy_changed_on_disk;
+    var next = try parseWithIncludes(testing.allocator, elite_with_include, &documents);
+    defer next.deinit();
+    var report = composition.ReloadReport.init(testing.allocator);
+    defer report.deinit();
+    try instance.reload(h.ctx(), &next, .{}, &report);
+
+    // The author and the local value both changed the field, so the local value stays and the conflict is reported.
+    try testing.expectEqual(@as(u32, 33), h.world.getConst(weapon, Weapon).?.damage);
+    try testing.expectEqual(@as(usize, 1), report.conflicts.items.len);
+}
+
+test "an include inside an entity keeps its parent through a reload of the included file" {
+    var h = Harness.init(testing.allocator);
+    defer h.deinit();
+    var entries = [_]MemoryDocuments.Entry{.{ .reference = include_reference, .text = enemy_on_disk }};
+    var documents: MemoryDocuments = .{ .entries = &entries };
+    var base = try parseWithIncludes(testing.allocator, guarded_with_include, &documents);
+    defer base.deinit();
+    var instance = try composition.load(testing.allocator, h.ctx(), &base);
+    defer instance.deinit();
+    const weapon = instance.find("base.weapon").?;
+
+    entries[0].text = enemy_changed_on_disk;
+    var next = try parseWithIncludes(testing.allocator, guarded_with_include, &documents);
+    defer next.deinit();
+    var report = composition.ReloadReport.init(testing.allocator);
+    defer report.deinit();
+    // A reload that moved the included root would fail with UnsupportedStructuralChange, so success shows the parent held.
+    try instance.reload(h.ctx(), &next, .{}, &report);
+
+    try testing.expectEqual(@as(u32, 20), h.world.getConst(weapon, Weapon).?.damage);
+    try testing.expectEqual(@as(usize, 0), report.conflicts.items.len);
+    try expectDigest(testing.allocator, try next.fingerprint(testing.allocator), &instance.authored);
+}
+
 test "an authored field changed without a local override is updated on reload" {
     var h = Harness.init(testing.allocator);
     defer h.deinit();
