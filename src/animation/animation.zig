@@ -50,6 +50,8 @@ pub const GraphClipMarkerEventPayload = systems.GraphClipMarkerEventPayload;
 pub const GraphSignalEventPayload = systems.GraphSignalEventPayload;
 pub const evaluateGraphNode = systems.evaluateGraphNode;
 pub const registerWithAssetService = systems.registerWithAssetService;
+/// Registers the graph node implementations used by the built-in animation module.
+pub const registerBuiltinGraphNodes = systems.registerBuiltinGraphNodes;
 pub const animatorAdvanceSystem = systems.animatorAdvanceSystem;
 pub const animatorApplySystem = systems.animatorApplySystem;
 pub const SetAdvance = systems.SetAdvance;

@@ -1371,3 +1371,38 @@ test "steady state: skeleton evaluation and output copy do not allocate after wa
     }
     try testing.expectEqual(allocations_after_warmup, failing.alloc_index);
 }
+
+test "AnimationService loads, compiles and owns instances from .zanim assets" {
+    var memory = assets.MemoryAssetSource.init(testing.allocator);
+    defer memory.deinit();
+
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    try asset_svc.registerSource(memory.descriptor("animation-memory", "memory", 100, owner));
+
+    var anim_svc = animation.AnimationService.init(testing.allocator);
+    defer anim_svc.deinit();
+    try animation.registerBuiltinGraphNodes(&anim_svc);
+    try animation.registerWithAssetService(assets, &asset_svc, &anim_svc, owner);
+
+    var registry = animation.NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+    try builtins.registerBuiltins(&registry);
+
+    var builder = animation.GraphBuilder.init(testing.allocator);
+    defer builder.deinit();
+    try builder.addNode("pose", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = .{} } }});
+    try builder.addNode("output", builtins.OUTPUT_ID, &.{});
+    try builder.connect("pose", "out", "output", "in");
+    try builder.setOutput("output");
+    var authored = builder.finish();
+    defer authored.deinit();
+    const bytes = try animation.graph_format.write(testing.allocator, &registry, &authored);
+    defer testing.allocator.free(bytes);
+    try memory.put("graphs/idle.zanim", bytes);
+
+    var instance = try anim_svc.loadGraphInstance(assets, &asset_svc, testing.allocator, "memory://graphs/idle.zanim", owner);
+    defer _ = instance.deinit();
+    const result = try instance.evaluate(0.25);
+    try testing.expectEqual(@as(f32, 0), result.pose.translation[0]);
+}

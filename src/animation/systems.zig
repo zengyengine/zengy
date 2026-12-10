@@ -16,6 +16,10 @@ const blend_space_mod = @import("blend_space.zig");
 const layers_mod = @import("layers.zig");
 const graph_instance_mod = @import("graph/instance.zig");
 const graph_builtins = @import("graph/builtins.zig");
+const graph_asset_mod = @import("graph/asset.zig");
+const graph_format = @import("graph/format.zig");
+const graph_compiler = @import("graph/compiler.zig");
+const graph_node_registry = @import("graph/node_registry.zig");
 
 pub const SetAdvance = engine.scheduler.SystemSet("animation.advance");
 pub const SetApply = engine.scheduler.SystemSet("animation.apply");
@@ -194,10 +198,57 @@ pub const AnimationService = struct {
     scratch_gather: std.AutoHashMapUnmanaged(u64, std.ArrayList(TargetGatherEntry)) = .empty,
     graph_instances: std.AutoHashMapUnmanaged(GraphHandle, GraphEntry) = .empty,
     next_graph_handle: GraphHandle = 1,
+    /// Extensible node descriptors used to validate and compile loaded graph assets.
+    graph_nodes: graph_node_registry.NodeRegistry,
 
     /// Initializes an empty `AnimationService` backed by `allocator`.
     pub fn init(allocator: std.mem.Allocator) AnimationService {
-        return .{ .allocator = allocator };
+        return .{ .allocator = allocator, .graph_nodes = graph_node_registry.NodeRegistry.init(allocator) };
+    }
+
+    /// Registers one immutable graph node descriptor for graphs loaded through this service.
+    /// Register nodes before loading graph assets. Errors: `graph_node_registry.RegisterError`.
+    pub fn registerGraphNode(self: *AnimationService, descriptor: graph_node_registry.NodeDescriptor) graph_node_registry.RegisterError!u32 {
+        return self.graph_nodes.register(descriptor);
+    }
+
+    /// Loads a `.zanim` graph asset, compiles it, and returns a caller-owned graph instance.
+    /// The asset service retains the decoded graph asset; the compiled plan owns its required data.
+    /// The asset service must outlive the returned instance. Errors include asset source/loader errors,
+    /// graph format/compile errors, `AssetTypeMismatch`, and `OutOfMemory`.
+    pub fn loadGraphInstance(
+        self: *AnimationService,
+        comptime AssetsMod: type,
+        asset_svc: *AssetsMod.AssetService,
+        allocator: std.mem.Allocator,
+        uri: []const u8,
+        owner: u64,
+    ) !graph_instance_mod.GraphInstance {
+        const handle = try asset_svc.load(graph_asset_mod.AnimationGraphAsset, uri);
+        const asset = asset_svc.getTyped(graph_asset_mod.AnimationGraphAsset, handle.raw) orelse return error.AssetTypeMismatch;
+        const plan = try graph_compiler.compileGraph(allocator, &self.graph_nodes, asset, null);
+        return graph_instance_mod.GraphInstance.init(allocator, asset_svc, owner, plan);
+    }
+
+    /// Loads and assigns a `.zanim` graph to an Animator in one operation.
+    /// The entity must already have an Animator with no graph handle. The asset service must outlive
+    /// the assigned graph instance and this AnimationService. Errors include `NoAnimator`,
+    /// `AnimatorAlreadyHasGraph`, asset source/loader errors, graph format/compile errors and `OutOfMemory`.
+    pub fn loadAndAssignGraph(
+        self: *AnimationService,
+        comptime AssetsMod: type,
+        world: *engine.World,
+        entity: engine.EntityHandle,
+        asset_svc: *AssetsMod.AssetService,
+        allocator: std.mem.Allocator,
+        uri: []const u8,
+        owner: u64,
+    ) !GraphHandle {
+        const animator = world.get(entity, assets_mod.Animator) orelse return error.NoAnimator;
+        if (animator.graph_handle != null) return error.AnimatorAlreadyHasGraph;
+        var instance = try self.loadGraphInstance(AssetsMod, asset_svc, allocator, uri, owner);
+        errdefer _ = instance.deinit();
+        return self.assignGraphInstance(world, entity, &instance);
     }
 
     /// Releases all animator runtimes, controller arenas, registered clips, and scratch gather buffers.
@@ -228,6 +279,7 @@ pub const AnimationService = struct {
         var sit = self.scratch_gather.valueIterator();
         while (sit.next()) |list| list.deinit(self.allocator);
         self.scratch_gather.deinit(self.allocator);
+        self.graph_nodes.deinit();
     }
 
     /// Registers and takes ownership of one graph `instance`, returning its stable handle.
@@ -950,7 +1002,7 @@ pub const LoadedControllerAsset = struct {
     }
 };
 
-/// Registers an `AssetLoaderVTable` for `.animctrl` JSON controller assets with `AssetsMod.AssetService`
+/// Registers asset loaders for `.animctrl` controllers and `.zanim` graph assets with `AssetsMod.AssetService`
 /// without introducing a compile-time dependency from `animation` on `assets`.
 pub fn registerWithAssetService(
     comptime AssetsMod: type,
@@ -961,6 +1013,9 @@ pub fn registerWithAssetService(
     const Helper = struct {
         const vtable: AssetsMod.AssetLoaderVTable = .{
             .load = loadFn,
+        };
+        const graph_vtable: AssetsMod.AssetLoaderVTable = .{
+            .load = loadGraphFn,
         };
 
         fn loadFn(load_ctx: *AssetsMod.AssetLoadContext, source: []const u8) anyerror!void {
@@ -977,6 +1032,15 @@ pub fn registerWithAssetService(
                 .anim_svc = svc,
             });
             load_ctx.setOnCommitRemap(onCommitRemapFn, svc);
+        }
+
+        fn loadGraphFn(load_ctx: *AssetsMod.AssetLoadContext, source: []const u8) anyerror!void {
+            const svc: *AnimationService = @ptrCast(@alignCast(load_ctx.loader_context orelse return error.MissingLoaderContext));
+            var parsed = try graph_format.read(load_ctx.allocator, &svc.graph_nodes, source, null);
+            var transferred = false;
+            errdefer if (!transferred) parsed.deinit();
+            try load_ctx.setPrimaryTyped(graph_asset_mod.AnimationGraphAsset, "animation.graph", parsed);
+            transferred = true;
         }
 
         fn onCommitRemapFn(
@@ -999,6 +1063,21 @@ pub fn registerWithAssetService(
         .vtable = &Helper.vtable,
         .context = anim_svc,
     });
+    errdefer _ = asset_svc.unregisterLoadersByOwner(owner_id);
+    try asset_svc.registerLoader(.{
+        .id = "official.animation.graph",
+        .extension = ".zanim",
+        .priority = 100,
+        .owner_id = owner_id,
+        .vtable = &Helper.graph_vtable,
+        .context = anim_svc,
+    });
+}
+
+/// Registers the built-in node types used by `.zanim` assets. Call once during module setup,
+/// before loading graph assets or registering external node types.
+pub fn registerBuiltinGraphNodes(anim_svc: *AnimationService) graph_node_registry.RegisterError!void {
+    try graph_builtins.registerBuiltins(&anim_svc.graph_nodes);
 }
 
 fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt: f32) !void {

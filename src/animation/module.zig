@@ -47,6 +47,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     try app.resources.insert(systems.AnimationService, systems.AnimationService.init(app.allocator));
     errdefer _ = app.resources.remove(systems.AnimationService);
     const svc = app.resources.get(systems.AnimationService).?;
+    try systems.registerBuiltinGraphNodes(svc);
 
     if (app.resources.get(assets_pkg.AssetService)) |asset_svc| {
         try systems.registerWithAssetService(assets_pkg, asset_svc, svc, MODULE_OWNER_ID);
