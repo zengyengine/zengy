@@ -52,6 +52,17 @@ pub const ManagedOps = struct {
     tokens: *const fn (bytes: []const u8, out: []assets.LeaseToken) usize,
 };
 
+/// One runtime-owned field of a component: a field whose reflection policy keeps it out of persistent encodings
+/// (`transient`, or `serialize = false`). Its bytes are `offset` to `offset + size` inside the component.
+pub const RuntimeField = struct {
+    /// Field name as declared in the Zig struct and its reflection metadata.
+    name: []const u8,
+    /// Byte offset of the field inside the component's native bytes.
+    offset: usize,
+    /// Size in bytes of the field.
+    size: usize,
+};
+
 /// Binding of one native component type `T`. Build it with `componentBinding`.
 pub const ComponentBinding = struct {
     /// Identity taken from `T.reflection` (namespace, name, version).
@@ -69,7 +80,20 @@ pub const ComponentBinding = struct {
     /// Non-null when the component holds asset leases. Lowering and patching then write it only through the
     /// asset scope of the `LoadContext`, and a load or patch without one fails with `MissingAssetScope`.
     managed: ?ManagedOps = null,
+    /// Runtime-owned fields of the component (see `RuntimeField`). A definition never decides their value: a
+    /// reload or a patch keeps the bytes the World holds, and a diff ignores them. Empty when none is declared.
+    runtime_fields: []const RuntimeField = &.{},
 };
+
+/// Copies the runtime-owned bytes of `bound` from `live` (the bytes the World holds for the component) into `out`,
+/// the bytes a definition encodes. Does nothing for a managed component, whose lease tokens must not move between
+/// entities, and for a component without runtime-owned fields. Both slices hold `bound.size` bytes.
+pub fn keepRuntimeFields(bound: *const ComponentBinding, live: []const u8, out: []u8) void {
+    if (bound.managed != null) return;
+    for (bound.runtime_fields) |field| {
+        @memcpy(out[field.offset..][0..field.size], live[field.offset..][0..field.size]);
+    }
+}
 
 /// Builds the binding of native component type `T`, whose identity comes from its `reflection`
 /// metadata. Compile error when `T` declares no reflection metadata, or when a managed component nests
@@ -79,6 +103,7 @@ pub fn componentBinding(comptime T: type) ComponentBinding {
     return .{
         .identity = .{ .namespace = identity.namespace, .name = identity.name, .version = identity.version },
         .size = @sizeOf(T),
+        .runtime_fields = comptime runtimeFieldsOf(T),
         .decode = struct {
             fn decode(value: *const ReflectValue, out: []u8) anyerror!void {
                 if (out.len != @sizeOf(T)) return error.ComponentSizeMismatch;
@@ -101,6 +126,22 @@ pub fn componentBinding(comptime T: type) ComponentBinding {
         }.register,
         .managed = comptime managedOpsOf(T),
     };
+}
+
+/// The runtime-owned fields of `T`, in declaration order, from its reflection policy (`native.isPersisted`).
+fn runtimeFieldsOf(comptime T: type) []const RuntimeField {
+    comptime {
+        var out: []const RuntimeField = &.{};
+        for (native.describe(T).fields) |field| {
+            if (native.isPersisted(field.policy)) continue;
+            out = out ++ &[_]RuntimeField{.{
+                .name = field.name,
+                .offset = @offsetOf(T, field.name),
+                .size = @sizeOf(@FieldType(T, field.name)),
+            }};
+        }
+        return out;
+    }
 }
 
 /// Managed operations of `T`, or null when `T` has no managed leaf. The leases are the direct `AssetLease`

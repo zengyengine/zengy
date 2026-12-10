@@ -29,8 +29,12 @@
 //! returns an `Undo` that reverts the batch. A batch is validated before the World changes. A failed
 //! batch changes nothing, and the revision increases only on success.
 //!
-//! Not implemented yet: file watching, reload from disk, and automatic reinstantiation of templates
-//! whose source changed.
+//! Reload (A06.5): `zsn_loader.register` makes `.zsn` files loadable through an `AssetService`, and
+//! `SceneInstance.reload` moves a live instance to a new authored definition of the same scene. The reload keeps
+//! local overrides, reports the conflicts it keeps, and fails without a change when it cannot apply the new definition.
+//!
+//! Not implemented yet: file watching, automatic reload when a source changes, and automatic reinstantiation of
+//! templates whose source changed.
 
 const std = @import("std");
 const definition = @import("definition.zig");
@@ -39,6 +43,7 @@ const patch_mod = @import("patch.zig");
 const binding = @import("binding.zig");
 const validate = @import("validate.zig");
 const instance = @import("instance.zig");
+const reload_mod = @import("reload.zig");
 
 /// Canonical scene definition: nodes, components, relations, URIs, and the scene name.
 pub const Definition = definition.Definition;
@@ -152,3 +157,16 @@ pub const test_rollback_seam = instance.test_rollback_seam;
 /// Lowers a definition into `world` without an asset scope. A definition with a template node fails with
 /// `error.UnresolvedTemplate`. Otherwise the same guarantees as `load`.
 pub const instantiate = instance.instantiate;
+
+/// Asset loader that makes `.zsn` files loadable through an `AssetService` (A06.5). See `zsn_loader.register`.
+pub const zsn_loader = @import("zsn_loader.zig");
+/// What a reload does with nodes that the new authored definition removes (A06.5).
+pub const ReloadRemovePolicy = reload_mod.RemovePolicy;
+/// Options of `SceneInstance.reload` (A06.5).
+pub const ReloadOptions = reload_mod.Options;
+/// Diagnoses of one reload: the changes it kept instead of applying (A06.5). Owns its strings; release it with `deinit`.
+pub const ReloadReport = reload_mod.Report;
+/// One change that a reload kept or refused, as stored in a `ReloadReport` (A06.5).
+pub const ReloadConflict = reload_mod.Conflict;
+/// Kind of a change that a reload kept or refused (A06.5).
+pub const ReloadConflictKind = reload_mod.ConflictKind;

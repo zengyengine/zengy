@@ -3,7 +3,9 @@
 //! One path moves the World. `reconcile` takes the live state (the nodes, relations and entities of the
 //! definition the World realizes) and a target definition, and makes the World match the target. `load`
 //! reconciles from an empty state; `SceneInstance.apply` reconciles from the instance's definition to the
-//! patched one. Both therefore share validation, template instancing, component encoding, leases and rollback.
+//! patched one; `SceneInstance.reload` reconciles to the live definition with the authored changes planned by
+//! `reload.zig`. All three therefore share validation, template instancing, component encoding, leases and rollback.
+//! Runtime-owned fields (`binding.RuntimeField`) of a kept component keep the bytes the World holds.
 //!
 //! Work order inside `reconcile` (A10 reservation design):
 //! 1. Plan: validate the target, decide every change, register the component and relation kinds it touches,
@@ -49,8 +51,10 @@ const definition = @import("definition.zig");
 const binding = @import("binding.zig");
 const validate = @import("validate.zig");
 const patch_mod = @import("patch.zig");
+const reload_mod = @import("reload.zig");
 
 const EntityHandle = engine.EntityHandle;
+const EntityGuid = engine.EntityGuid;
 const ComponentTypeId = engine.ComponentTypeId;
 const Definition = definition.Definition;
 const Node = definition.Node;
@@ -93,11 +97,17 @@ pub const ApplyOptions = struct {
 pub const SceneInstance = struct {
     /// Allocator that owns `definition` and `entities`.
     allocator: std.mem.Allocator,
-    /// Canonical copy of the composition as it is live now. Patches are validated against it.
+    /// Canonical copy of the composition as it is live now: the authored baseline plus local patches. Patches are
+    /// validated against it.
     definition: Definition,
+    /// Canonical copy of the last authored definition this instance was loaded or reloaded from. A local `apply`
+    /// does not change it, so a field whose live value differs from its authored value is a local override.
+    authored: Definition,
     /// Entity of each node, parallel to `definition.nodes`. Node identity is the `NodeId`, never the handle.
     entities: []EntityHandle,
-    /// Number of successful `apply` calls. A failed apply leaves it unchanged.
+    /// Persistent `EntityGuid` of each node, parallel to `definition.nodes`, captured when the entity was placed.
+    guids: []EntityGuid,
+    /// Number of successful `apply` and `reload` calls. A failed call leaves it unchanged.
     revision: u64 = 0,
     despawned: bool = false,
 
@@ -106,6 +116,14 @@ pub const SceneInstance = struct {
         if (self.despawned) return null;
         const index = nodeIndex(self.definition.nodes, id) orelse return null;
         return self.entities[index];
+    }
+
+    /// Returns the persistent `EntityGuid` of node `id` (stable across saves and loads, unlike the handle), or null
+    /// for an unknown id or after `despawn`.
+    pub fn findGuid(self: *const SceneInstance, id: definition.NodeId) ?EntityGuid {
+        if (self.despawned) return null;
+        const index = nodeIndex(self.definition.nodes, id) orelse return null;
+        return self.guids[index];
     }
 
     /// Number of nodes this instance was lowered from.
@@ -136,15 +154,62 @@ pub const SceneInstance = struct {
         errdefer applied.definition.deinit();
         errdefer applied.undo.deinit();
 
-        const entities = try reconcile(self.allocator, ctx, self.live(), &applied.definition);
+        const placed = try reconcile(self.allocator, ctx, self.live(), &applied.definition);
 
         // Commit. Nothing below can fail.
         self.definition.deinit();
         self.allocator.free(self.entities);
+        self.allocator.free(self.guids);
         self.definition = applied.definition;
-        self.entities = entities;
+        self.entities = placed.entities;
+        self.guids = placed.guids;
         self.revision += 1;
         return applied.undo;
+    }
+
+    /// Moves the instance to `next`, the new authored definition of the same scene, and keeps every local change
+    /// that the author did not also change. The diff matches nodes by `NodeId`, components by kind and fields by
+    /// name. Rules (see `reload.zig` for the full list):
+    /// - an authored field that changed and has no local override is updated;
+    /// - a field with a local override keeps its live value, and the change is reported as a conflict;
+    /// - runtime-owned fields (`transient`, `serialize = false`) are never written from the definition;
+    /// - an added node is spawned and attached under its parent; a removed node is despawned when neither it nor its
+    ///   live subtree has a local override, and kept and reported otherwise (see `Options.removed_nodes`);
+    /// - a node that changed its parent or template is rejected, because moving it would lose its state.
+    ///
+    /// The whole change is validated and reconciled before the World changes, so a failed reload leaves the instance,
+    /// its entities and the World unchanged. The revision increases by one on success. Diagnoses are appended to
+    /// `report` when it is not null; a failed call may already have appended some. The reload takes no asset handle:
+    /// asset leases follow the same rollback as `apply`.
+    ///
+    /// Errors: `InstanceDespawned`, `UnsupportedStructuralChange`, every structural and value error of `variant`
+    /// (for `next`), `UnknownComponentType`, `UnknownRelationType`, the errors of `apply` (for the planned patches),
+    /// the lowering errors of `load` (World, relationship, template and managed component errors), `RollbackFailed`
+    /// (the World state is then unknown), and `OutOfMemory`.
+    pub fn reload(self: *SceneInstance, ctx: LoadContext, next: *const Definition, options: reload_mod.Options, report: ?*reload_mod.Report) !void {
+        if (self.despawned) return error.InstanceDespawned;
+        var authored = try patch_mod.variant(self.allocator, next, .{ .catalog = ctx.catalog });
+        errdefer authored.deinit();
+
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const patches = try reload_mod.plan(scratch.allocator(), ctx.catalog, &self.definition, &self.authored, &authored, options, report);
+
+        var applied = try patch_mod.applyWithUndo(self.allocator, &self.definition, ctx.catalog, patches);
+        applied.undo.deinit();
+        errdefer applied.definition.deinit();
+        const placed = try reconcile(self.allocator, ctx, self.live(), &applied.definition);
+
+        // Commit. Nothing below can fail.
+        self.definition.deinit();
+        self.authored.deinit();
+        self.allocator.free(self.entities);
+        self.allocator.free(self.guids);
+        self.definition = applied.definition;
+        self.authored = authored;
+        self.entities = placed.entities;
+        self.guids = placed.guids;
+        self.revision += 1;
     }
 
     /// Despawns every node of the instance with its subtree, releasing their template leases through the asset
@@ -162,10 +227,12 @@ pub const SceneInstance = struct {
         if (failure) |err| return err;
     }
 
-    /// Releases the definition copy and the entity list. Does not despawn the entities.
+    /// Releases the definition copies, the entity list and the GUID list. Does not despawn the entities.
     pub fn deinit(self: *SceneInstance) void {
         self.definition.deinit();
+        self.authored.deinit();
         self.allocator.free(self.entities);
+        self.allocator.free(self.guids);
         self.* = undefined;
     }
 
@@ -188,8 +255,16 @@ pub const SceneInstance = struct {
 pub fn load(allocator: std.mem.Allocator, ctx: LoadContext, source: *const Definition) !SceneInstance {
     var canonical = try patch_mod.variant(allocator, source, .{ .catalog = ctx.catalog });
     errdefer canonical.deinit();
-    const entities = try reconcile(allocator, ctx, .{ .nodes = &.{}, .relations = &.{}, .entities = &.{} }, &canonical);
-    return .{ .allocator = allocator, .definition = canonical, .entities = entities };
+    var authored = try patch_mod.variant(allocator, &canonical, .{ .catalog = ctx.catalog });
+    errdefer authored.deinit();
+    const placed = try reconcile(allocator, ctx, .{ .nodes = &.{}, .relations = &.{}, .entities = &.{} }, &canonical);
+    return .{
+        .allocator = allocator,
+        .definition = canonical,
+        .authored = authored,
+        .entities = placed.entities,
+        .guids = placed.guids,
+    };
 }
 
 /// Lowers `source` into `world`, connecting relation kinds through `relations`. Same as `load` without an
@@ -310,9 +385,16 @@ const Batch = struct {
     }
 };
 
-/// Moves the World from `live` to `next` and returns the entity of each node of `next`, owned by `allocator`.
+/// The entity and persistent GUID of each node of a reconciled definition, parallel to its `nodes`. Both slices are
+/// owned by the caller's allocator.
+const Placed = struct {
+    entities: []EntityHandle,
+    guids: []EntityGuid,
+};
+
+/// Moves the World from `live` to `next` and returns the entity and GUID of each node of `next`, owned by `allocator`.
 /// On error every change of the create step is undone, every lease plan is aborted, and `live` is unchanged.
-fn reconcile(allocator: std.mem.Allocator, ctx: LoadContext, live: Live, next: *const Definition) ![]EntityHandle {
+fn reconcile(allocator: std.mem.Allocator, ctx: LoadContext, live: Live, next: *const Definition) !Placed {
     try validate.checkDefinition(allocator, next.structure(), ctx.catalog, null);
     try ctx.world.checkMutable();
 
@@ -327,6 +409,8 @@ fn reconcile(allocator: std.mem.Allocator, ctx: LoadContext, live: Live, next: *
 
     const entities = try allocator.alloc(EntityHandle, next.nodes.len);
     errdefer allocator.free(entities);
+    const guids = try allocator.alloc(EntityGuid, next.nodes.len);
+    errdefer allocator.free(guids);
     for (entities, plan.live_of) |*slot, maybe_live| {
         slot.* = if (maybe_live) |j| live.entities[j] else EntityHandle.invalid;
     }
@@ -360,14 +444,15 @@ fn reconcile(allocator: std.mem.Allocator, ctx: LoadContext, live: Live, next: *
         return err;
     };
 
-    // Commit: nothing here can fail after the reservation.
+    // Commit: nothing here can fail after the reservation. Every entity of a successful create step is alive.
+    for (entities, guids) |entity, *slot| slot.* = ctx.world.getGuid(entity) orelse unreachable;
     batch.commitAll(entities);
     removeDropped(ctx, live, plan, doomed) catch |err| {
         batch.finishAll();
         return err;
     };
     batch.finishAll();
-    return entities;
+    return .{ .entities = entities, .guids = guids };
 }
 
 /// Decides every change of a reconcile without touching the World. Allocates only in `scratch`. Errors:
@@ -440,6 +525,12 @@ fn buildPlan(scratch: std.mem.Allocator, ctx: LoadContext, live: Live, next: *co
                 const bytes = try encode(scratch, bound, &component.value);
                 if (findComponent(old.components, component.type_ref)) |old_component| {
                     const previous = try encode(scratch, bound, &old_component.value);
+                    // Runtime-owned fields are compared as the World holds them, on both sides, so a difference in
+                    // them alone never writes the component and never resets the runtime value.
+                    if (try heldBytes(ctx, bound, live.entities[j])) |held| {
+                        binding.keepRuntimeFields(bound, held, bytes);
+                        binding.keepRuntimeFields(bound, held, previous);
+                    }
                     // Same bytes: the World already holds this value, so nothing is written.
                     if (std.mem.eql(u8, bytes, previous)) continue;
                     try checkManaged(ctx, bound);
@@ -693,6 +784,13 @@ fn planLeases(scratch: std.mem.Allocator, ctx: LoadContext, next: *const Definit
     }
 }
 
+/// The bytes the World holds for `bound` on `entity`, or null when the entity has no such component. Registers the
+/// component pool first, which is schema state (see the file comment).
+fn heldBytes(ctx: LoadContext, bound: *const binding.ComponentBinding, entity: EntityHandle) !?[]const u8 {
+    const type_id = try bound.register(ctx.world);
+    return ctx.world.getRawConst(entity, type_id);
+}
+
 /// The bytes a managed component of a target node takes after the change, and the write that produced them. For a
 /// write, `bytes` aliases the write's storage, so a bind that fills the leases in place is visible through it.
 const SourceBytes = struct {
@@ -940,17 +1038,7 @@ fn nodeIndex(nodes: []const Node, id: []const u8) ?usize {
 /// Whether two nodes with the same id keep the same entity: same parent id and same template use.
 fn sameHierarchySlot(a: Node, b: Node) bool {
     const same_parent = if (a.parent) |pa| (if (b.parent) |pb| std.mem.eql(u8, pa, pb) else false) else b.parent == null;
-    return same_parent and sameTemplate(a.template, b.template);
-}
-
-fn sameTemplate(a: ?TemplateUse, b: ?TemplateUse) bool {
-    const x = a orelse return b == null;
-    const y = b orelse return false;
-    if (!std.mem.eql(u8, x.uri, y.uri) or x.slots.len != y.slots.len) return false;
-    for (x.slots, y.slots) |p, q| {
-        if (!std.mem.eql(u8, p.field, q.field) or !std.mem.eql(u8, p.uri, q.uri)) return false;
-    }
-    return true;
+    return same_parent and definition.sameTemplateUse(a.template, b.template);
 }
 
 fn findComponent(components: []const Component, kind: TypeRef) ?*const Component {
