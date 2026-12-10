@@ -367,21 +367,54 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
-    try task_pool_bench.run(allocator, io);
-    try typed_systems_bench.run(allocator, io);
-    try runPluginCompositionBenchmarks(allocator, io);
-    try relationships_bench.run(allocator, io);
-    try entity_clone_bench.run(allocator, io);
-    try schedules_bench.run(allocator, io);
-    try scene_ir_bench.run(allocator, io);
-    try render_extract_bench.run(allocator, io);
-    try asset_refs_bench.run(allocator, io);
-    try animation_graph_bench.run(allocator, io);
-    try ecs_scale_bench.run(allocator, io, options);
-    try ecs_churn_bench.run(allocator, io, options);
-    try reflection_bench.run(allocator, io, options);
-    try prefab_instance_bench.run(allocator, io, options);
-    try hot_reload_bench.run(allocator, io, options);
+    var allocation_counts = workload.CountingAllocator.init(allocator);
+    const measured_allocator = allocation_counts.allocator();
+
+    allocation_counts.reset();
+    try task_pool_bench.run(measured_allocator, io);
+    workload.printAllocationStats("task pool", &allocation_counts);
+    allocation_counts.reset();
+    try typed_systems_bench.run(measured_allocator, io);
+    workload.printAllocationStats("typed systems", &allocation_counts);
+    allocation_counts.reset();
+    try runPluginCompositionBenchmarks(measured_allocator, io);
+    workload.printAllocationStats("plugin composition", &allocation_counts);
+    allocation_counts.reset();
+    try relationships_bench.run(measured_allocator, io);
+    workload.printAllocationStats("relationships", &allocation_counts);
+    allocation_counts.reset();
+    try entity_clone_bench.run(measured_allocator, io);
+    workload.printAllocationStats("entity clone", &allocation_counts);
+    allocation_counts.reset();
+    try schedules_bench.run(measured_allocator, io);
+    workload.printAllocationStats("schedules", &allocation_counts);
+    allocation_counts.reset();
+    try scene_ir_bench.run(measured_allocator, io);
+    workload.printAllocationStats("scene IR", &allocation_counts);
+    allocation_counts.reset();
+    try render_extract_bench.run(measured_allocator, io);
+    workload.printAllocationStats("render extraction", &allocation_counts);
+    allocation_counts.reset();
+    try asset_refs_bench.run(measured_allocator, io);
+    workload.printAllocationStats("asset references", &allocation_counts);
+    allocation_counts.reset();
+    try animation_graph_bench.run(measured_allocator, io);
+    workload.printAllocationStats("animation graph", &allocation_counts);
+    allocation_counts.reset();
+    try ecs_scale_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("ECS scale", &allocation_counts);
+    allocation_counts.reset();
+    try ecs_churn_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("ECS churn", &allocation_counts);
+    allocation_counts.reset();
+    try reflection_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("reflection", &allocation_counts);
+    allocation_counts.reset();
+    try prefab_instance_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("prefab instance", &allocation_counts);
+    allocation_counts.reset();
+    try hot_reload_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("hot reload", &allocation_counts);
 }
 
 fn runPluginCompositionBenchmarks(allocator: std.mem.Allocator, io: std.Io) !void {

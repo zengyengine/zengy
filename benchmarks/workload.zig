@@ -16,6 +16,101 @@
 
 const std = @import("std");
 
+/// Counts allocator traffic and peak live bytes for one benchmark section.
+///
+/// The counters include setup and teardown done by that section, so they describe its total allocator
+/// work rather than steady-state allocations inside only the timed loop.
+pub const CountingAllocator = struct {
+    backing: std.mem.Allocator,
+    alloc_calls: u64 = 0,
+    resize_calls: u64 = 0,
+    remap_calls: u64 = 0,
+    free_calls: u64 = 0,
+    live_bytes: usize = 0,
+    peak_live_bytes: usize = 0,
+    total_allocated_bytes: u64 = 0,
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    /// Wraps `backing` and starts all counters at zero.
+    pub fn init(backing: std.mem.Allocator) CountingAllocator {
+        return .{ .backing = backing };
+    }
+
+    /// Returns an allocator that forwards memory operations and records successful traffic.
+    pub fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    /// Clears completed-operation counters while retaining currently live bytes.
+    pub fn reset(self: *CountingAllocator) void {
+        self.alloc_calls = 0;
+        self.resize_calls = 0;
+        self.remap_calls = 0;
+        self.free_calls = 0;
+        self.peak_live_bytes = self.live_bytes;
+        self.total_allocated_bytes = 0;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const memory = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.alloc_calls += 1;
+        self.recordGrowth(len);
+        return memory;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.resize_calls += 1;
+        self.recordResize(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const moved = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.remap_calls += 1;
+        self.recordResize(memory.len, new_len);
+        return moved;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(memory, alignment, ret_addr);
+        self.free_calls += 1;
+        self.live_bytes -= memory.len;
+    }
+
+    fn recordGrowth(self: *CountingAllocator, amount: usize) void {
+        self.live_bytes += amount;
+        self.total_allocated_bytes +|= @intCast(amount);
+        self.peak_live_bytes = @max(self.peak_live_bytes, self.live_bytes);
+    }
+
+    fn recordResize(self: *CountingAllocator, old_len: usize, new_len: usize) void {
+        if (new_len >= old_len) {
+            self.recordGrowth(new_len - old_len);
+        } else {
+            self.live_bytes -= old_len - new_len;
+        }
+    }
+};
+
+/// Prints successful allocation counts, total bytes handed out and peak live bytes for a section.
+pub fn printAllocationStats(name: []const u8, counts: *const CountingAllocator) void {
+    std.debug.print(
+        "   allocator {s}: alloc={d}, resize={d}, remap={d}, free={d}, bytes={d}, peak_live={d}\n",
+        .{ name, counts.alloc_calls, counts.resize_calls, counts.remap_calls, counts.free_calls, counts.total_allocated_bytes, counts.peak_live_bytes },
+    );
+}
+
 /// Timed samples per workload, after one untimed warm-up.
 pub const samples = 5;
 
@@ -148,4 +243,16 @@ test "summary percentiles use nearest rank on measured samples" {
     try std.testing.expectEqual(@as(f64, 10), row.min_ns);
     try std.testing.expectEqual(@as(f64, 40), row.p50_ns);
     try std.testing.expectEqual(@as(f64, 100), row.p95_ns);
+}
+
+test "counting allocator reports successful allocation traffic and peak live bytes" {
+    var counts = CountingAllocator.init(std.testing.allocator);
+    const allocator = counts.allocator();
+    const bytes = try allocator.alloc(u8, 17);
+    allocator.free(bytes);
+    try std.testing.expectEqual(@as(u64, 1), counts.alloc_calls);
+    try std.testing.expectEqual(@as(u64, 1), counts.free_calls);
+    try std.testing.expectEqual(@as(u64, 17), counts.total_allocated_bytes);
+    try std.testing.expectEqual(@as(usize, 17), counts.peak_live_bytes);
+    try std.testing.expectEqual(@as(usize, 0), counts.live_bytes);
 }
