@@ -452,6 +452,17 @@ fn slotLessThan(a: SlotBinding, b: SlotBinding) bool {
     return std.mem.lessThan(u8, a.field, b.field);
 }
 
+/// Returns whether two template uses are equal: both absent, or the same URI with the same slots by field name.
+pub fn sameTemplateUse(a: ?TemplateUse, b: ?TemplateUse) bool {
+    const x = a orelse return b == null;
+    const y = b orelse return false;
+    if (!std.mem.eql(u8, x.uri, y.uri) or x.slots.len != y.slots.len) return false;
+    for (x.slots, y.slots) |p, q| {
+        if (!std.mem.eql(u8, p.field, q.field) or !std.mem.eql(u8, p.uri, q.uri)) return false;
+    }
+    return true;
+}
+
 /// Returns whether `refs` contains a reference whose URI equals `uri`.
 pub fn declaresTemplate(refs: []const AssetReference, uri: []const u8) bool {
     for (refs) |reference| {

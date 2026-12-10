@@ -514,6 +514,17 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "scene", .mod = scene_mod },
         .{ .name = "assets", .mod = assets_mod },
     }, null);
+    // A06.5 reload (`reload.zig`) and the `.zsn` asset loader (`zsn_loader.zig`).
+    addModuleTest(b, assets_tests_step, "src/scene/tests/composition_loader_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = scene_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
+    addModuleTest(b, assets_tests_step, "src/scene/tests/composition_reload_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = scene_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
     // The scene-composition example (A06.6) is a test root: the builder and its ZSN text share one fingerprint,
     // and the scene instances, patches and undoes headless with the composition suite.
     addModuleTest(b, assets_tests_step, "examples/scene-composition/main.zig", target, optimize, false, &.{
