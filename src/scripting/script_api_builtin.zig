@@ -38,7 +38,7 @@ fn isAlive(ctx: *api.CallContext, args: []const api.Value) api.HandlerError!api.
 }
 
 fn log(ctx: *api.CallContext, args: []const api.Value) api.HandlerError!api.Value {
-    const level: engine.LogLevel = @enumFromInt(@as(u32, @intCast(args[0].enumeration)));
+    const level: engine.LogLevel = @fromBackingInt(@intCast(@as(u32, @intCast(args[0].enumeration))));
     ctx.app.diagnostics.log(level, "script", args[1].string) catch return ctx.fail(.handler_failed, "log failed", .{});
     return .nil;
 }
@@ -179,6 +179,62 @@ fn componentSet(ctx: *api.CallContext, args: []const api.Value) api.HandlerError
     return .nil;
 }
 
+// ------------------------------------------------------------------ reflected property paths
+
+const PropertyAccess = struct {
+    writable: bool,
+    binding: *const api.PropertyBinding,
+};
+
+/// Resolves the component descriptor for a property call and checks that `path` is whitelisted.
+fn propertyAccess(ctx: *api.CallContext, component: []const u8, path: []const u8) api.HandlerError!PropertyAccess {
+    const entry = ctx.registry.findByName(component) orelse
+        return ctx.fail(.unexposed, "component '{s}' is not exposed to scripts", .{component});
+    const desc = switch (entry.payload) {
+        .component => |d| d,
+        else => return ctx.fail(.unexposed, "'{s}' is not a component", .{component}),
+    };
+    const binding = desc.property orelse
+        return ctx.fail(.unexposed, "component '{s}' publishes no property paths", .{component});
+    if (!api.pathExposed(binding.exposed, path)) {
+        return ctx.fail(.unexposed, "property '{s}' of component '{s}' is not exposed to scripts", .{ path, component });
+    }
+    return .{ .writable = desc.writable, .binding = binding };
+}
+
+/// Maps a reflection or patch error to the bridge error code scripts receive.
+fn propertyFailure(ctx: *api.CallContext, component: []const u8, path: []const u8, err: anyerror) api.HandlerError {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    const code: api.ErrorCode = switch (err) {
+        error.ReadOnlyField, error.ManagedWriteRequired => .read_only,
+        error.PropertyNotFound, error.EmptyPropertyPath, error.InvalidArrayIndex => .unexposed,
+        error.OutOfRange => .out_of_bounds,
+        error.TypeMismatch, error.UnknownVariant, error.InvalidLength, error.UnsupportedPropertyType, error.MissingField, error.UnknownField, error.NonFiniteFloat => .type_mismatch,
+        else => .handler_failed,
+    };
+    return ctx.fail(code, "property '{s}' of component '{s}': {s}", .{ path, component, @errorName(err) });
+}
+
+fn getProperty(ctx: *api.CallContext, args: []const api.Value) api.HandlerError!api.Value {
+    const entity = engine.EntityHandle.fromU64(args[0].entity);
+    const component = args[1].string;
+    const path = args[2].string;
+    const access = try propertyAccess(ctx, component, path);
+    return access.binding.read(ctx.arena, &ctx.app.world, entity, path) catch |err|
+        return propertyFailure(ctx, component, path, err);
+}
+
+fn setProperty(ctx: *api.CallContext, args: []const api.Value) api.HandlerError!api.Value {
+    const entity = engine.EntityHandle.fromU64(args[0].entity);
+    const component = args[1].string;
+    const path = args[2].string;
+    const access = try propertyAccess(ctx, component, path);
+    if (!access.writable) return ctx.fail(.read_only, "component '{s}' is read-only for scripts", .{component});
+    access.binding.write(ctx.arena, &ctx.app.world, entity, path, args[3]) catch |err|
+        return propertyFailure(ctx, component, path, err);
+    return .nil;
+}
+
 fn p(name: []const u8, t: api.TypeDesc) api.ParamDesc {
     return .{ .name = name, .type = t };
 }
@@ -194,6 +250,8 @@ const functions = [_]api.FunctionDesc{
     .{ .namespace = "engine", .name = "has_component", .doc = "True when the entity has the exposed component.", .params = &.{ p("entity", .entity), p("component", .string) }, .returns = .boolean, .handler = componentHas },
     .{ .namespace = "engine", .name = "get_field", .doc = "Reads one field of an exposed component as a copy.", .params = &.{ p("entity", .entity), p("component", .string), p("field", .string) }, .returns = .any, .handler = componentGet },
     .{ .namespace = "engine", .name = "set_field", .doc = "Writes one field of an exposed, writable component.", .params = &.{ p("entity", .entity), p("component", .string), p("field", .string), p("value", .any) }, .access = .write, .handler = componentSet },
+    .{ .namespace = "engine", .name = "get_property", .doc = "Reads one whitelisted reflected property path (for example items.0.amount) of a component as a scalar copy.", .params = &.{ p("entity", .entity), p("component", .string), p("path", .string) }, .returns = .any, .handler = getProperty },
+    .{ .namespace = "engine", .name = "set_property", .doc = "Writes one whitelisted, writable property path through a validated transactional patch; a failed write leaves the component unchanged.", .params = &.{ p("entity", .entity), p("component", .string), p("path", .string), p("value", .any) }, .access = .write, .handler = setProperty },
 };
 
 /// Registers the built-in `engine` namespace. Called once by the scripting host module.

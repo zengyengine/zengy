@@ -28,12 +28,16 @@ pub const Entry = struct {
 
 /// Errors reported when a path cannot be resolved against a type.
 pub const PathError = error{ EmptyPropertyPath, PropertyNotFound, InvalidArrayIndex, ReadOnlyField };
-/// Policies that apply to the leaf addressed by a path.
+/// Policies and type of the leaf addressed by a path.
 pub const Access = struct {
+    /// True when any field on the way to the leaf is read-only.
     read_only: bool,
+    /// Descriptor of the addressed value; optionals are not unwrapped.
+    type_desc: *const native.TypeDescriptor,
 };
 
-/// Resolves `path` against `desc` and reports whether any field on the way is read-only.
+/// Resolves `path` against `desc` and reports whether any field on the way is read-only, together with
+/// the descriptor of the addressed value. Resolution only inspects types; it never touches a value.
 pub fn resolve(desc: *const native.TypeDescriptor, path: []const u8) PathError!Access {
     if (path.len == 0) return error.EmptyPropertyPath;
     var current = desc;
@@ -58,7 +62,7 @@ pub fn resolve(desc: *const native.TypeDescriptor, path: []const u8) PathError!A
             else => return error.PropertyNotFound,
         }
     }
-    return .{ .read_only = read_only };
+    return .{ .read_only = read_only, .type_desc = current };
 }
 
 fn findField(desc: *const native.TypeDescriptor, name: []const u8) ?*const native.Field {

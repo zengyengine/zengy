@@ -423,6 +423,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "scripting_host", .mod = scripting_host_mod },
     }, null);
+    addModuleTest(b, scripting_tests_step, "src/scripting/tests/script_reflect_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scripting_host", .mod = scripting_host_mod },
+    }, null);
 
     addModuleTest(b, assets_tests_step, "src/assets/tests/assets_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
