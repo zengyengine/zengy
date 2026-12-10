@@ -5,8 +5,8 @@
 //! `blend_space.BlendSpace2D`, an Animator bone source (A08.3), a whole-skeleton Animator source and sink,
 //! and the graph output, plus the override, additive, state-selection and skeleton-edit nodes. The Animator state
 //! adapter feeds the existing deterministic controller state machine's selected state to the graph's per-instance
-//! crossfade node; controller transitions remain the source of conditions and priorities. IK solvers are not wrapped
-//! because their public functions take world-space vectors, not poses. Skeleton layer nodes consume runtime Animator
+//! crossfade node; controller transitions remain the source of conditions and priorities. The two-bone IK modifier
+//! adapts the pure solver to a local skeleton pose; custom modifiers can register skeleton-pose descriptors. Skeleton layer nodes consume runtime Animator
 //! masks; authored mask data and retargeting are not part of this slice. `event_signal` emits an identified
 //! signal when its scalar trigger crosses from low to high.
 
@@ -16,6 +16,7 @@ const node_registry = @import("node_registry.zig");
 const blend_space = @import("../blend_space.zig");
 const layers = @import("../layers.zig");
 const pose_math = @import("../pose.zig");
+const ik_solver = @import("../ik_solver.zig");
 
 const NodeContext = node_registry.NodeContext;
 const NodeDescriptor = node_registry.NodeDescriptor;
@@ -121,6 +122,9 @@ pub const ANIMATOR_STATE_ID = "builtin.animator_state";
 pub const SKELETON_SET_BONE_ID = "builtin.skeleton_set_bone";
 /// Type ID of a scalar-triggered rising-edge graph signal node.
 pub const EVENT_SIGNAL_ID = "builtin.event_signal";
+/// Type ID of the built-in skeleton pose modifier that solves a direct root-mid-end two-bone chain.
+/// Plugins can add other pose modifiers by registering `NodeDescriptor`s with skeleton pose input/output pins.
+pub const TWO_BONE_IK_ID = "builtin.two_bone_ik";
 
 const constant_scalar_params = [_]ParamDesc{
     .{ .name = "value", .kind = .scalar, .default = .{ .scalar = 0 } },
@@ -249,6 +253,18 @@ const event_signal_inputs = [_]PinDesc{
 };
 const event_signal_params = [_]ParamDesc{
     .{ .name = "event_id", .kind = .scalar, .default = .{ .scalar = 0 } },
+};
+const two_bone_ik_inputs = [_]PinDesc{
+    .{ .name = "base", .pin_type = .skeleton_pose },
+    .{ .name = "target", .pin_type = .pose },
+    .{ .name = "pole", .pin_type = .pose },
+    .{ .name = "weight", .pin_type = .scalar, .required = false },
+};
+const two_bone_ik_params = [_]ParamDesc{
+    .{ .name = "root", .kind = .target },
+    .{ .name = "mid", .kind = .target },
+    .{ .name = "end", .kind = .target },
+    .{ .name = "default_weight", .kind = .scalar, .default = .{ .scalar = 1.0 } },
 };
 const layer_params = [_]ParamDesc{
     .{ .name = "default_weight", .kind = .scalar, .default = .{ .scalar = 1.0 } },
@@ -414,6 +430,14 @@ const event_signal_desc: NodeDescriptor = .{
     .evaluate = evalEventSignal,
     .validate = validateEventSignal,
 };
+const two_bone_ik_desc: NodeDescriptor = .{
+    .id = TWO_BONE_IK_ID,
+    .inputs = &two_bone_ik_inputs,
+    .output = .{ .name = "out", .pin_type = .skeleton_pose },
+    .params = &two_bone_ik_params,
+    .evaluate = evalTwoBoneIK,
+    .validate = validateTwoBoneIK,
+};
 
 /// Registers every built-in node type in `registry`, in the order listed in this file. The newest types come
 /// last so the registry indices of older types do not change.
@@ -441,6 +465,76 @@ pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.Reg
     _ = try registry.register(animator_state_desc);
     _ = try registry.register(skeleton_set_bone_desc);
     _ = try registry.register(event_signal_desc);
+    _ = try registry.register(two_bone_ik_desc);
+}
+
+fn validateTwoBoneIK(params: []const graph.ParamValue) node_registry.ValidateError!void {
+    if (params.len != 4) return error.InvalidParamValue;
+    const root = switch (params[0]) {
+        .target => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    const mid = switch (params[1]) {
+        .target => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    const end = switch (params[2]) {
+        .target => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    const weight = switch (params[3]) {
+        .scalar => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    if (root == mid or mid == end or root == end or !std.math.isFinite(weight)) return error.InvalidParamValue;
+}
+
+/// Applies the analytical two-bone solver to one direct chain in a local-space skeleton pose.
+/// `target` and `pole` translations are expressed in the root bone's local frame. The graph keeps
+/// this modifier allocation-free; custom package modifiers use the same extensible skeleton pins.
+fn evalTwoBoneIK(ctx: *const NodeContext) NodeError!?PinValue {
+    const base = try requiredSkeleton(ctx, 0);
+    const target = try requiredPose(ctx, 1);
+    const pole = try requiredPose(ctx, 2);
+    const source = ctx.pose_source orelse return error.MissingPoseSource;
+    const output = ctx.skeleton_out orelse return error.ValueTypeMismatch;
+    if (base.len != source.bone_count or output.len != base.len) return error.ValueTypeMismatch;
+
+    const root_idx = source.findBoneByTargetId(try targetParam(ctx, 0)) orelse return error.UnknownPoseTarget;
+    const mid_idx = source.findBoneByTargetId(try targetParam(ctx, 1)) orelse return error.UnknownPoseTarget;
+    const end_idx = source.findBoneByTargetId(try targetParam(ctx, 2)) orelse return error.UnknownPoseTarget;
+    if (root_idx == mid_idx or mid_idx == end_idx or root_idx == end_idx) return error.InvalidParamValue;
+
+    const raw_weight = if (ctx.inputs[3]) |value| try requiredScalar(value) else try scalarParam(ctx, 3);
+    const weight = if (std.math.isFinite(raw_weight)) std.math.clamp(raw_weight, 0.0, 1.0) else 0.0;
+    @memcpy(output, base);
+    if (weight == 0) return PinValue{ .skeleton_pose = output };
+
+    const root = base[root_idx];
+    const mid = base[mid_idx];
+    const end = base[end_idx];
+    const root_pos: [3]f32 = .{ 0, 0, 0 };
+    const mid_pos = .{
+        root.scale[0] * mid.translation[0],
+        root.scale[1] * mid.translation[1],
+        root.scale[2] * mid.translation[2],
+    };
+    const end_delta = rotateVector(pose_math.normalizeQuat(mid.rotation), .{
+        mid.scale[0] * end.translation[0],
+        mid.scale[1] * end.translation[1],
+        mid.scale[2] * end.translation[2],
+    });
+    const end_pos = .{
+        mid_pos[0] + root.scale[0] * end_delta[0],
+        mid_pos[1] + root.scale[1] * end_delta[1],
+        mid_pos[2] + root.scale[2] * end_delta[2],
+    };
+    const result = ik_solver.TwoBoneIK.solveTwoBone(root_pos, mid_pos, end_pos, target.translation, pole.translation);
+    const root_delta = pose_math.slerpShortestPath(.{ 0, 0, 0, 1 }, result.root_rotation, weight);
+    const mid_delta = pose_math.slerpShortestPath(.{ 0, 0, 0, 1 }, result.mid_rotation, weight);
+    output[root_idx].rotation = pose_math.normalizeQuat(pose_math.quatMul(root_delta, root.rotation));
+    output[mid_idx].rotation = pose_math.normalizeQuat(pose_math.quatMul(mid_delta, mid.rotation));
+    return PinValue{ .skeleton_pose = output };
 }
 
 const StateMachineNodeState = struct {
