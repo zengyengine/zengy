@@ -47,15 +47,6 @@ const Target = struct {
     height: u32,
 };
 
-const PRISM_SCENE_COLOR_RESOURCE: prism.pass_graph.ResourceId = 0;
-const PRISM_EXPOSURE_RESOURCE: prism.pass_graph.ResourceId = 1;
-const PRISM_SCREEN_ACCESS = [_]prism.pass_graph.PassResourceAccess{.{ .resource = PRISM_SCENE_COLOR_RESOURCE, .usage = .read_write }};
-const PRISM_VOLUMETRIC_ACCESS = [_]prism.pass_graph.PassResourceAccess{.{ .resource = PRISM_SCENE_COLOR_RESOURCE, .usage = .read_write }};
-const PRISM_EXPOSURE_ACCESS = [_]prism.pass_graph.PassResourceAccess{
-    .{ .resource = PRISM_SCENE_COLOR_RESOURCE, .usage = .read },
-    .{ .resource = PRISM_EXPOSURE_RESOURCE, .usage = .write, .load_op = .clear },
-};
-
 /// In-flight environment rebuild. Stages: convert a new HDRI to half floats (only when its content changed),
 /// build the equirectangular sky, prefilter one mip per step, then upload and swap everything at once.
 const IblRequest = struct {
@@ -422,16 +413,32 @@ pub const PbrRenderer = struct {
         try context.renderer.autoExposure(context.input, context.gpu, context.scene, context.pre_log2);
     }
 
-    /// Builds the subset of the PBR frame whose complete GPU bodies are dispatched by Prism handlers.
-    fn buildPrismRecordedPassGraph(allocator: std.mem.Allocator, screen: bool, volumetric: bool, auto_exposure: bool) !prism.PassGraph {
-        var graph = prism.PassGraph.init(allocator);
-        errdefer graph.deinit();
-        _ = try graph.declareResource(.{ .name = "pbr_scene_color", .external_initial_state = true });
-        _ = try graph.declareResource(.{ .name = "pbr_exposure" });
-        if (screen) _ = try graph.addPass(.{ .name = "Screen Transport", .kind = .screen_transport, .accesses = &PRISM_SCREEN_ACCESS });
-        if (volumetric) _ = try graph.addPass(.{ .name = "Volumetric", .kind = .volumetric, .accesses = &PRISM_VOLUMETRIC_ACCESS });
-        if (auto_exposure) _ = try graph.addPass(.{ .name = "Auto Exposure", .kind = .auto_exposure, .accesses = &PRISM_EXPOSURE_ACCESS });
-        return graph;
+    /// Builds the subset of the PBR frame whose complete GPU bodies are dispatched by Prism handlers. The passes, their
+    /// resources (`hdr_color`, `exposure`) and their order come from `graph`, the RenderGraph that the extension lifecycle
+    /// owns (A07.2), so the dispatch loop runs them in the order that graph compiled. `arena` owns the access lists.
+    fn buildPrismRecordedPassGraph(
+        allocator: std.mem.Allocator,
+        arena: std.mem.Allocator,
+        graph: *const prism.render_graph.RenderGraph,
+        screen: bool,
+        volumetric: bool,
+        auto_exposure: bool,
+    ) !prism.PassGraph {
+        var kinds: [3]prism.PassKind = undefined;
+        var count: usize = 0;
+        if (screen) {
+            kinds[count] = .screen_transport;
+            count += 1;
+        }
+        if (volumetric) {
+            kinds[count] = .volumetric;
+            count += 1;
+        }
+        if (auto_exposure) {
+            kinds[count] = .auto_exposure;
+            count += 1;
+        }
+        return prism.pass_kinds.buildPassGraph(allocator, arena, graph, kinds[0..count]);
     }
 
     /// Ends the backend side of a Prism graph after all scheduled pass commands were recorded.
@@ -1592,6 +1599,9 @@ pub const PbrRenderer = struct {
         const g = try self.ensureGpu(device);
         const rec = input.recorder;
         const prism_frame = try self.beginPrismFrame(input);
+        // Owns the access lists of `prism_graph`, so it is declared before the graph and outlives it.
+        var prism_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer prism_arena.deinit();
         var prism_graph: ?prism.PassGraph = null;
         defer if (prism_graph) |*graph| graph.deinit();
         var graph_execution: ?prism.GraphExecution = null;
@@ -1870,7 +1880,10 @@ pub const PbrRenderer = struct {
         try self.ensureDrawBuffer(g, &self.mask_params, g.l_mask_params, @sizeOf(layout.ShadowMaskParams), (budget.mask + 16) * mask_slot, "shadow mask uniforms");
 
         if (prism_frame) |active| {
-            prism_graph = try buildPrismRecordedPassGraph(self.allocator, self.screen_on, volumetric_active, pp.auto_exposure.enabled);
+            // The RenderGraph of the extension lifecycle owns the built-in passes and their order (A07.2). A service
+            // without an attached graph cannot record a frame, so the error is explicit instead of a silent fallback.
+            const frame_graph = self.prism_service.?.extensions.passes orelse return error.PassGraphNotAttached;
+            prism_graph = try buildPrismRecordedPassGraph(self.allocator, prism_arena.allocator(), frame_graph, self.screen_on, volumetric_active, pp.auto_exposure.enabled);
             graph_execution = try self.prism_service.?.beginGraphForViewAtEpoch(active.view_id, &prism_graph.?, active.epoch);
         }
 

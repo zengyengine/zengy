@@ -801,3 +801,223 @@ test "a plugin pass that reads a built-in output is validated against the built-
     try testing.expectEqual(before, graph.passCount());
     for (pass_kinds.table) |entry| try testing.expect(!graph.isOrphanedPass(entry.name));
 }
+
+/// Access table of the PBR recorder before A07.2, kept here as the reference for its order and accesses. Resource 0 was
+/// `pbr_scene_color` and resource 1 was `pbr_exposure`; the render resource table names them `hdr_color` and `exposure`.
+const legacy_screen_access = [_]prism.pass_graph.PassResourceAccess{.{ .resource = 0, .usage = .read_write }};
+const legacy_volumetric_access = [_]prism.pass_graph.PassResourceAccess{.{ .resource = 0, .usage = .read_write }};
+const legacy_exposure_access = [_]prism.pass_graph.PassResourceAccess{
+    .{ .resource = 0, .usage = .read },
+    .{ .resource = 1, .usage = .write, .load_op = .clear },
+};
+
+/// Builds the PBR recorder's graph as it was before A07.2, with the same feature flags.
+fn legacyPbrGraph(allocator: std.mem.Allocator, screen: bool, volumetric: bool, auto_exposure: bool) !prism.PassGraph {
+    var graph = prism.PassGraph.init(allocator);
+    errdefer graph.deinit();
+    _ = try graph.declareResource(.{ .name = "pbr_scene_color", .external_initial_state = true });
+    _ = try graph.declareResource(.{ .name = "pbr_exposure" });
+    if (screen) _ = try graph.addPass(.{ .name = "Screen Transport", .kind = .screen_transport, .accesses = &legacy_screen_access });
+    if (volumetric) _ = try graph.addPass(.{ .name = "Volumetric", .kind = .volumetric, .accesses = &legacy_volumetric_access });
+    if (auto_exposure) _ = try graph.addPass(.{ .name = "Auto Exposure", .kind = .auto_exposure, .accesses = &legacy_exposure_access });
+    return graph;
+}
+
+/// Maps a resource name of the legacy PBR graph to its name in the render resource table (the A07.2 rename).
+fn renderResourceName(legacy: []const u8) []const u8 {
+    if (std.mem.eql(u8, legacy, "pbr_scene_color")) return "hdr_color";
+    if (std.mem.eql(u8, legacy, "pbr_exposure")) return "exposure";
+    return legacy;
+}
+
+/// Appends the kinds of the three PBR recorder passes, in the compiled order of the PBR graph that `graph` builds with
+/// every flag on.
+fn compiledPbrKinds(allocator: std.mem.Allocator, graph: *const RenderGraph, out: *std.ArrayList(PassKind)) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const kinds = [_]PassKind{ .screen_transport, .volumetric, .auto_exposure };
+    var built = try pass_kinds.buildPassGraph(allocator, arena.allocator(), graph, &kinds);
+    defer built.deinit();
+    var compiled_order = try built.compile(allocator);
+    defer compiled_order.deinit();
+    for (compiled_order.order) |index| try out.append(allocator, built.passes.items[index].kind);
+}
+
+/// Checks that every built-in pass of the table is compiled, in table order. Extension nodes may sit between them.
+fn expectBuiltinSubsequence(graph: *const RenderGraph) !void {
+    var previous: usize = 0;
+    for (pass_kinds.table, 0..) |entry, i| {
+        const at = try compiledPosition(graph, entry.name);
+        if (i > 0) try testing.expect(at > previous);
+        previous = at;
+    }
+}
+
+test "the PBR frame graph runs its passes in the recorder's dispatch order, with the accesses of the table it replaced" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var render = RenderGraph.init(testing.allocator, &extracts);
+    defer render.deinit();
+    try pass_kinds.registerBuiltins(&render);
+
+    for (0..8) |mask| {
+        const screen = (mask & 1) != 0;
+        const volumetric = (mask & 2) != 0;
+        const auto_exposure = (mask & 4) != 0;
+
+        // The dispatch order of renderer.zig: screen transport, volumetric, then auto exposure after the temporal passes.
+        var want: [3]PassKind = undefined;
+        var want_len: usize = 0;
+        if (screen) {
+            want[want_len] = .screen_transport;
+            want_len += 1;
+        }
+        if (volumetric) {
+            want[want_len] = .volumetric;
+            want_len += 1;
+        }
+        if (auto_exposure) {
+            want[want_len] = .auto_exposure;
+            want_len += 1;
+        }
+        if (mask == 7) try testing.expectEqualSlices(PassKind, &.{ .screen_transport, .volumetric, .auto_exposure }, want[0..want_len]);
+
+        // The request is given in reverse. The builder adds passes in the compiled order of `render`, not in request order,
+        // and PassGraph.compile keeps that insertion order, so the recorder's dispatch order is the RenderGraph order.
+        var request: [3]PassKind = undefined;
+        for (want[0..want_len], 0..) |kind, i| request[want_len - 1 - i] = kind;
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var built = try pass_kinds.buildPassGraph(testing.allocator, arena.allocator(), &render, request[0..want_len]);
+        defer built.deinit();
+        try testing.expectEqual(want_len, built.passes.items.len);
+        for (built.passes.items, 0..) |pass_desc, i| try testing.expectEqual(want[i], pass_desc.kind);
+        var built_schedule = try built.compile(testing.allocator);
+        defer built_schedule.deinit();
+
+        var legacy = try legacyPbrGraph(testing.allocator, screen, volumetric, auto_exposure);
+        defer legacy.deinit();
+        var legacy_schedule = try legacy.compile(testing.allocator);
+        defer legacy_schedule.deinit();
+
+        try testing.expectEqual(want_len, built_schedule.order.len);
+        for (built_schedule.order, 0..) |index, i| try testing.expectEqual(i, index);
+        try testing.expectEqual(legacy_schedule.order.len, built_schedule.order.len);
+        for (legacy_schedule.order, built_schedule.order, 0..) |legacy_index, built_index, step| {
+            const expected = legacy.passes.items[legacy_index];
+            const actual = built.passes.items[built_index];
+            try testing.expectEqual(want[step], actual.kind);
+            try testing.expectEqual(expected.kind, actual.kind);
+            try testing.expectEqualStrings(expected.name, actual.name);
+            try testing.expectEqual(expected.accesses.len, actual.accesses.len);
+            for (expected.accesses, actual.accesses) |want_access, got_access| {
+                try testing.expectEqual(want_access.usage, got_access.usage);
+                try testing.expectEqualStrings(
+                    renderResourceName(legacy.resources.items[want_access.resource].name),
+                    built.resources.items[got_access.resource].name,
+                );
+            }
+        }
+        for (legacy.resources.items) |legacy_desc| {
+            for (built.resources.items) |desc| {
+                if (!std.mem.eql(u8, renderResourceName(legacy_desc.name), desc.name)) continue;
+                try testing.expectEqual(legacy_desc.external_initial_state, desc.external_initial_state);
+            }
+        }
+    }
+}
+
+test "the PBR frame graph is refused when its RenderGraph lacks the built-in pass of a recorded kind" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var render = RenderGraph.init(testing.allocator, &extracts);
+    defer render.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    try testing.expectError(error.MissingBuiltinPass, pass_kinds.buildPassGraph(testing.allocator, arena.allocator(), &render, &.{.screen_transport}));
+    try pass_kinds.registerBuiltins(&render);
+    try testing.expectError(error.MissingBuiltinPass, pass_kinds.buildPassGraph(testing.allocator, arena.allocator(), &render, &.{.custom}));
+}
+
+test "an extension pass that reads a PBR output is validated against the built-in graph: the render names pass, the former PBR names are unknown" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    try pass_kinds.registerBuiltins(&graph);
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+
+    try ext.registerPass(pass("weather.exposure_probe", 7, &.{"exposure"}, &.{}));
+    try testing.expect(try compiledPosition(&graph, "weather.exposure_probe") > try compiledPosition(&graph, "Auto Exposure"));
+    try ext.registerPass(pass("weather.scene_probe", 7, &.{"hdr_color"}, &.{}));
+    // Every writer of hdr_color precedes the reader, and the last one in the chain is Depth of Field.
+    try testing.expect(try compiledPosition(&graph, "weather.scene_probe") > try compiledPosition(&graph, "Depth of Field"));
+
+    const before = graph.passCount();
+    try testing.expectError(error.UnknownResource, ext.registerPass(pass("weather.old_exposure", 7, &.{"pbr_exposure"}, &.{})));
+    try testing.expectError(error.UnknownResource, ext.registerPass(pass("weather.old_scene", 7, &.{"pbr_scene_color"}, &.{})));
+    try testing.expectError(error.DuplicateWriterWithoutOrder, ext.registerPass(pass("weather.second_exposure", 7, &.{}, &.{"exposure"})));
+    try testing.expectEqual(before, graph.passCount());
+    try expectBuiltinSubsequence(&graph);
+}
+
+test "an extension that reads PBR outputs cannot be unloaded while a pass reads its own output, and unloads after that reader" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    try pass_kinds.registerBuiltins(&graph);
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+
+    try graph.declareResource(.{ .name = "weather.tint", .owner_id = 7 });
+    try ext.registerPass(pass("weather.tint_pass", 7, &.{ "hdr_color", "exposure" }, &.{"weather.tint"}));
+    try graph.declareResource(.{ .name = "post.tint", .owner_id = 8 });
+    try ext.registerPass(pass("weather.tint_reader", 8, &.{"weather.tint"}, &.{"post.tint"}));
+
+    try testing.expectError(error.OwnerInUse, ext.unloadOwner(7));
+    try testing.expectEqual(pass_kinds.table.len + 2, graph.passCount());
+    try expectBuiltinSubsequence(&graph);
+
+    _ = try ext.unloadOwner(8);
+    const producer = try ext.unloadOwner(7);
+    try testing.expectEqual(@as(usize, 1), producer.passes.passes);
+    try testing.expectEqual(@as(usize, 1), producer.passes.resources);
+    try expectBuiltinOrder(&graph);
+}
+
+test "plugin teardown never removes or orphans the PBR built-ins, and the PBR frame keeps its compiled order" {
+    var extracts = ExtractRegistry.init(testing.allocator);
+    defer extracts.deinit();
+    var graph = RenderGraph.init(testing.allocator, &extracts);
+    defer graph.deinit();
+    try pass_kinds.registerBuiltins(&graph);
+    var ext = ExtensionRegistry.init(testing.allocator);
+    defer ext.deinit();
+    ext.attachPasses(&graph);
+
+    var before: std.ArrayList(PassKind) = .empty;
+    defer before.deinit(testing.allocator);
+    try compiledPbrKinds(testing.allocator, &graph, &before);
+    try testing.expectEqualSlices(PassKind, &.{ .screen_transport, .volumetric, .auto_exposure }, before.items);
+
+    try graph.declareResource(.{ .name = "weather.grade", .owner_id = 7 });
+    try ext.registerPass(pass("weather.grade_pass", 7, &.{ "hdr_color", "exposure" }, &.{"weather.grade"}));
+    const report = try ext.teardownOwner(7);
+    try testing.expectEqual(@as(usize, 1), report.passes.passes);
+    try testing.expectEqual(@as(usize, 0), report.passes.orphaned_passes);
+    try testing.expectError(error.InvalidOwner, ext.teardownOwner(0));
+    try testing.expectError(error.InvalidOwner, ext.unloadOwner(0));
+    try expectBuiltinOrder(&graph);
+    for (pass_kinds.table) |entry| try testing.expect(!graph.isOrphanedPass(entry.name));
+
+    var after: std.ArrayList(PassKind) = .empty;
+    defer after.deinit(testing.allocator);
+    try compiledPbrKinds(testing.allocator, &graph, &after);
+    try testing.expectEqualSlices(PassKind, before.items, after.items);
+}

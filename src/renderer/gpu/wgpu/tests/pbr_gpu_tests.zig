@@ -34,6 +34,13 @@ fn recordPrismExtension(context: ?*anyopaque, frame_context: *prism.RenderExtens
     try frame_context.frame.recorder.endRenderPass();
 }
 
+/// Registers the built-in passes on `graph` and attaches it to `service`, as `prism.module` does for an App. The PBR frame
+/// takes its recorded passes and their order from that graph (A07.2), so a service without one cannot record a frame.
+fn attachBuiltinGraph(service: *prism.PrismService, graph: *prism.render_graph.RenderGraph) !void {
+    try prism.pass_kinds.registerBuiltins(graph);
+    service.extensions.attachPasses(graph);
+}
+
 const Fixture = struct {
     allocator: std.mem.Allocator,
     device: *wgpu_gpu.Device,
@@ -222,6 +229,11 @@ test "PBR executes plugin Prism extensions in its real recorder and resizes the 
 
     var prism_service = prism.PrismService.init(std.testing.allocator);
     defer prism_service.deinit();
+    var prism_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer prism_extracts.deinit();
+    var prism_graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &prism_extracts);
+    defer prism_graph.deinit();
+    try attachBuiltinGraph(&prism_service, &prism_graph);
     var stats = ExtensionFrameStats{};
     try prism_service.extensions.registerHook(.{
         .id = "tests.pbr_extension",
@@ -308,6 +320,11 @@ test "inactive PBR camera views release their Prism view and GPU targets" {
     defer f.deinit();
     var service = prism.PrismService.init(std.testing.allocator);
     defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
     f.renderer.setPrismService(&service);
     defer f.renderer.clearPrismService(&service);
 
@@ -396,6 +413,11 @@ test "TAA resolves GPU motion vectors with a per-view history" {
     defer f.deinit();
     var service = prism.PrismService.init(std.testing.allocator);
     defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
     service.views.default_settings.anti_aliasing = .taa;
     var prism_backend = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
     defer prism_backend.deinit();
@@ -449,6 +471,11 @@ test "failed frame submit invalidates TAA and screen-transport history" {
     defer f.deinit();
     var service = prism.PrismService.init(std.testing.allocator);
     defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
     service.views.default_settings.anti_aliasing = .taa;
     var backend_recorder = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
     defer backend_recorder.deinit();
@@ -481,6 +508,11 @@ test "TAA pre-exposure history compensates moderate gain changes and resets larg
     defer f.deinit();
     var service = prism.PrismService.init(std.testing.allocator);
     defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
     service.views.default_settings.anti_aliasing = .taa;
     var backend_recorder = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
     defer backend_recorder.deinit();
@@ -523,6 +555,11 @@ test "temporal and cinematic targets are released after an idle grace period" {
     defer f.deinit();
     var service = prism.PrismService.init(std.testing.allocator);
     defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
     service.views.default_settings.anti_aliasing = .taa;
     var prism_backend = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
     defer prism_backend.deinit();
@@ -754,6 +791,11 @@ test "Prism dispatch records screen transport, volumetric, and exposure GPU pass
     defer f.deinit();
     var service = prism.PrismService.init(std.testing.allocator);
     defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
     var recorder = prism.RecordingBackend.init(std.testing.allocator, .{});
     defer recorder.deinit();
     service.setBackend(recorder.vtable());
