@@ -81,4 +81,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }
     const run_bench_step = b.step("run-bench", "Run the engine microbenchmark suite");
     run_bench_step.dependOn(&run_bench.step);
+
+    const ui_bindings_test_mod = b.createModule(.{
+        .root_source_file = b.path("benchmarks/ui_bindings.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    ui_bindings_test_mod.addImport("ui_core", ui_core_mod);
+    const ui_bindings_test = b.addTest(.{ .root_module = ui_bindings_test_mod });
+    const ui_bindings_test_step = b.step("test-bench-ui-bindings", "Test the reactive UI binding benchmark workload");
+    ui_bindings_test_step.dependOn(&b.addRunArtifact(ui_bindings_test).step);
 }
