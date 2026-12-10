@@ -373,6 +373,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, ui_tests_step, "src/ui/tests/ui_composition_facade_tests.zig", target, optimize, false, &.{
         .{ .name = "zengy", .mod = zengy_mod },
     }, null);
+    // Headless consumer examples (A08.4 and A09.1). Each is a test root, so its assertions run with its suite.
+    addModuleTest(b, animation_tests_step, "examples/animation-graph/main.zig", target, optimize, false, &.{
+        .{ .name = "animation", .mod = animation_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
+    addModuleTest(b, ui_tests_step, "examples/ui-composition/main.zig", target, optimize, false, &.{
+        .{ .name = "zengy", .mod = zengy_mod },
+    }, null);
 
     if (integrations) |ext| {
         addModuleTest(b, ui_tests_step, ext.markup_dep.path("tests/ui_frontends_tests.zig"), target, optimize, false, &.{
