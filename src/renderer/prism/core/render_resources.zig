@@ -38,6 +38,9 @@ pub const ResourceRecord = struct {
     owner_id: u64,
     kind: ResourceKind,
     imported: bool,
+    /// True once the owner was torn down while a remaining pass still uses the resource. The resource is removed by the
+    /// first teardown or unload after no pass refers to it.
+    orphaned: bool = false,
 };
 
 /// Errors returned by `RenderResourceRegistry.declare`.
@@ -91,6 +94,18 @@ pub const RenderResourceRegistry = struct {
             return true;
         }
         return false;
+    }
+
+    /// Removes the resource at `index` in declaration order and frees its name. Never fails. The caller must already have
+    /// checked that no remaining pass refers to it, and `index` must be below the number of records.
+    pub fn removeAt(self: *RenderResourceRegistry, index: usize) void {
+        const gone = self.records.orderedRemove(index);
+        self.allocator.free(gone.name);
+    }
+
+    /// Marks the resource at `index` as orphaned. Never fails. Its owner is gone, so it stays only while a pass refers to it.
+    pub fn markOrphaned(self: *RenderResourceRegistry, index: usize) void {
+        self.records.items[index].orphaned = true;
     }
 
     /// Removes every resource owned by `owner_id` and returns how many were removed. Never fails.

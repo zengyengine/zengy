@@ -321,8 +321,12 @@ pub const GraphExecution = struct {
 
 fn noopPassHandler(_: ?*anyopaque, _: RenderViewId, _: PassDesc) anyerror!void {}
 
+/// Diagnostics subsystem of the render extension teardown messages.
+const extension_diagnostics = "render.extension";
+
 /// Registers a render hook under the stable ID of the plugin currently building in `app`.
-/// The owner cleanup is attached to the app lifecycle, so the hook is revoked on rollback or stop.
+/// The owner cleanup is attached to the app lifecycle, so the hook is revoked on rollback or stop, together with the
+/// passes and extractors the plugin registered in the attached graph.
 pub fn registerPluginHook(app: *engine.App, hook: RenderExtensionHook) !void {
     const owner_id = try app.requirePluginRegistrationOwner();
     const service = app.resources.get(PrismService) orelse return error.PrismNotRegistered;
@@ -330,12 +334,34 @@ pub fn registerPluginHook(app: *engine.App, hook: RenderExtensionHook) !void {
     owned.owner_id = owner_id;
     try service.extensions.registerHook(owned);
     errdefer _ = service.extensions.unregisterByOwner(owner_id);
-    try app.registerPluginCleanup(@ptrCast(service), cleanupPluginHooks);
+    // The App is the context, so the cleanup can find the service and log through the app diagnostics.
+    try app.registerPluginCleanup(app, cleanupPluginHooks);
 }
 
+/// Plugin cleanup: runs `ExtensionRegistry.teardownOwner` for `owner_id`. It never refuses. Nodes that other passes still
+/// read stay as orphans, and the cleanup logs them as a warning. `context` is the App that owns the `PrismService`.
 fn cleanupPluginHooks(context: *anyopaque, owner_id: u64) void {
-    const service: *PrismService = @ptrCast(@alignCast(context));
-    _ = service.extensions.unregisterByOwner(owner_id);
+    const app: *engine.App = @ptrCast(@alignCast(context));
+    const service = app.resources.get(PrismService) orelse return;
+    const report = service.extensions.teardownOwner(owner_id) catch |err| {
+        var buffer: [160]u8 = undefined;
+        const message: []const u8 = std.fmt.bufPrint(
+            &buffer,
+            "render extension teardown failed: {s}; the owner's nodes are orphaned",
+            .{@errorName(err)},
+        ) catch "render extension teardown failed";
+        app.diagnostics.log(.err, extension_diagnostics, message) catch {};
+        return;
+    };
+    const kept = report.passes.orphaned_passes + report.passes.orphaned_extractors;
+    if (kept == 0) return;
+    var buffer: [160]u8 = undefined;
+    const message: []const u8 = std.fmt.bufPrint(
+        &buffer,
+        "kept {d} orphaned pass or extractor(s) that other owners still read (OwnerInUse)",
+        .{kept},
+    ) catch "kept orphaned passes that other owners still read (OwnerInUse)";
+    app.diagnostics.log(.warn, extension_diagnostics, message) catch {};
 }
 
 /// Static resource-access tables for `buildDefaultForwardPlusGraph`.
