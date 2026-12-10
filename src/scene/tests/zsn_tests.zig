@@ -1037,7 +1037,7 @@ test "ZSN v2 writer emits and parses component-removal structural patches" {
 
     try testing.expectError(error.UnsupportedPatch, zsn_writer.writeAlloc(testing.allocator, &catalog, &base, .{
         .version = .v2,
-        .patches = &.{.{ .remove_relation = .{ .relation = owned_by_ref, .source = "enemy", .target = "weapon" } }},
+        .patches = &.{.{ .reset = .{ .node = "enemy", .component = health_ref, .path = "current" } }},
     }));
 }
 
@@ -1397,6 +1397,20 @@ const middle_document =
     \\scene Middle { include "project://scenes/leaf.zsn#Leaf" as inner; }
 ;
 
+const relation_leaf_document =
+    \\zsn 2;
+    \\scene RelationLeaf {
+    \\    entity leaf {
+    \\        entity weapon { relation test.OwnedBy -> @entity(leaf); }
+    \\    }
+    \\}
+;
+const relation_middle_document =
+    \\zsn 2;
+    \\scene RelationMiddle { include "project://scenes/relation_leaf.zsn#RelationLeaf" as inner; }
+;
+const empty_document = "zsn 2; scene Empty {}";
+
 const body_document =
     \\zsn 2;
     \\scene Body {
@@ -1414,6 +1428,9 @@ const document_entries = [_]TestDocuments.Entry{
     .{ .reference = "project://scenes/cycle_b.zsn#B", .text = cycle_b_document },
     .{ .reference = "project://scenes/leaf.zsn#Leaf", .text = leaf_document },
     .{ .reference = "project://scenes/middle.zsn#Middle", .text = middle_document },
+    .{ .reference = "project://scenes/relation_leaf.zsn#RelationLeaf", .text = relation_leaf_document },
+    .{ .reference = "project://scenes/relation_middle.zsn#RelationMiddle", .text = relation_middle_document },
+    .{ .reference = "project://scenes/empty.zsn#Empty", .text = empty_document },
     .{ .reference = "project://scenes/body.zsn#Body", .text = body_document },
 };
 
@@ -1807,6 +1824,58 @@ test "nested includes keep each alias scope and patches address them with a path
     try expectSameFingerprint(&flat, &composed);
 }
 
+test "ZSN v2 removes a relation between nodes reached through nested include aliases" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    const source =
+        \\zsn 2;
+        \\scene Outer {
+        \\    include "project://scenes/relation_middle.zsn#RelationMiddle" as outer;
+        \\    unrelation outer/inner/weapon test.OwnedBy -> @entity(outer/inner/leaf);
+        \\}
+    ;
+    var parsed = try parseComposed(source, &documents);
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 0), parsed.relations.len);
+    const provenance = parsed.source_document.?;
+    try testing.expectEqual(@as(usize, 1), provenance.relation_removals.len);
+    try testing.expectEqualStrings("outer/inner/weapon", provenance.relation_removals[0].source);
+    try testing.expectEqualStrings("outer/inner/leaf", provenance.relation_removals[0].target);
+    try testing.expectEqualStrings("test", provenance.relation_removals[0].relation.namespace);
+    try testing.expectEqualStrings("OwnedBy", provenance.relation_removals[0].relation.name);
+    const preserved = try zsn_writer.writeParsed(testing.allocator, &parsed);
+    defer testing.allocator.free(preserved);
+    try testing.expectEqualStrings(source, preserved);
+
+    const canonical = try zsn_writer.writeAlloc(testing.allocator, &catalog, &parsed, .{});
+    defer testing.allocator.free(canonical);
+    var flattened = try parseSource(canonical);
+    defer flattened.deinit();
+    try expectSameFingerprint(&parsed, &flattened);
+}
+
+test "ZSN relation removal rejects missing endpoints, absent edges, and version one syntax" {
+    const missing_target =
+        \\zsn 2;
+        \\scene Pair { entity alpha { relation test.OwnedBy -> @entity(beta); } entity beta {} unrelation alpha test.OwnedBy -> @entity(absent); }
+    ;
+    _ = try parseFailure(missing_target, error.UnknownNodeReference);
+
+    const missing_edge =
+        \\zsn 2;
+        \\scene Pair { entity alpha {} entity beta {} unrelation alpha test.OwnedBy -> @entity(beta); }
+    ;
+    _ = try parseFailure(missing_edge, error.RelationNotFound);
+
+    const missing_source =
+        \\zsn 2;
+        \\scene Pair { entity beta {} unrelation absent test.OwnedBy -> @entity(beta); }
+    ;
+    _ = try parseFailure(missing_source, error.UnknownNodeReference);
+
+    const version_one = "zsn 1; scene Pair { entity alpha {} unrelation alpha test.OwnedBy -> @entity(beta); }";
+    _ = try parseFailure(version_one, error.UnsupportedFeature);
+}
+
 test "a patch that replaces the last use of an asset URI drops its dependency" {
     var documents: TestDocuments = .{ .entries = &document_entries };
     var composed = try parseComposed(
@@ -2061,6 +2130,77 @@ test "version 2 writer preserves explicit includes and nested set patches" {
     );
     defer expected.deinit();
     try expectSameFingerprint(&expected, &generated);
+}
+
+test "version 2 writer emits relation-removal patches and preserves the fingerprint" {
+    var base = try parseSource(pair_source);
+    defer base.deinit();
+    const patches = [_]composition.Patch{.{ .remove_relation = .{
+        .relation = owned_by_ref,
+        .source = "alpha",
+        .target = "beta",
+    } }};
+    const text = try zsn_writer.writeAlloc(testing.allocator, &catalog, &base, .{
+        .version = .v2,
+        .patches = &patches,
+    });
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "unrelation alpha test.OwnedBy@1 -> @entity(beta);") != null);
+
+    var parsed = try parseSource(text);
+    defer parsed.deinit();
+    const no_relation_source =
+        \\zsn 1;
+        \\scene Pair {
+        \\    entity alpha { test.Weapon { damage: 1 } }
+        \\    entity beta { test.Weapon { damage: 2 } }
+        \\}
+    ;
+    var expected = try parseSource(no_relation_source);
+    defer expected.deinit();
+    try expectSameFingerprint(&expected, &parsed);
+
+    const unsupported = [_]composition.Patch{.{ .reset = .{
+        .node = "alpha",
+        .component = weapon_ref,
+        .path = "damage",
+    } }};
+    try testing.expectError(error.UnsupportedPatch, zsn_writer.writeAlloc(testing.allocator, &catalog, &base, .{
+        .version = .v2,
+        .patches = &unsupported,
+    }));
+}
+
+test "version 2 writer emits nested include paths for relation-removal endpoints" {
+    const base_source =
+        \\zsn 1;
+        \\scene Nested {
+        \\    entity "outer.inner.weapon" { relation test.OwnedBy -> @entity("outer.inner.leaf"); }
+        \\    entity "outer.inner.leaf" {}
+        \\}
+    ;
+    var base = try parseSource(base_source);
+    defer base.deinit();
+    const includes = [_]zsn_writer.IncludeUse{.{ .uri = "project://scenes/empty.zsn#Empty", .alias = "outer" }};
+    const patches = [_]composition.Patch{.{ .remove_relation = .{
+        .relation = owned_by_ref,
+        .source = "outer.inner.weapon",
+        .target = "outer.inner.leaf",
+    } }};
+    const text = try zsn_writer.writeAlloc(testing.allocator, &catalog, &base, .{
+        .version = .v2,
+        .includes = &includes,
+        .patches = &patches,
+    });
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "unrelation outer/inner/weapon test.OwnedBy@1 -> @entity(outer/inner/leaf);") != null);
+
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    var parsed = try parseComposed(text, &documents);
+    defer parsed.deinit();
+    var expected = try parseSource("zsn 1; scene Nested { entity \"outer.inner.weapon\" {} entity \"outer.inner.leaf\" {} }");
+    defer expected.deinit();
+    try expectSameFingerprint(&expected, &parsed);
 }
 
 test "version 2 writer rejects patches to included nodes without flattened include data" {

@@ -1,5 +1,5 @@
 //! Canonical writer for ZSN, the textual scene notation (A06.4). It writes version 1 by default and
-//! accepts explicit version 2 include, field-set, and component-removal operations.
+//! accepts explicit version 2 include, field-set, component-removal and relation-removal operations.
 //!
 //! The output is canonical, so one definition and one ordered patch list always give the same bytes:
 //! - Entities are written depth first. Roots and the children of each entity follow the byte order of
@@ -17,7 +17,8 @@
 //!   A relation is written inside its source entity, and its target may be declared later.
 //!
 //! A `Definition` does not retain include or patch provenance. Version 2 operations therefore come from explicit
-//! writer options: the base definition is written first, then includes, then field-set and component-removal patches.
+//! writer options: the base definition is written first, then includes, then field-set, component-removal and
+//! relation-removal patches in order.
 //!
 //! Not every definition has a ZSN version 1 form. The writer rejects template use, template references
 //! and asset dependencies that no component value names, because the grammar has no way to write them.
@@ -83,7 +84,7 @@ pub const Options = struct {
     version: Version = .v1,
     /// Includes to emit. Each one is placed at scene scope or inside `parent`.
     includes: []const IncludeUse = &.{},
-    /// Ordered field-set and component-removal patches to emit after includes. Other patch kinds are not yet written.
+    /// Ordered field-set, component-removal and relation-removal patches to emit after includes. Other patch kinds are unsupported.
     patches: []const patch_mod.Patch = &.{},
 };
 
@@ -212,6 +213,19 @@ fn clonePatches(allocator: std.mem.Allocator, def: *const Definition, source: []
                     .name = try allocator.dupe(u8, selector.component.name),
                     .version = selector.component.version,
                 },
+            } };
+        },
+        .remove_relation => |remove| {
+            if (!definitionHasNode(def, remove.source) or !definitionHasNode(def, remove.target)) return error.UnknownNodeReference;
+            if (!isKindWritable(remove.relation, &relation_reserved)) return error.InvalidValue;
+            dst.* = .{ .remove_relation = .{
+                .relation = .{
+                    .namespace = try allocator.dupe(u8, remove.relation.namespace),
+                    .name = try allocator.dupe(u8, remove.relation.name),
+                    .version = remove.relation.version,
+                },
+                .source = try allocator.dupe(u8, remove.source),
+                .target = try allocator.dupe(u8, remove.target),
             } };
         },
         else => return error.UnsupportedPatch,
@@ -485,6 +499,16 @@ const Plan = struct {
                 try writeKind(out, selector.component);
                 try out.bytes(";\n");
             },
+            .remove_relation => |remove| {
+                try out.indent(depth);
+                try out.bytes("unrelation ");
+                try writePatchNodePath(out, remove.source, self.includes);
+                try out.byte(' ');
+                try writeKind(out, remove.relation);
+                try out.bytes(" -> @entity(");
+                try writePatchNodePath(out, remove.target, self.includes);
+                try out.bytes(");\n");
+            },
             else => return error.UnsupportedPatch,
         };
     }
@@ -682,6 +706,29 @@ fn writeKind(out: *Out, type_ref: TypeRef) WriteError!void {
 fn writeNodeId(out: *Out, id: []const u8) WriteError!void {
     if (isName(id)) return out.bytes(id);
     try writeQuoted(out, id);
+}
+
+/// Emits flattened include ids as slash-separated include paths when an explicit include alias owns the prefix.
+fn writePatchNodePath(out: *Out, id: []const u8, includes: []const IncludeUse) WriteError!void {
+    var matching: ?[]const u8 = null;
+    for (includes) |include| {
+        if (id.len <= include.alias.len or id[include.alias.len] != '.' or
+            !std.mem.startsWith(u8, id, include.alias)) continue;
+        if (matching == null or include.alias.len > matching.?.len) matching = include.alias;
+    }
+    const alias = matching orelse return writeNodeId(out, id);
+    try writeNodeId(out, alias);
+    var rest = id[alias.len + 1 ..];
+    while (true) {
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse {
+            try out.byte('/');
+            try writeNodeId(out, rest);
+            return;
+        };
+        try out.byte('/');
+        try writeNodeId(out, rest[0..dot]);
+        rest = rest[dot + 1 ..];
+    }
 }
 
 /// Writes a string literal with the escapes that `zsn_lexer.decodeString` reads back.

@@ -129,13 +129,21 @@ pub const SourcePatch = struct {
     sets: []const SourcePatchSet = &.{},
 };
 
-/// Source-level ZSN metadata retained for tools that need to preserve v2 includes and patches.
+/// One ZSN v2 relation removal, preserving the authored nested-include paths.
+pub const SourceRelationRemoval = struct {
+    source: []const u8,
+    relation: TypeRef,
+    target: []const u8,
+};
+
+/// Source-level ZSN metadata retained for tools that need to preserve v2 includes, patches and relation removals.
 /// `Definition.nodes` and `Definition.relations` remain the flattened runtime view.
 pub const SourceDocument = struct {
     version: u32,
     text: []const u8,
     includes: []const SourceInclude = &.{},
     patches: []const SourcePatch = &.{},
+    relation_removals: []const SourceRelationRemoval = &.{},
 };
 
 /// Untyped asset or template URI. Only the URI syntax is checked here (`AssetRef.validate`); the

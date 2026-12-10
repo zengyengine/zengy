@@ -7,7 +7,7 @@
 //! document    = "zsn" INTEGER ";" "scene" NAME [params] "{" scene_item* "}"
 //! params      = "(" [param ("," param)* [","]] ")"          version 2
 //! param       = NAME ":" NAME ["=" value]                     the type name is one of the scalar names below
-//! scene_item  = entity | include | patch                     include and patch: version 2
+//! scene_item  = entity | include | patch | unrelation         include, patch and unrelation: version 2
 //! entity      = "entity" NODE_ID "{" member* "}"
 //! member      = entity | include | component | relation     include: version 2, its roots become children
 //! component   = TYPE "{" [field ("," field)* [","]] "}"
@@ -17,6 +17,7 @@
 //! arg         = NAME ":" value
 //! patch       = "patch" NODE_PATH TYPE "{" [patch_field ("," patch_field)* [","]] "}"   version 2
 //! patch_field = FIELD_PATH ":" value
+//! unrelation  = "unrelation" NODE_PATH TYPE "->" "@entity" "(" NODE_PATH ")" ";" version 2
 //! FIELD_PATH  = NAME ("." NAME | "[" INTEGER "]")*        "." reaches a nested object field, "[n]" element n
 //! NODE_PATH   = NODE_ID ("/" NODE_ID)*
 //! TYPE        = NAME ("." NAME)+ ["@" INTEGER]            namespace.name with an optional version
@@ -64,7 +65,11 @@
 //!   field or element fails with `PropertyNotFound` at the start of the path. Patches apply in document
 //!   order, so a patch sees only the nodes declared or included above it. The patched component is
 //!   normalized and checked against the schema again, so a bad value fails with `InvalidComponentValue`.
-//! - Reserved in version 1 and rejected with `error.UnsupportedFeature`: `include`, `patch` and scene
+//! - `unrelation source Relation.Kind -> @entity(target);` removes one previously declared edge. Both
+//!   endpoints may use slash-separated include aliases, which resolve to flattened dotted node ids.
+//!   A missing endpoint fails with `UnknownNodeReference`; an absent edge fails with `RelationNotFound`.
+//!   The operation is retained in `SourceDocument.relation_removals`.
+//! - Reserved in version 1 and rejected with `error.UnsupportedFeature`: `include`, `patch`, `unrelation` and scene
 //!   parameters. `$name` is a syntax error in version 1.
 //! - Node ids and relation targets may be quoted when they contain characters outside NAME.
 //! - The same `@asset` URI used several times in one scene is recorded as one dependency. A URI is a
@@ -295,6 +300,7 @@ const Scene = struct {
     /// they are not merged into the caller's source provenance.
     source_includes: std.ArrayList(definition.SourceInclude) = .empty,
     source_patches: std.ArrayList(definition.SourcePatch) = .empty,
+    source_relation_removals: std.ArrayList(definition.SourceRelationRemoval) = .empty,
     version: u32 = version_1,
     /// Every `@asset` URI of the scene, once each, in order of first appearance.
     uris: std.ArrayList([]const u8) = .empty,
@@ -556,11 +562,24 @@ fn copySourceDocument(allocator: std.mem.Allocator, source: []const u8, scene: *
             .sets = sets,
         };
     }
+    const relation_removals = try allocator.alloc(definition.SourceRelationRemoval, scene.source_relation_removals.items.len);
+    for (scene.source_relation_removals.items, relation_removals) |removal, *copy| {
+        copy.* = .{
+            .source = try allocator.dupe(u8, removal.source),
+            .relation = .{
+                .namespace = try allocator.dupe(u8, removal.relation.namespace),
+                .name = try allocator.dupe(u8, removal.relation.name),
+                .version = removal.relation.version,
+            },
+            .target = try allocator.dupe(u8, removal.target),
+        };
+    }
     return .{
         .version = scene.version,
         .text = try allocator.dupe(u8, source),
         .includes = includes,
         .patches = patches,
+        .relation_removals = relation_removals,
     };
 }
 
@@ -668,7 +687,7 @@ const Parser = struct {
         try self.bindParameters();
 
         while (self.token.tag != .right_brace) {
-            if (self.token.tag != .identifier) return self.unexpected("expected 'entity', 'include' or 'patch' inside the scene");
+            if (self.token.tag != .identifier) return self.unexpected("expected 'entity', 'include', 'patch' or 'unrelation' inside the scene");
             if (isWord(self.token, "entity")) {
                 try self.advance();
                 try self.parseEntity(null, 1);
@@ -678,8 +697,11 @@ const Parser = struct {
             } else if (isWord(self.token, "patch")) {
                 try self.requireVersion2();
                 try self.parsePatch();
+            } else if (isWord(self.token, "unrelation")) {
+                try self.requireVersion2();
+                try self.parseRelationRemoval();
             } else {
-                return self.fail(error.UnknownKeyword, self.token.offset, "expected 'entity', 'include' or 'patch' inside the scene", self.token.text);
+                return self.fail(error.UnknownKeyword, self.token.offset, "expected 'entity', 'include', 'patch' or 'unrelation' inside the scene", self.token.text);
             }
         }
         try self.advance();
@@ -1309,6 +1331,96 @@ const Parser = struct {
             .component = type_ref,
             .sets = try source_sets.toOwnedSlice(self.scratch()),
         });
+    }
+
+    /// Reads `unrelation source kind -> @entity(target);` and removes exactly one existing edge.
+    fn parseRelationRemoval(self: *Parser) ParseError!void {
+        try self.advance();
+        const source_start = self.token;
+        var source_path: std.ArrayList(u8) = .empty;
+        var source_end = try self.appendNodePath(&source_path);
+        while (self.token.tag == .slash) {
+            try self.advance();
+            source_end = try self.appendNodePathSegment(&source_path, true);
+        }
+        const source_index = self.scene.index.get(source_path.items) orelse {
+            return self.fail(error.UnknownNodeReference, source_start.offset, "relation removal source names no node of this scene", self.source[source_start.offset..source_end]);
+        };
+
+        const first = self.token;
+        if (first.tag != .identifier) return self.unexpected("expected a relation type after the source node");
+        try self.advance();
+        const kind = try self.parseTypeRef(first);
+        if (self.session.catalog.relation(kind) == null) {
+            return self.fail(error.UnknownRelationType, first.offset, "relation type is not registered in the catalog", kind.name);
+        }
+        _ = try self.expect(.arrow, "expected '->' after the relation kind");
+        _ = try self.expect(.at, "expected '@entity(target)' after the relation kind");
+        if (!isWord(self.token, "entity")) return self.unexpected("expected 'entity' after '@'");
+        try self.advance();
+        _ = try self.expect(.left_paren, "expected '(' after '@entity'");
+        const target_start = self.token;
+        var target_path: std.ArrayList(u8) = .empty;
+        var target_end = try self.appendNodePath(&target_path);
+        while (self.token.tag == .slash) {
+            try self.advance();
+            target_end = try self.appendNodePathSegment(&target_path, true);
+        }
+        _ = try self.expect(.right_paren, "expected ')' after the relation target");
+        _ = try self.expect(.semicolon, "expected ';' after the relation removal");
+
+        const target_index = self.scene.index.get(target_path.items) orelse {
+            return self.fail(error.UnknownNodeReference, target_start.offset, "relation removal target names no node of this scene", self.source[target_start.offset..target_end]);
+        };
+        for (self.pending.items, 0..) |pending, index| {
+            if (pending.source != source_index or !pending.kind.eql(kind) or !std.mem.eql(u8, pending.target, target_path.items)) continue;
+            _ = self.pending.orderedRemove(index);
+            try self.recordRelationRemoval(source_start.offset, source_end, kind, target_start.offset, target_end);
+            return;
+        }
+        for (self.scene.relations.items, 0..) |relation, index| {
+            if (relation.source != source_index or relation.target != target_index or !relation.kind.eql(kind)) continue;
+            _ = self.scene.relations.orderedRemove(index);
+            try self.recordRelationRemoval(source_start.offset, source_end, kind, target_start.offset, target_end);
+            return;
+        }
+        return self.fail(error.RelationNotFound, first.offset, "no relation with this kind and ordered endpoints exists", kind.name);
+    }
+
+    fn recordRelationRemoval(
+        self: *Parser,
+        source_start: usize,
+        source_end: usize,
+        kind: TypeRef,
+        target_start: usize,
+        target_end: usize,
+    ) ParseError!void {
+        try self.scene.source_relation_removals.append(self.scratch(), .{
+            .source = try self.scratch().dupe(u8, self.source[source_start..source_end]),
+            .relation = .{
+                .namespace = try self.scratch().dupe(u8, kind.namespace),
+                .name = try self.scratch().dupe(u8, kind.name),
+                .version = kind.version,
+            },
+            .target = try self.scratch().dupe(u8, self.source[target_start..target_end]),
+        });
+    }
+
+    fn appendNodePath(self: *Parser, path: *std.ArrayList(u8)) ParseError!usize {
+        return self.appendNodePathSegment(path, false);
+    }
+
+    fn appendNodePathSegment(self: *Parser, path: *std.ArrayList(u8), joined: bool) ParseError!usize {
+        const token = self.token;
+        const text: []const u8 = switch (token.tag) {
+            .identifier => token.text,
+            .string => try self.decode(token),
+            else => return self.unexpected("expected a node id in the relation endpoint"),
+        };
+        if (joined) try path.append(self.scratch(), '.');
+        try path.appendSlice(self.scratch(), text);
+        try self.advance();
+        return token.offset + token.text.len;
     }
 
     /// Reads a patch field path: a NAME, then any number of `.NAME` and `[INTEGER]` steps. The result is the
