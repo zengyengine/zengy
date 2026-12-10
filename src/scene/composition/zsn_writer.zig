@@ -16,6 +16,15 @@
 //! - Each asset dependency is written as `@asset("uri")` at every component string equal to its URI.
 //!   A relation is written inside its source entity, and its target may be declared later.
 //!
+//! The definition is flat: includes and nested field patches are already applied, and the IR keeps no patch
+//! records. A nested patched field is therefore written as an ordinary nested value of its component, and an
+//! included entity as an ordinary entity under its parent. The writer never prints `include` or `patch`, which
+//! keeps every output in version 1.
+//!
+//! Deferred: emitting nested patch records. Writing them would need the IR to keep patch and include records,
+//! a redesign of the composition IR that is outside the A06 batch that added nested field paths. Until then a
+//! round trip is checked by fingerprint, and the nested values it prints are ordinary values.
+//!
 //! Not every definition has a ZSN version 1 form. The writer rejects template use, template references
 //! and asset dependencies that no component value names, because the grammar has no way to write them.
 //! It also rejects names and values that the parser would read differently.

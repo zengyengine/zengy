@@ -9,13 +9,15 @@
 //! param       = NAME ":" NAME ["=" value]                     the type name is one of the scalar names below
 //! scene_item  = entity | include | patch                     include and patch: version 2
 //! entity      = "entity" NODE_ID "{" member* "}"
-//! member      = entity | component | relation
+//! member      = entity | include | component | relation     include: version 2, its roots become children
 //! component   = TYPE "{" [field ("," field)* [","]] "}"
 //! field       = NAME ":" value
 //! relation    = "relation" ["required"] TYPE "->" "@entity" "(" NODE_ID ")" ";"
 //! include     = "include" STRING "as" NAME ["(" [arg ("," arg)* [","]] ")"] ";"   version 2
 //! arg         = NAME ":" value
-//! patch       = "patch" NODE_PATH TYPE "{" [field ("," field)* [","]] "}"          version 2
+//! patch       = "patch" NODE_PATH TYPE "{" [patch_field ("," patch_field)* [","]] "}"   version 2
+//! patch_field = FIELD_PATH ":" value
+//! FIELD_PATH  = NAME ("." NAME | "[" INTEGER "]")*        "." reaches a nested object field, "[n]" element n
 //! NODE_PATH   = NODE_ID ("/" NODE_ID)*
 //! TYPE        = NAME ("." NAME)+ ["@" INTEGER]            namespace.name with an optional version
 //! NODE_ID     = NAME | STRING                             NAME is [A-Za-z_][A-Za-z0-9_]*
@@ -42,14 +44,26 @@
 //!   A value that does not fit its parameter type fails with `TypeMismatch` at that value.
 //! - Include: `include "path#Scene" as alias(...)` resolves `path` through `Options.resolver`, which
 //!   returns the text of one document with one scene. The parser never reads files. The included
-//!   nodes join this scene with ids `alias.local`, and the included roots stay roots. Its relations and
-//!   asset dependencies come with it, and its own patches apply before the merge. A relation target may
-//!   name an included node as `"alias.local"`. Included documents may include others; a cycle fails
-//!   with `IncludeCycle`, and the diagnostic trace lists the include chain.
-//! - Patch: `patch alias/local kind { field: value }` changes only the named fields of an existing node
-//!   and its component. The path `alias/local` names the node `alias.local`. Patches apply in document
-//!   order, so a patch sees only the nodes declared or included above it. Each new value is normalized
-//!   and checked against the schema.
+//!   nodes join this scene with ids `alias.local`. Its relations and asset dependencies come with it,
+//!   and its own patches apply before the merge. A relation target may name an included node as
+//!   `"alias.local"`. Included documents may include others; a cycle fails with `IncludeCycle`, and
+//!   the diagnostic trace lists the include chain.
+//! - Include placement: at the top level of the scene the included roots stay roots. Inside an entity
+//!   (`entity guard { include ... }`) they become children of that entity, through the same `parent`
+//!   link that a nested `entity` uses, so the hierarchy is the one the flattened text would have. The
+//!   nodes keep their `alias.local` ids. Their nesting counts toward `max_nesting` from the depth of
+//!   the enclosing entity, and an include that would nest deeper fails with `NestingTooDeep` at the
+//!   include statement.
+//! - Patch: `patch alias/local kind { path: value }` changes only the field that `path` names, inside
+//!   an existing node and its component. The path `alias/local` names the node `alias.local`. A field
+//!   path is a field name, then `.name` for a nested object field and `[n]` for an array element, as
+//!   in `stats.damage: 5` and `items[2].count: 3`. Brackets are the only array syntax: `items.2` fails
+//!   with `InvalidPatchPath`, and the path is parsed by `core/reflection/path.zig`, so its limits apply
+//!   (512 bytes and 32 segments, else `LimitExceeded`). Optional values are transparent: `maybe.x`
+//!   reaches the value inside `some(...)`, and a null optional has no such field. A path that names no
+//!   field or element fails with `PropertyNotFound` at the start of the path. Patches apply in document
+//!   order, so a patch sees only the nodes declared or included above it. The patched component is
+//!   normalized and checked against the schema again, so a bad value fails with `InvalidComponentValue`.
 //! - Reserved in version 1 and rejected with `error.UnsupportedFeature`: `include`, `patch` and scene
 //!   parameters. `$name` is a syntax error in version 1.
 //! - Node ids and relation targets may be quoted when they contain characters outside NAME.
@@ -75,6 +89,7 @@ const validate = @import("validate.zig");
 const lex = @import("zsn_lexer.zig");
 
 const ReflectValue = engine.ReflectValue;
+const path_mod = engine.reflection.path;
 const Builder = builder_mod.Builder;
 const NodeRef = builder_mod.NodeRef;
 const Definition = definition.Definition;
@@ -281,6 +296,25 @@ const Scene = struct {
     uri_seen: std.StringHashMapUnmanaged(void) = .empty,
     /// Aliases of the includes of this scene.
     aliases: std.StringHashMapUnmanaged(void) = .empty,
+    /// Deepest nesting level that the parser checked in this scene, counting merged includes at their
+    /// place in this scene. An include placed inside an entity adds that entity's depth to it.
+    depth: u32 = 0,
+};
+
+/// The entity that an include statement stands in, and its nesting depth. The included roots become its
+/// children and sit one level deeper than it.
+const Host = struct {
+    node: u32,
+    depth: u32,
+};
+
+/// One field path of a patch, as canonical text for `reflection/path.zig`, with the offset of its first token.
+const PatchKey = struct {
+    /// Canonical form that `reflection/path.zig` parses. Lives in the scratch arena, so diagnostics must not keep it.
+    text: []const u8,
+    /// The path as the source spells it. Borrowed from the source, so diagnostics may keep it.
+    written: []const u8,
+    offset: usize,
 };
 
 /// A relation whose target may not be declared yet. Resolved after the whole scene is read.
@@ -583,7 +617,7 @@ const Parser = struct {
                 try self.parseEntity(null, 1);
             } else if (isWord(self.token, "include")) {
                 try self.requireVersion2();
-                try self.parseInclude();
+                try self.parseInclude(null);
             } else if (isWord(self.token, "patch")) {
                 try self.requireVersion2();
                 try self.parsePatch();
@@ -602,6 +636,7 @@ const Parser = struct {
         if (depth > self.session.limits.max_nesting) {
             return self.fail(error.NestingTooDeep, self.token.offset, "entities are nested too deeply", "");
         }
+        self.scene.depth = @max(self.scene.depth, depth);
         const id_token = self.token;
         const id: []const u8 = switch (id_token.tag) {
             .identifier => id_token.text,
@@ -630,8 +665,13 @@ const Parser = struct {
 
     fn parseMembers(self: *Parser, node: u32, depth: u32) ParseError!void {
         while (self.token.tag != .right_brace) {
-            if (self.token.tag != .identifier) return self.unexpected("expected a component, relation or entity");
-            try self.rejectSceneStatement();
+            if (self.token.tag != .identifier) return self.unexpected("expected a component, relation, include or entity");
+            if (isWord(self.token, "include")) {
+                try self.requireVersion2();
+                try self.parseInclude(.{ .node = node, .depth = depth });
+                continue;
+            }
+            try self.rejectPatchInEntity();
             if (isWord(self.token, "entity")) {
                 try self.advance();
                 try self.parseEntity(node, depth + 1);
@@ -648,6 +688,7 @@ const Parser = struct {
         if (depth > self.session.limits.max_nesting) {
             return self.fail(error.NestingTooDeep, self.token.offset, "components are nested too deeply", "");
         }
+        self.scene.depth = @max(self.scene.depth, depth);
         const first = self.token;
         try self.advance();
         if (self.token.tag != .dot and self.token.tag != .at and self.token.tag != .left_brace) {
@@ -766,6 +807,7 @@ const Parser = struct {
         if (depth > self.session.limits.max_nesting) {
             return self.fail(error.NestingTooDeep, self.token.offset, "values are nested too deeply", "");
         }
+        self.scene.depth = @max(self.scene.depth, depth);
         const token = self.token;
         switch (token.tag) {
             .integer => {
@@ -890,14 +932,14 @@ const Parser = struct {
         }
     }
 
-    /// Rejects `include` and `patch` where they are not allowed: version 1 has neither, and version 2 has
-    /// them only at the top level of a scene.
-    fn rejectSceneStatement(self: *const Parser) ParseError!void {
-        if (!isWord(self.token, "include") and !isWord(self.token, "patch")) return;
+    /// Rejects `patch` inside an entity. Version 1 has no patch, and version 2 allows it only at the top level
+    /// of a scene. `include` inside an entity is read by `parseMembers` before this check.
+    fn rejectPatchInEntity(self: *const Parser) ParseError!void {
+        if (!isWord(self.token, "patch")) return;
         if (self.version < version_2) {
-            return self.fail(error.UnsupportedFeature, self.token.offset, "'include' and 'patch' need grammar version 2 (zsn 2;)", self.token.text);
+            return self.fail(error.UnsupportedFeature, self.token.offset, "'patch' needs grammar version 2 (zsn 2;)", self.token.text);
         }
-        return self.fail(error.UnknownKeyword, self.token.offset, "'include' and 'patch' are only allowed at the top level of a scene", self.token.text);
+        return self.fail(error.UnknownKeyword, self.token.offset, "'patch' is only allowed at the top level of a scene", self.token.text);
     }
 
     fn requireVersion2(self: *const Parser) ParseError!void {
@@ -1003,7 +1045,8 @@ const Parser = struct {
     }
 
     /// Reads `include "path#Scene" as alias(args);`, expands the named scene and merges it into this scene.
-    fn parseInclude(self: *Parser) ParseError!void {
+    /// `host` is the entity the statement stands in, or null at the top level of the scene.
+    fn parseInclude(self: *Parser, host: ?Host) ParseError!void {
         const statement = self.token.offset;
         try self.advance();
         if (self.token.tag != .string) return self.unexpected("expected a quoted reference such as \"path#Scene\"");
@@ -1084,17 +1127,26 @@ const Parser = struct {
             .arguments = arguments.items,
         });
         _ = session.stack.pop();
-        try self.merge(included, alias_token.text, statement);
+        try self.merge(included, alias_token.text, statement, host);
     }
 
-    /// Adds the nodes, relations and dependencies of an expanded scene under the alias `alias`. Included
-    /// roots stay roots. Every merged node reports at the include statement `offset`.
-    fn merge(self: *Parser, included: *const Scene, alias: []const u8, offset: usize) ParseError!void {
+    /// Adds the nodes, relations and dependencies of an expanded scene under the alias `alias`. At the top level
+    /// the included roots stay roots; inside `host` they become children of that entity. Every merged node reports
+    /// at the include statement `offset`.
+    fn merge(self: *Parser, included: *const Scene, alias: []const u8, offset: usize, host: ?Host) ParseError!void {
         const scene = self.scene;
         const scratch_allocator = self.scratch();
         if (scene.nodes.items.len + included.nodes.items.len > self.session.limits.max_nodes) {
             return self.fail(error.LimitExceeded, offset, "scene has more entities than the max_nodes limit", alias);
         }
+        // The included document was checked from depth 1 at its roots. Inside `host` every level sits deeper by
+        // the host's depth, so the deepest level must still fit the limit.
+        const shift: u32 = if (host) |entity| entity.depth else 0;
+        const deepest = shift +| included.depth;
+        if (deepest > self.session.limits.max_nesting) {
+            return self.fail(error.NestingTooDeep, offset, "included entities would nest deeper than the max_nesting limit", alias);
+        }
+        scene.depth = @max(scene.depth, deepest);
         const base: u32 = @intCast(scene.nodes.items.len);
         for (included.nodes.items, 0..) |node, local| {
             const id = try std.fmt.allocPrint(scratch_allocator, "{s}.{s}", .{ alias, node.id });
@@ -1106,7 +1158,7 @@ const Parser = struct {
             }
             var components: std.ArrayList(DraftComponent) = .empty;
             try components.appendSlice(scratch_allocator, node.components.items);
-            const parent: ?u32 = if (node.parent) |p| base + p else null;
+            const parent: ?u32 = if (node.parent) |p| base + p else if (host) |entity| entity.node else null;
             const index: u32 = base + @as(u32, @intCast(local));
             try scene.nodes.append(scratch_allocator, .{ .id = id, .parent = parent, .offset = offset, .components = components });
             try scene.index.put(scratch_allocator, id, index);
@@ -1149,14 +1201,12 @@ const Parser = struct {
         _ = try self.expect(.left_brace, "expected '{' after the patch type");
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         while (self.token.tag != .right_brace) {
-            const name = self.token;
-            if (name.tag != .identifier) return self.unexpected("expected a field name");
-            if (seen.contains(name.text)) return self.fail(error.DuplicateField, name.offset, "field is set more than once", name.text);
-            try seen.put(self.scratch(), name.text, {});
-            try self.advance();
-            _ = try self.expect(.colon, "expected ':' after the field name");
+            const key = try self.parsePatchKey();
+            if (seen.contains(key.text)) return self.fail(error.DuplicateField, key.offset, "field is set more than once", key.written);
+            try seen.put(self.scratch(), key.text, {});
+            _ = try self.expect(.colon, "expected ':' after the field path");
             const value = try self.parseValue(1);
-            try self.patchField(node_index, component_index, name, value);
+            try self.patchField(node_index, component_index, key, value);
             if (self.token.tag == .comma) {
                 try self.advance();
             } else if (self.token.tag != .right_brace) {
@@ -1164,6 +1214,57 @@ const Parser = struct {
             }
         }
         try self.advance();
+    }
+
+    /// Reads a patch field path: a NAME, then any number of `.NAME` and `[INTEGER]` steps. The result is the
+    /// canonical text that `reflection/path.zig` parses to the same segments. Brackets are the only array syntax,
+    /// so `items.2` is rejected, and the path limits of `reflection/path.zig` are checked here, at the path.
+    fn parsePatchKey(self: *Parser) ParseError!PatchKey {
+        const first = self.token;
+        if (first.tag != .identifier) return self.unexpected("expected a field name");
+        const scratch_allocator = self.scratch();
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(scratch_allocator, first.text);
+        // Source offset just past the last token of the path, so the written form can be borrowed from the source.
+        var end: usize = first.offset + first.text.len;
+        try self.advance();
+        while (true) {
+            switch (self.token.tag) {
+                .dot => {
+                    try self.advance();
+                    if (self.token.tag == .integer) {
+                        return self.fail(error.InvalidPatchPath, self.token.offset, "array elements are addressed with brackets, as in items[2]", self.token.text);
+                    }
+                    if (self.token.tag != .identifier) return self.unexpected("expected a field name after '.'");
+                    try text.append(scratch_allocator, '.');
+                    try text.appendSlice(scratch_allocator, self.token.text);
+                    end = self.token.offset + self.token.text.len;
+                    try self.advance();
+                },
+                .left_bracket => {
+                    try self.advance();
+                    const index = self.token;
+                    if (index.tag != .integer) return self.unexpected("expected an array index");
+                    if (index.text[0] == '-') return self.fail(error.InvalidPatchPath, index.offset, "array index must not be negative", index.text);
+                    _ = std.fmt.parseInt(usize, index.text, 10) catch {
+                        return self.fail(error.InvalidPatchPath, index.offset, "array index is out of range", index.text);
+                    };
+                    try self.advance();
+                    const close = try self.expect(.right_bracket, "expected ']' after the array index");
+                    end = close.offset + close.text.len;
+                    try text.append(scratch_allocator, '[');
+                    try text.appendSlice(scratch_allocator, index.text);
+                    try text.append(scratch_allocator, ']');
+                },
+                else => break,
+            }
+        }
+        const written = self.source[first.offset..end];
+        _ = path_mod.parse(text.items) catch |err| switch (err) {
+            error.PathTooLong, error.PathTooDeep => return self.fail(error.LimitExceeded, first.offset, "field path is longer or deeper than the reflection path limits (512 bytes, 32 segments)", written),
+            else => return self.fail(error.InvalidPatchPath, first.offset, "field path is not well formed", written),
+        };
+        return .{ .text = text.items, .written = written, .offset = first.offset };
     }
 
     /// Appends one segment of a patch path and returns the source offset just past it. Segments after the
@@ -1181,34 +1282,33 @@ const Parser = struct {
         return token.offset + token.text.len;
     }
 
-    /// Sets one existing field of a draft component and normalizes the component again. The field must
-    /// exist after normalization, which fills every schema field, so an unknown name is `PropertyNotFound`.
-    fn patchField(self: *Parser, node_index: u32, component_index: usize, name: Token, value: ReflectValue) ParseError!void {
+    /// Sets the field that `key` names inside a draft component, then normalizes the component again. The
+    /// path resolves through `reflection/path.zig` (`ReflectValue.setPath`), which replaces only the addressed
+    /// value and leaves its siblings. The edit runs on a copy, so a failure leaves the draft unchanged. Normalizing
+    /// fills every schema field, so a value of the wrong type or range fails with `InvalidComponentValue`.
+    fn patchField(self: *Parser, node_index: u32, component_index: usize, key: PatchKey, value: ReflectValue) ParseError!void {
         const component = &self.scene.nodes.items[node_index].components.items[component_index];
-        const fields = switch (component.value) {
-            .object => |list| list,
-            else => return self.fail(error.InvalidComponentValue, name.offset, "component value is not an object", name.text),
-        };
-        var position: ?usize = null;
-        for (fields, 0..) |field, i| {
-            if (std.mem.eql(u8, field.name, name.text)) {
-                position = i;
-                break;
-            }
-        }
-        const at = position orelse {
-            return self.fail(error.PropertyNotFound, name.offset, "component has no field of this name", name.text);
-        };
         const bound = self.session.catalog.component(component.type_ref) orelse {
-            return self.fail(error.UnknownComponentType, name.offset, "component type is not registered in the catalog", component.type_ref.name);
+            return self.fail(error.UnknownComponentType, key.offset, "component type is not registered in the catalog", component.type_ref.name);
         };
-        const replaced = try self.scratch().dupe(ReflectValue.ObjectField, fields);
-        replaced[at].value = value;
-        const candidate: ReflectValue = .{ .object = replaced };
+        var candidate = component.value.clone(self.scratch()) catch |err| return self.scratchFailure(err, key.offset, key.written);
+        candidate.setPath(self.scratch(), key.text, &value) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.PropertyNotFound, error.InvalidArrayIndex => {
+                return self.fail(error.PropertyNotFound, key.offset, "field path names no field or element of this component", key.written);
+            },
+            else => return self.fail(error.InvalidPatchPath, key.offset, "field path could not be applied to this component", key.written),
+        };
         component.value = bound.normalize(self.scratch(), &candidate) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return self.fail(error.InvalidComponentValue, name.offset, "patched value does not match its schema (wrong type or out of range)", name.text),
+            else => return self.fail(error.InvalidComponentValue, key.offset, "patched value does not match its schema (wrong type or out of range)", key.written),
         };
+    }
+
+    /// Maps an allocation failure of a scratch copy to `OutOfMemory`, and any other failure to `InvalidComponentValue`.
+    fn scratchFailure(self: *const Parser, err: anyerror, offset: usize, subject: []const u8) ParseError {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return self.fail(error.InvalidComponentValue, offset, "component value could not be copied for a patch", subject);
     }
 
     fn decode(self: *Parser, token: Token) ParseError![]u8 {

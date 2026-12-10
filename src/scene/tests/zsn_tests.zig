@@ -1624,7 +1624,9 @@ test "include failures name the reference, the resolver outcome and the include 
     const enemy_include = "zsn 2; scene S { include \"project://scenes/enemy.zsn#Enemy\" as base; }";
 
     _ = try parseFailure(enemy_include, error.NoIncludeResolver);
-    _ = try parseFailure("zsn 2; scene S { entity a { include \"project://scenes/enemy.zsn#Enemy\" as base; } }", error.UnknownKeyword);
+    _ = try parseFailure("zsn 2; scene S { entity a { include \"project://scenes/enemy.zsn#Enemy\" as base; } }", error.NoIncludeResolver);
+    _ = try parseFailure("zsn 1; scene S { entity a { include \"project://scenes/enemy.zsn#Enemy\" as base; } }", error.UnsupportedFeature);
+    _ = try parseFailure("zsn 2; scene S { entity a { patch a test.Weapon { damage: 1 } } }", error.UnknownKeyword);
     _ = try parseFailure("zsn 2; scene S { include \"project://scenes/enemy.zsn\" as base; }", error.InvalidIncludeReference);
     _ = try parseFailure("zsn 2; scene S { include \"project://scenes/enemy.zsn#\" as base; }", error.InvalidIncludeReference);
 
@@ -1795,5 +1797,258 @@ test "every truncation of a composed document parses or fails without panicking 
             var owned = parsed;
             owned.deinit();
         } else |_| {}
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Nested field paths in patches, and includes inside entities (grammar version 2)
+// ---------------------------------------------------------------------------------------------
+
+/// Lower-case hex of a fingerprint, so a test can compare it with a pinned string.
+fn fingerprintHex(digest: composition.Fingerprint) [64]u8 {
+    const digits = "0123456789abcdef";
+    var out: [64]u8 = undefined;
+    for (digest, 0..) |byte, i| {
+        out[2 * i] = digits[byte >> 4];
+        out[2 * i + 1] = digits[byte & 0xf];
+    }
+    return out;
+}
+
+// Regression pins: the canonical text and fingerprint of the existing version 2 examples, captured from the code
+// before nested field paths and entity includes were added. Those documents must keep parsing to them.
+test "existing version 2 examples keep their canonical text and fingerprint" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    var elite = try parseComposed(elite_patched_source, &documents);
+    defer elite.deinit();
+    const elite_text = try writeText(&elite);
+    defer testing.allocator.free(elite_text);
+    try testing.expectEqualStrings(
+        \\zsn 1;
+        \\scene Elite {
+        \\    entity "base.enemy" {
+        \\        test.Health@1 { current: 500.0, maximum: 500.0 }
+        \\        entity "base.weapon" {
+        \\            test.Weapon@1 { damage: 40 }
+        \\            relation required test.OwnedBy@1 -> @entity("base.enemy");
+        \\        }
+        \\    }
+        \\}
+        \\
+    , elite_text);
+    const elite_hex = fingerprintHex(try elite.fingerprint(testing.allocator));
+    try testing.expectEqualStrings("76068d7f8356240927656cff07bc4addb23cc884afa50c3757a903aef6c16e2c", &elite_hex);
+
+    var enemy = try parseSource(enemy_document);
+    defer enemy.deinit();
+    const enemy_text = try writeText(&enemy);
+    defer testing.allocator.free(enemy_text);
+    try testing.expectEqualStrings(
+        \\zsn 1;
+        \\scene Enemy {
+        \\    entity enemy {
+        \\        test.Health@1 { current: 100.0, maximum: 100.0 }
+        \\        entity weapon {
+        \\            test.Weapon@1 { damage: 15 }
+        \\            relation required test.OwnedBy@1 -> @entity(enemy);
+        \\        }
+        \\    }
+        \\}
+        \\
+    , enemy_text);
+    const enemy_hex = fingerprintHex(try enemy.fingerprint(testing.allocator));
+    try testing.expectEqualStrings("ce20dccfadda415b203482bf64c38818439f013321be2b68aaf3ee5655f0ed7a", &enemy_hex);
+}
+
+/// A local scene whose nested patch addresses one array element and the value inside an optional object.
+const nested_patch_source =
+    \\zsn 2;
+    \\scene Shapes {
+    \\    entity body {
+    \\        test.Numbers { triple: [1, 2, 3], maybe: some({ x: 0.5 }) }
+    \\    }
+    \\    patch body test.Numbers { triple[1]: 7, maybe.x: 2.5 }
+    \\}
+;
+
+/// The same scene with the patched values written literally.
+const nested_flat_source =
+    \\zsn 1;
+    \\scene Shapes {
+    \\    entity body {
+    \\        test.Numbers { triple: [1, 7, 3], maybe: some({ x: 2.5 }) }
+    \\    }
+    \\}
+;
+
+/// The Guarded scene includes the enemy inside `guard`, so its roots become children of `guard`.
+const include_in_entity_source =
+    \\zsn 2;
+    \\scene Guarded {
+    \\    entity guard {
+    \\        include "project://scenes/enemy.zsn#Enemy" as base(health: 300);
+    \\        test.Weapon { damage: 1 }
+    \\    }
+    \\    patch base/weapon test.Weapon { damage: 40 }
+    \\}
+;
+
+/// The Guarded scene written with its hierarchy spelled out.
+const include_in_entity_flat_source =
+    \\zsn 1;
+    \\scene Guarded {
+    \\    entity guard {
+    \\        test.Weapon { damage: 1 }
+    \\        entity "base.enemy" {
+    \\            test.Health { current: 300, maximum: 300 }
+    \\            entity "base.weapon" {
+    \\                test.Weapon { damage: 40 }
+    \\                relation required test.OwnedBy -> @entity("base.enemy");
+    \\            }
+    \\        }
+    \\    }
+    \\}
+;
+
+test "a nested field path patches one array element and the value inside an optional object" {
+    var patched = try parseSource(nested_patch_source);
+    defer patched.deinit();
+    var flat = try parseSource(nested_flat_source);
+    defer flat.deinit();
+    try expectSameFingerprint(&flat, &patched);
+    try expectRoundTrip(&patched);
+}
+
+test "a nested patch writes as its flattened value in version 1 and reads back equal" {
+    var patched = try parseSource(nested_patch_source);
+    defer patched.deinit();
+    const text = try writeText(&patched);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.startsWith(u8, text, "zsn 1;\n"));
+    try testing.expect(std.mem.indexOf(u8, text, "triple: [1, 7, 3]") != null);
+    var reparsed = try parseSource(text);
+    defer reparsed.deinit();
+    try expectSameFingerprint(&patched, &reparsed);
+}
+
+test "nested field path errors name the path and its location" {
+    const head =
+        \\zsn 2;
+        \\scene Shapes {
+        \\    entity body { test.Numbers { triple: [1, 2, 3] } }
+        \\
+    ;
+
+    const beyond = head ++ "    patch body test.Numbers { triple[9]: 1 }\n}\n";
+    var diagnostic = try parseFailure(beyond, error.PropertyNotFound);
+    try expectSpan(diagnostic, beyond, "triple[9]");
+    try testing.expectEqualStrings("triple[9]", diagnostic.subject);
+
+    const through_scalar = head ++ "    patch body test.Numbers { zeta.deep: 1 }\n}\n";
+    diagnostic = try parseFailure(through_scalar, error.PropertyNotFound);
+    try expectSpan(diagnostic, through_scalar, "zeta.deep");
+
+    const null_optional = head ++ "    patch body test.Numbers { maybe.x: 1 }\n}\n";
+    diagnostic = try parseFailure(null_optional, error.PropertyNotFound);
+    try expectSpan(diagnostic, null_optional, "maybe.x");
+
+    const dotted_index = head ++ "    patch body test.Numbers { triple.1: 7 }\n}\n";
+    diagnostic = try parseFailure(dotted_index, error.InvalidPatchPath);
+    try expectSpan(diagnostic, dotted_index, "1: 7");
+
+    const negative_index = head ++ "    patch body test.Numbers { triple[-1]: 7 }\n}\n";
+    diagnostic = try parseFailure(negative_index, error.InvalidPatchPath);
+    try expectSpan(diagnostic, negative_index, "-1");
+
+    const wrong_type = head ++ "    patch body test.Numbers { triple[1]: \"x\" }\n}\n";
+    diagnostic = try parseFailure(wrong_type, error.InvalidComponentValue);
+    try expectSpan(diagnostic, wrong_type, "triple[1]");
+
+    const repeated = head ++ "    patch body test.Numbers { triple[1]: 7, triple[1]: 8 }\n}\n";
+    diagnostic = try parseFailure(repeated, error.DuplicateField);
+    try expectSpan(diagnostic, repeated, "triple[1]: 8");
+
+    // Bracket segments count as segments: one name and 32 indexes is 33 segments, one more than the reflection limit.
+    var deep: std.ArrayList(u8) = .empty;
+    defer deep.deinit(testing.allocator);
+    try deep.appendSlice(testing.allocator, head);
+    try deep.appendSlice(testing.allocator, "    patch body test.Numbers { triple");
+    for (0..32) |_| try deep.appendSlice(testing.allocator, "[0]");
+    try deep.appendSlice(testing.allocator, ": 1 }\n}\n");
+    diagnostic = try parseFailure(deep.items, error.LimitExceeded);
+    try expectSpan(diagnostic, deep.items, "triple[0]");
+}
+
+test "an include inside an entity makes its roots children of that entity and equals the flattened hierarchy" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    var composed = try parseComposed(include_in_entity_source, &documents);
+    defer composed.deinit();
+    var flat = try parseSource(include_in_entity_flat_source);
+    defer flat.deinit();
+    try expectSameFingerprint(&flat, &composed);
+    try expectRoundTrip(&composed);
+
+    const enemy = for (composed.nodes) |node| {
+        if (std.mem.eql(u8, node.id, "base.enemy")) break node;
+    } else return error.TestNodeMissing;
+    try testing.expectEqualStrings("guard", enemy.parent.?);
+    const weapon = for (composed.nodes) |node| {
+        if (std.mem.eql(u8, node.id, "base.weapon")) break node;
+    } else return error.TestNodeMissing;
+    try testing.expectEqualStrings("base.enemy", weapon.parent.?);
+
+    // The writer nests the included enemy inside guard, two levels below the scene.
+    const text = try writeText(&composed);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\n        entity \"base.enemy\" {") != null);
+}
+
+test "an include inside an entity fails with NestingTooDeep at the include when its levels pass max_nesting" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    const source = include_in_entity_source;
+    // The enemy's deepest value sits at level 4, and `guard` is at level 1, so the include reaches level 5.
+    var diagnostic: zsn.ParseDiagnostic = .{};
+    try testing.expectError(error.NestingTooDeep, zsn.parse(testing.allocator, source, &catalog, .{
+        .resolver = documents.resolver(),
+        .limits = .{ .max_nesting = 4 },
+    }, &diagnostic));
+    try expectSpan(diagnostic, source, "include \"project://scenes/enemy");
+
+    var within = try zsn.parse(testing.allocator, source, &catalog, .{
+        .resolver = documents.resolver(),
+        .limits = .{ .max_nesting = 5 },
+    }, null);
+    defer within.deinit();
+    const text = try zsn_writer.writeAlloc(testing.allocator, &catalog, &within, .{ .limits = .{ .max_nesting = 5 } });
+    defer testing.allocator.free(text);
+    var reparsed = try zsn.parse(testing.allocator, text, &catalog, .{ .limits = .{ .max_nesting = 5 } }, null);
+    defer reparsed.deinit();
+    try expectSameFingerprint(&within, &reparsed);
+}
+
+test "an include and a patch inside an entity fail with the same errors at every grammar version" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    const include_in_v1 = "zsn 1; scene S { entity a { include \"project://scenes/enemy.zsn#Enemy\" as base; } }";
+    _ = try composedFailure(include_in_v1, &documents, error.UnsupportedFeature);
+    const patch_in_v2 = "zsn 2; scene S { entity a { test.Weapon { damage: 1 } patch a test.Weapon { damage: 2 } } }";
+    _ = try composedFailure(patch_in_v2, &documents, error.UnknownKeyword);
+}
+
+test "a failing allocator at every allocation returns OutOfMemory for nested patches and entity includes" {
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    inline for (.{ nested_patch_source, include_in_entity_source }) |source| {
+        var succeeded = false;
+        var fail_index: usize = 0;
+        while (fail_index < 4096 and !succeeded) : (fail_index += 1) {
+            var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+            if (zsn.parse(failing.allocator(), source, &catalog, .{ .resolver = documents.resolver() }, null)) |parsed| {
+                var owned = parsed;
+                owned.deinit();
+                succeeded = true;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+        try testing.expect(succeeded);
     }
 }
