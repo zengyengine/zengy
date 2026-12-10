@@ -851,8 +851,9 @@ pub const App = struct {
         self.diagnostics.log(.err, "schedule", message) catch {};
     }
 
-    /// Creates a child `SubApp` with its own world, resources, scheduler and buffers. The only data it can
-    /// share with the parent is read-only metadata attached with `attachSharedMetadata`. A `manual` child runs
+    /// Creates a child `SubApp` with its own world, resources, scheduler and buffers. The data it can share with
+    /// the parent is read-only metadata attached with `attachSharedMetadata`, and resources leased with
+    /// `leaseResourceToSubApp`. A `manual` child runs
     /// only through `tickSubApp`; a `fixed_with_parent` child is ticked once per parent fixed step, inside
     /// `tick` and `tickFixed` (see `SubAppRunMode`). The run mode is fixed here. Errors: `TooManySubApps`,
     /// `OutOfMemory`.
@@ -873,25 +874,54 @@ pub const App = struct {
     }
 
     /// Runs the child's extractor against this app's world. Staged writes are applied to the child only
-    /// if the extractor succeeds, so a failed extract leaves the previous child state in place.
+    /// if the extractor succeeds, so a failed extract leaves the previous child state in place. On success every
+    /// lease of the child refreshes its copy from the parent. Errors: `StaleSubAppId`, `LeasedResourceMissing` (a
+    /// leased resource was removed from the parent or from the child, checked before the extractor runs), and those of
+    /// `SubApp.extract`.
     pub fn extractSubApp(self: *App, id: sub_app_mod.SubAppId) !void {
         const child = self.sub_apps.find(id) orelse return error.StaleSubAppId;
+        try self.sub_apps.checkLeases(id, &self.resources);
         try child.extract(.{ .world = &self.world });
+        try self.sub_apps.refreshLeases(id, &self.resources);
     }
 
     /// Advances a `manual` child by one frame of `frame_dt` seconds. Host-driven: parent frames never tick it.
-    /// A child whose plugin unload was deferred while it ran is destroyed when this call returns.
-    /// Errors: `StaleSubAppId`, `SubAppRunModeMismatch` for a `fixed_with_parent` child, and those of `SubApp.tick`.
+    /// A child whose plugin unload was deferred while it ran is destroyed when this call returns. When the tick
+    /// completes without error, the copies of the child's `handoff` leases are published to the parent.
+    /// Errors: `StaleSubAppId`, `SubAppRunModeMismatch` for a `fixed_with_parent` child, `LeasedResourceMissing`, and those of `SubApp.tick`.
     pub fn tickSubApp(self: *App, id: sub_app_mod.SubAppId, frame_dt: f64) !void {
         const child = self.sub_apps.find(id) orelse return error.StaleSubAppId;
         defer self.sub_apps.flushDeferredRemovals(self.scheduler.in_fixed_loop);
+        try self.sub_apps.checkLeases(id, &self.resources);
         try child.tick(frame_dt);
+        try self.sub_apps.publishHandoffs(id, &self.resources);
     }
 
-    /// Destroys the child and retires `id`. Refused with `SubAppBusy` while the child is running or extracting,
+    /// Destroys the child, ends its leases and retires `id`. Refused with `SubAppBusy` while the child is running or extracting,
     /// and while it is `fixed_with_parent` and this app's fixed loop runs (a system of a fixed step calls this).
     pub fn removeSubApp(self: *App, id: sub_app_mod.SubAppId) !void {
         try self.sub_apps.remove(id, self.scheduler.in_fixed_loop);
+    }
+
+    /// Leases the parent's resource `T` to child `child` under `policy` and returns the lease id. The lease is owned by
+    /// this app, and the child gets its own copy of `T` under the name `T`, visible to its systems through its resources.
+    /// `read_only_snapshot` copies are refreshed by `extractSubApp` and their writes are never published. `handoff`
+    /// copies are refreshed the same way and published back after each successful child tick (`tickSubApp`, or the
+    /// child's fixed step). The parent must not write `T` between an extract and the next tick of a `handoff` child.
+    /// Shutdown is refused while the lease lives (`tryShutdown`); `releaseSubAppLease` or `removeSubApp` ends it.
+    /// `T` must be a plain value without `deinit`. Errors: `InvalidAppState` (the app is not initialized or running),
+    /// `StaleSubAppId`, `SubAppBusy`, `SubAppLeaseAlreadyHeld`, `LeaseResourceConflict`, `LeasedResourceMissing`,
+    /// `TooManySubAppLeases`, `OutOfMemory`.
+    pub fn leaseResourceToSubApp(self: *App, child: sub_app_mod.SubAppId, comptime T: type, policy: sub_app_mod.SubAppSyncPolicy) !sub_app_mod.SubAppLeaseId {
+        // Leases exist only in the running state: plugin rollback during initialization must never find one.
+        if (self.state != .initialized and self.state != .running) return error.InvalidAppState;
+        return self.sub_apps.leaseResource(&self.resources, child, T, policy);
+    }
+
+    /// Ends lease `lease`, removing the child's copy of the leased resource. Errors: `StaleSubAppLeaseId`, `SubAppBusy`
+    /// (the child is running or extracting).
+    pub fn releaseSubAppLease(self: *App, lease: sub_app_mod.SubAppLeaseId) !void {
+        try self.sub_apps.releaseLease(lease);
     }
 
     /// Copies `bytes` into read-only storage owned by this app, for children to attach. The blob lives until
@@ -1235,7 +1265,8 @@ pub const App = struct {
         // Runs at frame end, after the fixed loop: a child deferred by a plugin unload inside the loop goes here.
         defer self.sub_apps.flushDeferredRemovals(self.scheduler.in_fixed_loop);
         // Each fixed step ticks the `fixed_with_parent` children after that step's fixed systems and before `update`.
-        _ = try self.scheduler.stepFrameHooked(frame_dt, &ctx, self.sub_apps.fixedStepHook());
+        var fixed_loop = self.sub_apps.fixedLoop(&self.resources);
+        _ = try self.scheduler.stepFrameHooked(frame_dt, &ctx, fixed_loop.hook());
         // Advance after every stage so the window does not depend on the order of systems.
         for (self.message_advancers.items) |advance| advance(&self.resources);
         self.diagnostics.frame_count += 1;
@@ -1266,7 +1297,8 @@ pub const App = struct {
         var ctx = self.makeSystemContext(@floatCast(self.scheduler.fixed_dt));
         defer self.sub_apps.flushDeferredRemovals(self.scheduler.in_fixed_loop);
         try self.scheduler.runFramePre(&ctx);
-        try self.scheduler.stepFixedTickWith(self.scheduler.fixed_dt, &ctx, self.sub_apps.fixedStepHook());
+        var fixed_loop = self.sub_apps.fixedLoop(&self.resources);
+        try self.scheduler.stepFixedTickWith(self.scheduler.fixed_dt, &ctx, fixed_loop.hook());
         self.diagnostics.frame_count += 1;
     }
 
@@ -1331,16 +1363,18 @@ pub const App = struct {
     /// diagnostic is logged. Call `tryShutdown` to observe the refusal as an error.
     pub fn shutdown(self: *App) void {
         self.tryShutdown() catch {
-            self.diagnostics.log(.err, "sub_app", "shutdown refused: a sub app is running or inside the parent's fixed loop") catch {};
+            self.diagnostics.log(.err, "sub_app", "shutdown refused: a sub app is running, holds a resource lease, or is inside the parent's fixed loop") catch {};
         };
     }
 
     /// Like `shutdown`, but returns `error.SubAppBusy` when a child `SubApp` is running or extracting, or when a
-    /// `fixed_with_parent` child is live while this app's fixed loop runs (a fixed system called this). In that
-    /// case nothing is shut down, stopped or destroyed: stop hooks of plugins that created the child would
-    /// otherwise free state the running child still uses. Children are destroyed by a successful call.
+    /// `fixed_with_parent` child is live while this app's fixed loop runs (a fixed system called this). It returns
+    /// `error.SubAppLeaseHeld` while any child holds a resource lease: the leased copy would outlive its parent's
+    /// plugin or resource. In those cases nothing is shut down, stopped or destroyed: stop hooks of plugins that created
+    /// the child would otherwise free state the running child still uses. Children are destroyed by a successful call.
     pub fn tryShutdown(self: *App) !void {
         if (self.sub_apps.anyBusy(self.scheduler.in_fixed_loop)) return error.SubAppBusy;
+        if (self.sub_apps.hasLeases()) return error.SubAppLeaseHeld;
         self.shutdownInternal(true);
     }
 

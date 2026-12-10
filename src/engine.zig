@@ -62,6 +62,10 @@ pub const SubAppExtractor = sub_app.Extractor;
 pub const SubApp = sub_app.SubApp;
 /// Stable handle to read-only metadata a child `SubApp` may attach; stale after `App.removeSharedMetadata`.
 pub const SubAppSharedMetadataId = sub_app.SharedMetadataId;
+/// How a leased parent resource reaches its child: `read_only_snapshot` or `handoff`. See `App.leaseResourceToSubApp`.
+pub const SubAppSyncPolicy = sub_app.SubAppSyncPolicy;
+/// Stable handle to a resource lease that a parent holds for a child; stale after `App.releaseSubAppLease`.
+pub const SubAppLeaseId = sub_app.SubAppLeaseId;
 pub const commands = @import("core/commands.zig");
 pub const events = @import("core/events.zig");
 pub const observers = @import("core/observers.zig");

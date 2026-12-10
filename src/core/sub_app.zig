@@ -4,9 +4,12 @@
 //! steps (see `SubAppRunMode`). Nesting is not representable: `SubApp` exposes no way to create
 //! children, so only the parent owns the child list.
 //!
-//! The one shared resource is read-only metadata: the parent creates a blob, attaches it to a child,
-//! and the child reads it through `SubApp.sharedMetadata`. The parent keeps the bytes alive until every
-//! view is released.
+//! Two kinds of data cross the parent/child boundary, both explicit:
+//!   - read-only metadata: the parent creates a blob, attaches it to a child, and the child reads it through
+//!     `SubApp.sharedMetadata`. The parent keeps the bytes alive until every view is released;
+//!   - resource leases: the parent leases one of its resources to a child (`App.leaseResourceToSubApp`). The child
+//!     gets its own copy, refreshed by every extract, and a `handoff` lease also publishes the copy back after each
+//!     successful child tick. A live lease blocks shutdown (`App.tryShutdown`), and removing the child ends its leases.
 const std = @import("std");
 const world_mod = @import("world.zig");
 const scheduler_mod = @import("scheduler.zig");
@@ -41,6 +44,24 @@ pub const SubAppRunMode = enum {
 /// Stable handle to parent-owned, read-only metadata that children can attach. Slots are never reused,
 /// so a removed blob's id stays stale. Created by `App.createSharedMetadata`.
 pub const SharedMetadataId = packed struct(u64) {
+    index: u32,
+    generation: u32,
+};
+
+/// How a leased parent resource reaches its child. Both policies give the child its own copy, refreshed by every
+/// `App.extractSubApp`; they differ in whether the child's writes return to the parent.
+pub const SubAppSyncPolicy = enum {
+    /// The child reads a copy taken at extract time. Its writes are never published, and the next extract replaces them.
+    read_only_snapshot,
+    /// The child may write its copy during its tick. The parent receives the copy only when that tick completes without
+    /// error, so during the tick the parent still holds its own value. The parent must not write the resource between an
+    /// extract and the child's next tick: that tick's publish overwrites the parent value.
+    handoff,
+};
+
+/// Stable handle to a lease that a parent holds on one resource type for one child. Slots are never reused, so a
+/// released lease's id stays stale. Created by `App.leaseResourceToSubApp`.
+pub const SubAppLeaseId = packed struct(u64) {
     index: u32,
     generation: u32,
 };
@@ -320,6 +341,87 @@ pub const SubApp = struct {
     }
 };
 
+/// Copy operations of one leased resource type. `LeaseAdapter(T)` generates them, so the registry copies values
+/// without knowing `T`. Only `attach` allocates. Every other copy runs right after a check that both sides hold the
+/// resource, so a failure there means the host removed a copy behind the lease's back.
+const LeaseOps = struct {
+    /// True when the parent holds the leased resource.
+    parent_has: *const fn (parent: *const resources_mod.ResourceRegistry) bool,
+    /// True when the child holds its copy.
+    child_has: *const fn (child: *const resources_mod.ResourceRegistry) bool,
+    /// Inserts the child's copy from the parent. Called once, when the lease is created.
+    attach: *const fn (parent: *const resources_mod.ResourceRegistry, child: *resources_mod.ResourceRegistry) anyerror!void,
+    /// Overwrites the child's copy with the parent value. Called after every extract.
+    refresh: *const fn (parent: *const resources_mod.ResourceRegistry, child: *resources_mod.ResourceRegistry) error{LeasedResourceMissing}!void,
+    /// Overwrites the parent value with the child's copy. Called after every successful handoff tick.
+    publish: *const fn (parent: *resources_mod.ResourceRegistry, child: *const resources_mod.ResourceRegistry) error{LeasedResourceMissing}!void,
+    /// Removes the child's copy.
+    detach: *const fn (child: *resources_mod.ResourceRegistry) void,
+};
+
+/// Builds the `LeaseOps` of resource type `T`. A leased type is copied by value, so it must not own memory: a
+/// `deinit` would mean two owners of the same allocation after a copy.
+fn LeaseAdapter(comptime T: type) type {
+    if (@hasDecl(T, "deinit")) {
+        @compileError("a leased resource is copied by value, so it must not have deinit: " ++ @typeName(T));
+    }
+    return struct {
+        const ops: LeaseOps = .{
+            .parent_has = parentHas,
+            .child_has = childHas,
+            .attach = attach,
+            .refresh = refresh,
+            .publish = publish,
+            .detach = detach,
+        };
+
+        fn parentHas(parent: *const resources_mod.ResourceRegistry) bool {
+            return parent.contains(T);
+        }
+
+        fn childHas(child: *const resources_mod.ResourceRegistry) bool {
+            return child.contains(T);
+        }
+
+        fn attach(parent: *const resources_mod.ResourceRegistry, child: *resources_mod.ResourceRegistry) anyerror!void {
+            const source = parent.getConst(T) orelse return error.LeasedResourceMissing;
+            try child.insert(T, source.*);
+        }
+
+        fn refresh(parent: *const resources_mod.ResourceRegistry, child: *resources_mod.ResourceRegistry) error{LeasedResourceMissing}!void {
+            const source = parent.getConst(T) orelse return error.LeasedResourceMissing;
+            const target = child.get(T) orelse return error.LeasedResourceMissing;
+            target.* = source.*;
+        }
+
+        fn publish(parent: *resources_mod.ResourceRegistry, child: *const resources_mod.ResourceRegistry) error{LeasedResourceMissing}!void {
+            const source = child.getConst(T) orelse return error.LeasedResourceMissing;
+            const target = parent.get(T) orelse return error.LeasedResourceMissing;
+            target.* = source.*;
+        }
+
+        fn detach(child: *resources_mod.ResourceRegistry) void {
+            _ = child.remove(T);
+        }
+    };
+}
+
+/// One live lease: `child` holds a copy of the parent's resource type, kept in step under `policy`.
+const Lease = struct {
+    child: SubAppId,
+    policy: SubAppSyncPolicy,
+    type_key: u64,
+    /// `@typeName` of the leased type. Static, so the lease does not own it.
+    type_name: []const u8,
+    ops: *const LeaseOps,
+};
+
+/// One lease slot. `generation` is bumped when the lease ends, so ids issued before that go stale.
+const LeaseSlot = struct {
+    generation: u32,
+    lease: ?Lease,
+};
+
 /// Owns every child of one parent `App`. Slots are append-only, so an index is never reused and
 /// `WorldId.index` values are never repeated within the parent.
 pub const Registry = struct {
@@ -327,6 +429,11 @@ pub const Registry = struct {
     slots: std.ArrayList(Slot) = .empty,
     /// Next `WorldId.index` for a child. The parent's own world uses index 0.
     next_world_index: u32 = 1,
+    /// Resource leases held by children. Append-only like `slots`. A lease ends when its child is destroyed or when
+    /// `releaseLease` ends it.
+    leases: std.ArrayList(LeaseSlot) = .empty,
+    /// Number of live entries in `leases`. Shutdown is refused while it is non-zero (`hasLeases`).
+    live_leases: usize = 0,
 
     /// One registry slot. `generation` is bumped on removal, so ids issued before it go stale.
     pub const Slot = struct {
@@ -350,21 +457,33 @@ pub const Registry = struct {
         return false;
     }
 
-    /// Destroys every live child and retires its id. The ids stay stale; the registry can still be used.
-    /// Callers must not run this while a child is on the stack: `App` refuses shutdown in that case.
+    /// Destroys every live child, ends their leases, and retires their ids. The ids stay stale; the registry can still
+    /// be used. Callers must not run this while a child is on the stack: `App` refuses shutdown in that case.
     pub fn destroyAll(self: *Registry) void {
-        for (self.slots.items) |*slot| {
-            const child = slot.child orelse continue;
-            child.destroy();
-            slot.child = null;
-            slot.generation +%= 1;
+        for (self.slots.items, 0..) |slot, index| {
+            if (slot.child == null) continue;
+            self.destroySlot(index);
         }
     }
 
-    /// Destroys every live child and frees the slot list. Called from `App.deinit`.
+    /// Destroys every live child and frees the slot and lease lists. Called from `App.deinit`.
     pub fn deinit(self: *Registry) void {
         self.destroyAll();
         self.slots.deinit(self.allocator);
+        self.leases.deinit(self.allocator);
+    }
+
+    /// Destroys the live child in slot `index`, ends its leases, and retires its id. The caller checks that the child
+    /// is idle. Its leased copies go with it, so they are not removed one by one.
+    fn destroySlot(self: *Registry, index: usize) void {
+        const slot = self.slots.items[index];
+        const child = slot.child orelse return;
+        self.dropLeasesOf(.{ .index = @intCast(index), .generation = slot.generation });
+        child.destroy();
+        // Re-index after `destroy`, which runs the child's shutdown systems and could in principle grow `slots`.
+        const current = &self.slots.items[index];
+        current.child = null;
+        current.generation +%= 1;
     }
 
     /// Creates a child owned by `owner_id` (0 for the app itself) and returns its id.
@@ -399,12 +518,10 @@ pub const Registry = struct {
             }
         }
         var removed: usize = 0;
-        for (self.slots.items) |*slot| {
+        for (self.slots.items, 0..) |slot, index| {
             const child = slot.child orelse continue;
             if (child.owner_id != owner_id) continue;
-            child.destroy();
-            slot.child = null;
-            slot.generation +%= 1;
+            self.destroySlot(index);
             removed += 1;
         }
         return removed;
@@ -429,30 +546,144 @@ pub const Registry = struct {
     /// (`parent_fixed_loop` false), and retires its id. A child that is still running, or inside the loop, stays
     /// marked for the next call. `App` calls it when a tick ends, so a deferred child is removed exactly once.
     pub fn flushDeferredRemovals(self: *Registry, parent_fixed_loop: bool) void {
-        for (self.slots.items) |*slot| {
+        for (self.slots.items, 0..) |slot, index| {
             const child = slot.child orelse continue;
             if (!child.pending_unload or child.busy or refusedByParentLoop(child, parent_fixed_loop)) continue;
-            child.destroy();
-            slot.child = null;
-            slot.generation +%= 1;
+            self.destroySlot(index);
         }
     }
 
-    /// Destroys the child and retires its id. Refused with `SubAppBusy` while the child is running or extracting,
-    /// and while the child is `fixed_with_parent` and the parent's fixed loop runs (`parent_fixed_loop`).
+    /// Destroys the child, ends its leases, and retires its id. Refused with `SubAppBusy` while the child is running or
+    /// extracting, and while the child is `fixed_with_parent` and the parent's fixed loop runs (`parent_fixed_loop`).
     /// Errors: `StaleSubAppId`, `SubAppBusy`.
     pub fn remove(self: *Registry, id: SubAppId, parent_fixed_loop: bool) !void {
         const child = self.find(id) orelse return error.StaleSubAppId;
         if (child.busy or refusedByParentLoop(child, parent_fixed_loop)) return error.SubAppBusy;
-        child.destroy();
-        const slot = &self.slots.items[id.index];
-        slot.child = null;
+        self.destroySlot(id.index);
+    }
+
+    /// True while any child holds a resource lease. `App.tryShutdown` refuses in that state, so a parent unload never
+    /// leaves a child with a copy of a resource that is going away.
+    pub fn hasLeases(self: *const Registry) bool {
+        return self.live_leases != 0;
+    }
+
+    /// Leases the parent's resource `T` to child `child_id` under `policy`, and returns the lease id. `parent` is the
+    /// parent's resource registry. The child gets its own copy now, and every `checkLeases`-guarded extract refreshes it.
+    /// The child must not already hold a resource `T` of its own. Errors: `StaleSubAppId`, `SubAppBusy` (the child is
+    /// running, extracting, or pending unload), `SubAppLeaseAlreadyHeld`, `LeaseResourceConflict` (the child holds its
+    /// own `T`), `LeasedResourceMissing` (the parent holds no `T`), `TooManySubAppLeases`, `OutOfMemory`.
+    pub fn leaseResource(self: *Registry, parent: *resources_mod.ResourceRegistry, child_id: SubAppId, comptime T: type, policy: SubAppSyncPolicy) !SubAppLeaseId {
+        const child = self.find(child_id) orelse return error.StaleSubAppId;
+        if (child.busy or child.pending_unload) return error.SubAppBusy;
+        const type_key = resources_mod.typeId(T);
+        if (self.leaseIndexOf(child_id, type_key, @typeName(T)) != null) return error.SubAppLeaseAlreadyHeld;
+        if (child.resources.contains(T)) return error.LeaseResourceConflict;
+        const index = std.math.cast(u32, self.leases.items.len) orelse return error.TooManySubAppLeases;
+        // Reserve the slot before the copy: a failure after `attach` would otherwise leave a copy with no lease.
+        try self.leases.ensureUnusedCapacity(self.allocator, 1);
+        const ops = &LeaseAdapter(T).ops;
+        try ops.attach(parent, &child.resources);
+        self.leases.appendAssumeCapacity(.{
+            .generation = 1,
+            .lease = .{
+                .child = child_id,
+                .policy = policy,
+                .type_key = type_key,
+                .type_name = @typeName(T),
+                .ops = ops,
+            },
+        });
+        self.live_leases += 1;
+        return .{ .index = index, .generation = 1 };
+    }
+
+    /// Ends lease `id` and removes the child's copy. Refused with `SubAppBusy` while the child is running or extracting,
+    /// since the copy is in use. Errors: `StaleSubAppLeaseId`, `SubAppBusy`.
+    pub fn releaseLease(self: *Registry, id: SubAppLeaseId) !void {
+        const slot = self.leaseSlot(id) orelse return error.StaleSubAppLeaseId;
+        const lease = slot.lease.?;
+        if (self.find(lease.child)) |child| {
+            if (child.busy) return error.SubAppBusy;
+            lease.ops.detach(&child.resources);
+        }
+        self.endLease(id.index);
+    }
+
+    /// Checks that every lease of child `child_id` still has both its parent resource and its copy. Run before an extract
+    /// or a tick, so a broken lease refuses the call before any state changes. Errors: `LeasedResourceMissing`.
+    pub fn checkLeases(self: *Registry, child_id: SubAppId, parent: *const resources_mod.ResourceRegistry) error{LeasedResourceMissing}!void {
+        const child = self.find(child_id) orelse return;
+        for (self.leases.items) |slot| {
+            const lease = slot.lease orelse continue;
+            if (lease.child != child_id) continue;
+            if (!lease.ops.parent_has(parent) or !lease.ops.child_has(&child.resources)) return error.LeasedResourceMissing;
+        }
+    }
+
+    /// Refreshes the copy of every lease of child `child_id` from the parent. Run after a successful extract.
+    /// Errors: `LeasedResourceMissing` (see `checkLeases`).
+    pub fn refreshLeases(self: *Registry, child_id: SubAppId, parent: *const resources_mod.ResourceRegistry) error{LeasedResourceMissing}!void {
+        const child = self.find(child_id) orelse return;
+        for (self.leases.items) |slot| {
+            const lease = slot.lease orelse continue;
+            if (lease.child != child_id) continue;
+            try lease.ops.refresh(parent, &child.resources);
+        }
+    }
+
+    /// Publishes the copy of every `handoff` lease of child `child_id` back to the parent. Run after a child tick
+    /// completes without error. Errors: `LeasedResourceMissing`, when the child removed its copy during the tick.
+    pub fn publishHandoffs(self: *Registry, child_id: SubAppId, parent: *resources_mod.ResourceRegistry) error{LeasedResourceMissing}!void {
+        const child = self.find(child_id) orelse return;
+        for (self.leases.items) |slot| {
+            const lease = slot.lease orelse continue;
+            if (lease.policy != .handoff or lease.child != child_id) continue;
+            try lease.ops.publish(parent, &child.resources);
+        }
+    }
+
+    /// Ends every lease that child `child_id` holds. The child's copies go with the child, so they are not removed here.
+    fn dropLeasesOf(self: *Registry, child_id: SubAppId) void {
+        for (self.leases.items, 0..) |slot, index| {
+            const lease = slot.lease orelse continue;
+            if (lease.child == child_id) self.endLease(index);
+        }
+    }
+
+    /// Marks lease slot `index` as ended and bumps its generation.
+    fn endLease(self: *Registry, index: usize) void {
+        const slot = &self.leases.items[index];
+        if (slot.lease == null) return;
+        slot.lease = null;
         slot.generation +%= 1;
+        self.live_leases -= 1;
+    }
+
+    /// Returns the live lease slot for `id`, or null when the id is stale or was never issued.
+    fn leaseSlot(self: *Registry, id: SubAppLeaseId) ?*LeaseSlot {
+        if (id.index >= self.leases.items.len) return null;
+        const slot = &self.leases.items[id.index];
+        if (slot.generation != id.generation or slot.lease == null) return null;
+        return slot;
+    }
+
+    /// Index of the lease that child `child_id` holds on the type with `type_key` and `type_name`, or null.
+    fn leaseIndexOf(self: *const Registry, child_id: SubAppId, type_key: u64, type_name: []const u8) ?usize {
+        for (self.leases.items, 0..) |slot, index| {
+            const lease = slot.lease orelse continue;
+            if (lease.child == child_id and lease.type_key == type_key and std.mem.eql(u8, lease.type_name, type_name)) {
+                return index;
+            }
+        }
+        return null;
     }
 
     /// Ticks every live `fixed_with_parent` child once, in slot order, for one parent fixed step of `fixed_dt`.
-    /// Called by the parent's fixed loop through `fixedStepHook`, on the host thread, after that step's
-    /// `.fixed_update` systems. The first child that fails ends the loop: its error is returned, so the parent's
+    /// Called by the parent's fixed loop through `FixedLoop.hook`, on the host thread, after that step's
+    /// `.fixed_update` systems. `parent` is the parent's resource registry, used by the leases of each child: a child's
+    /// handoff copies are published after its completed step, and a broken lease stops the step before it runs.
+    /// The first child that fails ends the loop: its error is returned, so the parent's
     /// remaining fixed steps and its `update` entries of that frame do not run. Earlier children of that step
     /// keep their tick. A transactional child (`SubAppOptions.transactional`) is restored to the state after its last
     /// completed step, so it stays readable and its next successful step starts from that state:
@@ -468,26 +699,41 @@ pub const Registry = struct {
     ///     Events queued before the failure stay queued and are dispatched by the child's next successful step;
     ///   - the failing lane's staged commands are discarded by the scheduler, as before.
     /// A child that is not transactional (the default) keeps the direct writes of the failed step and pays no capture.
-    /// Errors: `SubAppBusy`, `SubAppFailed`, and the errors of the child's schedules.
-    pub fn tickParentSteps(self: *Registry, fixed_dt: f64) !void {
-        for (self.slots.items) |slot| {
+    /// Errors: `SubAppBusy`, `SubAppFailed`, `LeasedResourceMissing`, and the errors of the child's schedules.
+    pub fn tickParentSteps(self: *Registry, fixed_dt: f64, parent: *resources_mod.ResourceRegistry) !void {
+        for (self.slots.items, 0..) |slot, index| {
             const child = slot.child orelse continue;
             if (child.run_mode != .fixed_with_parent) continue;
             // A child whose owner unloaded in this loop is not stepped again; it is destroyed when the tick ends.
             if (child.pending_unload) continue;
+            const child_id: SubAppId = .{ .index = @intCast(index), .generation = slot.generation };
+            try self.checkLeases(child_id, parent);
             try child.tickParentStep(fixed_dt);
+            try self.publishHandoffs(child_id, parent);
         }
     }
 
-    /// Returns the hook that `App` passes to `Scheduler.stepFrameHooked` and `Scheduler.stepFixedTickWith`, so
-    /// the parent's fixed loop calls `tickParentSteps`. The hook borrows `self`, which must not move while it runs.
-    pub fn fixedStepHook(self: *Registry) scheduler_mod.FixedStepHook {
-        return .{ .context = self, .run = runFixedStepHook };
+    /// Binds this registry to the parent's resources for one parent fixed loop. `App` keeps the result on its stack
+    /// while the loop runs and passes `FixedLoop.hook` to the scheduler.
+    pub fn fixedLoop(self: *Registry, parent: *resources_mod.ResourceRegistry) FixedLoop {
+        return .{ .registry = self, .parent = parent };
+    }
+};
+
+/// One parent fixed loop, bound to the parent's resources so that handoff copies can be published after each child step.
+pub const FixedLoop = struct {
+    registry: *Registry,
+    parent: *resources_mod.ResourceRegistry,
+
+    /// Returns the hook that `Scheduler.stepFrameHooked` and `Scheduler.stepFixedTickWith` run once per parent fixed
+    /// step, which calls `Registry.tickParentSteps`. The hook borrows `self`, which must not move while it runs.
+    pub fn hook(self: *FixedLoop) scheduler_mod.FixedStepHook {
+        return .{ .context = self, .run = run };
     }
 
-    fn runFixedStepHook(context: *anyopaque, fixed_dt: f64) anyerror!void {
-        const registry: *Registry = @ptrCast(@alignCast(context));
-        try registry.tickParentSteps(fixed_dt);
+    fn run(context: *anyopaque, fixed_dt: f64) anyerror!void {
+        const loop: *FixedLoop = @ptrCast(@alignCast(context));
+        try loop.registry.tickParentSteps(fixed_dt, loop.parent);
     }
 };
 
