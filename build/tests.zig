@@ -230,6 +230,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "animation", .mod = animation_mod },
             .{ .name = "character", .mod = ext.character_mod },
         }, null);
+
+        const navigation_tests = b.addTest(.{ .root_module = ext.navigation_test_mod });
+        test_step.dependOn(&b.addRunArtifact(navigation_tests).step);
     }
     addModuleTest(b, core_tests_step, "src/core/tests/observers_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
