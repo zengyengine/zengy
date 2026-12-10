@@ -101,4 +101,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const filtered_query_test = b.addTest(.{ .root_module = filtered_query_test_mod });
     const filtered_query_test_step = b.step("test-bench-ecs-filtered-query", "Test the wide filtered ECS query benchmark workload");
     filtered_query_test_step.dependOn(&b.addRunArtifact(filtered_query_test).step);
+
+    const hook_churn_test_mod = b.createModule(.{
+        .root_source_file = b.path("benchmarks/component_hook_churn.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    hook_churn_test_mod.addImport("engine", engine_mod);
+    const hook_churn_test = b.addTest(.{ .root_module = hook_churn_test_mod });
+    const hook_churn_test_step = b.step("test-bench-component-hook-churn", "Test the component lifecycle hook churn benchmark workload");
+    hook_churn_test_step.dependOn(&b.addRunArtifact(hook_churn_test).step);
 }
