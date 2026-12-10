@@ -8,9 +8,10 @@ const config_mod = @import("config.zig");
 const cabi = @import("backend/cabi.zig");
 const physics_world = @import("world/physics_world.zig");
 const sync = @import("systems/sync.zig");
+const owner = @import("owner.zig");
 
-/// Owner ID used when registering physics services, components, and systems.
-pub const MODULE_OWNER_ID: u64 = 2012;
+/// Owner ID used when registering physics services, components, and systems. See `owner.zig`.
+pub const MODULE_OWNER_ID: u64 = owner.MODULE_OWNER_ID;
 
 fn accessPair(comptime comps: anytype, comptime ress: anytype) []const []const u8 {
     return comptime blk: {
