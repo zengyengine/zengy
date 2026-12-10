@@ -111,8 +111,12 @@ jobs:
           -fsanitize-thread -Mengine=src/engine.zig
 
   bench:
-    name: Benchmark regression guard
-    runs-on: ubuntu-24.04
+    name: Benchmark matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -120,10 +124,34 @@ jobs:
           version: 0.17.1
       - name: Test concurrent benchmark allocator accounting
         run: zig test benchmarks/workload.zig
-      - name: Run benchmarks
-        run: zig build run-bench -Doptimize=ReleaseFast 2>&1 | tee bench.txt
-      - name: Check thresholds
-        run: sh tools/ci/check_bench.sh bench.txt
+      - name: Run three benchmark samples
+        shell: bash
+        run: |
+          for repetition in 1 2 3; do
+            zig build run-bench -Doptimize=ReleaseFast 2>&1 | tee "bench-${repetition}.txt"
+          done
+      - name: Check Linux regression thresholds
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for output in bench-1.txt bench-2.txt bench-3.txt; do
+            sh tools/ci/check_bench.sh "$output"
+          done
+      - name: Check workload coverage on other platforms
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          for output in bench-1.txt bench-2.txt bench-3.txt; do
+            sh tools/ci/check_bench.sh --structure-only "$output"
+          done
+      - name: Upload repeated benchmark outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-${{ matrix.os }}
+          path: bench-*.txt
+          if-no-files-found: ignore
+          retention-days: 14
 
   gpu-smoke:
     name: Native visual demos (SDL3 + lavapipe, desktop)
