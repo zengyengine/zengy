@@ -467,6 +467,7 @@ test "invalid output target or output size is rejected before the graph is evalu
     defer out.deinit();
     const missing = animation.targetIdFromName("Missing");
     try testing.expectError(error.UnknownPoseTarget, animation.evaluateGraphForAnimator(&instance, source, missing, &out, dt));
+    try testing.expectEqual(@as(f64, 0), instance.time_s);
     try testing.expectError(error.UnknownPoseTarget, animation.writeGraphBonePose(&out, missing, .{ .pose = .{} }));
 
     var small = try animation.PoseBuffer.init(testing.allocator, 1);
@@ -502,7 +503,9 @@ test "animator pose node reports MissingPoseSource without a pose and UnknownPos
     defer asset_absent.deinit();
     var absent = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, try animation.compileGraph(testing.allocator, &registry, &asset_absent, null));
     defer _ = absent.deinit();
+    // The node fails during evaluation, after the checks; the failed call must still leave graph time unchanged.
     try testing.expectError(error.UnknownPoseTarget, absent.evaluateWithPose(dt, try h.source()));
+    try testing.expectEqual(@as(f64, 0), absent.time_s);
 }
 
 test "steady state: graph evaluation and output copy do not allocate after warm-up" {

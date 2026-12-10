@@ -53,7 +53,9 @@ pub const OutputError = error{
     UnknownPoseTarget,
 };
 
-/// Errors returned by `evaluateForAnimator`. Checks that fail before evaluation leave graph time unchanged.
+/// Errors returned by `evaluateForAnimator` and `evaluateSkeletonForAnimator`. A failed call leaves graph time
+/// unchanged, with one exception: a node result whose pin type does not match the plan output (a node that breaks
+/// its declared pin type) is rejected after evaluation, so graph time has already advanced.
 pub const EvaluateError = graph_instance.InstanceError || OutputError || error{
     /// `out` does not have the same bone count as the source pose. Create `out` with `initOutputPose`.
     PoseSizeMismatch,

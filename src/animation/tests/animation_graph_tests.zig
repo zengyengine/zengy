@@ -533,6 +533,34 @@ test "clip sample reads a leased clip and releases it on deinit" {
     try testing.expect(handle.get(&svc) != null);
 }
 
+test "a released clip fails evaluation with ReleasedAsset and leaves graph time unchanged" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerImporter(.{ .id = "test-raw", .extension = ".bin", .import_fn = rawImport });
+    const handle = try svc.loadTypedFromBytes(Clip, clip_uri, "clip-bytes", decodeHandClip, destroyHandClip);
+
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try buildClipGraph(&b, clip_uri);
+    var asset = b.finish();
+    defer asset.deinit();
+
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var instance = try animation.GraphInstance.init(testing.allocator, &svc, owner, plan);
+    defer _ = instance.deinit();
+
+    _ = try instance.evaluate(1.0);
+    try testing.expectEqual(@as(f64, 1.0), instance.time_s);
+
+    // Force-unloading the clip while the instance still leases it makes the next evaluation fail.
+    try testing.expect(svc.forceUnload(handle.raw));
+    try testing.expectError(error.ReleasedAsset, instance.evaluate(1.0));
+    try testing.expectEqual(@as(f64, 1.0), instance.time_s);
+}
+
 const half_sqrt2: f32 = @sqrt(@as(f32, 0.5));
 
 /// Additive base: translation (1, 2, 3), rotation 90 degrees about Z, uniform scale 2.

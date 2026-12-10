@@ -107,11 +107,12 @@ pub const GraphInstance = struct {
         return leaked;
     }
 
-    /// Advances graph time by `delta_s`, refreshes clip payloads from their leases, and evaluates the plan
-    /// once. Equivalent to `evaluateWithPose` with no Animator pose. Returns the graph result, valid until
+    /// Refreshes clip payloads from their leases and evaluates the plan once at graph time plus `delta_s`.
+    /// Equivalent to `evaluateWithPose` with no Animator pose. Returns the graph result, valid until
     /// the next call. The plan and asset are not mutated. Without skeleton pins no heap allocation happens after
     /// `init`; a skeleton plan allocates only when its skeleton storage grows (see `evaluateWithPose`).
-    /// Errors: `InvalidDelta`, `ReleasedAsset` (a leased clip was force-unloaded), and evaluator errors.
+    /// Errors: `InvalidDelta`, `ReleasedAsset` (a leased clip was force-unloaded), and evaluator errors. A failed
+    /// call leaves graph time unchanged.
     pub fn evaluate(self: *GraphInstance, delta_s: f32) InstanceError!graph.PinValue {
         return self.evaluateWithPose(delta_s, null);
     }
@@ -122,6 +123,8 @@ pub const GraphInstance = struct {
     /// A plan that produces a skeleton pose requires `pose_source`; its bone count sizes the skeleton storage,
     /// which grows only on the first evaluation or when the bone count increases. Storage is sized before graph
     /// time advances, so a failed growth leaves the instance unchanged.
+    /// Graph time advances by `delta_s` only after the evaluation succeeds, so every failed call leaves `time_s`
+    /// unchanged. Every check, including the lease check, runs before that commit.
     /// Errors: as `evaluate`, plus `MissingPoseSource`, `UnknownPoseTarget` and `OutOfMemory` from the evaluator.
     pub fn evaluateWithPose(
         self: *GraphInstance,
@@ -133,13 +136,16 @@ pub const GraphInstance = struct {
             const source = pose_source orelse return error.MissingPoseSource;
             try self.eval.reserveSkeleton(&self.plan, source.bone_count);
         }
-        self.time_s += delta_s;
+        // The next time is computed here but stored only after the evaluation succeeds.
+        const next_time_s = self.time_s + delta_s;
         for (self.clip_leases, self.clip_payloads) |lease, *payload| {
             payload.* = if (lease.isBound())
                 (lease.get(self.service) orelse return error.ReleasedAsset)
             else
                 null;
         }
-        return self.eval.evaluateWithPose(&self.plan, self.clip_payloads, pose_source, delta_s, self.time_s);
+        const value = try self.eval.evaluateWithPose(&self.plan, self.clip_payloads, pose_source, delta_s, next_time_s);
+        self.time_s = next_time_s;
+        return value;
     }
 };
