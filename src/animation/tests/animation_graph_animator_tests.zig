@@ -1212,7 +1212,7 @@ test "edited graph migration copies only explicitly mapped runtime overrides" {
     defer edited_asset.deinit();
     var edited = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, try animation.compileGraph(testing.allocator, &registry, &edited_asset, null));
     defer _ = edited.deinit();
-    const migration = [_]animation.GraphInstance.ParamMigration{{
+    const migration = [_]animation.GraphInstance.ParamMigration{.{
         .from_node = "selection",
         .from_param = "value",
         .to_node = "chooser",
@@ -1227,7 +1227,7 @@ test "edited graph migration copies only explicitly mapped runtime overrides" {
     defer rejected_asset.deinit();
     var rejected = try animation.GraphInstance.init(testing.allocator, &asset_svc, owner, try animation.compileGraph(testing.allocator, &registry, &rejected_asset, null));
     defer _ = rejected.deinit();
-    const invalid = [_]animation.GraphInstance.ParamMigration{{
+    const invalid = [_]animation.GraphInstance.ParamMigration{.{
         .from_node = "missing",
         .from_param = "value",
         .to_node = "chooser",
