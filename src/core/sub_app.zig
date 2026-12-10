@@ -96,6 +96,10 @@ pub const SubApp = struct {
     phase: Phase = .created,
     /// True while an extract or tick of this child is on the stack. Reentry is rejected.
     busy: bool = false,
+    /// Set when the owner's plugin unloaded while this child was running or inside the parent's fixed loop. Such a
+    /// child takes no tick or extract (`SubAppBusy`), is skipped by the parent's fixed steps, and is destroyed by
+    /// `Registry.flushDeferredRemovals` once it is idle and outside the fixed loop.
+    pending_unload: bool = false,
     /// Plugin owner that created the child; 0 when the app itself did. See `Registry.removeOwnedBy`.
     owner_id: u64 = 0,
     /// Read-only views of parent-owned shared metadata. Released by `destroy`.
@@ -181,10 +185,10 @@ pub const SubApp = struct {
 
     /// Runs one child frame of `frame_dt` seconds, building the schedules and running `.startup` on the first
     /// call. Only `manual` children accept it: the parent's frame never calls it, and the host gets
-    /// `error.SubAppRunModeMismatch` for a `fixed_with_parent` child. Errors: `SubAppBusy`, `SubAppFailed`,
-    /// `SubAppRunModeMismatch`, and the errors of the child's schedules.
+    /// `error.SubAppRunModeMismatch` for a `fixed_with_parent` child. Errors: `SubAppBusy` (also while the child is
+    /// pending unload), `SubAppFailed`, `SubAppRunModeMismatch`, and the errors of the child's schedules.
     pub fn tick(self: *SubApp, frame_dt: f64) !void {
-        if (self.busy) return error.SubAppBusy;
+        if (self.busy or self.pending_unload) return error.SubAppBusy;
         if (self.run_mode != .manual) return error.SubAppRunModeMismatch;
         if (self.phase == .failed) return error.SubAppFailed;
         self.busy = true;
@@ -231,10 +235,10 @@ pub const SubApp = struct {
     /// The parent is reachable only through the const `ParentView`, and the child only through the staged
     /// `CommandBuffer`. If the extractor returns an error, or `CommandBuffer.apply` fails (schema errors are
     /// caught in its preflight, out-of-memory in its reserve steps), the child world, its event queue and its
-    /// tick stay as they were. Errors: `SubAppBusy`, `MissingSubAppExtractor`, the extractor's error,
-    /// `error.OutOfMemory`, and the errors of `CommandBuffer.apply`.
+    /// tick stay as they were. Errors: `SubAppBusy` (also while the child is pending unload), `MissingSubAppExtractor`,
+    /// the extractor's error, `error.OutOfMemory`, and the errors of `CommandBuffer.apply`.
     pub fn extract(self: *SubApp, parent: ParentView) !void {
-        if (self.busy) return error.SubAppBusy;
+        if (self.busy or self.pending_unload) return error.SubAppBusy;
         const extractor = self.extractor orelse return error.MissingSubAppExtractor;
         self.busy = true;
         defer self.busy = false;
@@ -278,11 +282,13 @@ pub const Registry = struct {
         return .{ .allocator = allocator };
     }
 
-    /// True while any child is running or extracting. Unload entry points refuse in that state.
-    pub fn anyBusy(self: *const Registry) bool {
+    /// True while any child is running or extracting, or while `parent_fixed_loop` is set and a `fixed_with_parent`
+    /// child is live: the parent's fixed loop ticks such a child between steps, so it must not be unloaded then.
+    /// Unload entry points (`App.tryShutdown`, `App.initialize`) refuse in that state.
+    pub fn anyBusy(self: *const Registry, parent_fixed_loop: bool) bool {
         for (self.slots.items) |slot| {
             const child = slot.child orelse continue;
-            if (child.busy) return true;
+            if (child.busy or refusedByParentLoop(child, parent_fixed_loop)) return true;
         }
         return false;
     }
@@ -347,6 +353,34 @@ pub const Registry = struct {
         return removed;
     }
 
+    /// Marks every live child of plugin `owner_id` as pending unload, instead of destroying it, and returns how many
+    /// were marked. This is the cleanup path's fallback when `removeOwnedBy` refuses: that path cannot return an
+    /// error. A marked child takes no more ticks and is destroyed by `flushDeferredRemovals`. Owner 0 matches nothing.
+    pub fn deferOwnedRemoval(self: *Registry, owner_id: u64) usize {
+        if (owner_id == 0) return 0;
+        var marked: usize = 0;
+        for (self.slots.items) |slot| {
+            const child = slot.child orelse continue;
+            if (child.owner_id != owner_id) continue;
+            child.pending_unload = true;
+            marked += 1;
+        }
+        return marked;
+    }
+
+    /// Destroys every child marked by `deferOwnedRemoval` that is idle and outside the parent's fixed loop
+    /// (`parent_fixed_loop` false), and retires its id. A child that is still running, or inside the loop, stays
+    /// marked for the next call. `App` calls it when a tick ends, so a deferred child is removed exactly once.
+    pub fn flushDeferredRemovals(self: *Registry, parent_fixed_loop: bool) void {
+        for (self.slots.items) |*slot| {
+            const child = slot.child orelse continue;
+            if (!child.pending_unload or child.busy or refusedByParentLoop(child, parent_fixed_loop)) continue;
+            child.destroy();
+            slot.child = null;
+            slot.generation +%= 1;
+        }
+    }
+
     /// Destroys the child and retires its id. Refused with `SubAppBusy` while the child is running or extracting,
     /// and while the child is `fixed_with_parent` and the parent's fixed loop runs (`parent_fixed_loop`).
     /// Errors: `StaleSubAppId`, `SubAppBusy`.
@@ -373,6 +407,8 @@ pub const Registry = struct {
         for (self.slots.items) |slot| {
             const child = slot.child orelse continue;
             if (child.run_mode != .fixed_with_parent) continue;
+            // A child whose owner unloaded in this loop is not stepped again; it is destroyed when the tick ends.
+            if (child.pending_unload) continue;
             try child.tickParentStep(fixed_dt);
         }
     }

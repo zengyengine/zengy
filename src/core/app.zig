@@ -570,11 +570,18 @@ pub const App = struct {
 
     fn cleanupPluginOwnedRegistrations(self: *App, owner_id: u64) void {
         _ = self.scheduler.removeSystemsByOwner(owner_id);
-        // Unload entry points (`tryShutdown`, `initializeWithPreStart`) refuse while a child runs, so no child of
-        // this owner can be busy here. A busy child reaching this point would be freed under its own tick.
-        _ = self.sub_apps.removeOwnedBy(owner_id, self.scheduler.in_fixed_loop) catch |err| {
-            std.debug.panic("plugin unload reached a running sub app: {s}", .{@errorName(err)});
-        };
+        // This path runs inside plugin stop/rollback, which cannot return an error, so it cannot refuse. The unload
+        // entry points refuse first (`tryShutdown`, `initializeWithPreStart`). If a child of this owner is still
+        // running or inside the parent's fixed loop, the children are marked instead of destroyed: they take no more
+        // ticks and are removed when the tick ends (`Registry.flushDeferredRemovals`). Never destroyed while busy.
+        if (self.sub_apps.removeOwnedBy(owner_id, self.scheduler.in_fixed_loop)) |_| {} else |err| switch (err) {
+            error.SubAppBusy => {
+                const marked = self.sub_apps.deferOwnedRemoval(owner_id);
+                var buffer: [160]u8 = undefined;
+                const message = std.fmt.bufPrint(&buffer, "plugin unload deferred: {d} owned sub app(s) are running or inside the parent's fixed loop", .{marked}) catch "plugin unload deferred: owned sub apps are running or inside the parent's fixed loop";
+                self.diagnostics.log(.warn, "sub_app", message) catch {};
+            },
+        }
         if (self.scheduler.removeSchedulesByOwner(owner_id)) |removal| {
             if (removal.foreign_edges > 0) {
                 self.diagnostics.log(.warn, "schedule", "placement edges of another owner were dropped with a removed schedule") catch {};
@@ -859,9 +866,11 @@ pub const App = struct {
     }
 
     /// Advances a `manual` child by one frame of `frame_dt` seconds. Host-driven: parent frames never tick it.
+    /// A child whose plugin unload was deferred while it ran is destroyed when this call returns.
     /// Errors: `StaleSubAppId`, `SubAppRunModeMismatch` for a `fixed_with_parent` child, and those of `SubApp.tick`.
     pub fn tickSubApp(self: *App, id: sub_app_mod.SubAppId, frame_dt: f64) !void {
         const child = self.sub_apps.find(id) orelse return error.StaleSubAppId;
+        defer self.sub_apps.flushDeferredRemovals(self.scheduler.in_fixed_loop);
         try child.tick(frame_dt);
     }
 
@@ -1102,8 +1111,8 @@ pub const App = struct {
         if (self.state == .initializing) return error.InitializationInProgress;
         if (self.state == .initialized or self.state == .running) return;
 
-        // Module rollback below unloads plugins and their children; refuse while a child is running.
-        if (self.sub_apps.anyBusy()) return error.SubAppBusy;
+        // Module rollback below unloads plugins and their children; refuse while a child is running or in the fixed loop.
+        if (self.sub_apps.anyBusy(self.scheduler.in_fixed_loop)) return error.SubAppBusy;
 
         // Initialization is terminal on error: module rollback may have released plugin
         // configuration and other state that cannot be reconstructed for a second attempt.
@@ -1188,7 +1197,8 @@ pub const App = struct {
         return self.initializeWithPreStart(null, null);
     }
 
-    /// Advances the application by one frame of duration `frame_dt` seconds.
+    /// Advances the application by one frame of duration `frame_dt` seconds. A child whose plugin unload was deferred
+    /// during the frame is destroyed when the frame ends.
     pub fn tick(self: *App, frame_dt: f64) !void {
         if (self.state == .created or self.state == .configured) {
             try self.initialize();
@@ -1206,6 +1216,8 @@ pub const App = struct {
             clocks.setFixedDelta(@floatCast(self.scheduler.fixed_dt));
         }
         var ctx = self.makeSystemContext(@floatCast(frame_dt));
+        // Runs at frame end, after the fixed loop: a child deferred by a plugin unload inside the loop goes here.
+        defer self.sub_apps.flushDeferredRemovals(self.scheduler.in_fixed_loop);
         // Each fixed step ticks the `fixed_with_parent` children after that step's fixed systems and before `update`.
         _ = try self.scheduler.stepFrameHooked(frame_dt, &ctx, self.sub_apps.fixedStepHook());
         // Advance after every stage so the window does not depend on the order of systems.
@@ -1217,7 +1229,8 @@ pub const App = struct {
     }
 
     /// Runs `.pre_update` state barriers, then advances exactly one `.fixed_update` tick. Each `.fixed_with_parent`
-    /// child ticks once after that block, since this call is one parent fixed step.
+    /// child ticks once after that block, since this call is one parent fixed step. A child whose plugin unload was
+    /// deferred during the call is destroyed when the call ends.
     pub fn tickFixed(self: *App) !void {
         if (self.state == .created or self.state == .configured) {
             try self.initialize();
@@ -1235,6 +1248,7 @@ pub const App = struct {
             clocks.setFixedDelta(@floatCast(self.scheduler.fixed_dt));
         }
         var ctx = self.makeSystemContext(@floatCast(self.scheduler.fixed_dt));
+        defer self.sub_apps.flushDeferredRemovals(self.scheduler.in_fixed_loop);
         try self.scheduler.runFramePre(&ctx);
         try self.scheduler.stepFixedTickWith(self.scheduler.fixed_dt, &ctx, self.sub_apps.fixedStepHook());
         self.diagnostics.frame_count += 1;
@@ -1301,15 +1315,16 @@ pub const App = struct {
     /// diagnostic is logged. Call `tryShutdown` to observe the refusal as an error.
     pub fn shutdown(self: *App) void {
         self.tryShutdown() catch {
-            self.diagnostics.log(.err, "sub_app", "shutdown refused: a sub app is still running") catch {};
+            self.diagnostics.log(.err, "sub_app", "shutdown refused: a sub app is running or inside the parent's fixed loop") catch {};
         };
     }
 
-    /// Like `shutdown`, but returns `error.SubAppBusy` when a child `SubApp` is running or extracting. In that
+    /// Like `shutdown`, but returns `error.SubAppBusy` when a child `SubApp` is running or extracting, or when a
+    /// `fixed_with_parent` child is live while this app's fixed loop runs (a fixed system called this). In that
     /// case nothing is shut down, stopped or destroyed: stop hooks of plugins that created the child would
     /// otherwise free state the running child still uses. Children are destroyed by a successful call.
     pub fn tryShutdown(self: *App) !void {
-        if (self.sub_apps.anyBusy()) return error.SubAppBusy;
+        if (self.sub_apps.anyBusy(self.scheduler.in_fixed_loop)) return error.SubAppBusy;
         self.shutdownInternal(true);
     }
 

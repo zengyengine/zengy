@@ -690,3 +690,177 @@ test "a steady parent frame with a fixed_with_parent child allocates nothing aft
     // 4 warm-up steps and 4 cycles of 0 + 1 + 2 + 3 steps.
     try testing.expectEqual(@as(u32, 28), child_fixed_runs);
 }
+
+// ---- A04: a plugin unload while a sub app it owns is in the parent's fixed loop or running ------------------
+
+var unload_child: engine.SubAppId = .{ .index = 0, .generation = 0 };
+var unload_child_fixed_runs: u32 = 0;
+var unload_child_shutdowns: u32 = 0;
+var unload_armed: bool = false;
+var unload_refusal: anyerror!void = {};
+
+fn countUnloadChildFixed(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    unload_child_fixed_runs += 1;
+}
+
+// Destroying a started child runs its `.shutdown` stage once, so this counts the child's removals.
+fn countUnloadChildShutdown(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    unload_child_shutdowns += 1;
+}
+
+// Parent fixed system: calls the public shutdown, which unloads every plugin, while the child is in the loop.
+fn tryShutdownInFixedLoop(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    if (!unload_armed) return;
+    unload_armed = false;
+    unload_refusal = test_app.?.tryShutdown();
+}
+
+// Parent fixed system: stops the modules directly, which reaches the plugin cleanup path. That path cannot refuse.
+fn stopModulesInFixedLoop(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    if (!unload_armed) return;
+    unload_armed = false;
+    test_app.?.modules.stopAll(test_app.?);
+}
+
+// System of a manual child: stops the modules while the child itself is ticking.
+fn stopModulesFromRunningChild(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    if (!unload_armed) return;
+    unload_armed = false;
+    test_app.?.modules.stopAll(test_app.?);
+}
+
+/// Owns one `fixed_with_parent` child that counts its fixed steps and its removal.
+const FixedChildPlugin = struct {
+    pub const id = "test.sub_app.a04.fixed_child";
+    pub const version = "0.1.0";
+
+    pub fn build(app: *engine.App) !void {
+        unload_child = try app.createSubApp(.{ .name = "a04.fixed", .run_mode = .fixed_with_parent });
+        const child = app.subApp(unload_child).?;
+        try child.addSystem(.{ .name = "a04.fixed.count", .stage = .fixed_update, .run = countUnloadChildFixed });
+        try child.addSystem(.{ .name = "a04.fixed.removal", .stage = .shutdown, .run = countUnloadChildShutdown });
+    }
+};
+
+/// Owns one `manual` child whose system unloads the plugin from inside the child's own tick.
+const ManualChildPlugin = struct {
+    pub const id = "test.sub_app.a04.manual_child";
+    pub const version = "0.1.0";
+
+    pub fn build(app: *engine.App) !void {
+        unload_child = try app.createSubApp(.{ .name = "a04.manual" });
+        const child = app.subApp(unload_child).?;
+        try child.addSystem(.{ .name = "a04.manual.unload", .stage = .update, .run = stopModulesFromRunningChild });
+        try child.addSystem(.{ .name = "a04.manual.removal", .stage = .shutdown, .run = countUnloadChildShutdown });
+    }
+};
+
+/// True when the diagnostics hold the warning that a plugin unload was deferred.
+fn hasDeferralLog(app: *const engine.App) bool {
+    var index: usize = 0;
+    while (app.diagnostics.get(index)) |record| : (index += 1) {
+        if (record.level == .warn and std.mem.eql(u8, record.subsystem, "sub_app") and
+            std.mem.startsWith(u8, record.message, "plugin unload deferred")) return true;
+    }
+    return false;
+}
+
+test "A04 a plugin unload inside the parent's fixed loop returns SubAppBusy, and the fixed child keeps ticking" {
+    unload_child_fixed_runs = 0;
+    unload_child_shutdowns = 0;
+    unload_refusal = {};
+    unload_armed = false;
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    test_app = &app;
+    defer test_app = null;
+    try app.addSystem(.{ .name = "a04.parent.try_shutdown", .stage = .fixed_update, .run = tryShutdownInFixedLoop });
+    try app.addPlugin(FixedChildPlugin);
+    try app.initialize();
+    const entities_before = app.world.entity_count;
+
+    unload_armed = true;
+    try app.tick(parent_fixed_step);
+    try testing.expectError(error.SubAppBusy, unload_refusal);
+    // The refusal changed nothing: the plugin, its child and the parent world are as they were.
+    try testing.expect(app.isPluginActive(FixedChildPlugin));
+    try testing.expect(app.state == .running);
+    try testing.expectEqual(entities_before, app.world.entity_count);
+    try testing.expect(app.subApp(unload_child) != null);
+    // The same step ticked the child after the refused unload, and the child keeps ticking.
+    try testing.expectEqual(@as(u32, 1), unload_child_fixed_runs);
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 2), unload_child_fixed_runs);
+    try testing.expectEqual(@as(u32, 0), unload_child_shutdowns);
+}
+
+test "A04 a plugin cleanup inside the parent's fixed loop defers the child removal to the end of the tick, once" {
+    unload_child_fixed_runs = 0;
+    unload_child_shutdowns = 0;
+    unload_armed = false;
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    test_app = &app;
+    defer test_app = null;
+    try app.addSystem(.{ .name = "a04.parent.stop_modules", .stage = .fixed_update, .run = stopModulesInFixedLoop });
+    try app.addPlugin(FixedChildPlugin);
+    try app.initialize();
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 1), unload_child_fixed_runs);
+
+    // The cleanup runs in the first of three steps. The child is marked then: the remaining steps skip it, and
+    // nothing destroys it inside the loop.
+    unload_armed = true;
+    try app.tick(3.0 * parent_fixed_step);
+    try testing.expectEqual(@as(u32, 1), unload_child_fixed_runs);
+    // The tick is over: the child is gone and was destroyed exactly once.
+    try testing.expect(app.subApp(unload_child) == null);
+    try testing.expectEqual(@as(u32, 1), unload_child_shutdowns);
+    try testing.expect(!app.isPluginActive(FixedChildPlugin));
+    try testing.expect(hasDeferralLog(&app));
+
+    // A later tick does not destroy it again.
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 1), unload_child_shutdowns);
+}
+
+test "A04 a plugin cleanup reached from the owned child's own tick defers its removal until that tick returns" {
+    unload_child_shutdowns = 0;
+    unload_armed = false;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    test_app = &app;
+    defer test_app = null;
+    try app.addPlugin(ManualChildPlugin);
+    try app.initialize();
+
+    unload_armed = true;
+    try app.tickSubApp(unload_child, 1.0 / 60.0);
+    // The cleanup ran while the child was busy. It was marked, not destroyed, and removed once the tick returned.
+    try testing.expect(app.subApp(unload_child) == null);
+    try testing.expectEqual(@as(u32, 1), unload_child_shutdowns);
+    try testing.expect(!app.isPluginActive(ManualChildPlugin));
+}
+
+test "A04 a plugin unload outside the fixed loop is unchanged: tryShutdown removes the fixed child once" {
+    unload_child_fixed_runs = 0;
+    unload_child_shutdowns = 0;
+    unload_armed = false;
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    try app.addPlugin(FixedChildPlugin);
+    try app.initialize();
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 1), unload_child_fixed_runs);
+
+    try app.tryShutdown();
+    try testing.expect(app.subApp(unload_child) == null);
+    try testing.expectEqual(@as(u32, 1), unload_child_shutdowns);
+    try testing.expect(app.state == .stopped);
+    try testing.expect(!app.isPluginActive(FixedChildPlugin));
+}
