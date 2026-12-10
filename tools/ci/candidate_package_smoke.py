@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 CANDIDATES = [
-    ("character", "character", "zig-module", "4e083c9aceefbbfc108b7026bd867d446fcab54f", []),
+    ("character", "character", "zig-module", "1f1247e1ca19e2507a057351aef0a24a9d2b92c4", []),
     ("navigation", "navigation_recast", "zig-module", "7e873961e654593deb6d57dca8f29b19c41ad2f0", ["character"]),
     ("scripting-python", "scripting_python", "runtime-provider", "3d862691b12bcea2c90d064bd4dc96c0aacc0b1c", []),
     ("ui-markup", "ui_markup", "zig-module", "106f35b456b02c905a539265037bf36ab82da744", []),

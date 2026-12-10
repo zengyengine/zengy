@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .character_pkg = .{
-            .url = "https://github.com/zengyengine/character/archive/d6592906878a7988c3efeca00109578dc1e5ef96.tar.gz",
-            .hash = "character-0.1.0-nz3rAYz4AQDoyz2w-j8WCtWRURXBXy0UPAtaaCwqLm_X",
+            .url = "https://github.com/zengyengine/character/archive/refs/tags/v0.2.0.tar.gz",
+            .hash = "N-V-__8AAAUIAgBanI2hW-pRuMSUTg5_UY-EvWRBf8r55sfN",
             .lazy = true,
         },
         .navigation_pkg = .{
