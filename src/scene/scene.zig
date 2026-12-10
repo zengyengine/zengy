@@ -100,36 +100,220 @@ pub const SceneSnapshot = struct {
 
     /// Restores captured entities, persistent GUIDs, transforms, and the parent hierarchy into `target_world`, which
     /// must be a world whose entities this call may create. Parent links are made with `graph.reparent`.
+    /// A parent outside the snapshot is dropped, as `ExternalRefPolicy.clear` does; `restoreWithPolicy` chooses another
+    /// treatment. Returns the number of restored entities.
     pub fn restore(self: *const SceneSnapshot, target_world: *engine.World) !usize {
-        _ = try target_world.registerComponent(Transform2D);
+        var load = try self.restoreWithPolicy(target_world, .{ .external_refs = .clear });
+        defer load.deinit();
+        return load.restored;
+    }
 
-        var guid_map = std.AutoHashMapUnmanaged(engine.EntityGuid, engine.EntityHandle).empty;
-        defer guid_map.deinit(self.allocator);
-        try guid_map.ensureTotalCapacity(self.allocator, @intCast(self.records.items.len));
+    /// Restores like `restore`, with `opts.external_refs` deciding every parent link whose parent GUID is not in the
+    /// snapshot. Links inside the snapshot always resolve through the snapshot's GUIDs. Every policy decision and every
+    /// validation is made before any entity is created, so those failures leave `target_world` unchanged. An allocation
+    /// failure while the entities are created or linked despawns the entities it made:
+    ///
+    /// - `.keep_external`: the parent must already be alive in `target_world` under that GUID, and the link is kept.
+    ///   Otherwise the call fails with `error.UnresolvedExternalReference`.
+    /// - `.clear`: the link is dropped and counted in `RestoreLoad.cleared`.
+    /// - `.error`: the call fails with `error.ExternalReference`, even when the parent is alive in `target_world`.
+    /// - `.defer_resolution`: a parent that is alive is linked at once. Otherwise the link is recorded in the returned
+    ///   `RestoreLoad`, and `RestoreLoad.resolvePending` connects it once an entity with that GUID exists.
+    ///
+    /// Before any change the call also fails with `error.InvalidEntityGuid` (a zero GUID), `error.DuplicateEntityGuid`
+    /// (a GUID repeated in the snapshot or already alive in `target_world`) and `error.HierarchyCycle` (a parent chain
+    /// that loops, or a self-parent). The caller finishes the returned `RestoreLoad` with `finish` and frees it with `deinit`.
+    pub fn restoreWithPolicy(self: *const SceneSnapshot, target_world: *engine.World, opts: RestoreOptions) !RestoreLoad {
+        const records = self.records.items;
+        var load = RestoreLoad{ .allocator = self.allocator, .restored = 0, .cleared = 0, .pending = .empty };
+        errdefer load.deinit();
 
-        for (self.records.items) |rec| {
-            const e = try target_world.spawn();
-            if (rec.guid != 0) {
-                target_world.guids.items[e.index] = rec.guid;
-                if (target_world.next_guid <= rec.guid) {
-                    target_world.next_guid = rec.guid + 1;
-                }
-                guid_map.putAssumeCapacity(rec.guid, e);
-            }
-            try target_world.set(e, Transform2D, rec.transform);
+        // Pass 1 reads the snapshot and the target world. Nothing in the target world changes yet.
+        var index_of = std.AutoHashMapUnmanaged(engine.EntityGuid, usize).empty;
+        defer index_of.deinit(self.allocator);
+        try index_of.ensureTotalCapacity(self.allocator, @intCast(records.len));
+        for (records, 0..) |rec, index| {
+            if (rec.guid == 0) return error.InvalidEntityGuid;
+            const entry = index_of.getOrPutAssumeCapacity(rec.guid);
+            if (entry.found_existing) return error.DuplicateEntityGuid;
+            entry.value_ptr.* = index;
+        }
+        var resident = std.AutoHashMapUnmanaged(engine.EntityGuid, engine.EntityHandle).empty;
+        defer resident.deinit(self.allocator);
+        try collectResident(target_world, self.allocator, &resident);
+        for (records) |rec| {
+            if (resident.contains(rec.guid)) return error.DuplicateEntityGuid;
         }
 
-        for (self.records.items) |rec| {
+        // Pass 2 decides every parent link. Only the loader's own pending list can change here, and only by allocation.
+        const internal_parent = try self.allocator.alloc(?usize, records.len);
+        defer self.allocator.free(internal_parent);
+        const resident_parent = try self.allocator.alloc(?engine.EntityHandle, records.len);
+        defer self.allocator.free(resident_parent);
+        @memset(internal_parent, null);
+        @memset(resident_parent, null);
+        for (records, 0..) |rec, index| {
             const p_guid = rec.parent_guid orelse continue;
-            const child_e = guid_map.get(rec.guid) orelse continue;
-            const parent_e = guid_map.get(p_guid) orelse continue;
-            if (!std.meta.eql(child_e, parent_e)) {
-                try graph.reparent(target_world, child_e, parent_e, .{});
+            if (p_guid == 0) return error.InvalidEntityGuid;
+            if (index_of.get(p_guid)) |parent_index| {
+                if (parent_index == index) return error.HierarchyCycle;
+                internal_parent[index] = parent_index;
+            } else if (resident.get(p_guid)) |alive_parent| {
+                switch (opts.external_refs) {
+                    .keep_external, .defer_resolution => resident_parent[index] = alive_parent,
+                    .clear => load.cleared += 1,
+                    .@"error" => return error.ExternalReference,
+                }
+            } else {
+                switch (opts.external_refs) {
+                    .keep_external => return error.UnresolvedExternalReference,
+                    .clear => load.cleared += 1,
+                    .@"error" => return error.ExternalReference,
+                    .defer_resolution => try load.pending.append(self.allocator, .{ .child = rec.guid, .parent = p_guid }),
+                }
             }
         }
-        return self.records.items.len;
+
+        // A parent chain inside the snapshot must end at a root. Each record is walked once: `state` is 1 while a chain
+        // is being walked and 2 once it is known to reach a root.
+        const state = try self.allocator.alloc(u8, records.len);
+        defer self.allocator.free(state);
+        @memset(state, 0);
+        for (0..records.len) |start| {
+            var current: ?usize = start;
+            while (current) |node| {
+                if (state[node] == 2) break;
+                if (state[node] == 1) return error.HierarchyCycle;
+                state[node] = 1;
+                current = internal_parent[node];
+            }
+            var done: ?usize = start;
+            while (done) |node| {
+                if (state[node] == 2) break;
+                state[node] = 2;
+                done = internal_parent[node];
+            }
+        }
+
+        // Pass 3 creates the entities, then their GUIDs and links. A failure after the first spawn despawns them all,
+        // and despawning an entity removes the links that were already made.
+        _ = try target_world.registerComponent(Transform2D);
+        const handles = try self.allocator.alloc(engine.EntityHandle, records.len);
+        defer self.allocator.free(handles);
+        var spawned: usize = 0;
+        errdefer for (handles[0..spawned]) |h| {
+            _ = target_world.despawn(h) catch {};
+        };
+        for (records, 0..) |rec, index| {
+            handles[index] = try target_world.spawn();
+            spawned += 1;
+            try target_world.set(handles[index], Transform2D, rec.transform);
+        }
+
+        const guid_records = try self.allocator.alloc(engine.World.GuidRestoreRecord, records.len);
+        defer self.allocator.free(guid_records);
+        for (records, 0..) |rec, index| guid_records[index] = .{ .entity = handles[index], .guid = rec.guid };
+        try target_world.restoreGuids(guid_records, null);
+
+        for (0..records.len) |index| {
+            const parent: ?engine.EntityHandle = if (internal_parent[index]) |p| handles[p] else resident_parent[index];
+            if (parent) |p| try graph.reparent(target_world, handles[index], p, .{});
+        }
+        load.restored = records.len;
+        return load;
     }
 };
+
+/// One parent link that `.defer_resolution` postponed. It names both ends by persistent GUID and holds no handle.
+pub const PendingLink = struct {
+    /// GUID of the restored child, whose entity the restore created.
+    child: engine.EntityGuid,
+    /// GUID of the parent, which did not exist when the link was deferred.
+    parent: engine.EntityGuid,
+};
+
+/// Options of `SceneSnapshot.restoreWithPolicy`. The default `.error` rejects every parent outside the snapshot.
+pub const RestoreOptions = struct {
+    /// Treatment of a parent link whose parent GUID is outside the snapshot; see `SceneSnapshot.restoreWithPolicy`.
+    external_refs: engine.ExternalRefPolicy = .@"error",
+};
+
+/// Loader context of one policy-aware scene restore. It owns the links that `.defer_resolution` postponed, so the
+/// pending list belongs to the load that needs it, not to the World. Call `resolvePending` after more entities are
+/// restored, then `finish` at the end of the load: `finish` fails with `error.UnresolvedDeferredReference` while a link
+/// is still pending, so no link is dropped silently. Free the context with `deinit`.
+pub const RestoreLoad = struct {
+    /// Allocator of the snapshot the load came from; owns `pending`.
+    allocator: std.mem.Allocator,
+    /// Entities the restore created.
+    restored: usize,
+    /// Parent links dropped by `.clear` because their parent lies outside the snapshot.
+    cleared: usize,
+    /// Links that wait for their parent, in snapshot order. Read them through `pendingLinks`.
+    pending: std.ArrayList(PendingLink),
+
+    /// Frees the pending list. It does not report pending links: `finish` does.
+    pub fn deinit(self: *RestoreLoad) void {
+        self.pending.deinit(self.allocator);
+    }
+
+    /// The links that still wait for their parent, in snapshot order. Valid until the next `resolvePending` or `deinit`.
+    pub fn pendingLinks(self: *const RestoreLoad) []const PendingLink {
+        return self.pending.items;
+    }
+
+    /// Connects every pending link whose child and parent are both alive in `world`, with `graph.reparent`, and returns
+    /// how many were connected. A link whose parent is still missing stays pending. If a connect fails, that link stays
+    /// pending, the error is returned, and the links connected before it stay connected.
+    pub fn resolvePending(self: *RestoreLoad, world: *engine.World) !usize {
+        if (self.pending.items.len == 0) return 0;
+        var resident = std.AutoHashMapUnmanaged(engine.EntityGuid, engine.EntityHandle).empty;
+        defer resident.deinit(self.allocator);
+        try collectResident(world, self.allocator, &resident);
+
+        var resolved: usize = 0;
+        var index: usize = 0;
+        while (index < self.pending.items.len) {
+            const link = self.pending.items[index];
+            const child = resident.get(link.child) orelse {
+                index += 1;
+                continue;
+            };
+            const parent = resident.get(link.parent) orelse {
+                index += 1;
+                continue;
+            };
+            try graph.reparent(world, child, parent, .{});
+            _ = self.pending.orderedRemove(index);
+            resolved += 1;
+        }
+        return resolved;
+    }
+
+    /// Ends the load. Fails with `error.UnresolvedDeferredReference` while any link is still pending, so the caller sees
+    /// the missing parents. The list is kept until `deinit`.
+    pub fn finish(self: *const RestoreLoad) error{UnresolvedDeferredReference}!void {
+        if (self.pending.items.len != 0) return error.UnresolvedDeferredReference;
+    }
+};
+
+/// Maps the persistent GUID of every alive entity of `world` to its handle. Alive entities carry GUIDs, so a duplicate
+/// GUID means a corrupt world and fails with `error.DuplicateEntityGuid`.
+fn collectResident(
+    world: *const engine.World,
+    allocator: std.mem.Allocator,
+    out: *std.AutoHashMapUnmanaged(engine.EntityGuid, engine.EntityHandle),
+) !void {
+    try out.ensureTotalCapacity(allocator, @intCast(world.entity_count));
+    for (world.alive_flags.items, 0..) |alive, index| {
+        if (!alive) continue;
+        const handle = engine.EntityHandle{ .index = @intCast(index), .generation = world.generations.items[index] };
+        const guid = world.getGuid(handle) orelse return error.MissingEntityGuid;
+        const entry = try out.getOrPut(allocator, guid);
+        if (entry.found_existing) return error.DuplicateEntityGuid;
+        entry.value_ptr.* = handle;
+    }
+}
 
 /// 2x3 affine matrix used for 2D transform composition, inversion, and decomposition.
 pub const Mat2D = struct {

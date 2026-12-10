@@ -82,8 +82,9 @@ pub const InstantiateOptions = struct {
     /// Treatment of `root_parent`, named with the policies of `World.cloneEntities`. `keep_external` links the roots
     /// under it, and a dead parent fails with `error.InvalidEntity`: unlike a clone, which drops stale references, the
     /// caller named this parent. `clear` leaves the roots unlinked. `error` fails with `error.ExternalReference`, or
-    /// `error.StaleExternalReference` for a dead parent. `instantiate` decides all of this before the first spawn;
-    /// streamed activation reports it while linking and rolls back.
+    /// `error.StaleExternalReference` for a dead parent. `.defer_resolution` is refused with `error.DeferredResolutionUnsupported`,
+    /// because a prefab instance has no loader to hold the pending link. `instantiate` decides all of this before the
+    /// first spawn; streamed activation reports it while linking and rolls back.
     external_refs: engine.relationships.ExternalRefPolicy = .keep_external,
     /// Creates each prefab link. Null (the default) links through the World's hierarchy owner (`graphLink`). A custom
     /// function replaces that owner for this instance, so the caller then owns the hierarchy.
@@ -664,6 +665,7 @@ fn linksToRootParent(world: *const engine.World, opts: InstantiateOptions) !bool
         .keep_external => if (alive) true else error.InvalidEntity,
         .clear => false,
         .@"error" => if (alive) error.ExternalReference else error.StaleExternalReference,
+        .defer_resolution => error.DeferredResolutionUnsupported,
     };
 }
 
@@ -691,6 +693,8 @@ pub fn commit(
     plan: *const Prepared,
     opts: InstantiateOptions,
 ) !Instance {
+    // A prefab has no loader that owns a pending list, so a deferred external parent is refused before any change.
+    if (opts.external_refs == .defer_resolution) return error.DeferredResolutionUnsupported;
     // Register every component type up front: the only step that can add pools.
     for (plan.entities) |pe| {
         for (pe.components) |c| {

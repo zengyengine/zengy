@@ -915,3 +915,166 @@ test "scene despawnNode orphan keeps the preserved global and leaves no detach m
     try app.tick(1.0 / 60.0);
     try testing.expectApproxEqAbs(@as(f32, 110), w.getConst(child, inc.GlobalTransform2D).?.tx, 0.001);
 }
+
+/// Source snapshot for the restore-policy tests: a three-level chain `root <- mid <- leaf`, and `orphan` under `anchor`.
+/// `anchor` has no Transform2D, so it stays outside the snapshot and `orphan`'s parent link is the one external reference.
+const PolicyFixture = struct {
+    snap: scene.SceneSnapshot,
+    root: engine.EntityGuid,
+    mid: engine.EntityGuid,
+    leaf: engine.EntityGuid,
+    orphan: engine.EntityGuid,
+    anchor: engine.EntityGuid,
+};
+
+fn policyFixture(allocator: std.mem.Allocator) !PolicyFixture {
+    var source = engine.World.init(allocator, .{ .index = 0, .generation = 1 });
+    defer source.deinit();
+    _ = try source.registerComponent(scene.Transform2D);
+    try scene.graph.registerHierarchy(&source);
+
+    const root = try source.spawn();
+    try source.set(root, scene.Transform2D, .{ .x = 1 });
+    const mid = try source.spawn();
+    try source.set(mid, scene.Transform2D, .{ .x = 2 });
+    try scene.graph.reparent(&source, mid, root, .{});
+    const leaf = try source.spawn();
+    try source.set(leaf, scene.Transform2D, .{ .x = 3 });
+    try scene.graph.reparent(&source, leaf, mid, .{});
+    const anchor = try source.spawn();
+    const orphan = try source.spawn();
+    try source.set(orphan, scene.Transform2D, .{ .x = 4 });
+    try scene.graph.reparent(&source, orphan, anchor, .{});
+
+    var snap = try scene.SceneSnapshot.capture(allocator, &source);
+    errdefer snap.deinit();
+    return .{
+        .snap = snap,
+        .root = source.getGuid(root).?,
+        .mid = source.getGuid(mid).?,
+        .leaf = source.getGuid(leaf).?,
+        .orphan = source.getGuid(orphan).?,
+        .anchor = source.getGuid(anchor).?,
+    };
+}
+
+/// Handle of the live entity of `world` with persistent GUID `guid`, or null.
+fn findByGuid(world: *const engine.World, guid: engine.EntityGuid) ?engine.EntityHandle {
+    for (world.alive_flags.items, 0..) |alive, index| {
+        if (!alive) continue;
+        const handle = engine.EntityHandle{ .index = @intCast(index), .generation = world.generations.items[index] };
+        if (world.getGuid(handle)) |found| {
+            if (found == guid) return handle;
+        }
+    }
+    return null;
+}
+
+/// GUID of the parent of `entity` in `world`, or null for a root.
+fn parentGuidOf(world: *const engine.World, entity: engine.EntityHandle) ?engine.EntityGuid {
+    const parent = scene.graph.parentOf(world, entity) orelse return null;
+    return world.getGuid(parent);
+}
+
+test "scene snapshot restore into a fresh world keeps a three-level hierarchy and remaps parents by GUID" {
+    var fx = try policyFixture(testing.allocator);
+    defer fx.snap.deinit();
+
+    var target = engine.World.init(testing.allocator, .{ .index = 1, .generation = 1 });
+    defer target.deinit();
+    var load = try fx.snap.restoreWithPolicy(&target, .{ .external_refs = .clear });
+    defer load.deinit();
+    try load.finish();
+    try testing.expectEqual(@as(usize, 4), load.restored);
+    try testing.expectEqual(@as(usize, 1), load.cleared);
+    try testing.expectEqual(@as(usize, 0), load.pendingLinks().len);
+
+    // Every GUID survives, and the same edges exist: leaf -> mid -> root, while the orphan has no parent in the snapshot.
+    const root = findByGuid(&target, fx.root).?;
+    const mid = findByGuid(&target, fx.mid).?;
+    const leaf = findByGuid(&target, fx.leaf).?;
+    try testing.expectEqual(@as(?engine.EntityGuid, null), parentGuidOf(&target, root));
+    try testing.expectEqual(@as(?engine.EntityGuid, fx.root), parentGuidOf(&target, mid));
+    try testing.expectEqual(@as(?engine.EntityGuid, fx.mid), parentGuidOf(&target, leaf));
+    try testing.expectEqual(@as(?engine.EntityGuid, null), parentGuidOf(&target, findByGuid(&target, fx.orphan).?));
+    try testing.expectEqual(@as(usize, 2), try target.relations.count(scene.graph.ChildOf));
+    try testing.expectEqual(@as(f32, 3), target.getConst(leaf, scene.Transform2D).?.x);
+}
+
+test "an external parent follows keep_external, clear, error, and defer_resolution in a scene restore" {
+    var fx = try policyFixture(testing.allocator);
+    defer fx.snap.deinit();
+
+    // keep_external and error: the anchor is not alive in a fresh world, so there is nothing to keep. Nothing is created.
+    var fresh = engine.World.init(testing.allocator, .{ .index = 1, .generation = 1 });
+    defer fresh.deinit();
+    try testing.expectError(error.UnresolvedExternalReference, fx.snap.restoreWithPolicy(&fresh, .{ .external_refs = .keep_external }));
+    try testing.expectError(error.ExternalReference, fx.snap.restoreWithPolicy(&fresh, .{ .external_refs = .@"error" }));
+    try testing.expectEqual(@as(usize, 0), fresh.entity_count);
+    try testing.expectEqual(@as(usize, 0), fresh.generations.items.len);
+
+    // With the anchor alive under its GUID, keep_external links the orphan to that handle. error still refuses it.
+    var with_anchor = engine.World.init(testing.allocator, .{ .index = 2, .generation = 1 });
+    defer with_anchor.deinit();
+    const anchor = try with_anchor.spawn();
+    try with_anchor.restoreGuids(&.{.{ .entity = anchor, .guid = fx.anchor }}, null);
+    try testing.expectError(error.ExternalReference, fx.snap.restoreWithPolicy(&with_anchor, .{ .external_refs = .@"error" }));
+    try testing.expectEqual(@as(usize, 1), with_anchor.entity_count);
+    {
+        var load = try fx.snap.restoreWithPolicy(&with_anchor, .{ .external_refs = .keep_external });
+        defer load.deinit();
+        try load.finish();
+        try testing.expectEqual(@as(usize, 0), load.cleared);
+        const orphan = findByGuid(&with_anchor, fx.orphan).?;
+        try testing.expect(std.meta.eql(anchor, scene.graph.parentOf(&with_anchor, orphan).?));
+    }
+
+    // defer_resolution: the orphan waits in the loader, and its link is connected once an entity with the anchor GUID exists.
+    var later = engine.World.init(testing.allocator, .{ .index = 3, .generation = 1 });
+    defer later.deinit();
+    var deferred = try fx.snap.restoreWithPolicy(&later, .{ .external_refs = .defer_resolution });
+    defer deferred.deinit();
+    try testing.expectEqual(@as(usize, 4), deferred.restored);
+    try testing.expectEqual(@as(usize, 1), deferred.pendingLinks().len);
+    try testing.expectEqual(fx.orphan, deferred.pendingLinks()[0].child);
+    try testing.expectEqual(fx.anchor, deferred.pendingLinks()[0].parent);
+    try testing.expectError(error.UnresolvedDeferredReference, deferred.finish());
+    try testing.expectEqual(@as(usize, 0), try deferred.resolvePending(&later));
+    const late_anchor = try later.spawn();
+    try later.restoreGuids(&.{.{ .entity = late_anchor, .guid = fx.anchor }}, null);
+    try testing.expectEqual(@as(usize, 1), try deferred.resolvePending(&later));
+    try deferred.finish();
+    try testing.expectEqual(@as(usize, 0), deferred.pendingLinks().len);
+    try testing.expect(std.meta.eql(late_anchor, scene.graph.parentOf(&later, findByGuid(&later, fx.orphan).?).?));
+
+    // A parent that never appears is reported by finish. The other entities were still restored.
+    var absent = engine.World.init(testing.allocator, .{ .index = 4, .generation = 1 });
+    defer absent.deinit();
+    var stuck = try fx.snap.restoreWithPolicy(&absent, .{ .external_refs = .defer_resolution });
+    defer stuck.deinit();
+    try testing.expectEqual(@as(usize, 0), try stuck.resolvePending(&absent));
+    try testing.expectError(error.UnresolvedDeferredReference, stuck.finish());
+    try testing.expectEqual(@as(usize, 1), stuck.pendingLinks().len);
+    try testing.expectEqual(@as(usize, 4), absent.entity_count);
+}
+
+test "scene restore refuses an alive GUID and a parent cycle before creating any entity" {
+    var fx = try policyFixture(testing.allocator);
+    defer fx.snap.deinit();
+
+    var target = engine.World.init(testing.allocator, .{ .index = 1, .generation = 1 });
+    defer target.deinit();
+    var first = try fx.snap.restoreWithPolicy(&target, .{ .external_refs = .clear });
+    first.deinit();
+    try testing.expectError(error.DuplicateEntityGuid, fx.snap.restoreWithPolicy(&target, .{ .external_refs = .clear }));
+    try testing.expectEqual(@as(usize, 4), target.entity_count);
+
+    // The root names the leaf as its parent, so root -> leaf -> mid -> root loops.
+    for (fx.snap.records.items) |*rec| {
+        if (rec.guid == fx.root) rec.parent_guid = fx.leaf;
+    }
+    var cyclic = engine.World.init(testing.allocator, .{ .index = 2, .generation = 1 });
+    defer cyclic.deinit();
+    try testing.expectError(error.HierarchyCycle, fx.snap.restoreWithPolicy(&cyclic, .{ .external_refs = .clear }));
+    try testing.expectEqual(@as(usize, 0), cyclic.entity_count);
+}
