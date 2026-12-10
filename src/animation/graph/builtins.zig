@@ -7,7 +7,8 @@
 //! adapter feeds the existing deterministic controller state machine's selected state to the graph's per-instance
 //! crossfade node; controller transitions remain the source of conditions and priorities. IK solvers are not wrapped
 //! because their public functions take world-space vectors, not poses. Skeleton layer nodes consume runtime Animator
-//! masks; authored mask data and retargeting are not part of this slice.
+//! masks; authored mask data and retargeting are not part of this slice. `event_signal` emits an identified
+//! signal when its scalar trigger crosses from low to high.
 
 const std = @import("std");
 const graph = @import("graph.zig");
@@ -114,6 +115,8 @@ pub const STATE_MACHINE_ID = "builtin.state_machine";
 pub const ANIMATOR_STATE_ID = "builtin.animator_state";
 /// Type ID of the skeleton node that copies a base skeleton and replaces one target with a pose input.
 pub const SKELETON_SET_BONE_ID = "builtin.skeleton_set_bone";
+/// Type ID of a scalar-triggered rising-edge graph signal node.
+pub const EVENT_SIGNAL_ID = "builtin.event_signal";
 
 const constant_scalar_params = [_]ParamDesc{
     .{ .name = "value", .kind = .scalar, .default = .{ .scalar = 0 } },
@@ -228,6 +231,12 @@ const skeleton_set_bone_inputs = [_]PinDesc{
 };
 const skeleton_set_bone_params = [_]ParamDesc{
     .{ .name = "target", .kind = .target },
+};
+const event_signal_inputs = [_]PinDesc{
+    .{ .name = "trigger", .pin_type = .scalar },
+};
+const event_signal_params = [_]ParamDesc{
+    .{ .name = "event_id", .kind = .scalar, .default = .{ .scalar = 0 } },
 };
 const layer_params = [_]ParamDesc{
     .{ .name = "default_weight", .kind = .scalar, .default = .{ .scalar = 1.0 } },
@@ -365,6 +374,14 @@ const skeleton_set_bone_desc: NodeDescriptor = .{
     .params = &skeleton_set_bone_params,
     .evaluate = evalSkeletonSetBone,
 };
+const event_signal_desc: NodeDescriptor = .{
+    .id = EVENT_SIGNAL_ID,
+    .inputs = &event_signal_inputs,
+    .params = &event_signal_params,
+    .state_size = @sizeOf(EventSignalState),
+    .evaluate = evalEventSignal,
+    .validate = validateEventSignal,
+};
 
 /// Registers every built-in node type in `registry`, in the order listed in this file. The newest types come
 /// last so the registry indices of older types do not change.
@@ -389,6 +406,7 @@ pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.Reg
     _ = try registry.register(state_machine_desc);
     _ = try registry.register(animator_state_desc);
     _ = try registry.register(skeleton_set_bone_desc);
+    _ = try registry.register(event_signal_desc);
 }
 
 const StateMachineNodeState = struct {
@@ -400,6 +418,31 @@ const StateMachineNodeState = struct {
     outgoing_pose: BonePose = .{},
     last_pose: BonePose = .{},
 };
+
+const EventSignalState = struct { was_high: bool = false };
+
+fn validateEventSignal(params: []const graph.ParamValue) node_registry.ValidateError!void {
+    const id = switch (params[0]) {
+        .scalar => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    if (!std.math.isFinite(id) or id < 0 or id >= 4_294_967_296.0 or @trunc(id) != id)
+        return error.InvalidParamValue;
+}
+
+fn evalEventSignal(ctx: *const NodeContext) NodeError!?PinValue {
+    if (ctx.node_state.len != @sizeOf(EventSignalState)) return error.MissingNodeState;
+    const state: *EventSignalState = @ptrCast(@alignCast(ctx.node_state.ptr));
+    const trigger = try requiredScalar(ctx.inputs[0] orelse return error.MissingInput);
+    const high = std.math.isFinite(trigger) and trigger >= 0.5;
+    if (high and !state.was_high) {
+        const id_float = try scalarParam(ctx, 0);
+        const event_id: u32 = @intFromFloat(id_float);
+        if (ctx.event_sink) |sink| sink.emit(sink.userdata, event_id, ctx.time_s, ctx.node_hash);
+    }
+    state.was_high = high;
+    return null;
+}
 
 fn validateStateMachine(params: []const graph.ParamValue) node_registry.ValidateError!void {
     const duration = switch (params[0]) {

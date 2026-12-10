@@ -28,6 +28,13 @@ pub const NodeError = error{
     InvalidParamValue,
 };
 
+/// Callback used by event-producing nodes. Event IDs are authored values; node hashes are stable for
+/// the lifetime of a graph source, and time is the graph time of the current evaluation.
+pub const EventSink = struct {
+    userdata: *anyopaque,
+    emit: *const fn (userdata: *anyopaque, event_id: u32, time_s: f64, node_hash: u64) void,
+};
+
 /// Read-only data for one node evaluation. The evaluator builds it on the stack for each call;
 /// the slices and pointers are valid only during that call.
 pub const NodeContext = struct {
@@ -54,6 +61,10 @@ pub const NodeContext = struct {
     /// `NodeDescriptor.state_size`, it stays aligned to 16 bytes, and it is valid only during evaluation.
     /// Nodes must store only bounded value state here; the evaluator frees it with the graph instance.
     node_state: []u8 = &.{},
+    /// Optional bounded event sink for nodes that produce graph signals.
+    event_sink: ?EventSink = null,
+    /// Stable hash of the currently evaluated node name.
+    node_hash: u64 = 0,
 };
 
 /// Evaluate callback. Returns the output value, or `null` for a node without an output pin.

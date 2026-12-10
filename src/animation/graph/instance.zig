@@ -50,6 +50,7 @@ pub const GraphInstance = struct {
     pub const Event = union(enum) {
         state_transition: struct { layer: u8, from_state: u32, to_state: u32 },
         clip_marker: ClipMarkerEvent,
+        graph_signal: struct { event_id: u32, time_s: f64, node_hash: u64 },
     };
     /// Allocator for the instance's arrays and evaluator storage.
     allocator: std.mem.Allocator,
@@ -79,6 +80,9 @@ pub const GraphInstance = struct {
     event_len: usize = 0,
     /// Number of events dropped because the queue or payload bounds were exceeded, plus one for a scan-budget truncation.
     dropped_events: u64 = 0,
+    staged_events: [event_capacity]?Event = @splat(null),
+    staged_event_len: usize = 0,
+    staged_event_drops: u64 = 0,
     observed_states: [4]?u32 = @splat(null),
     has_evaluated: bool = false,
 
@@ -308,6 +312,8 @@ pub const GraphInstance = struct {
                 null;
         }
         const previous_time_s = self.time_s;
+        self.staged_event_len = 0;
+        self.staged_event_drops = 0;
         const value = try self.eval.evaluateWithPoseAndMasks(
             &self.plan,
             self.clip_payloads,
@@ -315,11 +321,41 @@ pub const GraphInstance = struct {
             self.runtime_masks,
             delta_s,
             next_time_s,
+            .{ .userdata = self, .emit = stageGraphSignal },
         );
+        for (self.staged_events[0..self.staged_event_len]) |maybe_event| {
+            if (maybe_event) |event| self.queueEvent(event);
+        }
+        self.dropped_events += self.staged_event_drops;
+        self.staged_event_len = 0;
         self.collectClipMarkers(previous_time_s, next_time_s, !self.has_evaluated);
         self.time_s = next_time_s;
         self.has_evaluated = true;
         return value;
+    }
+
+    fn stageGraphSignal(userdata: *anyopaque, event_id: u32, time_s: f64, node_hash: u64) void {
+        const self: *GraphInstance = @ptrCast(@alignCast(userdata));
+        if (self.staged_event_len == event_capacity) {
+            self.staged_event_drops += 1;
+            return;
+        }
+        self.staged_events[self.staged_event_len] = .{ .graph_signal = .{
+            .event_id = event_id,
+            .time_s = time_s,
+            .node_hash = node_hash,
+        } };
+        self.staged_event_len += 1;
+    }
+
+    fn queueEvent(self: *GraphInstance, event: Event) void {
+        if (self.event_len == event_capacity) {
+            self.dropped_events += 1;
+            return;
+        }
+        const tail = (self.event_head + self.event_len) % event_capacity;
+        self.events[tail] = event;
+        self.event_len += 1;
     }
 
     fn collectClipMarkers(self: *GraphInstance, previous_time_s: f64, next_time_s: f64, first_evaluation: bool) void {

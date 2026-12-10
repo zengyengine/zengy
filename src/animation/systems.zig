@@ -53,6 +53,14 @@ pub const GraphClipMarkerEventPayload = struct {
     time_s: f32,
 };
 
+/// Payload posted as `animation.graph_signal` when a graph event node sees a rising edge.
+pub const GraphSignalEventPayload = struct {
+    animator: engine.EntityHandle,
+    event_id: u32,
+    time_s: f64,
+    node_hash: u64,
+};
+
 const TargetGatherEntry = struct {
     entity: engine.EntityHandle,
     target_id: clip_mod.TargetId,
@@ -2093,6 +2101,19 @@ fn drainGraphEvents(
                     marker.payload[0..marker.payload_len]
                 else
                     std.mem.asBytes(&fallback),
+                .entity_handle = @bitCast(entity),
+            });
+        },
+        .graph_signal => |signal| {
+            const payload = GraphSignalEventPayload{
+                .animator = entity,
+                .event_id = signal.event_id,
+                .time_s = signal.time_s,
+                .node_hash = signal.node_hash,
+            };
+            try ctx.events.post(.{
+                .name = "animation.graph_signal",
+                .payload = std.mem.asBytes(&payload),
                 .entity_handle = @bitCast(entity),
             });
         },

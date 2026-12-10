@@ -81,6 +81,48 @@ test "blend of two constant poses evaluates to the expected value" {
     try testing.expectApproxEqAbs(@as(f32, 1.0), value.pose.scale[0], 1e-5);
 }
 
+test "graph event signal emits once per rising edge and preserves evaluation time" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+
+    var builder = animation.GraphBuilder.init(testing.allocator);
+    defer builder.deinit();
+    try builder.addNode("trigger", builtins.CONSTANT_SCALAR_ID, &.{.{ .name = "value", .value = .{ .scalar = 0 } }});
+    try builder.addNode("signal", builtins.EVENT_SIGNAL_ID, &.{.{ .name = "event_id", .value = .{ .scalar = 42 } }});
+    try addConstPose(&builder, "pose", 0);
+    try builder.addNode("result", builtins.OUTPUT_ID, &.{});
+    try builder.connect("trigger", "out", "signal", "trigger");
+    try builder.connect("pose", "out", "result", "in");
+    try builder.setOutput("result");
+    var asset = builder.finish();
+    defer asset.deinit();
+    const plan = try animation.compileGraph(testing.allocator, &registry, &asset, null);
+    var instance = try animation.GraphInstance.init(testing.allocator, &service, owner, plan);
+    defer _ = instance.deinit();
+
+    _ = try instance.evaluate(0);
+    try testing.expect(instance.popEvent() == null);
+    try instance.setParam("trigger", "value", .{ .scalar = 1 });
+    _ = try instance.evaluate(0.25);
+    _ = try instance.evaluate(0.25);
+    const first = instance.popEvent().?;
+    try testing.expect(first == .graph_signal);
+    try testing.expectEqual(@as(u32, 42), first.graph_signal.event_id);
+    try testing.expectApproxEqAbs(@as(f64, 0.25), first.graph_signal.time_s, 1e-9);
+    try testing.expect(instance.popEvent() == null);
+
+    try instance.setParam("trigger", "value", .{ .scalar = 0 });
+    _ = try instance.evaluate(0.1);
+    try instance.setParam("trigger", "value", .{ .scalar = 1 });
+    _ = try instance.evaluate(0.1);
+    const second = instance.popEvent().?;
+    try testing.expect(second == .graph_signal);
+    try testing.expectApproxEqAbs(@as(f64, 0.7), second.graph_signal.time_s, 1e-7);
+    try testing.expect(instance.popEvent() == null);
+}
+
 test "graph instance parameters are mutable per instance and validated by node and parameter name" {
     var registry = try builtinRegistry();
     defer registry.deinit();
