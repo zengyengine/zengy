@@ -17,6 +17,18 @@ const Clip = animation.AnimationClip;
 const BonePose = animation.BonePose;
 const LocalTransform3D = scene.incremental.LocalTransform3D;
 
+const CapturedGraphTransition = struct {
+    count: usize = 0,
+    payload: animation.GraphStateTransitionEventPayload = undefined,
+};
+
+fn captureGraphTransition(user_data: ?*anyopaque, event: engine.EventEnvelope) void {
+    const captured: *CapturedGraphTransition = @ptrCast(@alignCast(user_data.?));
+    if (event.payload.len != @sizeOf(animation.GraphStateTransitionEventPayload)) return;
+    @memcpy(std.mem.asBytes(&captured.payload), event.payload);
+    captured.count += 1;
+}
+
 const owner: u64 = 9001;
 const dt: f32 = 0.25;
 const clip_uri = "project://anim/graph_driver.bin";
@@ -789,6 +801,8 @@ test "Animator graph state adapter follows deterministic controller conditions a
         .state_machines = &state_machines,
     });
     h.animator().controller_id = controller;
+    var captured_transition: CapturedGraphTransition = .{};
+    _ = try h.app.events.subscribe(owner, "animation.graph_state_transition", captureGraphTransition, &captured_transition);
 
     var registry = try builtinRegistry();
     defer registry.deinit();
@@ -830,6 +844,10 @@ test "Animator graph state adapter follows deterministic controller conditions a
 
     try h.tick();
     try testing.expectEqual(@as(u32, 20), h.animator().layers[0].state_machine.current_state);
+    try testing.expectEqual(@as(usize, 1), captured_transition.count);
+    try testing.expectEqual(@as(u32, 10), captured_transition.payload.from_state);
+    try testing.expectEqual(@as(u32, 20), captured_transition.payload.to_state);
+    try testing.expectEqual(@as(u8, 0), captured_transition.payload.layer);
     try testing.expectApproxEqAbs(@as(f32, 5), h.service().getAnimatorPose(h.rig).?.getPose(0).translation[0], 0.0001);
     try testing.expectApproxEqAbs(@as(f32, 0), h.service().getAnimatorPose(h.rig).?.getPose(1).translation[0], 0.0001);
 

@@ -2,8 +2,8 @@
 //!
 //! A `GraphInstance` owns a `CompiledPlan`, an `Evaluator`, and one `AssetLease` per clip parameter
 //! (A05). The leases keep referenced clips loaded for as long as the instance lives. An Animator pose
-//! can be passed per evaluation (`evaluateWithPose`) and is borrowed, never stored. Per-entity state,
-//! transitions and clocks beyond graph time are not part of this slice.
+//! can be passed per evaluation (`evaluateWithPose`) and is borrowed, never stored. Animator state changes
+//! observed by graph adapters are retained in a bounded, allocation-free event queue.
 
 const std = @import("std");
 const assets = @import("assets");
@@ -31,6 +31,10 @@ pub const InstanceError = error{
 /// Not thread-safe: use it from the thread that owns the asset service. The asset service must
 /// outlive the instance, and `deinit` must run before the service is torn down.
 pub const GraphInstance = struct {
+    const event_capacity = 16;
+    pub const Event = union(enum) {
+        state_transition: struct { layer: u8, from_state: u32, to_state: u32 },
+    };
     /// Allocator for the instance's arrays and evaluator storage.
     allocator: std.mem.Allocator,
     /// Asset service that resolves the clip leases. Must outlive the instance.
@@ -49,6 +53,12 @@ pub const GraphInstance = struct {
     clip_payloads: []?*const graph.AnimationClip,
     /// Accumulated graph time in seconds.
     time_s: f64 = 0,
+    events: [event_capacity]Event = undefined,
+    event_head: usize = 0,
+    event_len: usize = 0,
+    /// Number of transition events dropped because the fixed queue was full.
+    dropped_events: u64 = 0,
+    observed_states: [4]?u32 = @splat(null),
 
     /// Takes ownership of `plan` and acquires one lease per clip parameter, owned by `owner`.
     /// On error, `plan` is freed and every lease already acquired is released, so nothing leaks.
@@ -111,6 +121,35 @@ pub const GraphInstance = struct {
         self.plan.deinit();
         self.* = undefined;
         return leaked;
+    }
+
+    /// Records a state change once per Animator layer. The bounded queue drops newest events when full.
+    /// Does not allocate. Returns whether a transition event was queued.
+    pub fn observeAnimatorState(self: *GraphInstance, layer: u8, state_id: u32) bool {
+        if (layer >= self.observed_states.len) return false;
+        const previous = self.observed_states[layer];
+        self.observed_states[layer] = state_id;
+        if (previous) |from| {
+            if (from == state_id) return false;
+            if (self.event_len == event_capacity) {
+                self.dropped_events += 1;
+                return false;
+            }
+            const tail = (self.event_head + self.event_len) % event_capacity;
+            self.events[tail] = .{ .state_transition = .{ .layer = layer, .from_state = from, .to_state = state_id } };
+            self.event_len += 1;
+            return true;
+        }
+        return false;
+    }
+
+    /// Removes and returns the oldest pending event, preserving transition order.
+    pub fn popEvent(self: *GraphInstance) ?Event {
+        if (self.event_len == 0) return null;
+        const event = self.events[self.event_head];
+        self.event_head = (self.event_head + 1) % event_capacity;
+        self.event_len -= 1;
+        return event;
     }
 
     /// Refreshes clip payloads from their leases and evaluates the plan once at graph time plus `delta_s`.

@@ -45,6 +45,7 @@ pub const AnimationGraph = player.AnimationGraph;
 pub const AnimationService = systems.AnimationService;
 pub const LoadedControllerAsset = systems.LoadedControllerAsset;
 pub const AnimationEventPayload = systems.AnimationEventPayload;
+pub const GraphStateTransitionEventPayload = systems.GraphStateTransitionEventPayload;
 pub const evaluateGraphNode = systems.evaluateGraphNode;
 pub const registerWithAssetService = systems.registerWithAssetService;
 pub const animatorAdvanceSystem = systems.animatorAdvanceSystem;

@@ -36,6 +36,14 @@ pub const AnimationEventPayload = struct {
     weight: f32,
 };
 
+/// Payload posted as `animation.graph_state_transition` after automatic graph evaluation.
+pub const GraphStateTransitionEventPayload = struct {
+    animator: engine.EntityHandle,
+    layer: u8,
+    from_state: u32,
+    to_state: u32,
+};
+
 const TargetGatherEntry = struct {
     entity: engine.EntityHandle,
     target_id: clip_mod.TargetId,
@@ -1927,6 +1935,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                 rt.graph_root_target = anim.root_bone_target;
             }
             try evaluateRegisteredGraph(graph_instance, &rt.pose_buffer, &rt.blend_pose_a, eff_dt);
+            try drainGraphEvents(ctx, graph_instance, row.entity);
             if (anim.root_bone_target != 0) {
                 if (rt.pose_buffer.findBoneByTargetId(anim.root_bone_target)) |root_index| {
                     rt.graph_root_extractor.notifyState(anim.layers[0].state_machine.current_state);
@@ -1982,8 +1991,31 @@ fn updateAnimatorGraphState(
         }
         const selected = state_index orelse return error.InvalidAnimatorGraphState;
         if (selected >= 7) return error.GraphStateCapacityExceeded;
+        _ = instance.observeAnimatorState(@intCast(layer_index), current_state);
         try instance.setParam(step.node_name, "state_index", .{ .scalar = @floatFromInt(selected) });
     }
+}
+
+fn drainGraphEvents(
+    ctx: *engine.SystemContext,
+    instance: *graph_instance_mod.GraphInstance,
+    entity: engine.EntityHandle,
+) !void {
+    while (instance.popEvent()) |event| switch (event) {
+        .state_transition => |transition| {
+            const payload = GraphStateTransitionEventPayload{
+                .animator = entity,
+                .layer = transition.layer,
+                .from_state = transition.from_state,
+                .to_state = transition.to_state,
+            };
+            try ctx.events.post(.{
+                .name = "animation.graph_state_transition",
+                .payload = std.mem.asBytes(&payload),
+                .entity_handle = @bitCast(entity),
+            });
+        },
+    };
 }
 
 fn paramValue(names: []const []const u8, values: []const @import("graph/graph.zig").ParamValue, wanted: []const u8) ?@import("graph/graph.zig").ParamValue {
