@@ -76,6 +76,23 @@ pub fn writeParsed(allocator: std.mem.Allocator, def: *const Definition) WriteEr
     return allocator.dupe(u8, source.text);
 }
 
+/// Resolves a ZSN source document and writes its resulting composition as one canonical, flattened ZSN v1 document.
+/// Included documents, parameters and patches are applied during parsing; the result can therefore be loaded without
+/// an include resolver. This deliberately drops authored source structure in the output. Use `writeParsed` when that
+/// source provenance must be preserved. The included document bytes only need to remain alive during this call.
+/// Errors: every `zsn.ParseError` and `WriteError`.
+pub fn writeExpanded(
+    allocator: std.mem.Allocator,
+    catalog: *const binding.Catalog,
+    source: []const u8,
+    parse_options: zsn.Options,
+    diagnostic: ?*zsn.ParseDiagnostic,
+) (zsn.ParseError || WriteError)![]u8 {
+    var resolved = try zsn.parse(allocator, source, catalog, parse_options, diagnostic);
+    defer resolved.deinit();
+    return writeAlloc(allocator, catalog, &resolved, .{ .limits = parse_options.limits });
+}
+
 /// Options of the writer.
 pub const Options = struct {
     /// Bounds that the written document must satisfy. With the same limits, `zsn.parse` accepts the output.

@@ -1576,6 +1576,48 @@ test "a patch changes only its named fields of an included node" {
     try expectRoundTrip(&patched);
 }
 
+test "canonical expansion resolves and inlines nested includes, arguments, and patches" {
+    const source =
+        \\zsn 2;
+        \\scene Outer {
+        \\    include "project://scenes/middle.zsn#Middle" as base;
+        \\    patch base/inner/leaf test.Weapon { damage: 31 }
+        \\}
+    ;
+    var documents: TestDocuments = .{ .entries = &document_entries };
+    const expanded = try zsn_writer.writeExpanded(testing.allocator, &catalog, source, .{
+        .resolver = documents.resolver(),
+    }, null);
+    defer testing.allocator.free(expanded);
+
+    try testing.expectEqual(@as(usize, 2), documents.requests);
+    try testing.expect(std.mem.startsWith(u8, expanded, "zsn 1;\n"));
+    try testing.expect(std.mem.indexOf(u8, expanded, "include ") == null);
+    try testing.expect(std.mem.indexOf(u8, expanded, "patch ") == null);
+    try testing.expect(std.mem.indexOf(u8, expanded, "entity \"base.inner.leaf\"") != null);
+    try testing.expect(std.mem.indexOf(u8, expanded, "damage: 31") != null);
+
+    var expected_documents: TestDocuments = .{ .entries = &document_entries };
+    var expected = try parseComposed(source, &expected_documents);
+    defer expected.deinit();
+    var self_contained = try parseSource(expanded);
+    defer self_contained.deinit();
+    try expectSameFingerprint(&expected, &self_contained);
+}
+
+test "canonical expansion reports include resolution errors and preserves diagnostics" {
+    var diagnostic: zsn.ParseDiagnostic = .{};
+    try testing.expectError(error.NoIncludeResolver, zsn_writer.writeExpanded(
+        testing.allocator,
+        &catalog,
+        elite_patched_source,
+        .{},
+        &diagnostic,
+    ));
+    try testing.expectEqual(@as(u32, 0), diagnostic.trace_len);
+    try testing.expect(diagnostic.message.len != 0);
+}
+
 test "a v2 patch can target a node through multiple include aliases" {
     var documents: TestDocuments = .{ .entries = &document_entries };
     const source =
