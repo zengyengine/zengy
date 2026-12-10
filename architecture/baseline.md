@@ -85,12 +85,12 @@ The current suite thoroughly measures micro-kernels (`World`, 2-component query,
 
 | Domain | Baseline Coverage Today | Missing A10 Benchmark Target | Target Gate Direction |
 | :--- | :--- | :--- | :--- |
-| **ECS Multi-Component & Filtered Queries** | 2-component dense query (`Position`, `Velocity`) | Wide 6–8 component read/write/optional/changed/without queries across fragmented entity populations | Median throughput, zero unexpected allocations in steady state |
-| **Structural & Hook Churn** | `spawn+set`, `CommandBuffer.apply`, `Despawn` (up to 400 types) | Continuous spawn/insert/remove/despawn churn with `required_components` and `ComponentHooks` active | Bounded ns/op variance without quadratic table migration stalls |
+| **ECS Multi-Component & Filtered Queries** | 2-component dense query plus 50k-entity absent-component filter, 25% excluded | Wide 6–8 component read/write/optional/changed/without queries across fragmented entity populations | Median throughput, zero unexpected allocations in steady state |
+| **Structural & Hook Churn** | `spawn+set`, `CommandBuffer.apply`, `Despawn` (up to 400 types), and add/insert/replace/remove/despawn component hook churn | `required_components` interactions and table-migration stalls under sustained churn | Bounded ns/op variance without quadratic table migration stalls |
 | **Deep 3D Transform Hierarchies** | `Scene2D` chain depth `8000` & incremental subtree `10101` | 3D `LocalTransform3D` -> `GlobalTransform3D` deep/wide subtrees with mixed static vs dirty branches | Sub-millisecond idle & proportional dirty-subtree scaling |
 | **Asset & Prefab Streaming** | None (`test-assets` / `streaming` unit tests only) | `"ZPFB"` v2 prefab decode/instantiate + `CellStreamer` budgeted ticks with dependency readiness | Stable per-frame millisecond budget, zero leak under GPA |
 | **Prism Render Extraction** | None (`render_2d` / `render_3d` unit tests only) | Headless extraction sorting, frustum culling, `RenderLayers` filtering, `PassGraph` DAG build (`10k+` drawables) | Bounded CPU extraction budget fitting 60/120 Hz frame envelopes |
-| **UI Layout & Reactive Bindings** | `UiTree` layout+paint (`1k` nodes) | `BindingStore` fan-out reactivity, virtualized scrolling grid updates, deep flex containers | Consistent sub-millisecond UI update/layout cost |
+| **UI Layout & Reactive Bindings** | `UiTree` layout+paint (`1k` nodes) and `BindingStore` fan-out (`10k` listeners × 50 updates) | Virtualized scrolling grid updates and deep flex containers | Consistent sub-millisecond UI update/layout cost |
 
 ## 5. A10 Continuation Snapshot (Windows)
 
@@ -105,7 +105,7 @@ This supplementary run records the implementation-branch benchmark state; it doe
 | Command | `zig build run-bench -Doptimize=ReleaseFast` |
 | Raw output | [`a10-benchmark-windows.txt`](./a10-benchmark-windows.txt) |
 
-The full workload completed successfully and recorded p50/p95 timing rows for relationships, entity cloning, schedules, scene IR, render extraction, asset references, animation graphs, ECS scaling/churn, reflection, prefab instancing and scene hot reload. The `CountingAllocator` now tracks live allocation lengths by pointer across allocation, resize, remap and free; all emitted peak-live values in this run are finite. The timing output is a single local run, not a regression threshold or a cross-platform claim.
+The full workload completed successfully and recorded p50/p95 timing rows for relationships, entity cloning, schedules, scene IR, render extraction, asset references, animation graphs, ECS scaling/churn, reflection, prefab instancing, scene hot reload, UI binding fan-out, filtered queries and hook churn. The `CountingAllocator` now synchronizes its pointer-size map and counters across worker threads; every section reported `live=0`, `untracked_free=0` and a finite peak-live value. The timing output is a single local run, not a regression threshold or a cross-platform claim.
 
 | Added workload | p50 | p95 |
 | :--- | ---: | ---: |
@@ -117,5 +117,8 @@ The full workload completed successfully and recorded p50/p95 timing rows for re
 | Render extract (10k instances, 100% dirty) | `113,859.5 ns` | `124,987.5 ns` |
 | Prefab commit (1k entities) | `10,241,175 ns` | `12,199,825 ns` |
 | Scene hot reload (1k nodes, 100% changed) | `7,220,740 ns` | `7,845,830 ns` |
+| UI binding fan-out (10k listeners × 50 updates) | `31,654,674 ns` | `34,453,592 ns` |
+| Filtered ECS query (50k entities × 20 iterations; ns/candidate) | `3.2 ns` | `3.4 ns` |
+| Component hook churn (10k entities × 9 callbacks; ns/hook) | `31.5 ns` | `32.7 ns` |
 
-The added suite closes the first-pass gaps for relationships, clone, frame scheduling, scene IR, render extraction, asset leases, animation evaluation, ECS scale/churn, reflection, prefab instance prepare/commit and scene reload. Wide filtered queries, hook-heavy churn, deep 3D transform propagation, cell-streaming budgets, Prism pass-graph scaling, reactive UI fan-out, and repeated-run/platform matrices still need dedicated evidence.
+The added suite closes the first-pass gaps for relationships, clone, frame scheduling, scene IR, render extraction, asset leases, animation evaluation, ECS scale/churn, reflection, prefab prepare/commit, scene reload, wide filtered queries, component hook lifecycle churn and reactive UI fan-out. Deep 3D transform propagation, cell-streaming budgets, Prism pass-graph scaling, broader multi-component query mixes and repeated-run/platform matrices still need dedicated evidence.
