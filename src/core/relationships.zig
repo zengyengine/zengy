@@ -928,6 +928,8 @@ pub const UnloadError = error{ RelationshipInUse, RelationRemovalRefused };
 pub const Registry = struct {
     allocator: std.mem.Allocator,
     entries: std.AutoHashMapUnmanaged(usize, Entry) = .empty,
+    /// World whose entity handles are stored in the registered sets. The first successful registration binds it.
+    bound_world: ?*world_mod.World = null,
     /// When true, the registry refuses every change that could remove a stored edge, and refuses `register`:
     /// `disconnect`, a `connect` that would replace a `.one` edge, and `World.despawn` of an entity with edges fail
     /// with `error.RelationRemovalRefused`. A transactional sub-app tick sets it, so undoing the tick only has to remove
@@ -973,6 +975,9 @@ pub const Registry = struct {
     /// left registered then), with `error.RelationshipOwnerConflict`, and with `error.DuplicateRelationshipId` when another
     /// registered type already has this type's stable id (see the module doc). A refused registration changes nothing.
     pub fn registerOwned(self: *Registry, comptime T: type, world: *world_mod.World, owner: u64) !void {
+        if (self.bound_world) |bound| {
+            if (bound != world) return error.RelationshipWorldMismatch;
+        }
         const options = comptime optionsOf(T);
         const id = comptime relationIdOf(T);
         const key = typeKey(T);
@@ -1005,6 +1010,19 @@ pub const Registry = struct {
             .id = id,
             .target_policy = options.on_target_despawn,
         });
+        self.bound_world = world;
+    }
+
+    /// Returns whether this registry has no bound world or belongs to `world`.
+    /// An empty, never-registered registry is safe to use with any world because it contains no handles.
+    pub fn belongsTo(self: *const Registry, world: *const world_mod.World) bool {
+        const bound = self.bound_world orelse return true;
+        return bound == world;
+    }
+
+    /// Returns the world this registry was first attached to, if any.
+    pub fn boundWorld(self: *const Registry) ?*const world_mod.World {
+        return self.bound_world;
     }
 
     /// Whether some relation with a target policy other than `.detach` has an edge that ends at `entity`. When this is

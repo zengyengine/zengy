@@ -95,6 +95,8 @@ pub fn rule(comptime T: type, behavior: ComponentClone) ComponentRule {
 pub const Hierarchy = struct {
     /// Opaque state passed back to `children`, for example a pointer to a relationship registry.
     context: ?*const anyopaque,
+    /// Optional world identity for hierarchies backed by world-local entity handles.
+    world: ?*const World = null,
     /// Appends the direct children of `parent` to `out`, allocating with `allocator`.
     children: *const fn (context: ?*const anyopaque, parent: EntityHandle, allocator: std.mem.Allocator, out: *std.ArrayList(EntityHandle)) std.mem.Allocator.Error!void,
 };
@@ -108,6 +110,7 @@ pub fn childrenOf(comptime Relation: type, registry: *const relationships.Regist
     if (!registry.isRegistered(Relation)) return error.RelationshipNotRegistered;
     return .{
         .context = registry,
+        .world = registry.boundWorld(),
         .children = struct {
             fn children(context: ?*const anyopaque, parent: EntityHandle, allocator: std.mem.Allocator, out: *std.ArrayList(EntityHandle)) std.mem.Allocator.Error!void {
                 const reg: *const relationships.Registry = @ptrCast(@alignCast(context.?));
@@ -162,6 +165,16 @@ const Record = struct {
 /// Implements `World.cloneEntities`. See the file comment for the contract.
 pub fn clone(world: *World, allocator: std.mem.Allocator, plan: EntityClonePlan) !CloneResult {
     try world.checkMutable();
+    if (plan.relations) |registry| {
+        if (!registry.belongsTo(world)) return error.RelationshipWorldMismatch;
+    }
+    if (plan.include_descendants) {
+        if (plan.hierarchy) |hierarchy| {
+            if (hierarchy.world) |hierarchy_world| {
+                if (hierarchy_world != world) return error.HierarchyWorldMismatch;
+            }
+        }
+    }
     // Refused before any allocation or spawn: only a load owns a pending list for deferred references.
     if (plan.external_refs == .defer_resolution) return error.DeferredResolutionUnsupported;
     try validateRules(plan.components);

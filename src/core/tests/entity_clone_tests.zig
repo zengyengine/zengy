@@ -212,6 +212,35 @@ test "stale roots, duplicate rules and a missing hierarchy are rejected; duplica
     try testing.expectEqual(before + 1, app.world.entity_count);
 }
 
+test "clone rejects relationship and hierarchy registries from another World before spawning" {
+    var source_app = engine.App.init(testing.allocator, .{});
+    defer source_app.deinit();
+    var destination_app = engine.App.init(testing.allocator, .{});
+    defer destination_app.deinit();
+
+    try source_app.registerRelationship(ChildOf);
+    const source_root = try destination_app.world.spawn();
+    const before = destination_app.world.entity_count;
+    const rules = [_]ComponentRule{};
+
+    try testing.expectError(error.RelationshipWorldMismatch, destination_app.world.cloneEntities(testing.allocator, .{
+        .roots = &.{source_root},
+        .external_refs = .clear,
+        .components = &rules,
+        .relations = &source_app.world.relations,
+    }));
+    try testing.expectEqual(before, destination_app.world.entity_count);
+
+    try testing.expectError(error.HierarchyWorldMismatch, destination_app.world.cloneEntities(testing.allocator, .{
+        .roots = &.{source_root},
+        .include_descendants = true,
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &source_app.world.relations),
+        .external_refs = .clear,
+        .components = &rules,
+    }));
+    try testing.expectEqual(before, destination_app.world.entity_count);
+}
+
 test "subtree clone remaps internal references and keeps outside targets under keep_external" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();

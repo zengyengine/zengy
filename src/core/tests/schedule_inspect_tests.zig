@@ -43,6 +43,29 @@ test "snapshot shows batches, declared access and edges for a chain plus an inde
     try testing.expect(snap.systems[3].enabled);
 }
 
+test "schedule snapshots retain owner-scoped metadata and omit unloaded owners" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addSystem(.{ .name = "owner.alpha", .run = noop, .owner_id = 17, .writes = &.{"Alpha"} });
+    try app.addSystem(.{ .name = "owner.beta", .run = noop, .owner_id = 23, .reads = &.{"Beta"} });
+    try app.addSystem(.{ .name = "owner.app", .run = noop, .reads = &.{"App"} });
+
+    var before = try app.scheduleSnapshot(testing.allocator, .update);
+    defer before.deinit();
+    try testing.expectEqual(@as(u64, 17), before.systems[0].owner_id);
+    try testing.expectEqual(@as(u64, 23), before.systems[1].owner_id);
+    try testing.expectEqual(@as(u64, 0), before.systems[2].owner_id);
+
+    try testing.expectEqual(@as(usize, 1), app.scheduler.removeSystemsByOwner(17));
+    var after = try app.scheduleSnapshot(testing.allocator, .update);
+    defer after.deinit();
+    try testing.expectEqual(@as(usize, 2), after.systems.len);
+    try testing.expectEqualStrings("owner.beta", after.systems[0].name);
+    try testing.expectEqual(@as(u64, 23), after.systems[0].owner_id);
+    try testing.expectEqualStrings("owner.app", after.systems[1].name);
+    try testing.expectEqual(@as(u64, 0), after.systems[1].owner_id);
+}
+
 test "set membership and before declarations resolve into the same edge list" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
