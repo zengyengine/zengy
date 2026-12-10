@@ -41,6 +41,10 @@ fn runPass(allocator: std.mem.Allocator, io: std.Io) !struct { ticks: []TickSamp
         var scene = try makePrefab(allocator, entities_per_region);
         defer scene.deinit();
         const token = try streamer.requestRegion(id);
+        // Publishing is only valid for a preparation generation that has claimed its
+        // worker ticket. Even this synchronous benchmark must exercise that lifecycle.
+        var ticket = try streamer.preparationTicket(token);
+        defer ticket.deinit();
         const plan = try prefab.prepare(allocator, &registry, &scene, .{});
         if (!try streamer.publishPrepared(token, plan, .{})) return error.PreparationRejected;
     }

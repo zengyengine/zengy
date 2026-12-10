@@ -127,6 +127,7 @@ jobs:
       - name: Run three benchmark samples
         shell: bash
         run: |
+          set -euo pipefail
           for repetition in 1 2 3; do
             zig build run-bench -Doptimize=ReleaseFast 2>&1 | tee "bench-${repetition}.txt"
           done
