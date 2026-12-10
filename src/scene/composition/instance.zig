@@ -91,6 +91,23 @@ pub const ApplyOptions = struct {
     expected_revision: ?u64 = null,
 };
 
+/// A canonical scene waiting to be committed into its borrowed world context.
+///
+/// Created by `loadAndPrepare`. Preparation validates and owns a canonical definition but does not spawn entities,
+/// connect relations, resolve template assets or acquire leases. `ctx` is borrowed and must remain valid until the
+/// prepared scene is committed or deinitialized. A failed `commitPrepared` leaves this value intact for retry.
+pub const PreparedScene = struct {
+    allocator: std.mem.Allocator,
+    ctx: LoadContext,
+    definition: Definition,
+
+    /// Releases the canonical definition without changing the World.
+    pub fn deinit(self: *PreparedScene) void {
+        self.definition.deinit();
+        self.* = undefined;
+    }
+};
+
 /// A lowered composition: the canonical definition it realizes, the entity of each node, and the revision.
 /// Owns the definition copy and the entity list. `deinit` releases bookkeeping only. Use `despawn` to remove
 /// the entities from the World.
@@ -253,18 +270,49 @@ pub const SceneInstance = struct {
 /// World and relationship errors, `RollbackFailed` (the World state is unknown), and `OutOfMemory`. On any other error
 /// every entity, lease and edge the call created is released, and the World's entity count is restored.
 pub fn load(allocator: std.mem.Allocator, ctx: LoadContext, source: *const Definition) !SceneInstance {
-    var canonical = try patch_mod.variant(allocator, source, .{ .catalog = ctx.catalog });
-    errdefer canonical.deinit();
-    var authored = try patch_mod.variant(allocator, &canonical, .{ .catalog = ctx.catalog });
+    const canonical = try patch_mod.variant(allocator, source, .{ .catalog = ctx.catalog });
+    return loadCanonical(allocator, ctx, canonical);
+}
+
+/// Validates and canonicalizes `source` without changing the World. Template/asset resolution and lease acquisition
+/// remain commit-time operations. The returned value owns its definition and borrows every pointer in `ctx` until
+/// it is committed or deinitialized. Errors: `patch.variant` validation errors and `OutOfMemory`.
+pub fn loadAndPrepare(allocator: std.mem.Allocator, ctx: LoadContext, source: *const Definition) !PreparedScene {
+    const canonical = try patch_mod.variant(allocator, source, .{ .catalog = ctx.catalog });
+    return .{ .allocator = allocator, .ctx = ctx, .definition = canonical };
+}
+
+/// Lowers a prepared scene using the same transactional path as `load`. On success, consumes `prepared` and
+/// returns the live instance. If loading fails, the World is rolled back and `prepared` remains valid for retry.
+/// Asset and template resolution errors can occur here because preparation intentionally has no World mutation or
+/// lease acquisition. Errors: every error of `load`.
+pub fn commitPrepared(prepared: *PreparedScene) !SceneInstance {
+    const canonical = try patch_mod.variant(prepared.allocator, &prepared.definition, .{ .catalog = prepared.ctx.catalog });
+    var instance = try loadCanonical(prepared.allocator, prepared.ctx, canonical);
+    errdefer instance.deinit();
+    prepared.deinit();
+    return instance;
+}
+
+fn loadCanonical(allocator: std.mem.Allocator, ctx: LoadContext, canonical: Definition) !SceneInstance {
+    var owned_canonical = canonical;
+    errdefer owned_canonical.deinit();
+    var authored = try patch_mod.variant(allocator, &owned_canonical, .{ .catalog = ctx.catalog });
     errdefer authored.deinit();
-    const placed = try reconcile(allocator, ctx, .{ .nodes = &.{}, .relations = &.{}, .entities = &.{} }, &canonical);
+    const placed = try reconcile(allocator, ctx, .{ .nodes = &.{}, .relations = &.{}, .entities = &.{} }, &owned_canonical);
     return .{
         .allocator = allocator,
-        .definition = canonical,
+        .definition = owned_canonical,
         .authored = authored,
         .entities = placed.entities,
         .guids = placed.guids,
     };
+}
+
+/// Removes the entities and relation edges owned by `instance`. Calling it again is safe. The caller still owns
+/// the instance bookkeeping and must call `SceneInstance.deinit` afterwards.
+pub fn despawnInstance(instance: *SceneInstance, world: *engine.World) !void {
+    return instance.despawn(world);
 }
 
 /// Lowers `source` into `world`, connecting relation kinds through `relations`. Same as `load` without an

@@ -19,9 +19,11 @@
 //! ```
 //!
 //! Ownership: `Builder.finish` and `variant` return a `Definition` that owns its memory; `deinit`
-//! releases it. `load` returns a `SceneInstance` that owns a canonical copy of the definition and the
-//! entity of each node. `instance.deinit` releases that bookkeeping only; `instance.despawn` removes the
-//! entities. The World, the relation registry and the asset scope must outlive every instance.
+//! releases it. `loadAndPrepare` owns a canonical definition without changing the World; `commitPrepared`
+//! consumes it on success and returns a live `SceneInstance`. `load` remains the immediate convenience path.
+//! An instance owns its definition copy and entity bookkeeping; `instance.deinit` releases that bookkeeping only,
+//! while `instance.despawn` / `despawnInstance` removes its entities. The World, relation registry and asset scope
+//! must outlive every prepared value and instance that borrows them.
 //!
 //! Textual ZSN input is parsed by `zsn` (A06.4) into the same `Definition` as the builder.
 //!
@@ -109,6 +111,8 @@ pub const templateBinding = binding.templateBinding;
 pub const Diagnostic = validate.Diagnostic;
 /// A lowered composition: its live definition, the entity of each node and the revision.
 pub const SceneInstance = instance.SceneInstance;
+/// A validated canonical definition awaiting the transactional World mutation performed by `commitPrepared`.
+pub const PreparedScene = instance.PreparedScene;
 /// Textual ZSN parser (A06.4): `zsn.parse` returns the same canonical `Definition` as `Builder.finish`.
 pub const zsn = @import("zsn.zig");
 /// Canonical ZSN writer (A06.4): `zsn_writer.writeAlloc` and `zsn_writer.writeBuffer` print a `Definition`
@@ -149,6 +153,14 @@ pub fn canonicalize(allocator: std.mem.Allocator, base: *const Definition, catal
 /// connecting its relations. On any error the World's entity count and every lease are restored. The result
 /// owns bookkeeping only (see `SceneInstance`).
 pub const load = instance.load;
+
+/// Validates and canonicalizes a definition without changing the World. Asset/template resolution and lease
+/// acquisition occur when the returned `PreparedScene` is passed to `commitPrepared`.
+pub const loadAndPrepare = instance.loadAndPrepare;
+/// Transactionally lowers a `PreparedScene` and consumes it on success. On failure it remains available to retry.
+pub const commitPrepared = instance.commitPrepared;
+/// Despawns all entities and relation edges tracked by a `SceneInstance`; its bookkeeping remains caller-owned.
+pub const despawnInstance = instance.despawnInstance;
 
 /// Test seam of the rollback contract: `fail_step` makes the next rollback fail at a journal index, which must report
 /// `error.RollbackFailed`. Exists only in test builds (see `scene.composition.instance`).

@@ -159,6 +159,33 @@ test "builder scene lowers into a world with expected entities, components and h
     try testing.expectEqual(enemy.toU64(), scene.graph.parentOf(&world, weapon).?.toU64());
 }
 
+test "loadAndPrepare leaves the World untouched until commitPrepared" {
+    var definition = try buildEnemy(testing.allocator, 100);
+    defer definition.deinit();
+
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var relations = engine.relationships.Registry.init(testing.allocator);
+    defer relations.deinit();
+    const context: composition.LoadContext = .{ .world = &world, .relations = &relations, .catalog = &catalog };
+
+    var prepared = try composition.loadAndPrepare(testing.allocator, context, &definition);
+    var committed = false;
+    defer {
+        if (!committed) prepared.deinit();
+    }
+    try testing.expectEqual(@as(usize, 0), world.entity_count);
+    try testing.expectEqual(@as(usize, 2), prepared.definition.nodes.len);
+
+    var instance = try composition.commitPrepared(&prepared);
+    committed = true;
+    defer instance.deinit();
+    try testing.expectEqual(@as(usize, 2), world.entity_count);
+    try testing.expectEqual(@as(f32, 100), world.getConst(instance.find("enemy").?, Health).?.current);
+    try composition.despawnInstance(&instance, &world);
+    try testing.expectEqual(@as(usize, 0), world.entity_count);
+}
+
 test "relations between scene entities are connected in the registry" {
     var definition = try buildEnemy(testing.allocator, 100);
     defer definition.deinit();

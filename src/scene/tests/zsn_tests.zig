@@ -1973,6 +1973,31 @@ test "version 2 writer preserves explicit includes and nested set patches" {
     try expectSameFingerprint(&expected, &generated);
 }
 
+test "version 2 writer rejects patches to included nodes without flattened include data" {
+    const base_source =
+        \\zsn 1;
+        \\scene Shapes {}
+    ;
+    var base = try parseSource(base_source);
+    defer base.deinit();
+    const includes = [_]zsn_writer.IncludeUse{.{
+        .uri = enemy_reference,
+        .alias = "base",
+    }};
+    const patches = [_]composition.Patch{.{ .set = .{
+        .node = "base.enemy",
+        .component = .{ .namespace = "test", .name = "Health", .version = 1 },
+        .path = "current",
+        .value = .{ .float = 250 },
+    } }};
+
+    try testing.expectError(error.UnknownNodeReference, zsn_writer.writeAlloc(testing.allocator, &catalog, &base, .{
+        .version = .v2,
+        .includes = &includes,
+        .patches = &patches,
+    }));
+}
+
 test "nested field path errors name the path and its location" {
     const head =
         \\zsn 2;
