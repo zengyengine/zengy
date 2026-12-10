@@ -15,6 +15,8 @@ const engine = @import("engine");
 /// Language-neutral API registry (descriptors, values, validated invocation, events).
 pub const api = @import("script_api.zig");
 pub const ApiRegistry = api.ApiRegistry;
+/// Reflection-backed DTOs, property bindings and typed snapshots built on `api`.
+pub const reflect = @import("script_reflect.zig");
 const builtin_api = @import("script_api_builtin.zig");
 
 pub const MODULE_OWNER_ID: u64 = 2005;

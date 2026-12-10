@@ -13,8 +13,11 @@
 //!   it reaches the provider.
 //! - Values never carry raw pointers. Temporary allocations live in a per-call arena that the
 //!   caller owns; returned strings and lists are valid until that arena is reset.
-//! - Registration is owner-scoped and transactional. `unregisterByOwner` revokes descriptors and
-//!   event subscriptions; later calls fail with `unknown_function`.
+//! - Registration is owner-scoped and transactional. `unregisterByOwner` revokes descriptors,
+//!   event subscriptions and deferred calls; later calls fail with `unknown_function`, and each
+//!   revoked deferred call reports a `cancelled` outcome to its sink.
+//! - Exposure is explicit: a component exposes reflected property paths and a DTO exposes fields
+//!   only through a whitelist (see `pathExposed` and `scripting/script_reflect.zig`).
 //!
 //! This is a language bridge, not a sandbox for untrusted scripts or packages.
 
@@ -73,6 +76,56 @@ pub const RecordDesc = struct {
     doc: []const u8 = "",
 };
 
+/// Whitelist entry that exposes every field or path.
+pub const exposed_all: []const []const u8 = &.{"*"};
+
+/// True when the property `path` is exposed by the whitelist `exposed`. An entry exposes the path
+/// it names and everything below it, so `stats` covers `stats.health`. Numeric path segments are
+/// list indexes: entry `items.amount` exposes `amount` of every element, while `items.0.amount`
+/// exposes only element 0. The entry `"*"` exposes everything.
+pub fn pathExposed(exposed: []const []const u8, path: []const u8) bool {
+    for (exposed) |entry| {
+        if (std.mem.eql(u8, entry, "*") or segmentsExposed(entry, path)) return true;
+    }
+    return false;
+}
+
+fn segmentsExposed(entry: []const u8, path: []const u8) bool {
+    var want = std.mem.splitScalar(u8, entry, '.');
+    var have = std.mem.splitScalar(u8, path, '.');
+    while (want.next()) |wanted| {
+        while (true) {
+            const actual = have.next() orelse return false;
+            if (std.mem.eql(u8, wanted, actual)) break;
+            // A list index in the path that the entry does not name is skipped.
+            if (isIndex(actual) and !isIndex(wanted)) continue;
+            return false;
+        }
+    }
+    return true;
+}
+
+fn isIndex(segment: []const u8) bool {
+    if (segment.len == 0) return false;
+    for (segment) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+/// Reads the value of a property path of one component. The result is a copy in `arena`.
+pub const PropertyReadFn = *const fn (arena: std.mem.Allocator, world: *engine.World, entity: engine.EntityHandle, path: []const u8) anyerror!Value;
+
+/// Writes one property path of one component. The write is transactional: on error the component is unchanged.
+pub const PropertyWriteFn = *const fn (arena: std.mem.Allocator, world: *engine.World, entity: engine.EntityHandle, path: []const u8, value: Value) anyerror!void;
+
+/// Property access for a component whose layout is reflected by a native type. Built by
+/// `script_reflect.propertyBindingOf`; scripts only reach the paths `exposed` names.
+pub const PropertyBinding = struct {
+    /// Whitelist of property paths (see `pathExposed`).
+    exposed: []const []const u8 = exposed_all,
+    read: PropertyReadFn,
+    write: PropertyWriteFn,
+};
+
 /// A reflected ECS component exposed to scripts. The layout stays in `engine.reflection`; this
 /// descriptor only grants access.
 pub const ComponentDesc = struct {
@@ -82,6 +135,8 @@ pub const ComponentDesc = struct {
     schema_version: u32 = 1,
     /// When false, scripts can read but not write the component.
     writable: bool = true,
+    /// Optional reflected property paths; without them the component exposes no paths.
+    property: ?*const PropertyBinding = null,
     doc: []const u8 = "",
 };
 
@@ -264,6 +319,29 @@ pub const RegisterError = error{
 pub const EventSink = *const fn (user_data: ?*anyopaque, event_id: u64, value: Value) void;
 pub const SubscriptionHandle = u64;
 
+/// Identifies a deferred call returned by `ApiRegistry.enqueueCall`.
+pub const PendingTicket = u64;
+
+/// Receives the single outcome of a deferred call: the result from `drainPendingCalls`, or a
+/// `cancelled` error when the caller or the function owner is unregistered first. The outcome
+/// (and any value in it) is valid only during the callback.
+pub const PendingSink = *const fn (user_data: ?*anyopaque, ticket: PendingTicket, outcome: CallOutcome) void;
+
+/// Errors from `ApiRegistry.enqueueCall`: the id is not a registered function, or allocation failed.
+pub const EnqueueError = error{ UnknownFunction, OutOfMemory };
+
+const PendingCall = struct {
+    ticket: PendingTicket,
+    function_id: u64,
+    caller_owner: u64,
+    /// Owner of the target function at enqueue time.
+    target_owner: u64,
+    /// Deep copy owned by the registry, never borrowed from the caller.
+    args: []Value,
+    sink: PendingSink,
+    user_data: ?*anyopaque,
+};
+
 const SubscriptionRecord = struct {
     handle: SubscriptionHandle,
     owner_id: u64,
@@ -294,6 +372,8 @@ pub const ApiRegistry = struct {
     entries: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
     subscriptions: std.ArrayList(SubscriptionRecord) = .empty,
     next_subscription: SubscriptionHandle = 1,
+    pending: std.ArrayList(PendingCall) = .empty,
+    next_ticket: PendingTicket = 1,
     call_depth: u8 = 0,
 
     pub fn init(allocator: std.mem.Allocator, app: *engine.App) ApiRegistry {
@@ -303,6 +383,8 @@ pub const ApiRegistry = struct {
     pub fn deinit(self: *ApiRegistry) void {
         self.unsubscribeAll();
         self.subscriptions.deinit(self.allocator);
+        for (self.pending.items) |queued| freePendingCall(self.allocator, queued);
+        self.pending.deinit(self.allocator);
         var it = self.entries.valueIterator();
         while (it.next()) |entry| self.allocator.free(entry.qualified);
         self.entries.deinit(self.allocator);
@@ -457,8 +539,11 @@ pub const ApiRegistry = struct {
         return self.hasType(stableId(qualified), pending);
     }
 
-    /// Revokes every descriptor and event subscription owned by `owner_id`.
+    /// Revokes every descriptor, event subscription and deferred call that belongs to `owner_id`: calls
+    /// to its functions and calls it issued. Returns the number of descriptors removed.
     pub fn unregisterByOwner(self: *ApiRegistry, owner_id: u64) usize {
+        // Deferred calls go first, while the functions they target still have their names.
+        _ = self.revokePendingCalls(owner_id);
         var removed: usize = 0;
         while (true) {
             var victim: ?u64 = null;
@@ -477,6 +562,81 @@ pub const ApiRegistry = struct {
         }
         if (removed > 0) self.revision += 1;
         return removed;
+    }
+
+    // ------------------------------------------------------------------ deferred calls
+
+    /// Queues a call to function `id` with a deep copy of `args`, to run at the next
+    /// `drainPendingCalls`. `sink` receives exactly one outcome. Arguments are validated when the call
+    /// runs, not when it is queued. Fails with `UnknownFunction` when `id` is not a registered function.
+    pub fn enqueueCall(self: *ApiRegistry, caller_owner: u64, id: u64, args: []const Value, sink: PendingSink, user_data: ?*anyopaque) EnqueueError!PendingTicket {
+        const entry = self.find(id) orelse return error.UnknownFunction;
+        if (entry.kind() != .function) return error.UnknownFunction;
+        const copy = try cloneValues(self.allocator, args);
+        errdefer freeValueList(self.allocator, copy);
+        try self.pending.ensureUnusedCapacity(self.allocator, 1);
+        const ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.pending.appendAssumeCapacity(.{
+            .ticket = ticket,
+            .function_id = id,
+            .caller_owner = caller_owner,
+            .target_owner = entry.owner_id,
+            .args = copy,
+            .sink = sink,
+            .user_data = user_data,
+        });
+        return ticket;
+    }
+
+    /// Number of deferred calls that have not run or been revoked yet.
+    pub fn pendingCallCount(self: *const ApiRegistry) usize {
+        return self.pending.items.len;
+    }
+
+    /// Runs every deferred call in queue order through the normal validated `call` path, passing each
+    /// outcome to its sink. `info` supplies thread and phase; the caller owner is the one recorded at
+    /// enqueue time. Returns how many calls ran. Call it at a safe phase, such as a scheduler boundary.
+    pub fn drainPendingCalls(self: *ApiRegistry, info: CallInfo) usize {
+        var ran: usize = 0;
+        while (self.pending.items.len > 0) {
+            const queued = self.pending.orderedRemove(0);
+            defer freePendingCall(self.allocator, queued);
+            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena_state.deinit();
+            var call_info = info;
+            call_info.caller_owner = queued.caller_owner;
+            const outcome = self.call(arena_state.allocator(), call_info, queued.function_id, queued.args);
+            queued.sink(queued.user_data, queued.ticket, outcome);
+            ran += 1;
+        }
+        return ran;
+    }
+
+    /// Drops every deferred call owned by `owner_id` (targeting its functions, or issued by it), telling
+    /// each sink with a `cancelled` error. Returns the number of calls revoked.
+    fn revokePendingCalls(self: *ApiRegistry, owner_id: u64) usize {
+        var revoked: usize = 0;
+        while (true) {
+            var index: ?usize = null;
+            for (self.pending.items, 0..) |queued, i| {
+                if (queued.target_owner == owner_id or queued.caller_owner == owner_id) {
+                    index = i;
+                    break;
+                }
+            }
+            const i = index orelse break;
+            const queued = self.pending.orderedRemove(i);
+            defer freePendingCall(self.allocator, queued);
+            const name: []const u8 = if (self.find(queued.function_id)) |entry| entry.qualified else "";
+            queued.sink(queued.user_data, queued.ticket, .{ .err = .{
+                .code = .cancelled,
+                .message = "deferred call revoked: an owner was unregistered",
+                .function = name,
+            } });
+            revoked += 1;
+        }
+        return revoked;
     }
 
     // ------------------------------------------------------------------ lookup
@@ -756,6 +916,51 @@ fn fail(arena: std.mem.Allocator, code: ErrorCode, function: []const u8, arg: ?u
     return .{ .err = .{ .code = code, .message = message, .function = function, .arg_index = arg } };
 }
 
+// ---------------------------------------------------------------------- owned values
+
+fn freePendingCall(allocator: std.mem.Allocator, queued: PendingCall) void {
+    freeValueList(allocator, queued.args);
+}
+
+/// Deep-copies `items` into one allocation owned by `allocator`.
+fn cloneValues(allocator: std.mem.Allocator, items: []const Value) std.mem.Allocator.Error![]Value {
+    const out = try allocator.alloc(Value, items.len);
+    var done: usize = 0;
+    errdefer {
+        freeValueItems(allocator, out[0..done]);
+        allocator.free(out);
+    }
+    for (items, 0..) |item, i| {
+        out[i] = try cloneValue(allocator, item);
+        done += 1;
+    }
+    return out;
+}
+
+fn cloneValue(allocator: std.mem.Allocator, value: Value) std.mem.Allocator.Error!Value {
+    return switch (value) {
+        .string => |s| .{ .string = try allocator.dupe(u8, s) },
+        .list => |items| .{ .list = try cloneValues(allocator, items) },
+        .record => |items| .{ .record = try cloneValues(allocator, items) },
+        else => value,
+    };
+}
+
+/// Releases the contents of `items` without freeing the slice itself.
+fn freeValueItems(allocator: std.mem.Allocator, items: []const Value) void {
+    for (items) |item| switch (item) {
+        .string => |s| allocator.free(s),
+        .list, .record => |nested| freeValueList(allocator, nested),
+        else => {},
+    };
+}
+
+/// Releases a slice produced by `cloneValues`, including everything it owns.
+fn freeValueList(allocator: std.mem.Allocator, items: []const Value) void {
+    freeValueItems(allocator, items);
+    allocator.free(items);
+}
+
 // ---------------------------------------------------------------------- hashing & names
 
 fn validIdentifier(s: []const u8) bool {
@@ -850,7 +1055,8 @@ pub fn typeDescOf(comptime T: type) TypeDesc {
     };
 }
 
-fn shortName(comptime T: type) []const u8 {
+/// Unqualified Zig name of `T` (the part after the last dot of `@typeName`).
+pub fn shortName(comptime T: type) []const u8 {
     const full = @typeName(T);
     comptime var i: usize = full.len;
     inline while (i > 0) : (i -= 1) {
@@ -859,7 +1065,8 @@ fn shortName(comptime T: type) []const u8 {
     return full;
 }
 
-fn namespaceOf(comptime T: type) []const u8 {
+/// The `script_namespace` declared by `T`; compile error when it is missing.
+pub fn namespaceOf(comptime T: type) []const u8 {
     if (!@hasDecl(T, "script_namespace")) @compileError("'" ++ @typeName(T) ++ "' must declare `pub const script_namespace` to be scriptable");
     return T.script_namespace;
 }
@@ -899,7 +1106,7 @@ pub fn toValue(comptime T: type, arena: std.mem.Allocator, v: T) !Value {
         .bool => .{ .boolean = v },
         .int, .comptime_int => .{ .int = @intCast(v) },
         .float => .{ .float = @floatCast(v) },
-        .@"enum" => .{ .enumeration = @intFromEnum(v) },
+        .@"enum" => .{ .enumeration = @backingInt(v) },
         .@"struct" => if (T == engine.EntityHandle) .{ .entity = v.toU64() } else blk: {
             const info = @typeInfo(T).@"struct";
             const out = try arena.alloc(Value, info.field_names.len);
@@ -933,7 +1140,7 @@ pub fn fromValue(comptime T: type, arena: std.mem.Allocator, v: Value) !T {
             .int => |i| @floatFromInt(i),
             else => unreachable,
         },
-        .@"enum" => @enumFromInt(v.enumeration),
+        .@"enum" => @fromBackingInt(@intCast(v.enumeration)),
         .@"struct" => if (T == engine.EntityHandle) engine.EntityHandle.fromU64(v.entity) else blk: {
             var out: T = undefined;
             const info = @typeInfo(T).@"struct";
