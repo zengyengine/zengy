@@ -230,6 +230,23 @@ pub const AnimationService = struct {
         return handle;
     }
 
+    /// Registers `instance` and assigns it to an Animator in one operation. The instance remains caller-owned if
+    /// `entity` has no Animator or already has a graph. This convenience installs a compiled instance; it does not
+    /// resolve an asset reference or compile a graph asset. Errors: `NoAnimator`, `AnimatorAlreadyHasGraph`, and
+    /// the errors of `registerGraphInstance`.
+    pub fn assignGraphInstance(
+        self: *AnimationService,
+        world: *engine.World,
+        entity: engine.EntityHandle,
+        instance: *graph_instance_mod.GraphInstance,
+    ) !GraphHandle {
+        const animator = world.get(entity, assets_mod.Animator) orelse return error.NoAnimator;
+        if (animator.graph_handle != null) return error.AnimatorAlreadyHasGraph;
+        const handle = try self.registerGraphInstance(instance);
+        animator.graph_handle = handle;
+        return handle;
+    }
+
     /// Releases a registered graph instance. Clear the Animator's `graph_handle` before calling this.
     /// Errors: `UnknownGraphHandle`.
     pub fn unregisterGraphInstance(self: *AnimationService, handle: GraphHandle) error{UnknownGraphHandle}!void {

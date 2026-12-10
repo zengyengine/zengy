@@ -769,8 +769,20 @@ test "Animator graph_handle evaluates once in the runtime advance and owns one e
         owner,
         try animation.compileGraph(testing.allocator, &registry, &asset, null),
     );
-    const handle = try h.service().registerGraphInstance(&instance);
-    h.animator().graph_handle = handle;
+    var spare_instance = try animation.GraphInstance.init(
+        testing.allocator,
+        &asset_svc,
+        owner + 1,
+        try animation.compileGraph(testing.allocator, &registry, &asset, null),
+    );
+    defer _ = spare_instance.deinit();
+    const bare = try h.app.world.spawn();
+    try testing.expectError(error.NoAnimator, h.service().assignGraphInstance(&h.app.world, bare, &spare_instance));
+    try testing.expectEqual(@as(f64, 0), spare_instance.time_s);
+
+    const handle = try h.service().assignGraphInstance(&h.app.world, h.rig, &instance);
+    try testing.expectEqual(handle, h.animator().graph_handle.?);
+    try testing.expectError(error.AnimatorAlreadyHasGraph, h.service().assignGraphInstance(&h.app.world, h.rig, &spare_instance));
 
     try h.tick();
     try testing.expectEqual(@as(f64, dt), h.service().graphTime(handle).?);
