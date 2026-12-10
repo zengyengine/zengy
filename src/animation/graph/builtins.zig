@@ -3,14 +3,17 @@
 //! The set is deliberately small: constant sources, a clip sampler, a weighted pose blend, an additive pose
 //! composition, a one-dimensional blend space, a four-sample two-dimensional blend space that wraps
 //! `blend_space.BlendSpace2D`, an Animator bone source (A08.3), a whole-skeleton Animator source and sink,
-//! and the graph output. Built-ins go through `NodeRegistry.register` like any other node type. State machines,
-//! layers and IK solvers are not wrapped: the existing code cannot be called from a pose pin without a rewrite.
-//! Retargeting is not part of this slice.
+//! and the graph output, plus the override and additive layer nodes, which wrap `layers.composeBone`. Built-ins go
+//! through `NodeRegistry.register` like any other node type. The state machine is not wrapped: it needs per-instance
+//! node state, a parameter set for its conditions and a serializable transition definition, none of which the graph
+//! has yet. IK solvers are not wrapped either: their public functions take world-space vectors, not poses. Layer
+//! masks and retargeting are not part of this slice.
 
 const std = @import("std");
 const graph = @import("graph.zig");
 const node_registry = @import("node_registry.zig");
 const blend_space = @import("../blend_space.zig");
+const layers = @import("../layers.zig");
 const pose_math = @import("../pose.zig");
 
 const NodeContext = node_registry.NodeContext;
@@ -87,6 +90,17 @@ pub const ANIMATOR_SKELETON_ID = "builtin.animator_skeleton";
 pub const SKELETON_OUTPUT_ID = "builtin.skeleton_output";
 /// Type ID of the graph output sink (`in: pose`, no output pin).
 pub const OUTPUT_ID = "builtin.output";
+/// Type ID of the override layer (`base`, `layer`: pose required, `weight`: scalar optional, out: pose). Parameter
+/// `default_weight` (default `1`) is used when `weight` is unconnected. Wraps `layers.composeBone` with `.override`:
+/// the output is `pose.blendPose(base, layer, w)`, where `w` is the weight sanitized as in `composeBone`, and a
+/// weight of `0` gives `base` bit for bit. The reference pose is not read.
+pub const LAYER_OVERRIDE_ID = "builtin.layer_override";
+/// Type ID of the additive layer (`base`, `layer`, `reference`: pose required, `weight`: scalar optional, out: pose).
+/// Parameter `default_weight` (default `1`) is used when `weight` is unconnected. Wraps `layers.composeBone` with
+/// `.additive`: the output is `pose.addPose(base, layer, reference, w)`. `reference` is the pose the layer is measured
+/// against, usually the rest pose; the Animator layer path reads it from the bone's rest pose. A weight of `0` gives
+/// `base` bit for bit.
+pub const LAYER_ADDITIVE_ID = "builtin.layer_additive";
 
 const constant_scalar_params = [_]ParamDesc{
     .{ .name = "value", .kind = .scalar, .default = .{ .scalar = 0 } },
@@ -151,6 +165,20 @@ const blend_space_2d_params = [_]ParamDesc{
     .{ .name = "s2_y", .kind = .scalar, .default = absent_coordinate },
     .{ .name = "s3_x", .kind = .scalar, .default = absent_coordinate },
     .{ .name = "s3_y", .kind = .scalar, .default = absent_coordinate },
+};
+const layer_override_inputs = [_]PinDesc{
+    .{ .name = "base", .pin_type = .pose },
+    .{ .name = "layer", .pin_type = .pose },
+    .{ .name = "weight", .pin_type = .scalar, .required = false },
+};
+const layer_additive_inputs = [_]PinDesc{
+    .{ .name = "base", .pin_type = .pose },
+    .{ .name = "layer", .pin_type = .pose },
+    .{ .name = "reference", .pin_type = .pose },
+    .{ .name = "weight", .pin_type = .scalar, .required = false },
+};
+const layer_params = [_]ParamDesc{
+    .{ .name = "default_weight", .kind = .scalar, .default = .{ .scalar = 1.0 } },
 };
 
 const constant_scalar_desc: NodeDescriptor = .{
@@ -222,6 +250,20 @@ const blend_space_2d_desc: NodeDescriptor = .{
     .evaluate = evalBlendSpace2D,
     .validate = validateBlendSpace2D,
 };
+const layer_override_desc: NodeDescriptor = .{
+    .id = LAYER_OVERRIDE_ID,
+    .inputs = &layer_override_inputs,
+    .output = .{ .name = "out", .pin_type = .pose },
+    .params = &layer_params,
+    .evaluate = evalLayerOverride,
+};
+const layer_additive_desc: NodeDescriptor = .{
+    .id = LAYER_ADDITIVE_ID,
+    .inputs = &layer_additive_inputs,
+    .output = .{ .name = "out", .pin_type = .pose },
+    .params = &layer_params,
+    .evaluate = evalLayerAdditive,
+};
 
 /// Registers every built-in node type in `registry`, in the order listed in this file. The newest types come
 /// last so the registry indices of older types do not change.
@@ -238,6 +280,8 @@ pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.Reg
     _ = try registry.register(skeleton_output_desc);
     _ = try registry.register(blend_space_1d_desc);
     _ = try registry.register(blend_space_2d_desc);
+    _ = try registry.register(layer_override_desc);
+    _ = try registry.register(layer_additive_desc);
 }
 
 fn scalarParam(ctx: *const NodeContext, index: usize) NodeError!f32 {
@@ -307,6 +351,28 @@ fn evalAdditive(ctx: *const NodeContext) NodeError!?PinValue {
     const additive = try requiredPose(ctx, 1);
     const weight: f32 = if (ctx.inputs[2]) |value| try requiredScalar(value) else try scalarParam(ctx, 0);
     return PinValue{ .pose = additivePose(base, additive, weight) };
+}
+
+/// Weight of a layer node: the `weight` pin at `pin` when connected, otherwise `default_weight`. Sanitizing happens in
+/// `layers.composeBone`, so a NaN pin value is treated as 0 there.
+fn layerWeight(ctx: *const NodeContext, pin: usize) NodeError!f32 {
+    return if (ctx.inputs[pin]) |value| try requiredScalar(value) else try scalarParam(ctx, 0);
+}
+
+fn evalLayerOverride(ctx: *const NodeContext) NodeError!?PinValue {
+    const base = try requiredPose(ctx, 0);
+    const layer_pose = try requiredPose(ctx, 1);
+    const weight = try layerWeight(ctx, 2);
+    // The reference pose is not read in override mode, so the base stands in for it.
+    return PinValue{ .pose = layers.composeBone(.override, base, layer_pose, base, weight) };
+}
+
+fn evalLayerAdditive(ctx: *const NodeContext) NodeError!?PinValue {
+    const base = try requiredPose(ctx, 0);
+    const layer_pose = try requiredPose(ctx, 1);
+    const reference = try requiredPose(ctx, 2);
+    const weight = try layerWeight(ctx, 3);
+    return PinValue{ .pose = layers.composeBone(.additive, base, layer_pose, reference, weight) };
 }
 
 fn evalBlendSpace1D(ctx: *const NodeContext) NodeError!?PinValue {

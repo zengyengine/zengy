@@ -13,6 +13,7 @@ const assets_mod = @import("assets.zig");
 const root_motion_mod = @import("root_motion.zig");
 const parameters_mod = @import("parameters.zig");
 const blend_space_mod = @import("blend_space.zig");
+const layers_mod = @import("layers.zig");
 
 pub const SetAdvance = engine.scheduler.SystemSet("animation.advance");
 pub const SetApply = engine.scheduler.SystemSet("animation.apply");
@@ -1832,14 +1833,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                     }
                 } else {
                     const base_p = rt.pose_buffer.getPose(b);
-                    switch (layer.blend_mode) {
-                        .override => {
-                            rt.pose_buffer.setPose(b, pose_mod.blendPose(base_p, lp, lw));
-                        },
-                        .additive => {
-                            rt.pose_buffer.setPose(b, pose_mod.addPose(base_p, lp, rt.pose_buffer.rest_poses[b], lw));
-                        },
-                    }
+                    rt.pose_buffer.setPose(b, layers_mod.composeBone(layer.blend_mode, base_p, lp, rt.pose_buffer.rest_poses[b], lw));
                 }
             }
         }
