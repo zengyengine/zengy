@@ -1,13 +1,16 @@
 //! Built-in node types used by the graph framework tests and as reference for custom nodes (A08.2).
 //!
 //! The set is deliberately small: constant sources, a clip sampler, a weighted pose blend, an additive pose
-//! composition, a one-dimensional blend space, an Animator bone source (A08.3), a whole-skeleton Animator
-//! source and sink, and the graph output. Built-ins go through `NodeRegistry.register` like any other node
-//! type. Two-dimensional blend spaces, retargeting, IK and state machines are not part of this slice.
+//! composition, a one-dimensional blend space, a four-sample two-dimensional blend space that wraps
+//! `blend_space.BlendSpace2D`, an Animator bone source (A08.3), a whole-skeleton Animator source and sink,
+//! and the graph output. Built-ins go through `NodeRegistry.register` like any other node type. State machines,
+//! layers and IK solvers are not wrapped: the existing code cannot be called from a pose pin without a rewrite.
+//! Retargeting is not part of this slice.
 
 const std = @import("std");
 const graph = @import("graph.zig");
 const node_registry = @import("node_registry.zig");
+const blend_space = @import("../blend_space.zig");
 const pose_math = @import("../pose.zig");
 
 const NodeContext = node_registry.NodeContext;
@@ -50,6 +53,27 @@ pub const ADDITIVE_ID = "builtin.additive";
 /// At `w == 0` the output is `a` bit for bit; at `w == 1` it is `b` bit for bit. Otherwise the result is
 /// `blendPose(a, b, w)`. Pure and allocation-free: the same inputs always give the same bits.
 pub const BLEND_SPACE_1D_ID = "builtin.blend_space_1d";
+/// Number of sample positions of `BLEND_SPACE_2D_ID`. The descriptor limit is 8 parameters and 8 pins, so four
+/// `(x, y)` pairs (eight parameters) and four sample pins plus the two query pins (six pins) is the largest
+/// fixed layout the current node model expresses.
+pub const BLEND_SPACE_2D_SAMPLES: usize = 4;
+/// Type ID of the two-dimensional blend space (`sample0`..`sample3`: pose, optional; `x`, `y`: scalar required;
+/// out: pose). Parameters `s<k>_x` and `s<k>_y` (scalar, default NaN) hold the position of sample `k`.
+///
+/// A sample is absent when both coordinates are NaN; it is then ignored and its pin may stay unconnected. A
+/// present sample must have a connected pin, or evaluation fails with `MissingInput`. A sample with exactly one
+/// NaN coordinate, an infinite coordinate, or no present sample at all is rejected at compile time with
+/// `InvalidParamValue`. Present samples keep their declaration order.
+///
+/// Formula. The weights are those of the existing `blend_space.BlendSpace2D.evaluate(x, y)` over the present
+/// samples, which are at most four, so every present sample is a candidate. An exact hit (squared distance at most
+/// `1e-8`) gives weight 1 to that sample. Otherwise, with `d_k^2 = (x - s_k.x)^2 + (y - s_k.y)^2` and
+/// `inv_k = 1 / max(d_k^2, 1e-8)`, the weight is `w_k = inv_k / sum(inv)`. The output is the sequential blend of
+/// the contributing poses (`blend_space.BlendResult2D.blendPoses`). The query is not clamped to the layout: a point
+/// outside it keeps the inverse-distance weights. A non-finite query coordinate gives the first present sample,
+/// bit for bit. A query whose squared distances overflow to infinity has no contributor and gives the identity
+/// pose. Pure and allocation-free.
+pub const BLEND_SPACE_2D_ID = "builtin.blend_space_2d";
 /// Type ID of the Animator pose source (`out: pose`, parameter `target`). Returns the bone `target` of the
 /// Animator pose passed to the evaluation (`GraphInstance.evaluateWithPose`). Fails with `MissingPoseSource`
 /// when no pose is passed and with `UnknownPoseTarget` when the pose has no such bone.
@@ -107,6 +131,26 @@ const blend_space_1d_inputs = [_]PinDesc{
 const blend_space_1d_params = [_]ParamDesc{
     .{ .name = "t0", .kind = .scalar, .default = .{ .scalar = 0 } },
     .{ .name = "t1", .kind = .scalar, .default = .{ .scalar = 1 } },
+};
+const blend_space_2d_inputs = [_]PinDesc{
+    .{ .name = "sample0", .pin_type = .pose, .required = false },
+    .{ .name = "sample1", .pin_type = .pose, .required = false },
+    .{ .name = "sample2", .pin_type = .pose, .required = false },
+    .{ .name = "sample3", .pin_type = .pose, .required = false },
+    .{ .name = "x", .pin_type = .scalar },
+    .{ .name = "y", .pin_type = .scalar },
+};
+/// Default of every sample coordinate: NaN, which marks the sample absent (see `BLEND_SPACE_2D_ID`).
+const absent_coordinate: ?graph.ParamValue = .{ .scalar = std.math.nan(f32) };
+const blend_space_2d_params = [_]ParamDesc{
+    .{ .name = "s0_x", .kind = .scalar, .default = absent_coordinate },
+    .{ .name = "s0_y", .kind = .scalar, .default = absent_coordinate },
+    .{ .name = "s1_x", .kind = .scalar, .default = absent_coordinate },
+    .{ .name = "s1_y", .kind = .scalar, .default = absent_coordinate },
+    .{ .name = "s2_x", .kind = .scalar, .default = absent_coordinate },
+    .{ .name = "s2_y", .kind = .scalar, .default = absent_coordinate },
+    .{ .name = "s3_x", .kind = .scalar, .default = absent_coordinate },
+    .{ .name = "s3_y", .kind = .scalar, .default = absent_coordinate },
 };
 
 const constant_scalar_desc: NodeDescriptor = .{
@@ -170,6 +214,14 @@ const blend_space_1d_desc: NodeDescriptor = .{
     .evaluate = evalBlendSpace1D,
     .validate = validateBlendSpace1D,
 };
+const blend_space_2d_desc: NodeDescriptor = .{
+    .id = BLEND_SPACE_2D_ID,
+    .inputs = &blend_space_2d_inputs,
+    .output = .{ .name = "out", .pin_type = .pose },
+    .params = &blend_space_2d_params,
+    .evaluate = evalBlendSpace2D,
+    .validate = validateBlendSpace2D,
+};
 
 /// Registers every built-in node type in `registry`, in the order listed in this file. The newest types come
 /// last so the registry indices of older types do not change.
@@ -185,6 +237,7 @@ pub fn registerBuiltins(registry: *node_registry.NodeRegistry) node_registry.Reg
     _ = try registry.register(animator_skeleton_desc);
     _ = try registry.register(skeleton_output_desc);
     _ = try registry.register(blend_space_1d_desc);
+    _ = try registry.register(blend_space_2d_desc);
 }
 
 fn scalarParam(ctx: *const NodeContext, index: usize) NodeError!f32 {
@@ -298,6 +351,62 @@ fn blendSpacePose(a: BonePose, b: BonePose, w: f32) BonePose {
     if (w == 0) return a;
     if (w == 1) return b;
     return pose_math.blendPose(a, b, w);
+}
+
+/// A sample is absent when both of its coordinates are NaN (see `BLEND_SPACE_2D_ID`).
+fn isAbsentSample(x: f32, y: f32) bool {
+    return std.math.isNan(x) and std.math.isNan(y);
+}
+
+/// Builds the present samples in declaration order, with `clip_id` set to the compact index so each contributor
+/// maps back to its pin, then calls `blend_space.BlendSpace2D.evaluate` and blends the contributing poses.
+/// Does not allocate: the sample list and the contributor poses live on the stack.
+fn evalBlendSpace2D(ctx: *const NodeContext) NodeError!?PinValue {
+    var samples: [BLEND_SPACE_2D_SAMPLES]blend_space.Sample2D = undefined;
+    var pin_of: [BLEND_SPACE_2D_SAMPLES]usize = undefined;
+    var present: usize = 0;
+    for (0..BLEND_SPACE_2D_SAMPLES) |i| {
+        const sx = try scalarParam(ctx, 2 * i);
+        const sy = try scalarParam(ctx, 2 * i + 1);
+        if (isAbsentSample(sx, sy)) continue;
+        samples[present] = .{ .x = sx, .y = sy, .clip_id = @intCast(present) };
+        pin_of[present] = i;
+        present += 1;
+    }
+    // `validateBlendSpace2D` rejects a layout without samples, so this is unreachable for compiled plans.
+    if (present == 0) return error.MissingInput;
+
+    const x = try requiredScalar(ctx.inputs[4] orelse return error.MissingInput);
+    const y = try requiredScalar(ctx.inputs[5] orelse return error.MissingInput);
+    const space: blend_space.BlendSpace2D = .{ .samples = samples[0..present] };
+    const result = space.evaluate(x, y);
+
+    var poses: [blend_space.BlendResult2D.MAX_CONTRIBUTORS]BonePose = undefined;
+    for (0..result.count) |k| {
+        poses[k] = try requiredPose(ctx, pin_of[@intCast(result.clips[k].clip_id)]);
+    }
+    return PinValue{ .pose = result.blendPoses(poses[0..result.count]) };
+}
+
+/// Compile-time check of the `BLEND_SPACE_2D_ID` layout: every sample is absent (both NaN) or present (both finite),
+/// and at least one sample is present. Pure: it inspects the parameters only.
+fn validateBlendSpace2D(params: []const graph.ParamValue) node_registry.ValidateError!void {
+    if (params.len != 2 * BLEND_SPACE_2D_SAMPLES) return error.InvalidParamValue;
+    var present: usize = 0;
+    for (0..BLEND_SPACE_2D_SAMPLES) |i| {
+        const sx = switch (params[2 * i]) {
+            .scalar => |v| v,
+            else => return error.InvalidParamValue,
+        };
+        const sy = switch (params[2 * i + 1]) {
+            .scalar => |v| v,
+            else => return error.InvalidParamValue,
+        };
+        if (isAbsentSample(sx, sy)) continue;
+        if (!std.math.isFinite(sx) or !std.math.isFinite(sy)) return error.InvalidParamValue;
+        present += 1;
+    }
+    if (present == 0) return error.InvalidParamValue;
 }
 
 fn evalOutput(_: *const NodeContext) NodeError!?PinValue {
