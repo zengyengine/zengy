@@ -50,6 +50,14 @@ pub const template = @import("template.zig");
 pub const template_format = @import("template_format.zig");
 /// A05 entity-scoped lease release on despawn (see `bindings.zig`).
 pub const bindings = @import("bindings.zig");
+/// A05.3 asynchronous reference requests with a readiness policy (see `reference_request.zig`).
+pub const reference_request = @import("reference_request.zig");
+/// Set of `AssetRef(T)` prepared on a `TaskPool` and committed as leases; see `reference_request.ReferenceRequest`.
+pub const ReferenceRequest = reference_request.ReferenceRequest;
+/// Readiness a `ReferenceRequest` requires before it is ready; see `reference_request.ReferenceReadiness`.
+pub const ReferenceReadiness = reference_request.ReferenceReadiness;
+/// Lifecycle state of a `ReferenceRequest`; see `reference_request.ReferenceRequestState`.
+pub const ReferenceRequestState = reference_request.ReferenceRequestState;
 /// Persistable URI reference of asset type `T`; see `reference.AssetRef`.
 pub const AssetRef = reference.AssetRef;
 /// Retained lease on an asset of type `T`; see `reference.AssetLease`.
@@ -636,7 +644,18 @@ const AssetSlot = struct {
     typed_name: ?[]const u8 = null,
     typed_decode: ?*const fn (std.mem.Allocator, []const u8) anyerror!*anyopaque = null,
     typed_destroy: ?*const fn (std.mem.Allocator, *anyopaque) void = null,
+    /// Error of the most recent failed reload attempt; cleared by a successful one. The version stays live while set.
+    reload_error: ?anyerror = null,
 };
+
+/// Whether a payload of type (`new_type_id`, `new_name`) differs from the payload `old_value` currently holds.
+/// An asset without a typed payload has no type to change, so only an existing payload can change type.
+fn payloadChanged(old_value: ?*anyopaque, old_type_id: u64, old_name: ?[]const u8, new_type_id: u64, new_name: ?[]const u8) bool {
+    if (old_value == null) return false;
+    const new = new_name orelse return true;
+    const old = old_name orelse return true;
+    return old_type_id != new_type_id or !std.mem.eql(u8, old, new);
+}
 
 const RetiredTyped = struct {
     value: *anyopaque,
@@ -2221,8 +2240,18 @@ pub const AssetService = struct {
     // -------------------------------------------------------------------------
 
     /// Re-imports an existing asset in place, bumping its version while preserving its handle.
-    /// Retired payloads stay valid until `collectGarbage()` or `deinit()`.
+    /// The payload keeps its type: the decoder that produced it is reused. A failure keeps the old
+    /// version live and is reported by `getReloadError`. Retired payloads stay valid until
+    /// `collectGarbage()` or `deinit()`.
     pub fn reload(self: *AssetService, handle: AssetHandle, new_source: []const u8) !void {
+        self.reloadBody(handle, new_source) catch |err| {
+            self.recordReloadError(handle, err);
+            return err;
+        };
+        if (self.getSlotMut(handle)) |slot| slot.reload_error = null;
+    }
+
+    fn reloadBody(self: *AssetService, handle: AssetHandle, new_source: []const u8) !void {
         const slot = self.getSlotMut(handle) orelse return error.InvalidAssetHandle;
         const importer = self.resolveImporter(slot.uri) orelse return error.ImporterNotFound;
         const artifact = importer.import_fn(self.allocator, slot.uri, new_source) catch |err| {
@@ -2266,9 +2295,31 @@ pub const AssetService = struct {
     }
 
     /// Reloads an already-loaded asset from its `AssetSource` by URI.
-    /// Preserves the previous version and emits `.failed` on error; bumps version,
-    /// reconciles sub-assets & dependencies, and invalidates dependents on success.
+    ///
+    /// Hot-reload policy (A05.2):
+    /// - Same payload type: the asset is replaced in place. Its handle identity (index and generation) is kept, so
+    ///   every `AssetLease` on it stays valid and reads the new payload.
+    /// - Payload type changed while the asset is retained (`ref_count > 0`, which every lease holds): refused with
+    ///   `error.AssetTypeChangedWhileRetained`, and nothing changes. Leases are typed `AssetLease(T)`, so they cannot
+    ///   follow a payload of another type. A retained sub-asset that the new source no longer provides is refused the same
+    ///   way with `error.RetainedSubAssetRemoved`.
+    /// - Type changed with no retain: applied in place. Typed handles of the old type then stop resolving through `getTyped`.
+    /// - Any failure: the previous version stays live, `.failed` is emitted and `getReloadError` reports the error.
+    /// The next poll retries the same source change, because the recorded modification time does not move on failure.
+    /// Success bumps the version, reconciles sub-assets and dependencies, and invalidates dependents.
     pub fn reloadUri(self: *AssetService, uri: []const u8) !void {
+        var target: ?AssetHandle = null;
+        self.reloadUriBody(uri, &target) catch |err| {
+            if (target) |handle| self.recordReloadError(handle, err);
+            return err;
+        };
+        if (target) |handle| {
+            if (self.getSlotMut(handle)) |slot| slot.reload_error = null;
+        }
+    }
+
+    /// Body of `reloadUri`. Sets `target` as soon as the live asset is found, so the caller can record a failure against it.
+    fn reloadUriBody(self: *AssetService, uri: []const u8, target: *?AssetHandle) !void {
         const norm_uri = try normalizeUri(self.allocator, uri);
         defer self.allocator.free(norm_uri);
 
@@ -2280,6 +2331,7 @@ pub const AssetService = struct {
         const existing_slot = &self.assets.items[idx];
         if (!existing_slot.alive) return error.AssetNotFound;
         const handle: AssetHandle = .{ .index = idx, .generation = existing_slot.generation };
+        target.* = handle;
         const existing_version = existing_slot.version;
 
         if (self.in_flight_uris.contains(base_uri)) {
@@ -2352,6 +2404,20 @@ pub const AssetService = struct {
         }
     }
 
+    /// Returns the error that stopped the most recent reload attempt of `handle`, or `null` when that attempt
+    /// applied or none ran. A failed attempt keeps the previous version live. `error.AssetTypeChangedWhileRetained`
+    /// and `error.RetainedSubAssetRemoved` report a refused reload. Returns `null` for a stale handle.
+    pub fn getReloadError(self: *const AssetService, handle: AssetHandle) ?anyerror {
+        if (handle.index >= self.assets.items.len) return null;
+        const slot = &self.assets.items[handle.index];
+        if (!slot.alive or slot.generation != handle.generation) return null;
+        return slot.reload_error;
+    }
+
+    fn recordReloadError(self: *AssetService, handle: AssetHandle, err: anyerror) void {
+        if (self.getSlotMut(handle)) |slot| slot.reload_error = err;
+    }
+
     fn swapReloadedLoaderContext(
         self: *AssetService,
         handle: AssetHandle,
@@ -2367,6 +2433,10 @@ pub const AssetService = struct {
         for (ctx.staged_dependencies.items) |dep| {
             if (self.getSlotMut(dep) == null) return error.InvalidAssetHandle;
             if (std.meta.eql(handle, dep) or self.dependsOn(dep, handle)) return error.DependencyCycle;
+        }
+        // Refused before any mutation: a retained asset must keep the payload type its leases were typed with.
+        if (slot.ref_count > 0 and payloadChanged(slot.typed_value, slot.typed_type_id, slot.typed_name, ctx.primary_typed_type_id, ctx.primary_typed_name)) {
+            return error.AssetTypeChangedWhileRetained;
         }
         const dependents = try self.dependentsOf(self.allocator, handle);
         defer self.allocator.free(dependents);
@@ -2390,6 +2460,9 @@ pub const AssetService = struct {
             for (slot.sub_assets.items, 0..) |old_h, old_i| {
                 if (self.getSlotMut(old_h)) |old_sub| {
                     if (std.mem.eql(u8, old_sub.uri, entry.sub_uri)) {
+                        if (old_sub.ref_count > 0 and payloadChanged(old_sub.typed_value, old_sub.typed_type_id, old_sub.typed_name, entry.typed_type_id, entry.typed_name)) {
+                            return error.AssetTypeChangedWhileRetained;
+                        }
                         found_old = old_i;
                         matched_old[old_i] = true;
                         retire_alloc_count += 2;
@@ -2410,6 +2483,8 @@ pub const AssetService = struct {
         for (slot.sub_assets.items, 0..) |old_h, old_i| {
             if (!matched_old[old_i]) {
                 if (self.getSlotMut(old_h)) |old_sub| {
+                    // Removing a retained sub-asset would leave its leases pointing at a dead handle.
+                    if (old_sub.ref_count > 0) return error.RetainedSubAssetRemoved;
                     retire_alloc_count += 2;
                     if (old_sub.typed_value != null) retire_typed_count += 1;
                     freed_slot_count += 1;
@@ -2668,7 +2743,9 @@ pub const AssetService = struct {
     }
 
     /// Polls `AssetSource.last_modified` for all live source-backed assets and reloads any whose
-    /// timestamp changed. Failed reloads preserve the previous version and emit `.failed`.
+    /// timestamp changed. Applies the policy of `reloadUri`. Returns the number of applied reloads.
+    /// Call it from the owner thread at a frame boundary: a reload retires the old payload, which stays
+    /// readable until `collectGarbage()`, and new reads should query the service again afterwards.
     pub fn pollHotReload(self: *AssetService) !usize {
         var reloaded: usize = 0;
         const count = self.assets.items.len;
@@ -2679,8 +2756,9 @@ pub const AssetService = struct {
         return reloaded;
     }
 
-    /// Polls up to `max_checks` live slots starting from a rotating cursor so hot-reload
-    /// overhead can be amortized across frames.
+    /// Single hot-reload step for the owner: polls up to `max_checks` live slots starting from a rotating
+    /// cursor so the overhead is amortized across frames. Applies the policy of `reloadUri`, and each failure
+    /// is visible through `getReloadError`. Returns the number of applied reloads. Owner thread only.
     pub fn pollHotReloadBudgeted(self: *AssetService, max_checks: usize) !usize {
         const count = self.assets.items.len;
         if (count == 0 or max_checks == 0) return 0;
