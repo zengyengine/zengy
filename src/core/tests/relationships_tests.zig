@@ -167,3 +167,48 @@ test "large relationship groups remove all edges and repair swapped indexes" {
     try testing.expect(incoming.next() == null);
     try testing.expect(outgoing.next() == null);
 }
+
+test "detach marks name each source of an edge to a despawned target once, and a despawned source is never taken" {
+    var world = world_mod.World.init(testing.allocator, .{ .index = 7, .generation = 1 });
+    defer world.deinit();
+    var set = relationships.RelationshipSet(OwnedBy).init(testing.allocator);
+    defer set.deinit();
+    try set.attach(&world);
+
+    const a = try world.spawn();
+    const b = try world.spawn();
+    const c = try world.spawn();
+    const d = try world.spawn();
+    try testing.expect(try set.connect(a, b));
+    try testing.expect(try set.connect(c, b));
+    try testing.expect(try set.connect(d, a));
+
+    // Despawning b detaches its two sources. d still points at a, so it is not marked.
+    try testing.expect(try world.despawn(b));
+    var taken_a: usize = 0;
+    var taken_c: usize = 0;
+    while (set.takeDetached()) |source| {
+        if (source.toU64() == a.toU64()) {
+            taken_a += 1;
+        } else if (source.toU64() == c.toU64()) {
+            taken_c += 1;
+        } else {
+            return error.UnexpectedDetach;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), taken_a);
+    try testing.expectEqual(@as(usize, 1), taken_c);
+    try testing.expect(set.takeDetached() == null);
+
+    // A source despawned while marked loses its mark, so it is never returned.
+    const e = try world.spawn();
+    const f = try world.spawn();
+    const g = try world.spawn();
+    try testing.expect(try set.connect(e, f));
+    try testing.expect(try set.connect(g, f));
+    try testing.expect(try world.despawn(f));
+    try testing.expect(try world.despawn(e));
+    const last = set.takeDetached() orelse return error.ExpectedDetach;
+    try testing.expectEqual(g.toU64(), last.toU64());
+    try testing.expect(set.takeDetached() == null);
+}

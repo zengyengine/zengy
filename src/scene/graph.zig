@@ -4,7 +4,8 @@
 //! `core/relationships.zig`). A child is the source of one edge that ends at its parent, so the children of a node are
 //! the sources of the edges that end at it. The scene keeps no second copy of the links. A raw `World.despawn` of a node
 //! detaches its neighbours through the registry's despawn observer, which mutates only the registry: the children of the
-//! despawned node become roots, and no edge to it survives.
+//! despawned node become roots, and no edge to it survives. The next incremental propagation recomputes those children's
+//! global transforms from their local transforms (see `incremental.zig`).
 //!
 //! Transform parenting is a forest: self-parenting and cycles are rejected. Hierarchy edits go through this module.
 
