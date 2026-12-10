@@ -209,8 +209,9 @@ pub const RelationBinding = struct {
     target_one: bool,
     /// Attaches the relation set to `world` inside `registry`. Idempotent.
     register: *const fn (registry: *relationships.Registry, world: *World) anyerror!void,
-    /// Adds `source -> target`. Returns false when the edge already existed.
-    connect: *const fn (registry: *relationships.Registry, source: engine.EntityHandle, target: engine.EntityHandle) anyerror!bool,
+    /// Adds `source -> target` and reports in `replaced` the edges its `.one` ends removed (see
+    /// `relationships.Replaced`). Returns false when the edge already existed.
+    connect: *const fn (registry: *relationships.Registry, source: engine.EntityHandle, target: engine.EntityHandle, replaced: *relationships.Replaced) anyerror!bool,
     /// Removes `source -> target`. Returns false when the edge was absent. Frees no storage, so the removal can be undone.
     disconnect: *const fn (registry: *relationships.Registry, source: engine.EntityHandle, target: engine.EntityHandle) anyerror!bool,
     /// Reserves storage for `extra` restores of `source -> target` (see `restore`). Errors: `OutOfMemory`.
@@ -232,8 +233,8 @@ pub fn relationBinding(comptime T: type, identity: TypeRef) RelationBinding {
             }
         }.register,
         .connect = struct {
-            fn connect(registry: *relationships.Registry, source: engine.EntityHandle, target: engine.EntityHandle) anyerror!bool {
-                return registry.connect(T, source, target);
+            fn connect(registry: *relationships.Registry, source: engine.EntityHandle, target: engine.EntityHandle, replaced: *relationships.Replaced) anyerror!bool {
+                return registry.connectReplacing(T, source, target, replaced);
             }
         }.connect,
         .disconnect = struct {

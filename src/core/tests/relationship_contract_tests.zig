@@ -548,3 +548,66 @@ test "relation connect under allocation failure leaves every relation unchanged 
     try testing.expect(try app.relationships.contains(ChildOf, fresh, a));
     failing.fail_index = std.math.maxInt(usize);
 }
+
+/// Both ends at most one edge: a replacing connect may remove one edge at each end.
+const Seat = struct {
+    pub const relationship = .{ .source = .one, .target = .one };
+};
+
+test "connectReplacing reports both replaced edges, and restoring them in reverse order brings the graph back" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(Seat);
+
+    const a = try app.world.spawn();
+    const x = try app.world.spawn();
+    const y = try app.world.spawn();
+    const b = try app.world.spawn();
+    _ = try app.relationships.connect(Seat, a, x);
+    _ = try app.relationships.connect(Seat, y, b);
+
+    var replaced: engine.relationships.Replaced = .{};
+    try testing.expect(try app.relationships.connectReplacing(Seat, a, b, &replaced));
+    try testing.expectEqual(a.toU64(), replaced.source_end.?.source.toU64());
+    try testing.expectEqual(x.toU64(), replaced.source_end.?.target.toU64());
+    try testing.expectEqual(y.toU64(), replaced.target_end.?.source.toU64());
+    try testing.expectEqual(b.toU64(), replaced.target_end.?.target.toU64());
+    try testing.expectEqual(@as(usize, 1), try app.relationships.count(Seat));
+    try testing.expect(try app.relationships.contains(Seat, a, b));
+
+    // Undo runs in reverse journal order: the target end, then the source end, then the new edge.
+    try testing.expect(try app.relationships.restoreEdge(Seat, replaced.target_end.?.source, replaced.target_end.?.target));
+    try testing.expect(try app.relationships.restoreEdge(Seat, replaced.source_end.?.source, replaced.source_end.?.target));
+    try testing.expect(try app.relationships.disconnect(Seat, a, b));
+    try testing.expectEqual(@as(usize, 2), try app.relationships.count(Seat));
+    try testing.expect(try app.relationships.contains(Seat, a, x));
+    try testing.expect(try app.relationships.contains(Seat, y, b));
+    try testing.expect(!(try app.relationships.contains(Seat, a, b)));
+}
+
+test "a planned connect refuses to replace a one-end edge and leaves the graph unchanged" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(OwnedBy);
+
+    const s = try app.world.spawn();
+    const s2 = try app.world.spawn();
+    const item = try app.world.spawn();
+    const other = try app.world.spawn();
+    _ = try app.relationships.connect(OwnedBy, s, item);
+    _ = try app.relationships.connect(OwnedBy, s2, other);
+
+    // Mapping `s` onto `s2` plans `s2 -> item`, which would replace `s2 -> other` if it were connected.
+    var map: engine.entity_clone.EntityRemap = .{};
+    defer map.deinit(testing.allocator);
+    try map.put(testing.allocator, s, s2);
+    var planned: std.ArrayList(engine.relationships.PlannedEdge) = .empty;
+    defer planned.deinit(testing.allocator);
+    try app.relationships.planRemap(testing.allocator, &map, .keep_external, &planned);
+    try testing.expectEqual(@as(usize, 1), planned.items.len);
+
+    try testing.expectError(error.RelationshipCardinalityConflict, engine.relationships.connectPlanned(planned.items));
+    try testing.expectEqual(@as(usize, 2), try app.relationships.count(OwnedBy));
+    try testing.expect(try app.relationships.contains(OwnedBy, s2, other));
+    try testing.expect(!(try app.relationships.contains(OwnedBy, s2, item)));
+}

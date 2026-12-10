@@ -413,8 +413,19 @@ pub const ExternalRefPolicy = enum {
 /// which is the only caller that can tell a stale handle from a live one.
 pub const RemapError = std.mem.Allocator.Error || error{ ExternalReference, StaleExternalReference, RelationshipCardinalityConflict };
 
-/// Failures of connecting one edge: invalid endpoints, a full edge index, or allocation failure.
-pub const ConnectError = error{ InvalidEntity, RelationshipCapacityExceeded, OutOfMemory };
+/// Failures of connecting one edge: invalid endpoints, a full edge index, allocation failure, and, for a planned
+/// connect only, `RelationshipCardinalityConflict` (a `.one` end already has an edge; planned connects never replace).
+pub const ConnectError = error{ InvalidEntity, RelationshipCapacityExceeded, RelationshipCardinalityConflict, OutOfMemory };
+
+/// Edges that one replacing connect removed at its `.one` ends. `source_end` is `source -> previous target` and
+/// `target_end` is `previous source -> target`; either is null when that end had no edge to replace. Both edges are
+/// already disconnected when `Registry.connectReplacing` returns, so the caller owns the record of them. A journal
+/// restores each one with `Registry.restoreEdge`, which needs no allocation after `connectReplacing` reserved it.
+/// The struct owns nothing and holds endpoints by value.
+pub const Replaced = struct {
+    source_end: ?EdgeEndpoints = null,
+    target_end: ?EdgeEndpoints = null,
+};
 
 /// Old -> new entity map for one remap or clone. Keys are source handles and values are their replacements.
 /// The map owns no entities: `deinit` only frees the table.
@@ -548,8 +559,21 @@ fn opsFor(comptime T: type) *const EntryOps {
             for (local.items) |endpoints| out.appendAssumeCapacity(.{ .ops = ops, .set = raw, .endpoints = endpoints });
         }
 
+        /// Planned connect: never replaces. A `.one` end that already has an edge fails, because a replacement would
+        /// remove an edge that `connectPlanned` cannot journal.
         fn connect(raw: *anyopaque, source: EntityHandle, target: EntityHandle) ConnectError!bool {
+            const options = comptime optionsOf(T);
             const set: *RelationshipSet(T) = @ptrCast(@alignCast(raw));
+            try set.checkEndpoints(source, target);
+            if (set.contains(source, target)) return false;
+            if (options.source == .one) {
+                var outgoing = set.relatedTo(source);
+                if (outgoing.next() != null) return error.RelationshipCardinalityConflict;
+            }
+            if (options.target == .one) {
+                var incoming = set.relatedFrom(target);
+                if (incoming.next() != null) return error.RelationshipCardinalityConflict;
+            }
             return set.connect(source, target);
         }
 
@@ -669,8 +693,20 @@ pub const Registry = struct {
     /// replaces its previous edge: the new edge is stored before the old one is removed, so a failure
     /// leaves the graph unchanged. Fails with `error.RelationshipNotRegistered` for unknown `T`.
     /// Visibility gates do not apply: a hidden endpoint is accepted, and the cycle check follows hidden edges.
+    /// The replaced edges are not reported here; a journaled caller uses `connectReplacing`.
     pub fn connect(self: *Registry, comptime T: type, source: EntityHandle, target: EntityHandle) !bool {
+        var replaced: Replaced = .{};
+        return self.connectReplacing(T, source, target, &replaced);
+    }
+
+    /// Same as `connect`, and writes into `replaced` the edges that the `.one` ends removed. `replaced` is cleared first
+    /// and stays empty when the edge already existed or the call failed. Every fallible allocation that a later
+    /// `restoreEdge` of a replaced edge can need is reserved before the first mutation, so after a successful call
+    /// the caller can undo the replacement in reverse order without allocating. Errors: `RelationshipNotRegistered`,
+    /// `InvalidEntity`, `RelationshipCycle`, `RelationshipCapacityExceeded`, `OutOfMemory`; on error the graph is unchanged.
+    pub fn connectReplacing(self: *Registry, comptime T: type, source: EntityHandle, target: EntityHandle, replaced: *Replaced) !bool {
         const options = comptime optionsOf(T);
+        replaced.* = .{};
         const set = try self.setOf(T);
         try set.checkEndpoints(source, target);
         if (set.contains(source, target)) return false;
@@ -679,9 +715,21 @@ pub const Registry = struct {
         }
         const old_target: ?EntityHandle = if (options.source == .one) firstRelated(set, source, false) else null;
         const old_source: ?EntityHandle = if (options.target == .one) firstRelated(set, target, true) else null;
+
+        // Reserve before the first mutation. The replaced edge's buckets already exist, so this only raises their
+        // capacity; restoring the edge later then fits without allocation.
+        if (old_target) |old| try set.reserveRestore(source, old, 1);
+        if (old_source) |old| try set.reserveRestore(old, target, 1);
+
         _ = try set.connect(source, target);
-        if (old_target) |old| _ = set.disconnect(source, old);
-        if (old_source) |old| _ = set.disconnect(old, target);
+        if (old_target) |old| {
+            _ = set.disconnect(source, old);
+            replaced.source_end = .{ .source = source, .target = old };
+        }
+        if (old_source) |old| {
+            _ = set.disconnect(old, target);
+            replaced.target_end = .{ .source = old, .target = target };
+        }
         return true;
     }
 

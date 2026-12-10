@@ -27,8 +27,10 @@
 //! Limits that remain (named, not hidden):
 //! - Registering a component kind or a relation kind creates its empty pool or edge set. That is schema state: it
 //!   adds no entity, component value, edge or lease, and it survives a failed call.
-//! - A relation may replace an edge at a `.one` end while connecting. Such a replacement is not journaled, so a
-//!   rollback does not restore it.
+//! - A relation may replace an edge at a `.one` end while connecting, including an edge that the scene does not track
+//!   (for example one that game code connected). The create step journals every replaced edge after the new one, and
+//!   a rollback restores it with `Registry.restoreEdge`. The reservation is the one `Registry.connectReplacing` makes
+//!   before its first mutation.
 //! - Template instancing (`AssetTemplate.instantiate`) keeps its own rollback. Its allocations are not reserved here.
 //! - Resolving an asset that is not loaded yet may load it through its provider, which allocates outside the
 //!   reservation. That happens in the plan step, before any change, so a failure there changes nothing.
@@ -342,7 +344,8 @@ fn reconcile(allocator: std.mem.Allocator, ctx: LoadContext, live: Live, next: *
     try planLeases(scratch, ctx, next, plan, entities, &batch);
 
     // Reserve: every allocation the rollback and the commit can need, before the first World change.
-    const steps = try scratch.alloc(Step, 2 * next.nodes.len + plan.writes.len + plan.disconnects.len + plan.connects.len);
+    // A connect journals at most three steps: the new edge and the two edges a `.one` replacement removes.
+    const steps = try scratch.alloc(Step, 2 * next.nodes.len + plan.writes.len + plan.disconnects.len + 3 * plan.connects.len);
     try reserveWorld(ctx, scratch, next, plan, hierarchy, doomed.len, steps.len, &batch);
 
     var count: usize = 0;
@@ -844,8 +847,13 @@ fn create(ctx: LoadContext, next: *const Definition, plan: Plan, entities: []Ent
     for (plan.connects) |edge| {
         const source = entities[edge.source];
         const target = entities[edge.target];
-        if (try edge.bound.connect(ctx.relations, source, target)) {
+        var replaced: engine.relationships.Replaced = .{};
+        if (try edge.bound.connect(ctx.relations, source, target, &replaced)) {
             push(steps, count, .{ .connected = .{ .bound = edge.bound, .source = source, .target = target } });
+            // Journal each edge the replacement removed, after the new edge. Rollback is newest first, so the old edge
+            // comes back before the new one is removed.
+            if (replaced.source_end) |old| push(steps, count, .{ .disconnected = .{ .bound = edge.bound, .source = old.source, .target = old.target } });
+            if (replaced.target_end) |old| push(steps, count, .{ .disconnected = .{ .bound = edge.bound, .source = old.source, .target = old.target } });
         }
     }
 }
