@@ -1218,7 +1218,7 @@ const Parser = struct {
         const resolver = session.resolver orelse {
             return self.fail(error.NoIncludeResolver, reference_token.offset, "no include resolver was supplied to parse this document", raw);
         };
-        const resolved_document = if (resolver.resolve_document) |resolve_document|
+        const resolved_document: ResolvedDocument = if (resolver.resolve_document) |resolve_document|
             resolve_document(resolver.context, reference) catch |err| {
                 const mapped: ParseError = switch (err) {
                     error.NotFound => error.IncludeNotFound,

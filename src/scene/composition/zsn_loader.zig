@@ -104,7 +104,7 @@ fn resolveAndRecord(context: ?*anyopaque, reference: []const u8) zsn.ResolveErro
 fn resolveAndRecordDocument(context: ?*anyopaque, reference: []const u8) zsn.ResolveError!zsn.ResolvedDocument {
     const state: *ResolveState = if (context) |raw| @ptrCast(@alignCast(raw)) else return error.Unreadable;
     const inner = state.inner orelse return error.NotFound;
-    const resolved = if (inner.resolve_document) |resolve_document|
+    const resolved: zsn.ResolvedDocument = if (inner.resolve_document) |resolve_document|
         try resolve_document(inner.context, reference)
     else blk: {
         const hash_at = std.mem.indexOfScalar(u8, reference, '#') orelse reference.len;
