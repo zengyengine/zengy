@@ -1,0 +1,22 @@
+name: Restore compatible Zig build cache
+description: Restore a cache by Zig version and build configuration, with safe source-change fallbacks.
+inputs:
+  optimize:
+    description: Zig optimization profile represented by this cache
+    required: false
+    default: debug
+outputs:
+  matched-key:
+    description: The cache key restored, or empty when no cache matched
+    value: ${{ steps.cache.outputs.cache-matched-key }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      id: cache
+      with:
+        path: .zig-cache
+        key: zig-0.17.1-linux-x64-${{ inputs.optimize }}-${{ hashFiles('build.zig', 'build.zig.zon') }}-${{ hashFiles('build/**', 'src/**', 'tools/**', 'include/**', 'sdk/**', 'apps/**', 'examples/**', 'benchmarks/**', 'tests/**') }}
+        restore-keys: |
+          zig-0.17.1-linux-x64-${{ inputs.optimize }}-${{ hashFiles('build.zig', 'build.zig.zon') }}-
+          zig-0.17.1-linux-x64-${{ inputs.optimize }}-

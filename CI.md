@@ -12,17 +12,64 @@ Feature branch pushes without a PR do not start duplicate workflows.
 | Engine code | All Debug headless suites and WGPU checks | Full validation |
 | Mixed/unknown/build/CI changes | Full validation | Full validation |
 
-Main pushes, manual CI runs and weekly scheduled CI always select full
+Main pushes and manual CI runs select full
 validation, including the existing Debug/ReleaseSafe, architecture, GPU,
-benchmark, sanitizer, official ecosystem, standalone SDK, CLI and headless
-distribution checks. The full suite is intentionally expensive; no old test
-was deleted. The aggregate CI / Gate verifies selected jobs and refuses
-failed, cancelled or unexpectedly skipped results.
+sanitizer, official ecosystem, standalone SDK, CLI and headless distribution
+checks. Benchmarks run independently. The aggregate CI / Gate verifies selected
+jobs and refuses failed, cancelled or unexpectedly skipped results.
+Merge queue `checks_requested` events also select the full validation gate;
+configure this workflow as a required merge queue check in repository
+settings for it to block integration.
 
 Individual reusable workflows can be dispatched manually once available
 on the default branch; their automatic legacy feature triggers are removed.
 The PR workflow validates GitHub's checked-out merge revision. A missing
 base, rename/deletion or unknown file never silently disables tests.
+
+## Local CI tool
+
+`python tools/ci/ci.py` is the maintainer-only local interface. It is not part
+of the installed game CLI. Use `quick`, `changed`, `test`, `lint`, `compile`,
+`gpu`, `bench`, `full`, `plan`, and `doctor` to invoke the same pinned Zig
+commands and focused test targets as CI. Unknown paths, build graph changes,
+missing Git history, renames and infrastructure changes fall back to the
+aggregate suite. `changed` derives dependency consumers from the reviewed map
+in `tools/ci/dependency_graph.py`; update its regression tests whenever build
+target ownership changes. Every profile writes a JSON command/duration/exit
+code report to `artifacts/ci-report.json`.
+
+The hosted full matrix calls the same `headless-debug`, `headless-release`,
+and `official-integrations` profiles. CI uploads each job's report as an
+artifact so platform durations can be compared without claiming unmeasured
+cache speedups.
+
+Install optional local hooks with `python tools/ci/ci.py install-hooks`.
+Pre-commit checks the staged blob contents (including partial staging), Git
+whitespace, Zig formatting, JSON/TOML syntax, conflict markers and prohibited
+artifacts. YAML syntax checking uses the pinned PyYAML dependency in
+`tools/ci/requirements.txt`; install it with `python -m pip install -r
+tools/ci/requirements.txt`. Pre-push runs dependency-aware tests and falls
+back to the aggregate suite if no trustworthy upstream base is available.
+Hooks are a developer convenience, not a server-side security boundary.
+The quick architecture check also runs for staged build graph and core files;
+it refuses ambiguous staged/unstaged edits to those same files.
+
+An optional Linux container environment is available with
+`docker compose -f docker/ci/compose.yml run --rm headless`. The desktop profile
+is only a command wrapper and requires a host-provided X11/Vulkan/SDL/wgpu
+stack; the image does not claim to supply or validate physical GPU hardware.
+Do not treat Docker runs as Windows/macOS coverage.
+
+Benchmarks run independently from the PR/full engine gate via
+`.github/workflows/benchmarks.yml` (manual and scheduled). Nightly
+validation runs the full matrix, fuzz workflow and native visual job. PRs
+keep the GPU conformance smoke but skip the 14 timeout-based visual demos.
+`update-caches.yml` can warm the versioned Linux Zig cache manually; the
+normal main validation saves its own cache after a merge, avoiding a second
+full build just to seed the same key. Cache keys include the toolchain and
+build inputs with compatible source restore prefixes, and cache hits never
+replace test execution. Cache hit rate and speedup claims remain unmeasured
+until Actions timing data is collected.
 
 ## Local test targets
 
@@ -62,7 +109,11 @@ configuration caches. A cache hit never replaces execution of tests.
 The selector writes the chosen mode and matrix into the run summary.
 See [RELEASING.md](RELEASING.md) for publication gates.
 
-The CLI compiles once per matrix job and runs the focused Zig unit tests and selected smoke on that binary. The community workflow keeps its dedicated unit tests and runtime consumers; it no longer repeats the entire engine test aggregate, already covered by full CI. Cross-job artifact fan-out requires timing evidence before adoption.
+Engine PRs run the module targets selected by `ci.py changed` against the PR
+base SHA and retain a headless runtime smoke. The community workflow keeps its
+dedicated unit tests and runtime consumers; it no longer repeats the entire
+engine test aggregate, already covered by full CI. Cross-job artifact fan-out
+requires timing evidence before adoption.
 
 The explicit official integration aggregate runs once in Full engine validation. SDK independence retains the isolated archive test and its real external consumer fixtures; it no longer recompiles the identical official-integration aggregate.
 

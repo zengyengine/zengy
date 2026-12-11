@@ -1,0 +1,31 @@
+"""Safety tests for incremental test selection."""
+import unittest
+from unittest.mock import patch
+from dependency_graph import targets_for
+from ci import do_pre_commit
+
+class DependencySelectionTests(unittest.TestCase):
+    def test_audio_isolated(self):
+        self.assertEqual(targets_for(["src/audio/audio.zig"]), ["test-audio"])
+    def test_core_propagates_transitively(self):
+        selected = targets_for(["src/core/world.zig"])
+        self.assertIn("test-core", selected)
+        self.assertIn("test-audio", selected)
+        self.assertIn("test-rendering", selected)
+        self.assertIn("test-ui", selected)
+    def test_build_and_unknown_paths_fall_back(self):
+        self.assertEqual(targets_for(["build/modules.zig"]), ["test"])
+        self.assertEqual(targets_for(["new-domain/feature.zig"]), ["test"])
+    def test_multiple_areas_union_targets(self):
+        selected = targets_for(["src/audio/audio.zig", "src/physics/physics.zig"])
+        self.assertIn("test-audio", selected)
+        self.assertIn("test-physics", selected)
+    def test_pre_commit_uses_staged_content(self):
+        args = object()
+        with patch("ci.subprocess.run"), patch("ci.staged_files", return_value=["metadata.json"]), patch("ci.staged_bytes", return_value=b"{broken"):
+            self.assertEqual(do_pre_commit(args), 1)
+        with patch("ci.subprocess.run"), patch("ci.staged_files", return_value=["metadata.json"]), patch("ci.staged_bytes", return_value=b'{"ok": true}'):
+            self.assertEqual(do_pre_commit(args), 0)
+
+if __name__ == "__main__":
+    unittest.main()

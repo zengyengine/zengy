@@ -1,9 +1,10 @@
 name: Full engine validation
 on:
-  push:
-    branches: [feat/architecture-0.4]
   workflow_call:
   workflow_dispatch:
+concurrency:
+  group: full-validation-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
 permissions:
   contents: read
 
@@ -11,23 +12,29 @@ jobs:
   official-integrations:
     name: Official packages (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         os: [ubuntu-24.04, macos-15, windows-2025]
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - uses: ./.github/actions/setup-environment
+      - run: python tools/ci/ci.py official-integrations
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          version: 0.17.1
-      - run: zig build test -Dofficial-integrations=true -Doptimize=ReleaseSafe --summary all
-      - run: zig build run-village -Dofficial-integrations=true -Doptimize=ReleaseSafe
+          name: official-validation-report-${{ matrix.os }}
+          path: artifacts/ci-report.json
+          if-no-files-found: ignore
+          retention-days: 14
 
   platform-headless:
     name: Headless SDK (${{ matrix.os }}, ${{ matrix.optimize }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - os: ubuntu-24.04
@@ -44,29 +51,29 @@ jobs:
             checks: false
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - uses: ./.github/actions/setup-environment
+      - name: Restore Linux Debug build cache
+        id: zig-cache
+        if: matrix.os == 'ubuntu-24.04' && matrix.optimize == 'Debug'
+        uses: ./.github/actions/restore-build-cache
+      - name: Run shared Debug validation profile
+        if: matrix.optimize == 'Debug'
+        run: python tools/ci/ci.py headless-debug
+      - name: Run shared ReleaseSafe validation profile
+        if: matrix.optimize == 'ReleaseSafe'
+        run: python tools/ci/ci.py headless-release
+      - name: Upload validation timing report
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          version: 0.17.1
-      - name: Run unit, integration, and ABI tests
-        run: zig build test -Doptimize=${{ matrix.optimize }} --summary all
-      - name: Run headless ECS example
-        run: zig build run-headless -Doptimize=${{ matrix.optimize }}
-      - name: Run engine-cli diagnostics
+          name: validation-report-${{ matrix.os }}-${{ matrix.optimize }}
+          path: artifacts/ci-report.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Record cache hit status
+        if: matrix.os == 'ubuntu-24.04' && matrix.optimize == 'Debug' && always()
         run: |
-          zig build run-cli -Doptimize=${{ matrix.optimize }}
-          zig build run-cli -Dcli-cmd=packages -Doptimize=${{ matrix.optimize }}
-          zig build run-cli -Dcli-cmd=test-scenario -Doptimize=${{ matrix.optimize }}
-      - name: Repository hygiene and architecture checks
-        if: matrix.checks
-        run: |
-          python3 tools/ci/check_repository_hygiene.py
-          python3 tools/ci/check_architecture.py --self-test
-          python3 tools/ci/check_architecture.py
-      - name: Generate and validate headless API docs
-        if: matrix.checks
-        run: |
-          zig build docs -Dzengy-profile=headless
-          zig build docs-check -Dzengy-profile=headless
+          echo "Zig Debug cache matched key: ${{ steps.zig-cache.outputs.matched-key || 'miss' }}" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload Linux docs preview artifact
         if: matrix.os == 'ubuntu-24.04' && matrix.optimize == 'Debug'
         uses: actions/upload-artifact@v4
@@ -78,11 +85,10 @@ jobs:
   windows-cross:
     name: Cross-Compile Windows x64 Visual & Headless Targets
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - uses: ./.github/actions/setup-environment
       - name: Cache verified wgpu-native archives
         uses: actions/cache@v4
         with:
@@ -98,11 +104,10 @@ jobs:
   sanitize:
     name: ThreadSanitizer (parallel scheduler)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - uses: ./.github/actions/setup-environment
       - name: Run scheduler tests under TSan
         # -fsanitize-thread applies per module: instrument both the tests and the engine.
         run: >
@@ -110,58 +115,14 @@ jobs:
           --dep engine -fsanitize-thread -Mroot=src/core/tests/core_tests.zig
           -fsanitize-thread -Mengine=src/engine.zig
 
-  bench:
-    name: Benchmark matrix (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-      - name: Test concurrent benchmark allocator accounting
-        run: zig test benchmarks/workload.zig
-      - name: Run three benchmark samples
-        shell: bash
-        run: |
-          set -euo pipefail
-          for repetition in 1 2 3; do
-            zig build run-bench -Doptimize=ReleaseFast 2>&1 | tee "bench-${repetition}.txt"
-          done
-      - name: Check Linux regression thresholds
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          for output in bench-1.txt bench-2.txt bench-3.txt; do
-            sh tools/ci/check_bench.sh "$output"
-          done
-      - name: Check workload coverage on other platforms
-        if: runner.os != 'Linux'
-        shell: bash
-        run: |
-          for output in bench-1.txt bench-2.txt bench-3.txt; do
-            sh tools/ci/check_bench.sh --structure-only "$output"
-          done
-      - name: Upload repeated benchmark outputs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: benchmark-${{ matrix.os }}
-          path: bench-*.txt
-          if-no-files-found: ignore
-          retention-days: 14
-
   gpu-smoke:
     name: Native visual demos (SDL3 + lavapipe, desktop)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - uses: ./.github/actions/setup-environment
       - name: Install SDL3 build dependencies and a software Vulkan driver
         run: |
           sudo apt-get update

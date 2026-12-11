@@ -1,0 +1,22 @@
+name: Setup Zengy CI environment
+description: Install the Python and Zig versions used by Zengy's CI.
+inputs:
+  zig-version:
+    description: Zig toolchain version pinned by this engine revision
+    required: false
+    default: 0.17.1
+  python-version:
+    description: Python runtime for repository tooling
+    required: false
+    default: '3.12'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: pip
+        cache-dependency-path: tools/ci/requirements.txt
+    - uses: mlugg/setup-zig@v2
+      with:
+        version: ${{ inputs.zig-version }}

@@ -50,6 +50,15 @@
   - `zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe --summary all`
   - Sandbox CLI/plugin tests: `project.bat <project>` (Windows) or `sh project.sh <project>` (macOS/Linux); fixtures live under `tests/projects/`.
 
+## Local CI Workflow
+
+- Use `python tools/ci/ci.py quick` for the common Debug/headless feedback loop and `python tools/ci/ci.py changed` for dependency-aware module tests.
+- Run `python tools/ci/ci.py full` before broad integration changes when the host supports its requirements. Unknown or infrastructure changes select aggregate coverage.
+- `python tools/ci/ci.py install-hooks` opts into staged-file pre-commit checks and dependency-aware pre-push checks. Hooks are advisory; CI remains authoritative.
+- Install `tools/ci/requirements.txt` to validate staged YAML in pre-commit. Docker is optional; see `CI.md` and `docker/ci/compose.yml`. Linux container validation does not establish Windows/macOS or physical GPU coverage.
+- Keep `tools/ci/dependency_graph.py` aligned with `build/tests.zig`; its tests must demonstrate transitive propagation and fail-closed behavior.
+- Benchmarks live in the independent manual/nightly benchmark workflow. Cache keys include the Zig version and build inputs; cache hits never replace tests. Measure durations before claiming improvements.
+
 ## Cross-Platform & Packaging Rules
 
 - **No binaries in git**: Never commit `.dll`, `.dylib`, `.so`, or `.exe` binaries into the repository.

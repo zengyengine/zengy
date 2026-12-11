@@ -1,0 +1,9 @@
+.git
+.deps
+.zig-cache
+zig-out
+zig-out-fast
+zig-pkg
+workspace-tests
+artifacts
+**/__pycache__

@@ -1,0 +1,15 @@
+name: Nightly validation
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '11 3 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  full-validation:
+    uses: ./.github/workflows/full-validation.yml
+  fuzz:
+    uses: ./.github/workflows/fuzz.yml
