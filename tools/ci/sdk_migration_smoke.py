@@ -104,7 +104,7 @@ def main():
         run([cli, "sdk", "use", failing_sdk], game, env, failure=True)
         assert snapshots(game, package_name) == before
         after_lock = json.loads((game / "zengy.lock.json").read_text())
-        assert after_lock["sdk_version"] == "0.3.1"
+        assert after_lock["sdk_version"] == "0.4.1"
         assert not (game / ".zengy/transaction.json").exists()
         print("SDK native rebind, local graph migration, and rollback smoke passed.", flush=True)
 
