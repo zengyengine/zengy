@@ -1461,19 +1461,19 @@ const planner_commit_conflict_root = "7777777777777777777777777777777777777777";
 
 const planner_fixtures = [_]PlannerFixture{
     .{ .repository = "https://github.com/zengyengine/base", .reference = "v1.0.0", .commit = planner_commit_b1,
-       .manifest = "name = \"base\"\nversion = \"1.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"base_mod\"\nentry = \"module\"\n" },
+       .manifest = "name = \"base\"\nversion = \"1.0.0\"\nengine = \"0.4.0\"\n[integration]\nregistration = \"static\"\nmodule = \"base_mod\"\nentry = \"module\"\n" },
     .{ .repository = "https://github.com/zengyengine/base", .reference = "v2.0.0", .commit = planner_commit_b2,
-       .manifest = "name = \"base\"\nversion = \"2.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"base_mod\"\nentry = \"module\"\n" },
+       .manifest = "name = \"base\"\nversion = \"2.0.0\"\nengine = \"0.4.0\"\n[integration]\nregistration = \"static\"\nmodule = \"base_mod\"\nentry = \"module\"\n" },
     .{ .repository = "https://github.com/zengyengine/app", .reference = "v1.0.0", .commit = planner_commit_a,
-       .manifest = "name = \"app\"\nversion = \"1.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"app_mod\"\nentry = \"module\"\n[[requires]]\nname = \"base\"\nversion = \"1.0.0\"\n" },
+       .manifest = "name = \"app\"\nversion = \"1.0.0\"\nengine = \"0.4.0\"\n[integration]\nregistration = \"static\"\nmodule = \"app_mod\"\nentry = \"module\"\n[[requires]]\nname = \"base\"\nversion = \"1.0.0\"\n" },
     .{ .repository = "https://github.com/zengyengine/cyc-a", .reference = "v1.0.0", .commit = planner_commit_cycle_a,
-       .manifest = "name = \"cyc-a\"\nversion = \"1.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"cyc_a\"\nentry = \"module\"\n[[requires]]\nname = \"cyc-b\"\nversion = \"1.0.0\"\n" },
+       .manifest = "name = \"cyc-a\"\nversion = \"1.0.0\"\nengine = \"0.4.0\"\n[integration]\nregistration = \"static\"\nmodule = \"cyc_a\"\nentry = \"module\"\n[[requires]]\nname = \"cyc-b\"\nversion = \"1.0.0\"\n" },
     .{ .repository = "https://github.com/zengyengine/cyc-b", .reference = "v1.0.0", .commit = planner_commit_cycle_b,
-       .manifest = "name = \"cyc-b\"\nversion = \"1.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"cyc_b\"\nentry = \"module\"\n[[requires]]\nname = \"cyc-a\"\nversion = \"1.0.0\"\n" },
+       .manifest = "name = \"cyc-b\"\nversion = \"1.0.0\"\nengine = \"0.4.0\"\n[integration]\nregistration = \"static\"\nmodule = \"cyc_b\"\nentry = \"module\"\n[[requires]]\nname = \"cyc-a\"\nversion = \"1.0.0\"\n" },
     .{ .repository = "https://github.com/zengyengine/conflict-a", .reference = "v1.0.0", .commit = planner_commit_conflict_a,
-       .manifest = "name = \"conflict-a\"\nversion = \"1.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"conflict_a\"\nentry = \"module\"\n[[requires]]\nname = \"base\"\nversion = \"2.0.0\"\n" },
+       .manifest = "name = \"conflict-a\"\nversion = \"1.0.0\"\nengine = \"0.4.0\"\n[integration]\nregistration = \"static\"\nmodule = \"conflict_a\"\nentry = \"module\"\n[[requires]]\nname = \"base\"\nversion = \"2.0.0\"\n" },
     .{ .repository = "https://github.com/zengyengine/conflict-root", .reference = "v1.0.0", .commit = planner_commit_conflict_root,
-       .manifest = "name = \"conflict-root\"\nversion = \"1.0.0\"\nengine = \"0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"conflict_root\"\nentry = \"module\"\n[[requires]]\nname = \"conflict-a\"\nversion = \"1.0.0\"\n[[requires]]\nname = \"base\"\nversion = \"1.0.0\"\n" },
+       .manifest = "name = \"conflict-root\"\nversion = \"1.0.0\"\nengine = \"0.4.0\"\n[integration]\nregistration = \"static\"\nmodule = \"conflict_root\"\nentry = \"module\"\n[[requires]]\nname = \"conflict-a\"\nversion = \"1.0.0\"\n[[requires]]\nname = \"base\"\nversion = \"1.0.0\"\n" },
 };
 
 fn plannerFakeCommit(allocator: std.mem.Allocator, io: std.Io, source: @import("community_source.zig").Source) anyerror![]const u8 {

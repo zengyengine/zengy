@@ -45,7 +45,7 @@ def main():
             # The actual package archive is hashed by Zig; no source is substituted.
             hash_value = subprocess.check_output(["zig", "fetch", url], cwd=work, env=env, text=True).strip()
             release = {
-                "version": "0.1.0", "engine_version": "0.3.0", "commit": commit,
+                "version": "0.1.0", "engine_version": "0.4.0", "commit": commit,
                 "zig_hash": hash_value, "url": url,
                 "dependencies": [{"name": dep, "version": "0.1.0"} for dep in deps],
             }

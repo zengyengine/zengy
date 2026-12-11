@@ -72,7 +72,7 @@ def main():
             (package / "build.zig").write_text(build)
             (package / "src/root.zig").write_text(code)
             (package / "zengy.toml").write_text(
-                f'name = "{name}"\nversion = "0.1.0"\nengine = "0.3.0"\n'
+                f'name = "{name}"\nversion = "0.1.0"\nengine = "0.4.0"\n'
                 f'[integration]\nregistration = "static"\nmodule = "{alias}"\nentry = "module"\n'
             )
         a = work / "root-a/zengy.toml"
@@ -171,8 +171,8 @@ def main():
         for package in (native_b, native_a, static_service):
             manifest = package / "zengy.toml"
             manifest.write_text(manifest.read_text().replace(
-                'engine = "0.3.0"\n',
-                'engine = "0.3.0"\nlicense_files = ["LICENSE"]\n',
+                'engine = "0.4.0"\n',
+                'engine = "0.4.0"\nlicense_files = ["LICENSE"]\n',
             ))
             (package / "LICENSE").write_text(f"Fixture license for {package.name}.\n")
         if sys.platform == "win32":

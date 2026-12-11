@@ -71,8 +71,8 @@ def main():
         package_root.mkdir()
 
         same_sdk = sdk_checkout(sdk, root / "same-sdk", "same-version-rebind")
-        next_sdk = sdk_checkout(sdk, root / "next-sdk", "new-version-migration", "0.3.1")
-        failing_sdk = sdk_checkout(sdk, root / "failing-sdk", "rollback-rebind", "0.3.1")
+        next_sdk = sdk_checkout(sdk, root / "next-sdk", "new-version-migration", "0.4.1")
+        failing_sdk = sdk_checkout(sdk, root / "failing-sdk", "rollback-rebind", "0.4.1")
 
         run([cli, "new", "migration_game", "-T", "zeng"], game_root, env)
         game = game_root / "migration_game"
@@ -90,12 +90,12 @@ def main():
         assert (game / f".zengy/plugins/{package_name}/{host_slot(same_revision)}").is_dir()
 
         manifest = package / "zengy.toml"
-        manifest.write_text(manifest.read_text().replace('engine = "0.3.0"', 'engine = "0.3.1"'))
+        manifest.write_text(manifest.read_text().replace('engine = "0.4.0"', 'engine = "0.4.1"'))
         run([cli, "sdk", "use", next_sdk], game, env,
             expected="SDK source selected and compile-checked")
         migrated = json.loads((game / "zengy.lock.json").read_text())
-        assert migrated["sdk_version"] == "0.3.1"
-        assert 'engine = "0.3.1"' in migrated["packages"][0]["integration_manifest"]
+        assert migrated["sdk_version"] == "0.4.1"
+        assert 'engine = "0.4.1"' in migrated["packages"][0]["integration_manifest"]
         migrated_revision = migrated["packages"][0]["artifact_revision"]
         assert (game / f".zengy/plugins/{package_name}/{host_slot(migrated_revision)}").is_dir()
 

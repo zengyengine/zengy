@@ -23,7 +23,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="zengy lifecycle ", dir=sdk.parent) as temporary:
         root = Path(temporary)
         invoke(cli, root, env, "--help", expected="Build a game or package")
-        invoke(cli, root, env, "--version", expected="zengy 0.3.0")
+        invoke(cli, root, env, "--version", expected="zengy 0.4.0")
         invoke(cli, root, env, "unknown-command", failure=True)
         invoke(cli, root, env, "build", failure=True)
         invoke(cli, root, env, "new", "lifecycle_game", "-T", "zeng")
