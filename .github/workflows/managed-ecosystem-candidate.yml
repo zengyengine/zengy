@@ -26,4 +26,6 @@ jobs:
           sha256sum "$dir/character.tar.gz"
           tar -tzvf "$dir/character.tar.gz" || head -c 600 "$dir/character.tar.gz"
           cd "$dir"
-          echo "zig fetch hash: $(zig fetch --global-cache-dir "$dir/cache" character.tar.gz)"
+          echo "archive hash: $(ZIG_GLOBAL_CACHE_DIR="$dir/cache" zig fetch character.tar.gz)"
+          echo "url hash: $(ZIG_GLOBAL_CACHE_DIR="$dir/cache-url" zig fetch "$url")"
+          find "$dir"/cache* -maxdepth 3 | head -30
