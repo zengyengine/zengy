@@ -39,6 +39,8 @@ pub const Evaluator = struct {
     skeleton_storage: []graph.BonePose = &.{},
     /// Zero-initialized storage for persistent node-local value state, aligned in 16-byte words.
     node_state_storage: []u128 = &.{},
+    /// Copy of `node_state_storage` taken before the steps run, restored when one of them fails.
+    node_state_backup: []u128 = &.{},
     /// Scratch input array reused by every step. Entries are written before each callback reads them.
     input_buf: [graph.MAX_PINS_PER_NODE]?graph.PinValue = undefined,
 
@@ -52,6 +54,7 @@ pub const Evaluator = struct {
         if (self.slots.len > 0) self.allocator.free(self.slots);
         if (self.skeleton_storage.len > 0) self.allocator.free(self.skeleton_storage);
         if (self.node_state_storage.len > 0) self.allocator.free(self.node_state_storage);
+        if (self.node_state_backup.len > 0) self.allocator.free(self.node_state_backup);
         self.* = undefined;
     }
 
@@ -80,10 +83,14 @@ pub const Evaluator = struct {
         }
         const state_words = std.mem.alignForward(usize, plan.state_bytes, 16) / 16;
         if (self.node_state_storage.len < state_words) {
+            const backup = try self.allocator.alloc(u128, state_words);
+            errdefer self.allocator.free(backup);
             const fresh = try self.allocator.alloc(u128, state_words);
             @memset(fresh, 0);
             if (self.node_state_storage.len > 0) self.allocator.free(self.node_state_storage);
             self.node_state_storage = fresh;
+            if (self.node_state_backup.len > 0) self.allocator.free(self.node_state_backup);
+            self.node_state_backup = backup;
         }
     }
 
@@ -91,7 +98,8 @@ pub const Evaluator = struct {
     /// with no Animator pose. The value is valid until the next call. `clips` holds one optional
     /// payload per plan step, in step order. Pass an empty slice when no step has a clip parameter.
     /// `delta_s` and `time_s` reach each node through `NodeContext`. Does not allocate and does not
-    /// mutate `plan`. Errors: `EvalError`. Evaluation stops at the first failing node.
+    /// mutate `plan`. Errors: `EvalError`. Evaluation stops at the first failing node,
+    /// and node state is restored to what it was before the call.
     pub fn evaluate(
         self: *Evaluator,
         plan: *const compiler.CompiledPlan,
@@ -144,6 +152,12 @@ pub const Evaluator = struct {
             try self.reserveSkeleton(plan, source.bone_count);
             break :blk source.bone_count;
         } else 0;
+
+        // Stateful nodes write in place, so a later failure has to undo what earlier steps stored.
+        const state = self.node_state_storage;
+        const backup = self.node_state_backup[0..state.len];
+        @memcpy(backup, state);
+        errdefer @memcpy(state, backup);
 
         for (plan.steps, 0..) |step, k| {
             const inputs = self.input_buf[0..step.input_slots.len];
