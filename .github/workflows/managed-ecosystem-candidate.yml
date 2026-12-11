@@ -28,7 +28,7 @@ jobs:
           }
           try() {
             label=$1; global=$2; shift 2
-            rm -rf "$work"; git clone -q "$GITHUB_WORKSPACE" "$work"; cd "$work"
+            cd /tmp; rm -rf "$work"; git clone -q "$GITHUB_WORKSPACE" "$work"; cd "$work"
             local_cache="$work/.zig-cache"; [ "$global" = inside ] && global="$local_cache"
             echo "=== $label"
             ZIG_GLOBAL_CACHE_DIR="$global" ZIG_LOCAL_CACHE_DIR="$local_cache" "$@" 2>&1 | grep -E "hash mismatch|^character|error" | head -5
@@ -42,3 +42,9 @@ jobs:
           shared=$(mktemp -d)
           try "D1: fetch into shared cache" "$shared" zig fetch "$url"
           try "D2: build with that cache" "$shared" zig build cli
+          cd "$GITHUB_WORKSPACE"
+          echo "=== E: build in the job workspace"
+          ls -d .zig-cache zig-pkg 2>/dev/null
+          zig build cli 2>&1 | grep -E "hash mismatch|error" | head -3
+          echo "status ${PIPESTATUS[0]}"
+          list zig-pkg .zig-cache/p
