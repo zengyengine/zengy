@@ -1831,10 +1831,10 @@ pub const UiTree = struct {
         if (target_idx) |idx| {
             if (idx < self.nodes.items.len and self.nodes.items[idx].alive and !self.nodes.items[idx].disabled) {
                 if (self.focused_node != idx) {
-            self.caret_phase = 0.0;
-            self.text_cursor = self.nodes.items[idx].text.len;
-        }
-        self.focused_node = idx;
+                    self.caret_phase = 0.0;
+                    self.text_cursor = self.nodes.items[idx].text.len;
+                }
+                self.focused_node = idx;
                 self.nodes.items[idx].focused = true;
                 self.nodes.items[idx].focus_visible = via_keyboard;
                 return;
@@ -2158,9 +2158,58 @@ pub const UiTree = struct {
         ctx: UiPaintContext,
     };
 
-    /// Emits `graphics.DrawCommand`s for all visible nodes ordered by `UiLayer`.
-    /// Non-modal portals paint after `.base`/`.overlay` roots and before `.modal` roots;
-    /// `.modal` portals paint with `.modal` roots.
+    /// Returns the focused textbox caret in window coordinates, independent of blink phase.
+    /// Uses the same codepoint text measurement and multiline scrolling as painting.
+    pub fn focusedCaretRect(self: *const UiTree) ?Rect {
+        const idx = self.focused_node orelse return null;
+        if (idx >= self.nodes.items.len) return null;
+        const node = self.nodes.items[idx];
+        if (!node.alive or node.disabled or node.kind != .textbox) return null;
+        var ancestor: ?usize = idx;
+        while (ancestor) |a| {
+            if (!self.nodes.items[a].style.visible or self.nodes.items[a].disabled) return null;
+            ancestor = self.nodes.items[a].parent;
+        }
+        const scale: f32 = if (self.ui_scale > 0) self.ui_scale else 1;
+        const font_scale = self.resolveFontScale(node.style);
+        const font = self.resolveFontId(node.style);
+        const padding = node.style.resolvedPadding();
+        const width = @max(0, (node.layout.width - padding.left - padding.right) * scale);
+        const height = @max(0, (node.layout.height - padding.top - padding.bottom) * scale);
+        const cursor = @min(self.text_cursor, node.text.len);
+        const prefix = node.text[0..cursor];
+        const start = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |nl| nl + 1 else 0;
+        const end = std.mem.indexOfScalarPos(u8, node.text, cursor, '\n') orelse node.text.len;
+        const measure = struct {
+            fn widthOf(tree: *const UiTree, text: []const u8, mask: ?u8, font_id: u64, s: f32) f32 {
+                if (mask) |ch| {
+                    const count = std.unicode.utf8CountCodepoints(text) catch text.len;
+                    var result: f32 = 0;
+                    for (0..count) |_| result += tree.measureTextWidthForFont(font_id, &.{ch}, s);
+                    return result;
+                }
+                return tree.measureTextWidthForFont(font_id, text, s);
+            }
+        }.widthOf;
+        const tail_width = measure(self, prefix[start..], node.mask_char, font, font_scale);
+        const line_width = measure(self, node.text[start..end], node.mask_char, font, font_scale);
+        const line_height = 8 * font_scale;
+        const step = line_height * 1.25;
+        const lines = std.mem.count(u8, node.text, "\n");
+        const current_line = std.mem.count(u8, prefix, "\n");
+        const total_height = line_height + @as(f32, @floatFromInt(lines)) * step;
+        const base_y = node.layout.y * scale + padding.top * scale + (if (lines > 0) -@max(0, total_height - height) else @max(0, (height - total_height) * 0.5));
+        const caret_pad: f32 = if (tail_width <= 0.01) -scale else 0;
+        const x_offset = switch (node.style.text_align) {
+            .left => @min(tail_width + caret_pad, width),
+            .center => @max(0, (width - line_width) * 0.5) + tail_width + caret_pad,
+            .right => @max(0, width - line_width) + tail_width + caret_pad,
+        };
+        const transform = self.computeAccumulatedTransform(idx);
+        return .{ .x = (node.layout.x * scale + padding.left * scale + x_offset) * transform.scale_x + transform.translate_x * scale, .y = (base_y + @as(f32, @floatFromInt(current_line)) * step) * transform.scale_y + transform.translate_y * scale, .width = @abs(1.5 * scale * transform.scale_x), .height = @abs(line_height * transform.scale_y) };
+    }
+
+    /// Emits draw commands for visible nodes, with portals ordered by layer.
     pub fn paint(self: *const UiTree, allocator: std.mem.Allocator, out_cmds: *std.ArrayList(graphics.DrawCommand)) !void {
         var portals: std.ArrayList(PortalEntry) = .empty;
         defer portals.deinit(allocator);
@@ -2321,341 +2370,359 @@ pub const UiTree = struct {
         }
 
         if (!skip_default_chrome) {
-        const scaled_radii = [4]f32{
-            node.style.corner_radii[0] * ui_s,
-            node.style.corner_radii[1] * ui_s,
-            node.style.corner_radii[2] * ui_s,
-            node.style.corner_radii[3] * ui_s,
-        };
-        const scaled_borders = [4]f32{
-            node.style.border_widths[0] * ui_s,
-            node.style.border_widths[1] * ui_s,
-            node.style.border_widths[2] * ui_s,
-            node.style.border_widths[3] * ui_s,
-        };
-        if (node.style.shadow) |sh| {
-            const sh_ox = sh.offset_x * ui_s;
-            const sh_oy = sh.offset_y * ui_s;
-            const sh_sp = sh.spread * ui_s;
-            try out_cmds.append(allocator, .{
-                .rounded_rect = .{
-                    .x = draw_rect.x + sh_ox - sh_sp,
-                    .y = draw_rect.y + sh_oy - sh_sp,
-                    .width = draw_rect.width + sh_sp * 2.0,
-                    .height = draw_rect.height + sh_sp * 2.0,
-                    .color = withOpacity(sh.color, eff_opacity),
-                    .corner_radii = scaled_radii,
-                },
-            });
-        }
-
-        const has_rounded_or_border = (node.style.corner_radii[0] > 0 or node.style.corner_radii[1] > 0 or
-            node.style.corner_radii[2] > 0 or node.style.corner_radii[3] > 0 or
-            node.style.border_widths[0] > 0 or node.style.border_widths[1] > 0 or
-            node.style.border_widths[2] > 0 or node.style.border_widths[3] > 0);
-
-        const base_bg = if (node.disabled)
-            (node.style.disabled_bg_color orelse node.style.bg_color)
-        else if (node.pressed)
-            (node.style.pressed_bg_color orelse node.style.hover_bg_color orelse node.style.bg_color)
-        else if (node.hovered)
-            (node.style.hover_bg_color orelse node.style.bg_color)
-        else
-            node.style.bg_color;
-
-        const base_border = if (node.disabled)
-            (node.style.disabled_border_color orelse node.style.border_color)
-        else if (node.pressed)
-            (node.style.pressed_border_color orelse node.style.hover_border_color orelse node.style.border_color)
-        else if (node.hovered)
-            (node.style.hover_border_color orelse node.style.border_color)
-        else
-            node.style.border_color;
-
-        const effective_bg = withOpacity(base_bg, eff_opacity);
-        const effective_border = withOpacity(base_border, eff_opacity);
-        const effective_text = withOpacity(if (node.disabled) (node.style.disabled_text_color orelse node.style.text_color) else node.style.text_color, eff_opacity);
-
-        if (node.style.nine_slice != null and node.style.texture_region != null) {
-            try paintNineSlice(allocator, draw_rect, node.style.nine_slice.?, node.style.texture_region.?, withOpacity(.{ .r = 1, .g = 1, .b = 1, .a = 1 }, eff_opacity), out_cmds);
-        } else if (has_rounded_or_border) {
-            try out_cmds.append(allocator, .{
-                .rounded_rect = .{
-                    .x = draw_rect.x,
-                    .y = draw_rect.y,
-                    .width = draw_rect.width,
-                    .height = draw_rect.height,
-                    .color = effective_bg,
-                    .border_color = effective_border,
-                    .border_widths = scaled_borders,
-                    .corner_radii = scaled_radii,
-                    .material_id = node.style.material_id,
-                    .material_params = node.style.material_params,
-                    .material_tint = node.style.material_tint,
-                },
-            });
-        } else if (effective_bg.a > 0.0) {
-            try out_cmds.append(allocator, .{
-                .rect = .{
-                    .x = draw_rect.x,
-                    .y = draw_rect.y,
-                    .width = draw_rect.width,
-                    .height = draw_rect.height,
-                    .color = effective_bg,
-                    .material_id = node.style.material_id,
-                    .material_params = node.style.material_params,
-                    .material_tint = node.style.material_tint,
-                },
-            });
-        }
-
-        switch (node.paint_extra) {
-            .none => {},
-            .gradient => |gr| {
-                var eff_stops = gr.stops;
-                for (&eff_stops) |*st| {
-                    st.* = withOpacity(st.*, eff_opacity);
-                }
+            const scaled_radii = [4]f32{
+                node.style.corner_radii[0] * ui_s,
+                node.style.corner_radii[1] * ui_s,
+                node.style.corner_radii[2] * ui_s,
+                node.style.corner_radii[3] * ui_s,
+            };
+            const scaled_borders = [4]f32{
+                node.style.border_widths[0] * ui_s,
+                node.style.border_widths[1] * ui_s,
+                node.style.border_widths[2] * ui_s,
+                node.style.border_widths[3] * ui_s,
+            };
+            if (node.style.shadow) |sh| {
+                const sh_ox = sh.offset_x * ui_s;
+                const sh_oy = sh.offset_y * ui_s;
+                const sh_sp = sh.spread * ui_s;
                 try out_cmds.append(allocator, .{
-                    .gradient_rect = .{
+                    .rounded_rect = .{
+                        .x = draw_rect.x + sh_ox - sh_sp,
+                        .y = draw_rect.y + sh_oy - sh_sp,
+                        .width = draw_rect.width + sh_sp * 2.0,
+                        .height = draw_rect.height + sh_sp * 2.0,
+                        .color = withOpacity(sh.color, eff_opacity),
+                        .corner_radii = scaled_radii,
+                    },
+                });
+            }
+
+            const has_rounded_or_border = (node.style.corner_radii[0] > 0 or node.style.corner_radii[1] > 0 or
+                node.style.corner_radii[2] > 0 or node.style.corner_radii[3] > 0 or
+                node.style.border_widths[0] > 0 or node.style.border_widths[1] > 0 or
+                node.style.border_widths[2] > 0 or node.style.border_widths[3] > 0);
+
+            const base_bg = if (node.disabled)
+                (node.style.disabled_bg_color orelse node.style.bg_color)
+            else if (node.pressed)
+                (node.style.pressed_bg_color orelse node.style.hover_bg_color orelse node.style.bg_color)
+            else if (node.hovered)
+                (node.style.hover_bg_color orelse node.style.bg_color)
+            else
+                node.style.bg_color;
+
+            const base_border = if (node.disabled)
+                (node.style.disabled_border_color orelse node.style.border_color)
+            else if (node.pressed)
+                (node.style.pressed_border_color orelse node.style.hover_border_color orelse node.style.border_color)
+            else if (node.hovered)
+                (node.style.hover_border_color orelse node.style.border_color)
+            else
+                node.style.border_color;
+
+            const effective_bg = withOpacity(base_bg, eff_opacity);
+            const effective_border = withOpacity(base_border, eff_opacity);
+            const effective_text = withOpacity(if (node.disabled) (node.style.disabled_text_color orelse node.style.text_color) else node.style.text_color, eff_opacity);
+
+            if (node.style.nine_slice != null and node.style.texture_region != null) {
+                try paintNineSlice(allocator, draw_rect, node.style.nine_slice.?, node.style.texture_region.?, withOpacity(.{ .r = 1, .g = 1, .b = 1, .a = 1 }, eff_opacity), out_cmds);
+            } else if (has_rounded_or_border) {
+                try out_cmds.append(allocator, .{
+                    .rounded_rect = .{
                         .x = draw_rect.x,
                         .y = draw_rect.y,
                         .width = draw_rect.width,
                         .height = draw_rect.height,
-                        .kind = gr.kind,
-                        .stops = eff_stops,
+                        .color = effective_bg,
+                        .border_color = effective_border,
+                        .border_widths = scaled_borders,
                         .corner_radii = scaled_radii,
+                        .material_id = node.style.material_id,
+                        .material_params = node.style.material_params,
+                        .material_tint = node.style.material_tint,
                     },
                 });
-            },
-            .color_wheel => |cw| {
-                const sz = @min(draw_rect.width, draw_rect.height);
+            } else if (effective_bg.a > 0.0) {
                 try out_cmds.append(allocator, .{
-                    .color_wheel = .{
-                        .x = draw_rect.x + (draw_rect.width - sz) * 0.5,
-                        .y = draw_rect.y + (draw_rect.height - sz) * 0.5,
-                        .size = sz,
-                        .hue_deg = cw.hue_deg,
-                        .ring_width = cw.ring_width * ui_s,
+                    .rect = .{
+                        .x = draw_rect.x,
+                        .y = draw_rect.y,
+                        .width = draw_rect.width,
+                        .height = draw_rect.height,
+                        .color = effective_bg,
+                        .material_id = node.style.material_id,
+                        .material_params = node.style.material_params,
+                        .material_tint = node.style.material_tint,
                     },
                 });
-            },
-            .icon => |ic| {
-                const ic_size = ic.size * ui_s;
-                try out_cmds.append(allocator, .{
-                    .icon = .{
-                        .x = draw_rect.x + (draw_rect.width - ic_size) * 0.5,
-                        .y = draw_rect.y + (draw_rect.height - ic_size) * 0.5,
-                        .size = ic_size,
-                        .kind = ic.kind,
-                        .color = withOpacity(ic.color, eff_opacity),
-                    },
-                });
-            },
-            .image => |im| {
-                if (im.texture_id != 0) {
-                    const tex_w = if (im.width > 0) im.width * ui_s else draw_rect.width;
-                    const tex_h = if (im.height > 0) im.height * ui_s else draw_rect.height;
-                    const fitted = material.computeImageFitRect(draw_rect, tex_w, tex_h, im.fit);
-                    if (im.fit == .cover) {
-                        try out_cmds.append(allocator, .{
-                            .clip_push = .{
-                                .x = draw_rect.x,
-                                .y = draw_rect.y,
-                                .width = draw_rect.width,
-                                .height = draw_rect.height,
-                            },
-                        });
+            }
+
+            switch (node.paint_extra) {
+                .none => {},
+                .gradient => |gr| {
+                    var eff_stops = gr.stops;
+                    for (&eff_stops) |*st| {
+                        st.* = withOpacity(st.*, eff_opacity);
                     }
                     try out_cmds.append(allocator, .{
-                        .image = .{
-                            .x = fitted.x,
-                            .y = fitted.y,
-                            .width = fitted.width,
-                            .height = fitted.height,
-                            .texture_id = im.texture_id,
-                            .u0 = im.u0,
-                            .v0 = im.v0,
-                            .u1 = im.u1,
-                            .v1 = im.v1,
-                            .tint = withOpacity(im.tint, eff_opacity),
-                            .material_id = node.style.material_id,
-                            .material_params = node.style.material_params,
-                            .material_tint = node.style.material_tint,
-                        },
-                    });
-                    if (im.fit == .cover) {
-                        try out_cmds.append(allocator, .{ .clip_pop = {} });
-                    }
-                }
-            },
-            .viewport => |vp| {
-                if (vp.texture_id != 0) {
-                    try out_cmds.append(allocator, .{
-                        .image = .{
+                        .gradient_rect = .{
                             .x = draw_rect.x,
                             .y = draw_rect.y,
                             .width = draw_rect.width,
                             .height = draw_rect.height,
-                            .texture_id = vp.texture_id,
-                            .u0 = vp.u0,
-                            .v0 = vp.v0,
-                            .u1 = vp.u1,
-                            .v1 = vp.v1,
+                            .kind = gr.kind,
+                            .stops = eff_stops,
+                            .corner_radii = scaled_radii,
                         },
                     });
-                }
-            },
-        }
-        if (node.on_render) |cb| {
-            try cb(node.on_render_ctx, draw_rect, out_cmds, allocator);
-        }
-
-        const effective_font_id: u64 = self.resolveFontId(node.style);
-
-        const clip_text = (node.kind == .textbox or node.scrollable) and (node.text.len > 0 or (node.kind == .textbox and node.focused));
-        if (clip_text) {
-            try out_cmds.append(allocator, .{
-                .clip_push = .{
-                    .x = draw_rect.x,
-                    .y = draw_rect.y,
-                    .width = draw_rect.width,
-                    .height = draw_rect.height,
                 },
-            });
-        }
+                .color_wheel => |cw| {
+                    const sz = @min(draw_rect.width, draw_rect.height);
+                    try out_cmds.append(allocator, .{
+                        .color_wheel = .{
+                            .x = draw_rect.x + (draw_rect.width - sz) * 0.5,
+                            .y = draw_rect.y + (draw_rect.height - sz) * 0.5,
+                            .size = sz,
+                            .hue_deg = cw.hue_deg,
+                            .ring_width = cw.ring_width * ui_s,
+                        },
+                    });
+                },
+                .icon => |ic| {
+                    const ic_size = ic.size * ui_s;
+                    try out_cmds.append(allocator, .{
+                        .icon = .{
+                            .x = draw_rect.x + (draw_rect.width - ic_size) * 0.5,
+                            .y = draw_rect.y + (draw_rect.height - ic_size) * 0.5,
+                            .size = ic_size,
+                            .kind = ic.kind,
+                            .color = withOpacity(ic.color, eff_opacity),
+                        },
+                    });
+                },
+                .image => |im| {
+                    if (im.texture_id != 0) {
+                        const tex_w = if (im.width > 0) im.width * ui_s else draw_rect.width;
+                        const tex_h = if (im.height > 0) im.height * ui_s else draw_rect.height;
+                        const fitted = material.computeImageFitRect(draw_rect, tex_w, tex_h, im.fit);
+                        if (im.fit == .cover) {
+                            try out_cmds.append(allocator, .{
+                                .clip_push = .{
+                                    .x = draw_rect.x,
+                                    .y = draw_rect.y,
+                                    .width = draw_rect.width,
+                                    .height = draw_rect.height,
+                                },
+                            });
+                        }
+                        try out_cmds.append(allocator, .{
+                            .image = .{
+                                .x = fitted.x,
+                                .y = fitted.y,
+                                .width = fitted.width,
+                                .height = fitted.height,
+                                .texture_id = im.texture_id,
+                                .u0 = im.u0,
+                                .v0 = im.v0,
+                                .u1 = im.u1,
+                                .v1 = im.v1,
+                                .tint = withOpacity(im.tint, eff_opacity),
+                                .material_id = node.style.material_id,
+                                .material_params = node.style.material_params,
+                                .material_tint = node.style.material_tint,
+                            },
+                        });
+                        if (im.fit == .cover) {
+                            try out_cmds.append(allocator, .{ .clip_pop = {} });
+                        }
+                    }
+                },
+                .viewport => |vp| {
+                    if (vp.texture_id != 0) {
+                        try out_cmds.append(allocator, .{
+                            .image = .{
+                                .x = draw_rect.x,
+                                .y = draw_rect.y,
+                                .width = draw_rect.width,
+                                .height = draw_rect.height,
+                                .texture_id = vp.texture_id,
+                                .u0 = vp.u0,
+                                .v0 = vp.v0,
+                                .u1 = vp.u1,
+                                .v1 = vp.v1,
+                            },
+                        });
+                    }
+                },
+            }
+            if (node.on_render) |cb| {
+                try cb(node.on_render_ctx, draw_rect, out_cmds, allocator);
+            }
 
-        const s_txt = self.resolveFontScale(node.style);
-        const line_h_txt = 8.0 * s_txt;
-        const line_step_txt = line_h_txt * 1.25;
-        var nl_count: usize = 0;
-        for (node.text) |ch| {
-            if (ch == '\n') nl_count += 1;
-        }
-        const total_txt_h = line_h_txt + @as(f32, @floatFromInt(nl_count)) * line_step_txt;
-        const pad_txt = node.style.resolvedPadding();
-        const pad_txt_left = pad_txt.left * ui_s;
-        const pad_txt_top = pad_txt.top * ui_s;
-        const inner_w_txt = @max(@as(f32, 0.0), (node.layout.width - pad_txt.left - pad_txt.right) * ui_s);
-        const inner_h_txt = @max(@as(f32, 0.0), (node.layout.height - pad_txt.top - pad_txt.bottom) * ui_s);
-        const auto_scroll_y: f32 = if (node.kind == .textbox and total_txt_h > inner_h_txt) total_txt_h - inner_h_txt else 0.0;
-        const base_tx_y = if (node.kind == .textbox and nl_count > 0)
-            node.layout.y * ui_s + pad_txt_top - auto_scroll_y
-        else
-            node.layout.y * ui_s + pad_txt_top + @max(@as(f32, 0.0), (inner_h_txt - total_txt_h) * 0.5);
+            const effective_font_id: u64 = self.resolveFontId(node.style);
 
-        if (node.kind == .textbox and node.selected and node.text.len > 0) {
-            var line_it = std.mem.splitScalar(u8, node.text, '\n');
-            var li: usize = 0;
-            while (line_it.next()) |line_str| : (li += 1) {
-                if (line_str.len == 0) continue;
-                const lw = self.measureTextWidthForFont(effective_font_id, line_str, s_txt);
-                const sel_x = switch (node.style.text_align) {
-                    .left => node.layout.x * ui_s + pad_txt_left,
-                    .center => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), (inner_w_txt - lw) * 0.5),
-                    .right => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), inner_w_txt - lw),
-                };
-                const ly = base_tx_y + @as(f32, @floatFromInt(li)) * line_step_txt;
+            const clip_text = (node.kind == .textbox or node.scrollable) and (node.text.len > 0 or (node.kind == .textbox and node.focused));
+            if (clip_text) {
                 try out_cmds.append(allocator, .{
-                    .rect = .{
-                        .x = sel_x,
-                        .y = ly,
-                        .width = @min(lw + 2.0, inner_w_txt),
-                        .height = line_h_txt,
-                        .color = .{ .r = 0.18, .g = 0.45, .b = 0.85, .a = 0.45 },
+                    .clip_push = .{
+                        .x = draw_rect.x,
+                        .y = draw_rect.y,
+                        .width = draw_rect.width,
+                        .height = draw_rect.height,
                     },
                 });
             }
-        }
 
-        if (node.text.len > 0) {
-            if (node.rich_text) {
-                var spans: std.ArrayList(rich_text.RichTextSpan) = .empty;
-                defer spans.deinit(allocator);
-                try rich_text.parseRichText(allocator, node.text, &spans);
-                var rx = draw_rect.x + pad_txt_left;
-                var ry = base_tx_y;
-                for (spans.items) |sp| switch (sp) {
-                    .line_break => {
-                        rx = draw_rect.x + pad_txt_left;
-                        ry += line_step_txt;
-                    },
-                    .text => |t| {
-                        if (t.slice.len == 0) continue;
+            const s_txt = self.resolveFontScale(node.style);
+            const line_h_txt = 8.0 * s_txt;
+            const line_step_txt = line_h_txt * 1.25;
+            var nl_count: usize = 0;
+            for (node.text) |ch| {
+                if (ch == '\n') nl_count += 1;
+            }
+            const total_txt_h = line_h_txt + @as(f32, @floatFromInt(nl_count)) * line_step_txt;
+            const pad_txt = node.style.resolvedPadding();
+            const pad_txt_left = pad_txt.left * ui_s;
+            const pad_txt_top = pad_txt.top * ui_s;
+            const inner_w_txt = @max(@as(f32, 0.0), (node.layout.width - pad_txt.left - pad_txt.right) * ui_s);
+            const inner_h_txt = @max(@as(f32, 0.0), (node.layout.height - pad_txt.top - pad_txt.bottom) * ui_s);
+            const auto_scroll_y: f32 = if (node.kind == .textbox and total_txt_h > inner_h_txt) total_txt_h - inner_h_txt else 0.0;
+            const base_tx_y = if (node.kind == .textbox and nl_count > 0)
+                node.layout.y * ui_s + pad_txt_top - auto_scroll_y
+            else
+                node.layout.y * ui_s + pad_txt_top + @max(@as(f32, 0.0), (inner_h_txt - total_txt_h) * 0.5);
+
+            if (node.kind == .textbox and node.selected and node.text.len > 0) {
+                var line_it = std.mem.splitScalar(u8, node.text, '\n');
+                var li: usize = 0;
+                while (line_it.next()) |line_str| : (li += 1) {
+                    if (line_str.len == 0) continue;
+                    const lw = self.measureTextWidthForFont(effective_font_id, line_str, s_txt);
+                    const sel_x = switch (node.style.text_align) {
+                        .left => node.layout.x * ui_s + pad_txt_left,
+                        .center => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), (inner_w_txt - lw) * 0.5),
+                        .right => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), inner_w_txt - lw),
+                    };
+                    const ly = base_tx_y + @as(f32, @floatFromInt(li)) * line_step_txt;
+                    try out_cmds.append(allocator, .{
+                        .rect = .{
+                            .x = sel_x,
+                            .y = ly,
+                            .width = @min(lw + 2.0, inner_w_txt),
+                            .height = line_h_txt,
+                            .color = .{ .r = 0.18, .g = 0.45, .b = 0.85, .a = 0.45 },
+                        },
+                    });
+                }
+            }
+
+            if (node.text.len > 0) {
+                if (node.rich_text) {
+                    var spans: std.ArrayList(rich_text.RichTextSpan) = .empty;
+                    defer spans.deinit(allocator);
+                    try rich_text.parseRichText(allocator, node.text, &spans);
+                    var rx = draw_rect.x + pad_txt_left;
+                    var ry = base_tx_y;
+                    for (spans.items) |sp| switch (sp) {
+                        .line_break => {
+                            rx = draw_rect.x + pad_txt_left;
+                            ry += line_step_txt;
+                        },
+                        .text => |t| {
+                            if (t.slice.len == 0) continue;
+                            try out_cmds.append(allocator, .{
+                                .text = .{
+                                    .x = rx,
+                                    .y = ry,
+                                    .content = t.slice,
+                                    .color = withOpacity(t.color orelse effective_text, eff_opacity),
+                                    .scale = s_txt,
+                                    .align_mode = .left,
+                                    .box_width = 0,
+                                    .font_id = effective_font_id,
+                                },
+                            });
+                            rx += self.measureTextWidthForFont(effective_font_id, t.slice, s_txt);
+                        },
+                        .icon => |name| {
+                            const icon_kind: graphics.IconKind = if (std.mem.eql(u8, name, "settings"))
+                                .settings
+                            else if (std.mem.eql(u8, name, "search"))
+                                .search
+                            else if (std.mem.eql(u8, name, "check"))
+                                .check
+                            else if (std.mem.eql(u8, name, "plus"))
+                                .plus
+                            else
+                                .info;
+                            try out_cmds.append(allocator, .{
+                                .icon = .{
+                                    .x = rx,
+                                    .y = ry,
+                                    .size = line_h_txt,
+                                    .kind = icon_kind,
+                                    .color = effective_text,
+                                },
+                            });
+                            rx += line_h_txt;
+                        },
+                    };
+                } else {
+                    const raw_text = if (node.mask_char) |mc| blk: {
+                        const cp_count = std.unicode.utf8CountCodepoints(node.text) catch node.text.len;
+                        const m_buf = try allocator.alloc(u8, cp_count);
+                        @memset(m_buf, mc);
+                        break :blk m_buf;
+                    } else node.text;
+
+                    var eff_scale = s_txt;
+                    var display_text = raw_text;
+                    if (inner_w_txt > 8.0) {
+                        const full_w = self.measureTextWidthForFont(effective_font_id, raw_text, eff_scale);
+                        if (full_w > inner_w_txt) {
+                            switch (node.style.text_overflow) {
+                                .shrink_to_fit => {
+                                    eff_scale = @max(@as(f32, 0.75), eff_scale * (inner_w_txt / full_w));
+                                },
+                                .ellipsis => {
+                                    const ell_w = self.measureTextWidthForFont(effective_font_id, "...", eff_scale);
+                                    var cut = raw_text.len;
+                                    while (cut > 0 and self.measureTextWidthForFont(effective_font_id, raw_text[0..cut], eff_scale) + ell_w > inner_w_txt) {
+                                        cut = utf8Floor(raw_text, cut - 1);
+                                    }
+                                    display_text = try std.fmt.allocPrint(allocator, "{s}...", .{raw_text[0..cut]});
+                                },
+                                else => {},
+                            }
+                        }
+                    }
+
+                    if (node.style.text_shadow) |tsh| {
                         try out_cmds.append(allocator, .{
                             .text = .{
-                                .x = rx,
-                                .y = ry,
-                                .content = t.slice,
-                                .color = withOpacity(t.color orelse effective_text, eff_opacity),
-                                .scale = s_txt,
-                                .align_mode = .left,
-                                .box_width = 0,
+                                .x = draw_rect.x + pad_txt_left + tsh.offset_x * ui_s,
+                                .y = base_tx_y + tsh.offset_y * ui_s,
+                                .content = display_text,
+                                .color = withOpacity(tsh.color, eff_opacity),
+                                .scale = eff_scale,
+                                .align_mode = switch (node.style.text_align) {
+                                    .left => .left,
+                                    .center => .center,
+                                    .right => .right,
+                                },
+                                .box_width = inner_w_txt,
                                 .font_id = effective_font_id,
                             },
                         });
-                        rx += self.measureTextWidthForFont(effective_font_id, t.slice, s_txt);
-                    },
-                    .icon => |name| {
-                        const icon_kind: graphics.IconKind = if (std.mem.eql(u8, name, "settings"))
-                            .settings
-                        else if (std.mem.eql(u8, name, "search"))
-                            .search
-                        else if (std.mem.eql(u8, name, "check"))
-                            .check
-                        else if (std.mem.eql(u8, name, "plus"))
-                            .plus
-                        else
-                            .info;
-                        try out_cmds.append(allocator, .{
-                            .icon = .{
-                                .x = rx,
-                                .y = ry,
-                                .size = line_h_txt,
-                                .kind = icon_kind,
-                                .color = effective_text,
-                            },
-                        });
-                        rx += line_h_txt;
-                    },
-                };
-            } else {
-                const raw_text = if (node.mask_char) |mc| blk: {
-                    const cp_count = std.unicode.utf8CountCodepoints(node.text) catch node.text.len;
-                    const m_buf = try allocator.alloc(u8, cp_count);
-                    @memset(m_buf, mc);
-                    break :blk m_buf;
-                } else node.text;
-
-                var eff_scale = s_txt;
-                var display_text = raw_text;
-                if (inner_w_txt > 8.0) {
-                    const full_w = self.measureTextWidthForFont(effective_font_id, raw_text, eff_scale);
-                    if (full_w > inner_w_txt) {
-                        switch (node.style.text_overflow) {
-                            .shrink_to_fit => {
-                                eff_scale = @max(@as(f32, 0.75), eff_scale * (inner_w_txt / full_w));
-                            },
-                            .ellipsis => {
-                                const ell_w = self.measureTextWidthForFont(effective_font_id, "...", eff_scale);
-                                var cut = raw_text.len;
-                                while (cut > 0 and self.measureTextWidthForFont(effective_font_id, raw_text[0..cut], eff_scale) + ell_w > inner_w_txt) {
-                                    cut = utf8Floor(raw_text, cut - 1);
-                                }
-                                display_text = try std.fmt.allocPrint(allocator, "{s}...", .{raw_text[0..cut]});
-                            },
-                            else => {},
-                        }
                     }
-                }
 
-                if (node.style.text_shadow) |tsh| {
                     try out_cmds.append(allocator, .{
                         .text = .{
-                            .x = draw_rect.x + pad_txt_left + tsh.offset_x * ui_s,
-                            .y = base_tx_y + tsh.offset_y * ui_s,
+                            .x = draw_rect.x + pad_txt_left,
+                            .y = base_tx_y,
                             .content = display_text,
-                            .color = withOpacity(tsh.color, eff_opacity),
+                            .color = effective_text,
                             .scale = eff_scale,
                             .align_mode = switch (node.style.text_align) {
                                 .left => .left,
@@ -2667,14 +2734,19 @@ pub const UiTree = struct {
                         },
                     });
                 }
-
+            } else if (node.kind == .textbox and node.placeholder.len > 0) {
                 try out_cmds.append(allocator, .{
                     .text = .{
-                        .x = draw_rect.x + pad_txt_left,
+                        .x = node.layout.x * ui_s + pad_txt_left,
                         .y = base_tx_y,
-                        .content = display_text,
-                        .color = effective_text,
-                        .scale = eff_scale,
+                        .content = node.placeholder,
+                        .color = .{
+                            .r = node.style.text_color.r,
+                            .g = node.style.text_color.g,
+                            .b = node.style.text_color.b,
+                            .a = node.style.text_color.a * 0.45,
+                        },
+                        .scale = s_txt,
                         .align_mode = switch (node.style.text_align) {
                             .left => .left,
                             .center => .center,
@@ -2685,93 +2757,70 @@ pub const UiTree = struct {
                     },
                 });
             }
-        } else if (node.kind == .textbox and node.placeholder.len > 0) {
-            try out_cmds.append(allocator, .{
-                .text = .{
-                    .x = node.layout.x * ui_s + pad_txt_left,
-                    .y = base_tx_y,
-                    .content = node.placeholder,
-                    .color = .{
-                        .r = node.style.text_color.r,
-                        .g = node.style.text_color.g,
-                        .b = node.style.text_color.b,
-                        .a = node.style.text_color.a * 0.45,
-                    },
-                    .scale = s_txt,
-                    .align_mode = switch (node.style.text_align) {
-                        .left => .left,
-                        .center => .center,
-                        .right => .right,
-                    },
-                    .box_width = inner_w_txt,
-                    .font_id = effective_font_id,
-                },
-            });
-        }
 
-        // Draw blinking text caret at `self.text_cursor` for focused `.textbox` nodes.
-        if (node.kind == .textbox and node.focused and !node.disabled and self.caret_phase < 0.55) {
-            const cur_pos = @min(self.text_cursor, node.text.len);
-            const prefix = node.text[0..cur_pos];
-            var cur_line: usize = 0;
-            for (prefix) |ch| {
-                if (ch == '\n') cur_line += 1;
+            // Draw blinking text caret at `self.text_cursor` for focused `.textbox` nodes.
+            if (node.kind == .textbox and node.focused and !node.disabled and self.caret_phase < 0.55) {
+                const cur_pos = @min(self.text_cursor, node.text.len);
+                const prefix = node.text[0..cur_pos];
+                var cur_line: usize = 0;
+                for (prefix) |ch| {
+                    if (ch == '\n') cur_line += 1;
+                }
+                const last_nl = std.mem.lastIndexOfScalar(u8, prefix, '\n');
+                const line_start = if (last_nl) |nl| nl + 1 else 0;
+                const line_end = std.mem.indexOfScalarPos(u8, node.text, cur_pos, '\n') orelse node.text.len;
+                const full_line = node.text[line_start..line_end];
+                const tail = prefix[line_start..];
+                const full_line_w: f32 = if (node.mask_char) |mc| blk: {
+                    const cp = std.unicode.utf8CountCodepoints(full_line) catch full_line.len;
+                    const mb = try allocator.alloc(u8, cp);
+                    @memset(mb, mc);
+                    break :blk self.measureTextWidthForFont(effective_font_id, mb, s_txt);
+                } else self.measureTextWidthForFont(effective_font_id, full_line, s_txt);
+                const tail_w: f32 = if (node.mask_char) |mc| blk: {
+                    const cp = std.unicode.utf8CountCodepoints(tail) catch tail.len;
+                    const mb = try allocator.alloc(u8, cp);
+                    @memset(mb, mc);
+                    break :blk self.measureTextWidthForFont(effective_font_id, mb, s_txt);
+                } else self.measureTextWidthForFont(effective_font_id, tail, s_txt);
+                const caret_pad: f32 = if (tail_w <= 0.01) -1.0 * ui_s else 0.0;
+                const caret_x = switch (node.style.text_align) {
+                    .left => node.layout.x * ui_s + pad_txt_left + @min(tail_w + caret_pad, inner_w_txt),
+                    .center => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), (inner_w_txt - full_line_w) * 0.5) + tail_w + caret_pad,
+                    .right => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), inner_w_txt - full_line_w) + tail_w + caret_pad,
+                };
+                const caret_y = base_tx_y + @as(f32, @floatFromInt(cur_line)) * line_step_txt;
+                try out_cmds.append(allocator, .{
+                    .rect = .{
+                        .x = caret_x,
+                        .y = caret_y,
+                        .width = 1.5 * ui_s,
+                        .height = line_h_txt,
+                        .color = node.style.text_color,
+                    },
+                });
             }
-            const last_nl = std.mem.lastIndexOfScalar(u8, prefix, '\n');
-            const line_start = if (last_nl) |nl| nl + 1 else 0;
-            const line_end = std.mem.indexOfScalarPos(u8, node.text, cur_pos, '\n') orelse node.text.len;
-            const full_line = node.text[line_start..line_end];
-            const tail = prefix[line_start..];
-            const full_line_w: f32 = if (node.mask_char) |mc| blk: {
-                const cp = std.unicode.utf8CountCodepoints(full_line) catch full_line.len;
-                const mb = try allocator.alloc(u8, cp);
-                @memset(mb, mc);
-                break :blk self.measureTextWidthForFont(effective_font_id, mb, s_txt);
-            } else self.measureTextWidthForFont(effective_font_id, full_line, s_txt);
-            const tail_w: f32 = if (node.mask_char) |mc| blk: {
-                const cp = std.unicode.utf8CountCodepoints(tail) catch tail.len;
-                const mb = try allocator.alloc(u8, cp);
-                @memset(mb, mc);
-                break :blk self.measureTextWidthForFont(effective_font_id, mb, s_txt);
-            } else self.measureTextWidthForFont(effective_font_id, tail, s_txt);
-            const caret_pad: f32 = if (tail_w <= 0.01) -1.0 * ui_s else 0.0;
-            const caret_x = switch (node.style.text_align) {
-                .left => node.layout.x * ui_s + pad_txt_left + @min(tail_w + caret_pad, inner_w_txt),
-                .center => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), (inner_w_txt - full_line_w) * 0.5) + tail_w + caret_pad,
-                .right => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), inner_w_txt - full_line_w) + tail_w + caret_pad,
-            };
-            const caret_y = base_tx_y + @as(f32, @floatFromInt(cur_line)) * line_step_txt;
-            try out_cmds.append(allocator, .{
-                .rect = .{
-                    .x = caret_x,
-                    .y = caret_y,
-                    .width = 1.5 * ui_s,
-                    .height = line_h_txt,
-                    .color = node.style.text_color,
-                },
-            });
-        }
 
-        if (clip_text) {
-            try out_cmds.append(allocator, .{ .clip_pop = {} });
-        }
+            if (clip_text) {
+                try out_cmds.append(allocator, .{ .clip_pop = {} });
+            }
 
-        if (node.focused and node.focus_visible) {
-            const ring_off = 1.0 * ui_s;
-            const ring_bw = 2.0 * ui_s;
-            try out_cmds.append(allocator, .{
-                .rounded_rect = .{
-                    .x = draw_rect.x - ring_off,
-                    .y = draw_rect.y - ring_off,
-                    .width = draw_rect.width + ring_off * 2.0,
-                    .height = draw_rect.height + ring_off * 2.0,
-                    .color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-                    .border_color = node.style.focus_ring_color,
-                    .border_widths = .{ ring_bw, ring_bw, ring_bw, ring_bw },
-                    .corner_radii = scaled_radii,
-                },
-            });
-        }
+            if (node.focused and node.focus_visible) {
+                const ring_off = 1.0 * ui_s;
+                const ring_bw = 2.0 * ui_s;
+                try out_cmds.append(allocator, .{
+                    .rounded_rect = .{
+                        .x = draw_rect.x - ring_off,
+                        .y = draw_rect.y - ring_off,
+                        .width = draw_rect.width + ring_off * 2.0,
+                        .height = draw_rect.height + ring_off * 2.0,
+                        .color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+                        .border_color = node.style.focus_ring_color,
+                        .border_widths = .{ ring_bw, ring_bw, ring_bw, ring_bw },
+                        .corner_radii = scaled_radii,
+                    },
+                });
+            }
         } // end if (!skip_default_chrome)
 
         const clips = (node.style.clip_children or node.scrollable or node.kind == .virtual_list) and node.children.items.len > 0;

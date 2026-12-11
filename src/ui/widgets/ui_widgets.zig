@@ -497,6 +497,7 @@ pub const WidgetManager = struct {
         self.syncTooltips(&rt.tree, dt_ms, down, vw, vh);
         self.syncPopovers(&rt.tree, vw, vh);
         self.syncScrollbars(&rt.tree);
+        syncTextInputArea(&rt.tree, input);
         return consumed;
     }
 
@@ -674,6 +675,28 @@ pub const WidgetManager = struct {
         self.syncTooltips(tree, dt_ms, down, viewport_w, viewport_h);
         self.syncPopovers(tree, viewport_w, viewport_h);
         self.syncScrollbars(tree);
+        syncTextInputArea(tree, input);
+    }
+
+    fn syncTextInputArea(tree: *const ui_core.UiTree, input: *window.InputService) void {
+        const rect = tree.focusedCaretRect() orelse {
+            input.setTextInputArea(null);
+            return;
+        };
+        // Invalid authoring geometry must not trap while converting to the
+        // platform's signed integer coordinate contract.
+        for ([_]f32{ rect.x, rect.y, rect.width, rect.height }) |value| {
+            if (!std.math.isFinite(value) or value < -2147483520 or value > 2147483520) {
+                input.setTextInputArea(null);
+                return;
+            }
+        }
+        input.setTextInputArea(.{
+            .x = @intFromFloat(@floor(rect.x)),
+            .y = @intFromFloat(@floor(rect.y)),
+            .width = @intFromFloat(@max(1, @ceil(rect.width))),
+            .height = @intFromFloat(@max(1, @ceil(rect.height))),
+        });
     }
 
     fn findBindingForAncestors(self: *WidgetManager, tree: *const ui_core.UiTree, start_node: ui_core.UiNodeId) ?*WidgetBinding {

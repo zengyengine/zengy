@@ -8,6 +8,32 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 
+test "focused textbox updates IME caret and clears it after focus loss or hiding" {
+    var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
+    defer rt.deinit();
+    var mgr = ui_widgets.WidgetManager.init(testing.allocator);
+    defer mgr.deinit();
+    var input = window.InputService{};
+    const tb = try rt.tree.createNode(null, .{ .id = "ime", .kind = .textbox, .focusable = true, .style = .{ .width = 180, .height = 32 } });
+    _ = try mgr.attach(rt.tree.idOf(tb).?, "edit", .{ .text_input = .{} });
+    rt.tree.setFocus(tb, true);
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16, 400, 300, 1);
+    const first = input.text_input_area.?;
+    input.beginFrame();
+    input.injectText("abc");
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16, 400, 300, 1);
+    try testing.expect(input.text_input_area.?.x > first.x);
+    try testing.expect(input.text_input_area.?.height > 0);
+    rt.tree.setFocus(null, false);
+    input.beginFrame();
+    try mgr.processFrame(&rt.tree, &input, null, 400, 300);
+    try testing.expect(input.text_input_area == null);
+    rt.tree.setFocus(tb, true);
+    rt.tree.setVisibility(tb, false);
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16, 400, 300, 1);
+    try testing.expect(input.text_input_area == null);
+}
+
 test "color conversions round-trip sRGBA <-> HSLA/HWBA and hex" {
     const col = graphics.Color{ .r = 0.024, .g = 0.373, .b = 0.275, .a = 0.702 };
     var buf: [16]u8 = undefined;
