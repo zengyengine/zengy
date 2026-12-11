@@ -7,6 +7,7 @@ const commands = @import("plugin_commands.zig");
 const install = @import("install.zig");
 const pkg = @import("pkg_manifest.zig");
 const process = @import("process.zig");
+const engine_range = @import("engine_range.zig");
 const path = "src/zengy_dependencies.zig";
 
 pub fn isManaged(io: std.Io) bool {
@@ -131,7 +132,7 @@ fn requirementSource(a: std.mem.Allocator, entry: catalog.LockEntry) ![]const u8
 
 fn verifyManifest(a: std.mem.Allocator, manifest: pkg.Manifest, lock: catalog.Lock) !void {
     if (manifest.integration == null) return error.AuthorStaticPackageRequired;
-    if (!std.mem.eql(u8, manifest.engine, lock.sdk_version)) return error.IncompatibleCommunitySdk;
+    if (!(engine_range.satisfies(manifest.engine, lock.sdk_version) catch false)) return error.IncompatibleCommunitySdk;
     var count: usize = 0;
     for (lock.packages) |entry| {
         if (std.mem.eql(u8, entry.name, manifest.name) or std.mem.eql(u8, entry.module, manifest.integration.?.module)) return error.AuthorDependencyCycle;

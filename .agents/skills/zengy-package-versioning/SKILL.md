@@ -16,9 +16,14 @@ changing versions. The SDK version and each package version are independent.
 - Capability major suffixes and native ABI versions change independently;
   inspect binary layout and semantic compatibility.
 
-The current managed package catalog selects an exact SDK version. Changing
-engine compatibility metadata or dependency pins requires a new package
-release if the previous version was published. Never edit published tags or
+A package declares the SDK versions it supports in `zengy.toml` as a range
+(`tools/cli/engine_range.zig`): `^`, `~`, `>=`, `>`, `<=`, `<`, `=`, optionally
+comma-combined. A bare version means `^`. Before 1.0 the minor is the breaking
+boundary (`^0.4.0` is `>=0.4.0 <0.5.0`); from 1.0 the major is. Pre-releases
+match only a range that names them. The CLI checks the range against the
+lockfile's resolved `sdk_version`. Changing engine compatibility metadata or
+dependency pins requires a new package release if the previous version was
+published. Never edit published tags or
 remove compatible historical releases just to publish a newer SDK.
 
 Version selection is part of a reviewed release scope, not an automatic bump

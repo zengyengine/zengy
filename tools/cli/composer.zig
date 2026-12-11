@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const pkg = @import("pkg_manifest.zig");
 const catalog = @import("catalog.zig");
+const engine_range = @import("engine_range.zig");
 
 pub const Generated = struct { build: []const u8, composition: []const u8 };
 
@@ -220,7 +221,7 @@ fn renderLockWithGameplay(allocator: std.mem.Allocator, lock: catalog.Lock, game
         const integration = manifest.integration orelse return error.MissingIntegrationMetadata;
         if (!std.mem.eql(u8, manifest.name, entry.name)) return error.PackageIdentityMismatch;
         if (entry.repository != null or entry.local_path != null) {
-            if (!std.mem.eql(u8, manifest.version, entry.version) or !std.mem.eql(u8, manifest.engine, lock.sdk_version)) return error.PackageIdentityMismatch;
+            if (!std.mem.eql(u8, manifest.version, entry.version) or !(engine_range.satisfies(manifest.engine, lock.sdk_version) catch false)) return error.PackageIdentityMismatch;
             const dependencies = entry.dependencies orelse return error.PackageDependencyGraphUnknown;
             if (dependencies.len != manifest.requires.len) return error.PackageDependencyGraphChanged;
             for (manifest.requires, dependencies) |requirement, edge| {
