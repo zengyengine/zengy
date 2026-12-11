@@ -34,6 +34,33 @@ This checklist records implementation evidence and remaining gates. A commit lis
   provider code. The caller must quiesce work and revoke before unloading;
   this does not automatically hook App/plugin removal. Animation Debug and
   ReleaseSafe each passed 184/184 tests with lifetime/OOM rollback coverage.
+- `c87beb7` implements A09 inline IME preedit painting in `UiTree` and
+  `WidgetManager`: `UiTree.TextPreedit` composes `prefix + preedit + suffix`
+  display runs (displacing suffixes, masking password preedit code points,
+  applying alignment/multiline/overflow/clipping, highlighting/underlining
+  preedit, and updating `focusedCaretRect` without mutating committed text or
+  undo history). Focused `test-ui` passed 141/141 tests in ReleaseSafe.
+- `670777a` wires automatic `NodeLifetime` revocation on `App` plugin unload
+  via `App.registerPluginCleanup` (`NodeLifetime.bindToPlugin` /
+  `createForPlugin`, `AnimationService.registerPluginGraphNode`) without
+  importing animation in `src/core/`. Teardown invokes no provider callbacks;
+  owner-thread quiescence remains caller responsibility. Focused
+  `test-animation` passed 188/188 tests in ReleaseSafe.
+- `8117c4b` implements A07 production GPU culling contracts in
+  `src/renderer/render_3d/culling_contracts.zig` and wires them into
+  `Render3DService` (camera-owned candidate pools, stable draw IDs, compatible
+  pipeline/material/mesh/skinning batch keys, transparent exclusion and
+  back-to-front ordering, off-camera shadow-caster retention, compute-to-render
+  barrier contract, and feature-gated CPU fallback). Focused `test-rendering`
+  passed 292/292 tests in Debug and ReleaseSafe; GPU PBR compute consumption
+  and multi-adapter physical GPU validation remain explicit gates.
+- Integrated ReleaseSafe validation on `8117c4b`: combined
+  `test-ui test-animation test-rendering -Doptimize=ReleaseSafe -j4` passed
+  100/100 steps (429/429 executed tests); full `zig build test
+  -Doptimize=ReleaseSafe -j4 --summary all` passed 314/314 steps (219/219
+  executed tests, remaining cached green); `docs` / `docs-check` verified
+  1,963 public SDK symbols; architecture (0 violations) and repository hygiene
+  passed.
 - `638a0ff` (cherry-picked from `feat/a09-inline-preedit` `f82b7ea`) retains
   per-editor IME composition in `TextEditState` across idle frames, synchronizes
   it from both WidgetManager paths, clears it on commit/cancel/focus loss, and
