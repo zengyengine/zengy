@@ -19,6 +19,14 @@ pub const EditOutcome = struct {
 
 /// Reusable text editing state (selection + 16-entry undo/redo stack) shared across all editable inputs.
 pub const TextEditState = struct {
+    /// Uncommitted IME composition, retained across frames with no editing event.
+    preedit: [64]u8 = @splat(0),
+    /// Number of bytes in `preedit`; this never changes the committed buffer.
+    preedit_len: usize = 0,
+    /// Platform-supplied codepoint selection start, or -1 when unspecified.
+    preedit_start: i32 = -1,
+    /// Platform-supplied codepoint selection length, or -1 when unspecified.
+    preedit_selection_len: i32 = -1,
     all_selected: bool = false,
     undo_buf: [16][128]u8 = @splat(@splat(0)),
     undo_lens: [16]u8 = @splat(0),
@@ -29,8 +37,30 @@ pub const TextEditState = struct {
 
     /// Clears `all_selected` on pointer click or external reset.
     pub fn clearSelection(self: *TextEditState, tree: *ui_core.UiTree, idx: usize) void {
+        self.clearPreedit();
         self.all_selected = false;
         if (idx < tree.nodes.items.len) tree.nodes.items[idx].selected = false;
+    }
+
+    /// Drops composition without changing committed text or undo history.
+    pub fn clearPreedit(self: *TextEditState) void {
+        self.preedit_len = 0;
+        self.preedit_start = -1;
+        self.preedit_selection_len = -1;
+    }
+
+    /// Updates retained composition for the focused editor. Focus loss and
+    /// committed input end the old composition; idle frames preserve it.
+    pub fn syncPreedit(self: *TextEditState, input: *const window.InputService, focused: bool) void {
+        if (!focused or input.last_text_len > 0) {
+            self.clearPreedit();
+            return;
+        }
+        if (!input.text_editing_updated) return;
+        self.preedit_len = input.text_editing_len;
+        @memcpy(self.preedit[0..self.preedit_len], input.text_editing[0..self.preedit_len]);
+        self.preedit_start = input.text_editing_start;
+        self.preedit_selection_len = input.text_editing_selection_len;
     }
 
     /// Longest text (bytes) a single undo snapshot can hold.
@@ -89,6 +119,11 @@ pub const TextEditState = struct {
         multiline: bool,
     ) !EditOutcome {
         var out = EditOutcome{};
+        // The IME owns editing keys until it commits or explicitly cancels.
+        // Applying Backspace/Enter to the committed buffer here would delete
+        // unrelated text or submit a form while selecting an IME candidate.
+        const composing = if (input.text_editing_updated) input.text_editing_len > 0 else self.preedit_len > 0;
+        if (composing and input.last_text_len == 0) return out;
         const mod = input.modifiers;
 
         if (mod.ctrl and input.wasKeyPressed(window.KeyCode.a)) {

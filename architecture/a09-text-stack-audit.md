@@ -30,6 +30,22 @@ and playback no longer synthesizes an empty editing event on idle frames.
 This is an input lifecycle foundation; it does not implement retained editor
 composition, inline preedit painting, Unicode shaping or native IME validation.
 
+The widget continuation now retains composition in each `TextEditState` across
+idle frames and synchronizes it from both WidgetManager frame paths. Empty
+editing updates, committed text, hidden/disabled editors and focus loss clear
+the retained composition. Composition updates do not change committed node text
+or the undo stack, and active composition reserves editing keys for the IME.
+Custom renderers may inspect `preedit[0..preedit_len]` and its selection indices
+on the widget's edit state; this state is not an owned committed string.
+
+Inline drawing remains a separate gate: the current painter draws committed
+text and caret independently, including password masking, multiline layout,
+overflow and transformed clipping. Correct preedit drawing needs a composed
+display-run mapping that displaces the committed suffix, maps composition
+selection/caret indices and applies the same mask/overflow policy. Painting
+an extra string at the caret would overwrite suffix glyphs and expose password
+preedit, so this continuation deliberately does not add that overlay.
+
 ## Implemented continuation
 
 The statements above describe the original audit snapshot. The SDK now exposes

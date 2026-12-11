@@ -8,6 +8,51 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 
+test "IME preedit retains idle composition without changing committed text or undo" {
+    var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
+    defer rt.deinit();
+    var mgr = ui_widgets.WidgetManager.init(testing.allocator);
+    defer mgr.deinit();
+    var input = window.InputService{};
+    const tb = try rt.tree.createNode(null, .{ .id = "ime-retained", .kind = .textbox, .focusable = true, .style = .{ .width = 180, .height = 32 } });
+    _ = try mgr.attach(rt.tree.idOf(tb).?, "edit", .{ .text_input = .{} });
+    rt.tree.setFocus(tb, true);
+    input.injectTextEditing("abc", 1, 1);
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16, 400, 300, 1);
+    const edit = &mgr.findByTag("edit").?.behavior.text_input.edit;
+    try testing.expectEqualStrings("abc", edit.preedit[0..edit.preedit_len]);
+    try testing.expectEqual(@as(i32, 1), edit.preedit_selection_len);
+    try testing.expectEqualStrings("", rt.tree.nodes.items[tb].text);
+    try testing.expectEqual(@as(u8, 0), edit.undo_count);
+    input.beginFrame();
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16, 400, 300, 1);
+    try testing.expectEqualStrings("abc", edit.preedit[0..edit.preedit_len]);
+    input.injectTextEditing("", 0, 0);
+    try mgr.processFrame(&rt.tree, &input, null, 400, 300);
+    try testing.expectEqual(@as(usize, 0), edit.preedit_len);
+    input.beginFrame();
+    input.injectTextEditing("def", 0, 0);
+    try mgr.processFrame(&rt.tree, &input, null, 400, 300);
+    input.beginFrame();
+    input.injectText("done");
+    try mgr.processFrame(&rt.tree, &input, null, 400, 300);
+    try testing.expectEqualStrings("done", rt.tree.nodes.items[tb].text);
+    try testing.expectEqual(@as(usize, 0), edit.preedit_len);
+    input.beginFrame();
+    input.injectTextEditing("again", 0, 0);
+    try mgr.processFrame(&rt.tree, &input, null, 400, 300);
+    input.beginFrame();
+    input.injectKey(window.KeyCode.backspace, true);
+    try mgr.processFrame(&rt.tree, &input, null, 400, 300);
+    try testing.expectEqualStrings("done", rt.tree.nodes.items[tb].text);
+    try testing.expectEqualStrings("again", edit.preedit[0..edit.preedit_len]);
+    rt.tree.setFocus(null, false);
+    input.beginFrame();
+    try mgr.processFrame(&rt.tree, &input, null, 400, 300);
+    try testing.expectEqual(@as(usize, 0), edit.preedit_len);
+    try testing.expectEqualStrings("done", rt.tree.nodes.items[tb].text);
+}
+
 test "focused textbox updates IME caret and clears it after focus loss or hiding" {
     var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
     defer rt.deinit();

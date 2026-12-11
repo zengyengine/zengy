@@ -497,6 +497,7 @@ pub const WidgetManager = struct {
         self.syncTooltips(&rt.tree, dt_ms, down, vw, vh);
         self.syncPopovers(&rt.tree, vw, vh);
         self.syncScrollbars(&rt.tree);
+        self.syncPreedit(&rt.tree, input);
         syncTextInputArea(&rt.tree, input);
         return consumed;
     }
@@ -675,7 +676,20 @@ pub const WidgetManager = struct {
         self.syncTooltips(tree, dt_ms, down, viewport_w, viewport_h);
         self.syncPopovers(tree, viewport_w, viewport_h);
         self.syncScrollbars(tree);
+        self.syncPreedit(tree, input);
         syncTextInputArea(tree, input);
+    }
+
+    fn syncPreedit(self: *WidgetManager, tree: *const ui_core.UiTree, input: *const window.InputService) void {
+        for (self.bindings.items) |*binding| {
+            const idx = tree.resolveId(binding.node);
+            const focused = if (idx) |i| tree.focused_node == i and tree.focusedCaretRect() != null else false;
+            switch (binding.behavior) {
+                .text_input => |*text| text.edit.syncPreedit(input, focused),
+                .number_input => |*number| number.edit.syncPreedit(input, focused and number.mode == .editing),
+                else => {},
+            }
+        }
     }
 
     fn syncTextInputArea(tree: *const ui_core.UiTree, input: *window.InputService) void {
