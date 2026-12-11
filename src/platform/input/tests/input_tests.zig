@@ -231,6 +231,38 @@ test "committed IME text keeps complete code points at every buffer boundary" {
     }
 }
 
+test "IME recording distinguishes idle frames from explicit composition cancellation" {
+    var source: window.InputService = .{};
+    var recording = input.InputRecording.init(std.testing.allocator, &source);
+    defer recording.deinit();
+    source.injectTextEditing("\u{65e5}", 0, 1);
+    try recording.recordFrame(&source, 0.01);
+    source.beginFrame();
+    try std.testing.expect(!source.text_editing_updated);
+    try recording.recordFrame(&source, 0.02);
+    source.beginFrame();
+    source.injectTextEditing("", 0, 0);
+    try std.testing.expect(source.text_editing_updated);
+    try recording.recordFrame(&source, 0.03);
+
+    var playback = input.InputPlayback{ .recording = &recording };
+    var target: window.InputService = .{};
+    try std.testing.expect(playback.step(&target) != null);
+    try std.testing.expect(target.text_editing_updated);
+    try std.testing.expectEqualStrings("\u{65e5}", target.text_editing[0..target.text_editing_len]);
+    try std.testing.expect(playback.step(&target) != null);
+    try std.testing.expect(!target.text_editing_updated);
+    try std.testing.expectEqual(@as(usize, 0), target.text_editing_len);
+    try std.testing.expect(playback.step(&target) != null);
+    try std.testing.expect(target.text_editing_updated);
+    try std.testing.expectEqual(@as(usize, 0), target.text_editing_len);
+    try std.testing.expectEqual(@as(i32, 0), target.text_editing_start);
+    playback.rewind();
+    try std.testing.expect(playback.step(&target) != null);
+    try std.testing.expect(target.text_editing_updated);
+    try std.testing.expectEqualStrings("\u{65e5}", target.text_editing[0..target.text_editing_len]);
+}
+
 test "IME candidate area is independently set and cleared" {
     var service: window.InputService = .{};
     const area = window.TextInputArea{ .x = 24, .y = 40, .width = 180, .height = 28, .cursor_x = 62 };

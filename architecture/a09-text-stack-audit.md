@@ -18,6 +18,18 @@ Audited against the integrated SDK source at `f698311` (worktree branch `codex/a
 
 No additive implementation was made: the current pinned font stack has no shaping/bidi/grapheme engine, and candidate positioning cannot be correct without a caret geometry contract. No package pin or published artifact changed.
 
+## Input lifecycle continuation
+
+The SDK now exposes `InputService.text_editing_updated`, appended to preserve
+existing field offsets. It is true for every explicit editing update, including
+an empty update ending composition; `beginFrame` resets it to false. The bounded
+text and indices remain frame-local. An editor may retain its previous preedit
+when the flag is false, replace it when true, and clear it for an empty update or
+when its focus/ownership ends. Input recording snapshots preserve this distinction
+and playback no longer synthesizes an empty editing event on idle frames.
+This is an input lifecycle foundation; it does not implement retained editor
+composition, inline preedit painting, Unicode shaping or native IME validation.
+
 ## Implemented continuation
 
 The statements above describe the original audit snapshot. The SDK now exposes

@@ -139,6 +139,10 @@ pub const InputService = struct {
     text_editing_selection_len: i32 = -1,
     /// Current focused text editor geometry for platform IME placement, if known.
     text_input_area: ?TextInputArea = null,
+    /// True when an IME editing event was received this frame, including an
+    /// empty event that ends composition. False means no preedit update;
+    /// retained editors must not interpret frame reset alone as cancellation.
+    text_editing_updated: bool = false,
 
     pub fn beginFrame(self: *InputService) void {
         self.mouse_clicked = .{ false, false, false };
@@ -154,6 +158,7 @@ pub const InputService = struct {
         self.text_editing_len = 0;
         self.text_editing_start = -1;
         self.text_editing_selection_len = -1;
+        self.text_editing_updated = false;
         self.requested_cursor = .default;
     }
 
@@ -236,6 +241,7 @@ pub const InputService = struct {
     /// Replaces the current UTF-8 IME preedit state without committing it to `last_text`.
     /// Text is truncated only at a code point boundary; `start` and `selection_len` are preserved as supplied.
     pub fn injectTextEditing(self: *InputService, text: []const u8, start: i32, selection_len: i32) void {
+        self.text_editing_updated = true;
         var copy_len = @min(text.len, self.text_editing.len);
         if (copy_len > 0 and copy_len < text.len) {
             var start_byte = copy_len - 1;

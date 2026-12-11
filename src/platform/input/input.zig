@@ -488,6 +488,7 @@ pub const InputRecording = struct {
         text_editing_len: usize,
         text_editing_start: i32,
         text_editing_selection_len: i32,
+        text_editing_updated: bool,
         gamepads: ?[MAX_GAMEPADS]GamepadState = null,
     };
 
@@ -529,6 +530,7 @@ pub const InputRecording = struct {
             .text_editing_len = input_service.text_editing_len,
             .text_editing_start = input_service.text_editing_start,
             .text_editing_selection_len = input_service.text_editing_selection_len,
+            .text_editing_updated = input_service.text_editing_updated,
             .gamepads = gamepads,
         });
     }
@@ -585,7 +587,7 @@ pub const InputPlayback = struct {
         target.injectMouseWheel(frame.scroll[0], frame.scroll[1]);
         target.injectModifiers(frame.modifiers);
         target.injectText(frame.text[0..frame.text_len]);
-        target.injectTextEditing(
+        if (frame.text_editing_updated) target.injectTextEditing(
             frame.text_editing[0..frame.text_editing_len],
             frame.text_editing_start,
             frame.text_editing_selection_len,
