@@ -218,10 +218,17 @@ pub const InputService = struct {
         self.modifiers = mods;
     }
 
+    /// Appends committed UTF-8 text, retaining only complete code points when
+    /// the per-frame buffer fills. Separate events are not split byte streams.
     pub fn injectText(self: *InputService, text: []const u8) void {
         // Append: several text events can arrive in one frame (fast typing, IME commits).
         const room = self.last_text.len - self.last_text_len;
-        const copy_len = @min(text.len, room);
+        var copy_len = @min(text.len, room);
+        if (copy_len < text.len) {
+            // A continuation byte at the first omitted position means the
+            // prefix ends inside a code point; omit its leading byte too.
+            while (copy_len > 0 and (text[copy_len] & 0xc0) == 0x80) : (copy_len -= 1) {}
+        }
         @memcpy(self.last_text[self.last_text_len..][0..copy_len], text[0..copy_len]);
         self.last_text_len += copy_len;
     }

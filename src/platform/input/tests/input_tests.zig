@@ -212,6 +212,25 @@ test "IME preedit is separate from committed text, bounded at UTF-8 boundaries, 
     try std.testing.expectEqual(@as(i32, -1), service.text_editing_selection_len);
 }
 
+test "committed IME text keeps complete code points at every buffer boundary" {
+    const committed = "\u{65e5}\u{1f600}\u{00e9}";
+    for (0..committed.len + 1) |room| {
+        var service: window.InputService = .{};
+        const prefix_len = service.last_text.len - room;
+        var prefix: [64]u8 = @splat('a');
+        service.injectText(prefix[0..prefix_len]);
+        service.injectText(committed);
+        const result = service.last_text[0..service.last_text_len];
+        try std.testing.expect(std.unicode.utf8ValidateSlice(result));
+        try std.testing.expect(service.last_text_len <= service.last_text.len);
+        const retained: usize = if (room >= 9) 9 else if (room >= 7) 7 else if (room >= 3) 3 else 0;
+        try std.testing.expectEqual(prefix_len + retained, result.len);
+        try std.testing.expectEqualSlices(u8, prefix[0..prefix_len], result[0..prefix_len]);
+        // All retained bytes must be the original committed prefix.
+        try std.testing.expectEqualSlices(u8, committed[0 .. result.len - prefix_len], result[prefix_len..]);
+    }
+}
+
 test "IME candidate area is independently set and cleared" {
     var service: window.InputService = .{};
     const area = window.TextInputArea{ .x = 24, .y = 40, .width = 180, .height = 28, .cursor_x = 62 };
