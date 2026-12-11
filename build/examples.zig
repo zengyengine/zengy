@@ -11,6 +11,8 @@ pub const Result = struct {
     capture_check_step: *std.Build.Step,
     plugin_example_test_steps: [3]*std.Build.Step,
     ui_examples_test_step: ?*std.Build.Step,
+    /// Runs the assertion-checked village navigation smoke; null unless official integrations are enabled.
+    village_smoke_step: ?*std.Build.Step,
 };
 
 /// Adds all examples. Returns the pieces the test suite depends on.
@@ -50,6 +52,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const wgpu_missing = mods.wgpu_missing;
     const wgpu_examples_step = b.step("build-wgpu-examples", "Install the examples that run on the wgpu stack");
 
+    var village_smoke_step: ?*std.Build.Step = null;
     if (integrations) |ext| {
         const recast_dep = ext.navigation_dep.builder.dependency("zrecast", .{ .target = target, .optimize = optimize });
         const village_navigation_mod = b.createModule(.{
@@ -76,7 +79,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         village_mod.addImport("navigation_recast", village_navigation_mod);
         const village_exe = b.addExecutable(.{ .name = "village", .root_module = village_mod });
         const run_village = b.addRunArtifact(village_exe);
-        b.step("run-village", "Run the headless village navigation example").dependOn(&run_village.step);
+        const run_village_step = b.step("run-village", "Run the headless village navigation example and assert its outcome");
+        run_village_step.dependOn(&run_village.step);
+        village_smoke_step = run_village_step;
     }
 
     const fog_of_war_mod = b.createModule(.{
@@ -1332,6 +1337,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .capture_check_step = capture_check_step,
         .plugin_example_test_steps = .{ advanced_navigation_tests, occlusion_fade_tests, procedural_world_tests },
         .ui_examples_test_step = ui_examples_test,
+        .village_smoke_step = village_smoke_step,
     };
 }
 

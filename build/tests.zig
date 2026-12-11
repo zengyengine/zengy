@@ -43,6 +43,13 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const prism_mod = mods.prism_mod;
     const helios_mod = mods.helios_mod;
 
+    // Official package compatibility runs only through this dedicated target. It is never part of `test`,
+    // so the SDK suite does not fetch or compile optional packages or repeat the internal suite per platform.
+    const official_step = b.step("test-official-integrations", "Official package compatibility tests (requires -Dofficial-integrations=true)");
+    if (integrations == null) {
+        official_step.dependOn(&b.addFail("test-official-integrations requires -Dofficial-integrations=true; official packages are not fetched by default").step);
+    }
+
     // Per-module test suites
     const test_step = b.step("test", "Run all per-module unit, integration, and C ABI tests");
     const core_tests_step = b.step("test-core", "Core ECS and scheduler");
@@ -70,7 +77,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const serialization_tests_step = b.step("test-serialization", "Serialization");
     test_step.dependOn(serialization_tests_step);
     for (examples.plugin_example_test_steps) |example_tests| abi_tests_step.dependOn(example_tests);
-    if (examples.ui_examples_test_step) |step| ui_tests_step.dependOn(step);
+    // Headless UI examples that use ui_markup need the official package and belong to the official target.
+    if (examples.ui_examples_test_step) |step| official_step.dependOn(step);
+    // Headless navigation village smoke (Navigation + Character + UI-free runtime composition with assertions).
+    if (examples.village_smoke_step) |step| official_step.dependOn(step);
 
     const sdk_tests = b.addTest(.{ .root_module = zengy_mod });
     test_step.dependOn(&b.addRunArtifact(sdk_tests).step);
@@ -225,7 +235,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "animation", .mod = animation_mod },
     }, null);
     if (integrations) |ext| {
-        addModuleTest(b, animation_tests_step, ext.character_dep.path("tests/character_tests.zig"), target, optimize, false, &.{
+        addModuleTest(b, official_step, ext.character_dep.path("tests/character_tests.zig"), target, optimize, false, &.{
             .{ .name = "engine", .mod = engine_mod },
             .{ .name = "scene", .mod = scene_mod },
             .{ .name = "animation", .mod = animation_mod },
@@ -233,7 +243,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         }, null);
 
         const navigation_tests = b.addTest(.{ .root_module = ext.navigation_test_mod });
-        test_step.dependOn(&b.addRunArtifact(navigation_tests).step);
+        official_step.dependOn(&b.addRunArtifact(navigation_tests).step);
     }
     addModuleTest(b, core_tests_step, "src/core/tests/observers_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
@@ -428,7 +438,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }, null);
 
     if (integrations) |ext| {
-        addModuleTest(b, ui_tests_step, ext.markup_dep.path("tests/ui_frontends_tests.zig"), target, optimize, false, &.{
+        addModuleTest(b, official_step, ext.markup_dep.path("tests/ui_frontends_tests.zig"), target, optimize, false, &.{
             .{ .name = "ui_core", .mod = ui_core_mod },
             .{ .name = "ui_markup", .mod = ext.ui_markup_mod },
         }, null);
@@ -630,7 +640,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }, null);
 
     if (integrations) |ext| {
-        addModuleTest(b, test_step, ext.remote_dep.path("tests/remote_tests.zig"), target, optimize, false, &.{
+        addModuleTest(b, official_step, ext.remote_dep.path("tests/remote_tests.zig"), target, optimize, false, &.{
             .{ .name = "engine", .mod = engine_mod },
             .{ .name = "window", .mod = window_mod },
             .{ .name = "graphics", .mod = graphics_mod },
@@ -701,7 +711,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }, null);
 
     if (integrations) |ext| {
-        addModuleTest(b, scripting_tests_step, ext.python_dep.path("tests/scripting_python_tests.zig"), target, optimize, true, &.{
+        addModuleTest(b, official_step, ext.python_dep.path("tests/scripting_python_tests.zig"), target, optimize, true, &.{
             .{ .name = "engine", .mod = engine_mod },
             .{ .name = "scripting_host", .mod = scripting_host_mod },
             .{ .name = "scripting_python", .mod = ext.scripting_python_mod },

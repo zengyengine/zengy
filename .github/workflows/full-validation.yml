@@ -29,6 +29,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # Native Jolt consumer matrix, kept separate from the source-only package matrix above.
+  # Its failures are classified in results.txt (dependency-hash-mismatch, dependency-fetch, native-build-or-test).
+  native-providers:
+    uses: ./.github/workflows/native-providers.yml
+
   platform-headless:
     name: Headless SDK (${{ matrix.os }}, ${{ matrix.optimize }})
     runs-on: ${{ matrix.os }}

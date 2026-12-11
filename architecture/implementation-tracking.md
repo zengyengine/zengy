@@ -77,6 +77,46 @@ This checklist records implementation evidence and remaining gates. A commit lis
   logged validation errors while passing rollback assertions. This does not
   establish production GPU-driven culling or cross-vendor coverage.
 
+### Third continuation (2026-12-10): official package CI separation
+
+- Build: `zig build test-official-integrations` is the only target that runs
+  official package tests (Character, Navigation unit tests, Remote, UI Markup,
+  Scripting Python, headless UI examples that use `ui_markup`, and the village
+  smoke). These tests were removed from `test` and the per-module steps, so the
+  default `zig build test` never fetches or compiles optional packages. Without
+  `-Dofficial-integrations=true` the target fails with a message that names the
+  flag.
+- `run-village` now asserts its outcome: every NPC arrives, none is blocked,
+  waiting or following, the average stop distance is at most 1.0 m and the
+  debug mesh export is complete. It previously only printed the numbers.
+  Local result on Windows 11, Zig 0.17.1:
+  `zig build run-village -Dofficial-integrations=true -Doptimize=ReleaseSafe`
+  reported 32 arrived, 0 blocked, average distance 0.93 m, 32 debug edges (complete).
+- Local result: `zig build test-official-integrations -Dofficial-integrations=true -Doptimize=ReleaseSafe -j4 --summary all`
+  passed 23/23 steps and 44/44 tests in about 58 s. The previous official profile
+  ran the whole SDK suite (`zig build test -Dofficial-integrations=true`) on each
+  hosted platform, so that duplicated work is no longer repeated.
+- The `official-integrations` profile in `tools/ci/validation_profiles.py` now
+  runs only the dedicated target. It still runs on Ubuntu 24.04, macOS 15 and
+  Windows 2025 because the Windows `ws2_32` link is needed by Scripting Python
+  and the packages are source-only. No dependency needs a single-OS job.
+- `native-providers.yml` (Navigation + Character + Jolt) is now invoked from
+  `full-validation.yml` as the `native-providers` job, so it runs on the
+  candidate SHA without a manual dispatch. Each fixture result is written to
+  `results.txt` with a class: `pass`, `dependency-hash-mismatch`,
+  `dependency-fetch` or `native-build-or-test`. Local Windows evidence for the
+  pinned fixture: `zig build test -Doptimize=Debug` in
+  `tests/projects/navigation-jolt` stops with `hash mismatch` (manifest
+  `N-V-__8AAJgyLAKn0VQnc3MlGUbJ7hXrEJNoZ4uxMLtBWrxJ`, fetched package
+  `N-V-__8AAJgyLAL_wh69ee1vC-XK3z_zAims-XlafozU6HDG`) before native compilation.
+  That gate remains open; no pin or hash was changed. Because the job is part of
+  `full-validation`, its Windows failure is visible rather than hidden.
+- Formatting note: the local Windows checkout has `core.autocrlf=true`, so
+  `zig fmt --check` reports CRLF on every Zig file in the tree, including
+  untouched ones. The changed files were checked as LF copies and pass.
+- Hosted evidence for these changes is pending: run on the pushed SHA has not
+  been observed yet.
+
 The continuation started from fetched `origin/feat/architecture-0.4` at
 `5e0bb73c6e706e4a176e313e6bea55643d397bdf`. Older snapshot rows below are
 historical evidence, not the current queue state. Runs `48667057979` and

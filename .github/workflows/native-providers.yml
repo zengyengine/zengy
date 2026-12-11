@@ -31,6 +31,7 @@ jobs:
         run: |
           import os
           from pathlib import Path
+          import re
           import subprocess
           import sys
 
@@ -39,16 +40,29 @@ jobs:
           report.mkdir(parents=True, exist_ok=True)
           # No shell pipeline or retry: preserve the exact failing exit code,
           # including dependency hash errors before native compilation starts.
+          # Each failure is classified so a pin/hash problem is never confused with a native build or test failure.
+          hash_pattern = re.compile(r'hash mismatch', re.IGNORECASE)
+          fetch_pattern = re.compile(r'FetchFailed|unable to fetch|ConnectionRefused|ProtocolError|HttpConnectionClosing|HTTP 5\d\d', re.IGNORECASE)
           for optimize in ('Debug', 'ReleaseSafe'):
               command = ['zig', 'build', 'test', '-j4',
                          f'-Doptimize={optimize}', '--summary', 'all']
-              with (report / f'navigation-jolt-{optimize}.log').open('wb') as output:
+              log = report / f'navigation-jolt-{optimize}.log'
+              with log.open('wb') as output:
                   result = subprocess.run(command, cwd=fixture,
                                           stdout=output, stderr=subprocess.STDOUT)
-              print((report / f'navigation-jolt-{optimize}.log').read_text(
-                  encoding='utf-8', errors='replace'), flush=True)
+              text = log.read_text(encoding='utf-8', errors='replace')
+              print(text, flush=True)
+              if result.returncode == 0:
+                  failure_class = 'pass'
+              elif hash_pattern.search(text):
+                  failure_class = 'dependency-hash-mismatch'
+              elif fetch_pattern.search(text):
+                  failure_class = 'dependency-fetch'
+              else:
+                  failure_class = 'native-build-or-test'
               with (report / 'results.txt').open('a', encoding='utf-8') as output:
-                  output.write(f'{os.environ["GITHUB_SHA"]} {optimize} exit={result.returncode}\n')
+                  output.write(f'{os.environ["GITHUB_SHA"]} {optimize} exit={result.returncode} class={failure_class}\n')
+              print(f'navigation-jolt {optimize}: exit={result.returncode} class={failure_class}', flush=True)
               if result.returncode:
                   sys.exit(result.returncode)
       - name: Retain native provider logs
