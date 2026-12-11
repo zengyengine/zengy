@@ -365,3 +365,30 @@ test "A04 lease: a leased resource removed through the raw registry fails the ho
     try app.tryShutdown();
     try testing.expect(app.subApp(child) == null);
 }
+
+const Second = struct { value: u32 };
+
+fn dropSecondSystem(ctx: *engine.SystemContext) !void {
+    ctx.resources.get(Counter).?.value = 9;
+    _ = ctx.resources.remove(Second);
+}
+
+test "A04 lease: a handoff that cannot publish every resource publishes none" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(Counter, .{ .value = 1 });
+    try app.resources.insert(Second, .{ .value = 2 });
+    try app.initialize();
+
+    const child = try app.createSubApp(.{ .name = "lease.atomic" });
+    try app.setSubAppExtractor(child, noopExtract);
+    try app.subApp(child).?.addSystem(.{ .name = "lease.atomic.drop", .stage = .update, .run = dropSecondSystem });
+    const first = try app.leaseResourceToSubApp(child, Counter, .handoff);
+    const second = try app.leaseResourceToSubApp(child, Second, .handoff);
+
+    try testing.expectError(error.LeasedResourceMissing, app.tickSubApp(child, 1.0 / 60.0));
+    try testing.expectEqual(@as(u32, 1), app.resources.getConst(Counter).?.value);
+
+    try app.releaseSubAppLease(first);
+    try app.releaseSubAppLease(second);
+}
