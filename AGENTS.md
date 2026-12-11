@@ -52,6 +52,8 @@
 
 ## Local CI Workflow
 
+- Remove temporary worktrees after their feature commits are integrated and they are no longer needed. Inspect status first, preserve uncommitted work and retain a branch for detached commits before removal. Keep active worktrees until their work is finished.
+
 - Use `python tools/ci/ci.py quick` for the common Debug/headless feedback loop and `python tools/ci/ci.py changed` for dependency-aware module tests.
 - Run `python tools/ci/ci.py full` before broad integration changes when the host supports its requirements. Unknown or infrastructure changes select aggregate coverage.
 - `python tools/ci/ci.py install-hooks` opts into staged-file pre-commit checks and dependency-aware pre-push checks. Hooks are advisory; CI remains authoritative.

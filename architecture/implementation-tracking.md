@@ -6,6 +6,55 @@ This checklist records implementation evidence and remaining gates. A commit lis
 
 ## Repository state
 
+### Handoff continuation (2026-12-10)
+
+The continuation started from fetched `origin/feat/architecture-0.4` at
+`5e0bb73c6e706e4a176e313e6bea55643d397bdf`. Older snapshot rows below are
+historical evidence, not the current queue state. Runs `48667057979` and
+`48668699512` completed successfully; `48669985357` and `48670441602` failed.
+PR #23 remains open. The final hosted matrix remains a release gate.
+
+- `e00b3cd` records the local CI tool, profiles, hooks, optional Docker images,
+  independent benchmarks/nightly workflows and cache reuse already developed
+  in this worktree. These do not establish hosted or Docker runtime results.
+- `09fa80d` fixes the A06 canonical-resolver result inference errors reproduced
+  in Linux/macOS hosted run `48670441602`. Explicit `ResolvedDocument` result
+  types preserve the existing legacy resolver fallback and ownership.
+- Before this continuation, the corrected worktree passed the complete local
+  `headless-debug` and `headless-release` profiles on Windows with Zig 0.17.1.
+  ReleaseSafe reported 310/310 steps and 1,763/1,763 tests; Debug reused cached
+  suites. CLI diagnostics, headless runtime, architecture, hygiene, SDK docs
+  and docs-check passed (1,949 public symbols). These results precede the new
+  caret and modifier changes and must not be attributed to the final head.
+- A06 adds rejection coverage for empty and fragment-bearing canonical
+  document identities. Focused Debug `test-assets -j4 --summary all` passed
+  41/41 steps with 79/79 ZSN tests executed; ReleaseSafe passed the same
+  41/41 steps and 79/79 executed tests. Other roots were cached.
+- `2fc0235` adds A08 PoseModifier coverage for negative/above-one weight
+  clamping, partial blending, normalized rotations and preserved translations,
+  scales and chain-end pose. Debug and ReleaseSafe `test-animation -j4`
+  each passed 21/21 steps and 182/182 tests in the independent worktree.
+- `3254f7b` records the clean native provider fixture failure before compilation:
+  Windows Jolt archive identity differs from the unchanged transitive pin.
+  No package manifest, published tag or global cache was changed. See the
+  provider audit for both hashes and the reproducible command.
+- [Candidate readiness](release-readiness.md) records A11 evidence requirements
+  and compatibility boundaries without claiming release readiness.
+- `1c60d4e` connects focused textbox caret geometry to `TextInputArea` through
+  both WidgetManager paths. It accounts for alignment, multiline scrolling,
+  password display, DPI/ancestor transforms and clears hidden/disabled/unfocused
+  editors. Focused UI Debug passed 20/20 steps; ReleaseSafe passed 20/20 steps
+  and 136/136 tests in its worktree. Native OS IME placement remains unverified.
+- After integration, `zig build test test-ui -j4 --summary all` passed 310/310
+  steps and 718/718 executed tests (remaining roots cached). SDK docs and
+  docs-check passed with 1,950 public symbols. Temporary feature worktrees were
+  removed after integration; the active SDK and architecture worktrees remain.
+
+No milestone is closed by this continuation. A00 review, exact final hosted
+matrix, additional physical GPU hardware, production culling contracts and
+independent provider SDK 0.4 support lines remain explicit gates. Shaping,
+bidi and grapheme segmentation remain outside the implemented text stack.
+
 | Ref | SHA / state |
 | --- | --- |
 | `origin/main` | `d39aa951c4cb776d296d672432eaf4ae5215bd55` |

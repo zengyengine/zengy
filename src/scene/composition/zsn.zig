@@ -141,6 +141,8 @@ pub const ResolveError = error{
 
 /// Text and stable asset identity returned by an identity-aware resolver. `uri` identifies the document itself,
 /// without a scene fragment; it is retained in `Definition.source_document.included_documents`.
+/// Both slices are borrowed and must remain valid until the outermost parse returns. The parser copies
+/// retained source data into the returned definition; empty URIs and URIs containing `#` are rejected.
 pub const ResolvedDocument = struct {
     uri: []const u8,
     text: []const u8,
