@@ -1740,6 +1740,27 @@ test "source bundle uses canonical resolver identity when provided" {
     try testing.expectEqualStrings(enemy_document, bundle.documents[1].text);
 }
 
+test "canonical include identity rejects empty and fragment-bearing document URIs" {
+    const InvalidIdentity = struct {
+        fn resolve(context: ?*anyopaque, _: []const u8) zsn.ResolveError!zsn.ResolvedDocument {
+            const uri: *[]const u8 = @ptrCast(@alignCast(context.?));
+            return .{ .uri = uri.*, .text = enemy_document };
+        }
+    };
+    const source =
+        \\zsn 2;
+        \\scene Outer {
+        \\    include "project://scenes/enemy.zsn#Enemy" as enemy;
+        \\}
+    ;
+    for ([_][]const u8{ "", "project://canonical/enemy.zsn#Enemy" }) |invalid| {
+        var uri = invalid;
+        try testing.expectError(error.IncludeUnreadable, zsn.parse(testing.allocator, source, &catalog, .{
+            .resolver = .{ .context = @ptrCast(&uri), .resolve_document = InvalidIdentity.resolve },
+        }, null));
+    }
+}
+
 test "source bundle retains included documents independently with include provenance" {
     const original = zsn_writer.SourceBundle{
         .root_uri = "project://scenes/root.zsn",
