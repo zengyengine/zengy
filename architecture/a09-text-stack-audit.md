@@ -17,3 +17,20 @@ Audited against the integrated SDK source at `f698311` (worktree branch `codex/a
 - A sound implementation sequence is: define a font shaping/layout result (glyph IDs, advances/offsets, clusters and direction) with explicit font fallback; select and pin maintained shaping + bidi + grapheme dependencies with supported target coverage; add conformance tests for Arabic joining/mixed bidi, combining marks, emoji sequences and cursor movement; expose caret rectangles from UI layout in window coordinates and update SDL's text input area only while an editable widget is focused; render preedit and selection using that layout; test native IME behavior on Windows, macOS and Linux. Do not represent code-point iteration as satisfying any of these capabilities.
 
 No additive implementation was made: the current pinned font stack has no shaping/bidi/grapheme engine, and candidate positioning cannot be correct without a caret geometry contract. No package pin or published artifact changed.
+
+## Implemented continuation
+
+The statements above describe the original audit snapshot. The SDK now exposes
+`InputService.TextInputArea` and the SDL backend applies or clears it through
+`SDL_SetTextInputArea`. Commit `1c60d4e` adds `UiTree.focusedCaretRect` and updates
+the hint through both WidgetManager paths. Geometry uses the current text
+measurement, alignment, multiline scrolling, password representation and UI
+coordinate transforms. Unfocused, disabled or hidden editors clear the hint;
+invalid geometry is rejected before conversion to signed platform coordinates.
+
+Local UI coverage passed Debug and ReleaseSafe; the integrated Debug suite
+passed after integration. This validates geometry and focus behavior in tests,
+not the placement of native Windows/macOS/Linux IME candidate windows. Inline
+preedit rendering, shaping, bidi and grapheme editing remain unsupported. A
+safe preedit lifecycle must distinguish a missing per-frame editing event from
+an explicit composition cancellation before retaining text across frames.
