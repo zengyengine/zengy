@@ -2,7 +2,7 @@
 const std = @import("std");
 
 pub const PackageKind = enum { native_plugin, zig_module, runtime_provider };
-pub const engine_version = "0.3.0";
+pub const engine_version = "0.4.0";
 pub const OfficialPackageInfo = struct {
     name: []const u8,
     module: []const u8,
