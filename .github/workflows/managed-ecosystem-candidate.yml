@@ -14,37 +14,6 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: '0.17.1'
-      - name: Temporary fetch diagnostic
-        shell: bash
-        run: |
-          set +e +o pipefail
-          url=https://github.com/zengyengine/character/archive/refs/tags/v0.2.0.tar.gz
-          list() {
-            find "$@" -maxdepth 4 \( -name 'N-V-__8AAAUI*' -o -name 'character-0.2.0-*' \) 2>/dev/null | while read -r p; do
-              echo "PKG $p"
-              if [ -d "$p" ]; then (cd "$p" && find . -type f | sort | xargs sha256sum | cut -c1-12,65-)
-              else tar -tzvf "$p" | awk '{print $3, $6}'; fi
-            done
-          }
-          try() {
-            label=$1; global=$2; shift 2
-            cd /tmp; rm -rf "$work"; git clone -q "$GITHUB_WORKSPACE" "$work"; cd "$work"
-            local_cache="$work/.zig-cache"; [ "$global" = inside ] && global="$local_cache"
-            echo "=== $label"
-            ZIG_GLOBAL_CACHE_DIR="$global" ZIG_LOCAL_CACHE_DIR="$local_cache" "$@" 2>&1 | grep -E "hash mismatch|^character|error" | head -5
-            echo "status ${PIPESTATUS[0]}"
-            list "$work/zig-pkg" "$global/p"
-          }
-          work=$(mktemp -d)/repo
-          try "A: build, cache inside repo (as in CI)" inside zig build cli
-          try "B: build, global cache outside repo" "$(mktemp -d)" zig build cli
-          try "C: zig fetch only" "$(mktemp -d)" zig fetch "$url"
-          shared=$(mktemp -d)
-          try "D1: fetch into shared cache" "$shared" zig fetch "$url"
-          try "D2: build with that cache" "$shared" zig build cli
-          cd "$GITHUB_WORKSPACE"
-          echo "=== E: build in the job workspace"
-          ls -d .zig-cache zig-pkg 2>/dev/null
-          zig build cli 2>&1 | grep -E "hash mismatch|error" | head -3
-          echo "status ${PIPESTATUS[0]}"
-          list zig-pkg .zig-cache/p
+      - run: rm -f .zig-cache/p/character-*.tar.gz
+      - run: zig build cli -Doptimize=ReleaseSafe --summary all
+      - run: python3 tools/ci/candidate_package_smoke.py "$GITHUB_WORKSPACE"
