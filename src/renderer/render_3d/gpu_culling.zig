@@ -7,6 +7,10 @@
 const std = @import("std");
 const math3d = @import("math3d.zig");
 
+/// Production per-camera GPU culling contracts, indirect bin grouping, transparent policy,
+/// shadow-caster visibility tracking, and compute-to-render synchronization barrier.
+pub const production = @import("culling_contracts.zig");
+
 /// Maximum number of spheres accepted by the reference path and the matching compute workload.
 pub const max_instances: usize = 65_536;
 

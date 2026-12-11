@@ -3156,3 +3156,119 @@ test "debug UAL1_Standard Idle_Loop joint matrices" {
         }
     }
 }
+
+test "Render3D A07 culling contracts isolate multiple cameras, group bins, sort transparents, retain shadow casters, and respect fallback gates" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(scene.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+
+    // Two active primary-window cameras looking at disjoint regions of the world.
+    const cam_a = try app.world.spawn();
+    try app.world.set(cam_a, camera.Camera, .{ .order = 0 });
+    try app.world.set(cam_a, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam_a, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 10 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+
+    const cam_b = try app.world.spawn();
+    try app.world.set(cam_b, camera.Camera, .{ .order = 1 });
+    try app.world.set(cam_b, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam_b, camera.CameraPose, camera.CameraPose.lookAt(.{ 200, 0, 10 }, .{ 200, 0, 0 }, .{ 0, 1, 0 }));
+
+    try app.initialize();
+    const mat_reg = app.resources.get(pbr.MaterialRegistry).?;
+    const opaque_mat = try mat_reg.add(.{ .alpha_mode = .opaque_ });
+    const mask_mat = try mat_reg.add(.{ .alpha_mode = .mask, .alpha_cutoff = 0.5 });
+    const blend_mat = try mat_reg.add(.{ .alpha_mode = .blend });
+
+    // Two compatible opaque draws visible to cam_a -> 1 shared bin.
+    const op1 = try app.world.spawn();
+    try app.world.set(op1, render_3d.Transform3D, .{ .position = .{ -0.5, 0, 0 } });
+    try app.world.set(op1, render_3d.MeshRef, .{ .mesh_asset = 100, .material_handle = opaque_mat, .bounds_radius = 1.0 });
+
+    const op2 = try app.world.spawn();
+    try app.world.set(op2, render_3d.Transform3D, .{ .position = .{ 0.5, 0, 0 } });
+    try app.world.set(op2, render_3d.MeshRef, .{ .mesh_asset = 100, .material_handle = opaque_mat, .bounds_radius = 1.0 });
+
+    // Alpha-mask draw visible to cam_a -> separate bin from opaque.
+    const mask_e = try app.world.spawn();
+    try app.world.set(mask_e, render_3d.Transform3D, .{ .position = .{ 0, 0, -1 } });
+    try app.world.set(mask_e, render_3d.MeshRef, .{ .mesh_asset = 100, .material_handle = mask_mat, .bounds_radius = 1.0 });
+
+    // Two transparent draws visible to cam_a at different distances -> excluded from bins, sorted back-to-front.
+    const trans_near = try app.world.spawn();
+    try app.world.set(trans_near, render_3d.Transform3D, .{ .position = .{ 0, 0, 4 } });
+    try app.world.set(trans_near, render_3d.MeshRef, .{ .mesh_asset = 100, .material_handle = blend_mat, .bounds_radius = 1.0 });
+
+    const trans_far = try app.world.spawn();
+    try app.world.set(trans_far, render_3d.Transform3D, .{ .position = .{ 0, 0, -5 } });
+    try app.world.set(trans_far, render_3d.MeshRef, .{ .mesh_asset = 100, .material_handle = blend_mat, .bounds_radius = 1.0 });
+
+    // Opaque draw visible to cam_b only -> off-camera shadow caster for cam_a!
+    const cam_b_mesh = try app.world.spawn();
+    try app.world.set(cam_b_mesh, render_3d.Transform3D, .{ .position = .{ 200, 0, 0 } });
+    try app.world.set(cam_b_mesh, render_3d.MeshRef, .{ .mesh_asset = 200, .material_handle = opaque_mat, .bounds_radius = 1.0 });
+
+    const r3d = app.resources.get(render_3d.Render3DService).?;
+
+    // 1. Default config (feature disabled) -> cpu_fallback with feature_disabled.
+    try app.tick(1.0 / 60.0);
+    const key_a: u64 = @bitCast(cam_a);
+    const key_b: u64 = @bitCast(cam_b);
+    const buf_a_default = r3d.cameraCullingBuffer(key_a).?;
+    const buf_b_default = r3d.cameraCullingBuffer(key_b).?;
+    try testing.expectEqual(render_3d.culling_contracts.CullingExecutionMode.cpu_fallback, buf_a_default.execution_mode);
+    try testing.expectEqual(render_3d.culling_contracts.FallbackReason.feature_disabled, buf_a_default.fallback_reason);
+    try testing.expectEqual(render_3d.culling_contracts.CullingExecutionMode.cpu_fallback, buf_b_default.execution_mode);
+
+    // 2. Enable GPU culling with full adapter capabilities and re-tick.
+    r3d.setCullingConfig(.{ .enabled = true });
+    r3d.setCullingCapabilities(.{
+        .compute_shaders = true,
+        .indirect_draw = true,
+        .indirect_first_instance = true,
+        .max_storage_buffer_binding_size = 1024 * 1024,
+    });
+    try app.tick(1.0 / 60.0);
+
+    const buf_a = r3d.cameraCullingBuffer(key_a).?;
+    const buf_b = r3d.cameraCullingBuffer(key_b).?;
+
+    // Execution mode upgraded to gpu_indirect_first_instance.
+    try testing.expectEqual(render_3d.culling_contracts.CullingExecutionMode.gpu_indirect_first_instance, buf_a.execution_mode);
+    try testing.expectEqual(render_3d.culling_contracts.FallbackReason.none, buf_a.fallback_reason);
+
+    // Camera isolation: cam_a sees 3 opaque/mask binned draws (op1, op2, mask_e) and 2 transparent draws;
+    // cam_b sees only cam_b_mesh (1 visible binned draw, 0 transparent).
+    try testing.expectEqual(@as(usize, 3), buf_a.visible_draw_ids.items.len);
+    try testing.expectEqual(@as(usize, 2), buf_a.transparent_draws.items.len);
+    try testing.expectEqual(@as(usize, 1), buf_b.visible_draw_ids.items.len);
+    try testing.expectEqual(@as(usize, 0), buf_b.transparent_draws.items.len);
+
+    // Transparent draws for cam_a are strictly ordered back-to-front: trans_far (z=-5) before trans_near (z=4).
+    try testing.expectEqual(@as(u64, @bitCast(trans_far)), buf_a.transparent_draws.items[0].stable_id.entity_key);
+    try testing.expectEqual(@as(u64, @bitCast(trans_near)), buf_a.transparent_draws.items[1].stable_id.entity_key);
+
+    // Off-camera shadow caster retention: cam_a retains cam_b_mesh as an off-camera shadow caster.
+    try testing.expectEqual(@as(usize, 4), buf_a.shadow_casters.items.len);
+    try testing.expectEqual(@as(usize, 1), buf_a.offCameraShadowCasterCount());
+    // cam_b retains op1, op2, mask_e as off-camera shadow casters (3 off-camera + 1 on-camera = 4 total).
+    try testing.expectEqual(@as(usize, 4), buf_b.shadow_casters.items.len);
+    try testing.expectEqual(@as(usize, 3), buf_b.offCameraShadowCasterCount());
+
+    // Batch grouping: op1+op2 share one bin (instance_count = 2), mask_e has its own bin (instance_count = 1),
+    // and cam_b_mesh has its own bin (instance_count = 0 for cam_a, 1 for cam_b).
+    try testing.expectEqual(@as(usize, 3), buf_a.bins.items.len);
+    var found_merged_opaque_bin = false;
+    for (buf_a.bins.items) |bin| {
+        if (bin.batch_key.mesh_asset == 100 and bin.batch_key.alpha_mode == .opaque_) {
+            try testing.expectEqual(@as(u32, 2), bin.candidate_count);
+            try testing.expectEqual(@as(u32, 2), bin.indirect_args.instance_count);
+            found_merged_opaque_bin = true;
+        }
+    }
+    try testing.expect(found_merged_opaque_bin);
+}

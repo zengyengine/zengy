@@ -601,6 +601,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/materials.zig", target, optimize, false, &.{}, null);
 
+    addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/gpu_culling.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
+
+    addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/culling_contracts.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
+
     addModuleTest(b, rendering_tests_step, "src/renderer/geometry/tests/shapes_tests.zig", target, optimize, false, &.{
         .{ .name = "shapes", .mod = shapes_mod },
     }, null);
