@@ -38,12 +38,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="zengy-managed-") as temporary:
         work = Path(temporary)
         env = dict(os.environ)
+        # Zig 0.17.1 `zig fetch` leaves a cache entry that a later build unpacks one directory too deep
+        # (hash mismatch). Keep these hashing-only fetches out of the cache that builds read.
+        fetch_env = dict(env, ZIG_GLOBAL_CACHE_DIR=str(work / "fetch-cache"))
         packages = []
         for name, module, kind, commit, deps in CANDIDATES:
             repo = f"https://github.com/zengyengine/{name}"
             url = f"{repo}/archive/{commit}.tar.gz"
             # The actual package archive is hashed by Zig; no source is substituted.
-            hash_value = subprocess.check_output(["zig", "fetch", url], cwd=work, env=env, text=True).strip()
+            hash_value = subprocess.check_output(["zig", "fetch", url], cwd=work, env=fetch_env, text=True).strip()
             release = {
                 "version": "0.1.0", "engine_version": "0.4.0", "commit": commit,
                 "zig_hash": hash_value, "url": url,
