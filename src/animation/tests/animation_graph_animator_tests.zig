@@ -464,6 +464,33 @@ test "two bone IK rejects disconnected skeleton targets and accepts a direct cha
     try testing.expect(!std.mem.eql(f32, root_before.rotation[0..], root_after.rotation[0..]));
     try testing.expect(!std.mem.eql(f32, mid_before.rotation[0..], mid_after.rotation[0..]));
     try testing.expectEqual(linked_source.getPose(end_index), out.getPose(end_index));
+
+    // Finite weights outside the blend range clamp to its endpoints. Partial
+    // blending preserves bone translations/scales and produces unit quaternions.
+    const full_root = out.getPose(root_index);
+    const full_mid = out.getPose(mid_index);
+    try instance.setParam("ik", "default_weight", .{ .scalar = 2 });
+    try animation.evaluateGraphSkeletonForAnimator(&instance, linked_source, &out, dt);
+    try testing.expectEqual(full_root, out.getPose(root_index));
+    try testing.expectEqual(full_mid, out.getPose(mid_index));
+    try instance.setParam("ik", "default_weight", .{ .scalar = -1 });
+    try animation.evaluateGraphSkeletonForAnimator(&instance, linked_source, &out, dt);
+    for (0..linked_source.bone_count) |bone| {
+        try testing.expectEqual(linked_source.getPose(bone), out.getPose(bone));
+    }
+    try instance.setParam("ik", "default_weight", .{ .scalar = 0.5 });
+    try animation.evaluateGraphSkeletonForAnimator(&instance, linked_source, &out, dt);
+    for ([_]usize{ root_index, mid_index }) |bone| {
+        const before = linked_source.getPose(bone);
+        const after = out.getPose(bone);
+        try testing.expectEqual(before.translation, after.translation);
+        try testing.expectEqual(before.scale, after.scale);
+        var norm_squared: f32 = 0;
+        for (after.rotation) |component| norm_squared += component * component;
+        try testing.expectApproxEqAbs(@as(f32, 1), norm_squared, 1e-5);
+        try testing.expect(!std.mem.eql(f32, before.rotation[0..], after.rotation[0..]));
+    }
+    try testing.expectEqual(linked_source.getPose(end_index), out.getPose(end_index));
 }
 
 test "graph clip sample overlays one bone of the Animator pose at graph time" {
