@@ -8,6 +8,39 @@ This checklist records implementation evidence and remaining gates. A commit lis
 
 ### Handoff continuation (2026-12-10)
 
+### Second continuation
+
+- `29b754c` removes automatic pip caching from the shared setup action. In
+  hosted run `48688908514` the TSan command succeeded and Linux Debug reached
+  the end of validation, but setup-python's post-job cache save failed because
+  these jobs never installed pip dependencies. Matrix cancellation after that
+  infrastructure failure is not passing platform evidence.
+- `d232924` adds `native-providers.yml`, an independent manual/reusable
+  Navigation + Character + Jolt consumer matrix on Ubuntu, macOS and Windows.
+  It preserves unchanged archive pins, logs and exact exit codes. Hosted
+  execution remains required; the workflow's existence is not native validation.
+- `d760268` preserves complete UTF-8 code points when committed IME input fills
+  its per-frame buffer. It tests every remaining capacity through Japanese,
+  emoji and accented input, including previously appended events. Focused
+  platform Debug and ReleaseSafe passed 10/10 steps; ReleaseSafe executed
+  32/32 tests. This does not add shaping or inline preedit presentation.
+- `9e8d937` adds append-only input editing-event presence and preserves it in
+  recording/replay: idle frames no longer replay as explicit cancellations.
+  The active/idle/cancel/rewind regression passed with the platform suite in
+  Debug and ReleaseSafe (33/33 ReleaseSafe tests).
+- `d8e48f6` adds `NodeLifetime` for unloadable animation callback generations.
+  Registry and plans retain it; revocation blocks registration, compilation
+  validators and evaluation before any plan callback. Teardown invokes no
+  provider code. The caller must quiesce work and revoke before unloading;
+  this does not automatically hook App/plugin removal. Animation Debug and
+  ReleaseSafe each passed 184/184 tests with lifetime/OOM rollback coverage.
+- GPU validation at `d760268` passed `test-wgpu-gpu -j4` with the pinned
+  wgpu-native SDK: 13/13 build steps, 62/62 conformance tests and the separate
+  Fog of War GPU test (1/1). Adapter: AMD Radeon RX 7600, discrete GPU,
+  Vulkan, Windows driver 32.0.31021.5001. Expected invalid-WGSL negative tests
+  logged validation errors while passing rollback assertions. This does not
+  establish production GPU-driven culling or cross-vendor coverage.
+
 The continuation started from fetched `origin/feat/architecture-0.4` at
 `5e0bb73c6e706e4a176e313e6bea55643d397bdf`. Older snapshot rows below are
 historical evidence, not the current queue state. Runs `48667057979` and
