@@ -34,6 +34,15 @@ This checklist records implementation evidence and remaining gates. A commit lis
   provider code. The caller must quiesce work and revoke before unloading;
   this does not automatically hook App/plugin removal. Animation Debug and
   ReleaseSafe each passed 184/184 tests with lifetime/OOM rollback coverage.
+- `638a0ff` (cherry-picked from `feat/a09-inline-preedit` `f82b7ea`) retains
+  per-editor IME composition in `TextEditState` across idle frames, synchronizes
+  it from both WidgetManager paths, clears it on commit/cancel/focus loss, and
+  reserves editing keys during active composition without modifying committed
+  text or undo history. Inline preedit painting remains a separate gate.
+  Focused `test-ui -j4 --summary all` passed in Debug (20/20 steps; 60/60
+  executed tests, 2 cached) and ReleaseSafe (20/20 steps; 137/137 tests,
+  including 11/11 widget tests). `docs` and `docs-check` verified 1,951 public
+  SDK symbols; architecture (0 violations) and repository hygiene passed.
 - GPU validation at `d760268` passed `test-wgpu-gpu -j4` with the pinned
   wgpu-native SDK: 13/13 build steps, 62/62 conformance tests and the separate
   Fog of War GPU test (1/1). Adapter: AMD Radeon RX 7600, discrete GPU,
