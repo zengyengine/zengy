@@ -16,3 +16,14 @@ jobs:
           version: '0.17.1'
       - run: zig build cli -Doptimize=ReleaseSafe --summary all
       - run: python3 tools/ci/candidate_package_smoke.py "$GITHUB_WORKSPACE"
+      - name: Diagnose the character package download
+        if: failure()
+        run: |
+          url=https://github.com/zengyengine/character/archive/refs/tags/v0.2.0.tar.gz
+          dir=$(mktemp -d)
+          curl -sSL -D "$dir/headers" -o "$dir/character.tar.gz" "$url"
+          grep -iE '^(HTTP|content-type|content-length)' "$dir/headers" || true
+          sha256sum "$dir/character.tar.gz"
+          tar -tzvf "$dir/character.tar.gz" || head -c 600 "$dir/character.tar.gz"
+          cd "$dir"
+          echo "zig fetch hash: $(zig fetch --global-cache-dir "$dir/cache" character.tar.gz)"
