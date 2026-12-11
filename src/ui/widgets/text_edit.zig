@@ -35,11 +35,12 @@ pub const TextEditState = struct {
     redo_lens: [16]u8 = @splat(0),
     redo_count: u8 = 0,
 
-    /// Clears `all_selected` on pointer click or external reset.
+    /// Clears `all_selected` and any active inline preedit on pointer click or external reset.
     pub fn clearSelection(self: *TextEditState, tree: *ui_core.UiTree, idx: usize) void {
         self.clearPreedit();
         self.all_selected = false;
         if (idx < tree.nodes.items.len) tree.nodes.items[idx].selected = false;
+        if (tree.focused_node == idx) tree.clearPreedit();
     }
 
     /// Drops composition without changing committed text or undo history.

@@ -561,3 +561,287 @@ test "UiTree wrapTextForNode uses resolved font_id" {
     // "hello" = 5 * 20 = 100, "hello world" = 220 > 100 -> 2 lines
     try testing.expectEqual(@as(usize, 2), lines_font42.items.len);
 }
+
+test "UiTree inline preedit composes display run, displaces suffix, paints underline/highlight, and maps caret" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+
+    const tb = try tree.createNode(null, .{
+        .id = "tb",
+        .kind = .textbox,
+        .text = "hello world",
+        .placeholder = "type here",
+        .style = .{ .position = .absolute, .left = 10, .top = 20, .width = 260, .height = 32, .padding = 4, .font_scale = 1.0 },
+    });
+    tree.layoutTree(400, 300);
+    tree.setFocus(tb, true);
+    tree.text_cursor = 6; // after "hello "
+
+    const before_caret = tree.focusedCaretRect().?;
+    tree.setPreedit("日本", 0, 1);
+
+    // Committed text must remain untouched during preedit.
+    try testing.expectEqualStrings("hello world", tree.nodes.items[tb].text);
+    try testing.expectEqualStrings("日本", tree.activePreedit());
+
+    const preedit_caret = tree.focusedCaretRect().?;
+    // Caret moves by 1 codepoint ("日", 4.4px at scale 1.0) past "hello ".
+    try testing.expectApproxEqAbs(before_caret.x + 4.4, preedit_caret.x, 0.01);
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(alloc);
+    try tree.paint(alloc, &cmds);
+
+    var text_count: usize = 0;
+    var text_cmd_idx: ?usize = null;
+    var clip_push_idx: ?usize = null;
+    var clip_pop_idx: ?usize = null;
+    var saw_highlight = false;
+    var highlight_idx: ?usize = null;
+    var saw_underline = false;
+    var underline_idx: ?usize = null;
+    var caret_rect: ?ui_core.Rect = null;
+    var caret_idx: ?usize = null;
+
+    for (cmds.items, 0..) |cmd, i| {
+        switch (cmd) {
+            .clip_push => if (clip_push_idx == null) {
+                clip_push_idx = i;
+            },
+            .clip_pop => clip_pop_idx = i,
+            .text => |t| {
+                text_count += 1;
+                text_cmd_idx = i;
+                // Single composed display run: prefix + preedit + displaced suffix.
+                try testing.expectEqualStrings("hello 日本world", t.content);
+            },
+            .rect => |r| {
+                if (@abs(r.width - 1.5) < 0.01 and @abs(r.height - 8.0) < 0.01) {
+                    caret_rect = .{ .x = r.x, .y = r.y, .width = r.width, .height = r.height };
+                    caret_idx = i;
+                } else if (@abs(r.height - 1.0) < 0.01 and @abs(r.width - 8.8) < 0.02) {
+                    // 2 codepoints ("日本") * 4.4px = 8.8px underline at x = 10 + 4 + 6*4.4 = 40.4.
+                    try testing.expectApproxEqAbs(@as(f32, 40.4), r.x, 0.02);
+                    saw_underline = true;
+                    underline_idx = i;
+                } else if (@abs(r.height - 8.0) < 0.01 and @abs(r.width - 4.4) < 0.02 and r.color.b > 0.9) {
+                    // 1 selected codepoint ("日") * 4.4px = 4.4px highlight at x = 40.4.
+                    try testing.expectApproxEqAbs(@as(f32, 40.4), r.x, 0.02);
+                    saw_highlight = true;
+                    highlight_idx = i;
+                }
+            },
+            else => {},
+        }
+    }
+
+    try testing.expectEqual(@as(usize, 1), text_count);
+    try testing.expect(saw_highlight and saw_underline and caret_rect != null);
+    try testing.expect(clip_push_idx.? < highlight_idx.?);
+    try testing.expect(highlight_idx.? < text_cmd_idx.?);
+    try testing.expect(text_cmd_idx.? < underline_idx.?);
+    try testing.expect(underline_idx.? < caret_idx.?);
+    try testing.expect(caret_idx.? < clip_pop_idx.?);
+    try testing.expectApproxEqAbs(preedit_caret.x, caret_rect.?.x, 0.01);
+    try testing.expectApproxEqAbs(preedit_caret.y, caret_rect.?.y, 0.01);
+
+    // Invalid UTF-8 clears preedit; empty textbox suppresses placeholder during preedit.
+    try tree.setNodeText(tb, "");
+    tree.setPreedit("x", -1, -1);
+    cmds.clearRetainingCapacity();
+    try tree.paint(alloc, &cmds);
+    var saw_placeholder = false;
+    var saw_preedit_only = false;
+    for (cmds.items) |cmd| {
+        if (cmd == .text) {
+            if (std.mem.eql(u8, cmd.text.content, "type here")) saw_placeholder = true;
+            if (std.mem.eql(u8, cmd.text.content, "x")) saw_preedit_only = true;
+        }
+    }
+    try testing.expect(!saw_placeholder);
+    try testing.expect(saw_preedit_only);
+
+    tree.setPreedit("\xff\xfe", 0, 1);
+    try testing.expectEqualStrings("", tree.activePreedit());
+    cmds.clearRetainingCapacity();
+    try tree.paint(alloc, &cmds);
+    for (cmds.items) |cmd| {
+        if (cmd == .text and std.mem.eql(u8, cmd.text.content, "type here")) saw_placeholder = true;
+    }
+    try testing.expect(saw_placeholder);
+}
+
+test "UiTree inline preedit masks password fields and never exposes plaintext" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+
+    const pw = try tree.createNode(null, .{
+        .id = "pw",
+        .kind = .textbox,
+        .text = "pw",
+        .mask_char = '*',
+        .style = .{ .position = .absolute, .left = 0, .top = 0, .width = 200, .height = 30, .padding = 4, .font_scale = 1.0 },
+    });
+    tree.layoutTree(400, 300);
+    tree.setFocus(pw, true);
+    tree.text_cursor = 1; // "p" | "w"
+    tree.setPreedit("日本a", 1, 1); // 3 codepoints -> 1 + 3 + 1 = 5 masked chars
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(alloc);
+    try tree.paint(alloc, &cmds);
+
+    var saw_masked = false;
+    var saw_underline = false;
+    var saw_highlight = false;
+    var painted_caret_x: ?f32 = null;
+    for (cmds.items) |cmd| {
+        switch (cmd) {
+            .text => |t| {
+                try testing.expect(std.mem.indexOf(u8, t.content, "日本") == null);
+                try testing.expect(std.mem.indexOf(u8, t.content, "pw") == null);
+                try testing.expectEqualStrings("*****", t.content);
+                saw_masked = true;
+            },
+            .rect => |r| {
+                if (@abs(r.height - 1.0) < 0.01 and @abs(r.width - 13.2) < 0.02) {
+                    // 3 preedit codepoints * 4.4px = 13.2px starting after 1 prefix char (4 + 4.4 = 8.4).
+                    try testing.expectApproxEqAbs(@as(f32, 8.4), r.x, 0.02);
+                    saw_underline = true;
+                } else if (@abs(r.height - 8.0) < 0.01 and @abs(r.width - 4.4) < 0.02 and r.color.b > 0.9) {
+                    // 1 selected codepoint at offset 1+1=2 chars -> x = 4 + 8.8 = 12.8.
+                    try testing.expectApproxEqAbs(@as(f32, 12.8), r.x, 0.02);
+                    saw_highlight = true;
+                } else if (@abs(r.width - 1.5) < 0.01 and @abs(r.height - 8.0) < 0.01) {
+                    painted_caret_x = r.x;
+                }
+            },
+            else => {},
+        }
+    }
+
+    const caret_rect = tree.focusedCaretRect().?;
+    try testing.expect(saw_masked and saw_underline and saw_highlight and painted_caret_x != null);
+    // Caret after prefix(1) + sel_start(1) + sel_len(1) = 3 chars -> x = 4 + 13.2 = 17.2.
+    try testing.expectApproxEqAbs(@as(f32, 17.2), caret_rect.x, 0.02);
+    try testing.expectApproxEqAbs(caret_rect.x, painted_caret_x.?, 0.02);
+}
+
+test "UiTree inline preedit respects alignment, multiline layout, and focus/commit clearing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+
+    // Right-aligned single-line textbox.
+    const aligned = try tree.createNode(null, .{
+        .id = "aligned",
+        .kind = .textbox,
+        .text = "ab",
+        .style = .{
+            .position = .absolute,
+            .left = 0,
+            .top = 0,
+            .width = 108, // inner_w = 100 with padding=4
+            .height = 30,
+            .padding = 4,
+            .font_scale = 1.0,
+            .text_align = .right,
+        },
+    });
+    // Multiline textbox.
+    const multi = try tree.createNode(null, .{
+        .id = "multi",
+        .kind = .textbox,
+        .text = "line0\nabcd\nline2",
+        .style = .{
+            .position = .absolute,
+            .left = 0,
+            .top = 40,
+            .width = 160,
+            .height = 48,
+            .padding = 4,
+            .font_scale = 1.0,
+        },
+    });
+    tree.layoutTree(400, 300);
+
+    // Test right alignment: "a" + "XY" + "b" = 4 chars = 17.6px -> line_x = 4 + (100 - 17.6) = 86.4.
+    tree.setFocus(aligned, true);
+    tree.text_cursor = 1;
+    tree.setPreedit("XY", 2, 0);
+
+    const aligned_caret = tree.focusedCaretRect().?;
+    // Caret after "aXY" (3 chars = 13.2px) from line_x=86.4 -> x = 99.6.
+    try testing.expectApproxEqAbs(@as(f32, 99.6), aligned_caret.x, 0.02);
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(alloc);
+    try tree.paint(alloc, &cmds);
+    var aligned_underline_x: ?f32 = null;
+    var aligned_painted_caret_x: ?f32 = null;
+    for (cmds.items) |cmd| {
+        if (cmd == .rect) {
+            if (@abs(cmd.rect.height - 1.0) < 0.01 and @abs(cmd.rect.width - 8.8) < 0.02) {
+                aligned_underline_x = cmd.rect.x;
+            } else if (@abs(cmd.rect.width - 1.5) < 0.01 and @abs(cmd.rect.height - 8.0) < 0.01) {
+                aligned_painted_caret_x = cmd.rect.x;
+            }
+        }
+    }
+    // Underline for "XY" starts after "a" (4.4px) from line_x=86.4 -> x = 90.8.
+    try testing.expectApproxEqAbs(@as(f32, 90.8), aligned_underline_x.?, 0.02);
+    try testing.expectApproxEqAbs(aligned_caret.x, aligned_painted_caret_x.?, 0.02);
+
+    // Switching focus clears old preedit.
+    tree.setFocus(multi, true);
+    try testing.expectEqualStrings("", tree.activePreedit());
+
+    // Multiline preedit on line 1 between "ab" and "cd".
+    tree.text_cursor = 8; // "line0\nab" | "cd\nline2"
+    tree.setPreedit("XY", -1, -1);
+    const multi_caret = tree.focusedCaretRect().?;
+
+    cmds.clearRetainingCapacity();
+    try tree.paint(alloc, &cmds);
+    var saw_multiline_composed = false;
+    var multi_underline: ?ui_core.Rect = null;
+    var multi_painted_caret: ?ui_core.Rect = null;
+    for (cmds.items) |cmd| {
+        switch (cmd) {
+            .text => |t| {
+                if (std.mem.eql(u8, t.content, "line0\nabXYcd\nline2")) saw_multiline_composed = true;
+            },
+            .rect => |r| {
+                if (@abs(r.height - 1.0) < 0.01 and @abs(r.width - 8.8) < 0.02) {
+                    multi_underline = .{ .x = r.x, .y = r.y, .width = r.width, .height = r.height };
+                } else if (@abs(r.width - 1.5) < 0.01 and @abs(r.height - 8.0) < 0.01) {
+                    multi_painted_caret = .{ .x = r.x, .y = r.y, .width = r.width, .height = r.height };
+                }
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_multiline_composed);
+    try testing.expect(multi_underline != null and multi_painted_caret != null);
+    try testing.expectApproxEqAbs(multi_caret.x, multi_painted_caret.?.x, 0.02);
+    try testing.expectApproxEqAbs(multi_caret.y, multi_painted_caret.?.y, 0.02);
+    // Underline is on line 1 (y = caret.y + 8.0) starting after "ab" (4 + 8.8 = 12.8).
+    try testing.expectApproxEqAbs(@as(f32, 12.8), multi_underline.?.x, 0.02);
+    try testing.expectApproxEqAbs(multi_caret.y + 8.0, multi_underline.?.y, 0.02);
+
+    // Committing text clears preedit.
+    try testing.expect(try tree.handleTextInput("Z"));
+    try testing.expectEqualStrings("", tree.activePreedit());
+    try testing.expectEqualStrings("line0\nabZcd\nline2", tree.nodes.items[multi].text);
+}

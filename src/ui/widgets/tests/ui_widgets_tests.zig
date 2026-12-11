@@ -79,6 +79,107 @@ test "focused textbox updates IME caret and clears it after focus loss or hiding
     try testing.expect(input.text_input_area == null);
 }
 
+test "WidgetManager syncs inline preedit painting, IME caret area, password masking, and lifecycle" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const frame_alloc = arena.allocator();
+
+    var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
+    defer rt.deinit();
+    var mgr = ui_widgets.WidgetManager.init(testing.allocator);
+    defer mgr.deinit();
+    var input = window.InputService{};
+
+    const tb = try rt.tree.createNode(null, .{
+        .id = "ime-paint",
+        .kind = .textbox,
+        .text = "ab",
+        .focusable = true,
+        .style = .{ .position = .absolute, .left = 10, .top = 10, .width = 180, .height = 32, .padding = 4 },
+    });
+    _ = try mgr.attach(rt.tree.idOf(tb).?, "edit", .{ .text_input = .{} });
+    rt.tree.setFocus(tb, true);
+    rt.tree.text_cursor = 1; // "a" | "b"
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16, 400, 300, 1);
+    const base_area = input.text_input_area.?;
+
+    // Start IME preedit in the middle of "ab" -> composed "axyb" with selection on "y".
+    input.beginFrame();
+    input.injectTextEditing("xy", 1, 1);
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16, 400, 300, 1);
+
+    const edit = &mgr.findByTag("edit").?.behavior.text_input.edit;
+    try testing.expectEqualStrings("ab", rt.tree.nodes.items[tb].text);
+    try testing.expectEqual(@as(u8, 0), edit.undo_count);
+    try testing.expectEqualStrings("xy", rt.tree.activePreedit());
+    try testing.expect(input.text_input_area.?.x > base_area.x);
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    try rt.paint(frame_alloc, &cmds);
+    var saw_composed = false;
+    var saw_underline = false;
+    for (cmds.items) |cmd| {
+        if (cmd == .text and std.mem.eql(u8, cmd.text.content, "axyb")) saw_composed = true;
+        // Default font_scale is 2.0: 2 chars * (4.4 * 2.0) = 17.6px underline.
+        if (cmd == .rect and @abs(cmd.rect.height - 1.0) < 0.01 and @abs(cmd.rect.width - 17.6) < 0.02) saw_underline = true;
+    }
+    try testing.expect(saw_composed and saw_underline);
+
+    // Idle frame preserves inline preedit painting and caret area.
+    input.beginFrame();
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16, 400, 300, 1);
+    try testing.expectEqualStrings("xy", rt.tree.activePreedit());
+    try testing.expect(input.text_input_area.?.x > base_area.x);
+
+    // Explicit cancel clears inline preedit and restores base caret area.
+    input.beginFrame();
+    input.injectTextEditing("", 0, 0);
+    try mgr.processFrame(&rt.tree, &input, null, 400, 300);
+    try testing.expectEqualStrings("", rt.tree.activePreedit());
+    try testing.expectEqual(base_area.x, input.text_input_area.?.x);
+
+    cmds.clearRetainingCapacity();
+    try rt.paint(frame_alloc, &cmds);
+    var saw_committed = false;
+    for (cmds.items) |cmd| {
+        if (cmd == .text and std.mem.eql(u8, cmd.text.content, "ab")) saw_committed = true;
+    }
+    try testing.expect(saw_committed);
+
+    // Password field bound to WidgetManager masks inline preedit.
+    const pw = try rt.tree.createNode(null, .{
+        .id = "ime-pw",
+        .kind = .textbox,
+        .text = "x",
+        .mask_char = '*',
+        .focusable = true,
+        .style = .{ .position = .absolute, .left = 10, .top = 60, .width = 180, .height = 32, .padding = 4 },
+    });
+    _ = try mgr.attach(rt.tree.idOf(pw).?, "pw", .{ .text_input = .{} });
+    rt.tree.setFocus(pw, true);
+    input.beginFrame();
+    input.injectTextEditing("pass", 0, 4);
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16, 400, 300, 1);
+
+    cmds.clearRetainingCapacity();
+    try rt.paint(frame_alloc, &cmds);
+    var saw_pw_masked = false;
+    for (cmds.items) |cmd| {
+        if (cmd == .text) {
+            try testing.expect(std.mem.indexOf(u8, cmd.text.content, "pass") == null);
+            if (std.mem.eql(u8, cmd.text.content, "*****")) saw_pw_masked = true;
+        }
+    }
+    try testing.expect(saw_pw_masked);
+
+    // Focus loss clears tree preedit and IME input area.
+    rt.tree.setFocus(null, false);
+    input.beginFrame();
+    try mgr.processFrame(&rt.tree, &input, null, 400, 300);
+    try testing.expectEqualStrings("", rt.tree.activePreedit());
+    try testing.expect(input.text_input_area == null);
+}
+
 test "color conversions round-trip sRGBA <-> HSLA/HWBA and hex" {
     const col = graphics.Color{ .r = 0.024, .g = 0.373, .b = 0.275, .a = 0.702 };
     var buf: [16]u8 = undefined;

@@ -508,6 +508,8 @@ pub const UiTree = struct {
     /// Duration of the current frame in seconds; advances caret blinking (set by the widget runtime).
     frame_dt_s: f32 = 1.0 / 60.0,
     text_cursor: usize = 0,
+    /// Active uncommitted IME composition rendered inline on the focused `.textbox`.
+    preedit: TextPreedit = .{},
     measure_text_fn: ?TextMeasureFn = null,
     measure_text_with_font_fn: ?TextMeasureFontFn = null,
     measure_text_ctx: ?*anyopaque = null,
@@ -528,6 +530,24 @@ pub const UiTree = struct {
     paint_hook: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, tree: *const UiTree, node_id: UiNodeId, rect: UiRect, out_cmds: *std.ArrayList(graphics.DrawCommand)) anyerror!bool = null,
     /// Optional destruction hook invoked for each node before `alive` becomes `false`.
     destroy_hook: ?*const fn (ctx: ?*anyopaque, node_id: UiNodeId) void = null,
+
+    /// Uncommitted IME preedit composition state painted inline for the focused `.textbox`.
+    /// Never modifies `UiNode.text`; cleared automatically on focus change, removal, commit, or `clear()`.
+    pub const TextPreedit = struct {
+        /// Bounded UTF-8 preedit buffer (matches `window.InputService.text_editing`).
+        buf: [64]u8 = @splat(0),
+        /// Active byte length inside `buf`.
+        len: usize = 0,
+        /// Platform-supplied code point start index inside `buf[0..len]`, or `-1` when unspecified.
+        selection_start: i32 = -1,
+        /// Platform-supplied code point selection length inside `buf[0..len]`, or `-1` when unspecified.
+        selection_len: i32 = -1,
+
+        /// Returns the active UTF-8 preedit slice.
+        pub fn slice(self: *const TextPreedit) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
 
     /// Optional backend text width callback (`content`, `font_scale`) -> logical width in pixels.
     pub const TextMeasureFn = *const fn (ctx: ?*anyopaque, content: []const u8, scale: f32) f32;
@@ -868,6 +888,7 @@ pub const UiTree = struct {
         self.modal_restore_focus = null;
         self.focus_visible = false;
         self.text_cursor = 0;
+        self.preedit = .{};
         self.markLayoutDirty();
     }
 
@@ -1047,7 +1068,10 @@ pub const UiTree = struct {
         if (self.nodes.items[idx].id.len > 0) {
             _ = self.id_index.remove(self.nodes.items[idx].id);
         }
-        if (self.focused_node == idx) self.focused_node = null;
+        if (self.focused_node == idx) {
+            self.focused_node = null;
+            self.preedit = .{};
+        }
         if (self.hovered_node == idx) self.hovered_node = null;
         if (self.pressed_node == idx) self.pressed_node = null;
         if (self.pointer_capture_node == idx) self.pointer_capture_node = null;
@@ -1833,6 +1857,7 @@ pub const UiTree = struct {
                 if (self.focused_node != idx) {
                     self.caret_phase = 0.0;
                     self.text_cursor = self.nodes.items[idx].text.len;
+                    self.clearPreedit();
                 }
                 self.focused_node = idx;
                 self.nodes.items[idx].focused = true;
@@ -1841,6 +1866,7 @@ pub const UiTree = struct {
             }
         }
         self.focused_node = null;
+        self.clearPreedit();
     }
 
     /// True when `idx` is alive and it and every ancestor is visible.
@@ -2032,6 +2058,7 @@ pub const UiTree = struct {
         node.text = next;
         self.text_cursor = pos + input_text.len;
         self.caret_phase = 0.0;
+        self.clearPreedit();
         return true;
     }
 
@@ -2049,6 +2076,7 @@ pub const UiTree = struct {
         node.text = next;
         self.text_cursor = start;
         self.caret_phase = 0.0;
+        self.clearPreedit();
         return true;
     }
 
@@ -2066,7 +2094,63 @@ pub const UiTree = struct {
         node.text = next;
         self.text_cursor = pos;
         self.caret_phase = 0.0;
+        self.clearPreedit();
         return true;
+    }
+
+    /// Sets the uncommitted inline IME preedit string and code point selection range for the
+    /// currently focused `.textbox` without modifying `UiNode.text`. Clears preedit if `text` is
+    /// empty, invalid UTF-8, or no alive, enabled `.textbox` is focused.
+    pub fn setPreedit(self: *UiTree, text: []const u8, selection_start: i32, selection_len: i32) void {
+        if (text.len == 0) {
+            self.clearPreedit();
+            return;
+        }
+        const idx = self.focused_node orelse {
+            self.clearPreedit();
+            return;
+        };
+        if (idx >= self.nodes.items.len) {
+            self.clearPreedit();
+            return;
+        }
+        const node = &self.nodes.items[idx];
+        if (!node.alive or node.disabled or node.kind != .textbox) {
+            self.clearPreedit();
+            return;
+        }
+        const bounded_len = utf8Floor(text, @min(text.len, self.preedit.buf.len));
+        const clipped = text[0..bounded_len];
+        if (clipped.len == 0 or !std.unicode.utf8ValidateSlice(clipped)) {
+            self.clearPreedit();
+            return;
+        }
+        if (self.preedit.len == clipped.len and
+            std.mem.eql(u8, self.preedit.buf[0..self.preedit.len], clipped) and
+            self.preedit.selection_start == selection_start and
+            self.preedit.selection_len == selection_len)
+        {
+            return;
+        }
+        @memcpy(self.preedit.buf[0..clipped.len], clipped);
+        self.preedit.len = clipped.len;
+        self.preedit.selection_start = selection_start;
+        self.preedit.selection_len = selection_len;
+        self.caret_phase = 0.0;
+        self.markPaintDirty();
+    }
+
+    /// Clears any active inline IME preedit without touching committed node text.
+    pub fn clearPreedit(self: *UiTree) void {
+        if (self.preedit.len == 0 and self.preedit.selection_start == -1 and self.preedit.selection_len == -1) return;
+        self.preedit = .{};
+        self.markPaintDirty();
+    }
+
+    /// Returns the active inline IME preedit slice for the focused `.textbox`, or `""` when none.
+    pub fn activePreedit(self: *const UiTree) []const u8 {
+        if (self.preedit.len == 0 or self.focusedCaretRect() == null) return "";
+        return self.preedit.slice();
     }
 
     /// Selects all text in the currently focused `.textbox` node.
@@ -2158,8 +2242,105 @@ pub const UiTree = struct {
         ctx: UiPaintContext,
     };
 
+    /// Maps a code point index (clamped to the code point count of `text`) to a UTF-8 byte offset.
+    fn utf8CodepointByteOffset(text: []const u8, cp_index: usize) usize {
+        var i: usize = 0;
+        var cp: usize = 0;
+        while (i < text.len and cp < cp_index) : (cp += 1) {
+            i = utf8Next(text, i);
+        }
+        return i;
+    }
+
+    /// Measures display width of `text`, substituting `mask_char` per code point without allocating.
+    fn measureDisplayWidth(self: *const UiTree, font_id: u64, text: []const u8, mask_char: ?u8, scale: f32) f32 {
+        if (text.len == 0) return 0.0;
+        if (mask_char) |ch| {
+            const count = std.unicode.utf8CountCodepoints(text) catch text.len;
+            if (count == 0) return 0.0;
+            return self.measureTextWidthForFont(font_id, &.{ch}, scale) * @as(f32, @floatFromInt(count));
+        }
+        return self.measureTextWidthForFont(font_id, text, scale);
+    }
+
+    /// Resolves code point selection bounds and caret position inside an active `preedit` string.
+    fn preeditSelectionCodepoints(preedit: []const u8, sel_start: i32, sel_len: i32) struct {
+        sel_start_cp: usize,
+        sel_end_cp: usize,
+        caret_cp: usize,
+    } {
+        const total_cp = std.unicode.utf8CountCodepoints(preedit) catch preedit.len;
+        if (sel_start < 0) {
+            return .{ .sel_start_cp = total_cp, .sel_end_cp = total_cp, .caret_cp = total_cp };
+        }
+        const start_cp = @min(@as(usize, @intCast(sel_start)), total_cp);
+        const len_cp: usize = if (sel_len > 0) @intCast(sel_len) else 0;
+        const end_cp = @min(start_cp + len_cp, total_cp);
+        return .{ .sel_start_cp = start_cp, .sel_end_cp = end_cp, .caret_cp = end_cp };
+    }
+
+    /// Emits per-line highlight or underline rectangles for byte range `[range_start, range_end)` in `raw_text`.
+    fn paintTextRangeRects(
+        self: *const UiTree,
+        allocator: std.mem.Allocator,
+        out_cmds: *std.ArrayList(graphics.DrawCommand),
+        raw_text: []const u8,
+        range_start: usize,
+        range_end: usize,
+        text_align: TextAlign,
+        origin_x: f32,
+        inner_w: f32,
+        base_y: f32,
+        line_step: f32,
+        y_offset: f32,
+        rect_h: f32,
+        font_id: u64,
+        scale: f32,
+        color: graphics.Color,
+    ) !void {
+        if (range_end <= range_start or range_start >= raw_text.len) return;
+        const clamped_end = @min(range_end, raw_text.len);
+        var line_start: usize = 0;
+        var line_idx: usize = 0;
+        while (line_start <= raw_text.len) : (line_idx += 1) {
+            const nl = std.mem.indexOfScalarPos(u8, raw_text, line_start, '\n');
+            const line_end = nl orelse raw_text.len;
+            if (clamped_end > line_start and range_start < line_end) {
+                const seg_start = @max(range_start, line_start);
+                const seg_end = @min(clamped_end, line_end);
+                if (seg_end > seg_start) {
+                    const line_w = self.measureTextWidthForFont(font_id, raw_text[line_start..line_end], scale);
+                    const line_x = switch (text_align) {
+                        .left => origin_x,
+                        .center => origin_x + @max(@as(f32, 0.0), (inner_w - line_w) * 0.5),
+                        .right => origin_x + @max(@as(f32, 0.0), inner_w - line_w),
+                    };
+                    const seg_x = line_x + self.measureTextWidthForFont(font_id, raw_text[line_start..seg_start], scale);
+                    const seg_w = self.measureTextWidthForFont(font_id, raw_text[seg_start..seg_end], scale);
+                    if (seg_w > 0.0) {
+                        try out_cmds.append(allocator, .{
+                            .rect = .{
+                                .x = seg_x,
+                                .y = base_y + @as(f32, @floatFromInt(line_idx)) * line_step + y_offset,
+                                .width = seg_w,
+                                .height = rect_h,
+                                .color = color,
+                            },
+                        });
+                    }
+                }
+            }
+            if (nl) |pos| {
+                line_start = pos + 1;
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Returns the focused textbox caret in window coordinates, independent of blink phase.
-    /// Uses the same codepoint text measurement and multiline scrolling as painting.
+    /// Accounts for active inline IME preedit composition, password masking, alignment,
+    /// multiline scrolling, and accumulated transforms.
     pub fn focusedCaretRect(self: *const UiTree) ?Rect {
         const idx = self.focused_node orelse return null;
         if (idx >= self.nodes.items.len) return null;
@@ -2176,27 +2357,48 @@ pub const UiTree = struct {
         const padding = node.style.resolvedPadding();
         const width = @max(0, (node.layout.width - padding.left - padding.right) * scale);
         const height = @max(0, (node.layout.height - padding.top - padding.bottom) * scale);
-        const cursor = @min(self.text_cursor, node.text.len);
+        const cursor = utf8Floor(node.text, self.text_cursor);
         const prefix = node.text[0..cursor];
-        const start = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |nl| nl + 1 else 0;
-        const end = std.mem.indexOfScalarPos(u8, node.text, cursor, '\n') orelse node.text.len;
-        const measure = struct {
-            fn widthOf(tree: *const UiTree, text: []const u8, mask: ?u8, font_id: u64, s: f32) f32 {
-                if (mask) |ch| {
-                    const count = std.unicode.utf8CountCodepoints(text) catch text.len;
-                    var result: f32 = 0;
-                    for (0..count) |_| result += tree.measureTextWidthForFont(font_id, &.{ch}, s);
-                    return result;
-                }
-                return tree.measureTextWidthForFont(font_id, text, s);
-            }
-        }.widthOf;
-        const tail_width = measure(self, prefix[start..], node.mask_char, font, font_scale);
-        const line_width = measure(self, node.text[start..end], node.mask_char, font, font_scale);
+        const preedit = self.preedit.slice();
+        const suffix = node.text[cursor..];
+        const preedit_caret_byte = if (preedit.len > 0) blk: {
+            const sel = preeditSelectionCodepoints(preedit, self.preedit.selection_start, self.preedit.selection_len);
+            break :blk utf8CodepointByteOffset(preedit, sel.caret_cp);
+        } else 0;
+        const preedit_before = preedit[0..preedit_caret_byte];
+        const preedit_after = preedit[preedit_caret_byte..];
+
+        var tail_width: f32 = 0.0;
+        var line_width: f32 = 0.0;
+        var lines: usize = 0;
+        var current_line: usize = 0;
+        if (node.mask_char != null) {
+            tail_width = self.measureDisplayWidth(font, prefix, node.mask_char, font_scale) +
+                self.measureDisplayWidth(font, preedit_before, node.mask_char, font_scale);
+            line_width = tail_width +
+                self.measureDisplayWidth(font, preedit_after, node.mask_char, font_scale) +
+                self.measureDisplayWidth(font, suffix, node.mask_char, font_scale);
+        } else {
+            lines = std.mem.count(u8, prefix, "\n") + std.mem.count(u8, preedit, "\n") + std.mem.count(u8, suffix, "\n");
+            current_line = std.mem.count(u8, prefix, "\n") + std.mem.count(u8, preedit_before, "\n");
+            tail_width = if (std.mem.lastIndexOfScalar(u8, preedit_before, '\n')) |nl|
+                self.measureTextWidthForFont(font, preedit_before[nl + 1 ..], font_scale)
+            else blk: {
+                const p_start = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |nl| nl + 1 else 0;
+                break :blk self.measureTextWidthForFont(font, prefix[p_start..], font_scale) +
+                    self.measureTextWidthForFont(font, preedit_before, font_scale);
+            };
+            const after_width: f32 = if (std.mem.indexOfScalar(u8, preedit_after, '\n')) |nl|
+                self.measureTextWidthForFont(font, preedit_after[0..nl], font_scale)
+            else blk: {
+                const s_end = std.mem.indexOfScalar(u8, suffix, '\n') orelse suffix.len;
+                break :blk self.measureTextWidthForFont(font, preedit_after, font_scale) +
+                    self.measureTextWidthForFont(font, suffix[0..s_end], font_scale);
+            };
+            line_width = tail_width + after_width;
+        }
         const line_height = 8 * font_scale;
         const step = line_height * 1.25;
-        const lines = std.mem.count(u8, node.text, "\n");
-        const current_line = std.mem.count(u8, prefix, "\n");
         const total_height = line_height + @as(f32, @floatFromInt(lines)) * step;
         const base_y = node.layout.y * scale + padding.top * scale + (if (lines > 0) -@max(0, total_height - height) else @max(0, (height - total_height) * 0.5));
         const caret_pad: f32 = if (tail_width <= 0.01) -scale else 0;
@@ -2561,8 +2763,11 @@ pub const UiTree = struct {
             }
 
             const effective_font_id: u64 = self.resolveFontId(node.style);
+            const has_preedit = node.kind == .textbox and self.focused_node == idx and node.focused and !node.disabled and self.preedit.len > 0 and !node.rich_text;
+            const preedit_slice = if (has_preedit) self.preedit.slice() else "";
+            const preedit_cur_pos = if (has_preedit) utf8Floor(node.text, self.text_cursor) else 0;
 
-            const clip_text = (node.kind == .textbox or node.scrollable) and (node.text.len > 0 or (node.kind == .textbox and node.focused));
+            const clip_text = (node.kind == .textbox or node.scrollable) and (node.text.len > 0 or has_preedit or (node.kind == .textbox and node.focused));
             if (clip_text) {
                 try out_cmds.append(allocator, .{
                     .clip_push = .{
@@ -2578,8 +2783,15 @@ pub const UiTree = struct {
             const line_h_txt = 8.0 * s_txt;
             const line_step_txt = line_h_txt * 1.25;
             var nl_count: usize = 0;
-            for (node.text) |ch| {
-                if (ch == '\n') nl_count += 1;
+            if (node.mask_char == null) {
+                for (node.text) |ch| {
+                    if (ch == '\n') nl_count += 1;
+                }
+                if (has_preedit) {
+                    for (preedit_slice) |ch| {
+                        if (ch == '\n') nl_count += 1;
+                    }
+                }
             }
             const total_txt_h = line_h_txt + @as(f32, @floatFromInt(nl_count)) * line_step_txt;
             const pad_txt = node.style.resolvedPadding();
@@ -2593,16 +2805,16 @@ pub const UiTree = struct {
             else
                 node.layout.y * ui_s + pad_txt_top + @max(@as(f32, 0.0), (inner_h_txt - total_txt_h) * 0.5);
 
-            if (node.kind == .textbox and node.selected and node.text.len > 0) {
+            if (node.kind == .textbox and node.selected and node.text.len > 0 and !has_preedit) {
                 var line_it = std.mem.splitScalar(u8, node.text, '\n');
                 var li: usize = 0;
                 while (line_it.next()) |line_str| : (li += 1) {
                     if (line_str.len == 0) continue;
-                    const lw = self.measureTextWidthForFont(effective_font_id, line_str, s_txt);
+                    const lw = self.measureDisplayWidth(effective_font_id, line_str, node.mask_char, s_txt);
                     const sel_x = switch (node.style.text_align) {
-                        .left => node.layout.x * ui_s + pad_txt_left,
-                        .center => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), (inner_w_txt - lw) * 0.5),
-                        .right => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), inner_w_txt - lw),
+                        .left => draw_rect.x + pad_txt_left,
+                        .center => draw_rect.x + pad_txt_left + @max(@as(f32, 0.0), (inner_w_txt - lw) * 0.5),
+                        .right => draw_rect.x + pad_txt_left + @max(@as(f32, 0.0), inner_w_txt - lw),
                     };
                     const ly = base_tx_y + @as(f32, @floatFromInt(li)) * line_step_txt;
                     try out_cmds.append(allocator, .{
@@ -2617,7 +2829,11 @@ pub const UiTree = struct {
                 }
             }
 
-            if (node.text.len > 0) {
+            var caret_scale = s_txt;
+            var composed_raw_text: ?[]const u8 = null;
+            var composed_caret_byte: usize = 0;
+
+            if (node.text.len > 0 or has_preedit) {
                 if (node.rich_text) {
                     var spans: std.ArrayList(rich_text.RichTextSpan) = .empty;
                     defer spans.deinit(allocator);
@@ -2669,15 +2885,26 @@ pub const UiTree = struct {
                         },
                     };
                 } else {
-                    const raw_text = if (node.mask_char) |mc| blk: {
-                        const cp_count = std.unicode.utf8CountCodepoints(node.text) catch node.text.len;
+                    const prefix = if (has_preedit) node.text[0..preedit_cur_pos] else node.text;
+                    const suffix = if (has_preedit) node.text[preedit_cur_pos..] else "";
+                    const raw_text: []const u8 = if (node.mask_char) |mc| blk: {
+                        const cp_count = if (has_preedit)
+                            (std.unicode.utf8CountCodepoints(prefix) catch prefix.len) +
+                                (std.unicode.utf8CountCodepoints(preedit_slice) catch preedit_slice.len) +
+                                (std.unicode.utf8CountCodepoints(suffix) catch suffix.len)
+                        else
+                            (std.unicode.utf8CountCodepoints(node.text) catch node.text.len);
                         const m_buf = try allocator.alloc(u8, cp_count);
                         @memset(m_buf, mc);
                         break :blk m_buf;
-                    } else node.text;
+                    } else if (has_preedit)
+                        try std.mem.concat(allocator, u8, &.{ prefix, preedit_slice, suffix })
+                    else
+                        node.text;
 
                     var eff_scale = s_txt;
                     var display_text = raw_text;
+                    var visible_raw_len = raw_text.len;
                     if (inner_w_txt > 8.0) {
                         const full_w = self.measureTextWidthForFont(effective_font_id, raw_text, eff_scale);
                         if (full_w > inner_w_txt) {
@@ -2691,10 +2918,60 @@ pub const UiTree = struct {
                                     while (cut > 0 and self.measureTextWidthForFont(effective_font_id, raw_text[0..cut], eff_scale) + ell_w > inner_w_txt) {
                                         cut = utf8Floor(raw_text, cut - 1);
                                     }
+                                    visible_raw_len = cut;
                                     display_text = try std.fmt.allocPrint(allocator, "{s}...", .{raw_text[0..cut]});
                                 },
                                 else => {},
                             }
+                        }
+                    }
+                    caret_scale = eff_scale;
+
+                    var preedit_start_byte: usize = 0;
+                    var preedit_end_byte: usize = 0;
+                    var sel_start_byte: usize = 0;
+                    var sel_end_byte: usize = 0;
+                    if (has_preedit) {
+                        const sel = preeditSelectionCodepoints(preedit_slice, self.preedit.selection_start, self.preedit.selection_len);
+                        if (node.mask_char != null) {
+                            const prefix_cp = std.unicode.utf8CountCodepoints(prefix) catch prefix.len;
+                            const preedit_cp = std.unicode.utf8CountCodepoints(preedit_slice) catch preedit_slice.len;
+                            preedit_start_byte = prefix_cp;
+                            preedit_end_byte = prefix_cp + preedit_cp;
+                            sel_start_byte = preedit_start_byte + sel.sel_start_cp;
+                            sel_end_byte = preedit_start_byte + sel.sel_end_cp;
+                            composed_caret_byte = preedit_start_byte + sel.caret_cp;
+                        } else {
+                            preedit_start_byte = prefix.len;
+                            preedit_end_byte = prefix.len + preedit_slice.len;
+                            sel_start_byte = preedit_start_byte + utf8CodepointByteOffset(preedit_slice, sel.sel_start_cp);
+                            sel_end_byte = preedit_start_byte + utf8CodepointByteOffset(preedit_slice, sel.sel_end_cp);
+                            composed_caret_byte = preedit_start_byte + utf8CodepointByteOffset(preedit_slice, sel.caret_cp);
+                        }
+                        composed_raw_text = raw_text;
+
+                        const eff_line_h = 8.0 * eff_scale;
+                        const eff_line_step = eff_line_h * 1.25;
+                        const vis_sel_start = @min(sel_start_byte, visible_raw_len);
+                        const vis_sel_end = @min(sel_end_byte, visible_raw_len);
+                        if (vis_sel_end > vis_sel_start) {
+                            try self.paintTextRangeRects(
+                                allocator,
+                                out_cmds,
+                                raw_text,
+                                vis_sel_start,
+                                vis_sel_end,
+                                node.style.text_align,
+                                draw_rect.x + pad_txt_left,
+                                inner_w_txt,
+                                base_tx_y,
+                                eff_line_step,
+                                0.0,
+                                eff_line_h,
+                                effective_font_id,
+                                eff_scale,
+                                withOpacity(.{ .r = 0.25, .g = 0.55, .b = 0.95, .a = 0.35 }, eff_opacity),
+                            );
                         }
                     }
 
@@ -2733,6 +3010,32 @@ pub const UiTree = struct {
                             .font_id = effective_font_id,
                         },
                     });
+
+                    if (has_preedit) {
+                        const eff_line_h = 8.0 * eff_scale;
+                        const eff_line_step = eff_line_h * 1.25;
+                        const vis_pre_start = @min(preedit_start_byte, visible_raw_len);
+                        const vis_pre_end = @min(preedit_end_byte, visible_raw_len);
+                        if (vis_pre_end > vis_pre_start) {
+                            try self.paintTextRangeRects(
+                                allocator,
+                                out_cmds,
+                                raw_text,
+                                vis_pre_start,
+                                vis_pre_end,
+                                node.style.text_align,
+                                draw_rect.x + pad_txt_left,
+                                inner_w_txt,
+                                base_tx_y,
+                                eff_line_step,
+                                eff_line_h,
+                                @max(@as(f32, 1.0), 1.0 * ui_s),
+                                effective_font_id,
+                                eff_scale,
+                                withOpacity(node.style.text_color, eff_opacity * 0.85),
+                            );
+                        }
+                    }
                 }
             } else if (node.kind == .textbox and node.placeholder.len > 0) {
                 try out_cmds.append(allocator, .{
@@ -2758,44 +3061,51 @@ pub const UiTree = struct {
                 });
             }
 
-            // Draw blinking text caret at `self.text_cursor` for focused `.textbox` nodes.
+            // Draw blinking text caret at the composed cursor for focused `.textbox` nodes.
             if (node.kind == .textbox and node.focused and !node.disabled and self.caret_phase < 0.55) {
-                const cur_pos = @min(self.text_cursor, node.text.len);
-                const prefix = node.text[0..cur_pos];
+                const eff_line_h = 8.0 * caret_scale;
+                const eff_line_step = eff_line_h * 1.25;
                 var cur_line: usize = 0;
-                for (prefix) |ch| {
-                    if (ch == '\n') cur_line += 1;
+                var full_line_w: f32 = 0.0;
+                var tail_w: f32 = 0.0;
+                if (composed_raw_text) |raw| {
+                    const cpos = @min(composed_caret_byte, raw.len);
+                    const cprefix = raw[0..cpos];
+                    for (cprefix) |ch| {
+                        if (ch == '\n') cur_line += 1;
+                    }
+                    const last_nl = std.mem.lastIndexOfScalar(u8, cprefix, '\n');
+                    const line_start = if (last_nl) |nl| nl + 1 else 0;
+                    const line_end = std.mem.indexOfScalarPos(u8, raw, cpos, '\n') orelse raw.len;
+                    full_line_w = self.measureTextWidthForFont(effective_font_id, raw[line_start..line_end], caret_scale);
+                    tail_w = self.measureTextWidthForFont(effective_font_id, cprefix[line_start..], caret_scale);
+                } else {
+                    const cur_pos = utf8Floor(node.text, self.text_cursor);
+                    const prefix = node.text[0..cur_pos];
+                    if (node.mask_char == null) {
+                        for (prefix) |ch| {
+                            if (ch == '\n') cur_line += 1;
+                        }
+                    }
+                    const last_nl = if (node.mask_char == null) std.mem.lastIndexOfScalar(u8, prefix, '\n') else null;
+                    const line_start = if (last_nl) |nl| nl + 1 else 0;
+                    const line_end = if (node.mask_char == null) (std.mem.indexOfScalarPos(u8, node.text, cur_pos, '\n') orelse node.text.len) else node.text.len;
+                    full_line_w = self.measureDisplayWidth(effective_font_id, node.text[line_start..line_end], node.mask_char, caret_scale);
+                    tail_w = self.measureDisplayWidth(effective_font_id, prefix[line_start..], node.mask_char, caret_scale);
                 }
-                const last_nl = std.mem.lastIndexOfScalar(u8, prefix, '\n');
-                const line_start = if (last_nl) |nl| nl + 1 else 0;
-                const line_end = std.mem.indexOfScalarPos(u8, node.text, cur_pos, '\n') orelse node.text.len;
-                const full_line = node.text[line_start..line_end];
-                const tail = prefix[line_start..];
-                const full_line_w: f32 = if (node.mask_char) |mc| blk: {
-                    const cp = std.unicode.utf8CountCodepoints(full_line) catch full_line.len;
-                    const mb = try allocator.alloc(u8, cp);
-                    @memset(mb, mc);
-                    break :blk self.measureTextWidthForFont(effective_font_id, mb, s_txt);
-                } else self.measureTextWidthForFont(effective_font_id, full_line, s_txt);
-                const tail_w: f32 = if (node.mask_char) |mc| blk: {
-                    const cp = std.unicode.utf8CountCodepoints(tail) catch tail.len;
-                    const mb = try allocator.alloc(u8, cp);
-                    @memset(mb, mc);
-                    break :blk self.measureTextWidthForFont(effective_font_id, mb, s_txt);
-                } else self.measureTextWidthForFont(effective_font_id, tail, s_txt);
                 const caret_pad: f32 = if (tail_w <= 0.01) -1.0 * ui_s else 0.0;
                 const caret_x = switch (node.style.text_align) {
-                    .left => node.layout.x * ui_s + pad_txt_left + @min(tail_w + caret_pad, inner_w_txt),
-                    .center => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), (inner_w_txt - full_line_w) * 0.5) + tail_w + caret_pad,
-                    .right => node.layout.x * ui_s + pad_txt_left + @max(@as(f32, 0.0), inner_w_txt - full_line_w) + tail_w + caret_pad,
+                    .left => draw_rect.x + pad_txt_left + @min(tail_w + caret_pad, inner_w_txt),
+                    .center => draw_rect.x + pad_txt_left + @max(@as(f32, 0.0), (inner_w_txt - full_line_w) * 0.5) + tail_w + caret_pad,
+                    .right => draw_rect.x + pad_txt_left + @max(@as(f32, 0.0), inner_w_txt - full_line_w) + tail_w + caret_pad,
                 };
-                const caret_y = base_tx_y + @as(f32, @floatFromInt(cur_line)) * line_step_txt;
+                const caret_y = base_tx_y + @as(f32, @floatFromInt(cur_line)) * eff_line_step;
                 try out_cmds.append(allocator, .{
                     .rect = .{
                         .x = caret_x,
                         .y = caret_y,
                         .width = 1.5 * ui_s,
-                        .height = line_h_txt,
+                        .height = eff_line_h,
                         .color = node.style.text_color,
                     },
                 });

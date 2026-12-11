@@ -58,7 +58,30 @@ invalid geometry is rejected before conversion to signed platform coordinates.
 
 Local UI coverage passed Debug and ReleaseSafe; the integrated Debug suite
 passed after integration. This validates geometry and focus behavior in tests,
-not the placement of native Windows/macOS/Linux IME candidate windows. Inline
-preedit rendering, shaping, bidi and grapheme editing remain unsupported. A
-safe preedit lifecycle must distinguish a missing per-frame editing event from
-an explicit composition cancellation before retaining text across frames.
+not the placement of native Windows/macOS/Linux IME candidate windows. Shaping,
+bidi and grapheme editing remain unsupported.
+
+## Inline preedit painting continuation
+
+`UiTree` now stores an uncommitted `TextPreedit` (`setPreedit`, `clearPreedit`,
+`activePreedit`) for the focused `.textbox`, synchronized from `WidgetManager`
+during both `processFrameWithRuntime` and `processFrameWithDt` before
+`syncTextInputArea` runs. Committed `UiNode.text` and `TextEditState` undo
+history remain untouched during composition; focus loss, node removal, commit,
+explicit cancel, or invalid UTF-8 clear the active preedit.
+
+During `UiTree.paint`, an active preedit is composed into a single display run
+(`committed prefix + preedit + committed suffix`) so the committed suffix is
+displaced rather than overwritten, and empty-box placeholders are suppressed.
+Password fields (`mask_char`) mask the composed prefix, preedit and suffix
+together per code point so plaintext preedit is never emitted in draw commands.
+Alignment (`.left`/`.center`/`.right`), multiline layout/auto-scrolling,
+`text_overflow` (`.clip`/`.shrink_to_fit`/`.ellipsis`), clipping, preedit
+selection highlight, preedit underline, painted caret position and
+`UiTree.focusedCaretRect()` all resolve against the composed display run.
+
+Out of scope / still unsupported:
+- Complex text shaping (ligatures, kerning, HarfBuzz/font fallback)
+- Unicode bidirectional (bidi) reordering
+- Unicode grapheme cluster segmentation (combining marks, ZWJ emoji)
+- Runtime verification of native Windows/macOS/Linux OS IME candidate window placement
