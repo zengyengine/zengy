@@ -4,6 +4,7 @@
 //! The registry copies every string and slice it keeps, so callers may pass temporary data.
 
 const std = @import("std");
+const engine = @import("engine");
 const graph = @import("graph.zig");
 const pose_mod = @import("../pose.zig");
 const player_mod = @import("../player.zig");
@@ -91,10 +92,12 @@ pub const NodeValidateFn = *const fn (params: []const graph.ParamValue) Validate
 
 /// Shared lifetime of callbacks belonging to one unloadable package. Create one token per
 /// loaded owner generation; descriptors and compiled plans retain it independently. Before
-/// unloading code, stop compilation/evaluation, join all in-flight calls, then call `revoke`.
+/// unloading code, stop compilation/evaluation, join all in-flight calls, then call `revoke`
+/// manually or bind automatic revocation to an `App` plugin owner via `bindToPlugin`,
+/// `createForPlugin`, or `AnimationService.registerPluginGraphNode`.
 /// Revocation is permanent and prevents future callbacks, including parameter validators.
 /// Reference management and revocation are owner-thread operations; they must not race with
-/// evaluation. This token does not quiesce tasks or hook itself into App/plugin unload.
+/// evaluation. This token does not quiesce background tasks.
 pub const NodeLifetime = struct {
     allocator: std.mem.Allocator,
     references: usize = 1,
@@ -105,6 +108,31 @@ pub const NodeLifetime = struct {
         const self = try allocator.create(NodeLifetime);
         self.* = .{ .allocator = allocator };
         return self;
+    }
+
+    /// Allocates a token and binds its automatic revocation to the plugin currently building or
+    /// starting in `app`. Returns one caller-owned reference; the plugin cleanup hook holds its
+    /// own independent reference until the plugin rolls back or stops. On bind failure the
+    /// allocated token is freed so nothing leaks.
+    pub fn createForPlugin(allocator: std.mem.Allocator, app: *engine.App) !*NodeLifetime {
+        const self = try create(allocator);
+        errdefer self.release();
+        try self.bindToPlugin(app);
+        return self;
+    }
+
+    /// Binds automatic revocation of this generation to the plugin currently building or starting
+    /// in `app`. When that plugin rolls back or stops, `app` permanently revokes this token and
+    /// releases the hook's retained reference without invoking any provider callbacks.
+    /// Manual `revoke()` calls remain supported and idempotent.
+    ///
+    /// Errors: `NodeOwnerRevoked` when already revoked, `NotBuildingPlugin` or
+    /// `PluginRegistrationClosed` outside plugin `build`/`start` hooks, or `OutOfMemory`.
+    /// On error this token's reference count is unchanged.
+    pub fn bindToPlugin(self: *NodeLifetime, app: *engine.App) !void {
+        if (!self.isActive()) return error.NodeOwnerRevoked;
+        try app.registerPluginCleanup(self, revokePluginLifetime);
+        self.retain();
     }
 
     /// Adds one reference. Must be paired with `release` on the owner thread.
@@ -127,6 +155,12 @@ pub const NodeLifetime = struct {
     /// Whether this generation can still be compiled or evaluated.
     pub fn isActive(self: *const NodeLifetime) bool {
         return !self.revoked;
+    }
+
+    fn revokePluginLifetime(raw_lifetime: *anyopaque, _: u64) void {
+        const self: *NodeLifetime = @ptrCast(@alignCast(raw_lifetime));
+        self.revoke();
+        self.release();
     }
 };
 
@@ -236,9 +270,9 @@ pub const NodeRegistry = struct {
         self.* = undefined;
     }
 
-    /// Validates `desc` and stores a copy. Returns its stable index.
-    /// Errors: every `RegisterError`. On error nothing is stored.
-    pub fn register(self: *NodeRegistry, desc: NodeDescriptor) RegisterError!u32 {
+    /// Validates `desc` against this registry without mutating or allocating.
+    /// Errors: every non-allocation `RegisterError`.
+    pub fn validateDescriptor(self: *const NodeRegistry, desc: NodeDescriptor) RegisterError!void {
         if (desc.lifetime) |lifetime| {
             if (!lifetime.isActive()) return error.NodeOwnerRevoked;
         }
@@ -271,6 +305,12 @@ pub const NodeRegistry = struct {
             if (param.kind == .clip) clip_params += 1;
         }
         if (clip_params > 1) return error.TooManyClipParams;
+    }
+
+    /// Validates `desc` and stores a copy. Returns its stable index.
+    /// Errors: every `RegisterError`. On error nothing is stored.
+    pub fn register(self: *NodeRegistry, desc: NodeDescriptor) RegisterError!u32 {
+        try self.validateDescriptor(desc);
 
         // Reserve every container slot before the first append, so failure cannot leave the
         // entry list and the id index out of step.

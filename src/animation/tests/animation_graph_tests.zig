@@ -6,6 +6,7 @@
 //! compile-time parameter validation, and the custom-node validator hook.
 
 const std = @import("std");
+const engine = @import("engine");
 const animation = @import("animation");
 const assets = @import("assets");
 
@@ -114,6 +115,442 @@ fn ownerAllocationFailure(allocator: std.mem.Allocator) !void {
 
 test "callback lifetime references roll back under registration and compilation OOM" {
     try testing.checkAllAllocationFailures(testing.allocator, ownerAllocationFailure, .{});
+}
+
+fn buildCustomPoseGraph(allocator: std.mem.Allocator, node_type: []const u8) !animation.AnimationGraphAsset {
+    var builder = animation.GraphBuilder.init(allocator);
+    defer builder.deinit();
+    try builder.addNode("custom", node_type, &.{});
+    try builder.addNode("result", builtins.OUTPUT_ID, &.{});
+    try builder.connect("custom", "out", "result", "in");
+    try builder.setOutput("result");
+    return builder.finish();
+}
+
+test "plugin unload automatically revokes NodeLifetime and rejects late registration, compilation, and evaluation" {
+    const State = struct {
+        var evaluations: usize = 0;
+        var validations: usize = 0;
+        var captured_lifetime: ?*animation.NodeLifetime = null;
+
+        fn evaluate(_: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+            evaluations += 1;
+            return .{ .pose = poseAt(7) };
+        }
+
+        fn validate(_: []const animation.graph.ParamValue) animation.node_registry.ValidateError!void {
+            validations += 1;
+        }
+    };
+    const CustomNodePlugin = struct {
+        pub const id = "test.a08.auto_revoke_plugin";
+        pub const required_capabilities = &.{"engine.animation/1"};
+
+        pub fn build(app: *engine.App) !void {
+            const idx = try animation.registerPluginGraphNode(app, .{
+                .id = "plugin.auto_pose",
+                .output = .{ .name = "out", .pin_type = .pose },
+                .evaluate = State.evaluate,
+                .validate = State.validate,
+            });
+            const svc = app.resources.get(animation.AnimationService).?;
+            const lifetime = svc.graph_nodes.get(idx).lifetime.?;
+            lifetime.retain();
+            State.captured_lifetime = lifetime;
+        }
+    };
+
+    State.evaluations = 0;
+    State.validations = 0;
+    State.captured_lifetime = null;
+    defer if (State.captured_lifetime) |lt| lt.release();
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(animation.module());
+    try app.addPlugin(CustomNodePlugin);
+    try app.initialize();
+
+    const lifetime = State.captured_lifetime.?;
+    try testing.expect(lifetime.isActive());
+
+    var asset = try buildCustomPoseGraph(testing.allocator, "plugin.auto_pose");
+    defer asset.deinit();
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+
+    // Keep an independent registry holding the same descriptor/lifetime to test post-unload compilation and registration.
+    var standalone_registry = try builtinRegistry();
+    defer standalone_registry.deinit();
+    _ = try standalone_registry.register(.{
+        .id = "plugin.auto_pose",
+        .lifetime = lifetime,
+        .output = .{ .name = "out", .pin_type = .pose },
+        .evaluate = State.evaluate,
+        .validate = State.validate,
+    });
+
+    const anim_svc = app.resources.get(animation.AnimationService).?;
+    var instance = try animation.GraphInstance.init(
+        testing.allocator,
+        &service,
+        owner,
+        try animation.compileGraph(testing.allocator, &anim_svc.graph_nodes, &asset, null),
+    );
+    defer _ = instance.deinit();
+
+    _ = try instance.evaluate(0.25);
+    try testing.expectEqual(@as(usize, 1), State.evaluations);
+    try testing.expectEqual(@as(usize, 1), State.validations);
+
+    // Unloading the plugin via App.shutdown automatically revokes its NodeLifetime without invoking provider callbacks.
+    app.shutdown();
+    try testing.expect(!lifetime.isActive());
+
+    try testing.expectError(
+        error.NodeOwnerRevoked,
+        standalone_registry.register(.{
+            .id = "plugin.late_node",
+            .lifetime = lifetime,
+            .evaluate = State.evaluate,
+        }),
+    );
+    try testing.expectError(
+        error.NodeOwnerRevoked,
+        animation.compileGraph(testing.allocator, &standalone_registry, &asset, null),
+    );
+    try testing.expectError(error.NodeOwnerRevoked, instance.evaluate(0.25));
+    try testing.expectEqual(@as(f64, 0.25), instance.time_s);
+    try testing.expectEqual(@as(usize, 1), State.evaluations);
+    try testing.expectEqual(@as(usize, 1), State.validations);
+}
+
+test "unloading one plugin revokes only its NodeLifetime while non-unloaded plugins remain active" {
+    const BaseCallbacks = struct {
+        var evaluations: usize = 0;
+        var validations: usize = 0;
+
+        fn evaluate(_: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+            evaluations += 1;
+            return .{ .pose = poseAt(1) };
+        }
+
+        fn validate(_: []const animation.graph.ParamValue) animation.node_registry.ValidateError!void {
+            validations += 1;
+        }
+    };
+    const DepCallbacks = struct {
+        var evaluations: usize = 0;
+        var validations: usize = 0;
+
+        fn evaluate(_: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+            evaluations += 1;
+            return .{ .pose = poseAt(2) };
+        }
+
+        fn validate(_: []const animation.graph.ParamValue) animation.node_registry.ValidateError!void {
+            validations += 1;
+        }
+    };
+
+    const Shared = struct {
+        var base_lifetime: ?*animation.NodeLifetime = null;
+        var dep_lifetime: ?*animation.NodeLifetime = null;
+        var base_instance: ?*animation.GraphInstance = null;
+        var dep_instance: ?*animation.GraphInstance = null;
+        var base_asset: ?*animation.AnimationGraphAsset = null;
+        var dep_asset: ?*animation.AnimationGraphAsset = null;
+        var checked_during_base_stop: bool = false;
+        var base_stop_failed: bool = false;
+    };
+
+    const BasePlugin = struct {
+        pub const id = "test.a08.base_plugin";
+        pub const required_capabilities = &.{"engine.animation/1"};
+
+        pub fn build(app: *engine.App) !void {
+            const idx = try animation.registerPluginGraphNode(app, .{
+                .id = "plugin.base_pose",
+                .output = .{ .name = "out", .pin_type = .pose },
+                .evaluate = BaseCallbacks.evaluate,
+                .validate = BaseCallbacks.validate,
+            });
+            const svc = app.resources.get(animation.AnimationService).?;
+            const lt = svc.graph_nodes.get(idx).lifetime.?;
+            lt.retain();
+            Shared.base_lifetime = lt;
+        }
+
+        pub fn stop(app: *engine.App) void {
+            // DependentPlugin depends on BasePlugin, so DependentPlugin has already unloaded
+            // while BasePlugin and AnimationService are still active.
+            const svc = app.resources.get(animation.AnimationService) orelse {
+                Shared.base_stop_failed = true;
+                return;
+            };
+            const base_lt = Shared.base_lifetime orelse {
+                Shared.base_stop_failed = true;
+                return;
+            };
+            const dep_lt = Shared.dep_lifetime orelse {
+                Shared.base_stop_failed = true;
+                return;
+            };
+            if (!base_lt.isActive() or dep_lt.isActive()) {
+                Shared.base_stop_failed = true;
+                return;
+            }
+
+            // DependentPlugin's callbacks must already be blocked for both compile and evaluate.
+            if (animation.compileGraph(testing.allocator, &svc.graph_nodes, Shared.dep_asset.?, null)) |plan_val| {
+                var plan = plan_val;
+                plan.deinit();
+                Shared.base_stop_failed = true;
+                return;
+            } else |err| {
+                if (err != error.NodeOwnerRevoked) {
+                    Shared.base_stop_failed = true;
+                    return;
+                }
+            }
+            if (Shared.dep_instance.?.evaluate(0.25)) |_| {
+                Shared.base_stop_failed = true;
+                return;
+            } else |err| {
+                if (err != error.NodeOwnerRevoked) {
+                    Shared.base_stop_failed = true;
+                    return;
+                }
+            }
+
+            // BasePlugin is still loaded, so compiling and evaluating its node continues to work.
+            var base_plan = animation.compileGraph(testing.allocator, &svc.graph_nodes, Shared.base_asset.?, null) catch {
+                Shared.base_stop_failed = true;
+                return;
+            };
+            base_plan.deinit();
+            _ = Shared.base_instance.?.evaluate(0.25) catch {
+                Shared.base_stop_failed = true;
+                return;
+            };
+            Shared.checked_during_base_stop = true;
+        }
+    };
+
+    const DependentPlugin = struct {
+        pub const id = "test.a08.dependent_plugin";
+        pub const dependencies = &.{BasePlugin};
+        pub const required_capabilities = &.{"engine.animation/1"};
+
+        pub fn build(app: *engine.App) !void {
+            const idx = try animation.registerPluginGraphNode(app, .{
+                .id = "plugin.dep_pose",
+                .output = .{ .name = "out", .pin_type = .pose },
+                .evaluate = DepCallbacks.evaluate,
+                .validate = DepCallbacks.validate,
+            });
+            const svc = app.resources.get(animation.AnimationService).?;
+            const lt = svc.graph_nodes.get(idx).lifetime.?;
+            lt.retain();
+            Shared.dep_lifetime = lt;
+        }
+    };
+
+    BaseCallbacks.evaluations = 0;
+    BaseCallbacks.validations = 0;
+    DepCallbacks.evaluations = 0;
+    DepCallbacks.validations = 0;
+    Shared.base_lifetime = null;
+    Shared.dep_lifetime = null;
+    Shared.base_instance = null;
+    Shared.dep_instance = null;
+    Shared.base_asset = null;
+    Shared.dep_asset = null;
+    Shared.checked_during_base_stop = false;
+    Shared.base_stop_failed = false;
+    defer if (Shared.base_lifetime) |lt| lt.release();
+    defer if (Shared.dep_lifetime) |lt| lt.release();
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(animation.module());
+    try app.addPlugin(BasePlugin);
+    try app.addPlugin(DependentPlugin);
+    try app.initialize();
+
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    var base_asset = try buildCustomPoseGraph(testing.allocator, "plugin.base_pose");
+    defer base_asset.deinit();
+    var dep_asset = try buildCustomPoseGraph(testing.allocator, "plugin.dep_pose");
+    defer dep_asset.deinit();
+    Shared.base_asset = &base_asset;
+    Shared.dep_asset = &dep_asset;
+
+    const anim_svc = app.resources.get(animation.AnimationService).?;
+    var base_inst = try animation.GraphInstance.init(
+        testing.allocator,
+        &service,
+        owner,
+        try animation.compileGraph(testing.allocator, &anim_svc.graph_nodes, &base_asset, null),
+    );
+    defer _ = base_inst.deinit();
+    var dep_inst = try animation.GraphInstance.init(
+        testing.allocator,
+        &service,
+        owner,
+        try animation.compileGraph(testing.allocator, &anim_svc.graph_nodes, &dep_asset, null),
+    );
+    defer _ = dep_inst.deinit();
+    Shared.base_instance = &base_inst;
+    Shared.dep_instance = &dep_inst;
+
+    _ = try base_inst.evaluate(0.25);
+    _ = try dep_inst.evaluate(0.25);
+    try testing.expectEqual(@as(usize, 1), BaseCallbacks.evaluations);
+    try testing.expectEqual(@as(usize, 1), BaseCallbacks.validations);
+    try testing.expectEqual(@as(usize, 1), DepCallbacks.evaluations);
+    try testing.expectEqual(@as(usize, 1), DepCallbacks.validations);
+
+    app.shutdown();
+    try testing.expect(Shared.checked_during_base_stop);
+    try testing.expect(!Shared.base_stop_failed);
+    // During BasePlugin.stop, BasePlugin compiled + evaluated once more while DependentPlugin did not.
+    try testing.expectEqual(@as(usize, 2), BaseCallbacks.evaluations);
+    try testing.expectEqual(@as(usize, 2), BaseCallbacks.validations);
+    try testing.expectEqual(@as(usize, 1), DepCallbacks.evaluations);
+    try testing.expectEqual(@as(usize, 1), DepCallbacks.validations);
+
+    // After full shutdown, BasePlugin is also revoked.
+    try testing.expect(!Shared.base_lifetime.?.isActive());
+    try testing.expect(!Shared.dep_lifetime.?.isActive());
+    try testing.expectError(error.NodeOwnerRevoked, base_inst.evaluate(0.25));
+    try testing.expectError(error.NodeOwnerRevoked, dep_inst.evaluate(0.25));
+    try testing.expectEqual(@as(usize, 2), BaseCallbacks.evaluations);
+    try testing.expectEqual(@as(usize, 1), DepCallbacks.evaluations);
+}
+
+test "plugin build rollback revokes bound NodeLifetime and manual revoke stays compatible" {
+    const State = struct {
+        var rollback_lt: ?*animation.NodeLifetime = null;
+        var manual_lt: ?*animation.NodeLifetime = null;
+        var revoked_bind_err: ?anyerror = null;
+    };
+
+    const FailingBuildPlugin = struct {
+        pub const id = "test.a08.failing_build_plugin";
+        pub const required_capabilities = &.{"engine.animation/1"};
+
+        pub fn build(app: *engine.App) !void {
+            State.rollback_lt = try animation.NodeLifetime.createForPlugin(testing.allocator, app);
+            _ = try animation.registerPluginGraphNode(app, .{
+                .id = "plugin.rollback_node",
+                .output = .{ .name = "out", .pin_type = .pose },
+                .evaluate = OwnerCallbacks.evaluate,
+            });
+            return error.SimulatedBuildFailure;
+        }
+    };
+
+    State.rollback_lt = null;
+    defer if (State.rollback_lt) |lt| lt.release();
+    {
+        var app = engine.App.init(testing.allocator, .{});
+        defer app.deinit();
+        try app.registerModule(animation.module());
+        try app.addPlugin(FailingBuildPlugin);
+        try testing.expectError(error.SimulatedBuildFailure, app.initialize());
+    }
+    try testing.expect(State.rollback_lt != null);
+    try testing.expect(!State.rollback_lt.?.isActive());
+    try testing.expectEqual(@as(usize, 1), State.rollback_lt.?.references);
+
+    // Manual revoke before unload + rejecting already-revoked tokens on bindToPlugin.
+    const ManualRevokePlugin = struct {
+        pub const id = "test.a08.manual_revoke_plugin";
+
+        pub fn build(app: *engine.App) !void {
+            const lt = try animation.NodeLifetime.create(testing.allocator);
+            errdefer lt.release();
+            try lt.bindToPlugin(app);
+            State.manual_lt = lt;
+
+            const already_revoked = try animation.NodeLifetime.create(testing.allocator);
+            defer already_revoked.release();
+            already_revoked.revoke();
+            State.revoked_bind_err = if (already_revoked.bindToPlugin(app)) |_| null else |err| err;
+            try testing.expectEqual(@as(usize, 1), already_revoked.references);
+        }
+    };
+
+    State.manual_lt = null;
+    State.revoked_bind_err = null;
+    defer if (State.manual_lt) |lt| lt.release();
+    {
+        var app = engine.App.init(testing.allocator, .{});
+        defer app.deinit();
+
+        // Calling bindToPlugin or registerPluginGraphNode outside a plugin hook fails cleanly.
+        const outside_lt = try animation.NodeLifetime.create(testing.allocator);
+        defer outside_lt.release();
+        try testing.expectError(error.NotBuildingPlugin, outside_lt.bindToPlugin(&app));
+        try testing.expectEqual(@as(usize, 1), outside_lt.references);
+        try testing.expectError(
+            error.AnimationServiceUnavailable,
+            animation.registerPluginGraphNode(&app, .{ .id = "plugin.outside", .evaluate = dummyEvaluate }),
+        );
+
+        try app.addPlugin(ManualRevokePlugin);
+        try app.initialize();
+        try testing.expectEqual(@as(?anyerror, error.NodeOwnerRevoked), State.revoked_bind_err);
+
+        // Manual revoke before shutdown remains idempotent and leak-free.
+        State.manual_lt.?.revoke();
+        try testing.expect(!State.manual_lt.?.isActive());
+        app.shutdown();
+    }
+    try testing.expectEqual(@as(usize, 1), State.manual_lt.?.references);
+}
+
+fn pluginUnloadAllocationFailure(allocator: std.mem.Allocator) !void {
+    const OomPlugin = struct {
+        pub const id = "test.a08.oom_plugin";
+        pub const required_capabilities = &.{"engine.animation/1"};
+
+        pub fn build(app: *engine.App) !void {
+            const lt = try animation.NodeLifetime.createForPlugin(app.allocator, app);
+            defer lt.release();
+            _ = try animation.registerPluginGraphNode(app, .{
+                .id = "plugin.oom_pose",
+                .output = .{ .name = "out", .pin_type = .pose },
+                .evaluate = OwnerCallbacks.evaluate,
+            });
+            _ = try animation.registerPluginGraphNode(app, .{
+                .id = "plugin.oom_pose_2",
+                .lifetime = lt,
+                .output = .{ .name = "out", .pin_type = .pose },
+                .evaluate = OwnerCallbacks.evaluate,
+            });
+        }
+    };
+
+    var app = engine.App.init(allocator, .{});
+    defer app.deinit();
+    try app.registerModule(animation.module());
+    try app.addPlugin(OomPlugin);
+    try app.initialize();
+
+    const svc = app.resources.get(animation.AnimationService).?;
+    var asset = try buildCustomPoseGraph(allocator, "plugin.oom_pose");
+    defer asset.deinit();
+    var plan = try animation.compileGraph(allocator, &svc.graph_nodes, &asset, null);
+    defer plan.deinit();
+
+    app.shutdown();
+}
+
+test "plugin-bound NodeLifetime rolls back cleanly under all allocation failures" {
+    try testing.checkAllAllocationFailures(testing.allocator, pluginUnloadAllocationFailure, .{});
 }
 
 fn builtinRegistry() !animation.NodeRegistry {

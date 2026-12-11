@@ -52,6 +52,8 @@ pub const evaluateGraphNode = systems.evaluateGraphNode;
 pub const registerWithAssetService = systems.registerWithAssetService;
 /// Registers the graph node implementations used by the built-in animation module.
 pub const registerBuiltinGraphNodes = systems.registerBuiltinGraphNodes;
+/// Registers a custom graph node owned by the active plugin in `app` with automatic unload revocation.
+pub const registerPluginGraphNode = systems.registerPluginGraphNode;
 pub const animatorAdvanceSystem = systems.animatorAdvanceSystem;
 pub const animatorApplySystem = systems.animatorApplySystem;
 pub const SetAdvance = systems.SetAdvance;

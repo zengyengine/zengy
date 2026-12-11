@@ -204,6 +204,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "animation", .mod = animation_mod },
     }, null);
     addModuleTest(b, animation_tests_step, "src/animation/tests/animation_graph_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
         .{ .name = "animation", .mod = animation_mod },
         .{ .name = "assets", .mod = assets_mod },
     }, null);

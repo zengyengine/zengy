@@ -208,6 +208,7 @@ pub const AnimationService = struct {
     next_graph_handle: GraphHandle = 1,
     /// Extensible node descriptors used to validate and compile loaded graph assets.
     graph_nodes: graph_node_registry.NodeRegistry,
+    plugin_node_lifetimes: std.AutoHashMapUnmanaged(u64, *graph_node_registry.NodeLifetime) = .empty,
 
     /// Initializes an empty `AnimationService` backed by `allocator`.
     pub fn init(allocator: std.mem.Allocator) AnimationService {
@@ -218,6 +219,49 @@ pub const AnimationService = struct {
     /// Register nodes before loading graph assets. Errors: `graph_node_registry.RegisterError`.
     pub fn registerGraphNode(self: *AnimationService, descriptor: graph_node_registry.NodeDescriptor) graph_node_registry.RegisterError!u32 {
         return self.graph_nodes.register(descriptor);
+    }
+
+    /// Registers one immutable graph node descriptor owned by the plugin currently building or
+    /// starting in `app`, binding automatic `NodeLifetime` revocation to that plugin's unload.
+    ///
+    /// When `descriptor.lifetime` is `null`, this service creates or reuses a per-owner
+    /// `NodeLifetime` bound to `app`'s plugin cleanup hook so every node registered by that plugin
+    /// is revoked automatically on plugin rollback or stop without invoking provider code.
+    /// When `descriptor.lifetime` is non-null, that token is validated as active and bound to `app`.
+    ///
+    /// Errors: `NotBuildingPlugin`, `PluginRegistrationClosed`, and every `graph_node_registry.RegisterError`.
+    /// On validation or registration failure no node is stored.
+    pub fn registerPluginGraphNode(
+        self: *AnimationService,
+        app: *engine.App,
+        descriptor: graph_node_registry.NodeDescriptor,
+    ) !u32 {
+        const owner_id = try app.requirePluginRegistrationOwner();
+        try self.graph_nodes.validateDescriptor(descriptor);
+
+        var owned = descriptor;
+        if (owned.lifetime) |lifetime| {
+            try lifetime.bindToPlugin(app);
+        } else {
+            owned.lifetime = try self.ensurePluginNodeLifetime(app, owner_id);
+        }
+        return self.graph_nodes.register(owned);
+    }
+
+    fn ensurePluginNodeLifetime(
+        self: *AnimationService,
+        app: *engine.App,
+        owner_id: u64,
+    ) !*graph_node_registry.NodeLifetime {
+        if (self.plugin_node_lifetimes.get(owner_id)) |existing| {
+            if (existing.isActive()) return existing;
+        }
+        try self.plugin_node_lifetimes.ensureUnusedCapacity(self.allocator, 1);
+        const lifetime = try graph_node_registry.NodeLifetime.createForPlugin(self.allocator, app);
+        if (self.plugin_node_lifetimes.fetchPutAssumeCapacity(owner_id, lifetime)) |old| {
+            old.value.release();
+        }
+        return lifetime;
     }
 
     /// Loads a `.zanim` graph asset, compiles it, and returns a caller-owned graph instance.
@@ -287,6 +331,9 @@ pub const AnimationService = struct {
         var sit = self.scratch_gather.valueIterator();
         while (sit.next()) |list| list.deinit(self.allocator);
         self.scratch_gather.deinit(self.allocator);
+        var lit = self.plugin_node_lifetimes.valueIterator();
+        while (lit.next()) |lifetime| lifetime.*.release();
+        self.plugin_node_lifetimes.deinit(self.allocator);
         self.graph_nodes.deinit();
     }
 
@@ -1098,6 +1145,18 @@ pub fn registerWithAssetService(
 /// before loading graph assets or registering external node types.
 pub fn registerBuiltinGraphNodes(anim_svc: *AnimationService) graph_node_registry.RegisterError!void {
     try graph_builtins.registerBuiltins(&anim_svc.graph_nodes);
+}
+
+/// Registers a custom animation graph node owned by the plugin currently building or starting
+/// in `app`, looking up `AnimationService` from `app.resources`.
+///
+/// The node's `NodeLifetime` is automatically revoked when that plugin rolls back or stops,
+/// without invoking provider callbacks.
+/// Errors: `AnimationServiceUnavailable`, `NotBuildingPlugin`, `PluginRegistrationClosed`,
+/// and every `graph_node_registry.RegisterError`.
+pub fn registerPluginGraphNode(app: *engine.App, descriptor: graph_node_registry.NodeDescriptor) !u32 {
+    const service = app.resources.get(AnimationService) orelse return error.AnimationServiceUnavailable;
+    return service.registerPluginGraphNode(app, descriptor);
 }
 
 fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt: f32) !void {
