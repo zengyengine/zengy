@@ -21,3 +21,9 @@ SDK base `5e0bb73` stopped before compilation because the transitive Jolt
 [provider audit](../../../architecture/a05-provider-matrix-audit.md) for the
 exact hashes. Preserve the pinned archives while investigating; a local
 cache workaround does not establish a clean installation result.
+
+The manual/reusable `Native provider consumer validation` workflow attempts
+this fixture on Ubuntu 24.04, macOS 15 and Windows 2025 in Debug and
+ReleaseSafe, retaining logs and exit codes as artifacts. These targets remain
+unverified until hosted runs pass. A hash failure is reported directly and
+stops that platform's validation without rewriting pins or retrying.

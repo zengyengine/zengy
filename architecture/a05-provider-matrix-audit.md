@@ -24,6 +24,10 @@ On 2026-12-10, Zig 0.17.1 on Windows attempted `zig build test -j4 --summary all
 
 ## Safe follow-up
 
-Investigate the differing archive hash results and validate the unchanged immutable pins on a clean supported host. Then add the fixture to a separate native-provider workflow with explicit Ubuntu/macOS/Windows support or documented platform exclusions. Keep this distinct from the source-only official package suite until the native toolchain and archive pins pass on each advertised host.
+The separate `native-providers.yml` workflow is manual and reusable. Its Ubuntu 24.04, macOS 15 and Windows 2025 jobs attempt Debug then ReleaseSafe against the unchanged fixture pins, retain the exact SDK SHA and exit code with logs, and fail immediately on a dependency or test error. The platform matrix is a validation target, not established platform support; all three hosted native results remain unverified until that workflow has run successfully.
+
+The fixture imports physics-jolt's pinned `createBackend` build helper, which compiles the Jolt C++ sources with Zig (`addCSourceFile`/`addCSourceFiles`, C++17, libc and libc++). Navigation's selected zrecast dependency likewise joins the Zig module graph. This fixture does not invoke a separate CMake/Ninja project or require SDL/wgpu provisioning. Hosted native toolchain behavior still needs execution evidence.
+
+Investigate the differing archive hash results and validate the unchanged immutable pins on a clean supported host. Keep this distinct from the source-only official package suite until the native toolchain and archive pins pass on each advertised host. The workflow performs no pin rewrites, cache seeding or automatic retries.
 
 No package pins or external repositories were changed in this audit.

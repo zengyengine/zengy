@@ -1,0 +1,61 @@
+name: Native provider consumer validation
+on:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: native-providers-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  navigation-jolt:
+    name: Navigation + Character + Jolt (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Validate unchanged native consumer pins
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          fixture = Path('tests/projects/navigation-jolt')
+          report = Path('artifacts/native-providers')
+          report.mkdir(parents=True, exist_ok=True)
+          # No shell pipeline or retry: preserve the exact failing exit code,
+          # including dependency hash errors before native compilation starts.
+          for optimize in ('Debug', 'ReleaseSafe'):
+              command = ['zig', 'build', 'test', '-j4',
+                         f'-Doptimize={optimize}', '--summary', 'all']
+              with (report / f'navigation-jolt-{optimize}.log').open('wb') as output:
+                  result = subprocess.run(command, cwd=fixture,
+                                          stdout=output, stderr=subprocess.STDOUT)
+              print((report / f'navigation-jolt-{optimize}.log').read_text(
+                  encoding='utf-8', errors='replace'), flush=True)
+              with (report / 'results.txt').open('a', encoding='utf-8') as output:
+                  output.write(f'{os.environ["GITHUB_SHA"]} {optimize} exit={result.returncode}\n')
+              if result.returncode:
+                  sys.exit(result.returncode)
+      - name: Retain native provider logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-providers-${{ matrix.os }}
+          path: artifacts/native-providers/
+          if-no-files-found: warn
+          retention-days: 14
