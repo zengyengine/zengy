@@ -14,5 +14,7 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: '0.17.1'
+          # A restored cache served a character package that no longer matches its pinned hash.
+          use-cache: false
       - run: zig build cli -Doptimize=ReleaseSafe --summary all
       - run: python3 tools/ci/candidate_package_smoke.py "$GITHUB_WORKSPACE"
