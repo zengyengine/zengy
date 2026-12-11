@@ -15,6 +15,7 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 - [`src/renderer/camera/camera.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/camera/camera.zig)
 - [`src/renderer/render_2d/render_2d.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_2d/render_2d.zig)
 - [`src/renderer/render_3d/render_3d.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/render_3d.zig)
+- [`src/renderer/render_3d/culling_contracts.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/culling_contracts.zig)
 - [`src/renderer/render_3d/gpu_culling.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/gpu_culling.zig)
 - [`src/renderer/render_3d/materials.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/materials.zig)
 - [`src/renderer/render_3d/gpu/pbr/renderer.zig`](https://github.com/zengyengine/zengy/blob/main/src/renderer/render_3d/gpu/pbr/renderer.zig)
@@ -26,4 +27,4 @@ Resolve the actual SDK from build.zig.zon, the lockfile or the local checkout. L
 
 ## Working procedure and verification
 
-Trace extraction, passes, resource allocation and submission. The bounded GPU-driven sphere-culling workload is an opt-in reference path, not production `Render3DService` integration; do not claim a renderer fallback, arbitrary workload scaling or cross-adapter performance from it. Check formats, color spaces, pipeline layouts, lifetime, ordering and resize. Distinguish software adapters, physical GPUs and headless tests. Investigate timeouts rather than suppressing regressions.
+Trace extraction, passes, resource allocation and submission. `render_3d` extraction performs CPU frustum culling with off-camera shadow-caster retention. Production culling contracts (`culling_contracts.zig`: `CameraCullingPool`, `StableDrawId`, `BatchKey`, transparent exclusion and back-to-front sorting, shadow-caster retention, `ComputeToRenderBarrier`, and `CullingConfig` defaulting to disabled / CPU fallback) are wired into `Render3DService`. GPU-driven culling is not the default, `gpu_culling.zig` is an opt-in sphere-culling reference path, and WGSL compute consumption in the PBR renderer is not implemented yet; do not claim cross-adapter GPU culling performance. Check formats, color spaces, pipeline layouts, lifetime, ordering and resize. Distinguish software adapters, physical GPUs and headless tests. Investigate timeouts rather than suppressing regressions.

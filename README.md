@@ -76,7 +76,7 @@ zig build test -Dofficial-integrations=true -Doptimize=ReleaseSafe --summary all
 - [CLI reference](https://github.com/zengyengine/website/blob/main/content/docs/cli/README.md)
 - [Packages](https://github.com/zengyengine/website/blob/main/content/docs/packages/README.md)
 
-The current SDK version is 0.3.0. A version in the manifest is not proof of a published release; consult the GitHub release tags of each repository. Hosted graphics tests are distinct from physical GPU validation.
+The manifest SDK version on this branch is 0.4.0 (development candidate; latest published release is 0.3.0). A version in the manifest is not proof of a published release; consult the GitHub release tags of each repository. Hosted graphics tests are distinct from physical GPU validation.
 
 ## License
 

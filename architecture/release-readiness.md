@@ -14,7 +14,7 @@ revisions and platforms named there.
 | Headless SDK | Debug and ReleaseSafe on supported hosts | Final hosted matrix pending |
 | Canonical scene sources | Legacy/canonical resolver, invalid identity, source bundle ownership | Local focused coverage; final matrix pending |
 | Animation modifiers | Weight bounds, partial pose, ownership and graph lifecycle | Focused Debug/ReleaseSafe passed; final hosted coverage pending |
-| Text input | Focused caret placement, focus loss and coordinate mapping | Native IME validation pending |
+| Text input | Inline preedit painting, focused caret placement, focus loss and coordinate mapping | Native OS IME placement verification pending |
 | External providers | Exact SDK and package archive SHAs, hashes, consumer logs | Independent compatibility lines pending |
 | Native Navigation/Jolt | Clean pinned consumer on Linux/macOS/Windows | Windows transitive archive hash mismatch |
 | GPU | Adapter, backend, driver and actual test results | RX 7600/Vulkan 62/62 plus Fog of War passed; cross-vendor coverage pending |
@@ -34,13 +34,16 @@ revisions and platforms named there.
 - Text remains code-point based; caret placement does not add shaping, bidi,
   grapheme editing or native IME platform certification.
 - Unloadable animation node callbacks can share a `NodeLifetime` token.
-  Quiesce compilation/evaluation and revoke it before unloading the provider;
-  neither a copied compiled plan nor a registry can call that generation after
-  revocation. Static callbacks can omit the token. Automatic App/plugin unload
-  integration is not supplied by this token.
-- GPU indirect culling remains an isolated reference implementation. Production
-  camera/draw buffers, grouping, transparency, shadow policy and synchronization
-  require the contracts described in [the culling audit](a07-culling-production-design.md).
+  Manual `revoke()` and automatic revocation on `App` plugin unload (via
+  `App.registerPluginCleanup`, `NodeLifetime.bindToPlugin` / `createForPlugin`,
+  and `AnimationService.registerPluginGraphNode`) permanently prevent future
+  plan or registry callbacks without invoking provider code. Static callbacks
+  can omit the token. Owner-thread quiescence of in-flight compilation or
+  evaluation remains caller responsibility.
+- GPU indirect culling remains disabled by default (CPU fallback). Production
+  culling contracts (`src/renderer/render_3d/culling_contracts.zig`) are wired
+  into `Render3DService`, while PBR WGSL compute consumption and multi-adapter
+  physical GPU validation remain open gates (see [the culling audit](a07-culling-production-design.md)).
 
 ## Final evidence procedure
 

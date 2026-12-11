@@ -20,7 +20,7 @@ Some skills may not be installed when a project selects a subset. Install the re
 - [zengy-ui-core](.agents/skills/zengy-ui-core/SKILL.md) — UI core, widgets, Plume, events, focus and frontends.
 - [zengy-rendering](.agents/skills/zengy-rendering/SKILL.md) — GPU resources, cameras, 2D/3D, PBR, Prism and Helios.
 - [zengy-shaders-materials](.agents/skills/zengy-shaders-materials/SKILL.md) — WGSL/WESL, materials, shader buffers and extensions.
-- [zengy-assets-scenes](.agents/skills/zengy-assets-scenes/SKILL.md) — Assets, glTF, prefabs, streaming and persistence.
+- [zengy-assets-scenes](.agents/skills/zengy-assets-scenes/SKILL.md) — Assets, glTF, ZSN scenes, prefabs, streaming and persistence.
 - [zengy-animation](.agents/skills/zengy-animation/SKILL.md) — Animation playback, skeletal clips, blending, IK and state machines.
 - [zengy-input-platform](.agents/skills/zengy-input-platform/SKILL.md) — Input, action mapping, haptics, windows and SDL3.
 - [zengy-audio](.agents/skills/zengy-audio/SKILL.md) — Audio API, sound lifetimes and native backends.
