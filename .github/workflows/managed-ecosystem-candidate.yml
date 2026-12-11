@@ -14,5 +14,6 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: '0.17.1'
+          use-cache: false
       - run: zig build cli -Doptimize=ReleaseSafe --summary all
       - run: python3 tools/ci/candidate_package_smoke.py "$GITHUB_WORKSPACE"
