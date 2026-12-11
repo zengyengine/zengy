@@ -135,6 +135,8 @@ pub const AnimationGraphAsset = graph_asset.AnimationGraphAsset;
 pub const GraphBuilder = graph_asset.GraphBuilder;
 /// Declares one node type: identity, pins, parameters and evaluate callback.
 pub const NodeDescriptor = node_registry.NodeDescriptor;
+/// Shared revocation token for graph callbacks from an unloadable owner generation.
+pub const NodeLifetime = node_registry.NodeLifetime;
 /// Registry of node types keyed by `NodeDescriptor.id`.
 pub const NodeRegistry = node_registry.NodeRegistry;
 /// Flat, owned evaluation plan produced by `compileGraph`.

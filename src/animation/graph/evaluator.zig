@@ -129,6 +129,13 @@ pub const Evaluator = struct {
         time_s: f64,
         event_sink: ?node_registry.EventSink,
     ) EvalError!graph.PinValue {
+        // Validate the whole plan before executing any step, so revoked owners
+        // cannot leave preceding nodes partially evaluated.
+        for (plan.steps) |step| {
+            if (step.lifetime) |lifetime| {
+                if (!lifetime.isActive()) return error.NodeOwnerRevoked;
+            }
+        }
         if (self.slots.len < plan.slot_count) return error.PlanNotPrepared;
         if (clips.len != 0 and clips.len != plan.steps.len) return error.ClipTableMismatch;
         if (plan.output_slot == graph.NO_SLOT) return error.MissingNodeOutput;

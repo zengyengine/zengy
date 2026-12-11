@@ -25,6 +25,97 @@ fn dummyEvaluate(_: *const animation.node_registry.NodeContext) animation.node_r
     return null;
 }
 
+const OwnerCallbacks = struct {
+    var evaluations: usize = 0;
+    var validations: usize = 0;
+
+    fn evaluate(_: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+        evaluations += 1;
+        return .{ .pose = poseAt(3) };
+    }
+
+    fn validate(_: []const animation.graph.ParamValue) animation.node_registry.ValidateError!void {
+        validations += 1;
+    }
+};
+
+test "revoked node owners block validators and existing plans after registry teardown" {
+    OwnerCallbacks.evaluations = 0;
+    OwnerCallbacks.validations = 0;
+    const lifetime = try animation.NodeLifetime.create(testing.allocator);
+    defer lifetime.release();
+    var registry = try builtinRegistry();
+    var registry_live = true;
+    defer if (registry_live) registry.deinit();
+    _ = try registry.register(.{
+        .id = "game.owned_pose",
+        .lifetime = lifetime,
+        .output = .{ .name = "out", .pin_type = .pose },
+        .evaluate = OwnerCallbacks.evaluate,
+        .validate = OwnerCallbacks.validate,
+    });
+    var builder = animation.GraphBuilder.init(testing.allocator);
+    defer builder.deinit();
+    try builder.addNode("custom", "game.owned_pose", &.{});
+    try builder.addNode("result", builtins.OUTPUT_ID, &.{});
+    try builder.connect("custom", "out", "result", "in");
+    try builder.setOutput("result");
+    var asset = builder.finish();
+    defer asset.deinit();
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    var instance = try animation.GraphInstance.init(testing.allocator, &service, owner, try animation.compileGraph(testing.allocator, &registry, &asset, null));
+    defer _ = instance.deinit();
+    _ = try instance.evaluate(0.25);
+    try testing.expectEqual(@as(usize, 1), OwnerCallbacks.evaluations);
+    try testing.expectEqual(@as(usize, 1), OwnerCallbacks.validations);
+    lifetime.revoke();
+    try testing.expectError(error.NodeOwnerRevoked, animation.compileGraph(testing.allocator, &registry, &asset, null));
+    try testing.expectError(error.NodeOwnerRevoked, registry.register(.{ .id = "game.other", .lifetime = lifetime, .evaluate = dummyEvaluate }));
+    registry.deinit();
+    registry_live = false;
+    try testing.expectError(error.NodeOwnerRevoked, instance.evaluate(0.25));
+    try testing.expectEqual(@as(f64, 0.25), instance.time_s);
+    try testing.expectEqual(@as(usize, 1), OwnerCallbacks.evaluations);
+    try testing.expectEqual(@as(usize, 1), OwnerCallbacks.validations);
+}
+
+fn ownerAllocationFailure(allocator: std.mem.Allocator) !void {
+    const lifetime = try animation.NodeLifetime.create(testing.allocator);
+    defer lifetime.release();
+    {
+        var registry = animation.NodeRegistry.init(allocator);
+        defer registry.deinit();
+        _ = try registry.register(.{
+            .id = "game.owned_pose",
+            .lifetime = lifetime,
+            .output = .{ .name = "out", .pin_type = .pose },
+            .evaluate = OwnerCallbacks.evaluate,
+        });
+        // A sink without a callback output is required by compileGraph.
+        _ = try registry.register(.{
+            .id = "game.sink",
+            .inputs = &.{.{ .name = "in", .pin_type = .pose }},
+            .evaluate = dummyEvaluate,
+        });
+        var builder = animation.GraphBuilder.init(testing.allocator);
+        defer builder.deinit();
+        try builder.addNode("custom", "game.owned_pose", &.{});
+        try builder.addNode("result", "game.sink", &.{});
+        try builder.connect("custom", "out", "result", "in");
+        try builder.setOutput("result");
+        var asset = builder.finish();
+        defer asset.deinit();
+        var plan = try animation.compileGraph(allocator, &registry, &asset, null);
+        defer plan.deinit();
+    }
+    try testing.expectEqual(@as(usize, 1), lifetime.references);
+}
+
+test "callback lifetime references roll back under registration and compilation OOM" {
+    try testing.checkAllAllocationFailures(testing.allocator, ownerAllocationFailure, .{});
+}
+
 fn builtinRegistry() !animation.NodeRegistry {
     var registry = animation.NodeRegistry.init(testing.allocator);
     errdefer registry.deinit();

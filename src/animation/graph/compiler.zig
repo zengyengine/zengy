@@ -11,6 +11,8 @@ const NodeEvaluateFn = node_registry.NodeEvaluateFn;
 
 /// Errors reported by `compileGraph`. On failure the optional `Diagnostics` names the element involved.
 pub const CompileError = error{
+    /// A referenced node's callback owner was revoked; its validator is not invoked.
+    NodeOwnerRevoked,
     /// Scratch or plan storage could not be allocated.
     OutOfMemory,
     /// `AnimationGraphAsset.schema_version` is not `graph.SCHEMA_VERSION`.
@@ -58,6 +60,8 @@ pub const CompileError = error{
 
 /// One evaluation step of a compiled plan. Steps are stored in topological order.
 pub const Step = struct {
+    /// Retained callback generation, or `null` for callbacks with static lifetime.
+    lifetime: ?*node_registry.NodeLifetime = null,
     /// Index of the node in `AnimationGraphAsset.nodes` (declaration order).
     node_index: u32,
     /// Stable graph-local name of this node, used to address its instance parameters.
@@ -85,7 +89,7 @@ pub const Step = struct {
     state_size: u16,
 };
 
-/// Flat evaluation plan. Owns every slice and string it references.
+/// Flat evaluation plan. Owns every slice/string and retains each callback lifetime it references.
 pub const CompiledPlan = struct {
     /// Storage for `steps`, their slot lists and parameter copies.
     arena: std.heap.ArenaAllocator,
@@ -107,8 +111,12 @@ pub const CompiledPlan = struct {
     /// Total bytes needed for node state. Evaluator storage rounds this up to its 16-byte alignment.
     state_bytes: u32,
 
-    /// Frees the plan. The plan holds no references into the asset or the registry.
+    /// Frees the plan and releases callback lifetimes without invoking owner code.
+    /// The plan holds no references into the asset or the registry.
     pub fn deinit(self: *CompiledPlan) void {
+        for (self.steps) |step| {
+            if (step.lifetime) |lifetime| lifetime.release();
+        }
         self.arena.deinit();
         self.* = undefined;
     }
@@ -191,6 +199,9 @@ pub fn compileGraph(
         if (gop.found_existing) return fail(diagnostics, error.DuplicateNodeName, node.name, "", "");
         gop.value_ptr.* = @intCast(i);
         type_of[i] = registry.find(node.type_id) orelse return fail(diagnostics, error.UnknownNodeType, node.name, "", "");
+        if (registry.get(type_of[i]).lifetime) |lifetime| {
+            if (!lifetime.isActive()) return fail(diagnostics, error.NodeOwnerRevoked, node.name, "", "");
+        }
     }
     const out_type = try tmp.alloc(?graph.PinType, n);
     for (type_of, out_type) |t, *dst| {
@@ -320,6 +331,7 @@ pub fn compileGraph(
             slot.* = if (src == graph.NO_SLOT) graph.NO_SLOT else slot_of[src];
         }
         steps[k] = .{
+            .lifetime = desc.lifetime,
             .node_index = p,
             .node_name = try out.dupe(u8, asset.nodes[p].name),
             .descriptor_index = type_of[p],
@@ -344,6 +356,11 @@ pub fn compileGraph(
         };
     }
 
+    // Retain only after every fallible allocation succeeds, so failed compilation
+    // never leaves references behind. No owner callback runs during teardown.
+    for (steps) |step| {
+        if (step.lifetime) |lifetime| lifetime.retain();
+    }
     return .{
         .arena = plan_arena,
         .source_revision = asset.revision,

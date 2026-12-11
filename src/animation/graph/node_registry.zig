@@ -10,6 +10,8 @@ const player_mod = @import("../player.zig");
 
 /// Errors a node evaluate callback may return.
 pub const NodeError = error{
+    /// A node's callback owner was revoked before evaluation.
+    NodeOwnerRevoked,
     /// A required input had no value. Well-formed compiled plans never produce this.
     MissingInput,
     /// The node has a clip parameter but no clip payload was supplied.
@@ -87,6 +89,47 @@ pub const ValidateError = error{
 /// no allocation, no state, and the same bits for the same input. Returning an error rejects the graph.
 pub const NodeValidateFn = *const fn (params: []const graph.ParamValue) ValidateError!void;
 
+/// Shared lifetime of callbacks belonging to one unloadable package. Create one token per
+/// loaded owner generation; descriptors and compiled plans retain it independently. Before
+/// unloading code, stop compilation/evaluation, join all in-flight calls, then call `revoke`.
+/// Revocation is permanent and prevents future callbacks, including parameter validators.
+/// Reference management and revocation are owner-thread operations; they must not race with
+/// evaluation. This token does not quiesce tasks or hook itself into App/plugin unload.
+pub const NodeLifetime = struct {
+    allocator: std.mem.Allocator,
+    references: usize = 1,
+    revoked: bool = false,
+
+    /// Allocates a token with one caller-owned reference. Release it after revoking on unload.
+    pub fn create(allocator: std.mem.Allocator) std.mem.Allocator.Error!*NodeLifetime {
+        const self = try allocator.create(NodeLifetime);
+        self.* = .{ .allocator = allocator };
+        return self;
+    }
+
+    /// Adds one reference. Must be paired with `release` on the owner thread.
+    pub fn retain(self: *NodeLifetime) void {
+        self.references += 1;
+    }
+
+    /// Releases a reference, freeing the token once no registry, plan or caller retains it.
+    /// This never invokes owner callbacks, including after revocation.
+    pub fn release(self: *NodeLifetime) void {
+        self.references -= 1;
+        if (self.references == 0) self.allocator.destroy(self);
+    }
+
+    /// Permanently disables this generation after the caller has quiesced all callback users.
+    pub fn revoke(self: *NodeLifetime) void {
+        self.revoked = true;
+    }
+
+    /// Whether this generation can still be compiled or evaluated.
+    pub fn isActive(self: *const NodeLifetime) bool {
+        return !self.revoked;
+    }
+};
+
 /// Input or output pin declaration.
 pub const PinDesc = struct {
     /// Pin name. Unique among the node's inputs; edges address pins by this name.
@@ -109,6 +152,10 @@ pub const ParamDesc = struct {
 
 /// Declares one node type: stable identity, pins, parameters and evaluate callback.
 pub const NodeDescriptor = struct {
+    /// Optional shared revocation token. Required for unloadable callbacks; `null` means
+    /// all callbacks live at least as long as every compiled plan (for example SDK builtins).
+    /// The registry retains this reference on successful registration.
+    lifetime: ?*NodeLifetime = null,
     /// Stable type identifier, for example `builtin.blend`. Unique within a registry.
     id: []const u8,
     /// Descriptor version. Must be at least 1. Validated and stored, but no migration decision uses it yet.
@@ -131,6 +178,8 @@ pub const NodeDescriptor = struct {
 
 /// Errors reported by `NodeRegistry.register`. A rejected descriptor leaves the registry unchanged.
 pub const RegisterError = error{
+    /// The supplied callback generation was already revoked.
+    NodeOwnerRevoked,
     /// The registry could not allocate storage.
     OutOfMemory,
     /// `id` is not a valid identifier.
@@ -163,7 +212,8 @@ pub const RegisterError = error{
 ///
 /// Indices returned by `register` and `find` remain valid for the registry's lifetime; nothing is
 /// ever removed. Compiled plans store copies of the callbacks, not pointers into the registry, so
-/// a plan does not need the registry after compilation.
+/// a plan does not need the registry after compilation. Optional callback lifetime tokens are
+/// retained by both registry and plans; destroying a registry does not revoke an owner.
 pub const NodeRegistry = struct {
     child: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -177,6 +227,9 @@ pub const NodeRegistry = struct {
 
     /// Frees every stored descriptor and index.
     pub fn deinit(self: *NodeRegistry) void {
+        for (self.entries.items) |entry| {
+            if (entry.lifetime) |lifetime| lifetime.release();
+        }
         self.entries.deinit(self.child);
         self.by_id.deinit(self.child);
         self.arena.deinit();
@@ -186,6 +239,9 @@ pub const NodeRegistry = struct {
     /// Validates `desc` and stores a copy. Returns its stable index.
     /// Errors: every `RegisterError`. On error nothing is stored.
     pub fn register(self: *NodeRegistry, desc: NodeDescriptor) RegisterError!u32 {
+        if (desc.lifetime) |lifetime| {
+            if (!lifetime.isActive()) return error.NodeOwnerRevoked;
+        }
         if (!graph.isValidIdentifier(desc.id)) return error.InvalidNodeId;
         if (desc.version == 0) return error.InvalidNodeVersion;
         if (self.by_id.contains(desc.id)) return error.DuplicateNodeType;
@@ -223,6 +279,7 @@ pub const NodeRegistry = struct {
 
         const a = self.arena.allocator();
         const owned: NodeDescriptor = .{
+            .lifetime = desc.lifetime,
             .id = try a.dupe(u8, desc.id),
             .version = desc.version,
             .inputs = try dupeInputs(a, desc.inputs),
@@ -235,6 +292,7 @@ pub const NodeRegistry = struct {
         const index: u32 = @intCast(self.entries.items.len);
         self.entries.appendAssumeCapacity(owned);
         self.by_id.putAssumeCapacity(owned.id, index);
+        if (owned.lifetime) |lifetime| lifetime.retain();
         return index;
     }
 
