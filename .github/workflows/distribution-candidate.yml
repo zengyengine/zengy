@@ -21,6 +21,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # Workaround: when `zig build` fetches this package itself it reports a different hash.
+      # `zig fetch` yields the pinned one, so seed the cache first. Root cause still unknown.
+      - name: Prefetch the character package
+        shell: bash
+        run: zig fetch "$(grep -o 'https://github.com/zengyengine/character/archive/[^"]*' tests/integration/official/build.zig.zon)"
       - name: Build CLI and generic headless runtime with embedded SDK pin
         shell: bash
         run: zig build cli runtime -Doptimize=ReleaseSafe -Dzengy-profile=headless -Dsdk-source="https://github.com/${{ github.repository }}/archive/${{ github.sha }}.tar.gz"

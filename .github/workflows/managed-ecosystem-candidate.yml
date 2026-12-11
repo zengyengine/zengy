@@ -14,18 +14,10 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: '0.17.1'
+      # Workaround: when `zig build` fetches this package itself it reports a different hash.
+      # `zig fetch` yields the pinned one, so seed the cache first. Root cause still unknown.
+      - name: Prefetch the character package
+        shell: bash
+        run: zig fetch "$(grep -o 'https://github.com/zengyengine/character/archive/[^"]*' tests/integration/official/build.zig.zon)"
       - run: zig build cli -Doptimize=ReleaseSafe --summary all
       - run: python3 tools/ci/candidate_package_smoke.py "$GITHUB_WORKSPACE"
-      - name: Diagnose the character package download
-        if: failure()
-        run: |
-          url=https://github.com/zengyengine/character/archive/refs/tags/v0.2.0.tar.gz
-          dir=$(mktemp -d)
-          curl -sSL -D "$dir/headers" -o "$dir/character.tar.gz" "$url"
-          grep -iE '^(HTTP|content-type|content-length)' "$dir/headers" || true
-          sha256sum "$dir/character.tar.gz"
-          tar -tzvf "$dir/character.tar.gz" || head -c 600 "$dir/character.tar.gz"
-          cd "$dir"
-          echo "archive hash: $(ZIG_GLOBAL_CACHE_DIR="$dir/cache" zig fetch character.tar.gz)"
-          echo "url hash: $(ZIG_GLOBAL_CACHE_DIR="$dir/cache-url" zig fetch "$url")"
-          find "$dir"/cache* -maxdepth 3 | head -30
