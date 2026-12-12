@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const toml_format = @import("toml_format");
 const pkg_manifest = @import("pkg_manifest.zig");
+const engine_range = @import("engine_range.zig");
 const OfficialPackageInfo = @import("catalog.zig").OfficialPackageInfo;
 const runShell = @import("process.zig").runShell;
 const hasCommand = @import("process.zig").hasCommand;
@@ -494,7 +495,7 @@ const ManagedPlanner = struct {
         };
         const metadata = try pkg_manifest.parse(a, bytes);
         const integration = metadata.integration orelse return error.MissingIntegrationMetadata;
-        if (!std.mem.eql(u8, metadata.engine, self.lock.sdk_version)) return error.IncompatibleCommunitySdk;
+        if (!(engine_range.satisfies(metadata.engine, self.lock.sdk_version) catch false)) return error.IncompatibleCommunitySdk;
         _ = std.SemanticVersion.parse(metadata.version) catch return error.InvalidPackageVersion;
         package.name = metadata.name;
         package.version = metadata.version;

@@ -778,3 +778,23 @@ test "each local id maps to the persistent GUID of its entity, and the mapping f
     try testing.expectEqual(h.world.getGuid(instance.find("shield").?).?, instance.findGuid("shield").?);
     try testing.expect(instance.findGuid("shield").? != enemy_guid);
 }
+
+test "a reload that would remove edges while removals are frozen changes nothing" {
+    var h = Harness.init(testing.allocator);
+    defer h.deinit();
+    var base = try parse(testing.allocator, base_zsn);
+    defer base.deinit();
+    var instance = try composition.load(testing.allocator, h.ctx(), &base);
+    defer instance.deinit();
+    const weapon = instance.find("weapon").?;
+
+    var next = try parse(testing.allocator, no_weapon_zsn);
+    defer next.deinit();
+    var report = composition.ReloadReport.init(testing.allocator);
+    defer report.deinit();
+    h.world.relations.removals_frozen = true;
+    defer h.world.relations.removals_frozen = false;
+    try testing.expectError(error.RelationRemovalRefused, instance.reload(h.ctx(), &next, .{}, &report));
+    try testing.expectEqual(@as(u64, 0), instance.revision);
+    try testing.expect(h.world.isAlive(weapon));
+}

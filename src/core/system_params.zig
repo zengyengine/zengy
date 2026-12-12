@@ -24,7 +24,8 @@
 //! - `MessageWriter(T)`: appends messages to channel `T`. Register channels with
 //!   `App.addMessageChannel(T)`; see `core/messages.zig` for retention.
 //! - `*SystemContext`: raw escape hatch for delta time and diagnostics. It declares no access, so
-//!   the scheduler cannot reason about what it touches.
+//!   the scheduler cannot reason about what it touches and always runs such a system exclusively,
+//!   including when the context is a `Group` member.
 //! - `Group(struct { ... })`: a struct of parameters passed as one argument, read through
 //!   `group.members.<field>`. Its access and local state are those of its members, and conflicts
 //!   between members are compile errors. Zero-cost: the group is expanded at compile time.
@@ -412,6 +413,16 @@ fn accessOfParam(comptime P: type) Access {
     }
 }
 
+/// True when a parameter hands the system the raw context, directly or through a group.
+fn usesRawContext(comptime params: []const type) bool {
+    for (params) |P| {
+        if (P == *SystemContext) return true;
+        const H = Held(P);
+        if (@hasDecl(H, "group_members") and usesRawContext(H.group_members)) return true;
+    }
+    return false;
+}
+
 fn contains(comptime list: []const []const u8, comptime key: []const u8) bool {
     for (list) |item| {
         if (std.mem.eql(u8, item, key)) return true;
@@ -649,9 +660,20 @@ pub fn descriptor(comptime func: anytype, options: Options) scheduler_mod.System
         .run_if = options.run_if,
         .reads = access.reads,
         .writes = access.writes,
-        .exclusive = options.exclusive,
+        .exclusive = options.exclusive or comptime usesRawContext(paramTypes(func)),
         .triggers_observers = options.triggers_observers,
         .thread_affinity = options.thread_affinity,
         .local_state_size = comptime localBlockSize(paramTypes(func)),
     };
+}
+
+test "a raw context makes a typed system exclusive" {
+    const S = struct {
+        fn raw(_: *SystemContext) void {}
+        fn grouped(_: Group(struct { ctx: *SystemContext })) void {}
+        fn typed(_: Commands) void {}
+    };
+    try std.testing.expect(descriptor(S.raw, .{ .name = "raw", .stage = .update }).exclusive);
+    try std.testing.expect(descriptor(S.grouped, .{ .name = "grouped", .stage = .update }).exclusive);
+    try std.testing.expect(!descriptor(S.typed, .{ .name = "typed", .stage = .update }).exclusive);
 }

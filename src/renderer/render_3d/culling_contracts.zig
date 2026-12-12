@@ -616,11 +616,21 @@ pub const CameraCullingBuffer = struct {
         // Temporary grouping of gpu_indirect_bin candidates by exact BatchKey.
         const BinBuilder = struct {
             key: BatchKey,
-            key_hash: u64,
             mesh_range: MeshIndexRange,
             members: std.ArrayList(u32) = .empty,
         };
         var builders: std.ArrayList(BinBuilder) = .empty;
+        // Bin index by exact key. Bins keep their first-seen order in `builders`.
+        const KeyContext = struct {
+            pub fn hash(_: @This(), key: BatchKey) u64 {
+                return key.hash();
+            }
+            pub fn eql(_: @This(), a: BatchKey, b: BatchKey) bool {
+                return BatchKey.eql(a, b);
+            }
+        };
+        var bin_of: std.HashMapUnmanaged(BatchKey, usize, KeyContext, std.hash_map.default_max_load_percentage) = .empty;
+        defer bin_of.deinit(self.allocator);
         defer {
             for (builders.items) |*b| b.members.deinit(self.allocator);
             builders.deinit(self.allocator);
@@ -664,26 +674,20 @@ pub const CameraCullingBuffer = struct {
                     }
                 },
                 .gpu_indirect_bin => {
-                    const key_hash = cand.batch_key.hash();
-                    var found: ?usize = null;
-                    for (builders.items, 0..) |b, bi| {
-                        if (b.key_hash == key_hash and BatchKey.eql(b.key, cand.batch_key)) {
-                            found = bi;
-                            break;
-                        }
-                    }
+                    const found = bin_of.get(cand.batch_key);
                     if (found) |bi| {
                         try builders.items[bi].members.append(self.allocator, idx);
                     } else {
                         var members: std.ArrayList(u32) = .empty;
                         errdefer members.deinit(self.allocator);
                         try members.append(self.allocator, idx);
+                        try bin_of.ensureUnusedCapacity(self.allocator, 1);
                         try builders.append(self.allocator, .{
                             .key = cand.batch_key,
-                            .key_hash = key_hash,
                             .mesh_range = cand.mesh_range,
                             .members = members,
                         });
+                        bin_of.putAssumeCapacity(cand.batch_key, builders.items.len - 1);
                     }
                 },
             }
@@ -732,7 +736,7 @@ pub const CameraCullingBuffer = struct {
             try self.bins.append(self.allocator, .{
                 .bin_index = @intCast(bi),
                 .batch_key = b.key,
-                .batch_key_hash = b.key_hash,
+                .batch_key_hash = b.key.hash(),
                 .candidate_start = candidate_start,
                 .candidate_count = @intCast(b.members.items.len),
                 .visible_id_offset = visible_offset,

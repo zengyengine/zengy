@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const engine_range = @import("engine_range.zig");
 
 /// Anchor line the generated hooks are inserted after (must live inside `build()` after `target`).
 pub const ANCHOR = "// zengy:install-hooks";
@@ -310,7 +311,7 @@ fn validateIntegration(integration: Integration) Error!void {
 
 fn validate(m: Manifest) Error!void {
     if (m.version.len != 0) _ = std.SemanticVersion.parse(m.version) catch return error.InvalidValue;
-    if (m.engine.len != 0) _ = std.SemanticVersion.parse(m.engine) catch return error.InvalidValue;
+    if (m.engine.len != 0) engine_range.validate(m.engine) catch return error.InvalidValue;
     if (m.integration) |integration| {
         if (m.name.len == 0) return error.InvalidName;
         try validateIntegration(integration);
@@ -706,4 +707,18 @@ test "runtime install platform filters must be covered by their artifact depende
         \\dependency = "win_sdk"
         \\path = "bin/runtime.dll"
     ));
+}
+
+test "engine accepts version ranges and rejects malformed ones" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const template = "name = \"sample\"\nversion = \"0.1.0\"\nengine = \"{s}\"\n[integration]\nregistration = \"native\"\n";
+    for ([_][]const u8{ "0.4.0", "^0.4.0", "~1.4.0", ">=1.2.0, <2.0.0", "=0.4.0" }) |range| {
+        const m = try parse(a, try std.fmt.allocPrint(a, template, .{range}));
+        try std.testing.expectEqualStrings(range, m.engine);
+    }
+    for ([_][]const u8{ "0.4.x", "^0.4", ">=", "0.4.0 || 0.5.0" }) |range| {
+        try std.testing.expectError(error.InvalidValue, parse(a, try std.fmt.allocPrint(a, template, .{range})));
+    }
 }
