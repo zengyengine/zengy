@@ -1916,14 +1916,17 @@ pub const PbrRenderer = struct {
             cascade_count = @floatFromInt(active_cascades);
             for (0..active_cascades) |ci| {
                 const far_b = cascade_splits[ci];
-                const center_d = (prev_b + far_b) * 0.5;
+                const fit = util.cascadeFit(unjittered_projection, prev_b, far_b, half_w);
+                const center_d = fit.distance;
                 const center = math3d.Vec3{ .x = cam_p.x + cam_f.x * center_d, .y = cam_p.y + cam_f.y * center_d, .z = cam_p.z + cam_f.z * center_d };
-                const half_ext = @max(far_b * 1.25, 12.0);
-                const d_range = @max(far_b * 2.5, 100.0);
-                cascade_depth_ranges[ci] = d_range;
+                const half_ext = fit.radius;
+                const d_range = @max(2 * half_ext + 1, far_b * 2.5, 100.0);
+                cascade_depth_ranges[ci] = d_range - 0.5;
                 cascade_texel_world[ci] = 2.0 * half_ext / half_w;
                 light_vps[ci] = util.computeCascadeMatrix(ldir, center, half_ext, half_w, d_range);
-                prev_b = far_b;
+                // The next slice is sampled before the split during the transition.
+                const start = if (ci == 0) 0 else cascade_splits[ci - 1];
+                prev_b = @max(0, far_b - @max(0.5, (far_b - start) * std.math.clamp(cascade_overlap, 0.02, 0.4)));
             }
 
             // Cached cascades are reused only while the casters that reach them and their matrices are unchanged.
@@ -3793,6 +3796,7 @@ pub const PbrRenderer = struct {
                     .camera_fwd_overlap = .{ self.frame_data.camera_forward[0], self.frame_data.camera_forward[1], self.frame_data.camera_forward[2], lp.cascade_overlap },
                     .cascade_splits = lp.cascade_splits,
                     .cascade_depth_ranges = lp.cascade_depth_ranges,
+                    .cascade_texel_world = lp.cascade_texel_world,
                     .cluster_factors = .{ lp.z_scale, lp.z_bias, 1.0, if (mat.alpha_mode == .mask) mat.alpha_cutoff else -1.0 },
                     .probe_volumetric = .{ @floatFromInt(lp.pr_count), pcss_on, vol_on, self.frame_data.fog.volumetric.scattering },
                     .layer_info = .{ @floatFromInt(qm.layers & pbr.ALL_LAYERS), @floatFromInt(lp.sun_layers & pbr.ALL_LAYERS), lp.pre_gain, if (pp.quality.ltc_area_lights and g.ltc != null) 2.0 else if (pp.quality.area_light_quadrature) 1.0 else 0.0 },

@@ -103,6 +103,10 @@ const Fixture = struct {
         try self.g.submit(rec.slice());
         submitted = true;
 
+        return self.readRgba8(target, width, height);
+    }
+
+    fn readRgba8(self: *Fixture, target: gpu.TextureHandle, width: u32, height: u32) ![]u8 {
         const pitch = gpu.alignedBytesPerRow(width * 4);
         const staging = try self.g.createBuffer(.{ .size = @as(u64, pitch) * height, .usage = .{ .map_read = true, .copy_dst = true } });
         defer self.g.destroyBuffer(staging);
@@ -205,6 +209,86 @@ test "lit cube: sun-facing top is brighter than the side and the sky shows behin
     std.debug.print("\n[pbr] sky={any} top={any} front={any}\n", .{ sky, top, front });
     try std.testing.expect(luma(top) > luma(front)); // the sun comes from above
     try std.testing.expect(luma(top) > luma(sky) * 0.5);
+}
+
+test "close-up SSAO preserves the floor gradient without a repeating pattern on a flat face" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    // Odd dimensions exercise the half-resolution depth mapping at fractional texel centers.
+    const w = 321;
+    const h = 241;
+    var data = sceneFrame(.{ 0, 0, 3 }, 321.0 / 241.0);
+    data.post_process.ssao = .{ .enabled = true, .radius = 0.65, .bias = 0.03, .intensity = 1.25 };
+    data.post_process.contact_shadows.enabled = false;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    const floor = math3d.Mat4.mul(math3d.Mat4.translation(0, -0.75, 0), math3d.Mat4.scale(5, 0.1, 5));
+    for ([_]math3d.Mat4{ floor, math3d.Mat4.scale(0.65, 0.65, 0.65) }, 1..) |model, id| {
+        const mvp = math3d.Mat4.mul(.{ .m = data.view_proj }, model);
+        try backend.submitLitMesh(backend.ctx, id, @bitCast(mesh), model.m, mvp.m, .{}, .{ 1, 1, 1, 1 });
+    }
+    std.testing.allocator.free(try f.renderFrame(w, h, .rgba8_unorm));
+    const ao = try f.readRgba8(f.renderer.ssao_blur.?.texture, w, h);
+    defer std.testing.allocator.free(ao);
+    // The wall meets the floor near row 178. Occlusion should vary vertically,
+    // while points at the same height share nearly identical visibility.
+    var variation: f32 = 0;
+    var darkening: f32 = 0;
+    for (128..192) |col| {
+        const x: u32 = @intCast(col);
+        darkening += @as(f32, @floatFromInt(px(ao, w, x, 116)[0])) - @as(f32, @floatFromInt(px(ao, w, x, 168)[0]));
+        for (144..172) |row| {
+            const y: u32 = @intCast(row);
+            const left: f32 = @floatFromInt(px(ao, w, x, y)[0]);
+            const right: f32 = @floatFromInt(px(ao, w, x + 4, y)[0]);
+            variation += @abs(right - left);
+        }
+    }
+    variation /= 64 * 28;
+    darkening /= 64;
+    std.debug.print("\n[pbr] close-up AO variation={d:.3}, darkening={d:.3}\n", .{ variation, darkening });
+    try std.testing.expect(darkening > 10);
+    try std.testing.expect(variation < 2);
+}
+
+test "FXAA reduces squared contrast on a diagonal silhouette while preserving flat regions" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 2, 2.5, 4 }, 1.0);
+    data.post_process.bloom.enabled = false;
+    data.post_process.auto_exposure.enabled = false;
+    data.post_process.tonemap_mode = .neutral;
+    var energy: [2]f64 = @splat(0);
+    var sky: [2]f32 = undefined;
+    for ([_]pbr.AntiAliasingMode{ .none, .fxaa }, 0..) |mode, i| {
+        data.post_process.anti_aliasing = mode;
+        try backend.beginPbrFrame(backend.ctx, &data);
+        const model = math3d.Mat4.identity();
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0, 0, 0, 1 }, .roughness = 1 }, .{ 1, 1, 1, 1 });
+        const pixels = try f.renderFrame(128, 128, .rgba8_unorm);
+        defer std.testing.allocator.free(pixels);
+        sky[i] = luma(px(pixels, 128, 6, 6));
+        for (24..104) |row| {
+            const y: u32 = @intCast(row);
+            for (24..104) |col| {
+                const x: u32 = @intCast(col);
+                const m = luma(px(pixels, 128, x, y));
+                const dx = m - luma(px(pixels, 128, x + 1, y));
+                const dy = m - luma(px(pixels, 128, x, y + 1));
+                energy[i] += dx * dx + dy * dy;
+            }
+        }
+    }
+    std.debug.print("\n[pbr] diagonal edge energy: off={d:.0}, FXAA={d:.0}\n", .{ energy[0], energy[1] });
+    try std.testing.expect(energy[0] > 0 and energy[1] < 0.95 * energy[0]);
+    try std.testing.expectApproxEqAbs(sky[0], sky[1], 1);
 }
 
 test "pbr frame with no meshes still produces a sky and does not leak state across frames" {

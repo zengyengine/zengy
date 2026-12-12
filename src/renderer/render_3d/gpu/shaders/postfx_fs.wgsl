@@ -320,31 +320,89 @@ fn interleavedGradientNoise(p: vec2<f32>) -> f32 {
     return fract((52.982918f * fract(dot(_e23, vec2<f32>(0.06711056f, 0.00583715f)))));
 }
 
+// Keep filtering in linear HDR, but detect edges in perceptual luminance.
+fn edgeLuma(rgb: vec3<f32>) -> f32 {
+    let lum = dot(max(rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+    return sqrt(lum / (lum + max(global.vignette_extra.w, 1e-6)));
+}
+
+fn edgeSample(uv: vec2<f32>) -> f32 {
+    return edgeLuma(textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, uv, 0.0).rgb);
+}
+
+fn resolveEdges(uv: vec2<f32>, center: vec3<f32>) -> vec3<f32> {
+    let step_uv = 1.0 / vec2<f32>(textureDimensions(zengy_u_hdr_image));
+    let dx = vec2(step_uv.x, 0.0);
+    let dy = vec2(0.0, step_uv.y);
+    let m = edgeLuma(center);
+    let n_rgb = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, uv - dy, 0.0).rgb;
+    let n = edgeLuma(n_rgb);
+    let s_rgb = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, uv + dy, 0.0).rgb;
+    let s = edgeLuma(s_rgb);
+    let e_rgb = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, uv + dx, 0.0).rgb;
+    let e = edgeLuma(e_rgb);
+    let w_rgb = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, uv - dx, 0.0).rgb;
+    let w = edgeLuma(w_rgb);
+    let high = max(m, max(max(n, s), max(e, w)));
+    let contrast = high - min(m, min(min(n, s), min(e, w)));
+    let threshold = max(0.015625, high * 0.063);
+    if (contrast <= threshold) { return center; }
+
+    let nw = edgeSample(uv - dx - dy);
+    let ne = edgeSample(uv + dx - dy);
+    let sw = edgeSample(uv - dx + dy);
+    let se = edgeSample(uv + dx + dy);
+    let horizontal = abs(nw + sw - 2.0*w) + 2.0*abs(n + s - 2.0*m) + abs(ne + se - 2.0*e);
+    let vertical = abs(nw + ne - 2.0*n) + 2.0*abs(w + e - 2.0*m) + abs(sw + se - 2.0*s);
+    let along_x = horizontal >= vertical;
+    let tangent = select(dy, dx, along_x);
+    let a = select(w, n, along_x) - m;
+    let b = select(e, s, along_x) - m;
+    let negative = abs(a) > abs(b);
+    let gradient = select(b, a, negative);
+    let normal = select(dx, dy, along_x) * select(1.0, -1.0, negative);
+    let edge = uv + normal * 0.5;
+    let midpoint = m + 0.5 * gradient;
+    // Find both ends of the edge. Shift only on the stair step's outer side.
+    // Fade endpoint decisions across the gradient threshold. A binary stop
+    // can turn a small lighting fluctuation into a half-pixel displacement.
+    var span = vec2(0.0);
+    var valid = vec2(0.0);
+    let steps = array<f32, 6>(1.0, 2.0, 3.5, 5.5, 8.0, 12.0);
+    let strength = max(abs(gradient), 1e-5);
+    for (var side = 0; side < 2; side++) {
+        let dir = tangent * select(-1.0, 1.0, side == 1);
+        var remaining = 1.0;
+        for (var i = 0; i < 6; i++) {
+            let delta = edgeSample(edge + steps[i] * dir) - midpoint;
+            let weight = remaining * smoothstep(0.12, 0.38, abs(delta) / strength);
+            span[side] += weight * steps[i];
+            if (delta * gradient > 0.0) { valid[side] += weight; }
+            remaining -= weight;
+            if (remaining < 0.001) { break; }
+        }
+        span[side] += remaining * 12.0;
+    }
+    let nearest = select(0, 1, span.y < span.x);
+    let geometric = (0.5 - span[nearest] / (span.x + span.y)) * valid[nearest];
+    let average = (2.0*(n + s + e + w) + nw + ne + sw + se) / 12.0;
+    let subpixel = smoothstep(0.0, 1.0, abs(average - m) / contrast);
+    let axis = abs(horizontal - vertical) / max(horizontal + vertical, 1e-5);
+    let polarity = abs(abs(a) - abs(b)) / strength;
+    let certainty = smoothstep(0.0, 0.15, min(axis, polarity));
+    let coverage = smoothstep(threshold, threshold * 1.5, contrast);
+    let subpixel_shift = 0.65 * subpixel * subpixel;
+    let shift = max(geometric, subpixel_shift) * coverage;
+    let directional = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, uv + normal * shift, 0.0).rgb;
+    // Isolated samples have no preferred axis. Use the four existing reads
+    // symmetrically so they are filtered without flipping the offset direction.
+    let symmetric = mix(center, 0.25 * (n_rgb + s_rgb + e_rgb + w_rgb), subpixel_shift * coverage);
+    return mix(symmetric, directional, certainty);
+}
+
 fn main_1() {
     var uv: vec2<f32>;
     var hdr: vec3<f32>;
-    var texel: vec2<f32>;
-    var nw: vec3<f32>;
-    var ne: vec3<f32>;
-    var sw: vec3<f32>;
-    var se: vec3<f32>;
-    var LUMA_W: vec3<f32> = vec3<f32>(0.299f, 0.587f, 0.114f);
-    var PERCEPTUAL_GAMMA: vec3<f32> = vec3(0.45454544f);
-    var inverse_pre_gain: f32;
-    var l_m: f32;
-    var l_nw: f32;
-    var l_ne: f32;
-    var l_sw: f32;
-    var l_se: f32;
-    var l_min: f32;
-    var l_max: f32;
-    var aa_dir: vec2<f32>;
-    var dir_reduce: f32;
-    var rcp_dir: f32;
-    var aa_a: vec3<f32>;
-    var aa_b: vec3<f32>;
-    var l_b: f32;
-    var local_2: vec3<f32>;
     var hdr_before_bloom: vec3<f32>;
     var local_3: vec3<f32>;
     var bloom: vec3<f32>;
@@ -381,129 +439,8 @@ fn main_1() {
     let _e34 = uv;
     let _e36 = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, _e34, 0f);
     hdr = _e36.xyz;
-    let _e39 = global.vignette_extra;
-    if (_e39.z > 0.5f) {
-        {
-            let _e45 = textureDimensions(zengy_u_hdr_image, 0i);
-            texel = (vec2(1f) / vec2<f32>(vec2<i32>(_e45)));
-            let _e51 = uv;
-            let _e57 = texel;
-            let _e61 = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, (_e51 + (vec2<f32>(-1f, -1f) * _e57)), 0f);
-            nw = _e61.xyz;
-            let _e64 = uv;
-            let _e69 = texel;
-            let _e73 = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, (_e64 + (vec2<f32>(1f, -1f) * _e69)), 0f);
-            ne = _e73.xyz;
-            let _e76 = uv;
-            let _e81 = texel;
-            let _e85 = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, (_e76 + (vec2<f32>(-1f, 1f) * _e81)), 0f);
-            sw = _e85.xyz;
-            let _e88 = uv;
-            let _e92 = texel;
-            let _e96 = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, (_e88 + (vec2<f32>(1f, 1f) * _e92)), 0f);
-            se = _e96.xyz;
-            let _e110 = global.vignette_extra;
-            inverse_pre_gain = (1f / max(_e110.w, 0.000001f));
-            let _e116 = hdr;
-            let _e117 = inverse_pre_gain;
-            let _e122 = PERCEPTUAL_GAMMA;
-            let _e124 = LUMA_W;
-            l_m = dot(pow(max((_e116 * _e117), vec3(0f)), _e122), _e124);
-            let _e127 = nw;
-            let _e128 = inverse_pre_gain;
-            let _e133 = PERCEPTUAL_GAMMA;
-            let _e135 = LUMA_W;
-            l_nw = dot(pow(max((_e127 * _e128), vec3(0f)), _e133), _e135);
-            let _e138 = ne;
-            let _e139 = inverse_pre_gain;
-            let _e144 = PERCEPTUAL_GAMMA;
-            let _e146 = LUMA_W;
-            l_ne = dot(pow(max((_e138 * _e139), vec3(0f)), _e144), _e146);
-            let _e149 = sw;
-            let _e150 = inverse_pre_gain;
-            let _e155 = PERCEPTUAL_GAMMA;
-            let _e157 = LUMA_W;
-            l_sw = dot(pow(max((_e149 * _e150), vec3(0f)), _e155), _e157);
-            let _e160 = se;
-            let _e161 = inverse_pre_gain;
-            let _e166 = PERCEPTUAL_GAMMA;
-            let _e168 = LUMA_W;
-            l_se = dot(pow(max((_e160 * _e161), vec3(0f)), _e166), _e168);
-            let _e171 = l_m;
-            let _e172 = l_nw;
-            let _e173 = l_ne;
-            let _e175 = l_sw;
-            let _e176 = l_se;
-            l_min = min(_e171, min(min(_e172, _e173), min(_e175, _e176)));
-            let _e181 = l_m;
-            let _e182 = l_nw;
-            let _e183 = l_ne;
-            let _e185 = l_sw;
-            let _e186 = l_se;
-            l_max = max(_e181, max(max(_e182, _e183), max(_e185, _e186)));
-            let _e191 = l_max;
-            let _e192 = l_min;
-            let _e196 = l_max;
-            if ((_e191 - _e192) > max(0.0312f, (0.125f * _e196))) {
-                {
-                    let _e200 = l_nw;
-                    let _e201 = l_ne;
-                    let _e203 = l_sw;
-                    let _e204 = l_se;
-                    let _e208 = l_nw;
-                    let _e209 = l_sw;
-                    let _e211 = l_ne;
-                    let _e212 = l_se;
-                    aa_dir = vec2<f32>(-(((_e200 + _e201) - (_e203 + _e204))), ((_e208 + _e209) - (_e211 + _e212)));
-                    let _e217 = l_nw;
-                    let _e218 = l_ne;
-                    let _e220 = l_sw;
-                    let _e222 = l_se;
-                    dir_reduce = max(((((_e217 + _e218) + _e220) + _e222) * 0.03125f), 0.0078125f);
-                    let _e232 = aa_dir;
-                    let _e235 = aa_dir;
-                    let _e239 = dir_reduce;
-                    rcp_dir = (1f / (min(abs(_e232.x), abs(_e235.y)) + _e239));
-                    let _e243 = aa_dir;
-                    let _e244 = rcp_dir;
-                    let _e252 = texel;
-                    aa_dir = (clamp((_e243 * _e244), vec2(-4f), vec2(4f)) * _e252);
-                    let _e255 = uv;
-                    let _e256 = aa_dir;
-                    let _e265 = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, (_e255 + (_e256 * -0.16666666f)), 0f);
-                    let _e267 = uv;
-                    let _e268 = aa_dir;
-                    let _e277 = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, (_e267 + (_e268 * 0.16666669f)), 0f);
-                    aa_a = (0.5f * (_e265.xyz + _e277.xyz));
-                    let _e282 = aa_a;
-                    let _e286 = uv;
-                    let _e287 = aa_dir;
-                    let _e293 = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, (_e286 + (_e287 * -0.5f)), 0f);
-                    let _e295 = uv;
-                    let _e296 = aa_dir;
-                    let _e301 = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, (_e295 + (_e296 * 0.5f)), 0f);
-                    aa_b = ((_e282 * 0.5f) + (0.25f * (_e293.xyz + _e301.xyz)));
-                    let _e307 = aa_b;
-                    let _e308 = inverse_pre_gain;
-                    let _e313 = PERCEPTUAL_GAMMA;
-                    let _e315 = LUMA_W;
-                    l_b = dot(pow(max((_e307 * _e308), vec3(0f)), _e313), _e315);
-                    let _e318 = l_b;
-                    let _e319 = l_min;
-                    let _e321 = l_b;
-                    let _e322 = l_max;
-                    if ((_e318 < _e319) || (_e321 > _e322)) {
-                        let _e325 = aa_a;
-                        local_2 = _e325;
-                    } else {
-                        let _e326 = aa_b;
-                        local_2 = _e326;
-                    }
-                    let _e328 = local_2;
-                    hdr = _e328;
-                }
-            }
-        }
+    if (global.vignette_extra.z > 0.5) {
+        hdr = resolveEdges(uv, hdr);
     }
     let _e329 = hdr;
     hdr_before_bloom = _e329;

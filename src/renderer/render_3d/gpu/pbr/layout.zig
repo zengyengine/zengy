@@ -73,6 +73,7 @@ pub const PbrFragUniforms = extern struct {
     camera_fwd_overlap: [4]f32,
     cascade_splits: [4]f32,
     cascade_depth_ranges: [4]f32,
+    cascade_texel_world: [4]f32,
     cluster_factors: [4]f32,
     probe_volumetric: [4]f32,
     /// x = receiver layer mask, y = sun layer mask.
