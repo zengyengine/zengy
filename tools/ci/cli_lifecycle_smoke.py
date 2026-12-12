@@ -177,8 +177,8 @@ def main():
         if sys.platform.startswith("linux"):
             # Real immutable GitHub revisions of the same package version.
             # The published catalog currently has no second remote version.
-            remote_old = "zengyengine/remote@4d769a9e849ddbe50c9123d10c252076e42237a6"
-            remote_new = "zengyengine/remote@ddb1c9790c493b847c50aed9a99a400264b3ccf6"
+            remote_old = "zengyengine/remote@0ff3459d5d2a023fbe4e884dde7f858709792929"
+            remote_new = "zengyengine/remote@3290d1280fee40567287da1c7f7e3d341e253bc8"
             invoke(cli, game, env, "add", remote_old)
             managed_paths = ["zengy.lock.json", "build.zig.zon", ".zengy/generated/composition.zig"]
             pinned = {path: (game / path).read_bytes() for path in managed_paths}

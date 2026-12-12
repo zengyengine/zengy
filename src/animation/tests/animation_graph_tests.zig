@@ -1526,3 +1526,67 @@ fn decodeHandClip(allocator: std.mem.Allocator, _: []const u8) anyerror!Clip {
 fn destroyHandClip(_: std.mem.Allocator, clip: *Clip) void {
     clip.deinit();
 }
+
+test "a revoked node id can be registered again as a new generation" {
+    const first = try animation.NodeLifetime.create(testing.allocator);
+    defer first.release();
+    const second = try animation.NodeLifetime.create(testing.allocator);
+    defer second.release();
+    var registry = animation.NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const old = try registry.register(.{ .id = "game.reload", .lifetime = first, .evaluate = dummyEvaluate });
+    try testing.expectError(error.DuplicateNodeType, registry.register(.{ .id = "game.reload", .lifetime = second, .evaluate = dummyEvaluate }));
+    first.revoke();
+    const new = try registry.register(.{ .id = "game.reload", .lifetime = second, .evaluate = dummyEvaluate });
+    try testing.expect(new != old);
+    try testing.expectEqual(@as(?u32, new), registry.find("game.reload"));
+}
+
+const CountingState = struct {
+    var fail = false;
+    var seen: u8 = 0;
+
+    fn count(ctx: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+        ctx.node_state[0] += 1;
+        seen = ctx.node_state[0];
+        return .{ .pose = poseAt(0) };
+    }
+
+    fn maybeFail(_: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+        if (fail) return error.InvalidParamValue;
+        return .{ .pose = poseAt(0) };
+    }
+};
+
+test "node state is restored when a later node fails" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    _ = try registry.register(.{ .id = "test.count", .state_size = 1, .output = .{ .name = "out", .pin_type = .pose }, .evaluate = CountingState.count });
+    _ = try registry.register(.{
+        .id = "test.fail",
+        .inputs = &.{.{ .name = "in", .pin_type = .pose }},
+        .output = .{ .name = "out", .pin_type = .pose },
+        .evaluate = CountingState.maybeFail,
+    });
+    var builder = animation.GraphBuilder.init(testing.allocator);
+    defer builder.deinit();
+    try builder.addNode("count", "test.count", &.{});
+    try builder.addNode("fail", "test.fail", &.{});
+    try builder.addNode("result", builtins.OUTPUT_ID, &.{});
+    try builder.connect("count", "out", "fail", "in");
+    try builder.connect("fail", "out", "result", "in");
+    try builder.setOutput("result");
+    var asset = builder.finish();
+    defer asset.deinit();
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    var instance = try animation.GraphInstance.init(testing.allocator, &service, owner, try animation.compileGraph(testing.allocator, &registry, &asset, null));
+    defer _ = instance.deinit();
+
+    CountingState.fail = true;
+    try testing.expectError(error.InvalidParamValue, instance.evaluate(0.1));
+    CountingState.fail = false;
+    _ = try instance.evaluate(0.1);
+    try testing.expectEqual(@as(u8, 1), CountingState.seen);
+}

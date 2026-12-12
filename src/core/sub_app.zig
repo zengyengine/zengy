@@ -660,9 +660,11 @@ pub const Registry = struct {
     }
 
     /// Publishes the copy of every `handoff` lease of child `child_id` back to the parent. Run after a child tick
-    /// completes without error. Errors: `LeasedResourceMissing`, when the child removed its copy during the tick.
+    /// completes without error. All or nothing: every lease is checked before the first write. Errors:
+    /// `LeasedResourceMissing`, when the child removed its copy during the tick; the parent is then unchanged.
     pub fn publishHandoffs(self: *Registry, child_id: SubAppId, parent: *resources_mod.ResourceRegistry) error{LeasedResourceMissing}!void {
         const child = self.find(child_id) orelse return;
+        try self.checkLeases(child_id, parent);
         for (self.leases.items) |slot| {
             const lease = slot.lease orelse continue;
             if (lease.policy != .handoff or lease.child != child_id) continue;

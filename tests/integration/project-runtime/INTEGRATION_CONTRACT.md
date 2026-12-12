@@ -8,6 +8,7 @@ The engine core never imports a package implementation. A consuming project sele
 name = "custom-weather"
 version = "0.1.0"
 engine = "0.3.0"
+# engine is a version range: "0.4.0" means ^0.4.0 (>=0.4.0 <0.5.0); also ~, >=, >, <=, <, = and comma-combined ranges
 [integration]
 registration = "static"
 module = "weather"

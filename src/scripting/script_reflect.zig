@@ -508,7 +508,7 @@ fn fieldReadOnly(comptime T: type, comptime name: []const u8) bool {
 }
 
 /// Property binding for component `T`. Reads resolve `path` on a copy of the component through
-/// `ReflectValue.getPath`. Writes resolve it with `patch.resolve` and apply it with `patch.patchComponent`,
+/// `ReflectValue.getPath`. Writes resolve it with `patch.resolve` and apply it with `patch.patchExposedComponent`,
 /// so a type with a managed adapter is refused as read-only. `exposed` is the whitelist of paths scripts may
 /// address (see `api.pathExposed`).
 pub fn propertyBindingOf(comptime T: type, comptime exposed: []const []const u8) api.PropertyBinding {
@@ -528,7 +528,10 @@ pub fn propertyBindingOf(comptime T: type, comptime exposed: []const []const u8)
                 const access = try patch.resolve(native.describe(T), path);
                 if (access.read_only) return error.ReadOnlyField;
                 const leaf = try valueToLeaf(arena, access.type_desc, value);
-                try patch.patchComponent(arena, world, entity, T, &.{.{ .path = path, .value = leaf }});
+                patch.patchExposedComponent(arena, world, entity, T, &.{.{ .path = path, .value = leaf }}) catch |err| switch (err) {
+                    error.NotEditable, error.TransientField => return error.ReadOnlyField,
+                    else => return err,
+                };
             }
         }.write,
     };

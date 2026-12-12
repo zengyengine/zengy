@@ -468,6 +468,8 @@ fn reconcile(allocator: std.mem.Allocator, ctx: LoadContext, live: Live, next: *
     }
     const doomed = try collectDoomed(scratch, ctx.world, live, plan.dropped);
 
+    try checkRemovalsAllowed(ctx, plan, doomed);
+
     const affected = countAffected(plan, entities, next.nodes.len);
     const scope: ?*assets.EntityAssetBindings = if (affected > 0) try requireScope(ctx) else null;
     var batch: Batch = .{
@@ -501,6 +503,16 @@ fn reconcile(allocator: std.mem.Allocator, ctx: LoadContext, live: Live, next: *
     };
     batch.finishAll();
     return .{ .entities = entities, .guids = guids };
+}
+
+/// Refuses, before any change, a reconcile that has to remove relationship edges while removals are frozen.
+/// Those removals run after the commit, where a refusal could no longer be rolled back.
+fn checkRemovalsAllowed(ctx: LoadContext, plan: Plan, doomed: []const EntityHandle) !void {
+    if (!ctx.world.relations.removals_frozen and !ctx.relations.removals_frozen) return;
+    if (plan.disconnects.len > 0) return error.RelationRemovalRefused;
+    for (doomed) |entity| {
+        if (ctx.world.relations.hasEdgesOf(entity) or ctx.relations.hasEdgesOf(entity)) return error.RelationRemovalRefused;
+    }
 }
 
 /// Decides every change of a reconcile without touching the World. Allocates only in `scratch`. Errors:

@@ -220,7 +220,7 @@ pub const RegisterError = error{
     InvalidNodeId,
     /// `version` is zero.
     InvalidNodeVersion,
-    /// A descriptor with the same `id` is already registered.
+    /// A descriptor with the same `id` is already registered and its lifetime is not revoked.
     DuplicateNodeType,
     /// More input pins than `graph.MAX_PINS_PER_NODE`.
     TooManyInputs,
@@ -245,7 +245,8 @@ pub const RegisterError = error{
 /// Index-stable store of node descriptors keyed by `NodeDescriptor.id`.
 ///
 /// Indices returned by `register` and `find` remain valid for the registry's lifetime; nothing is
-/// ever removed. Compiled plans store copies of the callbacks, not pointers into the registry, so
+/// ever removed. Registering the `id` of a revoked owner appends a new entry that `find` returns from
+/// then on. Compiled plans store copies of the callbacks, not pointers into the registry, so
 /// a plan does not need the registry after compilation. Optional callback lifetime tokens are
 /// retained by both registry and plans; destroying a registry does not revoke an owner.
 pub const NodeRegistry = struct {
@@ -278,7 +279,11 @@ pub const NodeRegistry = struct {
         }
         if (!graph.isValidIdentifier(desc.id)) return error.InvalidNodeId;
         if (desc.version == 0) return error.InvalidNodeVersion;
-        if (self.by_id.contains(desc.id)) return error.DuplicateNodeType;
+        if (self.by_id.get(desc.id)) |index| {
+            // A revoked generation can be replaced; plans compiled against it keep its token and stay refused.
+            const previous = self.entries.items[index].lifetime orelse return error.DuplicateNodeType;
+            if (previous.isActive()) return error.DuplicateNodeType;
+        }
         if (desc.inputs.len > graph.MAX_PINS_PER_NODE) return error.TooManyInputs;
         if (desc.params.len > graph.MAX_PARAMS_PER_NODE) return error.TooManyParams;
         if (desc.state_size > 256) return error.NodeStateTooLarge;
