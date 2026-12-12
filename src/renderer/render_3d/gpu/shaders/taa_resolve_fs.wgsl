@@ -27,6 +27,20 @@ var history_depth_texture: texture_2d<f32>;
 @group(1) @binding(0)
 var<uniform> params: TaaParams;
 
+// Bound HDR before accumulating moments. The same scale is applied to
+// every channel so a bright highlight retains its chromaticity.
+fn encodeHistory(rgb: vec3<f32>) -> vec3<f32> {
+    let c = max(rgb, vec3(0.0)) / (1.0 + max(0.0, max(rgb.r, max(rgb.g, rgb.b))));
+    let rb = 0.5 * (c.r + c.b);
+    return vec3(0.5 * (rb + c.g), 0.5 * (c.r - c.b), 0.5 * (c.g - rb));
+}
+
+fn decodeHistory(ycc: vec3<f32>) -> vec3<f32> {
+    let rb = ycc.x - ycc.z;
+    let c = max(vec3(rb + ycc.y, ycc.x + ycc.z, rb - ycc.y), vec3(0.0));
+    return c / max(1.0 - max(c.r, max(c.g, c.b)), 1.0 / 65504.0);
+}
+
 @fragment
 fn main(@builtin(position) position: vec4<f32>) -> FragmentOutput {
     let dimensions = max(vec2<i32>(params.dimensions_blend_history.xy), vec2<i32>(1));
@@ -61,21 +75,29 @@ fn main(@builtin(position) position: vec4<f32>) -> FragmentOutput {
         return output;
     }
 
-    var neighborhood_min = vec3<f32>(1e30);
-    var neighborhood_max = vec3<f32>(-1e30);
-    for (var y = -1; y <= 1; y += 1) {
-        for (var x = -1; x <= 1; x += 1) {
-            let sample_pixel = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), dimensions - vec2<i32>(1));
-            let sample_color = textureLoad(current_hdr, sample_pixel, 0).rgb;
-            neighborhood_min = min(neighborhood_min, sample_color);
-            neighborhood_max = max(neighborhood_max, sample_color);
+    var first = vec3(0.0);
+    var second = vec3(0.0);
+    var peak = vec3(0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let tap = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), dimensions - 1);
+            let rgb = textureLoad(current_hdr, tap, 0).rgb;
+            let c = encodeHistory(rgb);
+            first += c;
+            second += c * c;
+            peak = max(peak, rgb);
         }
     }
-
+    let mean = first / 9.0;
+    let sigma = sqrt(max(second / 9.0 - mean * mean, vec3(0.0)));
     let history = textureSampleLevel(history_hdr, history_hdr_sampler, previous_uv, 0.0);
-    let exposure_corrected_history = history.rgb * params.history_exposure.x;
-    let clipped_history = clamp(exposure_corrected_history, neighborhood_min, neighborhood_max);
+    let delta = encodeHistory(history.rgb * params.history_exposure.x) - mean;
+    // Clip along the line to the mean to preserve hue at the box boundary.
+    let extent = max(1.25 * sigma, vec3(1e-5));
+    let ratio = abs(delta) / extent;
+    let clipped = mean + delta / max(1.0, max(ratio.x, max(ratio.y, ratio.z)));
     let current_weight = clamp(params.dimensions_blend_history.z, 0.0, 1.0);
-    output.resolved_hdr = vec4<f32>(mix(clipped_history, current.rgb, current_weight), current.a);
+    let result = decodeHistory(mix(clipped, encodeHistory(current.rgb), current_weight));
+    output.resolved_hdr = vec4<f32>(min(result, peak), current.a);
     return output;
 }

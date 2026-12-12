@@ -500,3 +500,16 @@ test "dynamic GI hard ray budget includes relocation and visibility" {
     try testing.expect(stats.rays_cast<=100);
     try testing.expect(cursor>0);
 }
+
+test "SSGI interpolates across a surface without leaking sky or distant radiance" {
+    var hiz = prism.HiZPyramid.init(testing.allocator);
+    defer hiz.deinit();
+    try hiz.buildFromDepth(&.{ 0.5, 0.5, 1.0, 0.9 }, 2, 2);
+    const scene = [_][3]f32{ .{ 2, 0, 0 }, .{ 0, 2, 0 }, .{ 0, 0, 100 }, .{ 0, 0, 100 } };
+    const probe = [3]f32{ 0, 0, 1 };
+    const trace = helios.ssgi.SsgiTraceResult{ .hit = true, .hit_uv = .{ 0.5, 0.375 }, .hit_depth = 0.5, .confidence = 0.5 };
+    try testing.expectEqual([3]f32{ 0.5, 0.5, 0.5 }, helios.ssgi.resolveRadiance(&hiz, &scene, trace, probe));
+    var border = trace;
+    border.hit_uv = .{ 0, 0 };
+    try testing.expectEqual([3]f32{ 1, 0, 0.5 }, helios.ssgi.resolveRadiance(&hiz, &scene, border, probe));
+}

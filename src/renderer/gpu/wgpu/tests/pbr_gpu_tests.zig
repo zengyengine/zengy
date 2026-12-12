@@ -207,6 +207,43 @@ test "lit cube: sun-facing top is brighter than the side and the sky shows behin
     try std.testing.expect(luma(top) > luma(sky) * 0.5);
 }
 
+test "FXAA reduces squared contrast on a diagonal silhouette while preserving flat regions" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 2, 2.5, 4 }, 1.0);
+    data.post_process.bloom.enabled = false;
+    data.post_process.auto_exposure.enabled = false;
+    data.post_process.tonemap_mode = .neutral;
+    var energy: [2]f64 = @splat(0);
+    var sky: [2]f32 = undefined;
+    for ([_]pbr.AntiAliasingMode{ .none, .fxaa }, 0..) |mode, i| {
+        data.post_process.anti_aliasing = mode;
+        try backend.beginPbrFrame(backend.ctx, &data);
+        const model = math3d.Mat4.identity();
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0, 0, 0, 1 }, .roughness = 1 }, .{ 1, 1, 1, 1 });
+        const pixels = try f.renderFrame(128, 128, .rgba8_unorm);
+        defer std.testing.allocator.free(pixels);
+        sky[i] = luma(px(pixels, 128, 6, 6));
+        for (24..104) |row| {
+            const y: u32 = @intCast(row);
+            for (24..104) |col| {
+                const x: u32 = @intCast(col);
+                const m = luma(px(pixels, 128, x, y));
+                const dx = m - luma(px(pixels, 128, x + 1, y));
+                const dy = m - luma(px(pixels, 128, x, y + 1));
+                energy[i] += dx * dx + dy * dy;
+            }
+        }
+    }
+    std.debug.print("\n[pbr] diagonal edge energy: off={d:.0}, FXAA={d:.0}\n", .{ energy[0], energy[1] });
+    try std.testing.expect(energy[0] > 0 and energy[1] < 0.95 * energy[0]);
+    try std.testing.expectApproxEqAbs(sky[0], sky[1], 1);
+}
+
 test "pbr frame with no meshes still produces a sky and does not leak state across frames" {
     var f = try Fixture.init(std.testing.allocator);
     defer f.deinit();

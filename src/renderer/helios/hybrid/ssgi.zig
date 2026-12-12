@@ -98,17 +98,44 @@ pub fn traceHiZScreenSpace(
     return .{ .hit = false, .steps = step_limit, .confidence = 0.0 };
 }
 
-
-/// Screen-space radiance from a successful trace, with probe fallback on misses.
-/// Input is linear scene radiance, not tone-mapped or already accumulated indirect light.
+/// Bilinearly samples linear scene radiance, rejecting neighbors across depth
+/// discontinuities. Trace confidence blends the result with the probe fallback.
+/// Supply direct radiance before tonemapping or indirect accumulation.
 pub fn resolveRadiance(hiz: *const prism.HiZPyramid, scene: []const [3]f32, trace: SsgiTraceResult, fallback: [3]f32) [3]f32 {
     if (!trace.hit or hiz.base_width == 0 or hiz.base_height == 0 or scene.len < @as(usize, hiz.base_width) * hiz.base_height) return fallback;
     for (trace.hit_uv) |v| if (!std.math.isFinite(v) or v < 0 or v > 1) return fallback;
-    const x = @min(@as(u32, @intFromFloat(trace.hit_uv[0] * @as(f32, @floatFromInt(hiz.base_width)))), hiz.base_width - 1);
-    const y = @min(@as(u32, @intFromFloat(trace.hit_uv[1] * @as(f32, @floatFromInt(hiz.base_height)))), hiz.base_height - 1);
-    const color = scene[@as(usize, y) * hiz.base_width + x];
-    const confidence = if (std.math.isFinite(trace.confidence)) std.math.clamp(trace.confidence, 0, 1) else 0;
+    if (!std.math.isFinite(trace.confidence) or trace.confidence <= 0) return fallback;
+    const width: f32 = @floatFromInt(hiz.base_width);
+    const height: f32 = @floatFromInt(hiz.base_height);
+    const u = trace.hit_uv[0] * width;
+    const v = trace.hit_uv[1] * height;
+    const x = @min(@as(u32, @intFromFloat(u)), hiz.base_width - 1);
+    const y = @min(@as(u32, @intFromFloat(v)), hiz.base_height - 1);
+    const depth = hiz.sampleMip(0, x, y) orelse return fallback;
+    if (!std.math.isFinite(depth) or depth >= 1) return fallback;
+    const tolerance = @max(0.0006, 0.015 * (1.0 - depth));
+    const fx = u - 0.5 - @floor(u - 0.5);
+    const fy = v - 0.5 - @floor(v - 0.5);
+    const x0 = @as(i64, @intFromFloat(@floor(u - 0.5)));
+    const y0 = @as(i64, @intFromFloat(@floor(v - 0.5)));
+    var weights: [3]f32 = @splat(0);
     var result = fallback;
-    inline for (0..3) |i| if (std.math.isFinite(color[i])) { result[i] = fallback[i] * (1-confidence) + @max(color[i], 0) * confidence; };
+    for (0..4) |i| {
+        const dx: i64 = @intCast(i & 1);
+        const dy: i64 = @intCast(i >> 1);
+        const sx: u32 = @intCast(std.math.clamp(x0 + dx, 0, @as(i64, hiz.base_width) - 1));
+        const sy: u32 = @intCast(std.math.clamp(y0 + dy, 0, @as(i64, hiz.base_height) - 1));
+        const z = hiz.sampleMip(0, sx, sy) orelse continue;
+        if (!std.math.isFinite(z) or z >= 1 or @abs(z - depth) > tolerance) continue;
+        const w = (if (dx == 0) 1 - fx else fx) * (if (dy == 0) 1 - fy else fy);
+        if (w <= 0) continue;
+        const color = scene[@as(usize, sy) * hiz.base_width + sx];
+        for (color, 0..) |channel, c| {
+            if (!std.math.isFinite(channel)) continue;
+            weights[c] += w;
+            result[c] = std.math.lerp(result[c], @max(0, channel), w / weights[c]);
+        }
+    }
+    for (&result, fallback) |*channel, probe| channel.* = std.math.lerp(probe, channel.*, @min(trace.confidence, 1));
     return result;
 }
