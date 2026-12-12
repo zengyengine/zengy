@@ -855,7 +855,8 @@ pub const App = struct {
     /// the parent is read-only metadata attached with `attachSharedMetadata`, and resources leased with
     /// `leaseResourceToSubApp`. A `manual` child runs
     /// only through `tickSubApp`; a `fixed_with_parent` child is ticked once per parent fixed step, inside
-    /// `tick` and `tickFixed` (see `SubAppRunMode`). The run mode is fixed here. Errors: `TooManySubApps`,
+    /// `tick` and `tickFixed` (see `SubAppRunMode`). A `fixed_with_parent` child created while a fixed step is
+    /// executing begins stepping on the next parent fixed step. The run mode is fixed here. Errors: `TooManySubApps`,
     /// `OutOfMemory`.
     pub fn createSubApp(self: *App, options: sub_app_mod.SubAppOptions) !sub_app_mod.SubAppId {
         return self.sub_apps.create(options, self.active_plugin_owner_id);
@@ -869,7 +870,7 @@ pub const App = struct {
     /// Sets the extractor that `extractSubApp` runs for `id`.
     pub fn setSubAppExtractor(self: *App, id: sub_app_mod.SubAppId, extractor: sub_app_mod.Extractor) !void {
         const child = self.sub_apps.find(id) orelse return error.StaleSubAppId;
-        if (child.busy) return error.SubAppBusy;
+        if (child.busy or child.destroying) return error.SubAppBusy;
         child.extractor = extractor;
     }
 
@@ -955,7 +956,7 @@ pub const App = struct {
     /// `StaleSharedMetadataId`, `SharedMetadataAlreadyAttached`, `OutOfMemory`.
     pub fn attachSharedMetadata(self: *App, child: sub_app_mod.SubAppId, id: sub_app_mod.SharedMetadataId) !void {
         const target = self.sub_apps.find(child) orelse return error.StaleSubAppId;
-        if (target.busy) return error.SubAppBusy;
+        if (target.busy or target.destroying) return error.SubAppBusy;
         try self.shared_metadata.attachTo(target, id);
     }
 
@@ -963,7 +964,7 @@ pub const App = struct {
     /// `SharedMetadataNotAttached`.
     pub fn detachSharedMetadata(self: *App, child: sub_app_mod.SubAppId, id: sub_app_mod.SharedMetadataId) !void {
         const target = self.sub_apps.find(child) orelse return error.StaleSubAppId;
-        if (target.busy) return error.SubAppBusy;
+        if (target.busy or target.destroying) return error.SubAppBusy;
         try sub_app_mod.SharedMetadataRegistry.detachFrom(target, id);
     }
 

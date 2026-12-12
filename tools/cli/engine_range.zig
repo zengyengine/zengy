@@ -53,16 +53,6 @@ fn parseComparator(text: []const u8) Error!Comparator {
     return .{ .op = op, .version = version };
 }
 
-fn core(major: usize, minor: usize, patch: usize) std.SemanticVersion {
-    return .{ .major = major, .minor = minor, .patch = patch };
-}
-
-fn caretUpper(v: std.SemanticVersion) std.SemanticVersion {
-    if (v.major > 0) return core(v.major + 1, 0, 0);
-    if (v.minor > 0) return core(0, v.minor + 1, 0);
-    return core(0, 0, v.patch + 1);
-}
-
 fn holds(c: Comparator, version: std.SemanticVersion) bool {
     const order = std.SemanticVersion.order;
     return switch (c.op) {
@@ -71,8 +61,15 @@ fn holds(c: Comparator, version: std.SemanticVersion) bool {
         .gt => order(version, c.version) == .gt,
         .le => order(version, c.version) != .gt,
         .lt => order(version, c.version) == .lt,
-        .caret => order(version, c.version) != .lt and order(version, caretUpper(c.version)) == .lt,
-        .tilde => order(version, c.version) != .lt and order(version, core(c.version.major, c.version.minor + 1, 0)) == .lt,
+        .caret => blk: {
+            if (order(version, c.version) == .lt) break :blk false;
+            if (c.version.major > 0) break :blk version.major == c.version.major;
+            if (c.version.minor > 0) break :blk version.major == 0 and version.minor == c.version.minor;
+            break :blk version.major == 0 and version.minor == 0 and version.patch == c.version.patch;
+        },
+        .tilde => order(version, c.version) != .lt and
+            version.major == c.version.major and
+            version.minor == c.version.minor,
     };
 }
 
@@ -154,4 +151,43 @@ test "invalid ranges are rejected" {
     for (bad) |range| try std.testing.expectError(error.InvalidEngineRange, validate(range));
     try validate("^0.4.0");
     try std.testing.expectError(error.InvalidEngineRange, satisfies("^0.4.0", "not-a-version"));
+}
+
+test "ZG-006 maximum representable version components do not overflow in caret, tilde, or compound ranges" {
+    const max = std.math.maxInt(usize);
+    var range_buf: [128]u8 = undefined;
+    var ver_buf: [128]u8 = undefined;
+
+    const caret_patch = try std.fmt.bufPrint(&range_buf, "^0.0.{d}", .{max});
+    try std.testing.expect(try satisfies(caret_patch, caret_patch[1..]));
+    try std.testing.expect(!try satisfies(caret_patch, "0.0.0"));
+    try std.testing.expect(try satisfies(caret_patch[1..], caret_patch[1..]));
+
+    const caret_minor = try std.fmt.bufPrint(&range_buf, "^0.{d}.0", .{max});
+    try std.testing.expect(try satisfies(caret_minor, caret_minor[1..]));
+    const caret_minor_match = try std.fmt.bufPrint(&ver_buf, "0.{d}.9", .{max});
+    try std.testing.expect(try satisfies(caret_minor, caret_minor_match));
+    try std.testing.expect(!try satisfies(caret_minor, "0.4.0"));
+
+    const caret_major = try std.fmt.bufPrint(&range_buf, "^{d}.0.0", .{max});
+    try std.testing.expect(try satisfies(caret_major, caret_major[1..]));
+    const caret_major_match = try std.fmt.bufPrint(&ver_buf, "{d}.5.2", .{max});
+    try std.testing.expect(try satisfies(caret_major, caret_major_match));
+    try std.testing.expect(!try satisfies(caret_major, "1.0.0"));
+
+    const tilde_minor = try std.fmt.bufPrint(&range_buf, "~1.{d}.0", .{max});
+    try std.testing.expect(try satisfies(tilde_minor, tilde_minor[1..]));
+    const tilde_minor_match = try std.fmt.bufPrint(&ver_buf, "1.{d}.42", .{max});
+    try std.testing.expect(try satisfies(tilde_minor, tilde_minor_match));
+    try std.testing.expect(!try satisfies(tilde_minor, "2.0.0"));
+
+    const tilde_major_minor = try std.fmt.bufPrint(&range_buf, "~{d}.{d}.0", .{ max, max });
+    try std.testing.expect(try satisfies(tilde_major_minor, tilde_major_minor[1..]));
+    try std.testing.expect(!try satisfies(tilde_major_minor, "0.4.0"));
+
+    const compound = try std.fmt.bufPrint(&range_buf, ">=0.4.0, ^0.0.{d}", .{max});
+    try std.testing.expect(!try satisfies(compound, "0.4.0"));
+    const compound_match = try std.fmt.bufPrint(&range_buf, "^{d}.0.0, >=0.4.0", .{max});
+    const compound_target = try std.fmt.bufPrint(&ver_buf, "{d}.5.2", .{max});
+    try std.testing.expect(try satisfies(compound_match, compound_target));
 }

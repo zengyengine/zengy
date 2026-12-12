@@ -23,6 +23,13 @@ def api(path, allow_missing=False):
             return None
         raise
 
+REQUIRED_OFFICIAL_PACKAGE_JOBS = (
+    "Full engine validation / Official packages (ubuntu-24.04)",
+    "Full engine validation / Official packages (macos-15)",
+    "Full engine validation / Official packages (windows-2025)",
+)
+
+
 def verify_run(run, jobs, target):
     if (run.get("path") != ".github/workflows/ci.yml"
         or run.get("head_sha") != target
@@ -35,9 +42,10 @@ def verify_run(run, jobs, target):
         raise ValueError("Aggregate Gate is missing or did not pass")
     required = ("Full engine validation /", "CLI validation /", "WGPU validation /",
                 "independence /", "community /", "ecosystem /", "distribution /")
-    if not any(j["name"] == "Full engine validation / Explicit official package integration tests"
-               and j["conclusion"] == "success" for j in jobs):
-        raise ValueError("Official package integration tests missing or unsuccessful")
+    for job_name in REQUIRED_OFFICIAL_PACKAGE_JOBS:
+        matches = [j for j in jobs if j["name"] == job_name]
+        if not matches or any(j["conclusion"] != "success" for j in matches):
+            raise ValueError("Official package integration tests missing or unsuccessful: " + job_name)
     for prefix in required:
         selected = [j for j in jobs if j["name"].startswith(prefix)]
         if not selected or any(j["conclusion"] != "success" for j in selected):

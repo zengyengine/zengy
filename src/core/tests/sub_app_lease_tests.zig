@@ -392,3 +392,47 @@ test "A04 lease: a handoff that cannot publish every resource publishes none" {
     try app.releaseSubAppLease(first);
     try app.releaseSubAppLease(second);
 }
+
+test "ZG-008 lease: repeated acquire and release recycles slots without linear storage growth and keeps old ids stale" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(Counter, .{ .value = 1 });
+    try app.resources.insert(Second, .{ .value = 2 });
+    try app.initialize();
+
+    const child = try app.createSubApp(.{ .name = "lease.recycle" });
+    var stale_handles: [4]engine.SubAppLeaseId = undefined;
+    var stale_count: usize = 0;
+
+    for (0..100_000) |i| {
+        const lease = try app.leaseResourceToSubApp(child, Counter, .read_only_snapshot);
+        if (i == 0 or i == 1 or i == 50_000 or i == 99_999) {
+            stale_handles[stale_count] = lease;
+            stale_count += 1;
+        }
+        try app.releaseSubAppLease(lease);
+    }
+
+    for (stale_handles[0..stale_count]) |stale| {
+        try testing.expectError(error.StaleSubAppLeaseId, app.releaseSubAppLease(stale));
+    }
+    try testing.expect(app.sub_apps.leases.items.len <= 2);
+    try testing.expect(app.sub_apps.leases.capacity <= 8);
+
+    // Interleaved concurrent leases reuse freed slots without leaking or corrupting the sibling lease.
+    const a = try app.leaseResourceToSubApp(child, Counter, .read_only_snapshot);
+    const b = try app.leaseResourceToSubApp(child, Second, .handoff);
+    try app.releaseSubAppLease(a);
+    const c = try app.leaseResourceToSubApp(child, Counter, .handoff);
+    try testing.expectEqual(a.index, c.index);
+    try testing.expect(c.generation != a.generation);
+    try testing.expectError(error.StaleSubAppLeaseId, app.releaseSubAppLease(a));
+    try testing.expect(app.sub_apps.leases.items.len <= 2);
+
+    try app.releaseSubAppLease(b);
+    try app.releaseSubAppLease(c);
+
+    // SubApp slots themselves are never reused so WorldId indices stay unique.
+    const other_child = try app.createSubApp(.{ .name = "lease.other" });
+    try testing.expect(other_child.index != child.index);
+}
