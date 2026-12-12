@@ -74,6 +74,28 @@ def main():
             f"    os.execv({shutil.which('curl')!r}, [{shutil.which('curl')!r}, *sys.argv[1:]])\n"
         )
         curl.chmod(0o755)
+        # The CLI resolves official packages from their newest vX.Y.Z tag. Candidates are not tagged, so
+        # present each candidate commit as v{PACKAGE_VERSION} for ls-remote only; every fetch stays real.
+        git = bin_dir / "git"
+        candidate_tags = {f"https://github.com/zengyengine/{name}": commit for name, _, _, commit, _ in CANDIDATES}
+        git.write_text(
+            "#!/usr/bin/env python3\nimport os, subprocess, sys\n"
+            f"REAL = {shutil.which('git')!r}\nCANDIDATES = {candidate_tags!r}\nTAG = 'refs/tags/v{PACKAGE_VERSION}'\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] == ['ls-remote']:\n"
+            "    repo = next((a for a in args[1:] if a in CANDIDATES), None)\n"
+            "    if repo:\n"
+            "        tags = [a for a in args[1:] if a.startswith('refs/tags/')]\n"
+            "        if '--tags' in args:\n"
+            "            real = subprocess.run([REAL, *args], stdout=subprocess.PIPE, text=True).stdout\n"
+            "            sys.stdout.write(real + CANDIDATES[repo] + '\\t' + TAG + '\\n')\n"
+            "            sys.exit(0)\n"
+            "        if tags and tags[0] == TAG:\n"
+            "            sys.stdout.write(CANDIDATES[repo] + '\\t' + TAG + '\\n')\n"
+            "            sys.exit(0)\n"
+            "os.execv(REAL, [REAL, *args])\n"
+        )
+        git.chmod(0o755)
         env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
         env["ZENGY_SDK_SOURCE"] = str(sdk)
         env["ZENGY_FORK"] = str(sdk)
