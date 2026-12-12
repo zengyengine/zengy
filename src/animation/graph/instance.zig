@@ -405,7 +405,7 @@ pub const GraphInstance = struct {
         }
         self.dropped_events += self.staged_event_drops;
         self.staged_event_len = 0;
-        self.collectClipMarkers(previous_time_s, next_time_s, !self.has_evaluated);
+        self.collectClipMarkers(previous_time_s, next_time_s, delta_s, !self.has_evaluated);
         self.time_s = next_time_s;
         self.has_evaluated = true;
         return value;
@@ -435,8 +435,11 @@ pub const GraphInstance = struct {
         self.event_len += 1;
     }
 
-    fn collectClipMarkers(self: *GraphInstance, previous_time_s: f64, next_time_s: f64, first_evaluation: bool) void {
+    fn collectClipMarkers(self: *GraphInstance, previous_time_s: f64, next_time_s: f64, delta_s: f32, first_evaluation: bool) void {
         var marker_visits: usize = 0;
+        var cycle_visits: usize = 0;
+        const max_exact_cycle: u64 = @as(u64, 1) << 53;
+        const max_exact_cycle_f: f64 = @floatFromInt(max_exact_cycle);
         for (self.plan.steps, 0..) |step, step_index| {
             if (!std.mem.eql(u8, step.type_id, @import("builtins.zig").CLIP_EVENTS_ID)) continue;
             const clip_ref: graph.AssetRef(graph.AnimationClip) = switch (step.params[0]) {
@@ -448,23 +451,50 @@ pub const GraphInstance = struct {
                 else => false,
             };
             const clip = self.clip_payloads[step_index] orelse continue;
+            if (clip.events.items.len == 0) continue;
             const clip_hash = std.hash.Wyhash.hash(0, clip_ref.uri);
             const node_hash = std.hash.Wyhash.hash(0, step.node_name);
             if (looping and clip.duration_s > 0) {
-                var cycle = @floor(previous_time_s / @as(f64, clip.duration_s));
-                const last_cycle = @floor(next_time_s / @as(f64, clip.duration_s));
-                while (cycle <= last_cycle) : (cycle += 1) {
+                const duration: f64 = @as(f64, clip.duration_s);
+                const first_cycle_f = @floor(previous_time_s / duration);
+                const last_cycle_f = @floor(next_time_s / duration);
+                if (!std.math.isFinite(first_cycle_f) or first_cycle_f < 0 or first_cycle_f >= max_exact_cycle_f) {
+                    if (first_evaluation or delta_s > 0 or next_time_s > previous_time_s) self.dropped_events += 1;
+                    return;
+                }
+                const first_cycle: u64 = @intFromFloat(first_cycle_f);
+                const truncated_range = !std.math.isFinite(last_cycle_f) or last_cycle_f > max_exact_cycle_f;
+                const last_cycle: u64 = if (truncated_range)
+                    max_exact_cycle
+                else if (last_cycle_f < 0)
+                    0
+                else
+                    @intFromFloat(last_cycle_f);
+                var cycle: u64 = first_cycle;
+                while (cycle <= last_cycle) {
+                    cycle_visits += 1;
+                    if (cycle_visits > marker_scan_budget) {
+                        self.dropped_events += 1;
+                        return;
+                    }
+                    const cycle_start = @as(f64, @floatFromInt(cycle)) * duration;
                     for (clip.events.items) |marker| {
                         marker_visits += 1;
                         if (marker_visits > marker_scan_budget) {
                             self.dropped_events += 1;
                             return;
                         }
-                        const absolute_time = cycle * @as(f64, clip.duration_s) + @as(f64, marker.time_s);
+                        const absolute_time = cycle_start + @as(f64, marker.time_s);
                         const crossed = (first_evaluation and absolute_time == 0) or
                             (absolute_time > previous_time_s and absolute_time <= next_time_s);
                         if (crossed) self.queueClipMarker(marker, node_hash, clip_hash);
                     }
+                    if (cycle == last_cycle) break;
+                    cycle += 1;
+                }
+                if (truncated_range) {
+                    self.dropped_events += 1;
+                    return;
                 }
             } else {
                 for (clip.events.items) |marker| {

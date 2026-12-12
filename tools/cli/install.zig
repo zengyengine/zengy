@@ -422,8 +422,14 @@ const ManagedPlanner = struct {
 
     const Fetch = struct {
         commit: *const fn (allocator: std.mem.Allocator, io: std.Io, source: @import("community_source.zig").Source) anyerror![]const u8 = @import("community_source.zig").resolveCommit,
+        version_tags: *const fn (allocator: std.mem.Allocator, io: std.Io, repository: []const u8) anyerror![]@import("community_source.zig").VersionTag = @import("community_source.zig").listVersionTagsDescending,
         archive_hash: *const fn (allocator: std.mem.Allocator, io: std.Io, url: []const u8) anyerror![]u8 = fetchArchiveHash,
         manifest: *const fn (allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) anyerror![]const u8 = integrationManifest,
+    };
+
+    const PrefetchedRemote = struct {
+        commit: []const u8,
+        manifest_bytes: []const u8,
     };
 
     fn record(self: *ManagedPlanner, package: OfficialPackageInfo, bytes: []const u8) !void {
@@ -450,23 +456,89 @@ const ManagedPlanner = struct {
     }
 
     /// Resolves an official `name` or `name@version` and applies the lock pin, if any.
+    /// For unlocked bare `name` requests, selects the newest stable tag whose `engine` range satisfies
+    /// `self.lock.sdk_version`.
     fn visitOfficial(self: *ManagedPlanner, spec: []const u8, depth: usize, expected: ?pkg_manifest.PackageRequirement) !OfficialPackageInfo {
         const at = std.mem.indexOfScalar(u8, spec, '@');
         const name = if (at) |index| spec[0..index] else spec;
+        const requested: ?[]const u8 = if (at) |index| spec[index + 1 ..] else null;
         for (self.selected.items) |existing| {
             if (!std.mem.eql(u8, existing.name, name)) continue;
-            if (at) |index| if (!std.mem.eql(u8, spec[index + 1 ..], existing.version)) return error.PackageVersionConflict;
+            if (requested) |version| if (!std.mem.eql(u8, version, existing.version)) return error.PackageVersionConflict;
             return existing;
         }
-        const request = try officialRequest(self.a, self.io, self.lock, spec);
-        const package = try self.visit(request.source, false, depth, expected);
-        if (request.locked_commit) |commit| {
-            if (!std.mem.eql(u8, package.commit, commit)) return error.PackageLockConflict;
+        for (self.lock.packages) |entry| {
+            if (!std.mem.eql(u8, entry.name, name)) continue;
+            if (requested) |version| {
+                if (!std.mem.eql(u8, version, entry.version)) return error.PackageLockConflict;
+            }
+            const source_spec = try std.fmt.allocPrint(self.a, "zengyengine/{s}@v{s}", .{ name, entry.version });
+            const package = try self.visit(source_spec, false, depth, expected);
+            if (!std.mem.eql(u8, package.commit, entry.commit)) return error.PackageLockConflict;
+            return package;
         }
-        return package;
+        if (requested) |version| {
+            const source_spec = try std.fmt.allocPrint(self.a, "zengyengine/{s}@v{s}", .{ name, version });
+            return self.visit(source_spec, false, depth, expected);
+        }
+
+        const repository = try std.fmt.allocPrint(self.a, "https://github.com/zengyengine/{s}", .{name});
+        const tags = try self.fetch.version_tags(self.a, self.io, repository);
+        defer Sources.freeVersionTags(self.a, tags);
+        var saw_incompatible = false;
+        var first_err: ?anyerror = null;
+        for (tags) |tag| {
+            const probe: OfficialPackageInfo = .{
+                .name = name,
+                .module = "",
+                .summary = "",
+                .repository = repository,
+                .kind = .zig_module,
+                .commit = tag.commit,
+                .community = true,
+            };
+            const bytes = self.fetch.manifest(self.a, self.io, probe) catch |err| switch (err) {
+                error.MissingIntegrationMetadata, error.PackageManifestTooLarge => {
+                    if (first_err == null) first_err = err;
+                    continue;
+                },
+                else => return err,
+            };
+            const metadata = pkg_manifest.parse(self.a, bytes) catch |err| {
+                if (first_err == null) first_err = err;
+                continue;
+            };
+            if (metadata.integration == null) {
+                if (first_err == null) first_err = error.MissingIntegrationMetadata;
+                continue;
+            }
+            if (!(engine_range.satisfies(metadata.engine, self.lock.sdk_version) catch false)) {
+                saw_incompatible = true;
+                continue;
+            }
+            const source_spec = try std.fmt.allocPrint(self.a, "zengyengine/{s}@{s}", .{ name, tag.tag });
+            return self.visitPrefetched(source_spec, false, depth, expected, .{
+                .commit = tag.commit,
+                .manifest_bytes = bytes,
+            });
+        }
+        if (saw_incompatible) return error.IncompatibleCommunitySdk;
+        if (first_err) |err| return err;
+        return error.CommunityTagNotFound;
     }
 
     fn visit(self: *ManagedPlanner, spec: []const u8, local: bool, depth: usize, expected: ?pkg_manifest.PackageRequirement) anyerror!OfficialPackageInfo {
+        return self.visitPrefetched(spec, local, depth, expected, null);
+    }
+
+    fn visitPrefetched(
+        self: *ManagedPlanner,
+        spec: []const u8,
+        local: bool,
+        depth: usize,
+        expected: ?pkg_manifest.PackageRequirement,
+        prefetched: ?PrefetchedRemote,
+    ) anyerror!OfficialPackageInfo {
         if (depth > 128 or self.visits >= 2048) return error.PackageGraphTooLarge;
         self.visits += 1;
         const a = self.a;
@@ -487,11 +559,11 @@ const ManagedPlanner = struct {
         } else blk: {
             const source = try Sources.parse(a, spec);
             package.repository = source.repository;
-            package.commit = try self.fetch.commit(a, io, source);
+            package.commit = if (prefetched) |p| try a.dupe(u8, p.commit) else try self.fetch.commit(a, io, source);
             package.url = try std.fmt.allocPrint(a, "{s}/archive/{s}.tar.gz", .{ source.repository, package.commit });
             package.community = true;
             package.zig_hash = try self.fetch.archive_hash(a, io, package.url);
-            break :blk try self.fetch.manifest(a, io, package);
+            break :blk if (prefetched) |p| p.manifest_bytes else try self.fetch.manifest(a, io, package);
         };
         const metadata = try pkg_manifest.parse(a, bytes);
         const integration = metadata.integration orelse return error.MissingIntegrationMetadata;
@@ -1460,6 +1532,12 @@ const planner_commit_cycle_b = "5555555555555555555555555555555555555555";
 const planner_commit_conflict_a = "6666666666666666666666666666666666666666";
 const planner_commit_conflict_root = "7777777777777777777777777777777777777777";
 
+const planner_commit_compat_01 = "8888888888888888888888888888888888888888";
+const planner_commit_compat_02 = "9999999999999999999999999999999999999999";
+const planner_commit_compat_03 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const planner_commit_future_01 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const planner_commit_future_02 = "cccccccccccccccccccccccccccccccccccccccc";
+
 const planner_fixtures = [_]PlannerFixture{
     .{ .repository = "https://github.com/zengyengine/base", .reference = "v1.0.0", .commit = planner_commit_b1,
        .manifest = "name = \"base\"\nversion = \"1.0.0\"\nengine = \"0.4.0\"\n[integration]\nregistration = \"static\"\nmodule = \"base_mod\"\nentry = \"module\"\n" },
@@ -1475,6 +1553,16 @@ const planner_fixtures = [_]PlannerFixture{
        .manifest = "name = \"conflict-a\"\nversion = \"1.0.0\"\nengine = \"0.4.0\"\n[integration]\nregistration = \"static\"\nmodule = \"conflict_a\"\nentry = \"module\"\n[[requires]]\nname = \"base\"\nversion = \"2.0.0\"\n" },
     .{ .repository = "https://github.com/zengyengine/conflict-root", .reference = "v1.0.0", .commit = planner_commit_conflict_root,
        .manifest = "name = \"conflict-root\"\nversion = \"1.0.0\"\nengine = \"0.4.0\"\n[integration]\nregistration = \"static\"\nmodule = \"conflict_root\"\nentry = \"module\"\n[[requires]]\nname = \"conflict-a\"\nversion = \"1.0.0\"\n[[requires]]\nname = \"base\"\nversion = \"1.0.0\"\n" },
+    .{ .repository = "https://github.com/zengyengine/compat", .reference = "v0.1.0", .commit = planner_commit_compat_01,
+       .manifest = "name = \"compat\"\nversion = \"0.1.0\"\nengine = \"^0.4.0\"\n[integration]\nregistration = \"static\"\nmodule = \"compat_mod\"\nentry = \"module\"\n" },
+    .{ .repository = "https://github.com/zengyengine/compat", .reference = "v0.2.0", .commit = planner_commit_compat_02,
+       .manifest = "name = \"compat\"\nversion = \"0.2.0\"\nengine = \"^0.4.0\"\n[integration]\nregistration = \"static\"\nmodule = \"compat_mod\"\nentry = \"module\"\n" },
+    .{ .repository = "https://github.com/zengyengine/compat", .reference = "v0.3.0", .commit = planner_commit_compat_03,
+       .manifest = "name = \"compat\"\nversion = \"0.3.0\"\nengine = \"^0.5.0\"\n[integration]\nregistration = \"static\"\nmodule = \"compat_mod\"\nentry = \"module\"\n" },
+    .{ .repository = "https://github.com/zengyengine/future-only", .reference = "v0.1.0", .commit = planner_commit_future_01,
+       .manifest = "name = \"future-only\"\nversion = \"0.1.0\"\nengine = \"^0.3.0\"\n[integration]\nregistration = \"static\"\nmodule = \"future_only\"\nentry = \"module\"\n" },
+    .{ .repository = "https://github.com/zengyengine/future-only", .reference = "v0.2.0", .commit = planner_commit_future_02,
+       .manifest = "name = \"future-only\"\nversion = \"0.2.0\"\nengine = \"^0.5.0\"\n[integration]\nregistration = \"static\"\nmodule = \"future_only\"\nentry = \"module\"\n" },
 };
 
 fn plannerFakeCommit(allocator: std.mem.Allocator, io: std.Io, source: @import("community_source.zig").Source) anyerror![]const u8 {
@@ -1484,6 +1572,21 @@ fn plannerFakeCommit(allocator: std.mem.Allocator, io: std.Io, source: @import("
         if (std.mem.eql(u8, fixture.repository, source.repository) and std.mem.eql(u8, fixture.reference, source.reference)) return fixture.commit;
     }
     return error.CommunityTagNotFound;
+}
+
+fn plannerFakeVersionTags(allocator: std.mem.Allocator, io: std.Io, repository: []const u8) anyerror![]@import("community_source.zig").VersionTag {
+    _ = io;
+    const Sources = @import("community_source.zig");
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    for (planner_fixtures) |fixture| {
+        if (!std.mem.eql(u8, fixture.repository, repository)) continue;
+        try buf.appendSlice(allocator, fixture.commit);
+        try buf.appendSlice(allocator, "\trefs/tags/");
+        try buf.appendSlice(allocator, fixture.reference);
+        try buf.append(allocator, '\n');
+    }
+    return Sources.stableVersionTagsDescending(allocator, buf.items);
 }
 
 fn plannerFakeHash(allocator: std.mem.Allocator, io: std.Io, url: []const u8) anyerror![]u8 {
@@ -1503,6 +1606,7 @@ fn plannerFakeManifest(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPa
 fn plannerForTest(a: std.mem.Allocator, lock: @import("catalog.zig").Lock) ManagedPlanner {
     return .{ .a = a, .io = std.testing.io, .lock = lock, .fetch = .{
         .commit = plannerFakeCommit,
+        .version_tags = plannerFakeVersionTags,
         .archive_hash = plannerFakeHash,
         .manifest = plannerFakeManifest,
     } };
@@ -1545,4 +1649,48 @@ test "planner refuses a locked package whose commit changed" {
     }} };
     var planner = plannerForTest(arena.allocator(), lock);
     try std.testing.expectError(error.PackageLockConflict, planner.visitOfficial("base", 0, null));
+}
+
+test "ZG-009 bare official resolution selects the newest SDK-compatible tag and skips incompatible newer tags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var planner = plannerForTest(arena.allocator(), .{ .sdk_version = "0.4.0" });
+    const selected = try planner.visitOfficial("compat", 0, null);
+    try std.testing.expectEqualStrings("compat", selected.name);
+    try std.testing.expectEqualStrings("0.2.0", selected.version);
+    try std.testing.expectEqualStrings(planner_commit_compat_02, selected.commit);
+}
+
+test "ZG-009 bare official resolution fails with IncompatibleCommunitySdk when no tag supports the current SDK" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var planner = plannerForTest(arena.allocator(), .{ .sdk_version = "0.4.0" });
+    try std.testing.expectError(error.IncompatibleCommunitySdk, planner.visitOfficial("future-only", 0, null));
+}
+
+test "ZG-009 explicit incompatible version request still fails with IncompatibleCommunitySdk" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var planner = plannerForTest(arena.allocator(), .{ .sdk_version = "0.4.0" });
+    try std.testing.expectError(error.IncompatibleCommunitySdk, planner.visitOfficial("compat@0.3.0", 0, null));
+}
+
+test "ZG-009 locked package retains its pinned version even when a newer compatible tag exists" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const lock: @import("catalog.zig").Lock = .{
+        .sdk_version = "0.4.0",
+        .packages = &.{.{
+            .name = "compat",
+            .version = "0.1.0",
+            .module = "compat_mod",
+            .kind = .zig_module,
+            .commit = planner_commit_compat_01,
+            .zig_hash = "gameplay_tags-0.1.0-cWqrsu_mAACms3bq0mvyb0HXHocfQAkPNtCJdxr0fque",
+        }},
+    };
+    var planner = plannerForTest(arena.allocator(), lock);
+    const selected = try planner.visitOfficial("compat", 0, null);
+    try std.testing.expectEqualStrings("0.1.0", selected.version);
+    try std.testing.expectEqualStrings(planner_commit_compat_01, selected.commit);
 }

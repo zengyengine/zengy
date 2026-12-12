@@ -1590,3 +1590,135 @@ test "node state is restored when a later node fails" {
     _ = try instance.evaluate(0.1);
     try testing.expectEqual(@as(u8, 1), CountingState.seen);
 }
+
+const PersistentState = struct {
+    fn countPose(ctx: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+        ctx.node_state[0] += 1;
+        return .{ .pose = poseAt(@floatFromInt(ctx.node_state[0])) };
+    }
+
+    fn countBigPose(ctx: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+        ctx.node_state[ctx.node_state.len - 1] += 1;
+        return .{ .pose = poseAt(@floatFromInt(ctx.node_state[ctx.node_state.len - 1])) };
+    }
+};
+
+test "ZG-005 GraphEvaluator rejects plans requiring more node state than prepared" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    _ = try registry.register(.{
+        .id = "test.persistent_count",
+        .state_size = 1,
+        .output = .{ .name = "out", .pin_type = .pose },
+        .evaluate = PersistentState.countPose,
+    });
+
+    var builder_a = animation.GraphBuilder.init(testing.allocator);
+    defer builder_a.deinit();
+    try addConstPose(&builder_a, "pose", 1);
+    try builder_a.addNode("result", builtins.OUTPUT_ID, &.{});
+    try builder_a.connect("pose", "out", "result", "in");
+    try builder_a.setOutput("result");
+    var asset_a = builder_a.finish();
+    defer asset_a.deinit();
+    var plan_a = try animation.compileGraph(testing.allocator, &registry, &asset_a, null);
+    defer plan_a.deinit();
+
+    var builder_b = animation.GraphBuilder.init(testing.allocator);
+    defer builder_b.deinit();
+    try builder_b.addNode("stateful", "test.persistent_count", &.{});
+    try builder_b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try builder_b.connect("stateful", "out", "result", "in");
+    try builder_b.setOutput("result");
+    var asset_b = builder_b.finish();
+    defer asset_b.deinit();
+    var plan_b = try animation.compileGraph(testing.allocator, &registry, &asset_b, null);
+    defer plan_b.deinit();
+
+    try testing.expectEqual(plan_a.slot_count, plan_b.slot_count);
+    try testing.expectEqual(@as(u32, 0), plan_a.state_bytes);
+    try testing.expect(plan_b.state_bytes > 0);
+
+    var eval = animation.GraphEvaluator.init(testing.allocator);
+    defer eval.deinit();
+    try eval.prepare(&plan_a);
+    try testing.expectError(error.PlanNotPrepared, eval.evaluate(&plan_b, &.{}, 0.1, 0.1));
+    try testing.expectApproxEqAbs(@as(f32, 1), (try eval.evaluate(&plan_a, &.{}, 0.1, 0.1)).pose.translation[0], 0.0001);
+}
+
+test "ZG-005 GraphEvaluator.prepare is transactional on OOM and keeps previously prepared plan and state" {
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    _ = try registry.register(.{
+        .id = "test.small_state",
+        .state_size = 1,
+        .output = .{ .name = "out", .pin_type = .pose },
+        .evaluate = PersistentState.countPose,
+    });
+    _ = try registry.register(.{
+        .id = "test.big_state",
+        .state_size = 64,
+        .output = .{ .name = "out", .pin_type = .pose },
+        .evaluate = PersistentState.countBigPose,
+    });
+
+    var builder_a = animation.GraphBuilder.init(testing.allocator);
+    defer builder_a.deinit();
+    try builder_a.addNode("small", "test.small_state", &.{});
+    try builder_a.addNode("result", builtins.OUTPUT_ID, &.{});
+    try builder_a.connect("small", "out", "result", "in");
+    try builder_a.setOutput("result");
+    var asset_a = builder_a.finish();
+    defer asset_a.deinit();
+    var plan_a = try animation.compileGraph(testing.allocator, &registry, &asset_a, null);
+    defer plan_a.deinit();
+
+    var builder_b = animation.GraphBuilder.init(testing.allocator);
+    defer builder_b.deinit();
+    try builder_b.addNode("big", "test.big_state", &.{});
+    try addConstPose(&builder_b, "p1", 2);
+    try addConstPose(&builder_b, "p2", 3);
+    try builder_b.addNode("b1", builtins.BLEND_ID, &.{.{ .name = "default_weight", .value = .{ .scalar = 0.5 } }});
+    try builder_b.addNode("b2", builtins.BLEND_ID, &.{.{ .name = "default_weight", .value = .{ .scalar = 0.5 } }});
+    try builder_b.addNode("result", builtins.OUTPUT_ID, &.{});
+    try builder_b.connect("big", "out", "b1", "a");
+    try builder_b.connect("p1", "out", "b1", "b");
+    try builder_b.connect("b1", "out", "b2", "a");
+    try builder_b.connect("p2", "out", "b2", "b");
+    try builder_b.connect("b2", "out", "result", "in");
+    try builder_b.setOutput("result");
+    var asset_b = builder_b.finish();
+    defer asset_b.deinit();
+    var plan_b = try animation.compileGraph(testing.allocator, &registry, &asset_b, null);
+    defer plan_b.deinit();
+
+    try testing.expect(plan_b.slot_count > plan_a.slot_count);
+    try testing.expect(plan_b.state_bytes > plan_a.state_bytes);
+
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+    var eval = animation.GraphEvaluator.init(failing.allocator());
+    defer eval.deinit();
+    try eval.prepare(&plan_a);
+
+    var expected_count: f32 = 1;
+    try testing.expectApproxEqAbs(expected_count, (try eval.evaluate(&plan_a, &.{}, 0.1, 0.1)).pose.translation[0], 0.0001);
+
+    var saw_oom = false;
+    var completed = false;
+    var fail_offset: usize = 0;
+    while (fail_offset < 16 and !completed) : (fail_offset += 1) {
+        failing.fail_index = failing.alloc_index + fail_offset;
+        if (eval.prepare(&plan_b)) |_| {
+            completed = true;
+        } else |err| {
+            failing.fail_index = std.math.maxInt(usize);
+            try testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+            expected_count += 1;
+            try testing.expectApproxEqAbs(expected_count, (try eval.evaluate(&plan_a, &.{}, 0.1, 0.1)).pose.translation[0], 0.0001);
+        }
+    }
+    try testing.expect(saw_oom);
+    try testing.expect(completed);
+    try testing.expectApproxEqAbs(@as(f32, 2.25), (try eval.evaluate(&plan_b, &.{}, 0.1, 0.1)).pose.translation[0], 0.0001);
+}

@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Reject tracked local caches, build artifacts and retired directories."""
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check_workflow_pins import find_unpinned_uses
 
 allowed_binaries = {"third_party/sdl3/lib/x64/SDL3.lib"}
 forbidden_dirs = {"__pycache__", ".zig-cache", "zig-out", "zig-out-fast", "zig-pkg", ".deps", ".zengy", ".venv", ".pytest_cache", "target"}
@@ -18,4 +22,7 @@ for name in files:
         errors.append(name)
 if errors:
     raise SystemExit("Forbidden tracked files:\n" + "\n".join(sorted(errors)))
+unpinned = find_unpinned_uses(Path(__file__).resolve().parents[2])
+if unpinned:
+    raise SystemExit("Unpinned GitHub Actions:\n" + "\n".join(unpinned))
 print("Repository hygiene check passed")

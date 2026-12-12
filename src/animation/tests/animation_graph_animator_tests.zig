@@ -69,6 +69,21 @@ fn destroyGraphClip(_: std.mem.Allocator, clip: *Clip) void {
 }
 
 fn decodeMarkerClip(allocator: std.mem.Allocator, bytes: []const u8) anyerror!Clip {
+    if (std.mem.eql(u8, bytes, "empty_tiny")) {
+        return try Clip.init(allocator, 1e-30, "empty_tiny");
+    }
+    if (std.mem.eql(u8, bytes, "one_tiny")) {
+        var clip = try Clip.init(allocator, 1e-30, "one_tiny");
+        errdefer clip.deinit();
+        try clip.addEvent(.{ .time_s = 0, .name = "tick", .payload = "p" });
+        return clip;
+    }
+    if (std.mem.eql(u8, bytes, "one_unit")) {
+        var clip = try Clip.init(allocator, 1.0, "one_unit");
+        errdefer clip.deinit();
+        try clip.addEvent(.{ .time_s = 0, .name = "tick", .payload = "p" });
+        return clip;
+    }
     var clip = try Clip.init(allocator, 0.5, "markers");
     errdefer clip.deinit();
     if (std.mem.eql(u8, bytes, "many")) {
@@ -1606,4 +1621,84 @@ test "AnimationService loads, compiles and owns instances from .zanim assets" {
     defer _ = instance.deinit();
     const result = try instance.evaluate(0.25);
     try testing.expectEqual(@as(f32, 0), result.pose.translation[0]);
+}
+
+fn makeMarkerGraphInstance(
+    allocator: std.mem.Allocator,
+    asset_svc: *assets.AssetService,
+    registry: *animation.NodeRegistry,
+    clip_uri_str: []const u8,
+) !animation.GraphInstance {
+    var b = animation.GraphBuilder.init(allocator);
+    defer b.deinit();
+    try b.addNode("pose", builtins.CONSTANT_POSE_ID, &.{.{ .name = "value", .value = .{ .pose = .{} } }});
+    try b.addNode("markers", builtins.CLIP_EVENTS_ID, &.{
+        .{ .name = "clip", .value = .{ .clip = assets.AssetRef(Clip).init(clip_uri_str) } },
+        .{ .name = "loop", .value = .{ .scalar = 1 } },
+    });
+    try b.addNode("output", builtins.OUTPUT_ID, &.{});
+    try b.connect("pose", "out", "output", "in");
+    try b.setOutput("output");
+    var authored = b.finish();
+    defer authored.deinit();
+    return try animation.GraphInstance.init(
+        allocator,
+        asset_svc,
+        owner,
+        try animation.compileGraph(allocator, registry, &authored, null),
+    );
+}
+
+test "ZG-004 looping markerless clip with extreme delta finishes immediately without dropping events" {
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    try asset_svc.registerImporter(.{ .id = "test-raw", .extension = ".bin", .import_fn = rawImport });
+    const uri = "project://anim/empty_tiny.bin";
+    _ = try asset_svc.loadTypedFromBytes(Clip, uri, "empty_tiny", decodeMarkerClip, destroyGraphClip);
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+    var instance = try makeMarkerGraphInstance(testing.allocator, &asset_svc, &registry, uri);
+    defer _ = instance.deinit();
+
+    _ = try instance.evaluate(1e30);
+    try testing.expectEqual(@as(u64, 0), instance.dropped_events);
+    try testing.expect(instance.popEvent() == null);
+}
+
+test "ZG-004 looping clip markers remain bounded under extreme delta, tiny duration, and large accumulated time" {
+    var asset_svc = assets.AssetService.init(testing.allocator);
+    defer asset_svc.deinit();
+    try asset_svc.registerImporter(.{ .id = "test-raw", .extension = ".bin", .import_fn = rawImport });
+    const tiny_uri = "project://anim/one_tiny.bin";
+    const unit_uri = "project://anim/one_unit.bin";
+    _ = try asset_svc.loadTypedFromBytes(Clip, tiny_uri, "one_tiny", decodeMarkerClip, destroyGraphClip);
+    _ = try asset_svc.loadTypedFromBytes(Clip, unit_uri, "one_unit", decodeMarkerClip, destroyGraphClip);
+
+    var registry = try builtinRegistry();
+    defer registry.deinit();
+
+    {
+        var tiny = try makeMarkerGraphInstance(testing.allocator, &asset_svc, &registry, tiny_uri);
+        defer _ = tiny.deinit();
+        _ = try tiny.evaluate(1.0);
+        try testing.expect(tiny.dropped_events > 0);
+    }
+
+    {
+        var extreme = try makeMarkerGraphInstance(testing.allocator, &asset_svc, &registry, unit_uri);
+        defer _ = extreme.deinit();
+        _ = try extreme.evaluate(1e30);
+        try testing.expect(extreme.dropped_events > 0);
+    }
+
+    {
+        var precision = try makeMarkerGraphInstance(testing.allocator, &asset_svc, &registry, unit_uri);
+        defer _ = precision.deinit();
+        precision.time_s = 1e20;
+        precision.has_evaluated = true;
+        _ = try precision.evaluate(0.5);
+        try testing.expectEqual(@as(u64, 1), precision.dropped_events);
+        try testing.expect(precision.popEvent() == null);
+    }
 }

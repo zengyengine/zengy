@@ -721,4 +721,7 @@ test "engine accepts version ranges and rejects malformed ones" {
     for ([_][]const u8{ "0.4.x", "^0.4", ">=", "0.4.0 || 0.5.0" }) |range| {
         try std.testing.expectError(error.InvalidValue, parse(a, try std.fmt.allocPrint(a, template, .{range})));
     }
+    const max_patch_range = try std.fmt.allocPrint(a, "^0.0.{d}", .{std.math.maxInt(usize)});
+    const parsed_max = try parse(a, try std.fmt.allocPrint(a, template, .{max_patch_range}));
+    try std.testing.expectEqualStrings(max_patch_range, parsed_max.engine);
 }

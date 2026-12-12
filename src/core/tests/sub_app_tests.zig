@@ -1089,3 +1089,179 @@ test "A04 a nested run is refused: a running child cannot start a sibling tick o
     try app.tick(1.0 / 60.0);
     try testing.expect(app.state == .running);
 }
+
+// ---- ZG-001 / ZG-002 regression tests: reentrant shutdown and slot reallocation during callbacks ----------
+
+var shutdown_reentry_runs: u32 = 0;
+var shutdown_remove_result: anyerror!void = {};
+var shutdown_tick_sub_result: anyerror!void = {};
+var shutdown_lease_result: anyerror!engine.SubAppLeaseId = error.NotRun;
+var shutdown_parent_tick_result: anyerror!void = {};
+var shutdown_try_shutdown_result: anyerror!void = {};
+
+fn reentrantShutdownRemoveSystem(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    shutdown_reentry_runs += 1;
+    shutdown_remove_result = test_app.?.removeSubApp(self_id);
+    shutdown_tick_sub_result = test_app.?.tickSubApp(self_id, 1.0 / 60.0);
+    shutdown_lease_result = test_app.?.leaseResourceToSubApp(self_id, Marker, .read_only_snapshot);
+    shutdown_parent_tick_result = test_app.?.tick(1.0 / 60.0);
+    shutdown_try_shutdown_result = test_app.?.tryShutdown();
+}
+
+test "ZG-001 reentrant removeSubApp during shutdown does not double-free or re-destroy" {
+    shutdown_reentry_runs = 0;
+    shutdown_remove_result = {};
+    shutdown_tick_sub_result = {};
+    shutdown_lease_result = error.NotRun;
+    shutdown_parent_tick_result = {};
+    shutdown_try_shutdown_result = {};
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(Marker, .{ .value = 42 });
+    try app.initialize();
+    test_app = &app;
+    defer test_app = null;
+
+    const id = try app.createSubApp(.{ .name = "shutdown.reentry" });
+    self_id = id;
+    try app.subApp(id).?.addSystem(.{ .name = "shutdown.reenter", .stage = .shutdown, .run = reentrantShutdownRemoveSystem });
+    try app.tickSubApp(id, 1.0 / 60.0);
+
+    try app.removeSubApp(id);
+    try testing.expectEqual(@as(u32, 1), shutdown_reentry_runs);
+    try testing.expectError(error.StaleSubAppId, shutdown_remove_result);
+    try testing.expectError(error.StaleSubAppId, shutdown_tick_sub_result);
+    try testing.expectError(error.StaleSubAppId, shutdown_lease_result);
+    try testing.expectError(error.SubAppBusy, shutdown_parent_tick_result);
+    try testing.expectError(error.SubAppBusy, shutdown_try_shutdown_result);
+    try testing.expect(app.subApp(id) == null);
+}
+
+const RelocatingAllocator = struct {
+    backing: std.mem.Allocator,
+
+    fn allocator(self: *RelocatingAllocator) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &vtable,
+        };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *RelocatingAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *RelocatingAllocator = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+var first_fixed_runs: u32 = 0;
+var second_fixed_runs: u32 = 0;
+var spawned_fixed_runs: u32 = 0;
+var spawn_children_armed: bool = false;
+
+fn countSpawnedFixed(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    spawned_fixed_runs += 1;
+}
+
+fn spawnChildrenInFixedStep(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    first_fixed_runs += 1;
+    if (!spawn_children_armed) return;
+    spawn_children_armed = false;
+    for (0..32) |i| {
+        const child_id = try test_app.?.createSubApp(.{ .name = "spawned.fixed", .run_mode = .fixed_with_parent });
+        if (i == 0) {
+            try test_app.?.subApp(child_id).?.addSystem(.{ .name = "spawned.count", .stage = .fixed_update, .run = countSpawnedFixed });
+        }
+    }
+}
+
+fn countSecondFixed(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    second_fixed_runs += 1;
+}
+
+test "ZG-002 creating sub-apps during fixed step reallocates slots safely and defers new children to next step" {
+    first_fixed_runs = 0;
+    second_fixed_runs = 0;
+    spawned_fixed_runs = 0;
+    spawn_children_armed = true;
+
+    var relocating = RelocatingAllocator{ .backing = testing.allocator };
+    var app = engine.App.init(relocating.allocator(), .{ .fixed_dt = parent_fixed_step });
+    defer app.deinit();
+    test_app = &app;
+    defer test_app = null;
+
+    const first = try app.createSubApp(.{ .name = "fixed.first", .run_mode = .fixed_with_parent });
+    const second = try app.createSubApp(.{ .name = "fixed.second", .run_mode = .fixed_with_parent });
+    try app.subApp(first).?.addSystem(.{ .name = "first.spawn", .stage = .fixed_update, .run = spawnChildrenInFixedStep });
+    try app.subApp(second).?.addSystem(.{ .name = "second.count", .stage = .fixed_update, .run = countSecondFixed });
+
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 1), first_fixed_runs);
+    try testing.expectEqual(@as(u32, 1), second_fixed_runs);
+    try testing.expectEqual(@as(u32, 0), spawned_fixed_runs);
+
+    try app.tick(parent_fixed_step);
+    try testing.expectEqual(@as(u32, 2), first_fixed_runs);
+    try testing.expectEqual(@as(u32, 2), second_fixed_runs);
+    try testing.expectEqual(@as(u32, 1), spawned_fixed_runs);
+}
+
+var second_shutdown_runs: u32 = 0;
+
+fn spawnChildrenInShutdown(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    for (0..16) |_| {
+        _ = try test_app.?.createSubApp(.{ .name = "spawned.shutdown" });
+    }
+}
+
+fn countSecondShutdown(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    second_shutdown_runs += 1;
+}
+
+test "ZG-002 creating sub-apps during shutdown reallocates slots safely in destroyAll" {
+    second_shutdown_runs = 0;
+    var relocating = RelocatingAllocator{ .backing = testing.allocator };
+    var app = engine.App.init(relocating.allocator(), .{});
+    defer app.deinit();
+    test_app = &app;
+    defer test_app = null;
+
+    const first = try app.createSubApp(.{ .name = "shutdown.first" });
+    const second = try app.createSubApp(.{ .name = "shutdown.second" });
+    try app.subApp(first).?.addSystem(.{ .name = "first.shutdown", .stage = .shutdown, .run = spawnChildrenInShutdown });
+    try app.subApp(second).?.addSystem(.{ .name = "second.shutdown", .stage = .shutdown, .run = countSecondShutdown });
+    try app.tickSubApp(first, 1.0 / 60.0);
+    try app.tickSubApp(second, 1.0 / 60.0);
+
+    try app.tryShutdown();
+    try testing.expectEqual(@as(u32, 1), second_shutdown_runs);
+    try testing.expect(app.subApp(first) == null);
+    try testing.expect(app.subApp(second) == null);
+}

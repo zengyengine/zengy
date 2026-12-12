@@ -14,7 +14,7 @@ const pose_mod = @import("../pose.zig");
 
 /// Errors reported by `Evaluator.evaluate`, including every node callback error.
 pub const EvalError = node_registry.NodeError || error{
-    /// `prepare` has not been called for this plan, or it was prepared for a smaller plan.
+    /// `prepare` has not been called for this plan, or it was prepared for a plan with fewer slots or less node state.
     PlanNotPrepared,
     /// The clip table is neither empty nor exactly one entry per plan step.
     ClipTableMismatch,
@@ -26,6 +26,11 @@ pub const EvalError = node_registry.NodeError || error{
     /// Growing the skeleton-pose storage failed. Nothing was evaluated; earlier evaluations are unaffected.
     OutOfMemory,
 };
+
+fn stateWordsFor(state_bytes: u32) usize {
+    const bytes: usize = state_bytes;
+    return (bytes / 16) + @intFromBool((bytes % 16) != 0);
+}
 
 /// Evaluates compiled plans. Owns its slot and skeleton storage; one evaluator should serve one plan at a time.
 /// Not thread-safe.
@@ -64,31 +69,48 @@ pub const Evaluator = struct {
     /// Errors: `error.OutOfMemory`; the previous storage is kept on failure.
     pub fn reserveSkeleton(self: *Evaluator, plan: *const compiler.CompiledPlan, bone_count: usize) std.mem.Allocator.Error!void {
         if (!plan.uses_skeleton) return;
-        const need = @as(usize, plan.slot_count) * bone_count;
+        const need = std.math.mul(usize, @as(usize, plan.slot_count), bone_count) catch return error.OutOfMemory;
         if (self.skeleton_storage.len >= need) return;
         const fresh = try self.allocator.alloc(graph.BonePose, need);
         if (self.skeleton_storage.len > 0) self.allocator.free(self.skeleton_storage);
         self.skeleton_storage = fresh;
     }
 
-    /// Ensures slot storage covers `plan.slot_count`. Allocates only when the current storage is too
-    /// small, so calling it again for the same plan is free. Call during setup or prewarm, not per frame.
-    /// Errors: `error.OutOfMemory`; the previous storage is kept on failure.
+    /// Ensures slot and node-state storage covers `plan`. Allocates only when the current storage is too
+    /// small, so calling it again for the same plan is free. Transactional: all required allocations complete before
+    /// replacing existing storage, so on `error.OutOfMemory` previously prepared storage and state remain intact.
+    /// Call during setup or prewarm, not per frame.
     pub fn prepare(self: *Evaluator, plan: *const compiler.CompiledPlan) std.mem.Allocator.Error!void {
+        var new_slots: ?[]graph.PinValue = null;
+        errdefer if (new_slots) |s| self.allocator.free(s);
         if (self.slots.len < plan.slot_count) {
             const fresh = try self.allocator.alloc(graph.PinValue, plan.slot_count);
             @memset(fresh, graph.PinValue.zero(.scalar));
+            new_slots = fresh;
+        }
+
+        const state_words = stateWordsFor(plan.state_bytes);
+        var new_backup: ?[]u128 = null;
+        errdefer if (new_backup) |b| self.allocator.free(b);
+        var new_state: ?[]u128 = null;
+        errdefer if (new_state) |s| self.allocator.free(s);
+        if (self.node_state_storage.len < state_words or self.node_state_backup.len < state_words) {
+            const backup = try self.allocator.alloc(u128, state_words);
+            new_backup = backup;
+            const fresh = try self.allocator.alloc(u128, state_words);
+            @memset(fresh, 0);
+            new_state = fresh;
+        }
+
+        if (new_slots) |fresh| {
             if (self.slots.len > 0) self.allocator.free(self.slots);
             self.slots = fresh;
         }
-        const state_words = std.mem.alignForward(usize, plan.state_bytes, 16) / 16;
-        if (self.node_state_storage.len < state_words) {
-            const backup = try self.allocator.alloc(u128, state_words);
-            errdefer self.allocator.free(backup);
-            const fresh = try self.allocator.alloc(u128, state_words);
-            @memset(fresh, 0);
+        if (new_state) |fresh| {
             if (self.node_state_storage.len > 0) self.allocator.free(self.node_state_storage);
             self.node_state_storage = fresh;
+        }
+        if (new_backup) |backup| {
             if (self.node_state_backup.len > 0) self.allocator.free(self.node_state_backup);
             self.node_state_backup = backup;
         }
@@ -144,7 +166,22 @@ pub const Evaluator = struct {
                 if (!lifetime.isActive()) return error.NodeOwnerRevoked;
             }
         }
-        if (self.slots.len < plan.slot_count) return error.PlanNotPrepared;
+        const required_state_words = stateWordsFor(plan.state_bytes);
+        if (self.slots.len < plan.slot_count or
+            self.node_state_storage.len < required_state_words or
+            self.node_state_backup.len < required_state_words or
+            self.node_state_backup.len < self.node_state_storage.len or
+            (plan.output_slot != graph.NO_SLOT and plan.output_slot >= self.slots.len))
+        {
+            return error.PlanNotPrepared;
+        }
+        const state_bytes_len = std.mem.sliceAsBytes(self.node_state_storage).len;
+        for (plan.steps) |step| {
+            if (step.state_size != 0) {
+                const end = std.math.add(usize, step.state_offset, step.state_size) catch return error.PlanNotPrepared;
+                if (end > state_bytes_len) return error.PlanNotPrepared;
+            }
+        }
         if (clips.len != 0 and clips.len != plan.steps.len) return error.ClipTableMismatch;
         if (plan.output_slot == graph.NO_SLOT) return error.MissingNodeOutput;
         const bone_count: usize = if (plan.uses_skeleton) blk: {
