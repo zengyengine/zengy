@@ -14,7 +14,7 @@ CANDIDATES = [
     ("scripting-python", "scripting_python", "runtime-provider", "75e6f4e4bc83eaee6bc7875f911e7d386c84dff2", []),
     ("ui-markup", "ui_markup", "zig-module", "1ec592e467d9f02b699a826c44fbba62acfd742a", []),
     ("remote", "remote", "zig-module", "3290d1280fee40567287da1c7f7e3d341e253bc8", []),
-    ("physics-jolt", "physics_jolt", "native-plugin", "cf86be648f44247e68408e138c24a7f580985299", []),
+    ("physics-jolt", "physics_jolt", "native-plugin", "15de867df8b615392714acc664667001738b2280", []),
 ]
 PACKAGE_VERSION = "0.2.0"
 REGISTRY_URL = "https://raw.githubusercontent.com/zengyengine/registry/main/registry.json"
