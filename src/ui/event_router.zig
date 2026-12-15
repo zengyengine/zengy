@@ -88,7 +88,10 @@ pub const UiEvent = struct {
     }
 };
 
-/// Callback signature for UI event listeners.
+/// Callback signature for UI event listeners. The router snapshots registrations
+/// during dispatch, so callers must keep `ctx` alive until that dispatch returns,
+/// even if the listener is removed with `offNode` in the meantime. Destroying the
+/// listener's node prevents later callbacks in the snapshot from running.
 pub const EventListenerFn = *const fn (ctx: ?*anyopaque, event: *UiEvent) void;
 
 /// Stored listener registration entry.

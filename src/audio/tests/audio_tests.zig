@@ -126,7 +126,7 @@ test "AudioService plays AudioPlayer, applies spatial gain, and despawns on fini
     try testing.expectEqual(@as(usize, 0), mock.active_sources);
 }
 
-test "finished despawn playback retains cleanup intent after relationship rejection" {
+test "finished despawn retries a blocked cleanup without failing every frame" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
     try app.registerModule(audio.module());
@@ -149,8 +149,13 @@ test "finished despawn playback retains cleanup intent after relationship reject
     try testing.expectEqual(@as(usize, 0), mock.active_playbacks);
     try testing.expectEqual(@as(usize, 1), mock.play_calls);
 
+    for (0..200) |_| try app.tick(1.0 / 60.0);
+    const player = app.world.getConst(emitter, audio.AudioPlayer).?;
+    try testing.expect(player.cleanup_pending);
+    try testing.expect(player.cleanup_blocked);
+    try testing.expectEqual(@as(usize, 1), mock.play_calls);
+
     try testing.expect(try app.world.relations.disconnect(AudioCleanupGuard, guard, emitter));
-    mock.finished = false;
     try app.tick(1.0 / 60.0);
     try testing.expect(!app.world.isAlive(emitter));
     try testing.expectEqual(@as(usize, 1), mock.play_calls);
