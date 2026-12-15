@@ -1287,6 +1287,7 @@ pub const App = struct {
     pub fn tick(self: *App, frame_dt: f64) !void {
         try validateFrameDelta(frame_dt);
         try validateFixedDelta(self.scheduler.fixed_dt);
+        if (self.state == .initializing) return error.InvalidAppState;
         if (self.scheduler.isExecuting()) return error.ReentrantScheduleRun;
         if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
         if (self.execution_boundary_active) return error.AppExecutionInProgress;

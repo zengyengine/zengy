@@ -80,7 +80,7 @@ test "App initialization boundary covers event dispatch after startup systems fi
     _ = try app.events.subscribe(1, "startup.end", attemptTeardownFromFrameEvent, null);
     try app.events.post(.{ .name = "startup.end", .payload = "" });
     try app.initialize();
-    try testing.expectError(error.AppExecutionInProgress, callback_tick_result);
+    try testing.expectError(error.InvalidAppState, callback_tick_result);
     try testing.expectError(error.AppExecutionInProgress, callback_shutdown_result);
     try testing.expectEqual(engine.AppState.initialized, app.state);
     try app.tryShutdown();

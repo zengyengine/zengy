@@ -2600,7 +2600,7 @@ pub const AssetService = struct {
             var consumed_free: usize = 0;
             var appended: usize = 0;
             for (staging.entries.items, 0..) |entry, new_i| {
-                const planned = if (matched_new_to_old[new_i]) |old_i| blk: {
+                const planned: AssetHandle = if (matched_new_to_old[new_i]) |old_i| blk: {
                     break :blk mut_slot.sub_assets.items[old_i];
                 } else if (consumed_removed < freed_slot_count) blk: {
                     var seen: usize = 0;
