@@ -23,6 +23,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const physics_mod = mods.physics_mod;
     const animation_mod = mods.animation_mod;
     const json_format_mod = mods.json_format_mod;
+    const toml_format_mod = mods.toml_format_mod;
     const file_watcher_mod = mods.file_watcher_mod;
     const input_mod = mods.input_mod;
     const input_haptics_mod = mods.input_haptics_mod;
