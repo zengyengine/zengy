@@ -41,5 +41,5 @@ import independently distributed official providers.
    publishing assets, packages or catalog entries. Never rewrite released pins
    or bypass required validation. Stop and report mismatched revisions.
 
-Engine development uses Zig directly; the consumer CLI is the normal interface
-for supported game/package workflows. Do not assume future CLI commands exist.
+Engine development and consuming projects use Zig and Zig Build directly.
+Projects declare dependencies and composition in their own build configuration.
