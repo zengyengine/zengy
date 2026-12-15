@@ -4,12 +4,15 @@ const std = @import("std");
 const zengy = @import("zengy");
 const engine = @import("engine");
 const arch_gameplay = @import("arch_gameplay");
+const arch_navigation = @import("arch_navigation");
 
-/// Runs a deterministic single-step headless simulation using `zengy` and `arch_gameplay`.
+/// Runs a deterministic headless simulation using two consumer-composed packages.
 pub fn main(init: std.process.Init) !void {
     var app = zengy.App.init(init.gpa, .{ .fixed_dt = 1.0, .max_frames = 0 });
     defer app.deinit();
 
+    // Register in reverse dependency order to exercise ModuleRegistry resolution.
+    try app.registerModule(arch_navigation.module());
     try app.registerModule(arch_gameplay.module());
     try app.initialize();
     defer app.shutdown();
@@ -27,6 +30,7 @@ test "consumer registers external module and advances deterministic regeneration
     var app = zengy.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
     defer app.deinit();
 
+    try app.registerModule(arch_navigation.module());
     try app.registerModule(arch_gameplay.module());
     try app.initialize();
     defer app.shutdown();
@@ -47,6 +51,7 @@ test "consumer initializes reflected schema defaults via TypeRegistry" {
     var app = zengy.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
     defer app.deinit();
 
+    try app.registerModule(arch_navigation.module());
     try app.registerModule(arch_gameplay.module());
     try app.initialize();
     defer app.shutdown();
@@ -66,6 +71,7 @@ test "consumer shutdown revokes package schemas and systems without leaks" {
     var app = zengy.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
     defer app.deinit();
 
+    try app.registerModule(arch_navigation.module());
     try app.registerModule(arch_gameplay.module());
     try app.initialize();
     try std.testing.expect(app.types.getLatest("arch_gameplay", "Health") != null);

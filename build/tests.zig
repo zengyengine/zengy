@@ -352,10 +352,18 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .optimize = optimize,
     });
     arch_gameplay_fixture_mod.addImport("engine", engine_mod);
+    const arch_navigation_fixture_mod = b.createModule(.{
+        .root_source_file = b.path("tests/integration/architecture-consumer/navigation/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    arch_navigation_fixture_mod.addImport("engine", engine_mod);
+    arch_navigation_fixture_mod.addImport("arch_gameplay", arch_gameplay_fixture_mod);
     addModuleTest(b, core_tests_step, "tests/integration/architecture-consumer/src/main.zig", target, optimize, false, &.{
         .{ .name = "zengy", .mod = zengy_mod },
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "arch_gameplay", .mod = arch_gameplay_fixture_mod },
+        .{ .name = "arch_navigation", .mod = arch_navigation_fixture_mod },
     }, null);
     // Headless architecture-village reference project (A10.4): one game-shaped acceptance scenario over the 0.4 APIs.
     addModuleTest(b, core_tests_step, "tests/projects/architecture-village/main.zig", target, optimize, false, &.{

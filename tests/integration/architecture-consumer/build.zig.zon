@@ -10,6 +10,9 @@
         .arch_gameplay = .{
             .path = "package",
         },
+        .arch_navigation = .{
+            .path = "navigation",
+        },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "package", "navigation", "README.md" },
 }

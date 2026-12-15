@@ -14,8 +14,11 @@ pub fn build(b: *std.Build) void {
         .@"zengy-profile" = "headless",
     });
     const arch_pkg = b.dependency("arch_gameplay", .{ .@"source-only" = true });
-    const selected: std.StringHashMapUnmanaged(*std.Build.Module) = .empty;
+    const navigation_pkg = b.dependency("arch_navigation", .{});
+    var selected: std.StringHashMapUnmanaged(*std.Build.Module) = .empty;
     const arch_mod = @import("arch_gameplay").createZengyModule(b, arch_pkg, sdk, target, optimize, &selected);
+    selected.put(b.allocator, "arch_gameplay", arch_mod) catch @panic("out of memory selecting arch_gameplay module");
+    const navigation_mod = @import("arch_navigation").createZengyModule(b, navigation_pkg, sdk, target, optimize, &selected);
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -26,6 +29,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("zengy", sdk.module("zengy"));
     exe_mod.addImport("engine", sdk.module("engine"));
     exe_mod.addImport("arch_gameplay", arch_mod);
+    exe_mod.addImport("arch_navigation", navigation_mod);
 
     const exe = b.addExecutable(.{
         .name = "architecture-consumer",
@@ -46,6 +50,7 @@ pub fn build(b: *std.Build) void {
     test_mod.addImport("zengy", sdk.module("zengy"));
     test_mod.addImport("engine", sdk.module("engine"));
     test_mod.addImport("arch_gameplay", arch_mod);
+    test_mod.addImport("arch_navigation", navigation_mod);
 
     const tests = b.addTest(.{ .root_module = test_mod });
     b.step("test", "Run architecture consumer integration tests").dependOn(&b.addRunArtifact(tests).step);

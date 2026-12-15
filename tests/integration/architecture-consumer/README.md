@@ -4,7 +4,8 @@ Minimal external Zig consumer and package fixture introduced in **Milestone A00 
 
 ## What This Fixture Exercises
 
-- External package metadata (`package/zengy.toml`) and `createZengyModule(...)` composition alongside standalone `zig build test`.
+- Two consumer-declared community packages composed by ordinary `build.zig` code, with Navigation receiving the same SDK and Gameplay module.
+- Runtime capability resolution when packages are registered in reverse dependency order.
 - Public SDK consumer imports (`@import("zengy")`, `@import("engine")`) in headless mode.
 - Transactional module lifecycle (`engine.Module` `build`, `rollback`, `stop`), `App.initialize()`, deterministic `tick()`, and `App.shutdown()`.
 - ECS component registration, change tracking activation, and scheduler system access declarations (`engine.access.components`).
@@ -12,7 +13,7 @@ Minimal external Zig consumer and package fixture introduced in **Milestone A00 
 
 ## Running Standalone
 
-From this directory:
+From this directory (the fixture is a normal Zig project and does not require the Zengy CLI):
 
 ```sh
 zig build test
