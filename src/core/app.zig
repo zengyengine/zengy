@@ -275,7 +275,7 @@ pub const App = struct {
     /// Shuts down the application if still active and releases all owned subsystems. If called from
     /// an executing callback, logs the refusal and leaves the App intact; call `deinit` again after it returns.
     pub fn deinit(self: *App) void {
-        if (self.execution_boundary_active or self.scheduler.isExecuting() or self.sub_apps.anyBusy(self.scheduler.in_fixed_loop)) {
+        if (self.scheduler.isExecuting() or self.sub_apps.anyBusy(self.scheduler.in_fixed_loop) or self.execution_boundary_active) {
             std.log.warn("App.deinit refused while app or child execution is active", .{});
             return;
         }
@@ -1283,9 +1283,9 @@ pub const App = struct {
     pub fn tick(self: *App, frame_dt: f64) !void {
         try validateFrameDelta(frame_dt);
         try validateFixedDelta(self.scheduler.fixed_dt);
-        if (self.execution_boundary_active) return error.AppExecutionInProgress;
         if (self.scheduler.isExecuting()) return error.ReentrantScheduleRun;
         if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
+        if (self.execution_boundary_active) return error.AppExecutionInProgress;
         self.execution_boundary_active = true;
         defer self.execution_boundary_active = false;
         if (self.state == .created or self.state == .configured) {
@@ -1323,9 +1323,9 @@ pub const App = struct {
     /// a tick or an extract (see `tick`).
     pub fn tickFixed(self: *App) !void {
         try validateFixedDelta(self.scheduler.fixed_dt);
-        if (self.execution_boundary_active) return error.AppExecutionInProgress;
         if (self.scheduler.isExecuting()) return error.ReentrantScheduleRun;
         if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
+        if (self.execution_boundary_active) return error.AppExecutionInProgress;
         self.execution_boundary_active = true;
         defer self.execution_boundary_active = false;
         if (self.state == .created or self.state == .configured) {
@@ -1423,10 +1423,10 @@ pub const App = struct {
     /// plugin or resource. In those cases nothing is shut down, stopped or destroyed: stop hooks of plugins that created
     /// the child would otherwise free state the running child still uses. Children are destroyed by a successful call.
     pub fn tryShutdown(self: *App) !void {
-        if (self.execution_boundary_active) return error.AppExecutionInProgress;
         if (self.sub_apps.anyBusy(self.scheduler.in_fixed_loop)) return error.SubAppBusy;
         if (self.sub_apps.hasLeases()) return error.SubAppLeaseHeld;
         if (self.scheduler.isExecuting()) return error.AppExecutionInProgress;
+        if (self.execution_boundary_active) return error.AppExecutionInProgress;
         self.shutdownInternal(true);
     }
 
