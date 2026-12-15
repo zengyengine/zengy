@@ -3,6 +3,8 @@
 - **Status:** Accepted (A00 Baseline); gates enforced across A00–A11
 - **Milestone:** A00 (`A00.2`)
 
+> **Historical scope:** This baseline records the 0.3-era CLI and interim managed-project workflow. The 0.4 Zig-first migration supersedes those workflow references; see [the 0.3 to 0.4 migration guide](../../MIGRATING-0.3-TO-0.4.md) and [the CLI removal inventory](../cli-removal-inventory.md). The ABI and release-governance decisions remain in force where they do not require the retired project-management CLI.
+
 ## Context
 
 Zengy distributes an integrated core SDK (`zengyengine/zengy`), 9 independent official packages (`character`, `navigation`, `physics-jolt`, `scripting-python`, `ui-markup`, `remote`, `gameplay-tags`, `gameplay-attributes`, `gameplay-interaction`), developer CLI tooling (`tools/cli/`), a versioned C plugin ABI (`include/engine_extension.h`), a documentation site (`zengyengine/website`), and CLI-bundled AI agent templates (`tools/cli/ai_templates/`). Maintaining multi-repo consistency requires strict governance across versions, CI checks, and pins.

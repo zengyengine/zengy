@@ -16,7 +16,7 @@ Use package-owned Zig modules for integrations and Zig's native C ABI support fo
 
 ## Distribution
 
-Use Zig Build's install steps to stage the game executable, assets, runtime libraries, and license notices. See [`template-zig`](template-zig) for a project-owned example. Run it with `zig build -p dist`; the resulting directory is independent of the source checkout and Zig toolchain.
+Use Zig Build's install steps to stage the game executable, assets, runtime libraries, and license notices. See [`template-zig`](template-zig) for a project-owned example. Run `zig build dist`; the resulting `zig-out/` install tree is independent of the source checkout and Zig toolchain.
 
 ## Build and contribute
 

@@ -21,3 +21,9 @@ Baseline: `release/0.4` at `216892c9a620ad5cb075e9acab962f34aa212dd3`.
 The generic runtime at `apps/runtime/`, runtime helpers `plugin_paths.zig` and `hook_tracker.zig`, public SDK facades, native C ABI, benchmarks, `tools/ci/`, and independently built Zig integration fixtures do not depend on the project management CLI. Runtime helper unit tests are retained under `test-runtime`.
 
 Independent-consumer validation remains in `tests/integration/architecture-consumer` and provider fixtures. Managed-only workflows, test harnesses, and project fixtures were removed with their corresponding behavior; the full engine and official-provider suites remain separate build targets.
+
+## Migration diff baseline
+
+Compared with `216892c9a620ad5cb075e9acab962f34aa212dd3`, excluding this inventory and its historical ADR note, the SDK repository change contains 118 changed paths, 667 inserted lines, and 10,153 deleted lines (net -9,486). The `tools/cli/` subtree accounts for 8,113 deleted lines across 43 paths. The SDK manifest still declares only its existing Zig dependencies and the lazy maintainer integration fixture; no official provider dependency was added to the SDK.
+
+Build duration, peak memory, and CI duration are not comparable yet: the local Zig test build could not fetch pinned GitHub dependencies (Git protocol errors and an HTTP 503), and the cross-platform CI matrix has not run for this branch. Record those measurements from a successful candidate CI run before release approval.
