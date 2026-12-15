@@ -6,13 +6,17 @@
     .dependencies = .{
         // Replace with a local checkout path, or run `zig fetch --save` as
         // described in README.md before building a published project.
-        .zengy = .{ .path = "../zengy" },
+        .zengy = .{ .path = ".." },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
         "assets",
+        "build",
+        "licenses",
+        "LICENSE",
+        ".agents",
         "README.md",
         ".gitignore",
     },

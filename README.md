@@ -70,6 +70,7 @@ zig build runtime
 zig build test -Dofficial-integrations=true -Doptimize=ReleaseSafe --summary all
 ```
 
+- [Zig game template](template-zig/README.md)
 - [Contributing](CONTRIBUTING.md)
 - [Release process for maintainers](RELEASING.md)
 - [Learn Zengy](https://github.com/zengyengine/website/blob/main/content/docs/learn/README.md)

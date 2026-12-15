@@ -11,11 +11,10 @@ It does not require the Zengy project-management CLI or an official package.
 
 ## Set up
 
-For local development, edit `build.zig.zon` and point the `zengy` dependency at
-your checkout:
+Inside the SDK repository this path resolves to its parent directory. After copying the template to a separate game repository, change the local `.path` to your checkout:
 
 ```zig
-.zengy = .{ .path = "../zengy" },
+.zengy = .{ .path = ".." },
 ```
 
 For a published project, let Zig add and fingerprint the versioned dependency:
@@ -39,7 +38,10 @@ zig build
 The `run` step advances a deterministic headless simulation and exits. Add
 desktop providers and a windowed bootstrap only when the game needs them. Add
 packages with Zig's dependency manager and compose their public modules from
-your own `build.zig` and application code.
+your own `build.zig` and application code. `zig build dist` stages the game in the standard Zig install prefix at `zig-out/`. Use Zig Build's native `--prefix` option to select a different destination. The `dist` step stages the game, assets, and license notices selected by this project. Add selected provider
+libraries as explicit `distribution.File` entries with corresponding notices;
+the helper rejects absolute or traversal destinations. Verify the output from a
+clean extracted directory.
 
 ## Project structure
 
@@ -48,8 +50,8 @@ your own `build.zig` and application code.
 - `build.zig` selects the SDK profile and creates the game's run and test
   steps.
 - `build.zig.zon` is the project's dependency and package metadata.
-- `assets/` is the project's content directory; asset copying can be added to
-  the project's build as needed.
+- `assets/` and `licenses/` are project-owned directories staged by the install step.
+- `build/distribution.zig` adds selected files and directories to Zig Build's install graph and checks destination paths.
 
 This is a minimal headless example, not a generated project format. Keep the
 game's module composition and provider choices in the project.
