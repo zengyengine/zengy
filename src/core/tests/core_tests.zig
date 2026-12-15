@@ -72,6 +72,20 @@ test "App execution boundary covers event dispatch after scheduler lanes finish"
     try app.tryShutdown();
 }
 
+test "App initialization boundary covers event dispatch after startup systems finish" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    app_callback_target = &app;
+    defer app_callback_target = null;
+    _ = try app.events.subscribe(1, "startup.end", attemptTeardownFromFrameEvent, null);
+    try app.events.post(.{ .name = "startup.end", .payload = "" });
+    try app.initialize();
+    try testing.expectError(error.AppExecutionInProgress, callback_tick_result);
+    try testing.expectError(error.AppExecutionInProgress, callback_shutdown_result);
+    try testing.expectEqual(engine.AppState.initialized, app.state);
+    try app.tryShutdown();
+}
+
 test "App rejects invalid, unrepresentable, and nested ticks before changing clocks" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();

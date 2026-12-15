@@ -1194,6 +1194,10 @@ pub const App = struct {
         // Module rollback below unloads plugins and their children; refuse while a child is running or in the fixed loop.
         if (self.sub_apps.anyBusy(self.scheduler.in_fixed_loop)) return error.SubAppBusy;
 
+        const was_in_boundary = self.execution_boundary_active;
+        self.execution_boundary_active = true;
+        defer self.execution_boundary_active = was_in_boundary;
+
         // Initialization is terminal on error: module rollback may have released plugin
         // configuration and other state that cannot be reconstructed for a second attempt.
         self.state = .initializing;
