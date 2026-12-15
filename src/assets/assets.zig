@@ -1523,6 +1523,23 @@ pub const AssetService = struct {
             try self.assets.ensureUnusedCapacity(self.allocator, total_slots - self.free_indices.items.len);
         }
 
+        // Plan sub-asset handles against the reserved free-list/append capacity, then
+        // run the fallible remapper while every payload is still staged. A remap
+        // failure therefore leaves the published registry untouched.
+        if (remap_entries) |entries| {
+            for (payload.staged_sub_assets.items, 0..) |_, sub_i| {
+                const planned: AssetHandle = if (sub_i < self.free_indices.items.len) blk: {
+                    const index = self.free_indices.items[self.free_indices.items.len - 1 - sub_i];
+                    const generation = self.assets.items[index].generation;
+                    break :blk .{ .index = index, .generation = if (generation == 0) 1 else generation };
+                } else .{ .index = @intCast(self.assets.items.len + sub_i - self.free_indices.items.len), .generation = 1 };
+                entries[sub_i] = .{ .staged = .{ .index = @intCast(sub_i), .generation = 0 }, .committed = planned };
+            }
+        }
+        if (payload.on_commit_remap) |remap_fn| {
+            try remap_fn(payload.on_commit_user_data, payload.primary_typed_value, .{ .entries = remap_entries orelse &.{} });
+        }
+
         var primary_deps: std.ArrayList(AssetHandle) = .empty;
         errdefer primary_deps.deinit(self.allocator);
         try primary_deps.ensureTotalCapacity(self.allocator, payload.staged_dependencies.items.len);
@@ -1592,12 +1609,7 @@ pub const AssetService = struct {
                 self.uri_to_index.putAssumeCapacity(e.sub_uri, s_idx);
                 break :blk .{ .index = s_idx, .generation = 1 };
             };
-            if (remap_entries) |re| {
-                re[sub_i] = .{
-                    .staged = .{ .index = @intCast(sub_i), .generation = 0 },
-                    .committed = sub_h,
-                };
-            }
+            std.debug.assert(remap_entries == null or std.meta.eql(remap_entries.?[sub_i].committed, sub_h));
             e.sub_uri = &.{};
             e.kind = &.{};
             e.bytes = &.{};
@@ -1697,10 +1709,6 @@ pub const AssetService = struct {
 
         if (self.getSlotMut(handle)) |primary_slot| {
             for (primary_slot.dependencies.items) |dependency| self.addDependencyEdge(dependency);
-        }
-
-        if (payload.on_commit_remap) |remap_fn| {
-            try remap_fn(payload.on_commit_user_data, primary_typed_val, .{ .entries = remap_entries orelse &.{} });
         }
 
         // Phase 4: Notify
@@ -2584,6 +2592,53 @@ pub const AssetService = struct {
         errdefer new_sub_handles.deinit(self.allocator);
         try new_sub_handles.ensureTotalCapacity(self.allocator, staging.entries.items.len);
 
+        // Resolve every staged label to the handle it will have after publication.
+        // Removed old slots are pushed onto the free list before new labels are
+        // allocated, so account for that LIFO order without mutating live state.
+        if (remap_entries) |entries| {
+            var consumed_removed: usize = 0;
+            var consumed_free: usize = 0;
+            var appended: usize = 0;
+            for (staging.entries.items, 0..) |entry, new_i| {
+                const planned = if (matched_new_to_old[new_i]) |old_i| blk: {
+                    break :blk slot.sub_assets.items[old_i];
+                } else if (consumed_removed < freed_slot_count) blk: {
+                    var seen: usize = 0;
+                    var selected: ?AssetHandle = null;
+                    var old_i = slot.sub_assets.items.len;
+                    while (old_i > 0) {
+                        old_i -= 1;
+                        if (matched_old[old_i]) continue;
+                        if (seen == consumed_removed) {
+                            const old_h = slot.sub_assets.items[old_i];
+                            const old_sub = self.getSlotMut(old_h).?;
+                            var generation = old_sub.generation +% 1;
+                            if (generation == 0) generation = 1;
+                            selected = .{ .index = old_h.index, .generation = generation };
+                            break;
+                        }
+                        seen += 1;
+                    }
+                    consumed_removed += 1;
+                    break :blk selected.?;
+                } else if (consumed_free < self.free_indices.items.len) blk: {
+                    const index = self.free_indices.items[self.free_indices.items.len - 1 - consumed_free];
+                    consumed_free += 1;
+                    const generation = self.assets.items[index].generation;
+                    break :blk .{ .index = index, .generation = if (generation == 0) 1 else generation };
+                } else blk: {
+                    const index: u32 = @intCast(self.assets.items.len + appended);
+                    appended += 1;
+                    break :blk .{ .index = index, .generation = 1 };
+                };
+                _ = entry;
+                entries[new_i] = .{ .staged = .{ .index = @intCast(new_i), .generation = 0 }, .committed = planned };
+            }
+        }
+        if (ctx.on_commit_remap) |remap_fn| {
+            try remap_fn(ctx.on_commit_user_data, ctx.primary_typed_value, .{ .entries = remap_entries orelse &.{} });
+        }
+
         // Phase 2: Publication — zero fallible operations from here on!
         ctx.primary_kind = null;
         ctx.primary_bytes = null;
@@ -2774,20 +2829,11 @@ pub const AssetService = struct {
                 self.event_queue.emit(self.event_bus, .added, sub_h, emitted_uri, 1, null);
                 new_sub_handles.appendAssumeCapacity(sub_h);
             }
-            if (remap_entries) |re| {
-                re[new_i] = .{
-                    .staged = .{ .index = @intCast(new_i), .generation = 0 },
-                    .committed = committed_sub_h,
-                };
-            }
+            std.debug.assert(remap_entries == null or std.meta.eql(remap_entries.?[new_i].committed, committed_sub_h));
         }
 
         mut_slot.sub_assets.deinit(self.allocator);
         mut_slot.sub_assets = new_sub_handles;
-
-        if (ctx.on_commit_remap) |remap_fn| {
-            try remap_fn(ctx.on_commit_user_data, mut_slot.typed_value, .{ .entries = remap_entries orelse &.{} });
-        }
 
         mut_slot.version += 1;
         self.event_queue.emit(self.event_bus, .modified, handle, mut_slot.uri, mut_slot.version, null);

@@ -40,7 +40,7 @@ const SdlAudioState = struct {
     sources: std.ArrayList(LoadedSource) = .empty,
     playbacks: std.ArrayList(ActivePlayback) = .empty,
 
-    fn deinit(self: *SdlAudioState) void {
+    pub fn deinit(self: *SdlAudioState) void {
         for (self.playbacks.items) |pb| {
             c.SDL_DestroyAudioStream(pb.stream);
         }

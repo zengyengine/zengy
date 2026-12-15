@@ -1360,6 +1360,31 @@ test "Audit2 P0-01 & P1-01: swapReloadedLoaderContext survives assets reallocati
     try testing.expectEqual(svc.getSubAsset(h, "Mesh63").?, m2.last_mesh);
 }
 
+test "asset load remap failure leaves primary and staged sub-assets unpublished" {
+    const FailingLoader = struct {
+        fn remap(_: ?*anyopaque, _: ?*anyopaque, _: assets.loader.HandleRemapTable) anyerror!void {
+            return error.TestRemapFailure;
+        }
+        fn load(ctx: *assets.AssetLoadContext, _: []const u8) !void {
+            _ = try ctx.addSubAsset("mesh", "mesh/raw", "payload");
+            try ctx.setPrimaryBytes("scene/raw", "primary");
+            ctx.setOnCommitRemap(remap, null);
+        }
+    };
+    var source = assets.MemoryAssetSource.init(testing.allocator);
+    defer source.deinit();
+    try source.put("scene.test", "load");
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    try service.registerSource(source.descriptor("mem", "memory", 100, 0));
+    const vtable = assets.AssetLoaderVTable{ .load = FailingLoader.load };
+    try service.registerLoader(.{ .id = "scene", .extension = ".test", .vtable = &vtable });
+
+    try testing.expectError(error.TestRemapFailure, service.loadUri("memory://scene.test"));
+    try testing.expect(service.uri_to_index.get("memory://scene.test") == null);
+    try testing.expect(service.uri_to_index.get("memory://scene.test#mesh") == null);
+}
+
 test "Audit2 P0-02: OOM during commit with 120+ staged sub-assets has zero leaks and zero free_indices panic" {
     const ManySubLoader = struct {
         fn load(ctx: *assets.AssetLoadContext, _: []const u8) !void {

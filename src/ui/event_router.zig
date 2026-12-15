@@ -178,21 +178,21 @@ pub const EventRouter = struct {
             const anc_id = ancestors.items[i];
             const anc_idx = tree.resolveId(anc_id) orelse continue;
             setCurrentTarget(tree, event, .capture, anc_id, anc_idx);
-            try self.invokeListeners(&snapshot, anc_id, event, true);
+            try self.invokeListeners(tree, &snapshot, anc_id, event, true);
             if (event.stop_propagation) return;
         }
 
         // 2. Target phase
         const resolved_target_idx = tree.resolveId(target_id) orelse return;
         setCurrentTarget(tree, event, .target, target_id, resolved_target_idx);
-        try self.invokeListeners(&snapshot, target_id, event, null);
+        try self.invokeListeners(tree, &snapshot, target_id, event, null);
         if (event.stop_propagation) return;
 
         // 3. Bubble phase: parent -> root
         for (ancestors.items) |anc_id| {
             const anc_idx = tree.resolveId(anc_id) orelse continue;
             setCurrentTarget(tree, event, .bubble, anc_id, anc_idx);
-            try self.invokeListeners(&snapshot, anc_id, event, false);
+            try self.invokeListeners(tree, &snapshot, anc_id, event, false);
             if (event.stop_propagation) return;
         }
     }
@@ -213,6 +213,7 @@ pub const EventRouter = struct {
 
     fn invokeListeners(
         self: *const EventRouter,
+        tree: *const ui_core.UiTree,
         snapshot: *std.ArrayList(ListenerEntry),
         node_id: ui_core.UiNodeId,
         event: *UiEvent,
@@ -228,6 +229,9 @@ pub const EventRouter = struct {
             }
         }
         for (snapshot.items) |entry| {
+            // A prior listener may destroy this node or reuse its slot. Preserve
+            // snapshot semantics for offNode(), but never invoke a dead identity.
+            if (tree.resolveId(entry.node_id) == null) continue;
             entry.listener(entry.ctx, event);
             if (event.stop_propagation) return;
         }
