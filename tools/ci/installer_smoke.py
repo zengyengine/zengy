@@ -152,16 +152,16 @@ def main():
                     })
                     run_checked([shell, "-ExecutionPolicy", "Bypass", "-NoProfile", "-File", str(powershell_script)], env)
                     current = install_root / "Programs/Zengy/current"
-                                        recorded_user_path = user_path_file.read_text()
+                    recorded_user_path = user_path_file.read_text()
                     assert any(os.path.samefile(str(current), path) for path in recorded_user_path.split(";") if path), (str(current), recorded_user_path)
                     fixture.bad_hash = True
                     prepare("windows-x64-bundle")
                     run_checked([shell, "-ExecutionPolicy", "Bypass", "-NoProfile", "-File", str(powershell_script), "-Action", "update"], env, expected=1)
-                                        fixture.bad_hash = False
+                    fixture.bad_hash = False
                     fixture.tag = "v0.4.1"
                     prepare("windows-x64-bundle")
                     run_checked([shell, "-ExecutionPolicy", "Bypass", "-NoProfile", "-File", str(powershell_script), "-Action", "update"], env)
-                                                            current_marker = install_root / "Programs/Zengy/versions/v0.4.1/.zengy-installer-owned"
+                    current_marker = install_root / "Programs/Zengy/versions/v0.4.1/.zengy-installer-owned"
                     marker_contents = current_marker.read_text()
                     current_marker.write_text("not-owned\n")
                     path_before_rejected_uninstall = user_path_file.read_text()
