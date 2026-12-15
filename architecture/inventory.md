@@ -8,7 +8,7 @@ All 12 repositories in the Zengy workspace were fetched read-only against `origi
 
 | Repository | Branch / Ref | Verified Commit SHA | Role |
 | :--- | :--- | :--- | :--- |
-| `zengyengine/zengy` | `release/0.4` (integration base) | `5d2726d442ff273b65669a42fbcce6c769656e18` | Integrated core SDK, runtime, CLI, tests, benchmarks |
+| `zengyengine/zengy` | `release/0.4` (integration base) | `5d2726d442ff273b65669a42fbcce6c769656e18` | Integrated core SDK, runtime, tests, benchmarks |
 | `zengyengine/zengy` | `main` (published line) | `d39aa951c4cb776d296d672432eaf4ae5215bd55` | Published `v0.3.0` reference line |
 | `zengyengine/character` | `main` | `813c6acbd654bc8c58f40bd7b62a6b086ef2cfda` | Official character controller & locomotion package |
 | `zengyengine/navigation` | `main` | `5e06cc770092f787a49a95d3b7ac16cde0ce0f8d` | Official Recast/Detour navigation provider (`zrecast`) |
@@ -60,7 +60,7 @@ Additional internal modules wired inside `build/modules.zig` via `b.createModule
 Legend for Evidence columns:
 - **Implemented**: Concrete runtime types & execution logic exist in-tree.
 - **Unit**: Covered by `zig build test` module tests (`build/tests.zig`).
-- **Integration / E2E**: Covered by multi-module, C ABI, CLI, or cross-repo smoke tests.
+- **Integration / E2E**: Covered by multi-module, C ABI, independent Zig consumer, or cross-repo smoke tests.
 - **Missing / Target**: Identified limitations vs. `0.4` roadmap requirements.
 
 | Domain | Key Code Locations | Capabilities / Contracts | Evidence Level | Identified Gaps for `0.4` |
@@ -76,7 +76,7 @@ Legend for Evidence columns:
 | **Navigation Contracts** | `src/navigation/navigation.zig` | Backend-neutral `NavigationService` / `NavigationVTable`, `CookedMeshAsset` (`"ZENGYNAV"` v1 with fingerprints & checksum), `AgentProfile`, `QueryFilter`, `PathWaypoint`, `DebugLineSegment`, `MeshHandle`, `ObstacleHandle` | **Contract + Unit** (`test-physics` / `build/tests.zig:410`) + external provider (`zengyengine/navigation`) | Converge external `navigation` provider pin & `character` transitive pin (`A11`) |
 | **Scripting Bridge** | `src/scripting/{script_api,script_api_builtin,scripting_host}.zig` | M05 generic `engine.script.api/1`, owner-scoped transactional registration, `functionFrom`/`enumDescOf`/`recordDescOf`, built-in `engine` namespace, reload & typing hooks | **Implemented + Unit + M05 External Proof** (`test-scripting`) | Isolated per-script resource budgets/sandboxing hardening & `MODULE_OWNER_ID` audit (`A04`) |
 | **C ABI Native Plugins & Physics C SDK** | `include/engine_extension.h`, `src/core/abi.zig`, `sdk/physics/{include,templates,conformance,zig}` | `AE_ABI_MAJOR = 1`, `AE_ABI_MINOR = 1`, append-only extension tables (`AEWorldApiV1`, `AEEventsApiV1`, `AEReflectionApiV1`, `AEHostApi`) plus C11 physics headers (`physics_api.h`, `physics_backend.h`, `physics_types.h`) & templates | **Implemented + Integration** (`test-abi`, `c_physics_*` tests in `test-physics`) | Future capability additions must strictly use append-only `AE_ABI_MINOR` updates (`ADR-0010`) |
-| **Platform, Input & CLI/Runtime** | `src/platform/*`, `apps/runtime/*`, `tools/cli/*` | Window/input contracts, SDL3 desktop backend, action mapping, haptics, `zengy` CLI (`doctor`, `packages`, `new`, `add`, `package`, `script typings`, `export`, `ai`, `sdk`, etc.) | **Implemented + Unit + Headless Run** (`test-cli`, `test-platform`, `run-headless`) | Desktop loop & SDL3 visual tests require real OS display |
+| **Platform, Input & Runtime** | `src/platform/*`, `apps/runtime/*` | Window/input contracts, SDL3 desktop backend, action mapping, haptics, optional generic runtime | **Implemented + Unit + Headless Run** (`test-runtime`, `test-platform`, `run-headless`) | Desktop loop & SDL3 visual tests require real OS display |
 | **Remote Inspection** | External `zengyengine/remote` (`src/remote.zig`) | `RemoteInspectorService` (`engine.remote/1`), `read_only = true` default, 22 synchronous JSON-RPC 2.0 dispatch handlers | **Implemented in external repo** | No network/IPC transport and no watch/subscription delta stream yet (`A09`) |
 
 ## 4. Official External Packages (`zengyengine/*`)
@@ -114,10 +114,10 @@ Tracks explicit integration commits (behind current `main` on all 5 pinned packa
 - `markup_pkg`: `4f2c502f...` (vs `main` `8a1724b5...`)
 - `remote_pkg`: `b4184563...` (vs `main` `61614d72...`)
 
-## 5. Website & CLI AI Templates Baseline
+## 5. Website & Project Skills Baseline
 
 - **Documentation Website (`zengyengine/website` `aba0751...`)**: **206** markdown pages under `content/docs/` spanning `getting-started/`, `learn/` (animation, audio, fundamentals, input, physics, rendering, scene, scripting, ui), `packages/` (community, creating, official), `cli/`, `examples/`, `reference/` (38 reference modules), and `renderer/`.
-- **CLI AI Templates (`tools/cli/ai_templates/`)**: **18** markdown files bundled into consumer projects via `zengy new --ai` / `zengy ai`: `AGENTS.md` plus **17** topic skills (`zengy-sdk`, `zengy-cli`, `zengy-packages`, `zengy-ecs`, `zengy-physics-core`, `zengy-ui-core`, `zengy-rendering`, `zengy-shaders-materials`, `zengy-assets-scenes`, `zengy-animation`, `zengy-input-platform`, `zengy-audio`, `zengy-scripting`, `zengy-native-abi`, `zengy-navigation-character`, `zengy-testing`, `zengy-distribution`).
+- **Project skills** are source-controlled under `template-zig/.agents/skills/` and may be copied or adapted by project owners.
 
 ## 6. Bevy `v0.19.0` Architectural Reference Map
 

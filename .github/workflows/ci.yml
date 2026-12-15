@@ -21,8 +21,6 @@ jobs:
       mode: ${{ steps.select.outputs.mode }}
       full: ${{ steps.select.outputs.full }}
       engine: ${{ steps.select.outputs.engine }}
-      cli: ${{ steps.select.outputs.cli }}
-      cli_mode: ${{ steps.select.outputs.cli_mode }}
       platforms: ${{ steps.select.outputs.platforms }}
       gpu: ${{ steps.select.outputs.gpu }}
       ecosystem: ${{ steps.select.outputs.ecosystem }}
@@ -85,14 +83,6 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true'
     uses: ./.github/workflows/full-validation.yml
-  cli:
-    name: CLI validation
-    needs: plan
-    if: needs.plan.outputs.cli == 'true'
-    uses: ./.github/workflows/cli-development.yml
-    with:
-      mode: ${{ needs.plan.outputs.cli_mode }}
-      platforms: ${{ needs.plan.outputs.platforms }}
   gpu:
     name: WGPU validation
     needs: plan
@@ -103,16 +93,6 @@ jobs:
     needs: plan
     if: needs.plan.outputs.ecosystem == 'true'
     uses: ./.github/workflows/sdk-independence.yml
-  community:
-    name: community
-    needs: plan
-    if: needs.plan.outputs.ecosystem == 'true'
-    uses: ./.github/workflows/community-package-candidate.yml
-  ecosystem:
-    name: ecosystem
-    needs: plan
-    if: needs.plan.outputs.ecosystem == 'true'
-    uses: ./.github/workflows/managed-ecosystem-candidate.yml
   distribution:
     name: distribution
     needs: plan
@@ -121,7 +101,7 @@ jobs:
   gate:
     name: Gate
     if: always()
-    needs: [plan, engine, full, cli, gpu, independence, community, ecosystem, distribution]
+    needs: [plan, engine, full, gpu, independence, distribution]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -136,9 +116,8 @@ jobs:
           assert needs["plan"]["result"] == "success", needs["plan"]
           plan = needs["plan"]["outputs"]
           expected = {
-              "engine": "engine", "full": "full", "cli": "cli", "gpu": "gpu",
-              "independence": "ecosystem", "community": "ecosystem",
-              "ecosystem": "ecosystem", "distribution": "distribution",
+              "engine": "engine", "full": "full", "gpu": "gpu",
+              "independence": "ecosystem", "distribution": "distribution",
           }
           for job, selector in expected.items():
               assert plan[selector] in ("true", "false"), (job, plan)

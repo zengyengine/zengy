@@ -173,7 +173,7 @@ try {
     Expand-Archive -LiteralPath $archivePath -DestinationPath $stage
     $bundleName = "zengy-$tag-x86_64-windows"
     $bundlePath = Join-Path $stage $bundleName
-    foreach ($required in @("zengy.exe", "zengy-runtime.exe", "SDL3.dll", "wgpu_native.dll", "sdk/wgpu-native/include/webgpu/webgpu.h")) {
+    foreach ($required in @("zengy-runtime.exe", "SDL3.dll", "wgpu_native.dll", "sdk/wgpu-native/include/webgpu/webgpu.h")) {
         if (-not (Test-Path -LiteralPath (Join-Path $bundlePath $required) -PathType Leaf)) { throw "The verified archive is missing $required." }
     }
     Write-OwnershipMarker $bundlePath $tag
@@ -205,7 +205,7 @@ try {
     }
     if (Test-Path -LiteralPath $previousPath) { Remove-Junction $previousPath }
     Write-UserPath $CurrentPath $true
-    Write-Output "Installed Zengy $tag for this Windows user at $CurrentPath. Open a new terminal, then run: zengy --version"
+    Write-Output "Installed Zengy $tag for this Windows user at $CurrentPath. Open a new terminal, then use zengy-runtime with your project manifest"
 } finally {
     Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction SilentlyContinue
 }

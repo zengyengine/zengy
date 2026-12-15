@@ -192,7 +192,7 @@ mkdir -p "$temp_root/extracted" "$VERSIONS_DIR"
 tar -xzf "$archive_path" -C "$temp_root/extracted"
 bundle_name="zengy-$tag-$([ "$bundle" = linux-x64-bundle ] && echo x86_64-linux || echo arm64-macos)"
 bundle_path="$temp_root/extracted/$bundle_name"
-for required in zengy zengy-runtime; do
+for required in zengy-runtime; do
     [ -x "$bundle_path/$required" ] || { echo "Verified archive is missing executable $required." >&2; exit 1; }
 done
 [ -f "$bundle_path/libSDL3.0.dylib" ] || [ "$system" != Darwin ] || { echo "Verified macOS archive is missing SDL3." >&2; exit 1; }
@@ -237,4 +237,4 @@ if ! mv "$next_link" "$CURRENT"; then
 fi
 [ "$had_previous" -eq 0 ] || rm "$old_link"
 persist_path
-echo "Installed Zengy $tag for this user at $CURRENT. Open a new terminal, then run: zengy --version"
+echo "Installed Zengy $tag for this user at $CURRENT. Open a new terminal, then use zengy-runtime with your project manifest"

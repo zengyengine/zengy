@@ -26,8 +26,6 @@ target/
 *.rmeta
 *.pdb
 
-# Plugins/caches installed by `zengy add` inside projects
-.zengy/
 .tmp
 __pycache__/
 *.py[cod]

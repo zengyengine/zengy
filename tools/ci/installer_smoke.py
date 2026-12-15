@@ -29,7 +29,6 @@ class Fixture:
             bundle_name = f"zengy-{self.tag}-x86_64-windows"
             bundle = self.root / bundle_name
             files = {
-                "zengy.exe": b"cli",
                 "zengy-runtime.exe": b"runtime",
                 "SDL3.dll": b"sdl",
                 "wgpu_native.dll": b"wgpu",
@@ -50,7 +49,7 @@ class Fixture:
             bundle_name = f"zengy-{self.tag}-{'x86_64-linux' if platform == 'linux-x64-bundle' else 'arm64-macos'}"
             archive_name = f"zengy-{self.tag}-{suffix}"
             bundle = self.root / bundle_name
-            for name, data in (("zengy", b"cli"), ("zengy-runtime", b"runtime"),
+            for name, data in (("zengy-runtime", b"runtime"),
                                ("libSDL3.0.dylib", b"sdl"), ("libwgpu_native.dylib", b"wgpu")):
                 path = bundle / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,20 +152,16 @@ def main():
                     })
                     run_checked([shell, "-ExecutionPolicy", "Bypass", "-NoProfile", "-File", str(powershell_script)], env)
                     current = install_root / "Programs/Zengy/current"
-                    assert (current / "zengy.exe").is_file()
-                    recorded_user_path = user_path_file.read_text()
+                                        recorded_user_path = user_path_file.read_text()
                     assert any(os.path.samefile(str(current), path) for path in recorded_user_path.split(";") if path), (str(current), recorded_user_path)
                     fixture.bad_hash = True
                     prepare("windows-x64-bundle")
                     run_checked([shell, "-ExecutionPolicy", "Bypass", "-NoProfile", "-File", str(powershell_script), "-Action", "update"], env, expected=1)
-                    assert (current / "zengy.exe").is_file()
-                    fixture.bad_hash = False
+                                        fixture.bad_hash = False
                     fixture.tag = "v0.4.1"
                     prepare("windows-x64-bundle")
                     run_checked([shell, "-ExecutionPolicy", "Bypass", "-NoProfile", "-File", str(powershell_script), "-Action", "update"], env)
-                    assert (current / "zengy.exe").is_file()
-                    assert (install_root / "Programs/Zengy/versions/v0.4.1/zengy.exe").is_file()
-                    current_marker = install_root / "Programs/Zengy/versions/v0.4.1/.zengy-installer-owned"
+                                                            current_marker = install_root / "Programs/Zengy/versions/v0.4.1/.zengy-installer-owned"
                     marker_contents = current_marker.read_text()
                     current_marker.write_text("not-owned\n")
                     path_before_rejected_uninstall = user_path_file.read_text()
@@ -210,21 +205,21 @@ def main():
                     })
                     run_checked([shell, str(source)], env)
                     current = home / ".local/share/zengy/current"
-                    assert (current / "zengy").exists()
+                    assert (current / "zengy-runtime").exists()
                     profile = (home / ".profile").read_text()
                     assert '"$HOME/.local/share/zengy/current:$PATH"' in profile, profile
                     fixture.bad_hash = True
                     prepare(platform)
                     run_checked([shell, str(source), "update"], env, expected=1)
-                    assert (current / "zengy").exists()
+                    assert (current / "zengy-runtime").exists()
                     fixture.bad_hash = False
                     fixture.tag = "v0.4.1"
                     prepare(platform)
                     run_checked([shell, "-x", str(source), "update"], env)
-                    assert (current / "zengy").exists()
+                    assert (current / "zengy-runtime").exists()
                     updated = home / ".local/share/zengy/versions/v0.4.1"
                     assert current.resolve() == updated.resolve(), (str(current.resolve()), [str(path) for path in (home / ".local/share/zengy/versions").iterdir()])
-                    assert (updated / "zengy").is_file()
+                    assert (updated / "zengy-runtime").is_file()
                     current_marker = home / ".local/share/zengy/versions/v0.4.1/.zengy-installer-owned"
                     marker_contents = current_marker.read_text()
                     current_marker.write_text("not-owned\n")

@@ -32,7 +32,7 @@
 
 ## Repository Layers
 
-- `src/` is the integrated engine; official integrations live in separate repositories; `apps/runtime/` is the manifest-driven runtime; `tools/` contains developer automation (`cli`, `ci`); `examples/`, `benchmarks/`, and `tests/` contain demonstrations, performance workloads, fixtures, and integration sandboxes under `tests/projects/`. The integrated `@import("zengy")` facade and `zengy.bootstrap` are the recommended path for new Zig apps; `@import("engine")` remains available for custom composition. See the repository structure guide in the official website.
+- `src/` is the integrated engine; official integrations live in separate repositories; `apps/runtime/` is an optional generic runtime; `tools/` contains developer automation (`ci`, `wgpu`); `examples/`, `benchmarks/`, and `tests/` contain demonstrations, performance workloads, and independent Zig consumer fixtures. Games are ordinary Zig projects that own their dependency and module composition. The integrated `@import("zengy")` facade and `zengy.bootstrap` are the recommended path for new Zig apps; `@import("engine")` remains available for custom composition.
 - **Forbidden reverse dependencies**: core never imports external provider implementations; packages never import `apps/`, `tools/`, `examples/` or tests; apps and tools never import each other's sources (launching an executable is fine). Application-specific UI, documents, selection and workflow stay in the application until a concrete reuse need exists; do not create a package just to split a file.
 - Run `python3 tools/ci/check_architecture.py` after moving files or changing module wiring in `build.zig`.
 
@@ -59,9 +59,7 @@
   - `zig build test --summary all` (and `-Doptimize=ReleaseSafe`)
   - `zig build test-wgpu-gpu` (real adapter; skips without one) and `zig build build-wgpu-examples`
   - `zig build run-headless`
-  - `zig build run-cli`, `zig build run-cli -Dcli-cmd=packages`, `zig build run-cli -Dcli-cmd=test-scenario`
   - `zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe --summary all`
-  - Sandbox CLI/plugin tests: `project.bat <project>` (Windows) or `sh project.sh <project>` (macOS/Linux); fixtures live under `tests/projects/`.
 
 ## Local CI Workflow
 
@@ -79,10 +77,9 @@
 - **No binaries in git**: Never commit `.dll`, `.dylib`, `.so`, or `.exe` binaries into the repository.
 - **wgpu-native provisioning**: `graphics-wgpu` links the pinned wgpu-native `v27.0.4.1`, installed with `python tools/wgpu/install_wgpu.py --output .deps/wgpu-native` (SHA-256 verified, never committed). It is the only graphics foundation: no SDL_GPU, SPIR-V or custom Vulkan/DX12/Metal backends, and the Vulkan SDK is not required. Shaders are WGSL checked into the repo. A plain `zig build` must keep working without the SDK (visual targets are skipped).
 - **SDL3 provisioning**:
-  - Windows x64 fetches `SDL3-3.4.20-win32-x64.zip` through the pinned `build.zig.zon` dependency (`sdl3_win64`). `third_party/sdl3/zengy.toml` is a legacy/manual project hook; `zengy add window-sdl3` is an SDK alias and does not provision SDL3.
+  - Windows x64 fetches `SDL3-3.4.20-win32-x64.zip` through the pinned `build.zig.zon` dependency (`sdl3_win64`).
   - macOS release archives (`.github/workflows/release.yml`) bundle `libSDL3.0.dylib` beside `zengy-runtime`, rewrite its dependency to `@executable_path/libSDL3.0.dylib` via `install_name_tool`, and re-sign both binaries with `codesign --force --sign -`. Native `zig build` of visual targets on macOS/Linux links the system SDL3 (`brew install sdl3` on macOS) because upstream SDL3 distributes macOS binaries as a `.dmg` that `zig fetch` cannot unpack.
 - **GitHub Actions runners**: `macos-14` was retired by GitHub on November 2, 2026. Always use `macos-15` (or newer) for macOS workflows.
-- **Cross-platform CLI (`tools/cli/`)**: Prefer `std.process.run` with explicit `argv`; when shell commands are unavoidable, handle `cmd.exe` vs `sh -c` explicitly (e.g., never pass `mkdir -p` to `cmd.exe`).
 
 ## C ABI Boundary (`include/engine_extension.h`)
 
@@ -95,17 +92,16 @@
 
 Load the relevant skill before making changes in these areas:
 
-- `.agents/skills/sdl3-cross-platform/SKILL.md` — SDL3 linking, `third_party/sdl3/zengy.toml`, and macOS/Windows/Linux release bundling.
+- `.agents/skills/sdl3-cross-platform/SKILL.md` — SDL3 linking and macOS/Windows/Linux release bundling.
 - `.agents/skills/zengy-architecture-and-packages/SKILL.md` — Module boundaries, external official packages, and consumer composition.
-- `.agents/skills/zengy-cli-and-plugins/SKILL.md` — `zengy` CLI, managed projects, lockfiles, provider composition and advanced legacy tooling.
 - `.agents/skills/zengy-c-abi-and-ffi/SKILL.md` — `include/engine_extension.h` contract and `c_plugin` verification.
 - `.agents/skills/zengy-build-ci-and-release/SKILL.md` — Build steps, CI workflows, and `v*` release tagging.
-- `.agents/skills/zengy-package-versioning/SKILL.md` — SemVer rules for `engine.Module` versions, `zengy.toml`, and capability `/N` bumps.
+- `.agents/skills/zengy-package-versioning/SKILL.md` — SemVer rules for independent package, SDK, capability, and ABI versions.
 
 ## Official package boundary
 
-The core SDK and default runtime must not import official package implementations. The SDK manifest must not resolve official package repositories in a normal or SDK-only build. Maintainer integration fixtures declare their own explicit dependencies under `tests/integration/official`; do not restore package namespaces to the public SDK facade. Project-owned runtime composition is the extension boundary for static providers. Official package names are data resolved by the `zengyengine/<name>` GitHub convention, never a compiled-in allowlist. The CLI does not read a central registry.
+The core SDK and default runtime must not import official package implementations. The SDK manifest must not resolve official package repositories in a normal or SDK-only build. Maintainer integration fixtures declare their own explicit dependencies under `tests/integration/official`; do not restore package namespaces to the public SDK facade. Project-owned runtime composition is the extension boundary for static providers. Official and community package dependencies are declared by each project through `build.zig.zon`; the SDK does not resolve them through a central catalog.
 
 ## Release lifecycle
 
-Read [RELEASING.md](RELEASING.md) before planning or changing release infrastructure, version pins, official package compatibility, or public distributions. Follow its branch, validation and cross-repository publication gates. Do not publish tags, releases or registry entries without explicit maintainer authorization; current one-time 0.3 automation is not the reusable 0.4 release process. Record exact revisions and real validation results.
+Read [RELEASING.md](RELEASING.md) before planning or changing release infrastructure, version pins, official package compatibility, or public distributions. Follow its branch, validation and cross-repository publication gates. Do not publish tags or releases without explicit maintainer authorization; validate the exact 0.4 release process before using publication workflows. Record exact revisions and real validation results.

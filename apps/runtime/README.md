@@ -1,5 +1,5 @@
 # Zengy runtime
 
-Manifest-driven application launched by `zengy run`. Reads `game.toml` in the current directory, initializes selected capabilities, loads native packages and invokes supported script hooks. It is not the Zig compiler or a generic script-language selector.
+The optional `zengy-runtime` application is a generic runtime that accepts a project-owned composition through Zig Build's `createRuntime()` helper. It reads `game.toml`, initializes selected capabilities, loads native plugins, and invokes supported script hooks. Projects can instead own their executable and initialize `zengy.App` directly.
 
-See [run](https://github.com/zengyengine/website/blob/main/content/docs/cli/run.md), [project configuration](https://github.com/zengyengine/website/blob/main/content/docs/cli/project-configuration.md) and [building from source](https://github.com/zengyengine/website/blob/main/content/docs/contributing/building-from-source.md).
+See the runtime composition contract in [`tests/integration/project-runtime`](../../tests/integration/project-runtime) and the [headless consumer example](../../tests/integration/architecture-consumer).

@@ -10,7 +10,7 @@ This directory holds the living architectural specification, system inventory, m
 4. **Evolve Existing Subsystems Over Parallel Implementations:** New capabilities extend existing registries, queries, schedulers, asset pipelines, scene prefabs, render graphs, and UI layers in-place rather than introducing competing APIs.
 5. **Zig-Idiomatic Adaptation of Bevy `v0.19.0`:** Solutions adapt Bevy `v0.19.0` (`c6f634ca9f406d68ba5109d921247b654cb42c10`) designs to Zig's comptime metaprogramming, explicit allocators, zero-hidden-control-flow model, and C ABI constraints—without assuming Rust lifetimes, proc-macros, or dynamic trait objects.
 6. **Immutable Pins & Multi-Repository Discipline:** Official packages remain independent repositories under `zengyengine/*` with immutable commit/tag pins at release gates (`RELEASING.md`). No local path overrides or moving branch URLs may remain in released manifests.
-7. **English-Only Documentation & Synchronized Downstream Guides:** Code, comments, ADRs, SDK docstrings, `zengyengine/website`, and CLI-bundled AI templates (`tools/cli/ai_templates/`) stay in English and remain synchronized when public APIs change.
+7. **English-Only Documentation & Synchronized Downstream Guides:** Code, comments, ADRs, SDK docstrings, `zengyengine/website`, and project skills in `template-zig/.agents/skills/` stay in English and remain synchronized when public APIs change.
 
 ## Directory Index
 
@@ -37,7 +37,7 @@ This directory holds the living architectural specification, system inventory, m
 
 ## Milestone Roadmap & Verification Status (`A00`–`A11`)
 
-> Note on Website & CLI AI Templates: `A00` creates internal architecture baseline documents and an integration test fixture without changing public Zig SDK APIs, C ABI headers, CLI flags, or official package contracts. Consequently, `zengyengine/website` (`content/docs/`) and `tools/cli/ai_templates/` require **no edits in A00** and are gated per milestone below.
+> Note on Website & Project Skills: `A00` creates internal architecture baseline documents and an integration test fixture without changing public Zig SDK APIs, C ABI headers, or official package contracts. Consequently, `zengyengine/website` (`content/docs/`) and `template-zig/.agents/skills/` require **no edits in A00** and are gated per milestone below.
 
 | Milestone | Title | Dependencies | Website & AI Template Sync Gate | Current Status |
 | :--- | :--- | :--- | :--- | :--- |
@@ -52,6 +52,6 @@ This directory holds the living architectural specification, system inventory, m
 | **A08** | Extensible Animation Graph Framework | A01, A05 | Animation and UI docs; `zengy-animation`, `zengy-ui-core` | **Advanced** — Animator graph assignment/evaluation, `.zanim` loading and assignment (`loadGraphInstance`, `loadAndAssignGraph`), two-bone analytical IK, `PoseModifier` weight clamping, graph-authored layer masks, `all`/`any` transition predicates, state and clip-marker events, exactly-once root motion, compatible hot-reload migration with rollback and `NodeLifetime` (manual + automatic revocation on `App` plugin unload via `App.registerPluginCleanup`) are present; final hosted matrix remains. |
 | **A09** | UI, Scripting & Remote Integration | A01–A08, per feature | `zengy-scripting`, `zengy-ui-core`, `remote` docs and protocol reference | **In progress** — UI remount, UTF-8-safe `injectText`, IME editing-event presence in recording/replay, `TextInputArea` (`SDL_SetTextInputArea`), `UiTree.focusedCaretRect`, inline IME preedit painting (`UiTree.TextPreedit` with password masking), O(1) script GUID resolution and website API docs are updated; shaping, bidi, grapheme segmentation, hardware native OS IME placement and remaining 0.4 package archive convergence remain open. |
 | **A10** | Performance Hardening & Ecosystem Validation | Incremental; final A01–A09 | Benchmark and CI docs | **In progress** — full local benchmark, corrected allocation counters, Edge/GPU runs and Linux/macOS Debug/ReleaseSafe CI matrix are recorded; hosted matrix results and remaining workloads are pending. |
-| **A11** | Documentation Migration & Release Readiness | A10 | Full website and AI template audit; release gates (`RELEASING.md`) | **Documentation synchronized locally** — website and CLI AI templates reflect the current SDK APIs; hosted CI, pin convergence, maintainer review and explicit release authorization remain. No release artifacts were published. |
+| **A11** | Documentation Migration & Release Readiness | A10 | Full website and project skills audit; release gates (`RELEASING.md`) | **Documentation synchronized locally** — website and template skills reflect current SDK APIs; hosted CI, package compatibility, maintainer review and explicit release authorization remain. No release artifacts were published. |
 
 > Numbering follows the current 0.4 plan (`A01` Reflection through `A11` Release). The inventory and ADRs preserve the original A00 baseline and its draft-plan references; use [implementation-tracking.md](./implementation-tracking.md) and the current migration matrix for present-day status.
