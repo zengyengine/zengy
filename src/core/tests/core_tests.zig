@@ -63,6 +63,8 @@ test "App execution boundary covers event dispatch after scheduler lanes finish"
     defer app.deinit();
     app_callback_target = &app;
     defer app_callback_target = null;
+    try app.initialize();
+    try app.tick(1.0 / 60.0);
     _ = try app.events.subscribe(1, "frame.end", attemptTeardownFromFrameEvent, null);
     try app.events.post(.{ .name = "frame.end", .payload = "" });
     try app.tick(1.0 / 60.0);
