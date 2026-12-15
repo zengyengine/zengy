@@ -53,6 +53,25 @@ test "App refuses shutdown and deinit while a callback is executing" {
     try testing.expectEqual(engine.AppState.stopped, app.state);
 }
 
+fn attemptTeardownFromFrameEvent(_: ?*anyopaque, _: engine.EventEnvelope) void {
+    callback_tick_result = app_callback_target.?.tick(0.0);
+    callback_shutdown_result = app_callback_target.?.tryShutdown();
+}
+
+test "App execution boundary covers event dispatch after scheduler lanes finish" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    app_callback_target = &app;
+    defer app_callback_target = null;
+    _ = try app.events.subscribe(1, "frame.end", attemptTeardownFromFrameEvent, null);
+    try app.events.post(.{ .name = "frame.end", .payload = "" });
+    try app.tick(1.0 / 60.0);
+    try testing.expectError(error.AppExecutionInProgress, callback_tick_result);
+    try testing.expectError(error.AppExecutionInProgress, callback_shutdown_result);
+    try testing.expectEqual(engine.AppState.running, app.state);
+    try app.tryShutdown();
+}
+
 test "App rejects invalid, unrepresentable, and nested ticks before changing clocks" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
