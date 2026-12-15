@@ -1041,7 +1041,23 @@ pub const Registry = struct {
     /// Fails with `error.RelationshipTargetInUse` when an entity in the plan is the target of a `.reject` relation, and
     /// with `error.OutOfMemory`.
     pub fn planTargetDespawn(self: *const Registry, allocator: std.mem.Allocator, root: EntityHandle, out: *std.ArrayList(EntityHandle)) TargetDespawnError!void {
+        var removed: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer removed.deinit(allocator);
+        return self.planTargetDespawnAfter(allocator, root, &removed, out);
+    }
+
+    /// Plans a target despawn as if every handle in `already_removed` had been despawned earlier
+    /// in the same ordered command batch. Such handles no longer contribute relationship sources.
+    /// The registry itself is never changed.
+    pub fn planTargetDespawnAfter(
+        self: *const Registry,
+        allocator: std.mem.Allocator,
+        root: EntityHandle,
+        already_removed: *const std.AutoHashMapUnmanaged(u64, void),
+        out: *std.ArrayList(EntityHandle),
+    ) TargetDespawnError!void {
         out.clearRetainingCapacity();
+        if (already_removed.contains(root.toU64())) return;
         try out.append(allocator, root);
         // Relations are visited in stable-id order, so the plan does not follow the hash order of `entries`, which depends
         // on the addresses of the relation types.
@@ -1061,10 +1077,16 @@ pub const Registry = struct {
             const entity = out.items[cursor];
             for (ordered.items) |entry| {
                 if (entry.target_policy == .detach or !entry.ops.has_sources(entry.set, entity)) continue;
-                if (entry.target_policy == .reject) return error.RelationshipTargetInUse;
                 sources.clearRetainingCapacity();
                 try entry.ops.append_sources(entry.set, allocator, entity, &sources);
+                if (entry.target_policy == .reject) {
+                    for (sources.items) |source| {
+                        if (!already_removed.contains(source.toU64())) return error.RelationshipTargetInUse;
+                    }
+                    continue;
+                }
                 for (sources.items) |source| {
+                    if (already_removed.contains(source.toU64())) continue;
                     const found = try visited.getOrPut(allocator, source.toU64());
                     if (!found.found_existing) try out.append(allocator, source);
                 }

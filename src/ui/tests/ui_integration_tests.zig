@@ -148,6 +148,34 @@ test "EventRouter.dispatch handles listener mutation during dispatch and stop_pr
     try std.testing.expectEqual(@as(usize, 1), ctx.root_bubble_calls);
 }
 
+test "EventRouter skips later listeners after their node is destroyed during dispatch" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    const target = try tree.createNode(null, .{ .id = "target", .kind = .button });
+    const target_id = tree.idOf(target).?;
+    var router = ui_core.event_router.EventRouter.init(std.testing.allocator);
+    defer router.deinit();
+    const Context = struct {
+        tree: *ui_core.UiTree,
+        target: usize,
+        later_calls: usize = 0,
+        fn destroy(raw: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.tree.removeSubtree(self.target);
+        }
+        fn later(raw: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.later_calls += 1;
+        }
+    };
+    var context = Context{ .tree = &tree, .target = target };
+    try router.on(target_id, .click, false, Context.destroy, &context);
+    try router.on(target_id, .click, false, Context.later, &context);
+    var event = ui_core.event_router.UiEvent{ .kind = .click, .target = target_id, .current_target = target_id };
+    try router.dispatch(&tree, target, &event);
+    try std.testing.expectEqual(@as(usize, 0), context.later_calls);
+}
+
 test "BindingStore.setAndNotify guards against same-key and cross-key reentrant loops" {
     var store = ui_core.binding.BindingStore.init(std.testing.allocator);
     defer store.deinit();

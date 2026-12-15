@@ -302,6 +302,46 @@ test "a reject relation refuses the despawn of a target that has a source, and c
     try testing.expect(try world.despawn(target));
 }
 
+test "CommandBuffer preflights relationship policy failures before earlier component writes" {
+    const Marker = struct { value: u32 };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(Guards);
+    const guard = try app.world.spawn();
+    const target = try app.world.spawn();
+    _ = try app.world.relations.connect(Guards, guard, target);
+
+    var commands = engine.CommandBuffer.init(testing.allocator);
+    defer commands.deinit();
+    try commands.set(target, Marker, .{ .value = 7 });
+    try commands.despawn(target);
+    try testing.expectError(error.RelationshipTargetInUse, commands.apply(&app.world, &app.events));
+
+    try testing.expect(app.world.isAlive(guard));
+    try testing.expect(app.world.isAlive(target));
+    try testing.expect(!app.world.has(target, Marker));
+    try testing.expectEqual(@as(usize, 0), commands.commands.items.len);
+}
+
+test "CommandBuffer simulates earlier despawns when preflighting later reject policies" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerRelationship(Guards);
+    const guard = try app.world.spawn();
+    const target = try app.world.spawn();
+    _ = try app.world.relations.connect(Guards, guard, target);
+
+    var commands = engine.CommandBuffer.init(testing.allocator);
+    defer commands.deinit();
+    try commands.despawn(guard);
+    try commands.despawn(target);
+    try commands.apply(&app.world, &app.events);
+
+    try testing.expect(!app.world.isAlive(guard));
+    try testing.expect(!app.world.isAlive(target));
+    try testing.expectEqual(@as(usize, 0), try app.world.relations.count(Guards));
+}
+
 test "a cascade that reaches a rejected entity refuses the whole despawn, and removes nothing" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();

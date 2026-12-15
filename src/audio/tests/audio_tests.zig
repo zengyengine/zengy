@@ -5,6 +5,10 @@ const testing = std.testing;
 const engine = @import("engine");
 const audio = @import("audio");
 
+const AudioCleanupGuard = struct {
+    pub const relationship = .{ .on_target_despawn = .reject };
+};
+
 const MockAudioBackend = struct {
     next_src: u64 = 1,
     next_pb: u64 = 100,
@@ -122,6 +126,41 @@ test "AudioService plays AudioPlayer, applies spatial gain, and despawns on fini
     try testing.expectEqual(@as(usize, 0), mock.active_sources);
 }
 
+test "finished despawn retries a blocked cleanup without failing every frame" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(audio.module());
+    try app.registerRelationship(AudioCleanupGuard);
+    try app.initialize();
+
+    var mock = MockAudioBackend{};
+    const svc = app.resources.get(audio.AudioService).?;
+    svc.setBackend(mock.vtable());
+    const source = try svc.loadFromBytes("RIFFmock", .wav);
+    const guard = try app.world.spawn();
+    const emitter = try app.world.spawn();
+    try app.world.set(emitter, audio.AudioPlayer, .{ .source = source, .settings = .{ .mode = .despawn } });
+    _ = try app.world.relations.connect(AudioCleanupGuard, guard, emitter);
+
+    try app.tick(1.0 / 60.0);
+    mock.finished = true;
+    try testing.expectError(error.RelationshipTargetInUse, app.tick(1.0 / 60.0));
+    try testing.expect(app.world.isAlive(emitter));
+    try testing.expectEqual(@as(usize, 0), mock.active_playbacks);
+    try testing.expectEqual(@as(usize, 1), mock.play_calls);
+
+    for (0..200) |_| try app.tick(1.0 / 60.0);
+    const player = app.world.getConst(emitter, audio.AudioPlayer).?;
+    try testing.expect(player.cleanup_pending);
+    try testing.expect(player.cleanup_blocked);
+    try testing.expectEqual(@as(usize, 1), mock.play_calls);
+
+    try testing.expect(try app.world.relations.disconnect(AudioCleanupGuard, guard, emitter));
+    try app.tick(1.0 / 60.0);
+    try testing.expect(!app.world.isAlive(emitter));
+    try testing.expectEqual(@as(usize, 1), mock.play_calls);
+}
+
 test "setMasterVolume re-applies the master gain to live manual and component voices" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
@@ -212,6 +251,31 @@ test "collectFinished reclaims finished manual playbacks and leaves live ones" {
     try testing.expect(!svc.isFinished(next));
     try testing.expectEqual(@as(usize, 0), svc.collectFinished());
     try testing.expectEqual(@as(usize, 1), mock.active_playbacks);
+}
+
+test "audio playback slots follow peak concurrency across repeated voice churn" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(audio.module());
+    try app.initialize();
+    var mock = MockAudioBackend{};
+    const service = app.resources.get(audio.AudioService).?;
+    service.setBackend(mock.vtable());
+    const source = try service.loadFromBytes("RIFFmock", .wav);
+
+    var stale: ?audio.AudioPlaybackHandle = null;
+    for (0..10_000) |_| {
+        const playback = try service.play(source, .{});
+        if (stale) |old| {
+            service.stop(old);
+            try testing.expectEqual(@as(usize, 1), mock.active_playbacks);
+        }
+        service.stop(playback);
+        stale = playback;
+    }
+    try testing.expectEqual(@as(usize, 1), service.playbacks.items.len);
+    try testing.expectEqual(@as(usize, 1), service.free_playbacks.items.len);
+    try testing.expectEqual(@as(usize, 0), mock.active_playbacks);
 }
 
 test "non-spatial AudioPlayer re-centers the pan left by a spatial voice" {

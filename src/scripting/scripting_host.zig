@@ -179,6 +179,8 @@ pub const TypingFile = struct {
 pub const RuntimeTypings = struct {
     language_id: []const u8,
     files: []TypingFile,
+    /// Identifies the runtime whose `free_typings` function owns `files`.
+    provider_index: u16,
 };
 
 pub const RuntimeProviderVTable = struct {
@@ -268,6 +270,7 @@ pub const ScriptingHost = struct {
     owned_registry: ?*ApiRegistry = null,
     error_policy: ErrorPolicy = .propagate,
     pending_reloads: std.ArrayList(PendingReload) = .empty,
+    draining_reloads: bool = false,
     /// Reports each applied reload (handle requested, outcome); optional.
     reload_sink: ?*const fn (user_data: ?*anyopaque, requested: ScriptModuleHandle, result: ReloadResult) void = null,
     reload_sink_data: ?*anyopaque = null,
@@ -307,12 +310,19 @@ pub const ScriptingHost = struct {
             for (out.items) |item| self.freeRuntimeTypings(allocator, item);
             out.deinit(allocator);
         }
-        for (self.runtimes.items) |*rt| {
+        for (self.runtimes.items, 0..) |*rt, runtime_index| {
             if (!rt.active) continue;
             const generate = rt.vtable.generate_typings orelse continue;
             if (rt.vtable.free_typings == null) return error.MissingTypingsRelease;
+            // Reserve before generation so a successful provider result can always be
+            // transferred into the host-owned list without an allocation failure.
+            try out.ensureUnusedCapacity(allocator, 1);
             const files = try generate(allocator, registry);
-            try out.append(allocator, .{ .language_id = rt.descriptor.language_id, .files = files });
+            out.appendAssumeCapacity(.{
+                .language_id = rt.descriptor.language_id,
+                .files = files,
+                .provider_index = @intCast(runtime_index),
+            });
         }
         return out.toOwnedSlice(allocator);
     }
@@ -323,12 +333,8 @@ pub const ScriptingHost = struct {
     }
 
     fn freeRuntimeTypings(self: *ScriptingHost, allocator: std.mem.Allocator, item: RuntimeTypings) void {
-        for (self.runtimes.items) |*rt| {
-            if (std.mem.eql(u8, rt.descriptor.language_id, item.language_id)) {
-                if (rt.vtable.free_typings) |release| release(allocator, item.files);
-                return;
-            }
-        }
+        if (item.provider_index >= self.runtimes.items.len) return;
+        if (self.runtimes.items[item.provider_index].vtable.free_typings) |release| release(allocator, item.files);
     }
 
     /// Returns the shared API registry, creating a host-owned one when no module provided it.
@@ -567,7 +573,6 @@ pub const ScriptingHost = struct {
             made += 1;
         }
         pending.options_entry_points = entry_points;
-        errdefer for (entry_points) |e| self.allocator.free(e);
         if (options.state_schema) |schema| pending.options_schema = try self.allocator.dupe(u8, schema);
         errdefer if (pending.options_schema) |schema| self.allocator.free(schema);
         try self.pending_reloads.append(self.allocator, pending);
@@ -576,10 +581,18 @@ pub const ScriptingHost = struct {
     /// Applies queued reloads in request order and returns how many ran. Failures leave the old
     /// module live and are reported through `reload_sink` and diagnostics.
     pub fn applyPendingReloads(self: *ScriptingHost) usize {
-        const count = self.pending_reloads.items.len;
-        var i: usize = 0;
-        while (i < self.pending_reloads.items.len) : (i += 1) {
-            var pending = self.pending_reloads.items[i];
+        if (self.draining_reloads) return 0;
+        self.draining_reloads = true;
+        defer self.draining_reloads = false;
+
+        // Requests created by callbacks belong to the next scheduler boundary.
+        var batch = self.pending_reloads;
+        self.pending_reloads = .empty;
+        defer batch.deinit(self.allocator);
+        const count = batch.items.len;
+        for (batch.items) |*queued| {
+            var pending = queued.*;
+            queued.* = undefined;
             defer freePending(self.allocator, &pending);
             const result = self.reloadScript(pending.handle, pending.source_name, pending.source, .{
                 .entry_points = @ptrCast(pending.options_entry_points),
@@ -590,7 +603,6 @@ pub const ScriptingHost = struct {
             }
             if (self.reload_sink) |sink| sink(self.reload_sink_data, pending.handle, result);
         }
-        self.pending_reloads.clearRetainingCapacity();
         return count;
     }
 

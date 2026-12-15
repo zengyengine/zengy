@@ -982,6 +982,14 @@ pub const World = struct {
         return self.despawnWithTargetPolicies(entity);
     }
 
+    /// Commits one handle from a relationship-aware despawn plan after the caller has validated
+    /// the complete command batch and reserved its storage. The caller must preserve the plan's
+    /// source-before-target order and must not interleave structural world mutations.
+    pub fn despawnPrepared(self: *World, entity: EntityHandle) !bool {
+        try self.checkMutable();
+        return self.despawnUnchecked(entity);
+    }
+
     /// Despawns `root` together with the entities its target policies remove (see `Registry.planTargetDespawn`).
     fn despawnWithTargetPolicies(self: *World, root: EntityHandle) !bool {
         var removals: std.ArrayList(EntityHandle) = .empty;

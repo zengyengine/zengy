@@ -14,11 +14,100 @@ const engine = @import("engine");
 const Position = struct { x: f32 = 0, y: f32 = 0 };
 const Velocity = struct { x: f32 = 0, y: f32 = 0 };
 var shutdown_hook_count: std.atomic.Value(u32) = .init(0);
+var app_callback_target: ?*engine.App = null;
+var callback_shutdown_result: anyerror!void = {};
+var callback_tick_result: anyerror!void = {};
 const ShutdownHookComponent = struct {
     pub fn onDespawn(_: *engine.world.ComponentHookContext) void {
         _ = shutdown_hook_count.fetchAdd(1, .acq_rel);
     }
 };
+
+fn attemptAppTeardownFromSystem(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    callback_shutdown_result = app_callback_target.?.tryShutdown();
+    app_callback_target.?.shutdown();
+    app_callback_target.?.deinit();
+}
+
+fn attemptNestedTickFromSystem(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    callback_tick_result = app_callback_target.?.tick(0.0);
+}
+
+test "App refuses shutdown and deinit while a callback is executing" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    app_callback_target = &app;
+    defer app_callback_target = null;
+    const entity = try app.world.spawn();
+    try app.addSystem(.{ .name = "test.teardown_during_update", .stage = .update, .run = attemptAppTeardownFromSystem });
+    callback_shutdown_result = {};
+
+    try app.tick(1.0 / 60.0);
+
+    try testing.expectError(error.AppExecutionInProgress, callback_shutdown_result);
+    try testing.expectEqual(engine.AppState.running, app.state);
+    try testing.expect(app.world.isAlive(entity));
+    try app.tryShutdown();
+    try testing.expectEqual(engine.AppState.stopped, app.state);
+}
+
+fn attemptTeardownFromFrameEvent(_: ?*anyopaque, _: engine.EventEnvelope) void {
+    callback_tick_result = app_callback_target.?.tick(0.0);
+    callback_shutdown_result = app_callback_target.?.tryShutdown();
+}
+
+test "App execution boundary covers event dispatch after scheduler lanes finish" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    app_callback_target = &app;
+    defer app_callback_target = null;
+    try app.initialize();
+    try app.tick(1.0 / 60.0);
+    _ = try app.events.subscribe(1, "frame.end", attemptTeardownFromFrameEvent, null);
+    try app.events.post(.{ .name = "frame.end", .payload = "" });
+    try app.tick(1.0 / 60.0);
+    try testing.expectError(error.AppExecutionInProgress, callback_tick_result);
+    try testing.expectError(error.AppExecutionInProgress, callback_shutdown_result);
+    try testing.expectEqual(engine.AppState.running, app.state);
+    try app.tryShutdown();
+}
+
+test "App initialization boundary covers event dispatch after startup systems finish" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    app_callback_target = &app;
+    defer app_callback_target = null;
+    _ = try app.events.subscribe(1, "startup.end", attemptTeardownFromFrameEvent, null);
+    try app.events.post(.{ .name = "startup.end", .payload = "" });
+    try app.initialize();
+    try testing.expectError(error.InvalidAppState, callback_tick_result);
+    try testing.expectError(error.AppExecutionInProgress, callback_shutdown_result);
+    try testing.expectEqual(engine.AppState.initialized, app.state);
+    try app.tryShutdown();
+}
+
+test "App rejects invalid, unrepresentable, and nested ticks before changing clocks" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(engine.Time, .{});
+    const time = app.resources.get(engine.Time).?;
+    try testing.expectError(error.InvalidDeltaTime, app.tick(-1.0));
+    try testing.expectError(error.InvalidDeltaTime, app.tick(std.math.nan(f64)));
+    try testing.expectError(error.InvalidDeltaTime, app.tick(std.math.inf(f64)));
+    try testing.expectError(error.InvalidDeltaTime, app.tick(18_446_744_073.0));
+    try testing.expectEqual(engine.AppState.created, app.state);
+    try testing.expectEqual(@as(u64, 0), time.frame_count);
+
+    app_callback_target = &app;
+    defer app_callback_target = null;
+    try app.addSystem(.{ .name = "test.nested_tick", .stage = .update, .run = attemptNestedTickFromSystem });
+    callback_tick_result = {};
+    try app.tick(1.0 / 60.0);
+    try testing.expectError(error.ReentrantScheduleRun, callback_tick_result);
+    try testing.expectEqual(@as(u64, 1), time.frame_count);
+}
 
 test "destroyEntities removes pool rows and invalidates old handles" {
     var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
@@ -3367,6 +3456,30 @@ test "Time, Stopwatch, Timer, and Scheduler run_if conditions" {
     try testing.expectEqual(@as(u32, 1), app.resources.getConst(Gate).?.hits);
     try testing.expectApproxEqAbs(@as(f32, 0.0), app.resources.getConst(engine.Time).?.delta_s, 1e-6);
     try testing.expectApproxEqAbs(@as(f64, 0.5), app.resources.getConst(engine.Time).?.elapsed_s, 1e-5);
+}
+
+test "time helpers keep extreme finite inputs and counters representable" {
+    var clock = engine.Time{ .time_scale = std.math.floatMax(f32) };
+    clock.advance(std.math.floatMax(f32), std.math.floatMax(f32));
+    try testing.expect(std.math.isFinite(clock.delta_s));
+    try testing.expectEqual(std.math.floatMax(f32), clock.delta_s);
+    try testing.expect(std.math.isFinite(clock.elapsed_s));
+    try testing.expect(std.math.isFinite(clock.real_elapsed_s));
+
+    var stopwatch = engine.Stopwatch{ .elapsed_s = std.math.floatMax(f32) };
+    stopwatch.tick(std.math.floatMax(f32));
+    try testing.expectEqual(std.math.floatMax(f32), stopwatch.elapsed_s);
+
+    var timer = engine.Timer.init(std.math.floatMin(f32), .repeating);
+    timer.tick(std.math.floatMax(f32));
+    try testing.expectEqual(std.math.maxInt(u32), timer.timesFinishedThisTick());
+    try testing.expect(std.math.isFinite(timer.elapsed_s));
+    try testing.expect(timer.elapsed_s < timer.duration_s);
+
+    var scaled = engine.Clock{ .time_scale = std.math.floatMax(f32) };
+    scaled.advance(std.math.floatMax(f32));
+    try testing.expect(std.math.isFinite(scaled.delta_s));
+    try testing.expect(std.math.isFinite(scaled.elapsed_s));
 }
 
 test "custom clock domains scale and pause independently" {

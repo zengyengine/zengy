@@ -1085,6 +1085,12 @@ pub const Scheduler = struct {
         self.stats = .{};
     }
 
+    /// Returns whether a stage or custom schedule is currently running. Lifecycle owners use
+    /// this to refuse teardown while callbacks may still access scheduler-owned state.
+    pub fn isExecuting(self: *const Scheduler) bool {
+        return self.executing;
+    }
+
     /// Enables (non-null) or disables (null) concurrent execution of eligible systems on `io`'s
     /// thread pool (for example a `std.Io.Threaded`). Results are identical to serial execution as
     /// long as every system truthfully declares its `reads`/`writes` and parallel systems only

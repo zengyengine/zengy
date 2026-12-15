@@ -84,6 +84,17 @@ pub const RegionState = enum {
 /// Stage at which a region's last recoverable lifecycle error occurred.
 pub const RegionFailureStage = enum { acquire, prepare, dependencies, activation, deactivation, capture, unload };
 
+fn stageForState(state: RegionState) RegionFailureStage {
+    return switch (state) {
+        .preparing => .prepare,
+        .ready => .dependencies,
+        .activating, .active => .activation,
+        .deactivating => .deactivation,
+        .unloading => .unload,
+        .unloaded, .failed, .cancelled => .prepare,
+    };
+}
+
 /// Failure stage and stable error name for the last recoverable lifecycle error.
 pub const RegionFailure = struct {
     stage: RegionFailureStage,
@@ -201,12 +212,17 @@ pub const CellStreamer = struct {
     options: CellStreamerOptions,
     hooks: LifecycleHooks = .{},
     regions: std.AutoHashMapUnmanaged(RegionId, *RegionRuntime) = .empty,
+    ordered_scratch: std.ArrayList(*RegionRuntime) = .empty,
     next_sequence: u64 = 1,
+    update_generation: u64 = 0,
     game_clock_ms: u64 = 0,
     owned_entity_count: usize = 0,
     staged_entity_count: usize = 0,
     reserved_staged_entities: usize = 0,
     reserved_owned_entities: usize = 0,
+    observer_world: ?*engine.World = null,
+    despawn_observer_id: ?engine.World.DespawnObserverId = null,
+    updating: bool = false,
     shutting_down: bool = false,
 
     const OwnedDefinition = struct {
@@ -250,6 +266,7 @@ pub const CellStreamer = struct {
         link_cursor: usize = 0,
         unload_cursor: usize = 0,
         rollback_cursor: usize = 0,
+        last_error_update: u64 = 0,
         staged_reservation: usize = 0,
         owned_reservation: usize = 0,
         activation_hook_finished: bool = false,
@@ -284,7 +301,11 @@ pub const CellStreamer = struct {
     }
 
     /// Releases definitions and saved-state buffers. Every region must be settled and resource-free.
+    /// If `update` has registered a World observer, that World must outlive this streamer so the observer can be removed.
     pub fn deinit(self: *CellStreamer) void {
+        if (self.observer_world) |world| {
+            if (self.despawn_observer_id) |id| _ = world.removeDespawnObserver(id);
+        }
         std.debug.assert(self.owned_entity_count == 0 and self.staged_entity_count == 0);
         std.debug.assert(self.reserved_staged_entities == 0 and self.reserved_owned_entities == 0);
         var it = self.regions.valueIterator();
@@ -301,6 +322,7 @@ pub const CellStreamer = struct {
             runtime.deinit();
         }
         self.regions.deinit(self.allocator);
+        self.ordered_scratch.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -585,29 +607,78 @@ pub const CellStreamer = struct {
     }
 
     /// Advances activation, deactivation, and unloading under entity, operation, and time budgets.
-    /// `io` supplies the monotonic clock. Lifecycle callbacks must themselves be bounded.
+    /// `io` supplies the monotonic clock. Lifecycle callbacks must themselves be bounded. A local region
+    /// failure is recorded and independent regions still progress; after that pass `update` returns the first
+    /// local error. Allocation failures abort immediately because rollback bookkeeping may be incomplete.
     pub fn update(self: *CellStreamer, world: *engine.World, io: std.Io, budget: UpdateBudget) !UpdateReport {
+        if (self.updating) return error.ReentrantUpdate;
+        self.updating = true;
+        defer self.updating = false;
         try world.checkMutable();
+        try self.ensureDespawnObserver(world);
         const started = std.Io.Clock.now(.awake, io);
+        self.update_generation +%= 1;
+        if (self.update_generation == 0) self.update_generation = 1;
         var report: UpdateReport = .{};
-        var ordered: std.ArrayList(*RegionRuntime) = .empty;
-        defer ordered.deinit(self.allocator);
-        try ordered.ensureTotalCapacity(self.allocator, @intCast(self.regions.count()));
+        var first_region_error: ?anyerror = null;
+        self.ordered_scratch.clearRetainingCapacity();
+        try self.ordered_scratch.ensureTotalCapacity(self.allocator, @intCast(self.regions.count()));
         var it = self.regions.valueIterator();
-        while (it.next()) |runtime| ordered.appendAssumeCapacity(runtime.*);
-        std.mem.sort(*RegionRuntime, ordered.items, {}, lessRuntime);
+        while (it.next()) |runtime| self.ordered_scratch.appendAssumeCapacity(runtime.*);
+        std.mem.sort(*RegionRuntime, self.ordered_scratch.items, {}, lessRuntime);
 
         while (report.operations < budget.max_operations and !timeExpired(started, io, budget.max_work_ns)) {
             var pass_progressed = false;
-            for (ordered.items) |runtime| {
+            for (self.ordered_scratch.items) |runtime| {
                 if (report.operations >= budget.max_operations or timeExpired(started, io, budget.max_work_ns)) break;
                 if (!self.runnable(runtime)) continue;
-                if (try self.stepRegion(world, runtime, &report, budget)) pass_progressed = true;
+                if (runtime.last_error_update == self.update_generation) continue;
+                const progressed = self.stepRegion(world, runtime, &report, budget) catch |err| {
+                    // Allocation failures can leave the operation unable to record or roll back
+                    // its state, so they remain update-wide. Other callback/provider errors are
+                    // isolated to this region and independent regions keep making progress.
+                    if (err == error.OutOfMemory) return err;
+                    runtime.last_error_update = self.update_generation;
+                    if (runtime.failure == null) {
+                        runtime.failure = .{ .stage = stageForState(runtime.state), .error_name = @errorName(err) };
+                    }
+                    if (first_region_error == null) first_region_error = err;
+                    continue;
+                };
+                if (progressed) pass_progressed = true;
             }
             if (!pass_progressed) break;
         }
         report.elapsed_ns = elapsedNs(started, io);
+        if (first_region_error) |err| return err;
         return report;
+    }
+
+    fn ensureDespawnObserver(self: *CellStreamer, world: *engine.World) !void {
+        if (self.observer_world) |registered_world| {
+            if (registered_world != world) return error.WorldChanged;
+            return;
+        }
+        const id = try world.addDespawnObserver(onEntityDespawn, self);
+        self.observer_world = world;
+        self.despawn_observer_id = id;
+    }
+
+    fn onEntityDespawn(user_data: ?*anyopaque, entity: engine.EntityHandle) void {
+        const self: *CellStreamer = @ptrCast(@alignCast(user_data.?));
+        var regions = self.regions.valueIterator();
+        while (regions.next()) |runtime_ptr| {
+            const runtime = runtime_ptr.*;
+            for (runtime.handles[0..runtime.spawned_count]) |*owned| {
+                if (owned.* != entity) continue;
+                owned.* = engine.EntityHandle.invalid;
+                self.owned_entity_count -= 1;
+                if (runtime.state == .activating or runtime.state == .failed or runtime.state == .cancelled) {
+                    self.staged_entity_count -= 1;
+                }
+                return;
+            }
+        }
     }
 
     /// Returns true when the source region's portal destination is active and transition-ready.
@@ -964,7 +1035,6 @@ pub const CellStreamer = struct {
                         return err;
                     };
                     if (alive) {
-                        self.owned_entity_count -= 1;
                         report.despawned_entities += 1;
                     }
                     runtime.unload_cursor = index;
@@ -1010,8 +1080,6 @@ pub const CellStreamer = struct {
                 return err;
             };
             if (alive) {
-                self.owned_entity_count -= 1;
-                self.staged_entity_count -= 1;
                 report.despawned_entities += 1;
             }
             runtime.rollback_cursor = index;
@@ -1079,17 +1147,40 @@ pub const CellStreamer = struct {
                 if (!containsAnchor(target.definition.value.spawn_anchors, portal.target_anchor)) return error.UnknownPortalAnchor;
             }
         }
-        const stack = try self.allocator.alloc(RegionId, self.regions.count() + 1);
-        defer self.allocator.free(stack);
-        try self.visitDependency(id, stack, 0);
-    }
+        const Color = enum { visiting, visited };
+        const Frame = struct { id: RegionId, next_dependency: usize = 0 };
+        var colors: std.AutoHashMapUnmanaged(RegionId, Color) = .empty;
+        defer colors.deinit(self.allocator);
+        try colors.ensureTotalCapacity(self.allocator, @intCast(self.regions.count()));
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(self.allocator);
+        try stack.ensureTotalCapacity(self.allocator, @intCast(self.regions.count()));
 
-    fn visitDependency(self: *const CellStreamer, id: RegionId, stack: []RegionId, depth: usize) !void {
-        if (depth >= stack.len) return error.RegionDependencyCycle;
-        for (stack[0..depth]) |seen| if (seen == id) return error.RegionDependencyCycle;
-        stack[depth] = id;
-        const runtime = self.regions.get(id) orelse return error.UnknownRegionDependency;
-        for (runtime.definition.value.dependencies) |dependency| try self.visitDependency(dependency, stack, depth + 1);
+        if (self.regions.get(id) == null) return error.UnknownRegion;
+        colors.putAssumeCapacity(id, .visiting);
+        stack.appendAssumeCapacity(.{ .id = id });
+        while (stack.items.len > 0) {
+            const frame = &stack.items[stack.items.len - 1];
+            const runtime = self.regions.get(frame.id) orelse return error.UnknownRegionDependency;
+            const dependencies = runtime.definition.value.dependencies;
+            if (frame.next_dependency == dependencies.len) {
+                colors.getPtr(frame.id).?.* = .visited;
+                _ = stack.pop();
+                continue;
+            }
+
+            const dependency = dependencies[frame.next_dependency];
+            frame.next_dependency += 1;
+            if (self.regions.get(dependency) == null) return error.UnknownRegionDependency;
+            switch (colors.get(dependency) orelse {
+                colors.putAssumeCapacity(dependency, .visiting);
+                stack.appendAssumeCapacity(.{ .id = dependency });
+                continue;
+            }) {
+                .visiting => return error.RegionDependencyCycle,
+                .visited => {},
+            }
+        }
     }
 
     fn failActivation(self: *CellStreamer, runtime: *RegionRuntime, err: anyerror, terminal: RegionState) void {

@@ -133,6 +133,121 @@ fn sampleRun(allocator: std.mem.Allocator, io: std.Io, instances: usize, percent
     return .{ .ns_per_op = total_ns / @as(f64, @floatFromInt(timed_frames)), .checksum = checksum };
 }
 
+/// Separates the component callback, GUID sort and row-copy costs after lane capacities have been warmed.
+/// Components are inserted in a permuted order so the sort workload is not already ordered by construction.
+fn profileStages(allocator: std.mem.Allocator, io: std.Io, instances: usize) !void {
+    var world = engine.World.init(allocator, .{ .index = 6, .generation = 1 });
+    defer world.deinit();
+    const handles = try allocator.alloc(engine.EntityHandle, instances);
+    defer allocator.free(handles);
+    const guids = try allocator.alloc(engine.EntityGuid, instances);
+    defer allocator.free(guids);
+    for (handles) |*handle| {
+        handle.* = try world.spawn();
+    }
+    for (handles, guids) |handle, *guid| {
+        guid.* = world.getGuid(handle) orelse return error.MissingGuid;
+    }
+    // 7919 is coprime to both benchmark counts, so this permutes dense component order.
+    for (0..instances) |i| {
+        const index = (i * 7919) % instances;
+        try world.set(handles[index], Instance, .{ .x = @floatFromInt(index) });
+    }
+
+    const descriptor = InstanceExtractor.descriptor(lane_name, 0);
+    var counter = workload.CountingAllocator.init(allocator);
+    defer counter.deinit();
+    const lane_allocator = counter.allocator();
+    var registry = ExtractRegistry.init(lane_allocator);
+    defer registry.deinit();
+    try registry.register(descriptor);
+    const front_ptr = try descriptor.lane.create(lane_allocator);
+    defer descriptor.lane.destroy(lane_allocator, front_ptr);
+    const back_ptr = try descriptor.lane.create(lane_allocator);
+    defer descriptor.lane.destroy(lane_allocator, back_ptr);
+    var front: prism.extract.Lane = .{ .allocator = lane_allocator, .ptr = front_ptr, .ops = descriptor.lane };
+    var back: prism.extract.Lane = .{ .allocator = lane_allocator, .ptr = back_ptr, .ops = descriptor.lane };
+    var context: prism.extract.ExtractionContext = .{ .world = &world, .lane = &back };
+
+    // Grow both lane buffers before measuring steady-state operations.
+    try descriptor.run(descriptor.ctx, &context);
+    back.ops.sort(back.ptr);
+    try front.ops.copy(lane_allocator, front.ptr, back.ptr);
+    _ = try registry.extractFrame(&world);
+    _ = try registry.extractFrame(&world);
+    back.ops.clear(back.ptr);
+    counter.reset();
+
+    const dirty_levels = [_]usize{ 0, 10, 100 };
+    for (dirty_levels) |percent| {
+        var callback_ns: [workload.samples]f64 = undefined;
+        var sort_ns: [workload.samples]f64 = undefined;
+        var copy_ns: [workload.samples]f64 = undefined;
+        var registry_ns: [workload.samples]f64 = undefined;
+        var checksum: u64 = 0;
+
+        for (0..workload.samples) |sample| {
+            // Static, 10% changing, and fully changing source values; mutation is outside the timed callback.
+            for (handles, 0..) |handle, i| {
+                if (!isDirty(i, percent)) continue;
+                world.get(handle, Instance).?.x = @floatFromInt(i + sample + 1);
+            }
+
+            back.ops.clear(back.ptr);
+            var started = std.Io.Clock.now(.awake, io);
+            try descriptor.run(descriptor.ctx, &context);
+            callback_ns[sample] = workload.nsToF64(workload.elapsedNs(io, started));
+            if (back.ops.count(back.ptr) != instances) return error.PublishedRowCount;
+
+            started = std.Io.Clock.now(.awake, io);
+            back.ops.sort(back.ptr);
+            sort_ns[sample] = workload.nsToF64(workload.elapsedNs(io, started));
+
+            // Check sorted GUID order and checksum after timing.
+            const rows = back.rows(InstanceRow) orelse return error.LaneTypeMismatch;
+            var frame_word: u64 = 0;
+            for (rows, 0..) |row, j| {
+                if (j > 0 and rows[j - 1].entity_guid >= row.entity_guid) return error.RowsNotSorted;
+                frame_word +%= rowWord(row.entity_guid, row.value);
+            }
+            checksum +%= frame_word;
+
+            started = std.Io.Clock.now(.awake, io);
+            try front.ops.copy(lane_allocator, front.ptr, back.ptr);
+            copy_ns[sample] = workload.nsToF64(workload.elapsedNs(io, started));
+
+            started = std.Io.Clock.now(.awake, io);
+            _ = try registry.extractFrame(&world);
+            registry_ns[sample] = workload.nsToF64(workload.elapsedNs(io, started));
+            const published = registry.lane(lane_name).?.rows(InstanceRow) orelse return error.LaneTypeMismatch;
+            if (published.len != instances) return error.PublishedRowCount;
+            for (published, 0..) |row, j| {
+                if (j > 0 and published[j - 1].entity_guid >= row.entity_guid) return error.RowsNotSorted;
+            }
+            try workload.expectChecksum("render extract stage profile", sumRows(published), expectedFrameWord(guids, percent, sample + 1));
+        }
+
+        const alloc_stats = counter.snapshot();
+        const callback_median = workload.median(&callback_ns);
+        const sort_median = workload.median(&sort_ns);
+        const copy_median = workload.median(&copy_ns);
+        const registry_median = workload.median(&registry_ns);
+        const row_bytes: usize = instances * @sizeOf(prism.extract.Row(InstanceRow));
+        std.debug.print(
+            "   stages {d} rows {d}% changing: callback {d:.1} ns ({d:.2} ns/row, writes {d} B), sort {d:.1} ns, copy {d:.1} ns ({d} B), full extractFrame {d:.1} ns, allocations {d}/sample, checksum 0x{x:0>16}\n",
+            .{ instances, percent, callback_median, callback_median / @as(f64, @floatFromInt(instances)), row_bytes, sort_median, copy_median, row_bytes, registry_median, alloc_stats.alloc_calls / workload.samples, checksum },
+        );
+        back.ops.clear(back.ptr);
+        counter.reset();
+    }
+}
+
+fn sumRows(rows: []const prism.extract.Row(InstanceRow)) u64 {
+    var sum: u64 = 0;
+    for (rows) |row| sum +%= rowWord(row.entity_guid, row.value);
+    return sum;
+}
+
 /// Prints the render extraction rows.
 pub fn run(allocator: std.mem.Allocator, io: std.Io) !void {
     workload.printSection("18. Render extraction: ExtractRegistry.extractFrame, one ComponentExtractor lane");
@@ -148,4 +263,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !void {
         workload.printRow(workload.summarize(config.name, timed_frames, config.instances, &ns, checksum));
     }
     std.debug.print("   published rows per frame: 1000 (1k) and 10000 (10k), one per instance, checked on every frame\n", .{});
+    std.debug.print("18b. Render extraction stage attribution (steady-state, component storage permuted)\n", .{});
+    try profileStages(allocator, io, 1_000);
+    try profileStages(allocator, io, 10_000);
 }

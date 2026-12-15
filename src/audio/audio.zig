@@ -65,6 +65,14 @@ pub const AudioPlayer = struct {
     applied_paused: bool = false,
     applied_speed: f32 = -1.0,
     applied_pan: f32 = -2.0,
+    /// Terminal structural cleanup intent retained until the World accepts the queued operation.
+    cleanup_pending: bool = false,
+    /// True while a relationship currently rejects despawn cleanup. The intent is retained and
+    /// retried after relation state changes without failing every subsequent frame.
+    cleanup_blocked: bool = false,
+    /// Source and mode recorded when terminal cleanup began; changing either cancels the old intent.
+    cleanup_source: AudioSourceHandle = .invalid,
+    cleanup_mode: PlaybackMode = .once,
 };
 
 /// ECS component marking the active listener position and right vector for spatial audio.
@@ -260,6 +268,9 @@ pub const AudioService = struct {
             return .{ .index = idx, .generation = slot.generation };
         }
 
+        // Every playback slot can be retired once. Reserve matching free-list capacity before
+        // publishing the slot so retirement never loses a reusable index to allocator failure.
+        try self.free_playbacks.ensureTotalCapacity(self.allocator, self.playbacks.items.len + 1);
         const idx: u32 = @intCast(self.playbacks.items.len);
         try self.playbacks.append(self.allocator, .{
             .generation = 1,
@@ -318,9 +329,9 @@ pub const AudioService = struct {
         self.pushFreePlayback(handle.index);
     }
 
-    /// Records a released playback slot for reuse. If the append fails, the slot is simply not reused.
+    /// Records a released playback slot for reuse. Capacity is reserved with each playback slot.
     fn pushFreePlayback(self: *AudioService, index: usize) void {
-        self.free_playbacks.append(self.allocator, @intCast(index)) catch {};
+        self.free_playbacks.appendAssumeCapacity(@intCast(index));
     }
 
     /// Updates playback volume (clamped >= 0). The master volume is applied on top of `volume`.
@@ -421,6 +432,38 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
     defer pq.deinit();
     while (pq.next()) |row| {
         const p = row.write(AudioPlayer);
+        if (p.cleanup_pending) {
+            if (p.auto_play or p.source != p.cleanup_source or p.settings.mode != p.cleanup_mode) {
+                p.cleanup_pending = false;
+                p.cleanup_blocked = false;
+            } else {
+                switch (p.cleanup_mode) {
+                    .despawn => {
+                        var plan: std.ArrayList(engine.EntityHandle) = .empty;
+                        defer plan.deinit(ctx.world.allocator);
+                        if (ctx.world.relations.planTargetDespawn(ctx.world.allocator, row.entity, &plan)) |_| {
+                            p.cleanup_blocked = false;
+                            try ctx.commands.despawn(row.entity);
+                        } else |err| switch (err) {
+                            error.RelationshipTargetInUse => {
+                                if (!p.cleanup_blocked) {
+                                    ctx.diagnostics.log(.warn, "audio", "finished AudioPlayer despawn is blocked by a relationship") catch {};
+                                }
+                                p.cleanup_blocked = true;
+                                continue;
+                            },
+                            else => return err,
+                        }
+                    },
+                    .remove_component => try ctx.commands.remove(row.entity, AudioPlayer),
+                    else => {
+                        p.cleanup_pending = false;
+                        p.cleanup_blocked = false;
+                    },
+                }
+                if (p.cleanup_pending) continue;
+            }
+        }
         const spatial: SpatialParams = if (p.settings.spatial and listener_pos != null)
             computeSpatialParams(listener_pos.?, listener_right, p.position, p.settings.max_distance)
         else
@@ -477,8 +520,22 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
                 switch (p.settings.mode) {
                     .once => p.auto_play = false,
                     .loop => {},
-                    .despawn => try ctx.commands.despawn(row.entity),
-                    .remove_component => try ctx.commands.remove(row.entity, AudioPlayer),
+                    .despawn => {
+                        p.auto_play = false;
+                        p.cleanup_pending = true;
+                        p.cleanup_blocked = false;
+                        p.cleanup_source = p.source;
+                        p.cleanup_mode = .despawn;
+                        try ctx.commands.despawn(row.entity);
+                    },
+                    .remove_component => {
+                        p.auto_play = false;
+                        p.cleanup_pending = true;
+                        p.cleanup_blocked = false;
+                        p.cleanup_source = p.source;
+                        p.cleanup_mode = .remove_component;
+                        try ctx.commands.remove(row.entity, AudioPlayer);
+                    },
                 }
             } else {
                 if (@abs(eff_vol - p.applied_volume) > 1e-4) {

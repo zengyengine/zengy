@@ -73,6 +73,16 @@ const TaskBase = struct {
 const GroupPhase = enum { free, open, closing };
 const GroupSlot = struct { generation: u32 = 0, active_tasks: usize = 0, phase: GroupPhase = .free };
 
+// Blocking operations can detect waits that include the callback making the call.
+threadlocal var current_task: ?*TaskBase = null;
+
+fn runTaskCallback(task: *TaskBase) void {
+    const previous = current_task;
+    current_task = task;
+    defer current_task = previous;
+    task.run_fn(task);
+}
+
 /// A unique typed handle. Release it after completion to reclaim its result storage; it is valid
 /// until released or its pool is deinitialized. Do not copy handles that will be released.
 pub fn TaskHandle(comptime Result: type) type {
@@ -126,10 +136,15 @@ pub fn TaskHandle(comptime Result: type) type {
             };
         }
 
-        /// Blocks for this result, manually driving work when this is a zero-worker pool.
-        /// Call this from the host thread, not from a callback running on the same pool.
+        /// Blocks for this result, manually driving work when this is a zero-worker pool. A callback
+        /// cannot wait on itself, its group, or another task in its own worker pool.
         pub fn wait(self: Self) anyerror!void {
             const pool = self.base.pool;
+            if (current_task) |current| {
+                if (current == self.base) return error.TaskSelfWait;
+                if (current.pool == pool and (pool.workers_started or
+                    (current.group_id != 0 and current.group_id == self.base.group_id))) return error.TaskPoolSelfWait;
+            }
             if (pool.config.worker_count == 0 or !pool.workers_started) {
                 while (true) {
                     pool.lock();
@@ -232,7 +247,17 @@ pub const TaskPool = struct {
 
     /// Waits for outstanding work and releases all task results and pool memory.
     pub fn deinit(self: *TaskPool) void {
-        self.shutdown(.drain) catch {};
+        self.tryDeinit() catch |err| {
+            std.log.err("TaskPool.deinit refused: {s}", .{@errorName(err)});
+            return;
+        };
+    }
+
+    /// Waits for outstanding work and releases all task results and pool memory. Refuses to run
+    /// from one of this pool's callbacks so the callback cannot wait for or free itself.
+    pub fn tryDeinit(self: *TaskPool) !void {
+        if (current_task) |current| if (current.pool == self) return error.TaskPoolSelfWait;
+        try self.shutdown(.drain);
         for (self.all_tasks.items) |task| task.destroy_fn(task, self.allocator);
         self.queue.deinit(self.allocator);
         self.all_tasks.deinit(self.allocator);
@@ -278,6 +303,7 @@ pub const TaskPool = struct {
     /// Waits until the pool has no queued, dispatched, or dispatching work. A zero-worker pool
     /// drives queued tasks on the calling thread, like `TaskHandle.wait()`.
     pub fn waitIdle(self: *TaskPool) !void {
+        if (current_task) |current| if (current.pool == self) return error.TaskPoolSelfWait;
         if (self.config.worker_count == 0 or !self.workers_started) {
             while (true) {
                 self.lock();
@@ -320,6 +346,18 @@ pub const TaskPool = struct {
     /// Handles remain caller-owned; release them before unloading code referenced by task context
     /// or result destructors, which run when each handle is deinitialized.
     pub fn cancelAndWaitGroup(self: *TaskPool, group: TaskGroup) usize {
+        return self.tryCancelAndWaitGroup(group) catch |err| blk: {
+            std.log.warn("TaskPool.cancelAndWaitGroup could not join from this callback: {s}", .{@errorName(err)});
+            break :blk self.cancelGroup(group);
+        };
+    }
+
+    /// Checked variant of `cancelAndWaitGroup`. Fails with `error.TaskPoolSelfWait` when the
+    /// caller is itself a member of the group being joined.
+    pub fn tryCancelAndWaitGroup(self: *TaskPool, group: TaskGroup) !usize {
+        if (current_task) |current| {
+            if (current.pool == self and current.group_id != 0 and current.group_id == group.id) return error.TaskPoolSelfWait;
+        }
         if (group.id == 0) return 0;
         if (!group.belongsTo(self)) return 0;
         self.lock();
@@ -555,7 +593,7 @@ pub const TaskPool = struct {
         task.state = .running;
         self.manual_in_flight += 1;
         self.unlock();
-        task.run_fn(task);
+        runTaskCallback(task);
         self.lock();
         self.manual_in_flight -= 1;
         self.finishGroupTaskLocked(group_id);
@@ -573,6 +611,7 @@ pub const TaskPool = struct {
 
     /// Stops accepting submissions and either drains or cancels queued work.
     pub fn shutdown(self: *TaskPool, mode: ShutdownMode) !void {
+        if (current_task) |current| if (current.pool == self) return error.TaskPoolSelfWait;
         self.lock();
         if (self.stopping) {
             while (!self.shutdown_complete) self.condition.waitUncancelable(self.io, &self.mutex);
@@ -616,7 +655,7 @@ pub const TaskPool = struct {
 
     fn executeTask(self: *TaskPool, task: *TaskBase) void {
         const group_id = task.group_id;
-        task.run_fn(task);
+        runTaskCallback(task);
         self.lock();
         std.debug.assert(self.in_flight > 0);
         self.in_flight -= 1;
