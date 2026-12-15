@@ -4,14 +4,14 @@ from collections import deque
 # Edges describe direct consumers. Keep this explicit and conservative: an
 # unknown path is a full-suite change, and shared core changes fan out.
 DEPENDENCIES = {
-    "core": {"animation", "assets", "audio", "cli", "physics", "platform", "rendering", "scripting", "serialization", "ui"},
+    "core": {"animation", "assets", "audio", "physics", "platform", "rendering", "scripting", "serialization", "ui"},
     "assets": {"animation", "rendering", "serialization"},
     "platform": {"rendering"},
     "rendering": {"ui"},
 }
 TARGETS = {
     "core": "test-core", "animation": "test-animation", "assets": "test-assets",
-    "audio": "test-audio", "cli": "test-cli", "physics": "test-physics",
+    "audio": "test-audio", "physics": "test-physics",
     "platform": "test-platform", "rendering": "test-rendering",
     "scripting": "test-scripting", "serialization": "test-serialization", "ui": "test-ui",
 }
@@ -29,7 +29,8 @@ def affected_domains(paths):
                 return None
             domains.add(domain)
         elif parts[0] in {"tools", "apps"}:
-            domains.add("cli")
+            # Tooling and applications have no isolated module test target.
+            return None
         elif parts[0] in {"examples", "benchmarks"}:
             domains.add("core")
         else:

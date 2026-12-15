@@ -9,6 +9,19 @@
 - Preserve supported released contracts and behavior unless an explicitly reviewed migration changes them. Document breaking changes and test consumers.
 - The old consolidation branch directive no longer applies to current development.
 
+## Development Architecture
+
+- Zig is the primary development language.
+- Zig Build is the canonical build system.
+- The SDK does not require a project management CLI; dependency resolution belongs to the Zig package manager.
+- Project composition is explicit and controlled by the consuming project.
+- Official and community packages use the same public extension contracts.
+- Providers share the SDK instance selected by the consuming project.
+- Scripting languages are optional extensions; language-specific tooling belongs to each provider.
+- The SDK does not download or install providers implicitly.
+- Headless simulation remains independent of desktop providers.
+- Public contracts require documentation and regression tests.
+
 ## Core Architecture Rules
 
 - **Strict unidirectional dependency**: `src/core/` (`@import("engine")`) **never** imports official provider implementations, SDL, GPU drivers, UI, or scripting VMs.

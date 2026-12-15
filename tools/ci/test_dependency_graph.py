@@ -16,6 +16,9 @@ class DependencySelectionTests(unittest.TestCase):
     def test_build_and_unknown_paths_fall_back(self):
         self.assertEqual(targets_for(["build/modules.zig"]), ["test"])
         self.assertEqual(targets_for(["new-domain/feature.zig"]), ["test"])
+    def test_app_and_tool_changes_fall_back_to_full_suite(self):
+        self.assertEqual(targets_for(["apps/runtime/main.zig"]), ["test"])
+        self.assertEqual(targets_for(["tools/ci/check_architecture.py"]), ["test"])
     def test_multiple_areas_union_targets(self):
         selected = targets_for(["src/audio/audio.zig", "src/physics/physics.zig"])
         self.assertIn("test-audio", selected)
