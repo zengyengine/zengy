@@ -1,7 +1,7 @@
 .{
     .name = .arch_navigation,
     .version = "0.1.0",
-    .fingerprint = 0xb630c2233d700c4a,
+    .fingerprint = 0xfb86c2c9d822ebb0,
     .minimum_zig_version = "0.17.1",
     .paths = .{ "build.zig", "src" },
 }
