@@ -36,7 +36,7 @@ const resources_mod = @import("resources.zig");
 const diagnostics_mod = @import("diagnostics.zig");
 const system_params_mod = @import("system_params.zig");
 
-/// Stable handle to a child `SubApp`. Slots are never reused, so a removed child's id stays stale.
+/// Generational handle to a child `SubApp`. Retired slots may be reused, but old ids stay stale.
 pub const SubAppId = packed struct(u64) {
     index: u32,
     generation: u32,
@@ -446,11 +446,12 @@ const LeaseSlot = struct {
     next_free: u32 = no_free_lease,
 };
 
-/// Owns every child of one parent `App`. Slots are append-only, so an index is never reused and
-/// `WorldId.index` values are never repeated within the parent.
+/// Owns every child of one parent `App`. Child slots are recycled generationally; WorldId indices
+/// remain monotonic and are never repeated within the parent.
 pub const Registry = struct {
     allocator: std.mem.Allocator,
     slots: std.ArrayList(Slot) = .empty,
+    free_slot_head: u32 = no_free_lease,
     /// Next `WorldId.index` for a child. The parent's own world uses index 0.
     next_world_index: u32 = 1,
     /// Resource leases held by children. Released slots are recycled through `free_lease_head` while generational
@@ -467,6 +468,7 @@ pub const Registry = struct {
     pub const Slot = struct {
         generation: u32,
         child: ?*SubApp,
+        next_free: u32 = no_free_lease,
     };
 
     /// Creates an empty registry for one parent app.
@@ -489,9 +491,10 @@ pub const Registry = struct {
     /// Destroys every live child, ends their leases, and retires their ids. The ids stay stale; the registry can still
     /// be used. Callers must not run this while a child is on the stack: `App` refuses shutdown in that case.
     pub fn destroyAll(self: *Registry) void {
-        var index: usize = 0;
-        while (index < self.slots.items.len) : (index += 1) {
-            if (self.slots.items[index].child == null) continue;
+        while (true) {
+            var index: usize = 0;
+            while (index < self.slots.items.len and self.slots.items[index].child == null) : (index += 1) {}
+            if (index == self.slots.items.len) break;
             self.destroySlot(index);
         }
     }
@@ -514,22 +517,42 @@ pub const Registry = struct {
         // Retire the slot and end leases before `child.destroy()` runs `.shutdown` callbacks (which could create
         // new children and reallocate `slots`, or attempt to remove or tick the same id again).
         slot.child = null;
-        slot.generation +%= 1;
+        const reusable = slot.generation != std.math.maxInt(u32);
+        slot.generation = if (reusable) slot.generation + 1 else 0;
         self.dropLeasesOf(child_id);
         self.active_destructions += 1;
         defer self.active_destructions -= 1;
         child.destroy();
+        // Publish the free-list entry only after teardown returns. A shutdown callback can create
+        // children, but it cannot reuse the slot whose destructor is currently on the stack.
+        if (reusable) {
+            const retired = &self.slots.items[index];
+            retired.next_free = self.free_slot_head;
+            self.free_slot_head = @intCast(index);
+        }
     }
 
     /// Creates a child owned by `owner_id` (0 for the app itself) and returns its id.
     pub fn create(self: *Registry, options: SubAppOptions, owner_id: u64) !SubAppId {
         if (self.next_world_index == std.math.maxInt(u32)) return error.TooManySubApps;
-        const index: u32 = std.math.cast(u32, self.slots.items.len) orelse return error.TooManySubApps;
+        const reuse_slot = self.free_slot_head != no_free_lease;
+        const index: u32 = if (reuse_slot)
+            self.free_slot_head
+        else
+            (std.math.cast(u32, self.slots.items.len) orelse return error.TooManySubApps);
         const child = try SubApp.create(self.allocator, self.next_world_index, owner_id, options);
         errdefer child.destroy();
-        try self.slots.append(self.allocator, .{ .generation = 1, .child = child });
+        if (reuse_slot) {
+            const slot = &self.slots.items[index];
+            std.debug.assert(slot.child == null and slot.generation != 0);
+            self.free_slot_head = slot.next_free;
+            slot.next_free = no_free_lease;
+            slot.child = child;
+        } else {
+            try self.slots.append(self.allocator, .{ .generation = 1, .child = child });
+        }
         self.next_world_index += 1;
-        return .{ .index = index, .generation = 1 };
+        return .{ .index = index, .generation = self.slots.items[index].generation };
     }
 
     /// Returns the live child for `id`, or null when the id is stale or was never issued.

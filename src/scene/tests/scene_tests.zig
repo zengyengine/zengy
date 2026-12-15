@@ -629,6 +629,27 @@ test "incremental propagation touches only dirty subtrees" {
     try testing.expectApproxEqAbs(@as(f32, 1), w.getConst(t, inc.GlobalTransform2D).?.tx, 0.001);
 }
 
+test "incremental propagation finds dirty ancestors across clean intermediate nodes" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    const w = &app.world;
+
+    // Insert the leaf first so it is visited before the dirty root in dense component order.
+    const leaf = try spawnLocal(w, 1, 0);
+    const root = try spawnLocal(w, 10, 0);
+    const middle = try spawnLocal(w, 2, 0);
+    try scene.graph.reparent(w, middle, root, .{});
+    try scene.graph.reparent(w, leaf, middle, .{});
+    try app.tick(1.0 / 60.0);
+    try testing.expectApproxEqAbs(@as(f32, 13), w.getConst(leaf, inc.GlobalTransform2D).?.tx, 0.001);
+
+    w.get(root, inc.LocalTransform2D).?.x = 20;
+    w.get(leaf, inc.LocalTransform2D).?.x = 5;
+    try app.tick(1.0 / 60.0);
+    try testing.expectApproxEqAbs(@as(f32, 27), w.getConst(leaf, inc.GlobalTransform2D).?.tx, 0.001);
+}
+
 test "reparent preserve_world works with Local/Global transforms" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();

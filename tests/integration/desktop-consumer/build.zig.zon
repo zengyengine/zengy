@@ -1,0 +1,10 @@
+.{
+    .name = .zengy_desktop_consumer,
+    .version = "0.1.0",
+    .fingerprint = 0xc7d699773c0ddbb4,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zengy = .{ .path = "../../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "composition.zig", "game.toml", "README.md" },
+}

@@ -508,6 +508,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 if (changed_from_solver) {
                     svc.setBodyVelocityInternal(body_id, vel.*) catch {
                         ctx.diagnostics.log(.warn, "physics", "setBodyVelocity failed on dynamic body") catch {};
+                        continue;
                     };
                     try svc.last_solver_velocity.put(svc.allocator, e, vel.*);
                 }
@@ -710,8 +711,12 @@ pub fn physicsSyncOutSystem(ctx: *engine.SystemContext) !void {
         if (rb.body_type == .dynamic) {
             if (ctx.world.getConst(e, components.Velocity)) |vel_const| {
                 if (svc.getBodyVelocityInternal(body_id)) |bv| {
+                    const has_unacknowledged_gameplay_edit = if (svc.last_solver_velocity.get(e)) |previous|
+                        !std.meta.eql(vel_const.*, previous)
+                    else
+                        false;
                     try svc.last_solver_velocity.put(svc.allocator, e, bv);
-                    if (!std.meta.eql(vel_const.*, bv)) {
+                    if (!has_unacknowledged_gameplay_edit and !std.meta.eql(vel_const.*, bv)) {
                         const vel = ctx.get(e, components.Velocity).?;
                         vel.* = bv;
                     }

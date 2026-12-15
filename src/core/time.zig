@@ -5,6 +5,18 @@
 
 const std = @import("std");
 
+fn scaledDelta(raw: f32, scale: f32) f32 {
+    const product = @as(f64, raw) * @as(f64, scale);
+    return @floatCast(@min(product, @as(f64, std.math.floatMax(f32))));
+}
+
+fn addElapsed(elapsed: f64, delta: f32) f64 {
+    const prior = if (std.math.isFinite(elapsed) and elapsed >= 0) elapsed else 0;
+    const increment: f64 = delta;
+    const maximum = std.math.floatMax(f64);
+    return if (prior > maximum - increment) maximum else prior + increment;
+}
+
 /// Independent scaled clock for a subsystem, gameplay region, or simulation domain.
 pub const Clock = struct {
     /// Unscaled delta supplied by the app's frame or fixed tick.
@@ -29,9 +41,9 @@ pub const Clock = struct {
         const raw = if (std.math.isFinite(raw_dt) and raw_dt > 0) raw_dt else 0;
         const scale = if (std.math.isFinite(self.time_scale) and self.time_scale >= 0) self.time_scale else 0;
         self.raw_delta_s = raw;
-        self.real_elapsed_s += raw;
-        self.delta_s = if (self.paused) 0 else raw * scale;
-        self.elapsed_s += self.delta_s;
+        self.real_elapsed_s = addElapsed(self.real_elapsed_s, raw);
+        self.delta_s = if (self.paused) 0 else scaledDelta(raw, scale);
+        self.elapsed_s = addElapsed(self.elapsed_s, self.delta_s);
         self.tick_count +%= 1;
     }
 
@@ -39,7 +51,7 @@ pub const Clock = struct {
     pub fn setFixedDelta(self: *Clock, fixed_dt: f32) void {
         const fixed = if (std.math.isFinite(fixed_dt) and fixed_dt > 0) fixed_dt else 0;
         const scale = if (std.math.isFinite(self.time_scale) and self.time_scale >= 0) self.time_scale else 0;
-        self.fixed_delta_s = if (self.paused) 0 else fixed * scale;
+        self.fixed_delta_s = if (self.paused) 0 else scaledDelta(fixed, scale);
     }
 };
 
@@ -119,18 +131,19 @@ pub const Time = struct {
     /// Number of frames/ticks advanced so far.
     frame_count: u64 = 0,
 
-    /// Advances `Time` by `raw_dt` seconds and records `fixed_dt`.
+    /// Advances `Time` by `raw_dt` seconds and records `fixed_dt`. Scaled f32 deltas saturate at
+    /// the largest finite f32; elapsed f64 counters saturate at their largest finite value.
     pub fn advance(self: *Time, raw_dt: f32, fixed_dt: f32) void {
         const clamped_raw = if (std.math.isFinite(raw_dt) and raw_dt > 0.0) raw_dt else 0.0;
         const scale = if (std.math.isFinite(self.time_scale) and self.time_scale >= 0.0) self.time_scale else 0.0;
         self.raw_delta_s = clamped_raw;
-        self.fixed_delta_s = fixed_dt;
-        self.real_elapsed_s += @as(f64, clamped_raw);
+        self.fixed_delta_s = if (std.math.isFinite(fixed_dt) and fixed_dt > 0.0) fixed_dt else 0.0;
+        self.real_elapsed_s = addElapsed(self.real_elapsed_s, clamped_raw);
         if (self.paused) {
             self.delta_s = 0.0;
         } else {
-            self.delta_s = clamped_raw * scale;
-            self.elapsed_s += @as(f64, self.delta_s);
+            self.delta_s = scaledDelta(clamped_raw, scale);
+            self.elapsed_s = addElapsed(self.elapsed_s, self.delta_s);
         }
         self.frame_count += 1;
     }
@@ -144,7 +157,8 @@ pub const Stopwatch = struct {
     /// Advances the stopwatch by `dt` seconds unless paused.
     pub fn tick(self: *Stopwatch, dt: f32) void {
         if (self.paused or !std.math.isFinite(dt) or dt <= 0.0) return;
-        self.elapsed_s += dt;
+        const prior = if (std.math.isFinite(self.elapsed_s) and self.elapsed_s >= 0.0) self.elapsed_s else 0.0;
+        self.elapsed_s = @floatCast(@min(@as(f64, prior) + @as(f64, dt), @as(f64, std.math.floatMax(f32))));
     }
 
     /// Resets elapsed time to zero while preserving `paused`.
@@ -171,7 +185,7 @@ pub const Timer = struct {
     /// Creates a new `Timer` with `duration_s` and `mode`.
     pub fn init(duration_s: f32, mode: TimerMode) Timer {
         return .{
-            .duration_s = @max(0.0, duration_s),
+            .duration_s = if (std.math.isFinite(duration_s)) @max(0.0, duration_s) else 0.0,
             .mode = mode,
         };
     }
@@ -181,7 +195,7 @@ pub const Timer = struct {
         self.times_finished_this_tick = 0;
         if (self.paused or !std.math.isFinite(dt) or dt <= 0.0) return;
 
-        if (self.duration_s <= 0.0) {
+        if (!std.math.isFinite(self.duration_s) or self.duration_s <= 0.0) {
             self.finished_flag = true;
             self.times_finished_this_tick = 1;
             return;
@@ -189,8 +203,10 @@ pub const Timer = struct {
 
         if (self.mode == .once and self.finished_flag) return;
 
-        self.elapsed_s += dt;
-        if (self.elapsed_s >= self.duration_s) {
+        const prior = if (std.math.isFinite(self.elapsed_s) and self.elapsed_s >= 0.0) self.elapsed_s else 0.0;
+        const elapsed = @as(f64, prior) + @as(f64, dt);
+        const duration: f64 = self.duration_s;
+        if (elapsed >= duration) {
             switch (self.mode) {
                 .once => {
                     self.elapsed_s = self.duration_s;
@@ -198,13 +214,15 @@ pub const Timer = struct {
                     self.times_finished_this_tick = 1;
                 },
                 .repeating => {
-                    const completions = @floor(self.elapsed_s / self.duration_s);
+                    const completions = @floor(elapsed / duration);
                     const count: u32 = if (completions >= @as(f64, @floatFromInt(std.math.maxInt(u32)))) std.math.maxInt(u32) else @intFromFloat(completions);
-                    self.elapsed_s = @mod(self.elapsed_s, self.duration_s);
+                    self.elapsed_s = @floatCast(@mod(elapsed, duration));
                     self.finished_flag = true;
                     self.times_finished_this_tick = count;
                 },
             }
+        } else {
+            self.elapsed_s = @floatCast(elapsed);
         }
     }
 
@@ -225,7 +243,8 @@ pub const Timer = struct {
 
     /// Returns normalized progress in `[0.0, 1.0]`.
     pub fn fraction(self: *const Timer) f32 {
-        if (self.duration_s <= 0.0) return if (self.finished_flag) 1.0 else 0.0;
+        if (!std.math.isFinite(self.duration_s) or self.duration_s <= 0.0) return if (self.finished_flag) 1.0 else 0.0;
+        if (!std.math.isFinite(self.elapsed_s)) return if (self.finished_flag) 1.0 else 0.0;
         return std.math.clamp(self.elapsed_s / self.duration_s, 0.0, 1.0);
     }
 

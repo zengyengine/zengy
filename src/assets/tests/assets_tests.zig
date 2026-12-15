@@ -1073,6 +1073,7 @@ test "P1-03 & P1-04: unload returns AssetInUse when retained, forceUnload bypass
     var mem_src = assets.MemoryAssetSource.init(testing.allocator);
     defer mem_src.deinit();
     try mem_src.put("p.scn", "p");
+    try mem_src.put("observer.scn", "observer");
 
     var svc = assets.AssetService.init(testing.allocator);
     defer svc.deinit();
@@ -1083,6 +1084,8 @@ test "P1-03 & P1-04: unload returns AssetInUse when retained, forceUnload bypass
     const parent = try svc.loadUri("memory://p.scn");
     const child_free = svc.getSubAsset(parent, "ChildFree").?;
     const child_held = svc.getSubAsset(parent, "ChildHeld").?;
+    const observer = try svc.loadUri("memory://observer.scn");
+    try svc.addDependency(observer, child_free);
 
     try svc.retain(parent);
     try testing.expectError(error.AssetInUse, svc.unload(parent));
@@ -1090,8 +1093,12 @@ test "P1-03 & P1-04: unload returns AssetInUse when retained, forceUnload bypass
 
     try svc.retain(child_held);
     try testing.expect(try svc.unload(parent));
-    try testing.expect(svc.getBytes(child_free) == null);
+    try testing.expect(svc.getBytes(child_free) != null);
     try testing.expect(svc.getBytes(child_held) != null);
+
+    try testing.expect(try svc.unload(observer));
+    try testing.expect(try svc.unload(child_free));
+    try testing.expect(svc.getBytes(child_free) == null);
 
     try testing.expect(svc.forceUnload(child_held));
     try testing.expect(svc.getBytes(child_held) == null);
@@ -1820,4 +1827,33 @@ test "Audit4 P1-01: unloading invalidated asset does not evict newer valid asset
     try testing.expectEqual(@as(u32, 222), b_again.get(&svc).?.value);
 }
 
+test "asset dependency readiness visits shared DAG nodes once and fails safely on scratch OOM" {
+    const RawImporter = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            const kind = try allocator.dupe(u8, "raw-dag");
+            errdefer allocator.free(kind);
+            return .{ .kind = kind, .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+    var svc = assets.AssetService.init(failing.allocator());
+    defer svc.deinit();
+    try svc.registerImporter(.{ .id = "raw-dag", .extension = ".dag", .import_fn = RawImporter.importFn });
 
+    var handles: [32]assets.AssetHandle = undefined;
+    for (&handles, 0..) |*handle, index| {
+        const uri = try std.fmt.allocPrint(testing.allocator, "memory://node-{d}.dag", .{index});
+        defer testing.allocator.free(uri);
+        handle.* = try svc.loadFromBytes(uri, "ready");
+    }
+    for (2..handles.len) |index| {
+        try svc.addDependency(handles[index], handles[index - 1]);
+        try svc.addDependency(handles[index], handles[index - 2]);
+    }
+
+    try testing.expect(svc.isLoadedWithDependencies(handles[handles.len - 1]));
+    failing.fail_index = failing.alloc_index;
+    try testing.expect(!svc.isLoadedWithDependencies(handles[handles.len - 1]));
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(svc.isLoadedWithDependencies(handles[handles.len - 1]));
+}

@@ -1571,9 +1571,9 @@ fn wrapClipTime(c: *const clip_mod.AnimationClip, time_s: f32, looping: bool) f3
     if (!std.math.isFinite(c.duration_s) or c.duration_s <= 0.0) return 0.0;
     if (!std.math.isFinite(time_s)) return 0.0;
     if (looping) {
-        var t = @mod(time_s, c.duration_s);
+        var t = @mod(@as(f64, time_s), @as(f64, c.duration_s));
         if (t < 0.0) t += c.duration_s;
-        return t;
+        return @floatCast(t);
     }
     return std.math.clamp(time_s, 0.0, c.duration_s);
 }
@@ -1730,8 +1730,9 @@ fn emitStateClipEvents(
     if (!std.math.isFinite(c.duration_s) or c.duration_s <= 0.0 or c.events.items.len == 0) return;
 
     if (st.looping) {
-        const prev_loop: i64 = @intFromFloat(@floor(t_prev_raw / c.duration_s));
-        const curr_loop: i64 = @intFromFloat(@floor(t_curr_raw / c.duration_s));
+        const duration: f64 = c.duration_s;
+        const prev_loop = @floor(@as(f64, t_prev_raw) / duration);
+        const curr_loop = @floor(@as(f64, t_curr_raw) / duration);
         const t0 = wrapClipTime(c, t_prev_raw, true);
         const t1 = wrapClipTime(c, t_curr_raw, true);
         if (t_curr_raw > t_prev_raw) {
@@ -1739,7 +1740,7 @@ fn emitStateClipEvents(
                 try emitCrossedEvents(ctx, entity, cid, c, t0, t1, weight);
             } else {
                 try emitCrossedEvents(ctx, entity, cid, c, t0, c.duration_s, weight);
-                const full: usize = @intCast(@min(@max(curr_loop - prev_loop - 1, 0), 16));
+                const full = boundedFullLoops(curr_loop - prev_loop);
                 for (0..full) |_| {
                     try emitCrossedEvents(ctx, entity, cid, c, 0.0, c.duration_s, weight);
                 }
@@ -1752,7 +1753,7 @@ fn emitStateClipEvents(
                 if (t0 > 0.0) {
                     try emitCrossedEvents(ctx, entity, cid, c, t0, 0.0, weight);
                 }
-                const full: usize = @intCast(@min(@max(prev_loop - curr_loop - 1, 0), 16));
+                const full = boundedFullLoops(prev_loop - curr_loop);
                 for (0..full) |_| {
                     try emitCrossedEvents(ctx, entity, cid, c, c.duration_s, 0.0, weight);
                 }
@@ -1768,6 +1769,11 @@ fn emitStateClipEvents(
             try emitCrossedEvents(ctx, entity, cid, c, t0, t1, weight);
         }
     }
+}
+
+fn boundedFullLoops(loop_delta: f64) usize {
+    if (!std.math.isFinite(loop_delta) or loop_delta <= 1.0) return 0;
+    return @intFromFloat(@min(loop_delta - 1.0, 16.0));
 }
 
 fn buildTopoOrder(

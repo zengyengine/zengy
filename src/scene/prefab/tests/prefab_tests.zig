@@ -66,6 +66,10 @@ fn failingLink(_: ?*anyopaque, _: *engine.World, _: engine.EntityHandle, _: engi
     return error.LinkFailed;
 }
 
+fn failOneRegion(_: ?*anyopaque, _: *engine.World, definition: *const prefab.streaming.RegionDefinition, _: []const engine.EntityHandle) anyerror!void {
+    if (definition.id == 51) return error.RegionActivationFailed;
+}
+
 fn statsV1ToV2(allocator: std.mem.Allocator, old: []const u8) anyerror![]u8 {
     const out = try allocator.alloc(u8, 8);
     @memcpy(out[0..4], old[0..4]);
@@ -814,6 +818,84 @@ test "region streaming stages oversized plans behind a gate and unloads within b
     try testing.expectEqual(@as(usize, 0), streamer.owned_entity_count);
 }
 
+test "region ownership accounting follows direct gameplay despawns" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 40 });
+    defer world.deinit();
+    var streamer = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer streamer.deinit();
+    try defineStreamRegion(&streamer, 41);
+
+    const token = try streamer.requestRegion(41);
+    var ticket = try streamer.preparationTicket(token);
+    defer ticket.deinit();
+    try testing.expect(try streamer.publishPrepared(token, try makeStreamPlan(testing.allocator, 3), .{}));
+    try pumpRegion(&streamer, &world, 41, .active, 3);
+    try testing.expectEqual(@as(usize, 3), streamer.resourceCounts().owned_entities);
+
+    var query = try world.query(.{ .read = .{StreamTestComponent} });
+    const removed = (query.next() orelse return error.TestExpectedEqual).entity;
+    query.deinit();
+    try testing.expect(try world.despawn(removed));
+    try testing.expectEqual(@as(usize, 2), streamer.resourceCounts().owned_entities);
+
+    try testing.expect(streamer.beginUnload(41));
+    try pumpRegion(&streamer, &world, 41, .unloaded, 1);
+    try testing.expectEqual(@as(usize, 0), streamer.resourceCounts().owned_entities);
+    try testing.expectEqual(@as(usize, 0), world.entity_count);
+}
+
+test "a local region activation failure does not starve independent regions" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 51 });
+    defer world.deinit();
+    var streamer = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer streamer.deinit();
+    try streamer.setLifecycleHooks(.{ .activate_fn = failOneRegion });
+    try defineStreamRegion(&streamer, 51);
+    try defineStreamRegion(&streamer, 52);
+
+    const failed = try streamer.requestRegion(51);
+    var failed_ticket = try streamer.preparationTicket(failed);
+    defer failed_ticket.deinit();
+    const healthy = try streamer.requestRegion(52);
+    var healthy_ticket = try streamer.preparationTicket(healthy);
+    defer healthy_ticket.deinit();
+    try testing.expect(try streamer.publishPrepared(failed, try makeStreamPlan(testing.allocator, 1), .{}));
+    try testing.expect(try streamer.publishPrepared(healthy, try makeStreamPlan(testing.allocator, 1), .{}));
+
+    for (0..32) |_| {
+        if (streamer.state(51).? == .failed and streamer.state(52).? == .active and streamer.owned_entity_count == 1) break;
+        _ = streamer.update(&world, testing.io, .{ .max_entities = 4, .max_operations = 64, .max_work_ns = 0 }) catch {};
+    }
+    try testing.expectEqual(prefab.streaming.RegionState.failed, streamer.state(51).?);
+    try testing.expectEqual(prefab.streaming.RegionState.active, streamer.state(52).?);
+    try testing.expectEqual(@as(usize, 1), streamer.owned_entity_count);
+    try testing.expect(streamer.beginUnload(52));
+    try pumpRegion(&streamer, &world, 52, .unloaded, 1);
+}
+
+test "region dependency validation is iterative for deep chains and detects cycles" {
+    var streamer = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer streamer.deinit();
+    var previous: u128 = 0;
+    for (0..512) |index| {
+        const id: u128 = @intCast(index + 1);
+        var dependency = [_]u128{previous};
+        try streamer.defineRegion(.{ .id = id, .scene_uri = "scene://chain", .dependencies = if (index == 0) &.{} else &dependency });
+        previous = id;
+    }
+    const token = try streamer.requestRegion(previous);
+    try testing.expect(try streamer.cancelRegion(previous));
+    try testing.expect(!streamer.completePreparation(token));
+
+    var cyclic = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer cyclic.deinit();
+    const to_b = [_]u128{2};
+    const to_a = [_]u128{1};
+    try cyclic.defineRegion(.{ .id = 1, .scene_uri = "scene://a", .dependencies = &to_b });
+    try cyclic.defineRegion(.{ .id = 2, .scene_uri = "scene://b", .dependencies = &to_a });
+    try testing.expectError(error.RegionDependencyCycle, cyclic.requestRegion(1));
+}
+
 test "region streaming ignores cancelled worker generations and allows a fresh request" {
     var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 2 });
     defer world.deinit();
@@ -876,6 +958,8 @@ test "regions wait for dependencies, preload portal destinations, and tick on ga
         }
     };
     var counter: SimulationCounter = .{};
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 4 });
+    defer world.deinit();
     var streamer = prefab.streaming.CellStreamer.init(testing.allocator);
     defer streamer.deinit();
     try streamer.setLifecycleHooks(.{ .context = &counter, .simulation_tick_fn = callbacks.tick });
@@ -891,9 +975,6 @@ test "regions wait for dependencies, preload portal destinations, and tick on ga
         .dependencies = &.{10},
         .spawn_anchors = &.{.{ .id = 101, .position = .{ 1, 0, 0 } }},
     });
-    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 4 });
-    defer world.deinit();
-
     const village = try streamer.requestRegion(10);
     var village_ticket = try streamer.preparationTicket(village);
     defer village_ticket.deinit();

@@ -42,6 +42,19 @@ pub const AppState = enum {
     stopped,
 };
 
+fn validateFrameDelta(frame_dt: f64) error{InvalidDeltaTime}!void {
+    // Diagnostics store nanoseconds in u64, so reject inputs that cannot be represented before
+    // initialization, clocks, or scheduler state can change.
+    if (!std.math.isFinite(frame_dt) or frame_dt < 0.0 or frame_dt >= 18_446_744_073.0) return error.InvalidDeltaTime;
+    if (!std.math.isFinite(@as(f32, @floatCast(frame_dt)))) return error.InvalidDeltaTime;
+}
+
+fn validateFixedDelta(fixed_dt: f64) error{InvalidFixedTimestep}!void {
+    if (!std.math.isFinite(fixed_dt) or fixed_dt <= 0.0 or !std.math.isFinite(@as(f32, @floatCast(fixed_dt)))) {
+        return error.InvalidFixedTimestep;
+    }
+}
+
 /// Configuration parameters for `App.init`.
 pub const AppConfig = struct {
     /// Fixed timestep duration in seconds for the `.fixed_update` stage.
@@ -258,8 +271,13 @@ pub const App = struct {
         };
     }
 
-    /// Shuts down the application if still active and releases all owned subsystems.
+    /// Shuts down the application if still active and releases all owned subsystems. If called from
+    /// an executing callback, logs the refusal and leaves the App intact; call `deinit` again after it returns.
     pub fn deinit(self: *App) void {
+        if (self.scheduler.isExecuting() or self.sub_apps.anyBusy(self.scheduler.in_fixed_loop)) {
+            std.log.warn("App.deinit refused while app or child execution is active", .{});
+            return;
+        }
         if (self.state == .initialized or self.state == .running) {
             self.shutdownInternal(true);
         }
@@ -1262,6 +1280,9 @@ pub const App = struct {
     /// during the frame is destroyed when the frame ends. Refused with `error.SubAppBusy` while a child is inside a tick
     /// or an extract: a frame never nests inside another child's run (see the header of `sub_app.zig`).
     pub fn tick(self: *App, frame_dt: f64) !void {
+        try validateFrameDelta(frame_dt);
+        try validateFixedDelta(self.scheduler.fixed_dt);
+        if (self.scheduler.isExecuting()) return error.ReentrantScheduleRun;
         if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
         if (self.state == .created or self.state == .configured) {
             try self.initialize();
@@ -1297,6 +1318,8 @@ pub const App = struct {
     /// deferred during the call is destroyed when the call ends. Refused with `error.SubAppBusy` while a child is inside
     /// a tick or an extract (see `tick`).
     pub fn tickFixed(self: *App) !void {
+        try validateFixedDelta(self.scheduler.fixed_dt);
+        if (self.scheduler.isExecuting()) return error.ReentrantScheduleRun;
         if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
         if (self.state == .created or self.state == .configured) {
             try self.initialize();
@@ -1378,15 +1401,16 @@ pub const App = struct {
     }
 
     /// Executes `.shutdown` systems, destroys entities, stops modules, then unloads native providers.
-    /// Refused while a child `SubApp` is running (see `tryShutdown`): the app then keeps running and an error
-    /// diagnostic is logged. Call `tryShutdown` to observe the refusal as an error.
+    /// Refused while app callbacks or a child `SubApp` are running (see `tryShutdown`): the app then keeps running
+    /// and an error is logged. Call `tryShutdown` to observe the refusal as an error.
     pub fn shutdown(self: *App) void {
         self.tryShutdown() catch {
-            self.diagnostics.log(.err, "sub_app", "shutdown refused: a sub app is running, holds a resource lease, or is inside the parent's fixed loop") catch {};
+            std.log.warn("App.shutdown refused while execution is active or a child lease is held", .{});
         };
     }
 
-    /// Like `shutdown`, but returns `error.SubAppBusy` when a child `SubApp` is running or extracting, or when a
+    /// Like `shutdown`, but returns `error.AppExecutionInProgress` from an app callback and `error.SubAppBusy` when a
+    /// child `SubApp` is running or extracting, or when a
     /// `fixed_with_parent` child is live while this app's fixed loop runs (a fixed system called this). It returns
     /// `error.SubAppLeaseHeld` while any child holds a resource lease: the leased copy would outlive its parent's
     /// plugin or resource. In those cases nothing is shut down, stopped or destroyed: stop hooks of plugins that created
@@ -1394,6 +1418,7 @@ pub const App = struct {
     pub fn tryShutdown(self: *App) !void {
         if (self.sub_apps.anyBusy(self.scheduler.in_fixed_loop)) return error.SubAppBusy;
         if (self.sub_apps.hasLeases()) return error.SubAppLeaseHeld;
+        if (self.scheduler.isExecuting()) return error.AppExecutionInProgress;
         self.shutdownInternal(true);
     }
 

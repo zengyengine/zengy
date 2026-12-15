@@ -3,6 +3,45 @@ const engine = @import("engine");
 const tasks = engine.tasks;
 const testing = std.testing;
 
+const SelfWaitContext = struct {
+    pool: *tasks.TaskPool,
+    group: tasks.TaskGroup,
+    handle: *?tasks.TaskHandle(void),
+    handle_error: ?anyerror = null,
+    group_error: ?anyerror = null,
+    idle_error: ?anyerror = null,
+    shutdown_error: ?anyerror = null,
+    deinit_error: ?anyerror = null,
+
+    fn run(self: *SelfWaitContext, _: tasks.CancellationToken, _: std.Io) anyerror!void {
+        self.handle_error = if (self.handle.*.?.wait()) |_| null else |err| err;
+        self.group_error = if (self.pool.tryCancelAndWaitGroup(self.group)) |_| null else |err| err;
+        self.idle_error = if (self.pool.waitIdle()) |_| null else |err| err;
+        self.shutdown_error = if (self.pool.shutdown(.drain)) |_| null else |err| err;
+        self.deinit_error = if (self.pool.tryDeinit()) |_| null else |err| err;
+    }
+};
+
+test "task callbacks reject self, group, idle, and pool shutdown waits" {
+    var pool = try tasks.TaskPool.init(testing.allocator, testing.io, .{});
+    errdefer pool.deinit();
+    const group = try pool.createGroup();
+    var handle: ?tasks.TaskHandle(void) = null;
+    var context = SelfWaitContext{ .pool = &pool, .group = group, .handle = &handle };
+    handle = try pool.submit(void, &context, SelfWaitContext.run, .{ .group = group }, null);
+
+    _ = try pool.runOne();
+
+    try testing.expectEqual(error.TaskSelfWait, context.handle_error.?);
+    try testing.expectEqual(error.TaskPoolSelfWait, context.group_error.?);
+    try testing.expectEqual(error.TaskPoolSelfWait, context.idle_error.?);
+    try testing.expectEqual(error.TaskPoolSelfWait, context.shutdown_error.?);
+    try testing.expectEqual(error.TaskPoolSelfWait, context.deinit_error.?);
+    try testing.expectEqual(tasks.TaskState.succeeded, handle.?.state());
+    try handle.?.deinit();
+    try pool.tryDeinit();
+}
+
 const Count = struct { value: u32 = 0 };
 const CountQuery = engine.world.Query(.{ .write = .{Count} });
 

@@ -158,6 +158,33 @@ jobs:
       - name: Install the pinned wgpu-native SDK
         # wgpu-native is the only graphics foundation; shaders are checked-in WGSL, so no shader toolchain is needed.
         run: python3 tools/wgpu/install_wgpu.py --output .deps/wgpu-native --cache-dir .deps/wgpu-downloads
+      - name: Build and run the independent desktop consumer from an extracted bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$GITHUB_WORKSPACE/tests/integration/desktop-consumer"
+          stage="$RUNNER_TEMP/zengy-desktop-consumer"
+          archive="$RUNNER_TEMP/zengy-desktop-consumer.tar.gz"
+          extracted="$RUNNER_TEMP/zengy-desktop-consumer-extracted"
+          cd "$fixture"
+          zig build --search-prefix /opt/sdl3 -Dwgpu-root="$GITHUB_WORKSPACE/.deps/wgpu-native" \
+            -Doptimize=ReleaseSafe --prefix "$stage" --summary all
+          mkdir -p "$stage/bin/assets"
+          cp game.toml "$stage/bin/"
+          cp -R assets/. "$stage/bin/assets/"
+          cp -L /opt/sdl3/lib/libSDL3.so.0 "$stage/bin/libSDL3.so.0"
+          cp -L "$GITHUB_WORKSPACE/.deps/wgpu-native/lib/libwgpu_native.so" "$stage/bin/libwgpu_native.so"
+          cp "$GITHUB_WORKSPACE/LICENSE" "$stage/LICENSE"
+          cp "$GITHUB_WORKSPACE/third_party/sdl3/LICENSE.txt" "$stage/LICENSE-SDL3.txt"
+          cp "$GITHUB_WORKSPACE/third_party/wgpu/LICENSE-MIT.txt" "$stage/LICENSE-wgpu-native-MIT.txt"
+          cp "$GITHUB_WORKSPACE/third_party/wgpu/LICENSE-APACHE.txt" "$stage/LICENSE-wgpu-native-APACHE.txt"
+          ldd "$stage/bin/zengy-runtime" | tee "$RUNNER_TEMP/desktop-consumer-ldd.txt"
+          ! grep -q "not found" "$RUNNER_TEMP/desktop-consumer-ldd.txt"
+          tar -czf "$archive" -C "$stage" .
+          mkdir -p "$extracted"
+          tar -xzf "$archive" -C "$extracted"
+          cd "$extracted/bin"
+          ./zengy-runtime --headless --ticks 1
       - name: Build all native targets
         # zig build finds SDL3 through its library search paths (not pkg-config), so point it at the prefix.
         run: zig build --search-prefix /opt/sdl3 --summary all -Doptimize=ReleaseSafe -Dzengy-profile=desktop -Dofficial-integrations=true

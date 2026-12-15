@@ -638,6 +638,8 @@ const AssetSlot = struct {
     load_state: AssetLoadState = .ready,
     gpu_state: GpuResidencyState = .cpu_only,
     ref_count: u32 = 0,
+    /// Number of live asset dependency edges targeting this slot. Maintained with `dependencies`.
+    dependent_count: usize = 0,
     source_last_modified: ?i128 = null,
     loader_owner_id: u64 = 0,
     codec_owner_id: u64 = 0,
@@ -1693,6 +1695,10 @@ pub const AssetService = struct {
         payload.primary_typed_value = null;
         payload.primary_typed_destroy = null;
 
+        if (self.getSlotMut(handle)) |primary_slot| {
+            for (primary_slot.dependencies.items) |dependency| self.addDependencyEdge(dependency);
+        }
+
         if (payload.on_commit_remap) |remap_fn| {
             try remap_fn(payload.on_commit_user_data, primary_typed_val, .{ .entries = remap_entries orelse &.{} });
         }
@@ -2173,16 +2179,43 @@ pub const AssetService = struct {
 
     /// Returns `true` when `handle` is live, `.ready`, and all transitive dependencies are live and `.ready`.
     pub fn isLoadedWithDependencies(self: *const AssetService, handle: AssetHandle) bool {
-        return self.isLoadedWithDependenciesDepth(handle, self.assets.items.len);
-    }
+        const Frame = struct { handle: AssetHandle, next_dependency: usize = 0 };
+        const count = self.assets.items.len;
+        if (count == 0 or handle.index >= count) return false;
+        const colors = self.allocator.alloc(u8, count) catch return false;
+        defer self.allocator.free(colors);
+        @memset(colors, 0);
+        const stack = self.allocator.alloc(Frame, count) catch return false;
+        defer self.allocator.free(stack);
 
-    fn isLoadedWithDependenciesDepth(self: *const AssetService, handle: AssetHandle, budget: usize) bool {
-        if (handle.index >= self.assets.items.len) return false;
-        const slot = &self.assets.items[handle.index];
-        if (!slot.alive or slot.generation != handle.generation or slot.load_state != .ready) return false;
-        if (budget == 0) return false;
-        for (slot.dependencies.items) |dep| {
-            if (!self.isLoadedWithDependenciesDepth(dep, budget - 1)) return false;
+        const root = &self.assets.items[handle.index];
+        if (!root.alive or root.generation != handle.generation or root.load_state != .ready) return false;
+        colors[handle.index] = 1;
+        var stack_len: usize = 1;
+        stack[0] = .{ .handle = handle };
+        while (stack_len > 0) {
+            const frame = &stack[stack_len - 1];
+            const slot = &self.assets.items[frame.handle.index];
+            if (frame.next_dependency == slot.dependencies.items.len) {
+                colors[frame.handle.index] = 2;
+                stack_len -= 1;
+                continue;
+            }
+
+            const dependency = slot.dependencies.items[frame.next_dependency];
+            frame.next_dependency += 1;
+            if (dependency.index >= count) return false;
+            const dependency_slot = &self.assets.items[dependency.index];
+            if (!dependency_slot.alive or dependency_slot.generation != dependency.generation or dependency_slot.load_state != .ready) return false;
+            switch (colors[dependency.index]) {
+                1 => return false, // Unexpected cycles are not ready.
+                2 => {},
+                else => {
+                    colors[dependency.index] = 1;
+                    stack[stack_len] = .{ .handle = dependency };
+                    stack_len += 1;
+                },
+            }
         }
         return true;
     }
@@ -2586,7 +2619,7 @@ pub const AssetService = struct {
         ctx.diagnostics.clearRetainingCapacity();
 
         // Replace dependencies
-        mut_slot.dependencies.clearRetainingCapacity();
+        self.removeDependencyEdges(mut_slot);
         for (ctx.staged_dependencies.items) |dep| {
             var dup = false;
             for (mut_slot.dependencies.items) |existing| {
@@ -2595,7 +2628,10 @@ pub const AssetService = struct {
                     break;
                 }
             }
-            if (!dup) mut_slot.dependencies.appendAssumeCapacity(dep);
+            if (!dup) {
+                mut_slot.dependencies.appendAssumeCapacity(dep);
+                self.addDependencyEdge(dep);
+            }
         }
 
         // Reconcile removed sub-assets
@@ -2604,7 +2640,7 @@ pub const AssetService = struct {
                 if (self.getSlotMut(old_h)) |old_sub| {
                     self.event_queue.emit(self.event_bus, .removed, old_h, old_sub.uri, old_sub.version, null);
                     self.event_queue.emit(self.event_bus, .invalidated, old_h, old_sub.uri, old_sub.version, null);
-                    old_sub.dependencies.clearRetainingCapacity();
+                    self.removeDependencyEdges(old_sub);
                     old_sub.sub_assets.clearRetainingCapacity();
                     for (old_sub.diagnostics.items) |d| self.allocator.free(d.message);
                     old_sub.diagnostics.clearRetainingCapacity();
@@ -2840,15 +2876,30 @@ pub const AssetService = struct {
     }
 
     fn hasOtherDependents(self: *const AssetService, target: AssetHandle, ignore_parent: AssetHandle) bool {
-        for (self.assets.items, 0..) |slot, i| {
-            if (!slot.alive) continue;
-            const h: AssetHandle = .{ .index = @intCast(i), .generation = slot.generation };
-            if (std.meta.eql(h, target) or std.meta.eql(h, ignore_parent)) continue;
-            for (slot.dependencies.items) |d| {
-                if (std.meta.eql(d, target)) return true;
+        const target_slot = self.liveSlot(target) orelse return false;
+        var count = target_slot.dependent_count;
+        if (ignore_parent.generation != 0) {
+            if (self.liveSlot(ignore_parent)) |parent| {
+                for (parent.dependencies.items) |dependency| {
+                    if (std.meta.eql(dependency, target)) {
+                        count -|= 1;
+                        break;
+                    }
+                }
             }
         }
-        return false;
+        return count != 0;
+    }
+
+    fn removeDependencyEdges(self: *AssetService, slot: *AssetSlot) void {
+        for (slot.dependencies.items) |dependency| {
+            if (self.getSlotMut(dependency)) |target| target.dependent_count -|= 1;
+        }
+        slot.dependencies.clearRetainingCapacity();
+    }
+
+    fn addDependencyEdge(self: *AssetService, dependency: AssetHandle) void {
+        if (self.getSlotMut(dependency)) |target| target.dependent_count += 1;
     }
 
     fn unloadInternal(self: *AssetService, handle: AssetHandle, emit_event: bool) bool {
@@ -2861,7 +2912,7 @@ pub const AssetService = struct {
             self.event_queue.emit(self.event_bus, .removed, handle, slot.uri, slot.version, null);
         }
 
-        slot.dependencies.clearRetainingCapacity();
+        self.removeDependencyEdges(slot);
         for (slot.diagnostics.items) |d| self.allocator.free(d.message);
         slot.diagnostics.clearRetainingCapacity();
 
@@ -2926,6 +2977,7 @@ pub const AssetService = struct {
             if (std.meta.eql(d, depends_on)) return;
         }
         try slot.dependencies.append(self.allocator, depends_on);
+        self.addDependencyEdge(depends_on);
     }
 
     /// Direct dependencies of `asset` (empty for stale handles).
@@ -3327,7 +3379,10 @@ pub const AssetService = struct {
                     break;
                 }
             }
-            if (!dup) slot.dependencies.appendAssumeCapacity(dep);
+            if (!dup) {
+                slot.dependencies.appendAssumeCapacity(dep);
+                self.addDependencyEdge(dep);
+            }
         }
 
         self.event_queue.emit(self.event_bus, .added, handle, uri_copy, 1, null);

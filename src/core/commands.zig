@@ -217,6 +217,8 @@ pub const CommandBuffer = struct {
     /// validation, so a failed buffer cannot be applied twice.
     pub fn apply(self: *CommandBuffer, world: *World, events: *EventBus) !void {
         if (self.commands.items.len == 0) return;
+        // A failed apply discards the batch. Retrying requires queuing a new batch explicitly.
+        defer self.clear();
         try world.checkMutable();
 
         // Pre-validate every command before mutating the world so that schema errors are reported
@@ -257,7 +259,39 @@ pub const CommandBuffer = struct {
             }
         }
 
-        defer self.clear();
+        const DespawnRange = struct { start: usize = 0, end: usize = 0 };
+        var despawn_ranges: std.ArrayListUnmanaged(DespawnRange) = .empty;
+        defer despawn_ranges.deinit(self.allocator);
+        try despawn_ranges.appendNTimes(self.allocator, .{}, self.commands.items.len);
+        var prepared_despawns: std.ArrayList(EntityHandle) = .empty;
+        defer prepared_despawns.deinit(self.allocator);
+        var already_removed: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer already_removed.deinit(self.allocator);
+        var plan: std.ArrayList(EntityHandle) = .empty;
+        defer plan.deinit(self.allocator);
+
+        // Simulate despawns in command order. Earlier committed despawns remove their relationship
+        // edges, so their sources must not block a later command's reject policy.
+        for (self.commands.items, 0..) |cmd, command_index| {
+            if (cmd != .despawn) continue;
+            const entity = cmd.despawn;
+            const start = prepared_despawns.items.len;
+            if (isPending(entity)) {
+                if (!already_removed.contains(entity.toU64())) {
+                    try prepared_despawns.append(self.allocator, entity);
+                    try already_removed.put(self.allocator, entity.toU64(), {});
+                }
+            } else if (world.isAlive(entity) and !already_removed.contains(entity.toU64())) {
+                try world.relations.planTargetDespawnAfter(self.allocator, entity, &already_removed, &plan);
+                for (plan.items) |removed| try already_removed.put(self.allocator, removed.toU64(), {});
+                var index = plan.items.len;
+                while (index > 0) {
+                    index -= 1;
+                    try prepared_despawns.append(self.allocator, plan.items[index]);
+                }
+            }
+            despawn_ranges.items[command_index] = .{ .start = start, .end = prepared_despawns.items.len };
+        }
 
         // Reserve-then-commit. Every step that can run out of memory runs before the first visible
         // mutation of `world` or `events`, so an `error.OutOfMemory` leaves entities, generations, GUIDs,
@@ -271,16 +305,14 @@ pub const CommandBuffer = struct {
         //     pending entity,
         //  5. spawn the pending entities (cannot fail now) and patch those event handles,
         //  6. run the remaining commands in order (they cannot fail on allocation).
-        var despawn_count: usize = 0;
         for (self.commands.items) |cmd| {
             switch (cmd) {
                 .set_raw => |s| _ = try world.registerComponentDesc(s.descriptor),
-                .despawn => despawn_count += 1,
                 else => {},
             }
         }
         const pending: usize = self.pending_spawns;
-        try world.reserveDespawns(despawn_count + pending);
+        try world.reserveDespawns(prepared_despawns.items.len + pending);
         try world.reserveSpawns(pending);
 
         // A pending spawn takes either a free slot below `slot_base` or the new slot `slot_base + j`,
@@ -322,7 +354,8 @@ pub const CommandBuffer = struct {
                 try world.reserveComponentSlots(entry.key_ptr.*, entry.value_ptr.extra, entry.value_ptr.max_index);
             }
             if (entry.value_ptr.removals > 0) {
-                const total = try std.math.add(usize, entry.value_ptr.removals, despawn_count + pending);
+                const despawns_and_pending = try std.math.add(usize, prepared_despawns.items.len, pending);
+                const total = try std.math.add(usize, entry.value_ptr.removals, despawns_and_pending);
                 try world.reserveRemovalRecords(entry.key_ptr.*, total);
             }
         }
@@ -371,11 +404,14 @@ pub const CommandBuffer = struct {
         }
 
         // Step 6.
-        for (self.commands.items) |cmd| {
+        for (self.commands.items, 0..) |cmd, command_index| {
             switch (cmd) {
                 .spawn_empty => {}, // already spawned in step 5
-                .despawn => |e| {
-                    _ = try world.despawn(resolveEntity(e, spawned.items));
+                .despawn => {
+                    const range = despawn_ranges.items[command_index];
+                    for (prepared_despawns.items[range.start..range.end]) |entity| {
+                        _ = try world.despawnPrepared(resolveEntity(entity, spawned.items));
+                    }
                 },
                 .set_raw => |s| {
                     const target = resolveEntity(s.entity, spawned.items);

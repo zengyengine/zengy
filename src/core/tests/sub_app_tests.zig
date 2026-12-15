@@ -139,6 +139,7 @@ test "removeSubApp retires the id and every entry point rejects it afterwards" {
     defer app.deinit();
 
     const id = try app.createSubApp(.{ .name = "gone" });
+    const old_world_id = app.subApp(id).?.world.id;
     try app.removeSubApp(id);
     try testing.expect(app.subApp(id) == null);
     try testing.expectError(error.StaleSubAppId, app.tickSubApp(id, 1.0 / 60.0));
@@ -147,8 +148,44 @@ test "removeSubApp retires the id and every entry point rejects it afterwards" {
     try testing.expectError(error.StaleSubAppId, app.removeSubApp(id));
 
     const next = try app.createSubApp(.{ .name = "next" });
-    try testing.expect(next.index != id.index);
+    try testing.expectEqual(id.index, next.index);
+    try testing.expect(next.generation != id.generation);
+    try testing.expect(app.subApp(next).?.world.id.index != old_world_id.index);
     try testing.expect(app.subApp(id) == null);
+}
+
+test "SubApp slots track peak concurrency and never reuse World identities" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+
+    var previous_world_index: ?u32 = null;
+    var previous_id: ?engine.SubAppId = null;
+    for (0..1_000) |_| {
+        const id = try app.createSubApp(.{ .name = "reused" });
+        const child = app.subApp(id).?;
+        try testing.expectEqual(@as(usize, 1), app.sub_apps.slots.items.len);
+        if (previous_id) |stale| {
+            try testing.expectEqual(stale.index, id.index);
+            try testing.expect(stale.generation != id.generation);
+            try testing.expect(app.subApp(stale) == null);
+        }
+        if (previous_world_index) |world_index| try testing.expect(child.world.id.index > world_index);
+        previous_world_index = child.world.id.index;
+        previous_id = id;
+        try app.removeSubApp(id);
+    }
+}
+
+test "SubApp generation exhaustion retires a slot instead of aliasing an old id" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const id = try app.createSubApp(.{ .name = "generation.exhaustion" });
+    app.sub_apps.slots.items[id.index].generation = std.math.maxInt(u32);
+    const last_id: engine.SubAppId = .{ .index = id.index, .generation = std.math.maxInt(u32) };
+    try app.removeSubApp(last_id);
+    const next = try app.createSubApp(.{ .name = "after.exhaustion" });
+    try testing.expect(next.index != id.index);
+    try testing.expect(app.subApp(last_id) == null);
 }
 
 test "a child whose schedules fail to build reports the error and then stays failed" {
@@ -1232,6 +1269,12 @@ test "ZG-002 creating sub-apps during fixed step reallocates slots safely and de
 }
 
 var second_shutdown_runs: u32 = 0;
+var shutdown_reused_slot_child: ?engine.SubAppId = null;
+
+fn createInShutdownAfterSlotRetired(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    shutdown_reused_slot_child = try test_app.?.createSubApp(.{ .name = "shutdown.reused.slot" });
+}
 
 fn spawnChildrenInShutdown(ctx: *engine.SystemContext) !void {
     _ = ctx;
@@ -1264,4 +1307,22 @@ test "ZG-002 creating sub-apps during shutdown reallocates slots safely in destr
     try testing.expectEqual(@as(u32, 1), second_shutdown_runs);
     try testing.expect(app.subApp(first) == null);
     try testing.expect(app.subApp(second) == null);
+}
+
+test "destroyAll revisits reused slots created from a later child's shutdown callback" {
+    shutdown_reused_slot_child = null;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    test_app = &app;
+    defer test_app = null;
+
+    _ = try app.createSubApp(.{ .name = "first" });
+    const callback_child = try app.createSubApp(.{ .name = "callback" });
+    try app.subApp(callback_child).?.addSystem(.{ .name = "create.reused.slot", .stage = .shutdown, .run = createInShutdownAfterSlotRetired });
+    try app.tickSubApp(callback_child, 1.0 / 60.0);
+
+    try app.tryShutdown();
+    const created = shutdown_reused_slot_child orelse return error.TestExpectedEqual;
+    try testing.expect(app.subApp(created) == null);
+    for (app.sub_apps.slots.items) |slot| try testing.expect(slot.child == null);
 }
