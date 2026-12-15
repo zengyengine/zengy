@@ -29,7 +29,36 @@ const ActivePlayback = struct {
     stream: *c.SDL_AudioStream,
     loop: bool,
     paused: bool,
+    loop_feed: ?*LoopFeedState = null,
 };
+
+/// Stable callback userdata. SDL serializes its stream callback with stream
+/// destruction, so this allocation remains valid until `SDL_DestroyAudioStream` returns.
+const LoopFeedState = struct {
+    bytes: []const u8,
+    offset: usize = 0,
+    failed: std.atomic.Value(bool) = .init(false),
+};
+
+fn loopRefill(raw: ?*anyopaque, stream: ?*c.SDL_AudioStream, additional_amount: c_int, _: c_int) callconv(.c) void {
+    const feed: *LoopFeedState = @ptrCast(@alignCast(raw orelse return));
+    const target = stream orelse {
+        feed.failed.store(true, .release);
+        return;
+    };
+    if (additional_amount <= 0 or feed.bytes.len == 0) return;
+    var remaining: usize = @intCast(additional_amount);
+    while (remaining > 0) {
+        const count = @min(remaining, feed.bytes.len - feed.offset);
+        if (!c.SDL_PutAudioStreamData(target, feed.bytes.ptr + feed.offset, @intCast(count))) {
+            feed.failed.store(true, .release);
+            return;
+        }
+        feed.offset += count;
+        remaining -= count;
+        if (feed.offset == feed.bytes.len) feed.offset = 0;
+    }
+}
 
 const SdlAudioState = struct {
     allocator: std.mem.Allocator,
@@ -43,6 +72,7 @@ const SdlAudioState = struct {
     pub fn deinit(self: *SdlAudioState) void {
         for (self.playbacks.items) |pb| {
             c.SDL_DestroyAudioStream(pb.stream);
+            if (pb.loop_feed) |feed| self.allocator.destroy(feed);
         }
         self.playbacks.deinit(self.allocator);
         self.playbacks = .empty;
@@ -147,13 +177,18 @@ const SdlAudioState = struct {
         const src = self.findSource(backend_source_id) orelse return error.InvalidAudioSource;
 
         const stream = c.SDL_CreateAudioStream(&src.spec, null) orelse return error.SdlAudioStreamFailed;
-        errdefer c.SDL_DestroyAudioStream(stream);
-
-        if (settings.paused) {
-            c.SDL_UnbindAudioStream(stream);
-        } else if (!c.SDL_BindAudioStream(self.device_id, stream)) {
-            return error.SdlAudioBindFailed;
+        var loop_feed: ?*LoopFeedState = null;
+        errdefer {
+            c.SDL_DestroyAudioStream(stream);
+            if (loop_feed) |feed| self.allocator.destroy(feed);
         }
+        if (settings.mode == .loop) {
+            const feed = try self.allocator.create(LoopFeedState);
+            feed.* = .{ .bytes = src.data[0..src.len] };
+            loop_feed = feed;
+            if (!c.SDL_SetAudioStreamGetCallback(stream, loopRefill, feed)) return error.SdlAudioStreamFailed;
+        }
+
         _ = c.SDL_SetAudioStreamGain(stream, @max(0.0, settings.volume));
         _ = c.SDL_SetAudioStreamFrequencyRatio(stream, @max(0.05, settings.speed));
         if (!c.SDL_PutAudioStreamData(stream, src.data, @intCast(src.len))) {
@@ -162,6 +197,7 @@ const SdlAudioState = struct {
         if (settings.mode != .loop) {
             _ = c.SDL_FlushAudioStream(stream);
         }
+        if (!settings.paused and !c.SDL_BindAudioStream(self.device_id, stream)) return error.SdlAudioBindFailed;
 
         const id = self.next_playback_id;
         self.next_playback_id += 1;
@@ -171,6 +207,7 @@ const SdlAudioState = struct {
             .stream = stream,
             .loop = settings.mode == .loop,
             .paused = settings.paused,
+            .loop_feed = loop_feed,
         });
         return id;
     }
@@ -180,6 +217,7 @@ const SdlAudioState = struct {
         for (self.playbacks.items, 0..) |pb, i| {
             if (pb.id == backend_playback_id) {
                 c.SDL_DestroyAudioStream(pb.stream);
+                if (pb.loop_feed) |feed| self.allocator.destroy(feed);
                 _ = self.playbacks.swapRemove(i);
                 return;
             }
@@ -215,16 +253,12 @@ const SdlAudioState = struct {
         const self: *SdlAudioState = @ptrCast(@alignCast(raw));
         const pb = self.findPlaybackMut(backend_playback_id) orelse return true;
         if (pb.paused) return false;
-        const queued = c.SDL_GetAudioStreamQueued(pb.stream);
-        if (pb.loop) {
-            if (self.findSource(pb.source_id)) |src| {
-                const threshold: i32 = @intCast(@min(src.len / 2, 65536));
-                if (queued <= threshold) {
-                    _ = c.SDL_PutAudioStreamData(pb.stream, src.data, @intCast(src.len));
-                }
-                return false;
-            }
+        if (pb.loop_feed) |feed| {
+            if (feed.failed.load(.acquire)) return true;
         }
+        const queued = c.SDL_GetAudioStreamQueued(pb.stream);
+        if (queued < 0) return true;
+        if (pb.loop) return false;
         return queued <= 0;
     }
 
