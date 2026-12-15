@@ -179,6 +179,8 @@ pub const TypingFile = struct {
 pub const RuntimeTypings = struct {
     language_id: []const u8,
     files: []TypingFile,
+    /// Identifies the runtime whose `free_typings` function owns `files`.
+    provider_index: u16,
 };
 
 pub const RuntimeProviderVTable = struct {
@@ -308,7 +310,7 @@ pub const ScriptingHost = struct {
             for (out.items) |item| self.freeRuntimeTypings(allocator, item);
             out.deinit(allocator);
         }
-        for (self.runtimes.items) |*rt| {
+        for (self.runtimes.items, 0..) |*rt, runtime_index| {
             if (!rt.active) continue;
             const generate = rt.vtable.generate_typings orelse continue;
             if (rt.vtable.free_typings == null) return error.MissingTypingsRelease;
@@ -316,7 +318,11 @@ pub const ScriptingHost = struct {
             // transferred into the host-owned list without an allocation failure.
             try out.ensureUnusedCapacity(allocator, 1);
             const files = try generate(allocator, registry);
-            out.appendAssumeCapacity(.{ .language_id = rt.descriptor.language_id, .files = files });
+            out.appendAssumeCapacity(.{
+                .language_id = rt.descriptor.language_id,
+                .files = files,
+                .provider_index = @intCast(runtime_index),
+            });
         }
         return out.toOwnedSlice(allocator);
     }
@@ -327,12 +333,8 @@ pub const ScriptingHost = struct {
     }
 
     fn freeRuntimeTypings(self: *ScriptingHost, allocator: std.mem.Allocator, item: RuntimeTypings) void {
-        for (self.runtimes.items) |*rt| {
-            if (std.mem.eql(u8, rt.descriptor.language_id, item.language_id)) {
-                if (rt.vtable.free_typings) |release| release(allocator, item.files);
-                return;
-            }
-        }
+        if (item.provider_index >= self.runtimes.items.len) return;
+        if (self.runtimes.items[item.provider_index].vtable.free_typings) |release| release(allocator, item.files);
     }
 
     /// Returns the shared API registry, creating a host-owned one when no module provided it.
