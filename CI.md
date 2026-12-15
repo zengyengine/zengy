@@ -7,14 +7,12 @@ Feature branch pushes without a PR do not start duplicate workflows.
 | Change | Pull request | Integration push |
 | --- | --- | --- |
 | Reviewed documentation paths | Hygiene and architecture | Same (except main) |
-| Embedded AI template text | Fast CLI smoke on Linux | Fast smoke on three platforms |
-| CLI code or lifecycle tests | Complete CLI smoke on Linux | Complete CLI smoke on three platforms |
 | Engine code | All Debug headless suites and WGPU checks | Full validation |
 | Mixed/unknown/build/CI changes | Full validation | Full validation |
 
 Main pushes and manual CI runs select full
 validation, including the existing Debug/ReleaseSafe, architecture, GPU,
-sanitizer, official ecosystem, standalone SDK, CLI and headless distribution
+sanitizer, official package integration, standalone SDK, and headless distribution
 checks. Benchmarks run independently. The aggregate CI / Gate verifies selected
 jobs and refuses failed, cancelled or unexpectedly skipped results.
 Merge queue `checks_requested` events also select the full validation gate;
@@ -28,8 +26,7 @@ base, rename/deletion or unknown file never silently disables tests.
 
 ## Local CI tool
 
-`python tools/ci/ci.py` is the maintainer-only local interface. It is not part
-of the installed game CLI. Use `quick`, `changed`, `test`, `lint`, `compile`,
+`python tools/ci/ci.py` is the maintainer-only local interface. It is a maintainer tool that runs Zig Build and focused Python checks. Use `quick`, `changed`, `test`, `lint`, `compile`,
 `gpu`, `bench`, `full`, `plan`, and `doctor` to invoke the same pinned Zig
 commands and focused test targets as CI. Unknown paths, build graph changes,
 missing Git history, renames and infrastructure changes fall back to the
@@ -75,7 +72,7 @@ until Actions timing data is collected.
 
 `zig build test` remains the aggregate. For focused work use:
 - `zig build test-core`
-- `zig build test-cli`
+- `zig build test-runtime`
 - `zig build test-physics`
 - `zig build test-ui`
 - `zig build test-rendering`
@@ -90,15 +87,6 @@ until Actions timing data is collected.
 These are subsets of the same test graph, not a claim of dependency isolation.
 Run the aggregate for shared contracts, cross-domain changes and release
 validation. Graphics hardware tests remain separate from CPU suites.
-
-## CLI smoke tests
-
-`python tools/ci/cli_fast_smoke.py .` checks arguments, scaffolding and AI
-guidance after the CLI is built. It does not compile generated games.
-`python tools/ci/cli_lifecycle_smoke.py .` still executes actual generated
-game and package builds, native plugin loading, legacy compatibility and
-operation exclusion. Pending CLI features must extend the complete smoke
-and relevant focused tests; the fast path must remain a strict subset.
 
 ## Timing and caches
 
@@ -119,8 +107,8 @@ The explicit official integration aggregate runs once in Full engine validation.
 
 Release candidate archives are now built and smoke-tested once per platform. The separate manual publisher verifies the exact candidate run and sealed archive bytes without rebuilding. PR candidate builds are not publishable. See RELEASING.md.
 
-Template-only validation compiles the CLI but does not compile its entire unit-test graph. It compares every installed skill and AGENTS.md with the embedded source templates and checks preservation of custom files. Full validation separately measures CLI compilation, fast smoke (Linux only), focused unit suites and complete consumer lifecycle, so the expensive steps are visible in Actions timings. The Linux fast smoke reuses the already built CLI; its short scaffold checks intentionally overlap with the complete smoke for timing and coverage comparability.
+Independent consumer validation compiles and runs a project-owned Zig consumer. Runtime helper tests are part of `test-runtime`; no project management executable is built.
 
 ## Measured baseline (2026-12-08)
 
-Run 47991331109: previous full CLI job durations were 246 s Linux, 424 s Windows and 429 s macOS. Run 47995619168: new full CLI jobs were 567 s Linux, 546 s Windows and 302 s macOS; these include additional focused unit tests and are not an equal-scope speed comparison. Validation plan took 6 s. The identical official integration jobs took 853 s and 787 s; removing the former eliminates that duplicated runner work, not necessarily the critical-path wall time. The new fast smoke timing must be measured before claiming a speedup. Do not equate reduced runner count with identical coverage or lower wall time on all platforms.
+Validation timings should be compared only between runs with equivalent test scope. Keep external consumer and package integration checks enabled in the full validation gate.

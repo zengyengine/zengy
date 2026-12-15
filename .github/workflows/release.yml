@@ -46,13 +46,13 @@ jobs:
       - name: Install Windows wgpu-native SDK
         run: python3 tools/wgpu/install_wgpu.py --target windows-x86_64-gnu --output .deps/wgpu-native --cache-dir .deps/wgpu-downloads
       - name: Build Windows x64 (ReleaseSafe)
-        run: zig build -Dzengy-profile=desktop -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe -Dsdk-source="https://github.com/${{ github.repository }}/archive/${{ needs.meta.outputs.commit }}.tar.gz"
+        run: zig build -Dzengy-profile=desktop -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
       - name: Stage Windows release archive
         run: |
           TAG="${{ needs.meta.outputs.tag }}"
           STAGE="dist/zengy-${TAG}-x86_64-windows"
           mkdir -p "$STAGE/include"
-          cp zig-out/bin/zengy.exe zig-out/bin/zengy-runtime.exe "$STAGE/"
+          cp zig-out/bin/zengy-runtime.exe "$STAGE/"
           cp .deps/wgpu-native/lib/wgpu_native.dll "$STAGE/"
           curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip" -o /tmp/sdl3.zip
           unzip -j -o /tmp/sdl3.zip "SDL3.dll" -d "$STAGE/"
@@ -109,17 +109,17 @@ jobs:
           key: wgpu-archives-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/wgpu/install_wgpu.py') }}-linux-x86_64
       - name: Install Linux wgpu-native SDK
         run: python3 tools/wgpu/install_wgpu.py --target linux-x86_64 --output .deps/wgpu-native --cache-dir .deps/wgpu-downloads
-      - name: Run tests & build Linux x64 CLI and runtime (ReleaseSafe)
+      - name: Run tests & build Linux x64 runtime (ReleaseSafe)
         run: |
           zig build test -Doptimize=ReleaseSafe
-          zig build -Dzengy-profile=desktop -Doptimize=ReleaseSafe --search-prefix /opt/sdl3 -Dsdk-source="https://github.com/${{ github.repository }}/archive/${{ needs.meta.outputs.commit }}.tar.gz"
+          zig build -Dzengy-profile=desktop -Doptimize=ReleaseSafe --search-prefix /opt/sdl3
       - name: Stage Linux release archive
         run: |
           TAG="${{ needs.meta.outputs.tag }}"
           STAGE="dist/zengy-${TAG}-x86_64-linux"
           BUNDLE="zengy-${TAG}-x86_64-linux"
           mkdir -p "$STAGE/include"
-          cp zig-out/bin/zengy zig-out/bin/zengy-runtime "$STAGE/"
+          cp zig-out/bin/zengy-runtime "$STAGE/"
           cp -L /opt/sdl3/lib/libSDL3.so.0 "$STAGE/libSDL3.so.0"
           cp -L .deps/wgpu-native/lib/libwgpu_native.so "$STAGE/libwgpu_native.so"
           mkdir -p "$STAGE/sdk/wgpu-native" "$STAGE/sdk/sdl3/lib"
@@ -146,8 +146,7 @@ jobs:
           mode = "headless"
           plugins = []
           EOF
-          (cd "$SMOKE/project" && "$SMOKE/$BUNDLE/zengy" doctor && "$SMOKE/$BUNDLE/zengy" run --headless --ticks 1)
-          python3 tools/ci/distribution_smoke.py "$SMOKE/$BUNDLE" "${{ needs.meta.outputs.commit }}" --desktop
+          python3 tools/ci/distribution_smoke.py "$SMOKE/$BUNDLE" --desktop
           rm -rf "$SMOKE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -175,15 +174,15 @@ jobs:
           key: wgpu-archives-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/wgpu/install_wgpu.py') }}-macos-aarch64
       - name: Install macOS arm64 wgpu-native SDK
         run: python3 tools/wgpu/install_wgpu.py --target macos-aarch64 --output .deps/wgpu-native --cache-dir .deps/wgpu-downloads
-      - name: Build macOS arm64 CLI & runtime (ReleaseSafe)
-        run: zig build -Dzengy-profile=desktop -Doptimize=ReleaseSafe -Dsdk-source="https://github.com/${{ github.repository }}/archive/${{ needs.meta.outputs.commit }}.tar.gz"
+      - name: Build macOS arm64 runtime (ReleaseSafe)
+        run: zig build -Dzengy-profile=desktop -Doptimize=ReleaseSafe
       - name: Stage macOS release archive
         run: |
           TAG="${{ needs.meta.outputs.tag }}"
           STAGE="dist/zengy-${TAG}-arm64-macos"
           BUNDLE="zengy-${TAG}-arm64-macos"
           mkdir -p "$STAGE/include"
-          cp zig-out/bin/zengy zig-out/bin/zengy-runtime "$STAGE/"
+          cp zig-out/bin/zengy-runtime "$STAGE/"
           cp .deps/wgpu-native/lib/libwgpu_native.dylib "$STAGE/libwgpu_native.dylib"
           SDL3_PREFIX="$(brew --prefix sdl3)"
           cp -L "$SDL3_PREFIX/lib/libSDL3.0.dylib" "$STAGE/libSDL3.0.dylib"
@@ -227,8 +226,7 @@ jobs:
           mode = "headless"
           plugins = []
           EOF
-          (cd "$SMOKE/project" && "$SMOKE/$BUNDLE/zengy" doctor && "$SMOKE/$BUNDLE/zengy" run --headless --ticks 1)
-          python3 tools/ci/distribution_smoke.py "$SMOKE/$BUNDLE" "${{ needs.meta.outputs.commit }}" --desktop
+          python3 tools/ci/distribution_smoke.py "$SMOKE/$BUNDLE" --desktop
           rm -rf "$SMOKE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -254,13 +252,13 @@ jobs:
         with:
           name: windows-x64-bundle
           path: bundle
-      - name: Compile and run a clean Edge project using the extracted SDK
+      - name: Run the optional runtime from the extracted bundle
         shell: pwsh
         run: |
           $archive = Get-ChildItem bundle -Filter *.zip | Select-Object -First 1
           Expand-Archive -Path $archive.FullName -DestinationPath extracted
           $bundle = Get-ChildItem extracted -Directory | Select-Object -First 1
-          python tools/ci/distribution_smoke.py $bundle.FullName "${{ needs.meta.outputs.commit }}" --desktop
+          python tools/ci/distribution_smoke.py $bundle.FullName --desktop
 
   seal:
     name: Seal validated release artifacts

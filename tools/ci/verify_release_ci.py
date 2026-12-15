@@ -40,8 +40,8 @@ def verify_run(run, jobs, target):
         raise ValueError("CI evidence must be a successful main CI run for the exact commit")
     if not any(j["name"] == "Gate" and j["conclusion"] == "success" for j in jobs):
         raise ValueError("Aggregate Gate is missing or did not pass")
-    required = ("Full engine validation /", "CLI validation /", "WGPU validation /",
-                "independence /", "community /", "ecosystem /", "distribution /")
+    required = ("Full engine validation /", "WGPU validation /",
+                "independence /", "distribution /")
     for job_name in REQUIRED_OFFICIAL_PACKAGE_JOBS:
         matches = [j for j in jobs if j["name"] == job_name]
         if not matches or any(j["conclusion"] != "success" for j in matches):

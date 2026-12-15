@@ -1,20 +1,20 @@
-"""Conservative mapping from engine paths to the build's module test targets."""
+"""Conservative mapping from engine paths to build test targets."""
 from collections import deque
 
-# Edges describe direct consumers. Keep this explicit and conservative: an
-# unknown path is a full-suite change, and shared core changes fan out.
+# Edges describe direct consumers. Unknown paths require the full test target.
 DEPENDENCIES = {
-    "core": {"animation", "assets", "audio", "cli", "physics", "platform", "rendering", "scripting", "serialization", "ui"},
+    "core": {"animation", "assets", "audio", "physics", "platform", "rendering", "runtime", "scripting", "serialization", "ui"},
     "assets": {"animation", "rendering", "serialization"},
     "platform": {"rendering"},
     "rendering": {"ui"},
 }
 TARGETS = {
     "core": "test-core", "animation": "test-animation", "assets": "test-assets",
-    "audio": "test-audio", "cli": "test-cli", "physics": "test-physics",
-    "platform": "test-platform", "rendering": "test-rendering",
+    "audio": "test-audio", "physics": "test-physics", "platform": "test-platform",
+    "rendering": "test-rendering", "runtime": "test-runtime",
     "scripting": "test-scripting", "serialization": "test-serialization", "ui": "test-ui",
 }
+
 
 def affected_domains(paths):
     domains = set()
@@ -28,13 +28,16 @@ def affected_domains(paths):
             if domain is None:
                 return None
             domains.add(domain)
+        elif path.startswith("apps/runtime/"):
+            domains.add("runtime")
         elif parts[0] in {"tools", "apps"}:
-            domains.add("cli")
+            return None
         elif parts[0] in {"examples", "benchmarks"}:
             domains.add("core")
         else:
             return None
     return domains
+
 
 def targets_for(paths):
     domains = affected_domains(paths)

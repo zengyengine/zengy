@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local-first Zengy engine validation entry point (not the game CLI)."""
+"""Local-first Zengy engine validation entry point (not bundled with games)."""
 import argparse
 import json
 import os

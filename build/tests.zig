@@ -18,13 +18,13 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const scripting_host_mod = mods.scripting_host_mod;
     const assets_mod = mods.assets_mod;
     const scene_mod = mods.scene_mod;
+    const testing_sdk_mod = mods.testing_sdk_mod;
     const prefab_mod = mods.prefab_mod;
     const physics_mod = mods.physics_mod;
     const animation_mod = mods.animation_mod;
-    const toml_format_mod = mods.toml_format_mod;
     const json_format_mod = mods.json_format_mod;
+    const toml_format_mod = mods.toml_format_mod;
     const file_watcher_mod = mods.file_watcher_mod;
-    const testing_sdk_mod = mods.testing_sdk_mod;
     const input_mod = mods.input_mod;
     const input_haptics_mod = mods.input_haptics_mod;
     const camera_mod = mods.camera_mod;
@@ -54,8 +54,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const test_step = b.step("test", "Run all per-module unit, integration, and C ABI tests");
     const core_tests_step = b.step("test-core", "Core ECS and scheduler");
     test_step.dependOn(core_tests_step);
-    const cli_tests_step = b.step("test-cli", "CLI and runtime helpers");
-    test_step.dependOn(cli_tests_step);
+    const runtime_tests_step = b.step("test-runtime", "Runtime path and hook helpers");
+    test_step.dependOn(runtime_tests_step);
     const physics_tests_step = b.step("test-physics", "Physics contracts and provider fixtures");
     test_step.dependOn(physics_tests_step);
     const ui_tests_step = b.step("test-ui", "UI core and widgets");
@@ -114,66 +114,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         }
     }.add;
 
-    addModuleTest(b, cli_tests_step, "tools/cli/project_operation.zig", target, optimize, false, &.{}, null);
-    addModuleTest(b, cli_tests_step, "tools/cli/engine_range.zig", target, optimize, false, &.{}, null);
-    addModuleTest(b, cli_tests_step, "tools/cli/package_dependencies.zig", target, optimize, false, &.{}, null);
-    addModuleTest(b, cli_tests_step, "tools/cli/game_export.zig", target, optimize, false, &.{.{ .name = "toml_format", .mod = mods.toml_format_mod }}, null);
-    addModuleTest(b, cli_tests_step, "tools/cli/install.zig", target, optimize, false, &.{.{ .name = "toml_format", .mod = mods.toml_format_mod }}, null);
-
-    const pkg_manifest_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/cli/pkg_manifest.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    cli_tests_step.dependOn(&b.addRunArtifact(pkg_manifest_tests).step);
-
-    const community_source_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/cli/community_source.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    cli_tests_step.dependOn(&b.addRunArtifact(community_source_tests).step);
-
-    const composer_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/cli/composer.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    cli_tests_step.dependOn(&b.addRunArtifact(composer_tests).step);
-
-    const plugin_manifest_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/cli/plugin_manifest.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    cli_tests_step.dependOn(&b.addRunArtifact(plugin_manifest_tests).step);
-
-    const plugin_command_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/cli/plugin_commands.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    cli_tests_step.dependOn(&b.addRunArtifact(plugin_command_tests).step);
-
-    const cli_catalog_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/cli/catalog.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    cli_tests_step.dependOn(&b.addRunArtifact(cli_catalog_tests).step);
-
     const plugin_path_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("apps/runtime/src/plugin_paths.zig"),
@@ -181,7 +121,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .optimize = optimize,
         }),
     });
-    cli_tests_step.dependOn(&b.addRunArtifact(plugin_path_tests).step);
+    runtime_tests_step.dependOn(&b.addRunArtifact(plugin_path_tests).step);
 
     addModuleTest(b, test_step, "tools/docgen/main.zig", target, optimize, false, &.{}, null);
 
@@ -196,7 +136,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .optimize = optimize,
         }),
     });
-    cli_tests_step.dependOn(&b.addRunArtifact(hook_tracker_tests).step);
+    runtime_tests_step.dependOn(&b.addRunArtifact(hook_tracker_tests).step);
 
     addModuleTest(b, core_tests_step, "src/core/tests/core_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
@@ -352,10 +292,18 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .optimize = optimize,
     });
     arch_gameplay_fixture_mod.addImport("engine", engine_mod);
+    const arch_navigation_fixture_mod = b.createModule(.{
+        .root_source_file = b.path("tests/integration/architecture-consumer/navigation/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    arch_navigation_fixture_mod.addImport("engine", engine_mod);
+    arch_navigation_fixture_mod.addImport("arch_gameplay", arch_gameplay_fixture_mod);
     addModuleTest(b, core_tests_step, "tests/integration/architecture-consumer/src/main.zig", target, optimize, false, &.{
         .{ .name = "zengy", .mod = zengy_mod },
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "arch_gameplay", .mod = arch_gameplay_fixture_mod },
+        .{ .name = "arch_navigation", .mod = arch_navigation_fixture_mod },
     }, null);
     // Headless architecture-village reference project (A10.4): one game-shaped acceptance scenario over the 0.4 APIs.
     addModuleTest(b, core_tests_step, "tests/projects/architecture-village/main.zig", target, optimize, false, &.{
@@ -365,8 +313,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "animation", .mod = animation_mod },
         .{ .name = "prism", .mod = prism_mod },
     }, null);
-    // The Edge template is a desktop-profile managed game. Keep its package-free SDK-facade smoke test separate
-    // from the headless suite so contributors can run it explicitly without initializing native GPU/window code.
+    // Keep the desktop-profile SDK-facade smoke test separate from the headless
+    // suite so it can compile without initializing native GPU/window code.
     if (mods.desktop_profile) {
         const edge_village_step = b.step("test-architecture-village-edge", "Compile and run the package-free Edge village smoke test");
         addModuleTest(b, edge_village_step, "tests/projects/architecture-village/edge.zig", target, optimize, false, &.{

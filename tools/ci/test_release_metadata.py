@@ -19,11 +19,8 @@ def sample_full_ci_jobs():
         "Full engine validation / Official packages (macos-15)",
         "Full engine validation / Official packages (windows-2025)",
         "Full engine validation / Headless SDK (ubuntu-24.04, Debug)",
-        "CLI validation / lifecycle (ubuntu-24.04)",
         "WGPU validation / cpu-tests",
         "independence / Core SDK without official packages",
-        "community / validate",
-        "ecosystem / smoke",
         "distribution / smoke (ubuntu-24.04)",
     ]
     return [dict(name=name, conclusion="success") for name in names]

@@ -42,5 +42,7 @@
         "sdk",
         "LICENSE",
         "README.md",
+        "template-zig",
+        "MIGRATING-0.3-TO-0.4.md",
     },
 }

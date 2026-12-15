@@ -4,7 +4,7 @@
 
 This table is consumed by `tools/ci/check_architecture.py`. Keep it synchronized with the public build module declarations.
 
-| Module | Class | Catalog name |
+| Module | Class | Notes |
 |---|---|---|
 | `animation` | sdk | |
 | `engine` | sdk | |

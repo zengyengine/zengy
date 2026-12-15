@@ -8,7 +8,6 @@
 // - Optional packages: `window`, `graphics`, `ui_core`, `ui_markup`,
 //   `scripting_host`, `assets`, `scene`, `render_3d`
 // - Application: `zengy-runtime` (`apps/runtime/src/main.zig`)
-// - `engine-cli`: Diagnostic CLI (`zig build run-cli`)
 // - `test`: Per-module test suites organized inside each module's `tests/` directory
 //
 // Layout: `build/modules.zig` (module graph), `build/examples.zig`, `build/tools.zig`,
