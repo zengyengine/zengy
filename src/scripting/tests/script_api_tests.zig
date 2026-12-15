@@ -732,6 +732,56 @@ test "reload moves event subscriptions to the new module and queued reloads run 
     try testing.expectEqual(@as(usize, 0), reg.subscriptionCount());
 }
 
+test "requestReload releases copied entry points exactly once on allocation failure" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    for (0..12) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var host = scripting_host.ScriptingHost.init(failing.allocator(), &app);
+        const result = host.requestReload(.{ .runtime_idx = 1, .module_idx = 2, .generation = 3 }, "main", "source", .{
+            .entry_points = &.{ "update", "render" },
+            .state_schema = "schema/v1",
+        });
+        if (result) |_| {
+            try testing.expectEqual(@as(usize, 1), host.pending_reloads.items.len);
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(@as(usize, 0), host.pending_reloads.items.len);
+        }
+        host.deinit();
+    }
+}
+
+test "pending reload drain isolates reentrant callbacks and defers callback enqueues" {
+    const fx = try Fixture.init();
+    defer fx.deinit();
+    const host = fx.app.resources.get(scripting_host.ScriptingHost).?;
+    const rt = try host.registerRuntime(.{ .language_id = "fake", .language_version = "1" }, FakeVm.vtable);
+    const original = try host.loadScript(rt, "main", "update");
+    const SinkState = struct {
+        host: *scripting_host.ScriptingHost,
+        recursive_count: usize = 99,
+        enqueued: bool = false,
+        fn sink(raw: ?*anyopaque, _: scripting_host.ScriptModuleHandle, result: scripting_host.ReloadResult) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.recursive_count = self.host.applyPendingReloads();
+            if (!self.enqueued and result == .ok) {
+                self.enqueued = true;
+                self.host.requestReload(result.ok, "main", "update", .{}) catch {};
+            }
+        }
+    };
+    var state = SinkState{ .host = host };
+    host.reload_sink = SinkState.sink;
+    host.reload_sink_data = &state;
+    try host.requestReload(original, "main", "update", .{});
+    try testing.expectEqual(@as(usize, 1), host.applyPendingReloads());
+    try testing.expectEqual(@as(usize, 0), state.recursive_count);
+    try testing.expectEqual(@as(usize, 1), host.pending_reloads.items.len);
+    try testing.expectEqual(@as(usize, 1), host.applyPendingReloads());
+    try testing.expectEqual(@as(usize, 0), host.pending_reloads.items.len);
+}
+
 test "error policy can disable a failing script until it is reloaded" {
     const fx = try Fixture.init();
     defer fx.deinit();
