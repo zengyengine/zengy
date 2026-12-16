@@ -27,8 +27,12 @@ var run_schedule_event_shutdown_error: ?anyerror = null;
 var run_schedule_event_nested_error: ?anyerror = null;
 
 fn runScheduleEventTeardown(_: ?*anyopaque, _: engine.EventEnvelope) void {
-    run_schedule_event_shutdown_error = run_schedule_event_target.?.tryShutdown() catch |err| err;
-    run_schedule_event_nested_error = run_schedule_event_target.?.runSchedule(run_schedule_event_id, .{}) catch |err| err;
+    run_schedule_event_target.?.tryShutdown() catch |err| {
+        run_schedule_event_shutdown_error = err;
+    };
+    run_schedule_event_target.?.runSchedule(run_schedule_event_id, .{}) catch |err| {
+        run_schedule_event_nested_error = err;
+    };
 }
 
 const ReplayA = struct { value: u64 = 0xA11CE };
