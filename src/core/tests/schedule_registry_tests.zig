@@ -27,8 +27,8 @@ var run_schedule_event_shutdown_error: ?anyerror = null;
 var run_schedule_event_nested_error: ?anyerror = null;
 
 fn runScheduleEventTeardown(_: ?*anyopaque, _: engine.EventEnvelope) void {
-    run_schedule_event_shutdown_error = run_schedule_event_target.?.tryShutdown();
-    run_schedule_event_nested_error = run_schedule_event_target.?.runSchedule(run_schedule_event_id, .{});
+    run_schedule_event_shutdown_error = run_schedule_event_target.?.tryShutdown() catch |err| err;
+    run_schedule_event_nested_error = run_schedule_event_target.?.runSchedule(run_schedule_event_id, .{}) catch |err| err;
 }
 
 const ReplayA = struct { value: u64 = 0xA11CE };
@@ -271,16 +271,16 @@ test "runSchedule execution boundary stays active while dispatching its events" 
 
     try app.runSchedule(schedule, .{});
 
-    try testing.expectError(error.AppExecutionInProgress, run_schedule_event_shutdown_error.?);
-    try testing.expectError(error.AppExecutionInProgress, run_schedule_event_nested_error.?);
+    try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_shutdown_error);
+    try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_nested_error);
     try testing.expectEqual(engine.AppState.initialized, app.state);
 
     run_schedule_event_shutdown_error = null;
     run_schedule_event_nested_error = null;
     try app.events.post(.{ .name = "schedule.done", .payload = "" });
     try testing.expectEqual(@as(usize, 1), app.drainEvents());
-    try testing.expectError(error.AppExecutionInProgress, run_schedule_event_shutdown_error.?);
-    try testing.expectError(error.AppExecutionInProgress, run_schedule_event_nested_error.?);
+    try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_shutdown_error);
+    try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_nested_error);
     try app.tryShutdown();
 }
 
