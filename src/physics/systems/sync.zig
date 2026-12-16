@@ -80,6 +80,21 @@ fn isTransientRetryError(err: anyerror) bool {
         err == error.BufferTooSmall;
 }
 
+const retry_body_properties: u8 = 1 << 0;
+const retry_body_pose: u8 = 1 << 1;
+const retry_body_sleep: u8 = 1 << 2;
+const retry_body_enabled: u8 = 1 << 3;
+
+fn setBodyRetry(svc: *physics_world.PhysicsService, entity: engine.EntityHandle, flag: u8, pending: bool) !void {
+    const current = svc.pending_body_retries.get(entity) orelse 0;
+    const next = if (pending) current | flag else current & ~flag;
+    if (next == 0) {
+        _ = svc.pending_body_retries.remove(entity);
+    } else {
+        try svc.pending_body_retries.put(svc.allocator, entity, next);
+    }
+}
+
 fn collectDirtyEntities(ctx: *engine.SystemContext, comptime T: type, set: *std.AutoHashMapUnmanaged(engine.EntityHandle, void), allocator: std.mem.Allocator) !void {
     var q = try ctx.query(.{ .read = .{T}, .changed = .{T} });
     defer q.deinit();
@@ -226,6 +241,15 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
     while (joint_retry_it.next()) |ep| {
         try joint_dirty.put(svc.allocator, ep.*, {});
     }
+    var body_retry_it = svc.pending_body_retries.iterator();
+    while (body_retry_it.next()) |entry| {
+        const e = entry.key_ptr.*;
+        const flags = entry.value_ptr.*;
+        if (flags & retry_body_properties != 0) try body_dirty.put(svc.allocator, e, {});
+        if (flags & retry_body_pose != 0) try pose_dirty.put(svc.allocator, e, {});
+        if (flags & retry_body_sleep != 0) try sleeping_dirty.put(svc.allocator, e, {});
+        if (flags & retry_body_enabled != 0) try enabled_dirty.put(svc.allocator, e, {});
+    }
 
     var q = try ctx.query(.{ .read = .{ components.RigidBody, LocalTransform3D } });
     defer q.deinit();
@@ -328,12 +352,24 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 const start_asleep = rb.start_asleep or
                     (if (ctx.world.getConst(e, components.Sleeping)) |slp| slp.sleeping else false);
                 if (start_asleep) {
-                    svc.sleepInternal(body_id) catch {};
+                    if (svc.sleepInternal(body_id)) |_| {
+                        try setBodyRetry(svc, e, retry_body_sleep, false);
+                    } else |err| {
+                        const retry = isTransientRetryError(err);
+                        try setBodyRetry(svc, e, retry_body_sleep, retry);
+                        ctx.diagnostics.log(.warn, "physics", if (retry) "sleep failed; queuing retry" else "sleep failed with permanent error") catch {};
+                    }
                 }
             }
             if (ctx.world.getConst(e, components.BodyEnabled)) |be| {
                 if (!be.enabled) {
-                    svc.setBodyEnabledInternal(body_id, false) catch {};
+                    if (svc.setBodyEnabledInternal(body_id, false)) |_| {
+                        try setBodyRetry(svc, e, retry_body_enabled, false);
+                    } else |err| {
+                        const retry = isTransientRetryError(err);
+                        try setBodyRetry(svc, e, retry_body_enabled, retry);
+                        ctx.diagnostics.log(.warn, "physics", if (retry) "setBodyEnabled failed; queuing retry" else "setBodyEnabled failed with permanent error") catch {};
+                    }
                 }
             }
         } else {
@@ -431,18 +467,32 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             }
 
             if (sleeping_dirty.contains(e) and svc.getCapabilities().sleeping) {
-                if (ctx.world.getConst(e, components.Sleeping)) |slp| {
-                    if (slp.sleeping) {
-                        svc.sleepInternal(body_id) catch {};
-                    } else {
-                        svc.wakeUpInternal(body_id) catch {};
-                    }
+                const should_sleep = if (ctx.world.getConst(e, components.Sleeping)) |slp|
+                    slp.sleeping
+                else
+                    rb.start_asleep;
+                const result = if (should_sleep)
+                    svc.sleepInternal(body_id)
+                else
+                    svc.wakeUpInternal(body_id);
+                if (result) |_| {
+                    try setBodyRetry(svc, e, retry_body_sleep, false);
+                } else |err| {
+                    const retry = isTransientRetryError(err);
+                    try setBodyRetry(svc, e, retry_body_sleep, retry);
+                    ctx.diagnostics.log(.warn, "physics", if (retry) "sleep state update failed; queuing retry" else "sleep state update failed with permanent error") catch {};
                 }
             }
 
             if (enabled_dirty.contains(e)) {
                 const enabled = if (ctx.world.getConst(e, components.BodyEnabled)) |be| be.enabled else true;
-                svc.setBodyEnabledInternal(body_id, enabled) catch {};
+                if (svc.setBodyEnabledInternal(body_id, enabled)) |_| {
+                    try setBodyRetry(svc, e, retry_body_enabled, false);
+                } else |err| {
+                    const retry = isTransientRetryError(err);
+                    try setBodyRetry(svc, e, retry_body_enabled, retry);
+                    ctx.diagnostics.log(.warn, "physics", if (retry) "setBodyEnabled failed; queuing retry" else "setBodyEnabled failed with permanent error") catch {};
+                }
             }
 
             const has_body_edit = body_dirty.contains(e);
@@ -458,7 +508,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 const grav_scale = if (ctx.world.getConst(e, components.GravityScale)) |g| g.* else components.GravityScale{};
                 const locked_axes = normalizeLockedAxes(rb.*, if (ctx.world.getConst(e, components.LockedAxes)) |l| l.* else components.LockedAxes{});
                 const ccd = if (ctx.world.getConst(e, components.Ccd)) |c| c.enabled else false;
-                svc.updateBodyInternal(body_id, .{
+                if (svc.updateBodyInternal(body_id, .{
                     .body_type = rb.body_type,
                     .linear_damping = rb.linear_damping,
                     .angular_damping = rb.angular_damping,
@@ -467,16 +517,24 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                     .locked_axes = locked_axes,
                     .can_sleep = rb.can_sleep,
                     .ccd = ccd,
-                }) catch {
-                    ctx.diagnostics.log(.warn, "physics", "updateBody failed") catch {};
-                };
+                })) |_| {
+                    try setBodyRetry(svc, e, retry_body_properties, false);
+                } else |err| {
+                    const retry = isTransientRetryError(err);
+                    try setBodyRetry(svc, e, retry_body_properties, retry);
+                    ctx.diagnostics.log(.warn, "physics", if (retry) "updateBody failed; queuing retry" else "updateBody failed with permanent error") catch {};
+                }
             }
 
             if (rb.body_type == .static) {
                 if (has_pose_edit) {
-                    svc.setBodyPoseInternal(body_id, .{ .pos = xf.translation, .rot = xf.rotation }) catch {
-                        ctx.diagnostics.log(.warn, "physics", "setBodyPose failed on static body") catch {};
-                    };
+                    if (svc.setBodyPoseInternal(body_id, .{ .pos = xf.translation, .rot = xf.rotation })) |_| {
+                        try setBodyRetry(svc, e, retry_body_pose, false);
+                    } else |err| {
+                        const retry = isTransientRetryError(err);
+                        try setBodyRetry(svc, e, retry_body_pose, retry);
+                        ctx.diagnostics.log(.warn, "physics", if (retry) "setBodyPose failed on static body; queuing retry" else "setBodyPose failed on static body with permanent error") catch {};
+                    }
                 }
                 continue;
             }

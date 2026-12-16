@@ -21,6 +21,19 @@ var parallel_a: u32 = 0;
 var parallel_b: u32 = 0;
 var app_handle: ?*engine.App = null;
 var inner_id: engine.ScheduleId = engine.ScheduleId.invalid;
+var run_schedule_event_target: ?*engine.App = null;
+var run_schedule_event_id: engine.ScheduleId = engine.ScheduleId.invalid;
+var run_schedule_event_shutdown_error: ?anyerror = null;
+var run_schedule_event_nested_error: ?anyerror = null;
+
+fn runScheduleEventTeardown(_: ?*anyopaque, _: engine.EventEnvelope) void {
+    run_schedule_event_target.?.tryShutdown() catch |err| {
+        run_schedule_event_shutdown_error = err;
+    };
+    run_schedule_event_target.?.runSchedule(run_schedule_event_id, .{}) catch |err| {
+        run_schedule_event_nested_error = err;
+    };
+}
 
 const ReplayA = struct { value: u64 = 0xA11CE };
 const ReplayB = struct { value: u64 = 0xB0B };
@@ -245,6 +258,41 @@ test "a manual schedule never runs from tick and runs once per runSchedule with 
     try testing.expectApproxEqAbs(@as(f32, 0.25), manual_delta, 1e-6);
     try app.runSchedule(prediction, .{ .delta_seconds = 0.5 });
     try testing.expectEqual(@as(u32, 2), manual_runs);
+}
+
+test "runSchedule execution boundary stays active while dispatching its events" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const schedule = try app.registerSchedule(.{ .name = "test.manual.events", .execution = .manual });
+    try app.initialize();
+    run_schedule_event_target = &app;
+    run_schedule_event_id = schedule;
+    run_schedule_event_shutdown_error = null;
+    run_schedule_event_nested_error = null;
+    defer run_schedule_event_target = null;
+    _ = try app.events.subscribe(1, "schedule.done", runScheduleEventTeardown, null);
+    try app.events.post(.{ .name = "schedule.done", .payload = "" });
+
+    try app.runSchedule(schedule, .{});
+
+    try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_shutdown_error);
+    try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_nested_error);
+    try testing.expectEqual(engine.AppState.initialized, app.state);
+
+    run_schedule_event_shutdown_error = null;
+    run_schedule_event_nested_error = null;
+    try app.events.post(.{ .name = "schedule.done", .payload = "" });
+    try testing.expectEqual(@as(usize, 1), app.drainEvents());
+    try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_shutdown_error);
+    try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_nested_error);
+    run_schedule_event_shutdown_error = null;
+    run_schedule_event_nested_error = null;
+    try app.events.post(.{ .name = "schedule.done", .payload = "" });
+    try testing.expectEqual(@as(usize, 1), app.events.drain());
+    try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_shutdown_error);
+    try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_nested_error);
+    try testing.expectEqual(engine.AppState.initialized, app.state);
+    try app.tryShutdown();
 }
 
 test "automatic custom schedules run once per frame after update and once per fixed tick when placed in the fixed block" {

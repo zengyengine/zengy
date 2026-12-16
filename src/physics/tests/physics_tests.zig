@@ -1871,6 +1871,54 @@ test "P1-02 & P1-03: pending_collider_retries and pending_joint_retries recover 
     try std.testing.expect(mock.joints.get(jid).?.joint.collide_connected);
 }
 
+test "transient body synchronization failures retry persistent ECS edits" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.multiple_colliders = true;
+    mock.caps.sleeping = true;
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(716, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(716) catch {};
+
+    const entity = try app.world.spawn();
+    try app.world.set(entity, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(entity, physics.RigidBody, .{ .body_type = .static });
+    try app.world.set(entity, physics.Sleeping, .{ .sleeping = false });
+    try app.world.set(entity, physics.BodyEnabled, .{ .enabled = true });
+    try app.tickFixed();
+    const body_id = svc.bodyHandleFor(entity).?.id;
+
+    mock.fail_next_update_body = true;
+    mock.fail_next_set_pose = true;
+    mock.fail_next_sleep = true;
+    mock.fail_next_set_body_enabled = true;
+    try app.world.set(entity, physics.RigidBody, .{ .body_type = .static, .linear_damping = 0.25 });
+    try app.world.set(entity, LocalTransform3D, .{ .translation = .{ 5, 0, 0 } });
+    try app.world.set(entity, physics.Sleeping, .{ .sleeping = true });
+    try app.world.set(entity, physics.BodyEnabled, .{ .enabled = false });
+    try app.tickFixed();
+
+    const before_retry = mock.bodies.get(body_id).?;
+    try std.testing.expectEqual(@as(f32, 0), before_retry.linear_damping);
+    try std.testing.expectEqual(@as(f32, 0), before_retry.pose.pos[0]);
+    try std.testing.expect(!before_retry.is_sleeping);
+    try std.testing.expect(before_retry.is_enabled);
+    try std.testing.expect(svc.pending_body_retries.contains(entity));
+
+    try app.tickFixed();
+    const after_retry = mock.bodies.get(body_id).?;
+    try std.testing.expectEqual(@as(f32, 0.25), after_retry.linear_damping);
+    try std.testing.expectEqual(@as(f32, 5), after_retry.pose.pos[0]);
+    try std.testing.expect(after_retry.is_sleeping);
+    try std.testing.expect(!after_retry.is_enabled);
+    try std.testing.expect(!svc.pending_body_retries.contains(entity));
+}
+
 test "P1-01 & P1-06: updateJoint propagates errors and returns updated PhysicsJointHandle" {
     var mock = MockBackend.init(std.testing.allocator);
     defer mock.deinit();

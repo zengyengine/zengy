@@ -144,10 +144,13 @@ test "finished despawn retries a blocked cleanup without failing every frame" {
 
     try app.tick(1.0 / 60.0);
     mock.finished = true;
-    try testing.expectError(error.RelationshipTargetInUse, app.tick(1.0 / 60.0));
+    try app.tick(1.0 / 60.0);
     try testing.expect(app.world.isAlive(emitter));
     try testing.expectEqual(@as(usize, 0), mock.active_playbacks);
     try testing.expectEqual(@as(usize, 1), mock.play_calls);
+    const first_cleanup = app.world.getConst(emitter, audio.AudioPlayer).?;
+    try testing.expect(first_cleanup.cleanup_pending);
+    try testing.expect(first_cleanup.cleanup_blocked);
 
     for (0..200) |_| try app.tick(1.0 / 60.0);
     const player = app.world.getConst(emitter, audio.AudioPlayer).?;
