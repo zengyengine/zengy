@@ -1882,3 +1882,114 @@ test "asset dependency readiness visits shared DAG nodes once and fails safely o
     failing.fail_index = std.math.maxInt(usize);
     try testing.expect(svc.isLoadedWithDependencies(handles[handles.len - 1]));
 }
+
+test "ZG-036: ready leaf and invalid handles allocate nothing, and sparse/deep/cycle readiness holds" {
+    const RawImporter = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            const kind = try allocator.dupe(u8, "raw-zg036");
+            errdefer allocator.free(kind);
+            return .{ .kind = kind, .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+    var svc = assets.AssetService.init(failing.allocator());
+    defer svc.deinit();
+    try svc.registerImporter(.{ .id = "raw-zg036", .extension = ".r36", .import_fn = RawImporter.importFn });
+
+    const leaf = try svc.loadFromBytes("memory://leaf.r36", "leaf");
+    var chain: [256]assets.AssetHandle = undefined;
+    for (&chain, 0..) |*h, i| {
+        const uri = try std.fmt.allocPrint(testing.allocator, "memory://chain-{d}.r36", .{i});
+        defer testing.allocator.free(uri);
+        h.* = try svc.loadFromBytes(uri, "node");
+        if (i > 0) try svc.addDependency(h.*, chain[i - 1]);
+    }
+
+    // Create and unload filler slots to produce a sparse registry with generation reuse.
+    var fillers: [128]assets.AssetHandle = undefined;
+    for (&fillers, 0..) |*h, i| {
+        const uri = try std.fmt.allocPrint(testing.allocator, "memory://filler-{d}.r36", .{i});
+        defer testing.allocator.free(uri);
+        h.* = try svc.loadFromBytes(uri, "tmp");
+    }
+    const stale_filler = fillers[0];
+    for (fillers) |h| try testing.expect(svc.forceUnload(h));
+    svc.collectGarbage();
+    const reused = try svc.loadFromBytes("memory://reused.r36", "reused");
+
+    // Ready leaf, stale handle, and out-of-range handle must make zero allocations.
+    const allocs_before = failing.alloc_index;
+    failing.fail_index = allocs_before;
+    try testing.expect(svc.isLoadedWithDependencies(leaf));
+    try testing.expect(!svc.isLoadedWithDependencies(stale_filler));
+    try testing.expect(!svc.isLoadedWithDependencies(.{ .index = 999_999, .generation = 1 }));
+    try testing.expectEqual(allocs_before, failing.alloc_index);
+
+    // Deep chain (256) in sparse registry succeeds repeatedly and rejects broken dependency/generation reuse.
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(svc.isLoadedWithDependencies(chain[chain.len - 1]));
+    try testing.expect(svc.isLoadedWithDependencies(chain[chain.len - 1]));
+
+    // Depending on an unloaded handle or stale generation must return false.
+    const broken_root = try svc.loadFromBytes("memory://broken.r36", "b");
+    try svc.addDependency(broken_root, reused);
+    try testing.expect(svc.isLoadedWithDependencies(broken_root));
+    try testing.expect(svc.forceUnload(reused));
+    try testing.expect(!svc.isLoadedWithDependencies(broken_root));
+    // Reusing the same slot bumps generation; stale edge must remain false.
+    _ = try svc.loadFromBytes("memory://reused-again.r36", "r2");
+    try testing.expect(!svc.isLoadedWithDependencies(broken_root));
+
+    // Unexpected cycle must return false.
+    const c_a = try svc.loadFromBytes("memory://cycle-a.r36", "a");
+    const c_b = try svc.loadFromBytes("memory://cycle-b.r36", "b");
+    try svc.addDependency(c_a, c_b);
+    try svc.assets.items[c_b.index].dependencies.append(failing.allocator(), c_a);
+    try testing.expect(!svc.isLoadedWithDependencies(c_a));
+}
+
+test "ZG-036: readiness uses sparse map branch above dense threshold and handles OOM/cycles" {
+    const RawImporter = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            const kind = try allocator.dupe(u8, "raw-zg036-big");
+            errdefer allocator.free(kind);
+            return .{ .kind = kind, .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+    var svc = assets.AssetService.init(failing.allocator());
+    defer svc.deinit();
+    try svc.registerImporter(.{ .id = "raw-zg036-big", .extension = ".r36b", .import_fn = RawImporter.importFn });
+
+    var uri_buf: [48]u8 = undefined;
+    var dag: [20]assets.AssetHandle = undefined;
+    for (&dag, 0..) |*h, i| {
+        const uri = try std.fmt.bufPrint(&uri_buf, "memory://big-dag-{d}.r36b", .{i});
+        h.* = try svc.loadFromBytes(uri, "x");
+        if (i >= 2) {
+            try svc.addDependency(h.*, dag[i - 1]);
+            try svc.addDependency(h.*, dag[i - 2]);
+        }
+    }
+    for (0..16_400) |i| {
+        const uri = try std.fmt.bufPrint(&uri_buf, "memory://pad-{d}.r36b", .{i});
+        _ = try svc.loadFromBytes(uri, "p");
+    }
+
+    const root = dag[dag.len - 1];
+    try testing.expect(svc.assets.items.len > 16_384);
+    try testing.expect(svc.isLoadedWithDependencies(root));
+
+    // OOM on every scratch allocation boundary in the >16_384 hash-map branch must fail cleanly.
+    const start_idx = failing.alloc_index;
+    failing.fail_index = start_idx;
+    try testing.expect(!svc.isLoadedWithDependencies(root));
+    failing.fail_index = start_idx + 1;
+    try testing.expect(!svc.isLoadedWithDependencies(root));
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(svc.isLoadedWithDependencies(root));
+
+    // Cycle in the >16_384 branch must return false.
+    try svc.assets.items[dag[1].index].dependencies.append(failing.allocator(), root);
+    try testing.expect(!svc.isLoadedWithDependencies(root));
+}

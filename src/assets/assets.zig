@@ -2188,44 +2188,92 @@ pub const AssetService = struct {
     /// Returns `true` when `handle` is live, `.ready`, and all transitive dependencies are live and `.ready`.
     pub fn isLoadedWithDependencies(self: *const AssetService, handle: AssetHandle) bool {
         const Frame = struct { handle: AssetHandle, next_dependency: usize = 0 };
+        const DenseColors = struct {
+            buf: []u8,
+            fn get(c: *const @This(), idx: u32) u8 {
+                return c.buf[idx];
+            }
+            fn setVisiting(c: *@This(), _: std.mem.Allocator, idx: u32) !void {
+                c.buf[idx] = 1;
+            }
+            fn setVisited(c: *@This(), idx: u32) void {
+                c.buf[idx] = 2;
+            }
+        };
+        const SparseColors = struct {
+            map: std.AutoHashMapUnmanaged(u32, u8) = .empty,
+            fn get(c: *const @This(), idx: u32) u8 {
+                return c.map.get(idx) orelse 0;
+            }
+            fn setVisiting(c: *@This(), alloc: std.mem.Allocator, idx: u32) !void {
+                try c.map.put(alloc, idx, 1);
+            }
+            fn setVisited(c: *@This(), idx: u32) void {
+                if (c.map.getPtr(idx)) |color| color.* = 2;
+            }
+        };
+        const Traversal = struct {
+            fn run(
+                svc: *const AssetService,
+                start: AssetHandle,
+                total_slots: usize,
+                stack_buf: *std.ArrayList(Frame),
+                colors: anytype,
+            ) bool {
+                colors.setVisiting(svc.allocator, start.index) catch return false;
+                stack_buf.appendAssumeCapacity(.{ .handle = start });
+                while (stack_buf.items.len > 0) {
+                    const frame = &stack_buf.items[stack_buf.items.len - 1];
+                    const slot = &svc.assets.items[frame.handle.index];
+                    if (frame.next_dependency == slot.dependencies.items.len) {
+                        colors.setVisited(frame.handle.index);
+                        stack_buf.items.len -= 1;
+                        continue;
+                    }
+
+                    const dependency = slot.dependencies.items[frame.next_dependency];
+                    frame.next_dependency += 1;
+                    if (dependency.index >= total_slots) return false;
+                    const dependency_slot = &svc.assets.items[dependency.index];
+                    if (!dependency_slot.alive or dependency_slot.generation != dependency.generation or dependency_slot.load_state != .ready) return false;
+                    if (dependency_slot.dependencies.items.len == 0) continue;
+                    switch (colors.get(dependency.index)) {
+                        1 => return false, // Unexpected cycles are not ready.
+                        2 => {},
+                        else => {
+                            colors.setVisiting(svc.allocator, dependency.index) catch return false;
+                            stack_buf.append(svc.allocator, .{ .handle = dependency }) catch return false;
+                        },
+                    }
+                }
+                return true;
+            }
+        };
+
+        const dense_color_threshold = 16_384;
         const count = self.assets.items.len;
         if (count == 0 or handle.index >= count) return false;
-        const colors = self.allocator.alloc(u8, count) catch return false;
-        defer self.allocator.free(colors);
-        @memset(colors, 0);
-        const stack = self.allocator.alloc(Frame, count) catch return false;
-        defer self.allocator.free(stack);
 
         const root = &self.assets.items[handle.index];
         if (!root.alive or root.generation != handle.generation or root.load_state != .ready) return false;
-        colors[handle.index] = 1;
-        var stack_len: usize = 1;
-        stack[0] = .{ .handle = handle };
-        while (stack_len > 0) {
-            const frame = &stack[stack_len - 1];
-            const slot = &self.assets.items[frame.handle.index];
-            if (frame.next_dependency == slot.dependencies.items.len) {
-                colors[frame.handle.index] = 2;
-                stack_len -= 1;
-                continue;
-            }
+        if (root.dependencies.items.len == 0) return true;
 
-            const dependency = slot.dependencies.items[frame.next_dependency];
-            frame.next_dependency += 1;
-            if (dependency.index >= count) return false;
-            const dependency_slot = &self.assets.items[dependency.index];
-            if (!dependency_slot.alive or dependency_slot.generation != dependency.generation or dependency_slot.load_state != .ready) return false;
-            switch (colors[dependency.index]) {
-                1 => return false, // Unexpected cycles are not ready.
-                2 => {},
-                else => {
-                    colors[dependency.index] = 1;
-                    stack[stack_len] = .{ .handle = dependency };
-                    stack_len += 1;
-                },
-            }
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(self.allocator);
+        stack.ensureTotalCapacity(self.allocator, @min(count, 32)) catch return false;
+
+        if (count <= dense_color_threshold) {
+            const buf = self.allocator.alloc(u8, count) catch return false;
+            defer self.allocator.free(buf);
+            @memset(buf, 0);
+            var colors = DenseColors{ .buf = buf };
+            return Traversal.run(self, handle, count, &stack, &colors);
         }
-        return true;
+
+        var colors = SparseColors{};
+        defer colors.map.deinit(self.allocator);
+        colors.map.ensureTotalCapacity(self.allocator, 16) catch return false;
+        return Traversal.run(self, handle, count, &stack, &colors);
     }
 
     /// Returns loader diagnostics recorded for `handle` (empty for stale handles).
