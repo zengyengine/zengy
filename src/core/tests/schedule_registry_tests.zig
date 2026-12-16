@@ -285,8 +285,6 @@ test "runSchedule execution boundary stays active while dispatching its events" 
     try testing.expectEqual(@as(usize, 1), app.drainEvents());
     try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_shutdown_error);
     try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_nested_error);
-    try app.tryShutdown();
-
     run_schedule_event_shutdown_error = null;
     run_schedule_event_nested_error = null;
     try app.events.post(.{ .name = "schedule.done", .payload = "" });
@@ -294,6 +292,7 @@ test "runSchedule execution boundary stays active while dispatching its events" 
     try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_shutdown_error);
     try testing.expectEqual(@as(?anyerror, error.AppExecutionInProgress), run_schedule_event_nested_error);
     try testing.expectEqual(engine.AppState.initialized, app.state);
+    try app.tryShutdown();
 }
 
 test "automatic custom schedules run once per frame after update and once per fixed tick when placed in the fixed block" {
