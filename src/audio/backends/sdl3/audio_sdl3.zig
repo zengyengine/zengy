@@ -158,6 +158,18 @@ const SdlAudioState = struct {
 
     fn unloadSource(raw: *anyopaque, backend_source_id: u64) void {
         const self: *SdlAudioState = @ptrCast(@alignCast(raw));
+        // Stop active voices for this source before freeing `src.data`, which loop callbacks read.
+        var j: usize = 0;
+        while (j < self.playbacks.items.len) {
+            const pb = self.playbacks.items[j];
+            if (pb.source_id == backend_source_id) {
+                c.SDL_DestroyAudioStream(pb.stream);
+                if (pb.loop_feed) |feed| self.allocator.destroy(feed);
+                _ = self.playbacks.swapRemove(j);
+            } else {
+                j += 1;
+            }
+        }
         for (self.sources.items, 0..) |src, i| {
             if (src.id == backend_source_id) {
                 if (src.sdl_owned) {
@@ -176,7 +188,11 @@ const SdlAudioState = struct {
         if (self.device_id == 0) return error.AudioDeviceUnavailable;
         const src = self.findSource(backend_source_id) orelse return error.InvalidAudioSource;
 
-        const stream = c.SDL_CreateAudioStream(&src.spec, null) orelse return error.SdlAudioStreamFailed;
+        // Provide an explicit destination spec before queuing data so `SDL_PutAudioStreamData`
+        // succeeds prior to `SDL_BindAudioStream` and when `settings.paused` starts unbound.
+        var dst_spec: c.SDL_AudioSpec = src.spec;
+        _ = c.SDL_GetAudioDeviceFormat(self.device_id, &dst_spec, null);
+        const stream = c.SDL_CreateAudioStream(&src.spec, &dst_spec) orelse return error.SdlAudioStreamFailed;
         var loop_feed: ?*LoopFeedState = null;
         errdefer {
             c.SDL_DestroyAudioStream(stream);
