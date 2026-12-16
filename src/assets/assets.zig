@@ -2606,6 +2606,20 @@ pub const AssetService = struct {
             }
         }
 
+        // Keep only live removed handles for the reuse plan. The commit loop
+        // also walks stale handles in the parent list and skips them; the
+        // planner must use the same live set or it can select a dead slot.
+        const removed_sub_handles = try self.allocator.alloc(AssetHandle, freed_slot_count);
+        defer self.allocator.free(removed_sub_handles);
+        var removed_sub_count: usize = 0;
+        for (slot.sub_assets.items, 0..) |old_h, old_i| {
+            if (matched_old[old_i]) continue;
+            if (self.getSlotMut(old_h) == null) continue;
+            removed_sub_handles[removed_sub_count] = old_h;
+            removed_sub_count += 1;
+        }
+        std.debug.assert(removed_sub_count == freed_slot_count);
+
         const kind_owned = ctx.primary_kind orelse try self.allocator.dupe(u8, "asset/loaded");
         var kind_moved = false;
         errdefer if (!kind_moved and ctx.primary_kind == null) self.allocator.free(kind_owned);
@@ -2651,24 +2665,11 @@ pub const AssetService = struct {
                 const planned: AssetHandle = if (matched_new_to_old[new_i]) |old_i| blk: {
                     break :blk mut_slot.sub_assets.items[old_i];
                 } else if (consumed_removed < freed_slot_count) blk: {
-                    var seen: usize = 0;
-                    var selected: ?AssetHandle = null;
-                    var old_i = slot.sub_assets.items.len;
-                    while (old_i > 0) {
-                        old_i -= 1;
-                        if (matched_old[old_i]) continue;
-                        if (seen == consumed_removed) {
-                            const old_h = slot.sub_assets.items[old_i];
-                            const old_sub = self.getSlotMut(old_h).?;
-                            var generation = old_sub.generation +% 1;
-                            if (generation == 0) generation = 1;
-                            selected = .{ .index = old_h.index, .generation = generation };
-                            break;
-                        }
-                        seen += 1;
-                    }
+                    const old_h = removed_sub_handles[removed_sub_handles.len - 1 - consumed_removed];
+                    var generation = self.assets.items[old_h.index].generation +% 1;
+                    if (generation == 0) generation = 1;
                     consumed_removed += 1;
-                    break :blk selected.?;
+                    break :blk .{ .index = old_h.index, .generation = generation };
                 } else if (consumed_free < self.free_indices.items.len) blk: {
                     const index = self.free_indices.items[self.free_indices.items.len - 1 - consumed_free];
                     consumed_free += 1;

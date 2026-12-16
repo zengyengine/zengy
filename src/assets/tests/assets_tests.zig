@@ -1360,6 +1360,63 @@ test "Audit2 P0-01 & P1-01: swapReloadedLoaderContext survives assets reallocati
     try testing.expectEqual(svc.getSubAsset(h, "Mesh63").?, m2.last_mesh);
 }
 
+test "hot reload plans live removed sub-assets safely across registry reallocation and stale handles" {
+    const Model = struct {
+        first_mesh: assets.AssetHandle,
+        last_mesh: assets.AssetHandle,
+    };
+    const Loader = struct {
+        fn remap(_: ?*anyopaque, raw_primary: ?*anyopaque, table: assets.loader.HandleRemapTable) anyerror!void {
+            const model: *Model = @ptrCast(@alignCast(raw_primary.?));
+            model.first_mesh = table.remap(model.first_mesh);
+            model.last_mesh = table.remap(model.last_mesh);
+        }
+
+        fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+            const count: usize = if (std.mem.eql(u8, source, "old")) 2 else try std.fmt.parseInt(usize, source, 10);
+            var first: assets.AssetHandle = .{ .index = 0, .generation = 0 };
+            var last: assets.AssetHandle = .{ .index = 0, .generation = 0 };
+            for (0..count) |i| {
+                const label = if (std.mem.eql(u8, source, "old"))
+                    try std.fmt.allocPrint(ctx.temp_allocator, "Old{d}", .{i})
+                else
+                    try std.fmt.allocPrint(ctx.temp_allocator, "Mesh{d}", .{i});
+                const sub = try ctx.addSubAsset(label, "mesh/raw", label);
+                if (i == 0) first = sub;
+                last = sub;
+            }
+            try ctx.setPrimaryTyped(Model, "scene/model", .{ .first_mesh = first, .last_mesh = last });
+            ctx.setOnCommitRemap(remap, null);
+        }
+    };
+
+    var source = assets.MemoryAssetSource.init(testing.allocator);
+    defer source.deinit();
+    try source.put("bundle.scn", "old");
+
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    try service.registerSource(source.descriptor("mem", "memory", 100, 0));
+    const vtable = assets.AssetLoaderVTable{ .load = Loader.load };
+    try service.registerLoader(.{ .id = "scn", .extension = ".scn", .vtable = &vtable });
+
+    const root = try service.loadUri("memory://bundle.scn");
+    const old_model = service.getTyped(Model, root).?;
+    try testing.expectEqualStrings("Old0", service.getBytes(old_model.first_mesh).?);
+    try testing.expectEqualStrings("Old1", service.getBytes(old_model.last_mesh).?);
+
+    // A stale entry in the parent's list must be skipped exactly like it is during commit.
+    try service.assets.items[root.index].sub_assets.append(testing.allocator, .{ .index = std.math.maxInt(u32), .generation = 1 });
+    try source.put("bundle.scn", "64");
+    try service.reloadUri("memory://bundle.scn");
+
+    const new_model = service.getTyped(Model, root).?;
+    try testing.expectEqualStrings("Mesh0", service.getBytes(new_model.first_mesh).?);
+    try testing.expectEqualStrings("Mesh63", service.getBytes(new_model.last_mesh).?);
+    try testing.expectEqual(service.getSubAsset(root, "Mesh0").?, new_model.first_mesh);
+    try testing.expectEqual(service.getSubAsset(root, "Mesh63").?, new_model.last_mesh);
+}
+
 test "asset load remap failure leaves primary and staged sub-assets unpublished" {
     const FailingLoader = struct {
         fn remap(_: ?*anyopaque, _: ?*anyopaque, _: assets.loader.HandleRemapTable) anyerror!void {

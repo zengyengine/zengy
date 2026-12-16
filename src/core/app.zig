@@ -821,18 +821,33 @@ pub const App = struct {
     /// command barrier. Message channels are not advanced here; they advance once per `tick`. Fails with
     /// `InvalidAppState` unless the app is initialized or running, `InvalidDeltaTime` for a bad delta, `UnknownSchedule`
     /// or `StaleScheduleId` for an id that is not live, `AutomaticScheduleRunNotAllowed` for an automatic schedule, and
-    /// `ReentrantScheduleRun` when called from a running system or from inside another run. Failures are logged.
+    /// `ReentrantScheduleRun` when called from a running system or from inside another run. Event callbacks drained
+    /// after the schedule remain within the same execution boundary; lifecycle calls there fail with
+    /// `AppExecutionInProgress`. Failures are logged.
     pub fn runSchedule(self: *App, id: scheduler_mod.ScheduleId, options: ScheduleRunOptions) !void {
         if (self.state != .initialized and self.state != .running) return error.InvalidAppState;
         if (!std.math.isFinite(options.delta_seconds) or options.delta_seconds < 0.0) return error.InvalidDeltaTime;
         if (self.scheduler.executing) return error.ReentrantScheduleRun;
         if (@atomicLoad(bool, &self.world.parallel_phase, .acquire)) return error.ReentrantScheduleRun;
+        if (self.execution_boundary_active) return error.AppExecutionInProgress;
+        self.execution_boundary_active = true;
+        defer self.execution_boundary_active = false;
         var ctx = self.makeSystemContext(@floatCast(options.delta_seconds));
         self.scheduler.runManualSchedule(id, &ctx) catch |err| {
             self.reportScheduleError(id, err);
             return err;
         };
-        _ = self.events.drain();
+        _ = self.drainEvents();
+    }
+
+    /// Drains application events within the App execution boundary. Use this instead of calling
+    /// `events.drain()` directly when callbacks may interact with App lifecycle methods.
+    pub fn drainEvents(self: *App) usize {
+        if (self.scheduler.isExecuting() or @atomicLoad(bool, &self.world.parallel_phase, .acquire)) return 0;
+        const was_in_boundary = self.execution_boundary_active;
+        self.execution_boundary_active = true;
+        defer self.execution_boundary_active = was_in_boundary;
+        return self.events.drain();
     }
 
     fn addScheduleEdge(self: *App, subject: scheduler_mod.ScheduleId, before: scheduler_mod.ScheduleId, after: scheduler_mod.ScheduleId) !void {

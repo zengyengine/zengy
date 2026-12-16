@@ -523,10 +523,21 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
                     .despawn => {
                         p.auto_play = false;
                         p.cleanup_pending = true;
-                        p.cleanup_blocked = false;
                         p.cleanup_source = p.source;
                         p.cleanup_mode = .despawn;
-                        try ctx.commands.despawn(row.entity);
+                        var plan: std.ArrayList(engine.EntityHandle) = .empty;
+                        defer plan.deinit(ctx.world.allocator);
+                        if (ctx.world.relations.planTargetDespawn(ctx.world.allocator, row.entity, &plan)) |_| {
+                            p.cleanup_blocked = false;
+                            try ctx.commands.despawn(row.entity);
+                        } else |err| switch (err) {
+                            error.RelationshipTargetInUse => {
+                                p.cleanup_blocked = true;
+                                ctx.diagnostics.log(.warn, "audio", "finished AudioPlayer despawn is blocked by a relationship") catch {};
+                                continue;
+                            },
+                            else => return err,
+                        }
                     },
                     .remove_component => {
                         p.auto_play = false;

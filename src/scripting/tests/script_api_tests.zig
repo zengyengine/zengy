@@ -499,6 +499,8 @@ const FakeVm = struct {
         sources: [8][64]u8 = undefined,
         source_lens: [8]usize = @splat(0),
         subscription_hits: u32 = 0,
+        direct_subscription_hits: u32 = 0,
+        event_subscriptions_during_unload: usize = 0,
     };
 
     fn create(allocator: std.mem.Allocator, bridge: *scripting_host.ScriptEngineBridge) !*anyopaque {
@@ -517,11 +519,18 @@ const FakeVm = struct {
         if (std.mem.startsWith(u8, source, "subscribe")) {
             _ = try st.bridge.subscribeApiEvent("fake.ping", onPing, st);
         }
+        if (std.mem.startsWith(u8, source, "direct-subscribe")) {
+            _ = try st.bridge.subscribeEvent("fake.raw-ping", onRawPing, st);
+        }
         return st.loaded;
     }
     fn onPing(raw: ?*anyopaque, _: u64, _: api.Value) void {
         const st: *State = @ptrCast(@alignCast(raw.?));
         st.subscription_hits += 1;
+    }
+    fn onRawPing(raw: ?*anyopaque, _: engine.EventEnvelope) void {
+        const st: *State = @ptrCast(@alignCast(raw.?));
+        st.direct_subscription_hits += 1;
     }
     fn invoke(raw: *anyopaque, _: u64, fn_name: []const u8, _: []const u8) scripting_host.ScriptResult {
         const st: *State = @ptrCast(@alignCast(raw));
@@ -532,6 +541,7 @@ const FakeVm = struct {
     fn unload(raw: *anyopaque, _: u64) void {
         const st: *State = @ptrCast(@alignCast(raw));
         st.unloaded += 1;
+        st.event_subscriptions_during_unload = st.bridge.app.events.subscriptionCount();
     }
     fn destroy(raw: *anyopaque, allocator: std.mem.Allocator) void {
         const st: *State = @ptrCast(@alignCast(raw));
@@ -730,6 +740,32 @@ test "reload moves event subscriptions to the new module and queued reloads run 
     // Event arriving while no script is subscribed does nothing; unloading drops the subscription.
     host.destroyRuntime(rt);
     try testing.expectEqual(@as(usize, 0), reg.subscriptionCount());
+}
+
+test "reload and unload revoke direct EventBus subscriptions owned by the script" {
+    const fx = try Fixture.init();
+    defer fx.deinit();
+    const host = fx.app.resources.get(scripting_host.ScriptingHost).?;
+    const rt = try host.registerRuntime(.{ .language_id = "fake", .language_version = "1" }, FakeVm.vtable);
+    const st = fakeState(fx, rt);
+
+    const v1 = try host.loadScript(rt, "main", "direct-subscribe-v1");
+    try testing.expectEqual(@as(usize, 1), fx.app.events.subscriptionCount());
+    try fx.app.events.post(.{ .name = "fake.raw-ping", .payload = "" });
+    _ = fx.app.events.drain();
+    try testing.expectEqual(@as(u32, 1), st.direct_subscription_hits);
+
+    const v2 = host.reloadScript(v1, "main", "update", .{}).ok;
+    try testing.expectEqual(@as(usize, 0), fx.app.events.subscriptionCount());
+    try testing.expectEqual(@as(usize, 0), st.event_subscriptions_during_unload);
+    try fx.app.events.post(.{ .name = "fake.raw-ping", .payload = "" });
+    _ = fx.app.events.drain();
+    try testing.expectEqual(@as(u32, 1), st.direct_subscription_hits);
+
+    const v3 = host.reloadScript(v2, "main", "direct-subscribe-v3", .{}).ok;
+    try testing.expectEqual(@as(usize, 1), fx.app.events.subscriptionCount());
+    try testing.expect(host.unloadScript(v3));
+    try testing.expectEqual(@as(usize, 0), fx.app.events.subscriptionCount());
 }
 
 test "requestReload releases copied entry points exactly once on allocation failure" {
