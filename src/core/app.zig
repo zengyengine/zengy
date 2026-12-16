@@ -275,7 +275,7 @@ pub const App = struct {
     /// Shuts down the application if still active and releases all owned subsystems. If called from
     /// an executing callback, logs the refusal and leaves the App intact; call `deinit` again after it returns.
     pub fn deinit(self: *App) void {
-        if (self.scheduler.isExecuting() or self.sub_apps.anyBusy(self.scheduler.in_fixed_loop) or self.execution_boundary_active) {
+        if (self.scheduler.isExecuting() or self.sub_apps.anyBusy(self.scheduler.in_fixed_loop) or self.execution_boundary_active or self.events.isDraining()) {
             std.log.warn("App.deinit refused while app or child execution is active", .{});
             return;
         }
@@ -829,7 +829,7 @@ pub const App = struct {
         if (!std.math.isFinite(options.delta_seconds) or options.delta_seconds < 0.0) return error.InvalidDeltaTime;
         if (self.scheduler.executing) return error.ReentrantScheduleRun;
         if (@atomicLoad(bool, &self.world.parallel_phase, .acquire)) return error.ReentrantScheduleRun;
-        if (self.execution_boundary_active) return error.AppExecutionInProgress;
+        if (self.execution_boundary_active or self.events.isDraining()) return error.AppExecutionInProgress;
         self.execution_boundary_active = true;
         defer self.execution_boundary_active = false;
         var ctx = self.makeSystemContext(@floatCast(options.delta_seconds));
@@ -1202,6 +1202,7 @@ pub const App = struct {
     /// Resolves/builds modules, invokes an optional extension hook, then starts modules and schedules.
     /// The hook runs after module build callbacks register their services and before module start callbacks.
     pub fn initializeWithPreStart(self: *App, hook: ?*const fn (*App, *anyopaque) anyerror!void, context: ?*anyopaque) !void {
+        if (self.events.isDraining()) return error.AppExecutionInProgress;
         if (self.state == .stopped or self.state == .stopping) return error.InvalidAppState;
         if (self.state == .initializing) return error.InitializationInProgress;
         if (self.state == .initialized or self.state == .running) return;
@@ -1305,7 +1306,7 @@ pub const App = struct {
         if (self.state == .initializing) return error.InvalidAppState;
         if (self.scheduler.isExecuting()) return error.ReentrantScheduleRun;
         if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
-        if (self.execution_boundary_active) return error.AppExecutionInProgress;
+        if (self.execution_boundary_active or self.events.isDraining()) return error.AppExecutionInProgress;
         self.execution_boundary_active = true;
         defer self.execution_boundary_active = false;
         if (self.state == .created or self.state == .configured) {
@@ -1345,7 +1346,7 @@ pub const App = struct {
         try validateFixedDelta(self.scheduler.fixed_dt);
         if (self.scheduler.isExecuting()) return error.ReentrantScheduleRun;
         if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
-        if (self.execution_boundary_active) return error.AppExecutionInProgress;
+        if (self.execution_boundary_active or self.events.isDraining()) return error.AppExecutionInProgress;
         self.execution_boundary_active = true;
         defer self.execution_boundary_active = false;
         if (self.state == .created or self.state == .configured) {
@@ -1446,7 +1447,7 @@ pub const App = struct {
         if (self.sub_apps.anyBusy(self.scheduler.in_fixed_loop)) return error.SubAppBusy;
         if (self.sub_apps.hasLeases()) return error.SubAppLeaseHeld;
         if (self.scheduler.isExecuting()) return error.AppExecutionInProgress;
-        if (self.execution_boundary_active) return error.AppExecutionInProgress;
+        if (self.execution_boundary_active or self.events.isDraining()) return error.AppExecutionInProgress;
         self.shutdownInternal(true);
     }
 

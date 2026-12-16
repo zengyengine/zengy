@@ -556,6 +556,11 @@ pub const EventBus = struct {
         return count;
     }
 
+    /// Returns whether callbacks are currently being dispatched by `drain()`.
+    pub fn isDraining(self: *const EventBus) bool {
+        return self.dispatch_depth > 0;
+    }
+
     /// Returns the number of queued events awaiting `drain()` (or buffered in an attached `EventPostBuffer`).
     pub fn pendingCount(self: *const EventBus) usize {
         if (self.post_buffer) |buffer| return buffer.len;
