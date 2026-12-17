@@ -742,6 +742,27 @@ test "reload moves event subscriptions to the new module and queued reloads run 
     try testing.expectEqual(@as(usize, 0), reg.subscriptionCount());
 }
 
+test "failed runtime creation revokes raw and API subscriptions" {
+    const Provider = struct {
+        fn create(_: std.mem.Allocator, bridge: *scripting_host.ScriptEngineBridge) !*anyopaque {
+            _ = try bridge.subscribeEvent("fake.raw-ping", FakeVm.onRawPing, null);
+            _ = try bridge.subscribeApiEvent("fake.ping", FakeVm.onPing, null);
+            return error.RuntimeInitFailed;
+        }
+    };
+    const fx = try Fixture.init();
+    defer fx.deinit();
+    const reg = fx.registry();
+    try reg.register(owner_a, .{ .events = &.{.{ .namespace = "fake", .name = "ping", .payload = .string }} });
+    const host = fx.app.resources.get(scripting_host.ScriptingHost).?;
+    const before = fx.app.events.subscriptionCount();
+    var provider = FakeVm.vtable;
+    provider.create = Provider.create;
+    try testing.expectError(error.RuntimeInitFailed, host.registerRuntime(.{ .language_id = "fake", .language_version = "1" }, provider));
+    try testing.expectEqual(before, fx.app.events.subscriptionCount());
+    try testing.expectEqual(@as(usize, 0), reg.subscriptionCount());
+}
+
 test "reload and unload revoke direct EventBus subscriptions owned by the script" {
     const fx = try Fixture.init();
     defer fx.deinit();

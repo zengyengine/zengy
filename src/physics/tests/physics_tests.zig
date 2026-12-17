@@ -1871,6 +1871,39 @@ test "P1-02 & P1-03: pending_collider_retries and pending_joint_retries recover 
     try std.testing.expect(mock.joints.get(jid).?.joint.collide_connected);
 }
 
+test "dynamic sync-out preserves pending sleep and initial velocity" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.multiple_colliders = true;
+    mock.caps.sleeping = true;
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(717, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(717) catch {};
+
+    const entity = try app.world.spawn();
+    try app.world.set(entity, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(entity, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(entity, physics.Sleeping, .{ .sleeping = true });
+    try app.world.set(entity, physics.Velocity, .{ .linear = .{ 5, 0, 0 } });
+    mock.fail_next_velocity = true;
+    mock.fail_next_sleep = true;
+    try app.tickFixed();
+    try std.testing.expect(app.world.getConst(entity, physics.Sleeping).?.sleeping);
+    try std.testing.expectEqual(@as(f32, 5), app.world.getConst(entity, physics.Velocity).?.linear[0]);
+    try std.testing.expect(svc.pending_velocity.contains(entity));
+    try app.tickFixed();
+    const body = mock.bodies.get(svc.bodyHandleFor(entity).?.id).?;
+    try std.testing.expect(body.is_sleeping);
+    try std.testing.expect(body.velocity.linear[0] > 0);
+    try std.testing.expect(!svc.pending_velocity.contains(entity));
+    try std.testing.expect(!svc.pending_body_retries.contains(entity));
+}
+
 test "transient body synchronization failures retry persistent ECS edits" {
     var mock = MockBackend.init(std.testing.allocator);
     defer mock.deinit();

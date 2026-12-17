@@ -62,6 +62,7 @@ pub const MockBackend = struct {
     fail_next_update_joint: bool = false,
     fail_next_update_body: bool = false,
     fail_next_set_pose: bool = false,
+    fail_next_velocity: bool = false,
     fail_next_sleep: bool = false,
     fail_next_wake_up: bool = false,
     fail_next_set_body_enabled: bool = false,
@@ -387,6 +388,15 @@ pub const MockBackend = struct {
     fn cbGetPose(ctx: *anyopaque, body_id: u64) ?physics.BodyPose {
         const self: *const MockBackend = @ptrCast(@alignCast(ctx));
         return if (self.bodies.get(body_id)) |b| b.pose else null;
+    }
+
+    fn cbSetVelocityChecked(ctx: *anyopaque, body_id: u64, vel: physics.Velocity) physics.capabilities.PhysicsError!void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.fail_next_velocity) {
+            self.fail_next_velocity = false;
+            return error.BackendFailed;
+        }
+        cbSetVelocity(ctx, body_id, vel);
     }
 
     fn cbSetVelocity(ctx: *anyopaque, body_id: u64, vel: physics.Velocity) void {
@@ -918,6 +928,7 @@ pub const MockBackend = struct {
         .set_pose_checked = cbSetPoseChecked,
         .get_pose = cbGetPose,
         .set_velocity = cbSetVelocity,
+        .set_velocity_checked = cbSetVelocityChecked,
         .get_velocity = cbGetVelocity,
         .apply_force = cbApplyForce,
         .apply_impulse = cbApplyImpulse,

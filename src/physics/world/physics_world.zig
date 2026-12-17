@@ -122,6 +122,8 @@ pub const PhysicsService = struct {
     /// Entities whose fallible body synchronization operations failed transiently. Bits are owned by
     /// `physics.systems.sync` and cleared on success, body destruction, or backend replacement.
     pending_body_retries: std.AutoHashMapUnmanaged(engine.EntityHandle, u8) = .empty,
+    /// Absolute velocity awaiting backend acknowledgement, including collider rebuilds.
+    pending_velocity: std.AutoHashMapUnmanaged(engine.EntityHandle, components.Velocity) = .empty,
     /// Last velocity pulled from the solver so gameplay `Velocity` edits can be detected.
     last_solver_velocity: std.AutoHashMapUnmanaged(engine.EntityHandle, components.Velocity) = .empty,
     /// Continuous per-tick forces applied across every substep in `step(dt)`.
@@ -258,6 +260,7 @@ pub const PhysicsService = struct {
         self.pending_collider_retries.deinit(self.allocator);
         self.pending_joint_retries.deinit(self.allocator);
         self.pending_body_retries.deinit(self.allocator);
+        self.pending_velocity.deinit(self.allocator);
         self.last_solver_velocity.deinit(self.allocator);
         self.pending_forces.deinit(self.allocator);
         self.pending_torques.deinit(self.allocator);
@@ -311,6 +314,7 @@ pub const PhysicsService = struct {
         self.pending_collider_retries.clearRetainingCapacity();
         self.pending_joint_retries.clearRetainingCapacity();
         self.pending_body_retries.clearRetainingCapacity();
+        self.pending_velocity.clearRetainingCapacity();
         self.last_solver_velocity.clearRetainingCapacity();
         self.pending_forces.clearRetainingCapacity();
         self.pending_torques.clearRetainingCapacity();
@@ -923,6 +927,7 @@ pub const PhysicsService = struct {
 
         if (self.live_bodies.fetchRemove(body_id)) |kv| {
             const entity = kv.value;
+            _ = self.pending_velocity.remove(entity);
             _ = self.last_solver_velocity.remove(entity);
             _ = self.entity_to_body.remove(entity);
             _ = self.pending_collider_retries.remove(entity);
@@ -1361,6 +1366,7 @@ pub const PhysicsService = struct {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (self.hasPluginBackend()) return cabi.hostSetVelocity(&self.slot, body_id, vel);
         if (self.backend) |b| {
+            if (b.vtable.set_velocity_checked) |checked| return checked(b.context, body_id, vel);
             const f = b.vtable.set_velocity orelse return error.UnsupportedPhysicsCapability;
             f(b.context, body_id, vel);
             return;

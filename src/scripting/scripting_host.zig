@@ -372,9 +372,16 @@ pub const ScriptingHost = struct {
         errdefer self.allocator.destroy(bridge);
         bridge.* = .{ .app = self.app, .owner_id = owner_id, .api = api_registry };
 
-        const state = try vtable.create(self.allocator, bridge);
-        errdefer vtable.destroy(state, self.allocator);
-
+        if (self.runtimes.items.len >= std.math.maxInt(u16)) return error.TooManyRuntimes;
+        try self.runtimes.ensureUnusedCapacity(self.allocator, 1);
+        const state = vtable.create(self.allocator, bridge) catch |err| {
+            self.dropSubscriptions(owner_id);
+            return err;
+        };
+        errdefer {
+            self.dropSubscriptions(owner_id);
+            vtable.destroy(state, self.allocator);
+        }
         if (self.runtimes.items.len >= std.math.maxInt(u16)) return error.TooManyRuntimes;
         const idx: u16 = @intCast(self.runtimes.items.len);
         try self.runtimes.append(self.allocator, .{
