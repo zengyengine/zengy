@@ -19,7 +19,7 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, root: []const u8, session:
     defer regions.deinit();
     try regions.put(.{ .id = farm_id, .payload = &session.planted });
     _ = try store.save(io, "garden", .{
-        .metadata = .{ .game_version = "1", .saved_at_unix_ms = 0, .playtime_ms = 0 },
+        .metadata = .{ .game_version = "1", .saved_at_unix_ms = @intCast(@max(0, std.Io.Timestamp.now(io, .real).toMilliseconds())), .playtime_ms = 0 },
         .world_payload = "",
         .resources = &.{.{ .id = clock_id, .schema_version = 1, .payload = &clock }},
         .regions = regions.snapshots(),

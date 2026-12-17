@@ -95,7 +95,6 @@ pub fn update(ctx: *engine.SystemContext) !void {
 
 pub const Keyboard = struct { device: *const window.InputService };
 
-
 test "inventory consumes navigation and preserves planted seeds after reopening" {
     var app = engine.App.init(std.testing.allocator, .{});
     defer app.deinit();
@@ -135,6 +134,7 @@ test "inventory consumes navigation and preserves planted seeds after reopening"
     device.beginFrame();
     device.releaseAll();
     try app.tick(0.05);
+    device.beginFrame();
     device.injectKey(@backingInt(input.KeyCode.key_i), true);
     const pads = app.resources.get(input.Gamepads).?;
     pads.slots[0].connected = true;

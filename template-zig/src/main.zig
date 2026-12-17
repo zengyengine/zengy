@@ -27,11 +27,11 @@ fn draw(renderer: *sdl.SDL_Renderer, player: Player, inventory: game.Inventory, 
         const green: u8 = if (count > 0) 160 else 80;
         if (!sdl.SDL_SetRenderDrawColor(renderer, 92, green, 72, 255) or !sdl.SDL_RenderFillRect(renderer, &bed)) return error.DrawFailed;
         var buffer: [40]u8 = undefined;
-        const label = try std.fmt.bufPrintZ(&buffer, "Bed {d}: {d}", .{ index + 1, count });
+        const label = try std.fmt.bufPrintSentinel(&buffer, "Bed {d}: {d}", .{ index + 1, count }, 0);
         if (!sdl.SDL_SetRenderDrawColor(renderer, 235, 237, 220, 255) or !sdl.SDL_RenderDebugText(renderer, bed.x + 6, bed.y + 18, label.ptr)) return error.DrawFailed;
     }
     var status: [64]u8 = undefined;
-    const day = try std.fmt.bufPrintZ(&status, "Day {d}    N: next day    F5: save    F9: load", .{inventory.session.day});
+    const day = try std.fmt.bufPrintSentinel(&status, "Day {d}    N: next day    F5: save    F9: load", .{inventory.session.day}, 0);
     if (!sdl.SDL_RenderDebugText(renderer, 12, 344, day.ptr)) return error.DrawFailed;
     if (inventory.open) {
         try hotbar.refresh(inventory.session.seeds);

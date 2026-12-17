@@ -822,7 +822,6 @@ fn demoInputAndAISystem(ctx: *engine.SystemContext) !void {
             npc_intent.run = false;
         }
     }
-
 }
 
 fn stepPlatformSystem(ctx: *engine.SystemContext) !void {

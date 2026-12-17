@@ -19,7 +19,7 @@ pub const Hotbar = struct {
     pub fn refresh(self: *Hotbar, seeds: [3]u8) !void {
         for (keys, seeds, 0..) |key, count, index| {
             if (try self.bindings.set(key, .{ .int_ = count })) {
-                _ = try std.fmt.bufPrintZ(&self.labels[index], "Slot {d}: {d}", .{ index + 1, count });
+                _ = try std.fmt.bufPrintSentinel(&self.labels[index], "Slot {d}: {d}", .{ index + 1, count }, 0);
             }
         }
     }
