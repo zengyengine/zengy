@@ -30,6 +30,8 @@ jobs:
       - name: Install SDL3 on Linux
         if: runner.os == 'Linux'
         run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxrender-dev libxinerama-dev libxkbcommon-dev
           git clone --depth 1 --branch release-3.4.20 https://github.com/libsdl-org/SDL "$RUNNER_TEMP/SDL"
           cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/sdl-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF
           cmake --build "$RUNNER_TEMP/sdl-build" --parallel 4

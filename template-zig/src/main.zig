@@ -8,7 +8,7 @@ const session = @import("session.zig");
 const Hotbar = @import("hotbar.zig").Hotbar;
 const Player = game.Player;
 
-fn draw(renderer: *sdl.SDL_Renderer, player: Player, inventory: game.Inventory, hotbar: *Hotbar) !void {
+fn draw(renderer: *sdl.SDL_Renderer, player: Player, inventory: game.Inventory, hotbar: *Hotbar, smoke: bool) !void {
     if (!sdl.SDL_SetRenderDrawColor(renderer, 26, 42, 44, 255) or !sdl.SDL_RenderClear(renderer)) return error.DrawFailed;
     if (!sdl.SDL_SetRenderDrawColor(renderer, 42, 67, 65, 255)) return error.DrawFailed;
     for (0..20) |column| {
@@ -41,6 +41,17 @@ fn draw(renderer: *sdl.SDL_Renderer, player: Player, inventory: game.Inventory, 
             if (inventory.selected == index and !sdl.SDL_RenderDebugText(renderer, 12, y, ">")) return error.DrawFailed;
         }
         if (!sdl.SDL_RenderDebugText(renderer, 12, 96, "Right: select    Space: use seed")) return error.DrawFailed;
+    }
+    if (smoke) {
+        var width: c_int = 0;
+        var height: c_int = 0;
+        if (!sdl.SDL_GetCurrentRenderOutputSize(renderer, &width, &height)) return error.ReadbackFailed;
+        const center = sdl.SDL_Rect{ .x = @divTrunc(width, 2), .y = @divTrunc(height, 2), .w = 1, .h = 1 };
+        const sample = sdl.SDL_RenderReadPixels(renderer, &center) orelse return error.ReadbackFailed;
+        defer sdl.SDL_DestroySurface(sample);
+        var pixel: [4]u8 = undefined;
+        if (!sdl.SDL_ReadSurfacePixel(sample, 0, 0, &pixel[0], &pixel[1], &pixel[2], &pixel[3])) return error.ReadbackFailed;
+        if (!std.mem.eql(u8, pixel[0..3], &.{ 246, 201, 114 })) return error.PlayerPixelMismatch;
     }
     if (!sdl.SDL_RenderPresent(renderer)) return error.PresentFailed;
 }
@@ -109,7 +120,7 @@ pub fn main(init: std.process.Init) !void {
                 inventory.session = restored;
             } else |err| std.log.warn("Could not load garden: {s}", .{@errorName(err)});
         }
-        try draw(renderer, app.world.getConst(entity, Player).?.*, inventory.*, &hotbar);
+        try draw(renderer, app.world.getConst(entity, Player).?.*, inventory.*, &hotbar, smoke);
         if (smoke) break;
         const spent = sdl.SDL_GetTicks() - now;
         if (spent < 16) sdl.SDL_Delay(@intCast(16 - spent));
