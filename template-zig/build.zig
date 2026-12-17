@@ -8,7 +8,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .@"sdk-only" = true,
-        .@"zengy-profile" = "headless",
+        .@"zengy-profile" = "desktop",
     });
 
     const game = b.createModule(.{
@@ -16,11 +16,22 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    game.addImport("zengy", sdk.module("zengy"));
+    const window = sdk.module("zengy").import_table.get("window_sdl3").?;
+    game.addImport("engine", sdk.module("engine"));
+    game.addImport("window_sdl3", window);
+    game.addImport("sdl3_c", window.import_table.get("sdl3_c").?);
 
     const exe = b.addExecutable(.{ .name = "my-game", .root_module = game });
     b.installArtifact(exe);
-    b.step("run", "Run the headless game").dependOn(&b.addRunArtifact(exe).step);
+    if (target.result.os.tag == .windows) {
+        if (sdk.builder.lazyDependency("sdl3_win64", .{})) |sdl| {
+            b.getInstallStep().dependOn(&b.addInstallBinFile(sdl.path("SDL3.dll"), "SDL3.dll").step);
+        }
+    }
+    const run = b.addSystemCommand(&.{b.getInstallPath(.bin, if (target.result.os.tag == .windows) "my-game.exe" else "my-game")});
+    run.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run.addArgs(args);
+    b.step("run", "Play the desktop starter").dependOn(&run.step);
 
     distribution.add(b, &.{
         .{ .source = b.path("LICENSE"), .destination = "LICENSE" },
@@ -35,7 +46,7 @@ pub fn build(b: *std.Build) void {
     });
     b.step("dist", "Stage the project-owned game distribution in zig-out").dependOn(b.getInstallStep());
 
-    const tests = b.addTest(.{ .root_module = game });
+    const tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/game.zig"), .target = target, .optimize = optimize }) });
     const helper_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("build/distribution.zig"),
         .target = target,
