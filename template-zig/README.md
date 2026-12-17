@@ -24,7 +24,7 @@ SDK checkout, set the `zengy` dependency to a relative path to that checkout.
 
 Run `zig build dist` to stage the game under `zig-out/`. The Windows build
 includes SDL3.dll. Linux and macOS builds use the system SDL3 runtime.
-Use `zig build run -- --smoke` to present one frame and exit.
+Use `zig build run -Dsmoke=true` to present one frame and exit.
 
 ## Project structure
 

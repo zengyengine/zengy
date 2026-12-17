@@ -42,7 +42,7 @@ pub fn build(b: *std.Build) void {
         installed.step.dependOn(b.getInstallStep());
         break :blk installed;
     } else b.addRunArtifact(exe);
-    if (b.args) |args| run.addArgs(args);
+    if (b.option(bool, "smoke", "Verify a rendered frame and exit") orelse false) run.addArg("--smoke");
     b.step("run", "Play the desktop starter").dependOn(&run.step);
 
     distribution.add(b, &.{
