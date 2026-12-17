@@ -443,9 +443,70 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             b.getInstallStep().dependOn(&install_sdl3_dll.step);
         }
     }
-    const run_visual_hello = addVisualRun(b, target, visual_hello_exe, wgpu_missing);
+        const run_visual_hello = addVisualRun(b, target, visual_hello_exe, wgpu_missing);
     const run_visual_hello_step = b.step("run-visual-hello", "Open the native SDL3 hello window (D1)");
     run_visual_hello_step.dependOn(&run_visual_hello.step);
+
+    // 2D platformer game example (`examples/platformer-2d`).
+    const platformer_mod = b.createModule(.{
+        .root_source_file = b.path("examples/platformer-2d/src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    platformer_mod.addImport("engine", engine_mod);
+    platformer_mod.addImport("window_sdl3", window_sdl3_mod);
+    platformer_mod.addImport("sdl3_c", window_sdl3_mod.import_table.get("sdl3_c").?);
+    platformer_mod.addImport("toml_format", mods.toml_format_mod);
+    platformer_mod.addImport("scripting_host", scripting_host_mod);
+    const platformer_exe = b.addExecutable(.{
+        .name = "platformer-2d",
+        .root_module = platformer_mod,
+    });
+    const run_platformer = b.addRunArtifact(platformer_exe);
+    run_platformer.setCwd(b.path("examples/platformer-2d"));
+    run_platformer.addPassthruArgs();
+    b.step("run-platformer-2d", "Play the 2D platformer game example").dependOn(&run_platformer.step);
+
+    // 3D top-down survival game example (`examples/topdown-3d`).
+    if (mods.desktop_profile) {
+        const topdown_3d_mod = b.createModule(.{
+            .root_source_file = b.path("examples/topdown-3d/src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        topdown_3d_mod.addImport("zengy", mods.zengy_mod);
+        topdown_3d_mod.addImport("engine", engine_mod);
+        topdown_3d_mod.addImport("window", window_mod);
+        topdown_3d_mod.addImport("window_sdl3", window_sdl3_mod);
+        topdown_3d_mod.addImport("graphics", graphics_mod);
+        topdown_3d_mod.addImport("draw_2d", draw_2d_mod);
+        topdown_3d_mod.addImport("ui_core", mods.ui_core_mod);
+        topdown_3d_mod.addImport("ui_widgets", ui_widgets_mod);
+        topdown_3d_mod.addImport("ui_plume", ui_plume_mod);
+        topdown_3d_mod.addImport("gpu_3d", gpu_3d_mod);
+        topdown_3d_mod.addImport("camera", camera_mod);
+        topdown_3d_mod.addImport("render_3d", render_3d_mod);
+        topdown_3d_mod.addImport("toml_format", mods.toml_format_mod);
+        topdown_3d_mod.addImport("scripting_host", scripting_host_mod);
+        if (wgpu_present) {
+            topdown_3d_mod.addRPathSpecial("../../.deps/wgpu-native/lib");
+            if (target.result.os.tag == .macos) topdown_3d_mod.addRPathSpecial("@executable_path/../../../.deps/wgpu-native/lib");
+            if (target.result.os.tag == .linux) topdown_3d_mod.addRPathSpecial("$ORIGIN/../../../.deps/wgpu-native/lib");
+        }
+        const topdown_3d_exe = b.addExecutable(.{
+            .name = "topdown-3d",
+            .root_module = topdown_3d_mod,
+        });
+        const run_topdown_3d = addVisualRun(b, target, topdown_3d_exe, wgpu_missing);
+        run_topdown_3d.setCwd(b.path("examples/topdown-3d"));
+        run_topdown_3d.addPassthruArgs();
+        b.step("run-topdown-3d", "Play the 3D top-down survival game example").dependOn(&run_topdown_3d.step);
+    } else {
+        const need_desktop = b.addFail("run-topdown-3d requires -Dzengy-profile=desktop from the repo root (or run `zig build run` inside examples/topdown-3d).");
+        b.step("run-topdown-3d", "Play the 3D top-down survival game example (requires -Dzengy-profile=desktop)").dependOn(&need_desktop.step);
+    }
 
     // Real-GPU conformance tests. Kept out of the default `test` step, which must run without a GPU.
     const gpu_test_mod = b.createModule(.{

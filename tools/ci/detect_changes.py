@@ -29,7 +29,7 @@ def classify(paths, event, ref, force_full=False):
             path.startswith((".agents/skills/", "architecture/")) and path.endswith(".md")
         ):
             kinds.add("docs")
-        elif path.startswith(("src/", "apps/runtime/", "sdk/", "include/")):
+        elif path.startswith(("src/", "examples/runtimes/zengy-runtime/", "sdk/", "include/")):
             kinds.add("engine")
         else:
             return "full"

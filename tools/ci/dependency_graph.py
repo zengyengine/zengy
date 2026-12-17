@@ -28,7 +28,7 @@ def affected_domains(paths):
             if domain is None:
                 return None
             domains.add(domain)
-        elif path.startswith("apps/runtime/"):
+        elif path.startswith("examples/runtimes/"):
             domains.add("runtime")
         elif parts[0] in {"tools", "apps"}:
             return None

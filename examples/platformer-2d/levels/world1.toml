@@ -1,0 +1,83 @@
+[runtime]
+title = "Emerald Steps — World 1"
+gravity = 920.0
+move_speed = 190.0
+jump_velocity = -360.0
+world_width = 1120.0
+world_height = 420.0
+entry_script = "scripts/rules.rules"
+
+[spawn]
+x = 48.0
+y = 260.0
+
+[goal]
+x = 1030.0
+y = 188.0
+w = 28.0
+h = 44.0
+
+[[platforms]]
+x = 0.0
+y = 320.0
+w = 340.0
+h = 48.0
+kind = "solid"
+
+[[platforms]]
+x = 220.0
+y = 252.0
+w = 110.0
+h = 14.0
+kind = "oneway"
+
+[[platforms]]
+x = 340.0
+y = 344.0
+w = 120.0
+h = 24.0
+kind = "hazard"
+
+[[platforms]]
+x = 460.0
+y = 300.0
+w = 210.0
+h = 68.0
+kind = "solid"
+
+[[platforms]]
+x = 540.0
+y = 224.0
+w = 120.0
+h = 14.0
+kind = "oneway"
+
+[[platforms]]
+x = 730.0
+y = 272.0
+w = 130.0
+h = 96.0
+kind = "solid"
+
+[[platforms]]
+x = 920.0
+y = 232.0
+w = 180.0
+h = 136.0
+kind = "solid"
+
+[[coins]]
+x = 268.0
+y = 220.0
+
+[[coins]]
+x = 505.0
+y = 268.0
+
+[[coins]]
+x = 592.0
+y = 192.0
+
+[[coins]]
+x = 788.0
+y = 240.0

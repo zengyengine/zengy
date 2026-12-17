@@ -34,7 +34,6 @@
         "include",
         "src",
         "third_party",
-        "apps",
         "tools",
         "examples",
         "tests",

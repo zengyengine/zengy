@@ -116,12 +116,51 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     const plugin_path_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("apps/runtime/src/plugin_paths.zig"),
+            .root_source_file = b.path("examples/runtimes/zengy-runtime/src/plugin_paths.zig"),
             .target = target,
             .optimize = optimize,
         }),
     });
     runtime_tests_step.dependOn(&b.addRunArtifact(plugin_path_tests).step);
+
+    const platformer_tests_step = b.step("test-platformer-2d", "Run headless tests for the 2D platformer game example");
+    addModuleTest(b, platformer_tests_step, "examples/platformer-2d/src/level_loader.zig", target, optimize, false, &.{
+        .{ .name = "toml_format", .mod = mods.toml_format_mod },
+    }, null);
+    addModuleTest(b, platformer_tests_step, "examples/platformer-2d/src/platformer.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scripting_host", .mod = scripting_host_mod },
+        .{ .name = "toml_format", .mod = mods.toml_format_mod },
+    }, null);
+    core_tests_step.dependOn(platformer_tests_step);
+
+    const topdown_tests_step = b.step("test-topdown-3d", "Run headless tests for the 3D top-down survival game example");
+    addModuleTest(b, topdown_tests_step, "examples/topdown-3d/src/sim/data_loader.zig", target, optimize, false, &.{
+        .{ .name = "toml_format", .mod = mods.toml_format_mod },
+    }, null);
+    addModuleTest(b, topdown_tests_step, "examples/topdown-3d/src/sim/survival.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
+    addModuleTest(b, topdown_tests_step, "examples/topdown-3d/src/sim/inventory.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "toml_format", .mod = mods.toml_format_mod },
+    }, null);
+    addModuleTest(b, topdown_tests_step, "examples/topdown-3d/src/sim/world.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scripting_host", .mod = scripting_host_mod },
+        .{ .name = "toml_format", .mod = mods.toml_format_mod },
+    }, null);
+    addModuleTest(b, topdown_tests_step, "examples/topdown-3d/src/tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "window", .mod = window_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
+        .{ .name = "draw_2d", .mod = mods.draw_2d_mod },
+        .{ .name = "ui_core", .mod = ui_core_mod },
+        .{ .name = "ui_widgets", .mod = ui_widgets_mod },
+        .{ .name = "ui_plume", .mod = ui_plume_mod },
+        .{ .name = "toml_format", .mod = mods.toml_format_mod },
+    }, null);
+    core_tests_step.dependOn(topdown_tests_step);
 
     addModuleTest(b, test_step, "tools/docgen/main.zig", target, optimize, false, &.{}, null);
 
@@ -131,7 +170,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     const hook_tracker_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("apps/runtime/src/hook_tracker.zig"),
+            .root_source_file = b.path("examples/runtimes/zengy-runtime/src/hook_tracker.zig"),
             .target = target,
             .optimize = optimize,
         }),

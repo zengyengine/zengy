@@ -1,0 +1,13 @@
+// Package manifest for the standalone 2D platformer game example.
+// Games in Zengy are standard Zig packages: dependencies live here and are wired in `build.zig`.
+.{
+    .name = .platformer_2d,
+    .version = "0.1.0",
+    .fingerprint = 0x4fa4e8bde0e9b3c4,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // Points to the local Zengy checkout; release projects can use a URL + hash via `zig fetch --save=zengy`.
+        .zengy = .{ .path = "../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "levels", "data", "scripts" },
+}

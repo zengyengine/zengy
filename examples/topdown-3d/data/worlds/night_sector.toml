@@ -1,0 +1,87 @@
+[world]
+title = "Night Relay — Sector 02"
+half_extent = 12.0
+player_speed = 5.8
+dash_speed = 12.5
+max_hp = 100
+start_hour = 21.0
+hours_per_minute = 4.0
+entry_script = "scripts/rules.rules"
+
+[spawn]
+x = 0.0
+z = 9.0
+
+[extract]
+x = 0.0
+z = -9.2
+radius = 1.7
+
+[[structures]]
+x = -3.2
+z = 2.5
+w = 3.0
+h = 2.6
+d = 0.8
+
+[[structures]]
+x = 3.2
+z = 2.5
+w = 3.0
+h = 2.6
+d = 0.8
+
+[[structures]]
+x = 0.0
+z = -3.2
+w = 5.2
+h = 2.6
+d = 0.8
+
+[[loot]]
+x = -6.5
+z = 4.5
+item_id = "supply_crate"
+
+[[loot]]
+x = 6.5
+z = 4.5
+item_id = "bandage"
+
+[[loot]]
+x = -2.8
+z = 6.2
+item_id = "water_bottle"
+
+[[loot]]
+x = 2.8
+z = 6.2
+item_id = "canned_food"
+
+[[loot]]
+x = -6.5
+z = -4.5
+item_id = "supply_crate"
+
+[[loot]]
+x = 6.5
+z = -4.5
+item_id = "supply_crate"
+
+[[hostiles]]
+x = -5.0
+z = 0.0
+patrol_x = 5.0
+patrol_z = 0.0
+speed = 3.2
+sight_radius = 5.5
+noise_radius = 8.5
+
+[[hostiles]]
+x = 4.5
+z = -6.5
+patrol_x = -4.5
+patrol_z = -6.5
+speed = 3.4
+sight_radius = 5.5
+noise_radius = 8.5
