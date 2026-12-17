@@ -443,6 +443,28 @@ pub const AnimationService = struct {
         return null;
     }
 
+    /// Borrowed metadata for a clip supplied by the model importer. The name lives as long as the clip.
+    pub const ClipInfo = struct { id: u64, name: ?[]const u8, duration_s: f32 };
+
+    /// Inspect one entry of the imported model's clip ID slice.
+    pub fn clipInfo(self: *const AnimationService, id: u64) ?ClipInfo {
+        const clip = self.getClip(id) orelse return null;
+        return .{ .id = id, .name = clip.name, .duration_s = clip.duration_s };
+    }
+
+    /// Resolve a game-defined role within one model. Earlier aliases take precedence.
+    pub fn resolveModelClip(self: *const AnimationService, ids: []const u64, aliases: []const []const u8) ?u64 {
+        for (aliases) |alias| {
+            for (ids) |id| {
+                const clip = self.clipInfo(id) orelse continue;
+                if (clip.name) |name| {
+                    if (std.ascii.eqlIgnoreCase(alias, name)) return id;
+                }
+            }
+        }
+        return null;
+    }
+
     /// Finds a registered clip ID by its `AnimationClip.name` (or URI).
     /// Returns `null` if no registered clip matches `name`.
     pub fn findClipByName(self: *const AnimationService, name: []const u8) ?u64 {
@@ -2507,4 +2529,14 @@ test "parseAnimCtrlJson resolves clip_uri and string clip_id via AnimationServic
     try std.testing.expectEqual(run_id, asset.blend_spaces_1d[0].samples[1].clip_id);
     try std.testing.expectEqual(walk_id, asset.state_machines[0].states[0].kind.clip);
     try std.testing.expectEqual(run_id, asset.state_machines[0].states[1].kind.clip);
+}
+
+test "model clip roles honor model scope and preferred aliases" {
+    var service = AnimationService.init(std.testing.allocator);
+    defer service.deinit();
+    const walk = try service.registerClip(try clip_mod.AnimationClip.init(std.testing.allocator, 2, "Walk"));
+    const jog = try service.registerClip(try clip_mod.AnimationClip.init(std.testing.allocator, 1, "Jog"));
+    try std.testing.expectEqual(jog, service.resolveModelClip(&.{ walk, jog }, &.{ "jog", "walk" }).?);
+    try std.testing.expect(service.resolveModelClip(&.{walk}, &.{"Jog"}) == null);
+    try std.testing.expectEqual(@as(f32, 2), service.clipInfo(walk).?.duration_s);
 }

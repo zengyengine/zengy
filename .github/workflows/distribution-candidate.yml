@@ -30,6 +30,8 @@ jobs:
       - name: Install SDL3 on Linux
         if: runner.os == 'Linux'
         run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxrender-dev libxinerama-dev libxkbcommon-dev
           git clone --depth 1 --branch release-3.4.20 https://github.com/libsdl-org/SDL "$RUNNER_TEMP/SDL"
           cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/sdl-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF
           cmake --build "$RUNNER_TEMP/sdl-build" --parallel 4
@@ -60,7 +62,7 @@ jobs:
               extracted = Path(directory) / "dist"
               shutil.copytree(root, extracted)
               subprocess.run([extracted / executable.relative_to(root), "--smoke"], cwd=extracted,
-                             env={**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_RENDER_DRIVER": "software"},
+                             env={**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_RENDER_DRIVER": "software", "SDL_AUDIODRIVER": "dummy"},
                              check=True, timeout=30)
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
