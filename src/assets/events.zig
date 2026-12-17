@@ -41,6 +41,8 @@ pub const EventQueue = struct {
 
     allocator: std.mem.Allocator,
     items: std.ArrayList(OwnedEvent) = .empty,
+    head: usize = 0,
+    publication_failures: u64 = 0,
     max_queued_events: usize = 4096,
     dropped_events: u64 = 0,
 
@@ -70,16 +72,27 @@ pub const EventQueue = struct {
 
         if (event_bus) |bus| {
             var buf: [512]u8 = undefined;
-            const payload = if (error_name) |err_str|
-                std.fmt.bufPrint(&buf, "{s}|{d}|{s}|{s}", .{ @tagName(kind), version, uri, err_str }) catch buf[0..0]
-            else
-                std.fmt.bufPrint(&buf, "{s}|{d}|{s}", .{ @tagName(kind), version, uri }) catch buf[0..0];
+            var allocated: ?[]u8 = null;
+            defer if (allocated) |bytes| self.allocator.free(bytes);
+            const suffix = error_name orelse "";
+            const separator = if (error_name != null) "|" else "";
+            const format = "{s}|{d}|{s}{s}{s}";
+            const args = .{ @tagName(kind), version, uri, separator, suffix };
+            const payload = std.fmt.bufPrint(&buf, format, args) catch blk: {
+                allocated = std.fmt.allocPrint(self.allocator, format, args) catch {
+                    self.publication_failures += 1;
+                    return;
+                };
+                break :blk allocated.?;
+            };
 
             bus.post(.{
                 .name = "assets.event",
                 .payload = payload,
                 .entity_handle = @bitCast(handle),
-            }) catch {};
+            }) catch {
+                self.publication_failures += 1;
+            };
         }
     }
 
@@ -95,26 +108,39 @@ pub const EventQueue = struct {
             self.dropped_events += 1;
             return;
         }
-        while (self.items.items.len >= self.max_queued_events) {
-            const oldest = self.items.orderedRemove(0);
-            self.allocator.free(oldest.uri);
-            if (oldest.error_name) |e| self.allocator.free(e);
-            self.dropped_events += 1;
-        }
-
         const uri_copy = try self.allocator.dupe(u8, uri);
         errdefer self.allocator.free(uri_copy);
 
         const err_copy: ?[]u8 = if (error_name) |e| try self.allocator.dupe(u8, e) else null;
         errdefer if (err_copy) |e| self.allocator.free(e);
 
-        try self.items.append(self.allocator, .{
+        const event: OwnedEvent = .{
             .kind = kind,
             .handle = handle,
             .uri = uri_copy,
             .version = version,
             .error_name = err_copy,
-        });
+        };
+        if (self.items.items.len == self.max_queued_events) {
+            const oldest = self.items.items[self.head];
+            self.allocator.free(oldest.uri);
+            if (oldest.error_name) |name| self.allocator.free(name);
+            self.items.items[self.head] = event;
+            self.head = (self.head + 1) % self.items.items.len;
+            self.dropped_events += 1;
+        } else {
+            if (self.head != 0) {
+                std.mem.rotate(OwnedEvent, self.items.items, self.head);
+                self.head = 0;
+            }
+            while (self.items.items.len > self.max_queued_events - 1) {
+                const oldest = self.items.orderedRemove(0);
+                self.allocator.free(oldest.uri);
+                if (oldest.error_name) |name| self.allocator.free(name);
+                self.dropped_events += 1;
+            }
+            try self.items.append(self.allocator, event);
+        }
     }
 
     /// Moves all queued events into `out`, transferring string ownership to `retired_allocs`
@@ -134,7 +160,8 @@ pub const EventQueue = struct {
         try retired_allocs.ensureUnusedCapacity(self.allocator, alloc_count);
         try out.ensureUnusedCapacity(self.allocator, self.items.items.len);
 
-        for (self.items.items) |ev| {
+        for (0..self.items.items.len) |index| {
+            const ev = self.items.items[(self.head + index) % self.items.items.len];
             retired_allocs.appendAssumeCapacity(ev.uri);
             if (ev.error_name) |e| retired_allocs.appendAssumeCapacity(e);
             out.appendAssumeCapacity(.{
@@ -146,6 +173,7 @@ pub const EventQueue = struct {
             });
         }
         self.items.clearRetainingCapacity();
+        self.head = 0;
     }
 
     /// Discards all queued events and frees their owned strings immediately.
@@ -155,5 +183,6 @@ pub const EventQueue = struct {
             if (ev.error_name) |e| self.allocator.free(e);
         }
         self.items.clearRetainingCapacity();
+        self.head = 0;
     }
 };

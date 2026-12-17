@@ -510,6 +510,7 @@ pub const GltfRuntimeBridge = struct {
     uploaded_scenes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     next_mesh_id: u64 = 1,
     next_texture_id: u64 = 1,
+    reload_failure_count: usize = 0,
     reloaded_count: usize = 0,
     removed_count: usize = 0,
 
@@ -1256,7 +1257,11 @@ pub const GltfRuntimeBridge = struct {
                         } else {
                             _ = asset_svc.setGpuState(ev.handle, .cpu_only);
                         }
-                        self.reloaded_count += 1;
+                        if (asset_svc.getGpuState(ev.handle) == .gpu_failed) {
+                            self.reload_failure_count += 1;
+                        } else {
+                            self.reloaded_count += 1;
+                        }
                     } else if (self.mesh_by_asset.get(key)) |logical_mesh_id| {
                         if (self.gpu_hooks) |hooks| {
                             const cur_ver = asset_svc.getVersion(ev.handle) orelse 0;
@@ -1311,7 +1316,11 @@ pub const GltfRuntimeBridge = struct {
                                 self.asset_versions.put(self.allocator, key, ver) catch {};
                             }
                         }
-                        self.reloaded_count += 1;
+                        if (asset_svc.getGpuState(ev.handle) == .gpu_failed) {
+                            self.reload_failure_count += 1;
+                        } else {
+                            self.reloaded_count += 1;
+                        }
                     } else if (self.texture_by_asset.contains(.{ .asset = ev.handle, .color_space = .srgb }) or
                         self.texture_by_asset.contains(.{ .asset = ev.handle, .color_space = .linear }))
                     {
@@ -1375,10 +1384,21 @@ pub const GltfRuntimeBridge = struct {
                                 }
                             }
                         }
-                        self.reloaded_count += 1;
+                        if (asset_svc.getGpuState(ev.handle) == .gpu_failed) {
+                            self.reload_failure_count += 1;
+                        } else {
+                            self.reloaded_count += 1;
+                        }
                     } else if (self.uploaded_scenes.contains(key)) {
-                        self.registerSceneResources(asset_svc, mat_reg, ev.handle, self.gpu_hooks != null) catch {};
-                        self.reloaded_count += 1;
+                        self.registerSceneResources(asset_svc, mat_reg, ev.handle, self.gpu_hooks != null) catch {
+                            self.reload_failure_count += 1;
+                            continue;
+                        };
+                        if (asset_svc.getGpuState(ev.handle) == .gpu_failed) {
+                            self.reload_failure_count += 1;
+                        } else {
+                            self.reloaded_count += 1;
+                        }
                     }
                 },
                 .removed => {

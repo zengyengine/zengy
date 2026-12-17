@@ -58,6 +58,8 @@ pub const AudioPlayer = struct {
     position: [3]f32 = .{ 0, 0, 0 },
     auto_play: bool = true,
     /// Consecutive failed start attempts; `auto_play` is cleared once retries are exhausted.
+    attempted_source: AudioSourceHandle = .invalid,
+    applied_loop: bool = false,
     failed_starts: u8 = 0,
     active_playback: ?AudioPlaybackHandle = null,
     applied_source: AudioSourceHandle = .invalid,
@@ -391,6 +393,23 @@ fn computeSpatialParams(listener_pos: [3]f32, listener_right: [3]f32, source_pos
     return .{ .gain = gain, .pan = pan };
 }
 
+fn queueAudioDespawn(ctx: *engine.SystemContext, entity: engine.EntityHandle, p: *AudioPlayer) !void {
+    var plan: std.ArrayList(engine.EntityHandle) = .empty;
+    defer plan.deinit(ctx.world.allocator);
+    if (ctx.world.relations.planTargetDespawn(ctx.world.allocator, entity, &plan)) |_| {
+        p.cleanup_blocked = false;
+        try ctx.commands.despawn(entity);
+    } else |err| switch (err) {
+        error.RelationshipTargetInUse => {
+            if (!p.cleanup_blocked) {
+                ctx.diagnostics.log(.warn, "audio", "finished AudioPlayer despawn is blocked by a relationship") catch {};
+            }
+            p.cleanup_blocked = true;
+        },
+        else => return err,
+    }
+}
+
 fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(AudioService) orelse return;
     if (svc.backend == null) return;
@@ -439,21 +458,7 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
             } else {
                 switch (p.cleanup_mode) {
                     .despawn => {
-                        var plan: std.ArrayList(engine.EntityHandle) = .empty;
-                        defer plan.deinit(ctx.world.allocator);
-                        if (ctx.world.relations.planTargetDespawn(ctx.world.allocator, row.entity, &plan)) |_| {
-                            p.cleanup_blocked = false;
-                            try ctx.commands.despawn(row.entity);
-                        } else |err| switch (err) {
-                            error.RelationshipTargetInUse => {
-                                if (!p.cleanup_blocked) {
-                                    ctx.diagnostics.log(.warn, "audio", "finished AudioPlayer despawn is blocked by a relationship") catch {};
-                                }
-                                p.cleanup_blocked = true;
-                                continue;
-                            },
-                            else => return err,
-                        }
+                        try queueAudioDespawn(ctx, row.entity, p);
                     },
                     .remove_component => try ctx.commands.remove(row.entity, AudioPlayer),
                     else => {
@@ -473,7 +478,7 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
         const target_pan: f32 = if (p.settings.spatial) spatial.pan else 0.0;
 
         if (p.active_playback) |pb| {
-            if (p.source != p.applied_source) {
+            if (p.source != p.applied_source or p.applied_loop != (p.settings.mode == .loop)) {
                 svc.stop(pb);
                 p.active_playback = null;
             }
@@ -481,6 +486,10 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
 
         const eff_vol = p.settings.volume * spatial_scale;
         if (p.active_playback == null and p.auto_play) {
+            if (p.attempted_source != p.source) {
+                p.failed_starts = 0;
+                p.attempted_source = p.source;
+            }
             var eff = p.settings;
             eff.volume = eff_vol;
             if (svc.playInternal(p.source, eff, true)) |pb| {
@@ -490,6 +499,7 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
                     return err;
                 };
                 p.active_playback = pb;
+                p.applied_loop = p.settings.mode == .loop;
                 p.applied_source = p.source;
                 p.applied_volume = eff_vol;
                 p.applied_paused = p.settings.paused;
@@ -525,19 +535,7 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
                         p.cleanup_pending = true;
                         p.cleanup_source = p.source;
                         p.cleanup_mode = .despawn;
-                        var plan: std.ArrayList(engine.EntityHandle) = .empty;
-                        defer plan.deinit(ctx.world.allocator);
-                        if (ctx.world.relations.planTargetDespawn(ctx.world.allocator, row.entity, &plan)) |_| {
-                            p.cleanup_blocked = false;
-                            try ctx.commands.despawn(row.entity);
-                        } else |err| switch (err) {
-                            error.RelationshipTargetInUse => {
-                                p.cleanup_blocked = true;
-                                ctx.diagnostics.log(.warn, "audio", "finished AudioPlayer despawn is blocked by a relationship") catch {};
-                                continue;
-                            },
-                            else => return err,
-                        }
+                        try queueAudioDespawn(ctx, row.entity, p);
                     },
                     .remove_component => {
                         p.auto_play = false;

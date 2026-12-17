@@ -916,7 +916,11 @@ pub const PhysicsService = struct {
         var jbit = self.joint_bodies.iterator();
         while (jbit.next()) |entry| {
             if (entry.value_ptr.body_a == body_id or entry.value_ptr.body_b == body_id) {
-                self.scratch_joint_ids.append(self.allocator, entry.key_ptr.*) catch {};
+                self.scratch_joint_ids.append(self.allocator, entry.key_ptr.*) catch {
+                    if (self.live_joints.get(entry.key_ptr.*)) |entity| self.destroyJointForEntity(entity);
+                    jbit = self.joint_bodies.iterator();
+                    self.scratch_joint_ids.clearRetainingCapacity();
+                };
             }
         }
         for (self.scratch_joint_ids.items) |jid| {

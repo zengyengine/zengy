@@ -1981,6 +1981,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
 
     while (q.next()) |row| {
         const anim = row.write(assets_mod.Animator);
+        anim.root_motion = root_motion_mod.RootMotionDelta.zero;
         if (!anim.enabled) continue;
         const controller = svc.getController(anim.controller_id) orelse continue;
         const rt = try svc.getOrCreateAnimatorRuntime(row.entity);
@@ -1998,6 +1999,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                 anim.layer_count = 0;
                 anim.params = .{};
                 rt.has_interrupted_pose = @splat(false);
+                rt.graph_root_extractor.reset();
                 rt.root_extractors = @splat(.{});
             }
             _ = svc.retainController(anim.controller_id);
@@ -2017,7 +2019,6 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
 
         const eff_dt = if (anim.paused) 0.0 else dt;
         rt.pose_buffer.resetToRest();
-        anim.root_motion = root_motion_mod.RootMotionDelta.zero;
 
         const layer_count = @min(anim.layer_count, controller.state_machines.len);
         var graph_transition_contexts: [assets_mod.Animator.MAX_LAYERS]?graph_instance_mod.GraphInstance.TransitionContext = @splat(null);
@@ -2105,7 +2106,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
 
             // Root motion extraction on layer 0.
             if (li == 0 and anim.root_bone_target != 0) {
-                if (rt.layer_pose.findBoneByTargetId(anim.root_bone_target)) |root_idx| {
+                if (rt.binding.target_map.get(anim.root_bone_target)) |root_idx| {
                     const curr_root = rt.layer_pose.getPose(root_idx);
                     var clip_start = rt.layer_pose.rest_poses[root_idx];
                     var clip_end = rt.layer_pose.rest_poses[root_idx];
@@ -2197,7 +2198,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
             try evaluateRegisteredGraph(graph_instance, &rt.pose_buffer, &rt.blend_pose_a, eff_dt);
             try drainGraphEvents(ctx, graph_instance, row.entity);
             if (anim.root_bone_target != 0) {
-                if (rt.pose_buffer.findBoneByTargetId(anim.root_bone_target)) |root_index| {
+                if (rt.binding.target_map.get(anim.root_bone_target)) |root_index| {
                     rt.graph_root_extractor.notifyState(anim.layers[0].state_machine.current_state);
                     const rest = rt.pose_buffer.rest_poses[root_index];
                     const graph_delta = rt.graph_root_extractor.extract(
