@@ -119,6 +119,8 @@ test "ZE-004: PluginHost unloads plugin state on OOM during registration and map
     defer app.deinit();
     const host = try app.ensurePluginHost();
     const h = try host.loadFromApi(&api, null);
+    try testing.expectError(error.DuplicatePluginId, host.loadFromApi(&api, null));
+    try testing.expect(!DummyPlugin.unloaded);
     try testing.expectEqual(engine.abi.AEStatus.err, host.startPlugin(h));
     try testing.expectEqual(engine.abi.AEStatus.ok, host.unloadPlugin(h));
     try testing.expect(DummyPlugin.unloaded);
@@ -659,4 +661,73 @@ test "A10.2 unload order: registrations are revoked before stop, late registrati
     }
     // Teardown has run: neither stop nor unload may run again.
     try testing.expectEqualSlices(u8, "stu", Tracer.trace[0..Tracer.trace_len]);
+}
+
+test "native service consumers prevent provider unload and slots retain generations" {
+    const Provider = struct {
+        var host: ?*const engine.abi.AEHostApi = null;
+        var value: u32 = 42;
+        fn load(h: *const engine.abi.AEHostApi, state: *?*anyopaque) callconv(.c) i32 {
+            host = h;
+            state.* = null;
+            return @backingInt(engine.abi.AEStatus.ok);
+        }
+        fn start(_: ?*anyopaque) callconv(.c) i32 {
+            const h = host.?;
+            return h.register_service.?(h.host_context, engine.abi.AEStringView.fromSlice("tests.dependency"), 1, 0, &value, @sizeOf(u32), 1);
+        }
+        fn stop(_: ?*anyopaque) callconv(.c) void {}
+        fn unload(_: ?*anyopaque) callconv(.c) void {}
+    };
+    const Consumer = struct {
+        var host: ?*const engine.abi.AEHostApi = null;
+        fn load(h: *const engine.abi.AEHostApi, state: *?*anyopaque) callconv(.c) i32 {
+            host = h;
+            state.* = null;
+            return @backingInt(engine.abi.AEStatus.ok);
+        }
+        fn start(_: ?*anyopaque) callconv(.c) i32 {
+            const h = host.?;
+            var api: ?*const anyopaque = null;
+            var size: u32 = 0;
+            return h.get_service.?(h.host_context, engine.abi.AEStringView.fromSlice("tests.dependency"), 1, &api, &size);
+        }
+        fn stop(_: ?*anyopaque) callconv(.c) void {}
+        fn unload(_: ?*anyopaque) callconv(.c) void {}
+    };
+    const provider = engine.abi.AEPluginApi{
+        .struct_size = @sizeOf(engine.abi.AEPluginApi),
+        .abi_major = engine.abi.ABI_MAJOR,
+        .abi_minor = engine.abi.ABI_MINOR,
+        .plugin_id = engine.abi.AEStringView.fromSlice("tests.provider"),
+        .load = Provider.load,
+        .start = Provider.start,
+        .stop = Provider.stop,
+        .unload = Provider.unload,
+    };
+    const consumer = engine.abi.AEPluginApi{
+        .struct_size = @sizeOf(engine.abi.AEPluginApi),
+        .abi_major = engine.abi.ABI_MAJOR,
+        .abi_minor = engine.abi.ABI_MINOR,
+        .plugin_id = engine.abi.AEStringView.fromSlice("tests.consumer"),
+        .load = Consumer.load,
+        .start = Consumer.start,
+        .stop = Consumer.stop,
+        .unload = Consumer.unload,
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const host = try app.ensurePluginHost();
+    const p = try host.loadFromApi(&provider, null);
+    try testing.expectEqual(engine.abi.AEStatus.ok, host.startPlugin(p));
+    const c = try host.loadFromApi(&consumer, null);
+    try testing.expectEqual(engine.abi.AEStatus.ok, host.startPlugin(c));
+    try testing.expectEqual(engine.abi.AEStatus.permission_denied, host.unloadPlugin(p));
+    try testing.expectEqual(engine.abi.AEStatus.ok, host.unloadPlugin(c));
+    const replacement = try host.loadFromApi(&consumer, null);
+    try testing.expectEqual(c.index, replacement.index);
+    try testing.expect(c.generation != replacement.generation);
+    try testing.expectEqual(engine.abi.AEStatus.invalid_handle, host.unloadPlugin(c));
+    try testing.expectEqual(engine.abi.AEStatus.ok, host.unloadPlugin(replacement));
+    try testing.expectEqual(engine.abi.AEStatus.ok, host.unloadPlugin(p));
 }

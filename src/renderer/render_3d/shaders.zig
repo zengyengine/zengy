@@ -130,7 +130,7 @@ pub const ShaderLibrary = struct {
     }
 
     pub fn asResolver(self: *const ShaderLibrary) SourceResolver {
-        return .{ .ctx = @constCast(@ptrCast(self)), .resolve_fn = resolveCallback };
+        return .{ .ctx = @ptrCast(@constCast(self)), .resolve_fn = resolveCallback };
     }
 
     fn resolveCallback(raw: *anyopaque, uri: []const u8) ?[]const u8 {
@@ -446,14 +446,42 @@ pub fn composeWithFeatures(
     };
 }
 
-fn countBraces(s: []const u8) struct { open: i32, close: i32 } {
-    var open: i32 = 0;
-    var close: i32 = 0;
-    for (s) |ch| {
-        if (ch == '{') open += 1 else if (ch == '}') close += 1;
+const Delimiters = struct {
+    open: i32 = 0,
+    close: i32 = 0,
+    semicolon: bool = false,
+    block_depth: usize = 0,
+
+    fn scan(self: *Delimiters, line: []const u8) void {
+        var i: usize = 0;
+        while (i < line.len) {
+            const pair = if (i + 1 < line.len) line[i .. i + 2] else "";
+            if (self.block_depth > 0) {
+                if (std.mem.eql(u8, pair, "/*")) {
+                    self.block_depth += 1;
+                    i += 2;
+                } else if (std.mem.eql(u8, pair, "*/")) {
+                    self.block_depth -= 1;
+                    i += 2;
+                } else i += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, pair, "//")) break;
+            if (std.mem.eql(u8, pair, "/*")) {
+                self.block_depth = 1;
+                i += 2;
+                continue;
+            }
+            switch (line[i]) {
+                '{' => self.open += 1,
+                '}' => self.close += 1,
+                ';' => self.semicolon = true,
+                else => {},
+            }
+            i += 1;
+        }
     }
-    return .{ .open = open, .close = close };
-}
+};
 
 fn composeRecursive(
     allocator: std.mem.Allocator,
@@ -496,19 +524,22 @@ fn composeRecursive(
     var skipping = false;
     var skip_brace_depth: i32 = 0;
     var skip_wait_open = false;
+    var skip_block_depth: usize = 0;
 
     var it = std.mem.splitScalar(u8, src, '\n');
     while (it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
 
         if (skipping) {
-            const b = countBraces(line);
+            var b = Delimiters{ .block_depth = skip_block_depth };
+            b.scan(line);
+            skip_block_depth = b.block_depth;
             if (skip_wait_open) {
                 if (b.open > 0) {
                     skip_wait_open = false;
                     skip_brace_depth += b.open - b.close;
                     if (skip_brace_depth <= 0) skipping = false;
-                } else if (std.mem.indexOfScalar(u8, line, ';') != null) {
+                } else if (b.semicolon) {
                     skipping = false;
                     skip_wait_open = false;
                 }
@@ -541,23 +572,25 @@ fn composeRecursive(
                 if (at_if.rest.len > 0) {
                     try out_src.appendSlice(allocator, at_if.rest);
                     try out_src.append(allocator, '\n');
-                    composed_line.* += 1;
                     chunk_start_composed = composed_line.*;
                     chunk_start_src = src_line;
                     chunk_lines = 1;
+                    composed_line.* += 1;
                 } else {
                     chunk_start_composed = composed_line.*;
                     chunk_start_src = src_line + 1;
                 }
             } else {
-                const b = countBraces(at_if.rest);
+                var b = Delimiters{};
+                b.scan(at_if.rest);
+                skip_block_depth = b.block_depth;
                 if (b.open > 0) {
                     skip_brace_depth = b.open - b.close;
                     if (skip_brace_depth > 0) {
                         skipping = true;
                         skip_wait_open = false;
                     }
-                } else if (std.mem.indexOfScalar(u8, at_if.rest, ';') == null) {
+                } else if (!b.semicolon) {
                     skipping = true;
                     skip_wait_open = true;
                     skip_brace_depth = 0;
@@ -660,6 +693,106 @@ pub const ShaderAssetLoader = struct {
             .format = format,
             .allocator = a,
         });
+    }
+};
+
+/// A validated composed shader kept alive until a replacement succeeds.
+pub const ReloadableShader = struct {
+    root: []const u8,
+    flags: []const []const u8,
+    composed: ComposedShader,
+    revision: u64 = 1,
+    dirty: bool = false,
+};
+
+pub const ShaderReloadReport = struct {
+    updated: usize = 0,
+    failed: usize = 0,
+};
+
+/// Owns shader sources and tracks transitive imports for incremental recomposition.
+/// Route source changes through updateSource. The optional validator can compile a candidate
+/// before publication. Its arguments are borrowed only for the duration of the call.
+pub const ShaderReloadCache = struct {
+    allocator: std.mem.Allocator,
+    library: ShaderLibrary,
+    shaders: std.ArrayList(ReloadableShader) = .empty,
+    pub const Validator = *const fn (?*anyopaque, usize, *const ComposedShader) bool;
+
+    pub fn init(allocator: std.mem.Allocator) ShaderReloadCache {
+        return .{ .allocator = allocator, .library = ShaderLibrary.init(allocator) };
+    }
+
+    pub fn deinit(self: *ShaderReloadCache) void {
+        for (self.shaders.items) |*shader| {
+            shader.composed.deinit();
+            self.allocator.free(shader.root);
+            for (shader.flags) |flag| self.allocator.free(flag);
+            self.allocator.free(shader.flags);
+        }
+        self.shaders.deinit(self.allocator);
+        self.library.deinit();
+    }
+
+    /// Adds a root and copies its feature flags. The returned index remains stable.
+    pub fn add(self: *ShaderReloadCache, root: []const u8, features: ShaderFeatureSet) !usize {
+        const root_copy = try self.allocator.dupe(u8, root);
+        errdefer self.allocator.free(root_copy);
+        const flags = try self.allocator.alloc([]const u8, features.flags.len);
+        var copied: usize = 0;
+        errdefer {
+            for (flags[0..copied]) |flag| self.allocator.free(flag);
+            self.allocator.free(flags);
+        }
+        for (features.flags, 0..) |flag, i| {
+            flags[i] = try self.allocator.dupe(u8, flag);
+            copied += 1;
+        }
+        var composed = try composeWithFeatures(self.allocator, root, self.library.asResolver(), .{ .flags = flags });
+        errdefer composed.deinit();
+        const index = self.shaders.items.len;
+        try self.shaders.append(self.allocator, .{ .root = root_copy, .flags = flags, .composed = composed });
+        return index;
+    }
+
+    /// Feed an asset lifecycle event into the cache. Non-shader events are ignored.
+    pub fn processAssetEvent(self: *ShaderReloadCache, service: *const assets.AssetService, event: assets.AssetEvent, validator: ?Validator, context: ?*anyopaque) !ShaderReloadReport {
+        if (event.kind != .added and event.kind != .modified and event.kind != .loaded_with_dependencies) return .{};
+        const shader = service.getTyped(ShaderAsset, event.handle) orelse return .{};
+        return self.updateSource(shader.uri, shader.source, validator, context);
+    }
+
+    /// Recompose affected roots. Failed composition or validation preserves the previous revision.
+    pub fn updateSource(self: *ShaderReloadCache, uri: []const u8, source: []const u8, validator: ?Validator, context: ?*anyopaque) !ShaderReloadReport {
+        const changed = if (self.library.get(uri)) |old| !std.mem.eql(u8, old, source) else true;
+        if (changed) try self.library.register(uri, source);
+        var report = ShaderReloadReport{};
+        for (self.shaders.items, 0..) |*shader, index| {
+            var affected = std.mem.eql(u8, shader.root, uri);
+            for (shader.composed.dependencies) |dep| {
+                if (std.mem.eql(u8, dep, uri)) affected = true;
+            }
+            if (!affected or (!changed and !shader.dirty)) continue;
+            var candidate = composeWithFeatures(self.allocator, shader.root, self.library.asResolver(), .{ .flags = shader.flags }) catch {
+                shader.dirty = true;
+                report.failed += 1;
+                continue;
+            };
+            if (validator) |validate| {
+                if (!validate(context, index, &candidate)) {
+                    candidate.deinit();
+                    shader.dirty = true;
+                    report.failed += 1;
+                    continue;
+                }
+            }
+            shader.composed.deinit();
+            shader.composed = candidate;
+            shader.dirty = false;
+            shader.revision += 1;
+            report.updated += 1;
+        }
+        return report;
     }
 };
 
@@ -811,4 +944,37 @@ test "WESL linker handles allocation failures without leaking" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, OomTest.run, .{});
+}
+
+test "conditional declarations ignore comment delimiters and map inline lines" {
+    var library = ShaderLibrary.init(std.testing.allocator);
+    defer library.deinit();
+    try library.register("game://test.wesl", "@if(OFF)\nfn hidden() {\n// }\n/* { /* } */ } */\nlet x = 1;\n}\n@if(ON) fn visible() {}\nfn next() {}\n");
+    var composed = try composeWithFeatures(std.testing.allocator, "game://test.wesl", library.asResolver(), .{ .flags = &.{"ON"} });
+    defer composed.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, composed.source, "hidden") == null);
+    try std.testing.expect(std.mem.indexOf(u8, composed.source, "let x") == null);
+    try std.testing.expectEqual(@as(u32, 7), composed.mapLine(1).?.line);
+    try std.testing.expectEqual(@as(u32, 8), composed.mapLine(2).?.line);
+}
+
+test "shader source updates recompose transitive dependents and preserve rejected revisions" {
+    const Validator = struct {
+        fn reject(_: ?*anyopaque, _: usize, _: *const ComposedShader) bool {
+            return false;
+        }
+    };
+    var cache = ShaderReloadCache.init(std.testing.allocator);
+    defer cache.deinit();
+    _ = try cache.updateSource("game://common.wesl", "fn shared() {}\n", null, null);
+    _ = try cache.updateSource("game://middle.wesl", "#import \"game://common.wesl\"\n", null, null);
+    _ = try cache.updateSource("game://root.wesl", "#import \"game://middle.wesl\"\nfn root() {}\n", null, null);
+    const index = try cache.add("game://root.wesl", .{});
+    const rejected = try cache.updateSource("game://common.wesl", "fn changed() {}\n", Validator.reject, null);
+    try std.testing.expectEqual(@as(usize, 1), rejected.failed);
+    try std.testing.expectEqual(@as(u64, 1), cache.shaders.items[index].revision);
+    const accepted = try cache.updateSource("game://common.wesl", "fn changed_again() {}\n", null, null);
+    try std.testing.expectEqual(@as(usize, 1), accepted.updated);
+    try std.testing.expectEqual(@as(u64, 2), cache.shaders.items[index].revision);
+    try std.testing.expect(std.mem.indexOf(u8, cache.shaders.items[index].composed.source, "changed_again") != null);
 }

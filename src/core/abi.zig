@@ -187,6 +187,8 @@ pub const LoadedPlugin = struct {
     active: bool,
 };
 
+const ServiceDependency = struct { consumer: u64, provider: u64 };
+
 /// Borrowed engine subsystems exposed to loaded C ABI plugins by `PluginHost`.
 pub const HostContext = struct {
     world: *world_mod.World,
@@ -205,8 +207,9 @@ pub const PluginHost = struct {
     events_api: AEEventsApiV1,
     reflection_api: AEReflectionApiV1,
     plugins: std.ArrayList(LoadedPlugin),
-    next_owner_id: u64,
+    dependencies: std.ArrayList(ServiceDependency) = .empty,
     active_start_owner: ?u64 = null,
+    active_lookup_owner: ?u64 = null,
 
     /// Allocates a `PluginHost` and registers `engine.world`, `engine.events`, and `engine.reflection` v1 services.
     /// Caller owns the returned pointer and must release it with `deinit()`.
@@ -235,7 +238,6 @@ pub const PluginHost = struct {
             .events_api = undefined,
             .reflection_api = undefined,
             .plugins = .empty,
-            .next_owner_id = 1000,
         };
         self.host_api = .{
             .struct_size = @sizeOf(AEHostApi),
@@ -423,20 +425,25 @@ pub const PluginHost = struct {
 
     /// Unloads all active plugins in reverse order, unregisters host C ABI services, and frees the `PluginHost`.
     pub fn deinit(self: *PluginHost) void {
-        var i = self.plugins.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (self.plugins.items[i].active) {
-                const handle = PluginHandle{
-                    .index = @intCast(i),
-                    .generation = self.plugins.items[i].generation,
-                };
-                _ = self.unloadPlugin(handle);
+        // Unload consumers before providers, using reverse allocation order for unrelated plugins.
+        while (true) {
+            var candidate: ?usize = null;
+            for (self.plugins.items, 0..) |plugin, i| {
+                if (!plugin.active or self.hasConsumers(plugin.owner_id)) continue;
+                if (candidate == null or plugin.owner_id > self.plugins.items[candidate.?].owner_id) candidate = i;
             }
-            if (self.plugins.items[i].plugin_id.len > 0) {
-                self.allocator.free(self.plugins.items[i].plugin_id);
+            const i = candidate orelse break;
+            _ = self.unloadPlugin(.{ .index = @intCast(i), .generation = self.plugins.items[i].generation });
+        }
+        // Defensive shutdown for an unexpected dependency cycle.
+        for (self.plugins.items, 0..) |plugin, i| {
+            if (plugin.active) {
+                self.removeConsumerDependencies(plugin.owner_id);
+                self.removeProviderDependencies(plugin.owner_id);
+                _ = self.unloadPlugin(.{ .index = @intCast(i), .generation = plugin.generation });
             }
         }
+        self.dependencies.deinit(self.allocator);
         _ = self.host_ctx.services.unregisterByOwner(1);
         self.plugins.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -464,6 +471,16 @@ pub const PluginHost = struct {
         const entry = self.host_ctx.services.getService(service_id.toSlice(), requested_major) catch {
             return @backingInt(AEStatus.missing_service);
         };
+        if (self.active_lookup_owner) |consumer| {
+            if (consumer != entry.owner_id and entry.owner_id >= (1 << 32)) {
+                var exists = false;
+                for (self.dependencies.items) |dep| {
+                    if (dep.consumer == consumer and dep.provider == entry.owner_id) exists = true;
+                }
+                if (!exists) self.dependencies.append(self.allocator, .{ .consumer = consumer, .provider = entry.owner_id }) catch
+                    return @backingInt(AEStatus.err);
+            }
+        }
         out_service_api.* = entry.api_ptr;
         out_api_size.* = entry.api_size;
         return @backingInt(AEStatus.ok);
@@ -549,6 +566,16 @@ pub const PluginHost = struct {
         const status = validatePluginApi(api);
         if (status != .ok) return error.UnsupportedAbi;
 
+        const plugin_id = api.plugin_id.toSlice();
+        if (plugin_id.len == 0) return error.InvalidPluginId;
+        for (self.plugins.items) |plugin| {
+            if (plugin.active and std.mem.eql(u8, plugin.plugin_id, plugin_id)) return error.DuplicatePluginId;
+        }
+        const owner_id = @import("runtime_owner.zig").allocate();
+        errdefer self.removeConsumerDependencies(owner_id);
+        const previous_lookup = self.active_lookup_owner;
+        self.active_lookup_owner = owner_id;
+        defer self.active_lookup_owner = previous_lookup;
         var state: ?*anyopaque = null;
         const load_rc = api.load.?(&self.host_api, &state);
         if (load_rc != @backingInt(AEStatus.ok)) {
@@ -561,25 +588,34 @@ pub const PluginHost = struct {
         }
         errdefer api.unload.?(state);
 
-        const owner_id = self.next_owner_id;
-        self.next_owner_id += 1;
-
         const id_copy = try self.allocator.dupe(u8, api.plugin_id.toSlice());
         errdefer self.allocator.free(id_copy);
 
-        const idx: u32 = @intCast(self.plugins.items.len);
-        try self.plugins.append(self.allocator, .{
+        var idx: u32 = @intCast(self.plugins.items.len);
+        for (self.plugins.items, 0..) |slot, i| {
+            if (!slot.active and slot.generation != 0) {
+                idx = @intCast(i);
+                break;
+            }
+        }
+        const generation = if (idx < self.plugins.items.len) self.plugins.items[idx].generation else 1;
+        const loaded = LoadedPlugin{
             .plugin_id = id_copy,
             .owner_id = owner_id,
-            .generation = 1,
+            .generation = generation,
             .lib = lib,
             .api = api,
             .state = state,
             .started = false,
             .active = true,
-        });
+        };
+        if (idx < self.plugins.items.len) {
+            self.plugins.items[idx] = loaded;
+        } else {
+            try self.plugins.append(self.allocator, loaded);
+        }
 
-        return .{ .index = idx, .generation = 1 };
+        return .{ .index = idx, .generation = generation };
     }
 
     /// Invokes `api.start` for a loaded plugin; returns `.ok` if already started or `.invalid_handle` if stale.
@@ -588,6 +624,9 @@ pub const PluginHost = struct {
         if (plugin.started) return .ok;
         const previous_owner = self.active_start_owner;
         self.active_start_owner = plugin.owner_id;
+        const previous_lookup = self.active_lookup_owner;
+        self.active_lookup_owner = plugin.owner_id;
+        defer self.active_lookup_owner = previous_lookup;
         defer self.active_start_owner = previous_owner;
         const rc = plugin.api.start.?(plugin.state);
         const st = statusFromInt(rc);
@@ -601,12 +640,39 @@ pub const PluginHost = struct {
         return .ok;
     }
 
+    fn hasConsumers(self: *const PluginHost, owner: u64) bool {
+        for (self.dependencies.items) |dep| {
+            if (dep.provider == owner) return true;
+        }
+        return false;
+    }
+
+    fn removeConsumerDependencies(self: *PluginHost, owner: u64) void {
+        var i: usize = 0;
+        while (i < self.dependencies.items.len) {
+            if (self.dependencies.items[i].consumer == owner) {
+                _ = self.dependencies.swapRemove(i);
+            } else i += 1;
+        }
+    }
+
+    fn removeProviderDependencies(self: *PluginHost, owner: u64) void {
+        var i: usize = 0;
+        while (i < self.dependencies.items.len) {
+            if (self.dependencies.items[i].provider == owner) {
+                _ = self.dependencies.swapRemove(i);
+            } else i += 1;
+        }
+    }
+
     /// Revokes plugin-owned event subscriptions, services, and schemas, then runs `stop` -> `unload` and closes `lib`.
     /// The plugin is marked inactive before `stop` runs, so registrations attempted from `stop` or `unload`
     /// are rejected (`AEStatus.invalid_handle` for schemas, `AEStatus.permission_denied` for services).
     /// No plugin callback runs once this returns; a stale handle returns `AEStatus.invalid_handle`.
     pub fn unloadPlugin(self: *PluginHost, handle: PluginHandle) AEStatus {
         const plugin = self.getPluginMut(handle) orelse return .invalid_handle;
+        if (self.hasConsumers(plugin.owner_id)) return .permission_denied;
+        self.removeConsumerDependencies(plugin.owner_id);
         // Inactive first: schema registration resolves its owner through `active`.
         plugin.active = false;
 

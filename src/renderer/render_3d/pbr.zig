@@ -903,6 +903,8 @@ pub const PbrBackendVTable = struct {
         vs_wgsl: ?[]const u8,
         fs_wgsl: ?[]const u8,
     ) void = null,
+    /// Optional shader entry points for the next custom material submission.
+    setCustomShaderEntries: ?*const fn (ctx: *anyopaque, vertex_entry: []const u8, fragment_entry: []const u8) void = null,
     endPbrFrame: *const fn (ctx: *anyopaque) anyerror!void,
 };
 

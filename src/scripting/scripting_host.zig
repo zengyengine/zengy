@@ -264,7 +264,6 @@ pub const ScriptingHost = struct {
     app: *engine.App,
     runtimes: std.ArrayList(RegisteredRuntime),
     scripts: std.ArrayList(LoadedScript),
-    next_owner_id: u64,
     /// Shared API registry; resolved from the app resources (or created and owned by the host)
     /// when the first runtime registers.
     api_registry: ?*ApiRegistry = null,
@@ -282,7 +281,6 @@ pub const ScriptingHost = struct {
             .app = app,
             .runtimes = .empty,
             .scripts = .empty,
-            .next_owner_id = 5000,
         };
     }
 
@@ -355,7 +353,10 @@ pub const ScriptingHost = struct {
     }
 
     fn dropSubscriptions(self: *ScriptingHost, owner: u64) void {
-        if (self.api_registry) |registry| _ = registry.unsubscribeOwner(owner);
+        if (self.api_registry) |registry| {
+            _ = registry.revokePendingCalls(owner);
+            _ = registry.unsubscribeOwner(owner);
+        }
         _ = self.app.events.unsubscribeByOwner(owner);
     }
 
@@ -364,8 +365,7 @@ pub const ScriptingHost = struct {
         descriptor: RuntimeDescriptor,
         vtable: RuntimeProviderVTable,
     ) !u16 {
-        const owner_id = self.next_owner_id;
-        self.next_owner_id += 1;
+        const owner_id = engine.allocateRuntimeOwner();
 
         const api_registry = try self.apiRegistry();
         const bridge = try self.allocator.create(ScriptEngineBridge);
@@ -405,9 +405,8 @@ pub const ScriptingHost = struct {
     }
 
     fn allocateOwner(self: *ScriptingHost) u64 {
-        const owner = self.next_owner_id;
-        self.next_owner_id += 1;
-        return owner;
+        _ = self;
+        return engine.allocateRuntimeOwner();
     }
 
     fn slotFor(self: *ScriptingHost, runtime_idx: u16) !usize {
@@ -464,7 +463,7 @@ pub const ScriptingHost = struct {
     fn liveScript(self: *ScriptingHost, handle: ScriptModuleHandle) ?*LoadedScript {
         if (handle.module_idx >= self.scripts.items.len) return null;
         const script = &self.scripts.items[handle.module_idx];
-        if (!script.active or script.generation != handle.generation) return null;
+        if (!script.active or script.generation != handle.generation or script.runtime_idx != handle.runtime_idx) return null;
         return script;
     }
 
@@ -494,8 +493,12 @@ pub const ScriptingHost = struct {
         const script = self.liveScript(handle) orelse return false;
         const rt = &self.runtimes.items[script.runtime_idx];
         if (rt.active) {
+            const previous_owner = rt.bridge.active_owner;
+            rt.bridge.active_owner = script.owner_id;
+            defer rt.bridge.active_owner = previous_owner;
             self.dropSubscriptions(script.owner_id);
             rt.vtable.unload(rt.state, script.internal_id);
+            self.dropSubscriptions(script.owner_id);
         } else {
             self.dropSubscriptions(script.owner_id);
         }
@@ -535,8 +538,10 @@ pub const ScriptingHost = struct {
         if (options.state_schema) |schema| {
             const exporter = rt.vtable.export_state orelse return self.abortReload(rt, new_id, new_owner, .unsupported, "provider cannot export script state");
             const importer = rt.vtable.import_state orelse return self.abortReload(rt, new_id, new_owner, .unsupported, "provider cannot import script state");
+            rt.bridge.active_owner = old.owner_id;
             const maybe_bytes = exporter(rt.state, old.internal_id, self.allocator) catch
                 return self.abortReload(rt, new_id, new_owner, .state, "exporting the previous state failed");
+            rt.bridge.active_owner = new_owner;
             if (maybe_bytes) |bytes| {
                 defer self.allocator.free(bytes);
                 importer(rt.state, new_id, schema, bytes) catch
@@ -545,8 +550,10 @@ pub const ScriptingHost = struct {
         }
 
         // 4. Swap: retire the old module and its subscriptions, then publish the new handle.
+        rt.bridge.active_owner = old.owner_id;
         self.dropSubscriptions(old.owner_id);
         rt.vtable.unload(rt.state, old.internal_id);
+        self.dropSubscriptions(old.owner_id);
         old.generation +%= 1;
         old.internal_id = new_id;
         old.owner_id = new_owner;
@@ -555,8 +562,12 @@ pub const ScriptingHost = struct {
     }
 
     fn abortReload(self: *ScriptingHost, rt: *RegisteredRuntime, new_id: u64, new_owner: u64, stage: ReloadStage, message: []const u8) ReloadResult {
+        const previous_owner = rt.bridge.active_owner;
+        rt.bridge.active_owner = new_owner;
+        defer rt.bridge.active_owner = previous_owner;
         self.dropSubscriptions(new_owner);
         rt.vtable.unload(rt.state, new_id);
+        self.dropSubscriptions(new_owner);
         return .{ .failed = .{ .stage = stage, .message = message } };
     }
 
@@ -627,8 +638,12 @@ pub const ScriptingHost = struct {
 
         for (self.scripts.items) |*s| {
             if (s.active and s.runtime_idx == runtime_idx) {
+                const previous_owner = rt.bridge.active_owner;
+                rt.bridge.active_owner = s.owner_id;
+                defer rt.bridge.active_owner = previous_owner;
                 self.dropSubscriptions(s.owner_id);
                 rt.vtable.unload(rt.state, s.internal_id);
+                self.dropSubscriptions(s.owner_id);
                 s.active = false;
                 s.generation +%= 1;
             }

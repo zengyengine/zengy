@@ -486,11 +486,11 @@ pub const Gpu = struct {
             tex(9, .float, f), samp(41, .filtering, f),
         });
         self.l_material_custom = try self.newLayout(&.{
-            tex(0, .float, f), samp(32, .filtering, f),
-            tex(1, .float, f), samp(33, .filtering, f),
-            tex(2, .float, f), samp(34, .filtering, f),
-            tex(8, .float, f), samp(40, .filtering, f),
-            tex(9, .float, f), samp(41, .filtering, f),
+            tex(0, .float, f),                                samp(32, .filtering, f),
+            tex(1, .float, f),                                samp(33, .filtering, f),
+            tex(2, .float, f),                                samp(34, .filtering, f),
+            tex(8, .float, f),                                samp(40, .filtering, f),
+            tex(9, .float, f),                                samp(41, .filtering, f),
             ubo(3, 0, .{ .vertex = true, .fragment = true }),
         });
         self.l_vs_pbr = try self.newLayout(&.{ubo(0, @sizeOf(layout.PbrVertUniforms), vert)});
@@ -1037,6 +1037,8 @@ pub const Gpu = struct {
         self: *Gpu,
         vs_wgsl: ?[]const u8,
         fs_wgsl: ?[]const u8,
+        vertex_entry: []const u8,
+        fragment_entry: []const u8,
         pipeline_state: materials.MaterialPipelineState,
         double_sided_fallback: bool,
         blend_fallback: bool,
@@ -1075,7 +1077,9 @@ pub const Gpu = struct {
         const default_fs = if (transport) (self.m_pbr_screen_fs orelse self.m_pbr_fs) else self.m_pbr_fs;
 
         const vs_mod = if (vs_wgsl) |src| try self.newShader("custom vs", src) else default_vs;
+        defer if (vs_wgsl != null) self.destroyTemporaryShader(vs_mod);
         const fs_mod = if (fs_wgsl) |src| try self.newShader("custom fs", src) else default_fs;
+        defer if (fs_wgsl != null) self.destroyTemporaryShader(fs_mod);
 
         const hdr_target: gpu.ColorTargetState = .{ .format = hdr_format, .blend = blend_state };
         const targets = [_]gpu.ColorTargetState{ hdr_target, .{ .format = .rgba16_float } };
@@ -1085,8 +1089,8 @@ pub const Gpu = struct {
             .layout = pl,
             .shader = vs_mod,
             .fragment_shader = fs_mod,
-            .vertex_entry = "main",
-            .fragment_entry = "main",
+            .vertex_entry = if (vs_wgsl != null) vertex_entry else "main",
+            .fragment_entry = if (fs_wgsl != null) fragment_entry else "main",
             .vertex_buffers = vbufs,
             .color_targets = if (transport) &transport_targets else targets[0..if (motion_vectors) 2 else 1],
             .depth_stencil = .{ .format = depth_format, .depth_write = depth_write, .depth_compare = if (reuse_depth) .less_equal else .less },
@@ -1107,6 +1111,17 @@ pub const Gpu = struct {
         const default_vs = if (is_skinned) self.m_pbr_skinned_vs else self.m_pbr_vs;
         const err_fs = try self.newShader("custom error fs", error_fallback_fs);
         return self.pbrPipelineWithBuffers(pl, default_vs, err_fs, vbufs, true, false, reuse_depth, transport, motion_vectors);
+    }
+
+    fn destroyTemporaryShader(self: *Gpu, handle: gpu.ShaderModuleHandle) void {
+        self.device.destroyShaderModule(handle);
+        for (self.tracked.items, 0..) |item, i| switch (item) {
+            .shader => |tracked| if (tracked.eql(handle)) {
+                _ = self.tracked.orderedRemove(i);
+                return;
+            },
+            else => {},
+        };
     }
 
     /// Destroys a retired custom pipeline and removes it from the GPU tracker.

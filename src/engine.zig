@@ -80,6 +80,8 @@ pub const curves = @import("core/curves.zig");
 pub const spatial = @import("core/spatial.zig");
 pub const animation = @import("core/animation.zig");
 pub const abi = @import("core/abi.zig");
+/// Allocate an owner for a dynamically loaded runtime integration.
+pub const allocateRuntimeOwner = @import("core/runtime_owner.zig").allocate;
 
 pub const App = app.App;
 pub const AppConfig = app.AppConfig;

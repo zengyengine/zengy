@@ -148,6 +148,10 @@ typedef struct AEHostApi {
      * Resolves a service API pointer by capability ID and major version.
      * An unknown ID or an unimplemented major returns AE_MISSING_SERVICE and leaves both
      * out parameters unchanged, so no part of the requested capability is exposed.
+     * Lookups during load() or start() retain native plugin dependencies until the
+     * consumer unloads. A provider with active consumers cannot be unloaded.
+     * Acquire and retain service pointers during these phases. Lookups outside
+     * these phases cannot be attributed to a consumer by ABI v1.
      */
     AEStatus (*get_service)(
         void *host_context,
