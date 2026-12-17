@@ -3658,13 +3658,14 @@ pub const PbrRenderer = struct {
                     )) |compiled| {
                         if (self.custom_last_valid.get(slot_key)) |old_valid| {
                             try self.retired_custom_pipelines.append(self.allocator, old_valid);
-                            var cached_keys: std.ArrayList(u64) = .empty;
-                            defer cached_keys.deinit(self.allocator);
-                            var cached_it = self.custom_pipelines.iterator();
-                            while (cached_it.next()) |entry| {
-                                if (entry.value_ptr.*.eql(old_valid)) try cached_keys.append(self.allocator, entry.key_ptr.*);
+                            var cache_index: usize = 0;
+                            while (cache_index < self.custom_pipelines.count()) {
+                                if (self.custom_pipelines.values()[cache_index].eql(old_valid)) {
+                                    _ = self.custom_pipelines.swapRemove(self.custom_pipelines.keys()[cache_index]);
+                                } else {
+                                    cache_index += 1;
+                                }
                             }
-                            for (cached_keys.items) |key| _ = self.custom_pipelines.remove(key);
                         }
                         try self.custom_last_valid.put(self.allocator, slot_key, compiled);
                         try self.custom_pipelines.put(self.allocator, pipe_key, compiled);

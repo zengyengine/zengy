@@ -119,6 +119,8 @@ test "ZE-004: PluginHost unloads plugin state on OOM during registration and map
     defer app.deinit();
     const host = try app.ensurePluginHost();
     const h = try host.loadFromApi(&api, null);
+    try testing.expectError(error.DuplicatePluginId, host.loadFromApi(&api, null));
+    try testing.expect(!DummyPlugin.unloaded);
     try testing.expectEqual(engine.abi.AEStatus.err, host.startPlugin(h));
     try testing.expectEqual(engine.abi.AEStatus.ok, host.unloadPlugin(h));
     try testing.expect(DummyPlugin.unloaded);
