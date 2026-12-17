@@ -549,6 +549,11 @@ pub const PluginHost = struct {
         const status = validatePluginApi(api);
         if (status != .ok) return error.UnsupportedAbi;
 
+        const plugin_id = api.plugin_id.toSlice();
+        if (plugin_id.len == 0) return error.InvalidPluginId;
+        for (self.plugins.items) |plugin| {
+            if (plugin.active and std.mem.eql(u8, plugin.plugin_id, plugin_id)) return error.DuplicatePluginId;
+        }
         var state: ?*anyopaque = null;
         const load_rc = api.load.?(&self.host_api, &state);
         if (load_rc != @backingInt(AEStatus.ok)) {

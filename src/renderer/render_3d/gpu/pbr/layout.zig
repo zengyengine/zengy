@@ -271,6 +271,8 @@ pub const QueuedPbrDraw = struct {
     custom_uniforms: ?[]const u8 = null,
     custom_vs_wgsl: ?[]const u8 = null,
     custom_fs_wgsl: ?[]const u8 = null,
+    vertex_entry: []const u8 = "main",
+    fragment_entry: []const u8 = "main",
     tint: [4]f32,
     layers: u32 = pbr.DEFAULT_LAYER,
     joint_matrices: ?[]const [16]f32 = null,

@@ -245,6 +245,8 @@ pub const PbrRenderer = struct {
     pending_custom_uniforms: ?[]const u8 = null,
     pending_custom_vs_wgsl: ?[]const u8 = null,
     pending_custom_fs_wgsl: ?[]const u8 = null,
+    pending_vertex_entry: []const u8 = "main",
+    pending_fragment_entry: []const u8 = "main",
     custom_pipelines: std.AutoHashMapUnmanaged(u64, gpu.RenderPipelineHandle) = .empty,
     custom_last_valid: std.AutoHashMapUnmanaged(u64, gpu.RenderPipelineHandle) = .empty,
     retired_custom_pipelines: std.ArrayList(gpu.RenderPipelineHandle) = .empty,
@@ -605,6 +607,7 @@ pub const PbrRenderer = struct {
             .setDrawLayers = setDrawLayers,
             .setJointMatrices = setJointMatrices,
             .setCustomMaterial = setCustomMaterial,
+            .setCustomShaderEntries = setCustomShaderEntries,
             .endPbrFrame = endPbrFrame,
         };
     }
@@ -697,6 +700,8 @@ pub const PbrRenderer = struct {
             .custom_uniforms = self.pending_custom_uniforms,
             .custom_vs_wgsl = self.pending_custom_vs_wgsl,
             .custom_fs_wgsl = self.pending_custom_fs_wgsl,
+            .vertex_entry = self.pending_vertex_entry,
+            .fragment_entry = self.pending_fragment_entry,
             .tint = tint,
             .layers = self.pending_layers,
             .joint_matrices = self.pending_joint_matrices,
@@ -759,6 +764,15 @@ pub const PbrRenderer = struct {
         self.pending_custom_uniforms = uniforms;
         self.pending_custom_vs_wgsl = vs_wgsl;
         self.pending_custom_fs_wgsl = fs_wgsl;
+        self.pending_vertex_entry = "main";
+        self.pending_fragment_entry = "main";
+    }
+
+    fn setCustomShaderEntries(raw: *anyopaque, vertex_entry: []const u8, fragment_entry: []const u8) void {
+        const owner: *PbrRenderer = @ptrCast(@alignCast(raw));
+        const self = owner.active_view_renderer orelse return;
+        self.pending_vertex_entry = vertex_entry;
+        self.pending_fragment_entry = fragment_entry;
     }
 
     fn submitShadowCaster(raw: *anyopaque, mesh_asset: u64, model_matrix: [16]f32) anyerror!void {
@@ -3632,6 +3646,8 @@ pub const PbrRenderer = struct {
                     if (g.tryCompileCustomPipeline(
                         qm.custom_vs_wgsl,
                         qm.custom_fs_wgsl,
+                        qm.vertex_entry,
+                        qm.fragment_entry,
                         qm.pipeline_state,
                         mat.double_sided,
                         mat.alpha_mode == .blend,
@@ -3642,6 +3658,13 @@ pub const PbrRenderer = struct {
                     )) |compiled| {
                         if (self.custom_last_valid.get(slot_key)) |old_valid| {
                             try self.retired_custom_pipelines.append(self.allocator, old_valid);
+                            var cached_keys: std.ArrayList(u64) = .empty;
+                            defer cached_keys.deinit(self.allocator);
+                            var cached_it = self.custom_pipelines.iterator();
+                            while (cached_it.next()) |entry| {
+                                if (entry.value_ptr.*.eql(old_valid)) try cached_keys.append(self.allocator, entry.key_ptr.*);
+                            }
+                            for (cached_keys.items) |key| _ = self.custom_pipelines.remove(key);
                         }
                         try self.custom_last_valid.put(self.allocator, slot_key, compiled);
                         try self.custom_pipelines.put(self.allocator, pipe_key, compiled);

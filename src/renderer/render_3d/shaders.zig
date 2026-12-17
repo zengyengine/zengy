@@ -130,7 +130,7 @@ pub const ShaderLibrary = struct {
     }
 
     pub fn asResolver(self: *const ShaderLibrary) SourceResolver {
-        return .{ .ctx = @constCast(@ptrCast(self)), .resolve_fn = resolveCallback };
+        return .{ .ctx = @ptrCast(@constCast(self)), .resolve_fn = resolveCallback };
     }
 
     fn resolveCallback(raw: *anyopaque, uri: []const u8) ?[]const u8 {
@@ -446,14 +446,42 @@ pub fn composeWithFeatures(
     };
 }
 
-fn countBraces(s: []const u8) struct { open: i32, close: i32 } {
-    var open: i32 = 0;
-    var close: i32 = 0;
-    for (s) |ch| {
-        if (ch == '{') open += 1 else if (ch == '}') close += 1;
+const Delimiters = struct {
+    open: i32 = 0,
+    close: i32 = 0,
+    semicolon: bool = false,
+    block_depth: usize = 0,
+
+    fn scan(self: *Delimiters, line: []const u8) void {
+        var i: usize = 0;
+        while (i < line.len) {
+            const pair = if (i + 1 < line.len) line[i .. i + 2] else "";
+            if (self.block_depth > 0) {
+                if (std.mem.eql(u8, pair, "/*")) {
+                    self.block_depth += 1;
+                    i += 2;
+                } else if (std.mem.eql(u8, pair, "*/")) {
+                    self.block_depth -= 1;
+                    i += 2;
+                } else i += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, pair, "//")) break;
+            if (std.mem.eql(u8, pair, "/*")) {
+                self.block_depth = 1;
+                i += 2;
+                continue;
+            }
+            switch (line[i]) {
+                '{' => self.open += 1,
+                '}' => self.close += 1,
+                ';' => self.semicolon = true,
+                else => {},
+            }
+            i += 1;
+        }
     }
-    return .{ .open = open, .close = close };
-}
+};
 
 fn composeRecursive(
     allocator: std.mem.Allocator,
@@ -496,19 +524,22 @@ fn composeRecursive(
     var skipping = false;
     var skip_brace_depth: i32 = 0;
     var skip_wait_open = false;
+    var skip_block_depth: usize = 0;
 
     var it = std.mem.splitScalar(u8, src, '\n');
     while (it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
 
         if (skipping) {
-            const b = countBraces(line);
+            var b = Delimiters{ .block_depth = skip_block_depth };
+            b.scan(line);
+            skip_block_depth = b.block_depth;
             if (skip_wait_open) {
                 if (b.open > 0) {
                     skip_wait_open = false;
                     skip_brace_depth += b.open - b.close;
                     if (skip_brace_depth <= 0) skipping = false;
-                } else if (std.mem.indexOfScalar(u8, line, ';') != null) {
+                } else if (b.semicolon) {
                     skipping = false;
                     skip_wait_open = false;
                 }
@@ -541,23 +572,25 @@ fn composeRecursive(
                 if (at_if.rest.len > 0) {
                     try out_src.appendSlice(allocator, at_if.rest);
                     try out_src.append(allocator, '\n');
-                    composed_line.* += 1;
                     chunk_start_composed = composed_line.*;
                     chunk_start_src = src_line;
                     chunk_lines = 1;
+                    composed_line.* += 1;
                 } else {
                     chunk_start_composed = composed_line.*;
                     chunk_start_src = src_line + 1;
                 }
             } else {
-                const b = countBraces(at_if.rest);
+                var b = Delimiters{};
+                b.scan(at_if.rest);
+                skip_block_depth = b.block_depth;
                 if (b.open > 0) {
                     skip_brace_depth = b.open - b.close;
                     if (skip_brace_depth > 0) {
                         skipping = true;
                         skip_wait_open = false;
                     }
-                } else if (std.mem.indexOfScalar(u8, at_if.rest, ';') == null) {
+                } else if (!b.semicolon) {
                     skipping = true;
                     skip_wait_open = true;
                     skip_brace_depth = 0;
@@ -811,4 +844,16 @@ test "WESL linker handles allocation failures without leaking" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, OomTest.run, .{});
+}
+
+test "conditional declarations ignore comment delimiters and map inline lines" {
+    var library = ShaderLibrary.init(std.testing.allocator);
+    defer library.deinit();
+    try library.register("game://test.wesl", "@if(OFF)\nfn hidden() {\n// }\n/* { /* } */ } */\nlet x = 1;\n}\n@if(ON) fn visible() {}\nfn next() {}\n");
+    var composed = try composeWithFeatures(std.testing.allocator, "game://test.wesl", library.asResolver(), .{ .flags = &.{"ON"} });
+    defer composed.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, composed.source, "hidden") == null);
+    try std.testing.expect(std.mem.indexOf(u8, composed.source, "let x") == null);
+    try std.testing.expectEqual(@as(u32, 7), composed.mapLine(1).?.line);
+    try std.testing.expectEqual(@as(u32, 8), composed.mapLine(2).?.line);
 }

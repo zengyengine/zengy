@@ -154,6 +154,8 @@ pub const ExtractedMeshDraw = struct {
     custom_uniforms: ?[]const u8 = null,
     custom_vs_wgsl: ?[]const u8 = null,
     custom_fs_wgsl: ?[]const u8 = null,
+    vertex_entry: []const u8 = "main",
+    fragment_entry: []const u8 = "main",
     resolved_material: ?pbr.StandardMaterial = null,
     bounds_radius: f32 = 0.0,
     layers: u32 = pbr.DEFAULT_LAYER,
@@ -668,6 +670,8 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 .custom_uniforms = custom_uniforms,
                 .custom_vs_wgsl = custom_vs_wgsl,
                 .custom_fs_wgsl = custom_fs_wgsl,
+                .vertex_entry = if (slot_desc_opt) |d| d.shaders.vertex_entry else "main",
+                .fragment_entry = if (slot_desc_opt) |d| d.shaders.fragment_entry else "main",
                 .resolved_material = resolved_material,
                 .bounds_radius = bounds_radius,
                 .layers = layers,
@@ -871,6 +875,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 }
                 if (be.setCustomMaterial) |set_custom| {
                     set_custom(be.ctx, draw.material_handle, draw.material_type_id, draw.spec_key_hash, draw.pipeline_state, draw.custom_uniforms, draw.custom_vs_wgsl, draw.custom_fs_wgsl);
+                    if (be.setCustomShaderEntries) |set_entries| set_entries(be.ctx, draw.vertex_entry, draw.fragment_entry);
                 }
                 try be.submitLitMesh(be.ctx, @bitCast(draw.entity), draw.mesh_asset, draw.model_matrix.m, draw.mvp_matrix.m, mat, draw.color);
             }

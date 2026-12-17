@@ -154,6 +154,17 @@ pub fn validateUniformLayout(layout: UniformLayoutDesc) !void {
 /// Packs fields of `value` into `out_buf` according to `layout` (never raw struct memcpy).
 pub fn packUniformBytes(comptime T: type, value: T, layout: UniformLayoutDesc, out_buf: []u8) !void {
     if (out_buf.len < layout.total_size) return error.UniformBufferTooSmall;
+    try validateUniformLayout(layout);
+    for (layout.fields, 0..) |field, index| {
+        for (layout.fields[0..index]) |previous| {
+            if (std.mem.eql(u8, previous.field_name, field.field_name)) return error.DuplicateUniformField;
+        }
+        var found = false;
+        inline for (@typeInfo(T).@"struct".field_names) |name| {
+            if (std.mem.eql(u8, name, field.field_name)) found = true;
+        }
+        if (!found) return error.UnknownUniformField;
+    }
     @memset(out_buf[0..layout.total_size], 0);
     inline for (@typeInfo(T).@"struct".field_names) |fname| {
         const v = @field(value, fname);
@@ -297,7 +308,7 @@ pub const MaterialSpecializationKey = struct {
         for (mat_desc.bindings) |b| {
             bh.update(std.mem.asBytes(&b.group));
             bh.update(std.mem.asBytes(&b.binding));
-            bh.update(std.mem.asBytes(&@intFromEnum(b.kind)));
+            bh.update(std.mem.asBytes(&@backingInt(b.kind)));
             bh.update(std.mem.asBytes(&b.min_size));
         }
         return .{
@@ -324,12 +335,12 @@ pub const MaterialSpecializationKey = struct {
         h.update(std.mem.asBytes(&self.bindings_hash));
         h.update(std.mem.asBytes(&self.vertex_layout_hash));
         h.update(std.mem.asBytes(&self.sample_count));
-        h.update(std.mem.asBytes(&@intFromEnum(self.pass_kind)));
+        h.update(std.mem.asBytes(&@backingInt(self.pass_kind)));
         h.update(std.mem.asBytes(&self.is_skinned));
         h.update(std.mem.asBytes(&self.motion_vectors));
-        h.update(std.mem.asBytes(&@intFromEnum(self.pipeline.phase)));
-        h.update(std.mem.asBytes(&@intFromEnum(self.pipeline.blend)));
-        h.update(std.mem.asBytes(&@intFromEnum(self.pipeline.cull)));
+        h.update(std.mem.asBytes(&@backingInt(self.pipeline.phase)));
+        h.update(std.mem.asBytes(&@backingInt(self.pipeline.blend)));
+        h.update(std.mem.asBytes(&@backingInt(self.pipeline.cull)));
         h.update(std.mem.asBytes(&self.pipeline.depth_write));
         h.update(std.mem.asBytes(&self.pipeline.casts_shadows));
         h.update(std.mem.asBytes(&self.pipeline.needs_scene_color));
@@ -368,7 +379,9 @@ pub const MaterialRegistry = struct {
     slots: std.ArrayList(Slot) = .empty,
 
     /// Creates an empty registry.
-    pub fn init(allocator: std.mem.Allocator) MaterialRegistry { return .{ .allocator = allocator }; }
+    pub fn init(allocator: std.mem.Allocator) MaterialRegistry {
+        return .{ .allocator = allocator };
+    }
 
     /// Frees registered values and registry storage.
     pub fn deinit(self: *MaterialRegistry) void {
@@ -634,7 +647,9 @@ pub const MaterialRegistry = struct {
     }
 };
 
-fn typeId(comptime T: type) u64 { return std.hash.Wyhash.hash(0x4D4154455249414C, @typeName(T)); }
+fn typeId(comptime T: type) u64 {
+    return std.hash.Wyhash.hash(0x4D4154455249414C, @typeName(T));
+}
 fn destroyValue(comptime T: type) *const fn (std.mem.Allocator, *anyopaque) void {
     return struct {
         fn destroy(allocator: std.mem.Allocator, value: *anyopaque) void {
@@ -712,4 +727,18 @@ test "ExtendedMaterial combines StandardMaterial with custom extension" {
     const m = DissolveMat{ .base = .{ .roughness = 0.8 }, .extension = .{ .cutoff = 0.6 } };
     try std.testing.expectEqual(@as(f32, 0.8), m.base.roughness);
     try std.testing.expectEqual(@as(f32, 0.6), m.extension.cutoff);
+}
+
+test "uniform packing rejects unknown and duplicate fields" {
+    const Material = struct { value: f32 };
+    var buffer: [32]u8 = undefined;
+    const unknown = UniformLayoutDesc{ .total_size = 32, .fields = &.{
+        .{ .field_name = "missing", .offset = 0, .kind = .f32 },
+    } };
+    try std.testing.expectError(error.UnknownUniformField, packUniformBytes(Material, .{ .value = 1 }, unknown, &buffer));
+    const duplicate = UniformLayoutDesc{ .total_size = 32, .fields = &.{
+        .{ .field_name = "value", .offset = 0, .kind = .f32 },
+        .{ .field_name = "value", .offset = 4, .kind = .f32 },
+    } };
+    try std.testing.expectError(error.DuplicateUniformField, packUniformBytes(Material, .{ .value = 1 }, duplicate, &buffer));
 }

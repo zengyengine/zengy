@@ -355,7 +355,10 @@ pub const ScriptingHost = struct {
     }
 
     fn dropSubscriptions(self: *ScriptingHost, owner: u64) void {
-        if (self.api_registry) |registry| _ = registry.unsubscribeOwner(owner);
+        if (self.api_registry) |registry| {
+            _ = registry.revokePendingCalls(owner);
+            _ = registry.unsubscribeOwner(owner);
+        }
         _ = self.app.events.unsubscribeByOwner(owner);
     }
 
@@ -464,7 +467,7 @@ pub const ScriptingHost = struct {
     fn liveScript(self: *ScriptingHost, handle: ScriptModuleHandle) ?*LoadedScript {
         if (handle.module_idx >= self.scripts.items.len) return null;
         const script = &self.scripts.items[handle.module_idx];
-        if (!script.active or script.generation != handle.generation) return null;
+        if (!script.active or script.generation != handle.generation or script.runtime_idx != handle.runtime_idx) return null;
         return script;
     }
 
@@ -494,8 +497,12 @@ pub const ScriptingHost = struct {
         const script = self.liveScript(handle) orelse return false;
         const rt = &self.runtimes.items[script.runtime_idx];
         if (rt.active) {
+            const previous_owner = rt.bridge.active_owner;
+            rt.bridge.active_owner = script.owner_id;
+            defer rt.bridge.active_owner = previous_owner;
             self.dropSubscriptions(script.owner_id);
             rt.vtable.unload(rt.state, script.internal_id);
+            self.dropSubscriptions(script.owner_id);
         } else {
             self.dropSubscriptions(script.owner_id);
         }
@@ -545,8 +552,10 @@ pub const ScriptingHost = struct {
         }
 
         // 4. Swap: retire the old module and its subscriptions, then publish the new handle.
+        rt.bridge.active_owner = old.owner_id;
         self.dropSubscriptions(old.owner_id);
         rt.vtable.unload(rt.state, old.internal_id);
+        self.dropSubscriptions(old.owner_id);
         old.generation +%= 1;
         old.internal_id = new_id;
         old.owner_id = new_owner;
@@ -555,8 +564,12 @@ pub const ScriptingHost = struct {
     }
 
     fn abortReload(self: *ScriptingHost, rt: *RegisteredRuntime, new_id: u64, new_owner: u64, stage: ReloadStage, message: []const u8) ReloadResult {
+        const previous_owner = rt.bridge.active_owner;
+        rt.bridge.active_owner = new_owner;
+        defer rt.bridge.active_owner = previous_owner;
         self.dropSubscriptions(new_owner);
         rt.vtable.unload(rt.state, new_id);
+        self.dropSubscriptions(new_owner);
         return .{ .failed = .{ .stage = stage, .message = message } };
     }
 
@@ -627,8 +640,12 @@ pub const ScriptingHost = struct {
 
         for (self.scripts.items) |*s| {
             if (s.active and s.runtime_idx == runtime_idx) {
+                const previous_owner = rt.bridge.active_owner;
+                rt.bridge.active_owner = s.owner_id;
+                defer rt.bridge.active_owner = previous_owner;
                 self.dropSubscriptions(s.owner_id);
                 rt.vtable.unload(rt.state, s.internal_id);
+                self.dropSubscriptions(s.owner_id);
                 s.active = false;
                 s.generation +%= 1;
             }

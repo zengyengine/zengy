@@ -639,7 +639,7 @@ pub const ApiRegistry = struct {
 
     /// Drops every deferred call owned by `owner_id` (targeting its functions, or issued by it), telling
     /// each sink with a `cancelled` error. Returns the number of calls revoked.
-    fn revokePendingCalls(self: *ApiRegistry, owner_id: u64) usize {
+    pub fn revokePendingCalls(self: *ApiRegistry, owner_id: u64) usize {
         var revoked: usize = 0;
         while (true) {
             var index: ?usize = null;
