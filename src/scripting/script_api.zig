@@ -640,24 +640,46 @@ pub const ApiRegistry = struct {
     /// Drops every deferred call owned by `owner_id` (targeting its functions, or issued by it), telling
     /// each sink with a `cancelled` error. Returns the number of calls revoked.
     pub fn revokePendingCalls(self: *ApiRegistry, owner_id: u64) usize {
-        var revoked: usize = 0;
-        while (true) {
-            var index: ?usize = null;
-            for (self.pending.items[self.pending_head..], self.pending_head..) |queued, i| {
-                if (queued.target_owner == owner_id or queued.caller_owner == owner_id) {
-                    index = i;
-                    break;
-                }
+        // Detach the current batch before invoking sinks, which may enqueue more calls.
+        var cancelled: std.ArrayList(PendingCall) = .empty;
+        defer cancelled.deinit(self.allocator);
+        cancelled.ensureTotalCapacity(self.allocator, self.pending.items.len - self.pending_head) catch
+            return self.revokePendingCallsSlow(owner_id);
+        var write = self.pending_head;
+        for (self.pending.items[self.pending_head..]) |queued| {
+            if (queued.target_owner == owner_id or queued.caller_owner == owner_id) {
+                cancelled.appendAssumeCapacity(queued);
+            } else {
+                self.pending.items[write] = queued;
+                write += 1;
             }
-            const i = index orelse break;
-            const queued = self.pending.orderedRemove(i);
-            defer freePendingCall(self.allocator, queued);
-            const name: []const u8 = if (self.find(queued.function_id)) |entry| entry.qualified else "";
-            queued.sink(queued.user_data, queued.ticket, .{ .err = .{
-                .code = .cancelled,
-                .message = "deferred call revoked: an owner was unregistered",
-                .function = name,
-            } });
+        }
+        self.pending.items.len = write;
+        for (cancelled.items) |queued| self.notifyCancelled(queued);
+        return cancelled.items.len;
+    }
+
+    fn notifyCancelled(self: *ApiRegistry, queued: PendingCall) void {
+        defer freePendingCall(self.allocator, queued);
+        const name: []const u8 = if (self.find(queued.function_id)) |entry| entry.qualified else "";
+        queued.sink(queued.user_data, queued.ticket, .{ .err = .{
+            .code = .cancelled,
+            .message = "deferred call revoked: an owner was unregistered",
+            .function = name,
+        } });
+    }
+
+    fn revokePendingCallsSlow(self: *ApiRegistry, owner_id: u64) usize {
+        var revoked: usize = 0;
+        var i = self.pending_head;
+        while (i < self.pending.items.len) {
+            const queued = self.pending.items[i];
+            if (queued.target_owner != owner_id and queued.caller_owner != owner_id) {
+                i += 1;
+                continue;
+            }
+            _ = self.pending.orderedRemove(i);
+            self.notifyCancelled(queued);
             revoked += 1;
         }
         return revoked;

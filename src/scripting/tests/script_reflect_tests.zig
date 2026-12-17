@@ -348,3 +348,28 @@ test "unregistering an owner revokes its deferred calls, and later calls fail ex
     try testing.expectEqual(@as(i64, 42), probe.last);
     try testing.expectEqual(@as(usize, 0), reg.pendingCallCount());
 }
+
+test "cancellation detaches its batch before notifying reentrant sinks" {
+    const Probe = struct {
+        registry: *api.ApiRegistry,
+        count: usize = 0,
+        fn sink(raw: ?*anyopaque, _: api.PendingTicket, _: api.CallOutcome) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.count += 1;
+            if (self.count == 1) {
+                _ = self.registry.enqueueCall(owner_a, api.stableId("pend.double"), &.{.{ .int = 9 }}, sink, self) catch return;
+            }
+        }
+    };
+    const fx = try Fixture.init();
+    defer fx.deinit();
+    const registry = fx.registry();
+    try registry.register(owner_b, .{ .functions = &.{double_function} });
+    var probe = Probe{ .registry = registry };
+    _ = try registry.enqueueCall(owner_a, api.stableId("pend.double"), &.{.{ .int = 1 }}, Probe.sink, &probe);
+    _ = try registry.enqueueCall(owner_a, api.stableId("pend.double"), &.{.{ .int = 2 }}, Probe.sink, &probe);
+    try testing.expectEqual(@as(usize, 2), registry.revokePendingCalls(owner_a));
+    try testing.expectEqual(@as(usize, 2), probe.count);
+    try testing.expectEqual(@as(usize, 1), registry.pendingCallCount());
+    _ = registry.revokePendingCalls(owner_a);
+}

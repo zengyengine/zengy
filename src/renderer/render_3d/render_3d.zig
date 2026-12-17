@@ -181,6 +181,9 @@ pub const Render3DService = struct {
     };
 
     allocator: std.mem.Allocator,
+    shader_cache: shaders.ShaderReloadCache,
+    shader_validator: ?shaders.ShaderReloadCache.Validator = null,
+    shader_validator_context: ?*anyopaque = null,
     extracted_draws: std.ArrayList(ExtractedMeshDraw),
     shadow_casters: std.ArrayList(ShadowCasterDraw) = .empty,
     directional_lights: std.ArrayList(pbr.ExtractedDirectionalLight) = .empty,
@@ -211,6 +214,7 @@ pub const Render3DService = struct {
     pub fn init(allocator: std.mem.Allocator) Render3DService {
         return .{
             .allocator = allocator,
+            .shader_cache = shaders.ShaderReloadCache.init(allocator),
             .extracted_draws = .empty,
             .camera_culling_pool = culling_contracts.CameraCullingPool.init(allocator),
             .active_cameras = 0,
@@ -222,6 +226,7 @@ pub const Render3DService = struct {
 
     /// Releases extracted draw/light lists and frees any queued asset event strings.
     pub fn deinit(self: *Render3DService) void {
+        self.shader_cache.deinit();
         self.extracted_draws.deinit(self.allocator);
         self.shadow_casters.deinit(self.allocator);
         self.directional_lights.deinit(self.allocator);
@@ -372,6 +377,11 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
 
     const mat_reg_opt = ctx.resources.get(pbr.MaterialRegistry);
     if (svc.pending_asset_events.items.len > 0) {
+        if (ctx.resources.get(assets.AssetService)) |asset_svc| {
+            for (svc.pending_asset_events.items) |event| {
+                _ = try svc.shader_cache.processAssetEvent(asset_svc, event, svc.shader_validator, svc.shader_validator_context);
+            }
+        }
         if (ctx.resources.get(GltfRuntimeBridge)) |mut_bridge| {
             if (ctx.resources.get(assets.AssetService)) |asset_svc| {
                 if (mat_reg_opt) |mat_reg| {

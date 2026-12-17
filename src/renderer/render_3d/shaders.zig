@@ -696,6 +696,106 @@ pub const ShaderAssetLoader = struct {
     }
 };
 
+/// A validated composed shader kept alive until a replacement succeeds.
+pub const ReloadableShader = struct {
+    root: []const u8,
+    flags: []const []const u8,
+    composed: ComposedShader,
+    revision: u64 = 1,
+    dirty: bool = false,
+};
+
+pub const ShaderReloadReport = struct {
+    updated: usize = 0,
+    failed: usize = 0,
+};
+
+/// Owns shader sources and tracks transitive imports for incremental recomposition.
+/// Route source changes through updateSource. The optional validator can compile a candidate
+/// before publication. Its arguments are borrowed only for the duration of the call.
+pub const ShaderReloadCache = struct {
+    allocator: std.mem.Allocator,
+    library: ShaderLibrary,
+    shaders: std.ArrayList(ReloadableShader) = .empty,
+    pub const Validator = *const fn (?*anyopaque, usize, *const ComposedShader) bool;
+
+    pub fn init(allocator: std.mem.Allocator) ShaderReloadCache {
+        return .{ .allocator = allocator, .library = ShaderLibrary.init(allocator) };
+    }
+
+    pub fn deinit(self: *ShaderReloadCache) void {
+        for (self.shaders.items) |*shader| {
+            shader.composed.deinit();
+            self.allocator.free(shader.root);
+            for (shader.flags) |flag| self.allocator.free(flag);
+            self.allocator.free(shader.flags);
+        }
+        self.shaders.deinit(self.allocator);
+        self.library.deinit();
+    }
+
+    /// Adds a root and copies its feature flags. The returned index remains stable.
+    pub fn add(self: *ShaderReloadCache, root: []const u8, features: ShaderFeatureSet) !usize {
+        const root_copy = try self.allocator.dupe(u8, root);
+        errdefer self.allocator.free(root_copy);
+        const flags = try self.allocator.alloc([]const u8, features.flags.len);
+        var copied: usize = 0;
+        errdefer {
+            for (flags[0..copied]) |flag| self.allocator.free(flag);
+            self.allocator.free(flags);
+        }
+        for (features.flags, 0..) |flag, i| {
+            flags[i] = try self.allocator.dupe(u8, flag);
+            copied += 1;
+        }
+        var composed = try composeWithFeatures(self.allocator, root, self.library.asResolver(), .{ .flags = flags });
+        errdefer composed.deinit();
+        const index = self.shaders.items.len;
+        try self.shaders.append(self.allocator, .{ .root = root_copy, .flags = flags, .composed = composed });
+        return index;
+    }
+
+    /// Feed an asset lifecycle event into the cache. Non-shader events are ignored.
+    pub fn processAssetEvent(self: *ShaderReloadCache, service: *const assets.AssetService, event: assets.AssetEvent, validator: ?Validator, context: ?*anyopaque) !ShaderReloadReport {
+        if (event.kind != .added and event.kind != .modified and event.kind != .loaded_with_dependencies) return .{};
+        const shader = service.getTyped(ShaderAsset, event.handle) orelse return .{};
+        return self.updateSource(shader.uri, shader.source, validator, context);
+    }
+
+    /// Recompose affected roots. Failed composition or validation preserves the previous revision.
+    pub fn updateSource(self: *ShaderReloadCache, uri: []const u8, source: []const u8, validator: ?Validator, context: ?*anyopaque) !ShaderReloadReport {
+        const changed = if (self.library.get(uri)) |old| !std.mem.eql(u8, old, source) else true;
+        if (changed) try self.library.register(uri, source);
+        var report = ShaderReloadReport{};
+        for (self.shaders.items, 0..) |*shader, index| {
+            var affected = std.mem.eql(u8, shader.root, uri);
+            for (shader.composed.dependencies) |dep| {
+                if (std.mem.eql(u8, dep, uri)) affected = true;
+            }
+            if (!affected or (!changed and !shader.dirty)) continue;
+            var candidate = composeWithFeatures(self.allocator, shader.root, self.library.asResolver(), .{ .flags = shader.flags }) catch {
+                shader.dirty = true;
+                report.failed += 1;
+                continue;
+            };
+            if (validator) |validate| {
+                if (!validate(context, index, &candidate)) {
+                    candidate.deinit();
+                    shader.dirty = true;
+                    report.failed += 1;
+                    continue;
+                }
+            }
+            shader.composed.deinit();
+            shader.composed = candidate;
+            shader.dirty = false;
+            shader.revision += 1;
+            report.updated += 1;
+        }
+        return report;
+    }
+};
+
 /// Structured diagnostic emitted when shader composition or GPU compilation fails.
 pub const ShaderCompileDiagnostic = struct {
     stage: enum { compose, vertex, fragment, pipeline },
@@ -856,4 +956,25 @@ test "conditional declarations ignore comment delimiters and map inline lines" {
     try std.testing.expect(std.mem.indexOf(u8, composed.source, "let x") == null);
     try std.testing.expectEqual(@as(u32, 7), composed.mapLine(1).?.line);
     try std.testing.expectEqual(@as(u32, 8), composed.mapLine(2).?.line);
+}
+
+test "shader source updates recompose transitive dependents and preserve rejected revisions" {
+    const Validator = struct {
+        fn reject(_: ?*anyopaque, _: usize, _: *const ComposedShader) bool {
+            return false;
+        }
+    };
+    var cache = ShaderReloadCache.init(std.testing.allocator);
+    defer cache.deinit();
+    _ = try cache.updateSource("game://common.wesl", "fn shared() {}\n", null, null);
+    _ = try cache.updateSource("game://middle.wesl", "#import \"game://common.wesl\"\n", null, null);
+    _ = try cache.updateSource("game://root.wesl", "#import \"game://middle.wesl\"\nfn root() {}\n", null, null);
+    const index = try cache.add("game://root.wesl", .{});
+    const rejected = try cache.updateSource("game://common.wesl", "fn changed() {}\n", Validator.reject, null);
+    try std.testing.expectEqual(@as(usize, 1), rejected.failed);
+    try std.testing.expectEqual(@as(u64, 1), cache.shaders.items[index].revision);
+    const accepted = try cache.updateSource("game://common.wesl", "fn changed_again() {}\n", null, null);
+    try std.testing.expectEqual(@as(usize, 1), accepted.updated);
+    try std.testing.expectEqual(@as(u64, 2), cache.shaders.items[index].revision);
+    try std.testing.expect(std.mem.indexOf(u8, cache.shaders.items[index].composed.source, "changed_again") != null);
 }
