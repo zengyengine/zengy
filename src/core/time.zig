@@ -195,13 +195,13 @@ pub const Timer = struct {
         self.times_finished_this_tick = 0;
         if (self.paused or !std.math.isFinite(dt) or dt <= 0.0) return;
 
+        if (self.mode == .once and self.finished_flag) return;
+
         if (!std.math.isFinite(self.duration_s) or self.duration_s <= 0.0) {
             self.finished_flag = true;
             self.times_finished_this_tick = 1;
             return;
         }
-
-        if (self.mode == .once and self.finished_flag) return;
 
         const prior = if (std.math.isFinite(self.elapsed_s) and self.elapsed_s >= 0.0) self.elapsed_s else 0.0;
         const elapsed = @as(f64, prior) + @as(f64, dt);

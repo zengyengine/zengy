@@ -47,6 +47,7 @@ pub const UiRouter = struct {
         if (tree.resolveId(screen_id)) |idx| {
             tree.nodes.items[idx].style.visible = true;
             tree.markLayoutDirty();
+            tree.sanitizeFocus();
         }
     }
 
@@ -127,7 +128,11 @@ pub const ToastQueue = struct {
             .priority = priority,
         });
         while (self.items.items.len > self.max_visible) {
-            const removed = self.items.orderedRemove(0);
+            var lowest: usize = 0;
+            for (self.items.items, 0..) |item, index| {
+                if (item.priority < self.items.items[lowest].priority) lowest = index;
+            }
+            const removed = self.items.orderedRemove(lowest);
             self.allocator.free(removed.message);
         }
         return id;
@@ -135,7 +140,7 @@ pub const ToastQueue = struct {
 
     /// Advances timers by `dt` seconds and removes expired toasts.
     pub fn step(self: *ToastQueue, dt: f32) void {
-        if (dt <= 0.0) return;
+        if (!std.math.isFinite(dt) or dt <= 0.0) return;
         var i: usize = 0;
         while (i < self.items.items.len) {
             self.items.items[i].remaining_s -= dt;

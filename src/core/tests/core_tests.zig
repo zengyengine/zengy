@@ -3513,3 +3513,14 @@ test "App advances registered clocks from frame and fixed deltas" {
     try testing.expectApproxEqAbs(@as(f64, 0.08), clock.elapsed_s, 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 0.02), clock.fixed_delta_s, 1e-6);
 }
+
+test "zero duration one-shot completes once until reset" {
+    var timer = engine.Timer.init(0, .once);
+    timer.tick(1);
+    try testing.expect(timer.justFinished());
+    timer.tick(1);
+    try testing.expect(!timer.justFinished());
+    timer.reset();
+    timer.tick(1);
+    try testing.expect(timer.justFinished());
+}

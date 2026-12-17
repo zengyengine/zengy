@@ -224,6 +224,7 @@ fn Propagator(comptime Local: type, comptime Global: type, comptime compose: any
                         break;
                     }
                     try ancestor_path.append(allocator, parent);
+                    if (!world.has(parent, Local)) break;
                     ancestor = graph.parentOf(world, parent);
                 }
                 var candidate: engine.EntityHandle = if (found_cached)

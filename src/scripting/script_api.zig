@@ -383,6 +383,8 @@ pub const ApiRegistry = struct {
     subscriptions: std.ArrayList(SubscriptionRecord) = .empty,
     next_subscription: SubscriptionHandle = 1,
     pending: std.ArrayList(PendingCall) = .empty,
+    pending_head: usize = 0,
+    draining: bool = false,
     next_ticket: PendingTicket = 1,
     call_depth: u8 = 0,
 
@@ -393,7 +395,7 @@ pub const ApiRegistry = struct {
     pub fn deinit(self: *ApiRegistry) void {
         self.unsubscribeAll();
         self.subscriptions.deinit(self.allocator);
-        for (self.pending.items) |queued| freePendingCall(self.allocator, queued);
+        for (self.pending.items[self.pending_head..]) |queued| freePendingCall(self.allocator, queued);
         self.pending.deinit(self.allocator);
         var it = self.entries.valueIterator();
         while (it.next()) |entry| self.allocator.free(entry.qualified);
@@ -601,16 +603,28 @@ pub const ApiRegistry = struct {
 
     /// Number of deferred calls that have not run or been revoked yet.
     pub fn pendingCallCount(self: *const ApiRegistry) usize {
-        return self.pending.items.len;
+        return self.pending.items.len - self.pending_head;
     }
 
-    /// Runs every deferred call in queue order through the normal validated `call` path, passing each
+    /// Runs calls pending at entry in queue order through the normal validated `call` path, passing each
     /// outcome to its sink. `info` supplies thread and phase; the caller owner is the one recorded at
     /// enqueue time. Returns how many calls ran. Call it at a safe phase, such as a scheduler boundary.
     pub fn drainPendingCalls(self: *ApiRegistry, info: CallInfo) usize {
         var ran: usize = 0;
-        while (self.pending.items.len > 0) {
-            const queued = self.pending.orderedRemove(0);
+        if (self.draining) return 0;
+        self.draining = true;
+        const boundary = self.next_ticket;
+        defer {
+            const remaining = self.pending.items[self.pending_head..];
+            std.mem.copyForwards(PendingCall, self.pending.items[0..remaining.len], remaining);
+            self.pending.items.len = remaining.len;
+            self.pending_head = 0;
+            self.draining = false;
+        }
+        while (self.pending_head < self.pending.items.len) {
+            const queued = self.pending.items[self.pending_head];
+            if (queued.ticket >= boundary) break;
+            self.pending_head += 1;
             defer freePendingCall(self.allocator, queued);
             var arena_state = std.heap.ArenaAllocator.init(self.allocator);
             defer arena_state.deinit();
@@ -629,7 +643,7 @@ pub const ApiRegistry = struct {
         var revoked: usize = 0;
         while (true) {
             var index: ?usize = null;
-            for (self.pending.items, 0..) |queued, i| {
+            for (self.pending.items[self.pending_head..], self.pending_head..) |queued, i| {
                 if (queued.target_owner == owner_id or queued.caller_owner == owner_id) {
                     index = i;
                     break;
