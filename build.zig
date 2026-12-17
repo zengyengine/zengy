@@ -7,7 +7,7 @@
 // - `c_plugin`: Phase 3 pure C11 shared library plugin (`examples/plugins/native-c/plugin.c`)
 // - Optional packages: `window`, `graphics`, `ui_core`, `ui_markup`,
 //   `scripting_host`, `assets`, `scene`, `render_3d`
-// - Application: `zengy-runtime` (`apps/runtime/src/main.zig`)
+// - Application: `zengy-runtime` (`examples/runtimes/zengy-runtime/src/main.zig`)
 // - `test`: Per-module test suites organized inside each module's `tests/` directory
 //
 // Layout: `build/modules.zig` (module graph), `build/examples.zig`, `build/tools.zig`,
@@ -42,7 +42,7 @@ pub fn build(b: *std.Build) void {
 /// The caller must use the same target, optimize mode and profile as the SDK dependency.
 pub fn createRuntime(b: *std.Build, sdk: *std.Build.Dependency, composition: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, desktop: bool) *std.Build.Step.Compile {
     const runtime_mod = b.createModule(.{
-        .root_source_file = sdk.path(if (desktop) "apps/runtime/src/main.zig" else "apps/runtime/src/main_headless.zig"),
+        .root_source_file = sdk.path(if (desktop) "examples/runtimes/zengy-runtime/src/main.zig" else "examples/runtimes/zengy-runtime/src/main_headless.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

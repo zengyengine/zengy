@@ -32,7 +32,7 @@
 
 ## Repository Layers
 
-- `src/` is the integrated engine; official integrations live in separate repositories; `apps/runtime/` is an optional generic runtime; `tools/` contains developer automation (`ci`, `wgpu`); `examples/`, `benchmarks/`, and `tests/` contain demonstrations, performance workloads, and independent Zig consumer fixtures. Games are ordinary Zig projects that own their dependency and module composition. The integrated `@import("zengy")` facade and `zengy.bootstrap` are the recommended path for new Zig apps; `@import("engine")` remains available for custom composition.
+- `src/` is the integrated engine; official integrations live in separate repositories; `examples/runtimes/zengy-runtime/` is an optional generic runtime (see `examples/runtimes/README.md`); `tools/` contains developer automation (`ci`, `wgpu`); `examples/`, `benchmarks/`, and `tests/` contain demonstrations, performance workloads, and independent Zig consumer fixtures. Games are ordinary Zig projects that own their dependency and module composition. The integrated `@import("zengy")` facade and `zengy.bootstrap` are the recommended path for new Zig apps; `@import("engine")` remains available for custom composition.
 - **Forbidden reverse dependencies**: core never imports external provider implementations; packages never import `apps/`, `tools/`, `examples/` or tests; apps and tools never import each other's sources (launching an executable is fine). Application-specific UI, documents, selection and workflow stay in the application until a concrete reuse need exists; do not create a package just to split a file.
 - Run `python3 tools/ci/check_architecture.py` after moving files or changing module wiring in `build.zig`.
 

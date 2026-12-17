@@ -8,7 +8,7 @@ Baseline: `release/0.4` at `216892c9a620ad5cb075e9acab962f34aa212dd3`.
 | --- | --- | --- |
 | `main.zig`, `catalog.zig`, `community_source.zig`, `install.zig`, `engine_range.zig`, `sdk_management.zig` | `build/tools.zig`, CLI workflows, managed project smoke scripts | Removed. Dependency names, versions, hashes and resolution belong to each project's `build.zig.zon` and Zig's package manager. |
 | `composer.zig`, generated `.zengy/generated/*` | managed project generation and `tests/integration/project-runtime/INTEGRATION_CONTRACT.md` | Project-owned Zig build and composition modules; see the independent consumer and package factory contract. |
-| `project.zig`, `project_operation.zig`, `lifecycle.zig`, `.zengy` journal/cache, `game.toml` mutation | `zengy new/add/remove/update/install/run` workflows and CI smoke fixtures | Project creation, edits and native build steps belong to ordinary Zig files and provider packages. `apps/runtime/` remains optional and may read a project manifest. |
+| `project.zig`, `project_operation.zig`, `lifecycle.zig`, `.zengy` journal/cache, `game.toml` mutation | `zengy new/add/remove/update/install/run` workflows and CI smoke fixtures | Project creation, edits and native build steps belong to ordinary Zig files and provider packages. `examples/runtimes/zengy-runtime/` remains optional and may read a project manifest. |
 | `pkg_manifest.zig`, `package_dependencies.zig`, `plugin_commands.zig`, `package_author.zig` | resolver, package scaffolding and command workflows | Zig Build dependencies and package-owned APIs; plugin runtime registration remains in public runtime/ABI contracts. |
 | `plugin_manifest.zig` | CLI-only native plugin authoring and install commands | Removed with the CLI. The public C ABI and runtime `PluginHost` remain the runtime contract. |
 | `game_export.zig`, `package_distribution.zig`, embedded license bundle | `zengy export`, lock metadata, `.zengy/plugins`, `game.toml` and archive smoke | Project-owned `distribution.zig` helper demonstrates standard Zig install steps for executable, assets, selected provider binaries and license notices. |
@@ -18,7 +18,7 @@ Baseline: `release/0.4` at `216892c9a620ad5cb075e9acab962f34aa212dd3`.
 
 ## Retained consumers
 
-The generic runtime at `apps/runtime/`, runtime helpers `plugin_paths.zig` and `hook_tracker.zig`, public SDK facades, native C ABI, benchmarks, `tools/ci/`, and independently built Zig integration fixtures do not depend on the project management CLI. Runtime helper unit tests are retained under `test-runtime`.
+The generic runtime at `examples/runtimes/zengy-runtime/`, runtime helpers `plugin_paths.zig` and `hook_tracker.zig`, public SDK facades, native C ABI, benchmarks, `tools/ci/`, and independently built Zig integration fixtures do not depend on the project management CLI. Runtime helper unit tests are retained under `test-runtime`.
 
 Independent-consumer validation remains in `tests/integration/architecture-consumer` and provider fixtures. Managed-only workflows, test harnesses, and project fixtures were removed with their corresponding behavior; the full engine and official-provider suites remain separate build targets.
 

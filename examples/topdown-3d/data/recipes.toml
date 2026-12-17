@@ -1,0 +1,20 @@
+# Crafting recipes loaded at startup via `toml_format.TomlService`.
+# Adding new recipes only requires editing this file (zero Zig changes).
+
+[[recipes]]
+id = "craft_bandage"
+input_a = "scrap_cloth"
+count_a = 2
+input_b = ""
+count_b = 0
+output_item = "bandage"
+output_count = 1
+
+[[recipes]]
+id = "craft_medkit"
+input_a = "bandage"
+count_a = 1
+input_b = "antiseptic"
+count_b = 1
+output_item = "medkit_pack"
+output_count = 1

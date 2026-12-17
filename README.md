@@ -27,6 +27,9 @@ zig build test -Dofficial-integrations=true -Doptimize=ReleaseSafe --summary all
 ```
 
 - [Zig game template](template-zig/README.md)
+- [2D Platformer game example](examples/platformer-2d/README.md)
+- [3D Top-Down Survival game example](examples/topdown-3d/README.md)
+- [Optional generic runtime](examples/runtimes/README.md)
 - [Contributing](CONTRIBUTING.md)
 - [Release process for maintainers](RELEASING.md)
 - [Learn Zengy](https://github.com/zengyengine/website/blob/main/content/docs/learn/README.md)

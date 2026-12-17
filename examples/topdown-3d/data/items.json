@@ -1,0 +1,81 @@
+{
+  "items": [
+    {
+      "id": "supply_crate",
+      "name": "Supply Crate",
+      "category": "objective",
+      "weight": 1.2,
+      "hunger_restore": 0.0,
+      "thirst_restore": 0.0,
+      "heal": 0,
+      "stops_bleeding": false,
+      "points": 50
+    },
+    {
+      "id": "canned_food",
+      "name": "Canned Ration",
+      "category": "food",
+      "weight": 0.7,
+      "hunger_restore": 35.0,
+      "thirst_restore": 5.0,
+      "heal": 0,
+      "stops_bleeding": false,
+      "points": 20
+    },
+    {
+      "id": "water_bottle",
+      "name": "Water Bottle",
+      "category": "drink",
+      "weight": 0.5,
+      "hunger_restore": 0.0,
+      "thirst_restore": 40.0,
+      "heal": 0,
+      "stops_bleeding": false,
+      "points": 20
+    },
+    {
+      "id": "scrap_cloth",
+      "name": "Scrap Cloth",
+      "category": "material",
+      "weight": 0.2,
+      "hunger_restore": 0.0,
+      "thirst_restore": 0.0,
+      "heal": 0,
+      "stops_bleeding": false,
+      "points": 10
+    },
+    {
+      "id": "antiseptic",
+      "name": "Antiseptic",
+      "category": "material",
+      "weight": 0.3,
+      "hunger_restore": 0.0,
+      "thirst_restore": 0.0,
+      "heal": 0,
+      "stops_bleeding": false,
+      "points": 15
+    },
+    {
+      "id": "bandage",
+      "name": "Bandage",
+      "category": "medical",
+      "weight": 0.2,
+      "hunger_restore": 0.0,
+      "thirst_restore": 0.0,
+      "heal": 25,
+      "stops_bleeding": true,
+      "points": 25
+    },
+    {
+      "id": "medkit_pack",
+      "name": "Field Medkit",
+      "category": "medical",
+      "weight": 0.6,
+      "hunger_restore": 0.0,
+      "thirst_restore": 0.0,
+      "heal": 55,
+      "stops_bleeding": true,
+      "points": 45
+    }
+  ]
+}
