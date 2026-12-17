@@ -3658,13 +3658,17 @@ pub const PbrRenderer = struct {
                     )) |compiled| {
                         if (self.custom_last_valid.get(slot_key)) |old_valid| {
                             try self.retired_custom_pipelines.append(self.allocator, old_valid);
-                            var cache_index: usize = 0;
-                            while (cache_index < self.custom_pipelines.count()) {
-                                if (self.custom_pipelines.values()[cache_index].eql(old_valid)) {
-                                    _ = self.custom_pipelines.swapRemove(self.custom_pipelines.keys()[cache_index]);
-                                } else {
-                                    cache_index += 1;
+                            while (true) {
+                                var iterator = self.custom_pipelines.iterator();
+                                var victim: ?u64 = null;
+                                while (iterator.next()) |entry| {
+                                    if (entry.value_ptr.*.eql(old_valid)) {
+                                        victim = entry.key_ptr.*;
+                                        break;
+                                    }
                                 }
+                                const key = victim orelse break;
+                                _ = self.custom_pipelines.remove(key);
                             }
                         }
                         try self.custom_last_valid.put(self.allocator, slot_key, compiled);

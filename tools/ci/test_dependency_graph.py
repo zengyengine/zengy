@@ -17,7 +17,9 @@ class DependencySelectionTests(unittest.TestCase):
         self.assertEqual(targets_for(["build/modules.zig"]), ["test"])
         self.assertEqual(targets_for(["new-domain/feature.zig"]), ["test"])
     def test_runtime_changes_select_runtime_suite_and_other_apps_fall_back(self):
-        self.assertEqual(targets_for(["apps/runtime/main.zig"]), ["test-runtime"])
+        self.assertEqual(targets_for(["examples/runtimes/zengy-runtime/src/main.zig"]), ["test-runtime"])
+        self.assertIn("test-core", targets_for(["examples/platformer-2d/src/platformer.zig"]))
+        self.assertIn("test-core", targets_for(["examples/topdown-3d/src/sim/world.zig"]))
         self.assertEqual(targets_for(["apps/editor/main.zig"]), ["test"])
         self.assertEqual(targets_for(["tools/ci/check_architecture.py"]), ["test"])
     def test_multiple_areas_union_targets(self):

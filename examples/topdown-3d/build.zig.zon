@@ -1,0 +1,13 @@
+// Package manifest for the standalone 3D Top-Down Survival game example.
+// External dependencies (like `zengy`) are declared here and resolved by Zig Build.
+.{
+    .name = .topdown_3d,
+    .version = "0.1.0",
+    .fingerprint = 0xfca6521be5607f3e,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // Points to the local Zengy SDK checkout two directories up.
+        .zengy = .{ .path = "../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "data", "scripts" },
+}

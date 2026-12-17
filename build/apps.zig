@@ -8,9 +8,9 @@ const Integrations = @import("official_integrations.zig").Integrations;
 pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mods: Modules, integrations: ?Integrations) void {
     const runtime_mod = b.createModule(.{
         .root_source_file = b.path(if (mods.desktop_profile)
-            "apps/runtime/src/main.zig"
+            "examples/runtimes/zengy-runtime/src/main.zig"
         else
-            "apps/runtime/src/main_headless.zig"),
+            "examples/runtimes/zengy-runtime/src/main_headless.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -20,7 +20,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .root_source_file = b.path(if (integrations != null)
             "tests/integration/official/runtime_composition.zig"
         else
-            "apps/runtime/src/empty_composition.zig"),
+            "examples/runtimes/zengy-runtime/src/empty_composition.zig"),
         .target = target,
         .optimize = optimize,
     });
