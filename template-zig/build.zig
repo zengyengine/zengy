@@ -17,6 +17,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const window = sdk.module("zengy").import_table.get("window_sdl3").?;
+    const sdk_modules = sdk.module("zengy").import_table;
+    game.addImport("ui_core", sdk.module("ui_core"));
+    game.addImport("persistence", sdk_modules.get("persistence").?);
+    game.addImport("audio", sdk_modules.get("audio").?);
+    game.addImport("audio_sdl3", sdk_modules.get("audio_sdl3").?);
+    game.addImport("input", sdk_modules.get("input").?);
+    game.addImport("input_sdl3", sdk_modules.get("input_sdl3").?);
+    game.addImport("window", window.import_table.get("window").?);
     game.addImport("engine", sdk.module("engine"));
     game.addImport("window_sdl3", window);
     game.addImport("sdl3_c", window.import_table.get("sdl3_c").?);
@@ -46,7 +54,13 @@ pub fn build(b: *std.Build) void {
     });
     b.step("dist", "Stage the project-owned game distribution in zig-out").dependOn(b.getInstallStep());
 
-    const tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/game.zig"), .target = target, .optimize = optimize }) });
+    const test_module = b.createModule(.{ .root_source_file = b.path("src/game.zig"), .target = target, .optimize = optimize });
+    test_module.addImport("ui_core", sdk.module("ui_core"));
+    test_module.addImport("persistence", sdk_modules.get("persistence").?);
+    test_module.addImport("input", sdk_modules.get("input").?);
+    test_module.addImport("window", window.import_table.get("window").?);
+    test_module.addImport("engine", sdk.module("engine"));
+    const tests = b.addTest(.{ .root_module = test_module });
     const helper_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("build/distribution.zig"),
         .target = target,

@@ -60,7 +60,7 @@ jobs:
               extracted = Path(directory) / "dist"
               shutil.copytree(root, extracted)
               subprocess.run([extracted / executable.relative_to(root), "--smoke"], cwd=extracted,
-                             env={**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_RENDER_DRIVER": "software"},
+                             env={**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_RENDER_DRIVER": "software", "SDL_AUDIODRIVER": "dummy"},
                              check=True, timeout=30)
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

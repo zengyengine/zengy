@@ -1,7 +1,7 @@
 # Zengy Zig game template
 
 A resizable desktop game with a grid, an ECS player and keyboard movement.
-Move with WASD or the arrow keys. Press Escape to quit.
+Move with WASD, arrows or the left stick. Open the inventory with I (north button), select a bed with Right (east button), and plant with Space (south button). Each bed plays the same embedded watering sample through an independent spatial voice. Press N to advance the day, F5 to save, F9 to restore, or Escape to quit. The save slot lives in `saves/` under the working directory.
 
 ## Set up
 

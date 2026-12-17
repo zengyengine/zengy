@@ -275,3 +275,29 @@ test "a second instancing gives independent entities that share the asset handle
     try testing.expectEqual(@as(usize, 0), env.table.liveCount());
     try testing.expectEqual(mesh_before, env.svc.refCount(env.mesh.raw));
 }
+
+test "one planter definition spawns three independently editable garden beds" {
+    const Planter = struct {
+        pub const reflection = .{ .namespace = "farm", .name = "Planter", .version = 1 };
+        column: i32 = 0,
+        species: i32 = 0,
+    };
+    const schemas: composition.Catalog = .{ .components = &.{composition.componentBinding(Planter)} };
+    var definition = try composition.zsn.parse(testing.allocator, @embedFile("planter.zsn"), &schemas, .{}, null);
+    defer definition.deinit();
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var relations = engine.relationships.Registry.init(testing.allocator);
+    defer relations.deinit();
+    const ctx = composition.LoadContext{ .world = &world, .relations = &relations, .catalog = &schemas };
+    var roots: [3]engine.EntityHandle = undefined;
+    for (&roots, 0..) |*root, index| {
+        var instance = try composition.load(testing.allocator, ctx, &definition);
+        defer instance.deinit();
+        root.* = instance.find("bed").?;
+        try world.set(root.*, Planter, .{ .column = @intCast(index * 2), .species = @intCast(index + 1) });
+    }
+    _ = try world.despawn(roots[1]);
+    try testing.expectEqual(@as(i32, 1), world.getConst(roots[0], Planter).?.species);
+    try testing.expectEqual(@as(i32, 4), world.getConst(roots[2], Planter).?.column);
+}

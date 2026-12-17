@@ -2,9 +2,13 @@ const std = @import("std");
 const engine = @import("engine");
 const window = @import("window_sdl3");
 const sdl = @import("sdl3_c");
-const Player = @import("game.zig").Player;
+const game = @import("game.zig");
+const audio = @import("audio");
+const session = @import("session.zig");
+const Hotbar = @import("hotbar.zig").Hotbar;
+const Player = game.Player;
 
-fn draw(renderer: *sdl.SDL_Renderer, player: Player) !void {
+fn draw(renderer: *sdl.SDL_Renderer, player: Player, inventory: game.Inventory, hotbar: *Hotbar) !void {
     if (!sdl.SDL_SetRenderDrawColor(renderer, 26, 42, 44, 255) or !sdl.SDL_RenderClear(renderer)) return error.DrawFailed;
     if (!sdl.SDL_SetRenderDrawColor(renderer, 42, 67, 65, 255)) return error.DrawFailed;
     for (0..20) |column| {
@@ -17,7 +21,27 @@ fn draw(renderer: *sdl.SDL_Renderer, player: Player) !void {
     }
     const rect = sdl.SDL_FRect{ .x = player.x, .y = player.y, .w = 16, .h = 16 };
     if (!sdl.SDL_SetRenderDrawColor(renderer, 246, 201, 114, 255) or !sdl.SDL_RenderFillRect(renderer, &rect)) return error.DrawFailed;
-    if (!sdl.SDL_RenderDebugText(renderer, 12, 10, "Zengy starter    WASD / arrows: move    Esc: quit")) return error.DrawFailed;
+    if (!sdl.SDL_RenderDebugText(renderer, 12, 10, "WASD / arrows: move    I: inventory    Esc: quit")) return error.DrawFailed;
+    for (inventory.session.planted, 0..) |count, index| {
+        const bed = sdl.SDL_FRect{ .x = @floatFromInt(96 + index * 128), .y = 238, .w = 92, .h = 44 };
+        const green: u8 = if (count > 0) 160 else 80;
+        if (!sdl.SDL_SetRenderDrawColor(renderer, 92, green, 72, 255) or !sdl.SDL_RenderFillRect(renderer, &bed)) return error.DrawFailed;
+        var buffer: [40]u8 = undefined;
+        const label = try std.fmt.bufPrintZ(&buffer, "Bed {d}: {d}", .{ index + 1, count });
+        if (!sdl.SDL_SetRenderDrawColor(renderer, 235, 237, 220, 255) or !sdl.SDL_RenderDebugText(renderer, bed.x + 6, bed.y + 18, label.ptr)) return error.DrawFailed;
+    }
+    var status: [64]u8 = undefined;
+    const day = try std.fmt.bufPrintZ(&status, "Day {d}    N: next day    F5: save    F9: load", .{inventory.session.day});
+    if (!sdl.SDL_RenderDebugText(renderer, 12, 344, day.ptr)) return error.DrawFailed;
+    if (inventory.open) {
+        try hotbar.refresh(inventory.session.seeds);
+        for (&hotbar.labels, 0..) |*label, index| {
+            const y: f32 = @floatFromInt(44 + index * 14);
+            if (!sdl.SDL_RenderDebugText(renderer, 24, y, @ptrCast(label))) return error.DrawFailed;
+            if (inventory.selected == index and !sdl.SDL_RenderDebugText(renderer, 12, y, ">")) return error.DrawFailed;
+        }
+        if (!sdl.SDL_RenderDebugText(renderer, 12, 96, "Right: select    Space: use seed")) return error.DrawFailed;
+    }
     if (!sdl.SDL_RenderPresent(renderer)) return error.PresentFailed;
 }
 
@@ -31,6 +55,13 @@ pub fn main(init: std.process.Init) !void {
     defer app.deinit();
     try app.registerModule(window.module());
     try app.resources.insert(window.WindowConfig, .{ .title = "My Game", .width = 960, .height = 540 });
+    try app.registerModule(audio.module());
+    try app.registerModule(@import("audio_sdl3").module());
+    try app.registerModule(@import("input").module());
+    try app.registerModule(@import("input_sdl3").module());
+    try app.resources.insert(game.Controls, try game.Controls.init());
+    try app.resources.insert(game.Inventory, .{});
+    try app.scheduler.addSystem(.{ .name = "starter.gameplay", .stage = .update, .run = game.update });
     try app.initialize();
     defer app.shutdown();
     const native = window.sdlWindowOpaque(&app) orelse return error.MissingWindow;
@@ -38,8 +69,17 @@ pub fn main(init: std.process.Init) !void {
     defer sdl.SDL_DestroyRenderer(renderer);
     if (!sdl.SDL_SetRenderLogicalPresentation(renderer, 640, 360, sdl.SDL_LOGICAL_PRESENTATION_LETTERBOX)) return error.ViewportFailed;
 
+    const service = try app.services.getService("engine.input", 1);
+    try app.resources.insert(game.Keyboard, .{ .device = @ptrCast(@alignCast(service.api_ptr)) });
+    const sounds = app.resources.get(audio.AudioService).?;
+    const water = try sounds.loadFromBytes(@embedFile("watering.wav"), .wav);
+    defer _ = sounds.unloadSource(water);
+    const listener = try app.world.spawn();
+    try app.world.set(listener, audio.SpatialListener, .{ .position = .{ 0, 0, 0 } });
     const entity = try app.world.spawn();
     try app.world.set(entity, Player, .{});
+    var hotbar = Hotbar.init(init.gpa);
+    defer hotbar.deinit();
     var previous = sdl.SDL_GetTicks();
     while (!app.should_quit) {
         window.pollEvents(&app);
@@ -47,21 +87,31 @@ pub fn main(init: std.process.Init) !void {
         const now = sdl.SDL_GetTicks();
         const dt = @as(f32, @floatFromInt(@min(now - previous, 100))) / 1000;
         previous = now;
-        const keys = sdl.SDL_GetKeyboardState(null);
-        const right = keys[sdl.SDL_SCANCODE_D] or keys[sdl.SDL_SCANCODE_RIGHT];
-        const left = keys[sdl.SDL_SCANCODE_A] or keys[sdl.SDL_SCANCODE_LEFT];
-        const down = keys[sdl.SDL_SCANCODE_S] or keys[sdl.SDL_SCANCODE_DOWN];
-        const up = keys[sdl.SDL_SCANCODE_W] or keys[sdl.SDL_SCANCODE_UP];
-        const player = app.world.get(entity, Player).?;
-        player.move(axis(right, left), axis(down, up), dt);
         try app.tick(dt);
-        try draw(renderer, app.world.getConst(entity, Player).?.*);
+        const inventory = app.resources.get(game.Inventory).?;
+        if (inventory.watered) {
+            inventory.watered = false;
+            const sound = try app.world.spawn();
+            try app.world.set(sound, audio.AudioPlayer, .{
+                .source = water,
+                .position = .{ @as(f32, @floatFromInt(inventory.selected)) * 3 - 3, 0, 0 },
+                .settings = .{ .volume = 0.5, .spatial = true, .mode = .despawn },
+            });
+        }
+        if (inventory.save_requested) {
+            inventory.save_requested = false;
+            session.save(init.gpa, init.io, "saves", inventory.session) catch |err|
+                std.log.warn("Could not save garden: {s}", .{@errorName(err)});
+        }
+        if (inventory.load_requested) {
+            inventory.load_requested = false;
+            if (session.load(init.gpa, init.io, "saves")) |restored| {
+                inventory.session = restored;
+            } else |err| std.log.warn("Could not load garden: {s}", .{@errorName(err)});
+        }
+        try draw(renderer, app.world.getConst(entity, Player).?.*, inventory.*, &hotbar);
         if (smoke) break;
         const spent = sdl.SDL_GetTicks() - now;
         if (spent < 16) sdl.SDL_Delay(@intCast(16 - spent));
     }
-}
-
-fn axis(positive: bool, negative: bool) f32 {
-    return @as(f32, @floatFromInt(@intFromBool(positive))) - @as(f32, @floatFromInt(@intFromBool(negative)));
 }
