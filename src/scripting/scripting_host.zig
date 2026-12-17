@@ -264,7 +264,6 @@ pub const ScriptingHost = struct {
     app: *engine.App,
     runtimes: std.ArrayList(RegisteredRuntime),
     scripts: std.ArrayList(LoadedScript),
-    next_owner_id: u64,
     /// Shared API registry; resolved from the app resources (or created and owned by the host)
     /// when the first runtime registers.
     api_registry: ?*ApiRegistry = null,
@@ -282,7 +281,6 @@ pub const ScriptingHost = struct {
             .app = app,
             .runtimes = .empty,
             .scripts = .empty,
-            .next_owner_id = 5000,
         };
     }
 
@@ -367,8 +365,7 @@ pub const ScriptingHost = struct {
         descriptor: RuntimeDescriptor,
         vtable: RuntimeProviderVTable,
     ) !u16 {
-        const owner_id = self.next_owner_id;
-        self.next_owner_id += 1;
+        const owner_id = engine.allocateRuntimeOwner();
 
         const api_registry = try self.apiRegistry();
         const bridge = try self.allocator.create(ScriptEngineBridge);
@@ -408,9 +405,8 @@ pub const ScriptingHost = struct {
     }
 
     fn allocateOwner(self: *ScriptingHost) u64 {
-        const owner = self.next_owner_id;
-        self.next_owner_id += 1;
-        return owner;
+        _ = self;
+        return engine.allocateRuntimeOwner();
     }
 
     fn slotFor(self: *ScriptingHost, runtime_idx: u16) !usize {
@@ -542,8 +538,10 @@ pub const ScriptingHost = struct {
         if (options.state_schema) |schema| {
             const exporter = rt.vtable.export_state orelse return self.abortReload(rt, new_id, new_owner, .unsupported, "provider cannot export script state");
             const importer = rt.vtable.import_state orelse return self.abortReload(rt, new_id, new_owner, .unsupported, "provider cannot import script state");
+            rt.bridge.active_owner = old.owner_id;
             const maybe_bytes = exporter(rt.state, old.internal_id, self.allocator) catch
                 return self.abortReload(rt, new_id, new_owner, .state, "exporting the previous state failed");
+            rt.bridge.active_owner = new_owner;
             if (maybe_bytes) |bytes| {
                 defer self.allocator.free(bytes);
                 importer(rt.state, new_id, schema, bytes) catch

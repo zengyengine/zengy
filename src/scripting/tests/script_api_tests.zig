@@ -673,6 +673,11 @@ test "reload keeps the old module on failure and revokes the old handle on succe
     const st = fakeState(fx, rt);
 
     const v1 = try host.loadScript(rt, "main", "update,render");
+    var wrong_runtime = v1;
+    wrong_runtime.runtime_idx +%= 1;
+    try testing.expect(!host.invokeScript(wrong_runtime, "update", "").ok);
+    try testing.expect(!host.unloadScript(wrong_runtime));
+    try testing.expect(host.invokeScript(v1, "update", "").ok);
 
     // Parse failure: previous module and handle stay live.
     const bad = host.reloadScript(v1, "main", "SYNTAX_ERROR", .{});

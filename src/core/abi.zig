@@ -205,7 +205,6 @@ pub const PluginHost = struct {
     events_api: AEEventsApiV1,
     reflection_api: AEReflectionApiV1,
     plugins: std.ArrayList(LoadedPlugin),
-    next_owner_id: u64,
     active_start_owner: ?u64 = null,
 
     /// Allocates a `PluginHost` and registers `engine.world`, `engine.events`, and `engine.reflection` v1 services.
@@ -235,7 +234,6 @@ pub const PluginHost = struct {
             .events_api = undefined,
             .reflection_api = undefined,
             .plugins = .empty,
-            .next_owner_id = 1000,
         };
         self.host_api = .{
             .struct_size = @sizeOf(AEHostApi),
@@ -566,8 +564,7 @@ pub const PluginHost = struct {
         }
         errdefer api.unload.?(state);
 
-        const owner_id = self.next_owner_id;
-        self.next_owner_id += 1;
+        const owner_id = @import("runtime_owner.zig").allocate();
 
         const id_copy = try self.allocator.dupe(u8, api.plugin_id.toSlice());
         errdefer self.allocator.free(id_copy);
