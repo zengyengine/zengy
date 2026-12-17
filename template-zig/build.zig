@@ -36,8 +36,12 @@ pub fn build(b: *std.Build) void {
             b.getInstallStep().dependOn(&b.addInstallBinFile(sdl.path("SDL3.dll"), "SDL3.dll").step);
         }
     }
-    const run = b.addSystemCommand(&.{b.getInstallPath(.bin, if (target.result.os.tag == .windows) "my-game.exe" else "my-game")});
-    run.step.dependOn(b.getInstallStep());
+    const run = if (target.result.os.tag == .windows) blk: {
+        const installed = b.addSystemCommand(&.{"zig-out/bin/my-game.exe"});
+        installed.setCwd(b.path("."));
+        installed.step.dependOn(b.getInstallStep());
+        break :blk installed;
+    } else b.addRunArtifact(exe);
     if (b.args) |args| run.addArgs(args);
     b.step("run", "Play the desktop starter").dependOn(&run.step);
 
