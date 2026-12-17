@@ -1240,8 +1240,10 @@ pub fn main(init: std.process.Init) !void {
     });
 
     const target = try gfx.createSurface(1, 1440, 900);
-    defer _ = gfx.destroySurface(target);
-    var state = CityState{
+    defer if (graphics.getDeviceService(&app)) |service| {
+        _ = service.destroySurface(target);
+    };
+    const state = CityState{
         .allocator = allocator,
         .app = &app,
         .gfx = gfx,
@@ -1260,22 +1262,22 @@ pub fn main(init: std.process.Init) !void {
         .renderer_scale_mode = renderer_scale_mode,
         .plume_visible = !renderer_scale_mode,
     };
-    defer state.static_entities.deinit(allocator);
-    defer state.cars.deinit(allocator);
-    defer state.routes.deinit(allocator);
-    defer state.pedestrians.deinit(allocator);
-    defer state.street_lights.deinit(allocator);
-    defer state.material_cache.deinit(allocator);
+    try app.resources.insert(CityState, state);
+    const city_state = app.resources.get(CityState).?;
+    defer city_state.static_entities.deinit(allocator);
+    defer city_state.cars.deinit(allocator);
+    defer city_state.routes.deinit(allocator);
+    defer city_state.pedestrians.deinit(allocator);
+    defer city_state.street_lights.deinit(allocator);
+    defer city_state.material_cache.deinit(allocator);
     defer {
-        for (state.static_buckets.items) |*bucket| {
+        for (city_state.static_buckets.items) |*bucket| {
             if (bucket.mesh) |mesh| gpu_3d.destroyMesh3D(&app, mesh);
             bucket.vertices.deinit(allocator);
             bucket.indices.deinit(allocator);
         }
-        state.static_buckets.deinit(allocator);
+        city_state.static_buckets.deinit(allocator);
     }
-    try app.resources.insert(CityState, state);
-    const city_state = app.resources.get(CityState).?;
     try createCityControlPanel(city_state);
     if (renderer_scale_mode) try createRendererScaleBenchmark(city_state) else try regenerate(city_state, INITIAL_SEED);
     try window_sdl3.runVisualLoop(&app);

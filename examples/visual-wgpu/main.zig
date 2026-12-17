@@ -94,7 +94,9 @@ pub fn main() !void {
     const gfx: *graphics.GraphicsDeviceService = @ptrCast(@alignCast(@constCast(entry.api_ptr)));
     const px = window_sdl3.pixelSize(&app);
     const target = try gfx.createSurface(1, if (px) |p| p.width else 1280, if (px) |p| p.height else 720);
-    defer _ = gfx.destroySurface(target);
+    defer if (graphics.getDeviceService(&app)) |service| {
+        _ = service.destroySurface(target);
+    };
 
     const pixels = checkerPixels();
     const checker = try graphics.createTextureRgba8(&app, 4, 4, &pixels);
