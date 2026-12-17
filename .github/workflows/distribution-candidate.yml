@@ -30,7 +30,9 @@ jobs:
       - name: Build and run the project-owned distribution template
         shell: bash
         run: |
+          git archive --format=tar.gz --prefix=zengy/ --output="$RUNNER_TEMP/zengy-sdk.tar.gz" HEAD
           cd template-zig
+          zig fetch --save=zengy "$RUNNER_TEMP/zengy-sdk.tar.gz"
           zig build test
           zig build dist
           python - <<'PY'

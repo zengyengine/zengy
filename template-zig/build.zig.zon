@@ -3,11 +3,7 @@
     .version = "0.1.0",
     .fingerprint = 0xe30c18d8500cb450,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{
-        // Replace with a local checkout path, or run `zig fetch --save` as
-        // described in README.md before building a published project.
-        .zengy = .{ .path = ".." },
-    },
+    .dependencies = .{},
     .paths = .{
         "build.zig",
         "build.zig.zon",

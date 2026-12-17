@@ -4,36 +4,20 @@ A small, headless-first starting point for a game built as an ordinary Zig
 project. It uses Zig Build for compilation, execution, testing, and packaging.
 It does not require the Zengy project-management CLI or an official package.
 
-## Requirements
-
-- Zig 0.17.1
-- A Zengy checkout (or a versioned Zengy source archive)
-
 ## Set up
 
-Inside the SDK repository this path resolves to its parent directory. After copying the template to a separate game repository, change the local `.path` to your checkout:
-
-```zig
-.zengy = .{ .path = ".." },
-```
-
-For a published project, let Zig add and fingerprint the versioned dependency:
+Install Zig 0.17.1 and copy the contents of this template into your game
+directory. From that directory, add the SDK and run the starter project:
 
 ```sh
-zig fetch --save https://github.com/zengyengine/zengy/archive/refs/tags/v0.4.0.tar.gz
-```
-
-The resulting dependency entry replaces the local path entry in
-`build.zig.zon`. The template intentionally does not pin a release hash before
-the corresponding release exists.
-
-## Use
-
-```sh
-zig build run
+zig fetch --save=zengy https://github.com/zengyengine/zengy/archive/6048c69e507342978358d72bf6eed834449b7589.tar.gz
 zig build test
-zig build
+zig build run
 ```
+
+Commit the updated `build.zig.zon` to your game repository. Subsequent builds
+resolve the recorded SDK dependency automatically. To develop against a local
+SDK checkout, set the `zengy` dependency to a relative path to that checkout.
 
 The `run` step advances a deterministic headless simulation and exits. Add
 desktop providers and a windowed bootstrap only when the game needs them. Add
