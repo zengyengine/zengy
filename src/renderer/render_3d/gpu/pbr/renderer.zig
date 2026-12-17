@@ -3661,9 +3661,9 @@ pub const PbrRenderer = struct {
                             while (true) {
                                 var iterator = self.custom_pipelines.iterator();
                                 var victim: ?u64 = null;
-                                while (iterator.next()) |entry| {
-                                    if (entry.value_ptr.*.eql(old_valid)) {
-                                        victim = entry.key_ptr.*;
+                                while (iterator.next()) |cache_entry| {
+                                    if (cache_entry.value_ptr.*.eql(old_valid)) {
+                                        victim = cache_entry.key_ptr.*;
                                         break;
                                     }
                                 }
