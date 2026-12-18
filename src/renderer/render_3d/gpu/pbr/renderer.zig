@@ -1883,12 +1883,15 @@ pub const PbrRenderer = struct {
     }
 
     fn isBatchCandidate(qm: layout.QueuedPbrDraw, mesh_has_skin_buffer: bool, transport: bool) bool {
+        const compatible_vertex = if (qm.custom_vs_wgsl) |src|
+            @import("shader_source.zig").isHookOnlyVertexShader(src)
+        else
+            true;
         return !transport and !mesh_has_skin_buffer and
-            qm.material.alpha_mode != .blend and
-            qm.material_type_id == 0 and qm.spec_key_hash == 0 and
-            qm.custom_vs_wgsl == null and qm.custom_fs_wgsl == null and qm.custom_uniforms == null and
+            qm.material.alpha_mode != .blend and qm.pipeline_state.phase != .transparent and
+            qm.pipeline_state.blend == .none and compatible_vertex and
             qm.joint_matrices == null and
-            std.meta.eql(qm.pipeline_state, .{});
+            (qm.material_type_id != 0 or std.meta.eql(qm.pipeline_state, .{}));
     }
 
     fn batchOrderKey(qm: layout.QueuedPbrDraw) u64 {
@@ -1897,6 +1900,8 @@ pub const PbrRenderer = struct {
         hasher.update(std.mem.asBytes(&qm.layers));
         hasher.update(std.mem.asBytes(&qm.tint));
         hasher.update(std.mem.asBytes(&qm.motion_history_valid));
+        hasher.update(std.mem.asBytes(&qm.material_type_id));
+        hasher.update(std.mem.asBytes(&qm.spec_key_hash));
         inline for (@typeInfo(pbr.StandardMaterial).@"struct".field_names) |field_name| {
             const value = @field(qm.material, field_name);
             hasher.update(std.mem.asBytes(&value));
@@ -1907,8 +1912,20 @@ pub const PbrRenderer = struct {
     fn canBatchDraws(a: layout.QueuedPbrDraw, b: layout.QueuedPbrDraw) bool {
         return a.mesh_asset == b.mesh_asset and a.layers == b.layers and
             a.motion_history_valid == b.motion_history_valid and
+            a.material_type_id == b.material_type_id and a.spec_key_hash == b.spec_key_hash and
+            a.material_handle == b.material_handle and
+            optionalBytesEqual(a.custom_vs_wgsl, b.custom_vs_wgsl) and
+            optionalBytesEqual(a.custom_fs_wgsl, b.custom_fs_wgsl) and
+            optionalBytesEqual(a.custom_uniforms, b.custom_uniforms) and
+            std.mem.eql(u8, a.vertex_entry, b.vertex_entry) and
+            std.mem.eql(u8, a.fragment_entry, b.fragment_entry) and
             std.meta.eql(a.tint, b.tint) and std.meta.eql(a.material, b.material) and
             std.meta.eql(a.pipeline_state, b.pipeline_state);
+    }
+
+    fn optionalBytesEqual(a: ?[]const u8, b: ?[]const u8) bool {
+        if (a) |left| return if (b) |right| std.mem.eql(u8, left, right) else false;
+        return b == null;
     }
 
     fn pushSlot(list: *std.ArrayList(u8), allocator: std.mem.Allocator, stride: u32, bytes: []const u8) !u32 {
@@ -2422,6 +2439,7 @@ pub const PbrRenderer = struct {
         is_skinned: bool,
         transport: bool,
         motion_vectors: bool,
+        instanced: bool = false,
     };
 
     const OwnedCustomPipelineRequest = struct {
@@ -2969,7 +2987,8 @@ pub const PbrRenderer = struct {
             (@as(u8, @intFromBool(req.motion_vectors)) << 3) |
             (@as(u8, @intFromBool(req.is_skinned)) << 4) |
             (@as(u8, @intFromBool(req.transport)) << 5) |
-            (@as(u8, @intFromBool(req.fs_wgsl != null)) << 6);
+            (@as(u8, @intFromBool(req.fs_wgsl != null)) << 6) |
+            (@as(u8, @intFromBool(req.instanced)) << 7);
         var slot_hasher = std.hash.Wyhash.init(0x5107CAFE);
         slot_hasher.update(std.mem.asBytes(&req.material_type_id));
         slot_hasher.update(&.{flags_byte});
@@ -3052,6 +3071,7 @@ pub const PbrRenderer = struct {
                     .is_skinned = target_req.is_skinned,
                     .transport = target_req.transport,
                     .motion_vectors = target_req.motion_vectors,
+                    .instanced = target_req.instanced,
                 }) catch |e| {
                     if (selected_key.spec_hash == ctx.pipe_key) {
                         ctx.err = e;
@@ -5177,8 +5197,19 @@ pub const PbrRenderer = struct {
             const dy = qm.model_matrix[13] - cam_p[1];
             const dz = qm.model_matrix[14] - cam_p[2];
             const mesh = self.base.meshes.get(@bitCast(qm.mesh_asset));
+            const custom_data = if (i < self.draw_custom_data.items.len) self.draw_custom_data.items[i] else DrawCustomData{};
+            const descriptor = if (self.material_registry) |registry|
+                (if (qm.material_handle) |handle| registry.getSlotDescriptor(handle) else null)
+            else
+                null;
+            const has_custom_layout = custom_data.bindings_len != 0 or custom_data.resources_len != 0 or
+                (if (descriptor) |d| d.bindings.len != 0 else false);
+            const has_motion_override = if (descriptor) |d|
+                d.compiled_motion_vs_wgsl != null or d.compiled_motion_fs_wgsl != null
+            else
+                false;
             const batchable = if (mesh) |m|
-                isBatchCandidate(qm, m.skin_buffer != null, self.screen_on)
+                !has_custom_layout and !has_motion_override and isBatchCandidate(qm, m.skin_buffer != null, self.screen_on)
             else
                 false;
             self.draw_order.appendAssumeCapacity(.{
@@ -5380,26 +5411,41 @@ pub const PbrRenderer = struct {
                     self.draw_custom_resources_pool.items[dcd.resources_start..][0..dcd.resources_len]
                 else
                     &.{};
-                const is_custom = (qm.custom_vs_wgsl != null or qm.custom_fs_wgsl != null or custom_bindings.len > 0);
+                const has_motion_shader = self.motion_vectors != null and
+                    (if (custom_desc_opt) |d| d.compiled_motion_vs_wgsl != null or d.compiled_motion_fs_wgsl != null else false);
+                const is_custom = qm.custom_vs_wgsl != null or qm.custom_fs_wgsl != null or
+                    custom_bindings.len > 0 or has_motion_shader;
                 const want: gpu.RenderPipelineHandle = if (is_custom) blk: {
-                    const vs_entry = if (!std.mem.eql(u8, qm.vertex_entry, "main"))
+                    // The motion variant is rendered with the color pass into the
+                    // motion attachment. Its shaders must match that MRT layout.
+                    const motion_desc = if (self.motion_vectors != null) custom_desc_opt else null;
+                    const motion_vs = if (motion_desc) |d| d.compiled_motion_vs_wgsl else null;
+                    const motion_fs = if (motion_desc) |d| d.compiled_motion_fs_wgsl else null;
+                    const vs_entry = if (motion_vs != null)
+                        motion_desc.?.shaders.motion_vertex_entry
+                    else if (!std.mem.eql(u8, qm.vertex_entry, "main"))
                         qm.vertex_entry
                     else if (custom_desc_opt) |d|
                         d.shaders.vertex_entry
                     else
                         qm.vertex_entry;
-                    const fs_entry = if (!std.mem.eql(u8, qm.fragment_entry, "main"))
+                    const fs_entry = if (motion_fs != null)
+                        motion_desc.?.shaders.motion_fragment_entry
+                    else if (!std.mem.eql(u8, qm.fragment_entry, "main"))
                         qm.fragment_entry
                     else if (custom_desc_opt) |d|
                         d.shaders.fragment_entry
                     else
                         qm.fragment_entry;
+                    var variant_hash = std.hash.Wyhash.init(qm.spec_key_hash);
+                    if (motion_vs) |src| variant_hash.update(src);
+                    if (motion_fs) |src| variant_hash.update(src);
                     break :blk (try self.resolveCustomPipeline(g, .{
                         .material_type_id = qm.material_type_id,
-                        .spec_key_hash = qm.spec_key_hash,
+                        .spec_key_hash = if (motion_vs != null or motion_fs != null) variant_hash.final() else qm.spec_key_hash,
                         .pass_kind = if (transport != null) .screen_transport else .forward,
-                        .vs_wgsl = qm.custom_vs_wgsl,
-                        .fs_wgsl = qm.custom_fs_wgsl,
+                        .vs_wgsl = motion_vs orelse qm.custom_vs_wgsl,
+                        .fs_wgsl = motion_fs orelse qm.custom_fs_wgsl,
                         .vertex_entry = vs_entry,
                         .fragment_entry = fs_entry,
                         .bindings = custom_bindings,
@@ -5411,6 +5457,7 @@ pub const PbrRenderer = struct {
                         .is_skinned = is_skinned,
                         .transport = transport != null,
                         .motion_vectors = self.motion_vectors != null,
+                        .instanced = is_instanced,
                     })).?;
                 } else if (is_instanced)
                     (if (self.motion_vectors != null)
@@ -5861,4 +5908,30 @@ test "custom uniform slots include shadow and prepass-only shaders" {
     try std.testing.expect(PbrRenderer.needsCustomSlot(false, .{ .prepass_vs_wgsl = "vertex" }));
     try std.testing.expect(PbrRenderer.needsCustomSlot(false, .{ .prepass_fs_wgsl = "fragment" }));
     try std.testing.expect(PbrRenderer.needsCustomSlot(false, .{ .bindings_len = 1 }));
+}
+
+test "custom batches require identical material state and shader sources" {
+    const draw = layout.QueuedPbrDraw{
+        .entity_key = 1,
+        .mesh_asset = 1,
+        .model_matrix = @splat(0),
+        .prev_model_matrix = @splat(0),
+        .mvp_matrix = @splat(0),
+        .motion_history_valid = false,
+        .material = .{},
+        .tint = @splat(1),
+        .material_type_id = 7,
+        .custom_vs_wgsl = "fn zengy_vertex_deform() {}",
+        .custom_uniforms = "same",
+    };
+    try std.testing.expect(PbrRenderer.isBatchCandidate(draw, false, false));
+    var other = draw;
+    other.entity_key = 2;
+    try std.testing.expect(PbrRenderer.canBatchDraws(draw, other));
+    other.custom_uniforms = "different";
+    try std.testing.expect(!PbrRenderer.canBatchDraws(draw, other));
+    other = draw;
+    other.custom_vs_wgsl = "@vertex fn main() {}";
+    try std.testing.expect(!PbrRenderer.isBatchCandidate(other, false, false));
+    try std.testing.expect(!PbrRenderer.isBatchCandidate(draw, true, false));
 }

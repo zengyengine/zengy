@@ -219,3 +219,14 @@ test "composeExtendedPbrVertex and Fragment require explicit hook anchors and in
         composeExtendedPbrFragment(std.testing.allocator, "fn main_1() {}", fs_hook),
     );
 }
+
+test "instanced vertex shader accepts deformation hooks" {
+    const source = try composeExtendedPbrVertex(
+        std.testing.allocator,
+        "var local_pos = vec4<f32>(in_pos, 1.0);\nlet local_norm = in_normal;\n// @zengy:hook vertex_deform\nlet previous_clip = instance.prev_mvp * local_pos;",
+        "fn zengy_vertex_deform(p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>) -> vec3<f32> { return p; }",
+    );
+    defer std.testing.allocator.free(source);
+    try std.testing.expect(std.mem.indexOf(u8, source, "local_pos = vec4<f32>(zengy_vertex_deform") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "instance.prev_mvp * local_pos") != null);
+}

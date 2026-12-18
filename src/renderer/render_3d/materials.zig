@@ -22,7 +22,12 @@ pub const ShaderStages = struct {
     prepass_fragment: ?ShaderHandle = null,
     prepass_vertex_entry: []const u8 = "vs_main",
     prepass_fragment_entry: []const u8 = "fs_main",
+    /// Optional vertex variant for the lit pass when the motion attachment is enabled.
+    /// A full shader must match the forward vertex interface.
     motion_vertex: ?ShaderHandle = null,
+    /// Optional fragment variant for the lit pass with motion enabled.
+    /// Full shaders must output color and motion at the active pass locations
+    /// (location 1 for forward, location 4 for screen transport).
     motion_fragment: ?ShaderHandle = null,
     motion_vertex_entry: []const u8 = "vs_main",
     motion_fragment_entry: []const u8 = "fs_main",

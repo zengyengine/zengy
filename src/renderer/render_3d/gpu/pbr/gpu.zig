@@ -167,6 +167,7 @@ pub const Gpu = struct {
     l_material_custom: gpu.BindGroupLayoutHandle = undefined,
     l_vs_pbr: gpu.BindGroupLayoutHandle = undefined,
     l_vs_pbr_instanced: gpu.BindGroupLayoutHandle = undefined,
+    pbr_custom_instanced_pl: gpu.PipelineLayoutHandle = undefined,
     l_vs_pbr_skinned: gpu.BindGroupLayoutHandle = undefined,
     l_frame: gpu.BindGroupLayoutHandle = undefined,
     l_fs_pbr: gpu.BindGroupLayoutHandle = undefined,
@@ -568,6 +569,7 @@ pub const Gpu = struct {
         // --- lit pass pipelines
         const pbr_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr, self.l_frame, self.l_fs_pbr });
         self.pbr_custom_pl = try self.newPipelineLayout(&.{ self.l_material_custom, self.l_vs_pbr, self.l_frame, self.l_fs_pbr });
+        self.pbr_custom_instanced_pl = try self.newPipelineLayout(&.{ self.l_material_custom, self.l_vs_pbr_instanced, self.l_frame, self.l_fs_pbr });
         self.pbr_opaque = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, false, false, true);
         self.pbr_double_sided = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, false, false, true);
         self.pbr_blend = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, true, false, false, true);
@@ -1078,6 +1080,7 @@ pub const Gpu = struct {
         is_skinned: bool = false,
         transport: bool = false,
         motion_vectors: bool = false,
+        instanced: bool = false,
     };
 
     /// Computes a deterministic 64-bit hash over `bindings` matching `MaterialSpecializationKey.fromDescriptor`.
@@ -1087,7 +1090,7 @@ pub const Gpu = struct {
         for (bindings) |b| {
             bh.update(std.mem.asBytes(&b.group));
             bh.update(std.mem.asBytes(&b.binding));
-            bh.update(std.mem.asBytes(&@intFromEnum(b.kind)));
+            bh.update(std.mem.asBytes(&@backingInt(b.kind)));
             bh.update(std.mem.asBytes(&b.min_size));
             bh.update(std.mem.asBytes(&b.visibility.vertex));
             bh.update(std.mem.asBytes(&b.visibility.fragment));
@@ -1384,7 +1387,7 @@ pub const Gpu = struct {
     /// Attempts to compile a custom material render pipeline without falling back on error,
     /// allowing callers to preserve the last valid revision on hot-reload failure.
     pub fn tryCompileCustomPipeline(self: *Gpu, opts: CustomPipelineOptions) !gpu.RenderPipelineHandle {
-        const pl = try self.getOrCreateCustomPipelineLayout(opts.bindings_hash, opts.bindings, opts.is_skinned, opts.pass_kind);
+        const pl = if (opts.instanced) self.pbr_custom_instanced_pl else try self.getOrCreateCustomPipelineLayout(opts.bindings_hash, opts.bindings, opts.is_skinned, opts.pass_kind);
         const vbufs = if (opts.is_skinned) &skinned_mesh_vertex_buffers else &mesh_vertex_buffers;
         const cull_mode: gpu.CullMode = if (opts.double_sided_fallback) .none else switch (opts.pipeline_state.cull) {
             .none => .none,
@@ -1446,7 +1449,7 @@ pub const Gpu = struct {
             },
         };
         const depth_write = opts.pipeline_state.depth_write and (effective_blend == .none);
-        const default_vs = if (opts.is_skinned) self.m_pbr_skinned_vs else self.m_pbr_vs;
+        const default_vs = if (opts.instanced) self.m_pbr_instanced_vs else if (opts.is_skinned) self.m_pbr_skinned_vs else self.m_pbr_vs;
         const default_fs = if (opts.transport) (self.m_pbr_screen_fs orelse self.m_pbr_fs) else self.m_pbr_fs;
 
         var composed_vs: ?[]u8 = null;
@@ -1455,7 +1458,7 @@ pub const Gpu = struct {
         var vs_entry: []const u8 = "main";
         if (opts.vs_wgsl) |src| {
             if (shader_source.isHookOnlyVertexShader(src)) {
-                const base_vs = if (opts.is_skinned) sh.pbr_skinned_vs else sh.pbr_vs;
+                const base_vs = if (opts.instanced) sh.pbr_instanced_vs else if (opts.is_skinned) sh.pbr_skinned_vs else sh.pbr_vs;
                 composed_vs = try shader_source.composeExtendedPbrVertex(self.allocator, base_vs, src);
                 vs_mod = try self.newShader("custom vs (extended)", composed_vs.?);
                 vs_entry = "main";
