@@ -7,6 +7,7 @@
 const std = @import("std");
 const engine = @import("engine");
 const materials = @import("materials.zig");
+const shader_buffer = @import("shader_buffer.zig");
 
 /// Generational handle to a `StandardMaterial` in `MaterialRegistry`.
 pub const MaterialHandle = packed struct(u64) {
@@ -75,8 +76,16 @@ const MaterialSlot = struct {
     typed_index: u32 = 0,
     typed_generation: u32 = 0,
     packed_uniforms: ?[]u8 = null,
+    custom_resources: ?[]materials.CustomResourceBinding = null,
     mat: StandardMaterial = .{},
 };
+
+fn freeCustomResources(allocator: std.mem.Allocator, res: []materials.CustomResourceBinding) void {
+    for (res) |r| {
+        if (r.uniform_bytes.len > 0) allocator.free(r.uniform_bytes);
+    }
+    allocator.free(res);
+}
 
 /// Resource storing `StandardMaterial`, `ExtendedMaterial`, and custom typed materials
 /// behind unified generational `MaterialHandle`s.
@@ -99,6 +108,7 @@ pub const MaterialRegistry = struct {
     pub fn deinit(self: *MaterialRegistry) void {
         for (self.slots.items) |*slot| {
             if (slot.packed_uniforms) |buf| self.allocator.free(buf);
+            if (slot.custom_resources) |res| freeCustomResources(self.allocator, res);
         }
         self.slots.deinit(self.allocator);
         self.slots = .empty;
@@ -112,6 +122,7 @@ pub const MaterialRegistry = struct {
                 if (slot.generation == 0) slot.generation = 1;
                 slot.alive = true;
                 slot.dirty = true;
+                slot.custom_resources = null;
                 slot.mat = mat;
                 return .{ .index = @intCast(i), .generation = slot.generation };
             }
@@ -156,6 +167,10 @@ pub const MaterialRegistry = struct {
             self.allocator.free(buf);
             slot.packed_uniforms = null;
         }
+        if (slot.custom_resources) |res| {
+            freeCustomResources(self.allocator, res);
+            slot.custom_resources = null;
+        }
         slot.type_id = 0;
         slot.typed_index = 0;
         slot.typed_generation = 0;
@@ -177,6 +192,87 @@ pub const MaterialRegistry = struct {
     /// Updates compiled shader WGSL sources for `T` and bumps its shader revision.
     pub fn updateShaderSources(self: *MaterialRegistry, comptime T: type, vs_wgsl: ?[]const u8, fs_wgsl: ?[]const u8) !bool {
         return self.typed.updateShaderSources(T, vs_wgsl, fs_wgsl);
+    }
+
+    /// Updates compiled WGSL sources and revisions for any registered material descriptor
+    /// referencing `shader_id` across forward, shadow, prepass, or motion shader stages.
+    pub fn updateShaderSourcesById(self: *MaterialRegistry, shader_id: u64, wgsl_source: []const u8, new_revision: u32) !usize {
+        if (shader_id == 0) return 0;
+        var updated: usize = 0;
+        for (self.typed.types.items) |*known| {
+            var matched = false;
+            const alloc = self.typed.allocator;
+            if (known.descriptor.shaders.vertex.id == shader_id) {
+                const copy = try alloc.dupe(u8, wgsl_source);
+                if (known.descriptor.compiled_vs_wgsl) |old| alloc.free(old);
+                known.descriptor.compiled_vs_wgsl = copy;
+                known.descriptor.shaders.vertex.revision = if (new_revision != 0) new_revision else known.descriptor.shaders.vertex.revision +% 1;
+                matched = true;
+            }
+            if (known.descriptor.shaders.fragment.id == shader_id) {
+                const copy = try alloc.dupe(u8, wgsl_source);
+                if (known.descriptor.compiled_fs_wgsl) |old| alloc.free(old);
+                known.descriptor.compiled_fs_wgsl = copy;
+                known.descriptor.shaders.fragment.revision = if (new_revision != 0) new_revision else known.descriptor.shaders.fragment.revision +% 1;
+                matched = true;
+            }
+            if (known.descriptor.shaders.shadow_vertex) |*sv| {
+                if (sv.id == shader_id) {
+                    const copy = try alloc.dupe(u8, wgsl_source);
+                    if (known.descriptor.compiled_shadow_vs_wgsl) |old| alloc.free(old);
+                    known.descriptor.compiled_shadow_vs_wgsl = copy;
+                    sv.revision = if (new_revision != 0) new_revision else sv.revision +% 1;
+                    matched = true;
+                }
+            }
+            if (known.descriptor.shaders.shadow_fragment) |*sf| {
+                if (sf.id == shader_id) {
+                    const copy = try alloc.dupe(u8, wgsl_source);
+                    if (known.descriptor.compiled_shadow_fs_wgsl) |old| alloc.free(old);
+                    known.descriptor.compiled_shadow_fs_wgsl = copy;
+                    sf.revision = if (new_revision != 0) new_revision else sf.revision +% 1;
+                    matched = true;
+                }
+            }
+            if (known.descriptor.shaders.prepass_vertex) |*pv| {
+                if (pv.id == shader_id) {
+                    const copy = try alloc.dupe(u8, wgsl_source);
+                    if (known.descriptor.compiled_prepass_vs_wgsl) |old| alloc.free(old);
+                    known.descriptor.compiled_prepass_vs_wgsl = copy;
+                    pv.revision = if (new_revision != 0) new_revision else pv.revision +% 1;
+                    matched = true;
+                }
+            }
+            if (known.descriptor.shaders.prepass_fragment) |*pf| {
+                if (pf.id == shader_id) {
+                    const copy = try alloc.dupe(u8, wgsl_source);
+                    if (known.descriptor.compiled_prepass_fs_wgsl) |old| alloc.free(old);
+                    known.descriptor.compiled_prepass_fs_wgsl = copy;
+                    pf.revision = if (new_revision != 0) new_revision else pf.revision +% 1;
+                    matched = true;
+                }
+            }
+            if (known.descriptor.shaders.motion_vertex) |*mv| {
+                if (mv.id == shader_id) {
+                    const copy = try alloc.dupe(u8, wgsl_source);
+                    if (known.descriptor.compiled_motion_vs_wgsl) |old| alloc.free(old);
+                    known.descriptor.compiled_motion_vs_wgsl = copy;
+                    mv.revision = if (new_revision != 0) new_revision else mv.revision +% 1;
+                    matched = true;
+                }
+            }
+            if (known.descriptor.shaders.motion_fragment) |*mf| {
+                if (mf.id == shader_id) {
+                    const copy = try alloc.dupe(u8, wgsl_source);
+                    if (known.descriptor.compiled_motion_fs_wgsl) |old| alloc.free(old);
+                    known.descriptor.compiled_motion_fs_wgsl = copy;
+                    mf.revision = if (new_revision != 0) new_revision else mf.revision +% 1;
+                    matched = true;
+                }
+            }
+            if (matched) updated += 1;
+        }
+        return updated;
     }
 
     /// Unregisters a previously registered custom or `ExtendedMaterial` type.
@@ -224,6 +320,7 @@ pub const MaterialRegistry = struct {
                 slot.typed_index = th.index;
                 slot.typed_generation = th.generation;
                 slot.packed_uniforms = packed_buf;
+                slot.custom_resources = null;
                 slot.mat = base_mat;
                 return .{ .index = @intCast(i), .generation = slot.generation };
             }
@@ -312,6 +409,59 @@ pub const MaterialRegistry = struct {
             if (known.type_id == tid) return known.descriptor;
         }
         return null;
+    }
+
+    /// Replaces the custom resource bindings owned by `handle`, freeing any previous bindings.
+    pub fn setCustomResources(
+        self: *MaterialRegistry,
+        handle: MaterialHandle,
+        resources: []const materials.CustomResourceBinding,
+    ) !bool {
+        if (handle.index >= self.slots.items.len) return false;
+        const slot = &self.slots.items[handle.index];
+        if (!slot.alive or slot.generation != handle.generation) return false;
+
+        if (resources.len == 0) {
+            if (slot.custom_resources) |old| {
+                freeCustomResources(self.allocator, old);
+                slot.custom_resources = null;
+            }
+            slot.dirty = true;
+            slot.revision +%= 1;
+            return true;
+        }
+
+        const copy = try self.allocator.alloc(materials.CustomResourceBinding, resources.len);
+        var copied: usize = 0;
+        errdefer {
+            for (copy[0..copied]) |r| {
+                if (r.uniform_bytes.len > 0) self.allocator.free(r.uniform_bytes);
+            }
+            self.allocator.free(copy);
+        }
+        for (resources, 0..) |r, i| {
+            copy[i] = r;
+            if (r.uniform_bytes.len > 0) {
+                copy[i].uniform_bytes = try self.allocator.dupe(u8, r.uniform_bytes);
+            }
+            copied += 1;
+        }
+
+        if (slot.custom_resources) |old| {
+            freeCustomResources(self.allocator, old);
+        }
+        slot.custom_resources = copy;
+        slot.dirty = true;
+        slot.revision +%= 1;
+        return true;
+    }
+
+    /// Returns the custom resource bindings for `handle`, or an empty slice if none/invalid.
+    pub fn getSlotCustomResources(self: *const MaterialRegistry, handle: MaterialHandle) []const materials.CustomResourceBinding {
+        if (handle.index >= self.slots.items.len) return &.{};
+        const slot = &self.slots.items[handle.index];
+        if (!slot.alive or slot.generation != handle.generation) return &.{};
+        return slot.custom_resources orelse &.{};
     }
 };
 
@@ -829,6 +979,13 @@ pub const GpuGiInput = struct {
     rays_per_probe: u32 = 32,
     probes_per_frame: u32 = 2,
 };
+/// Binds a `ShaderBufferHandle` to a WGSL bind group and binding index.
+pub const ShaderBufferBinding = struct {
+    group: u32,
+    binding: u32,
+    buffer: shader_buffer.ShaderBufferHandle,
+};
+
 pub const ExtractedPbrFrame = struct {
     gpu_gi: GpuGiInput = .{},
     dynamic_gi: DynamicGiGrid = .{},
@@ -837,6 +994,8 @@ pub const ExtractedPbrFrame = struct {
     viewport_origin: [2]u32 = .{ 0, 0 },
     /// Physical-pixel extent of this view and its intermediate render targets.
     viewport_size: [2]u32 = .{ 1280, 720 },
+    /// MSAA sample count for the forward pass.
+    sample_count: u8 = 1,
     camera_position: [3]f32 = .{ 0, 0, 0 },
     camera_forward: [3]f32 = .{ 0, 0, -1 },
     view_matrix: [16]f32 = .{
@@ -866,6 +1025,8 @@ pub const ExtractedPbrFrame = struct {
     spot_lights: []const ExtractedSpotLight = &.{},
     rect_lights: []const ExtractedRectLight = &.{},
     reflection_probes: []const ExtractedReflectionProbe = &.{},
+    compute_dispatches: []const materials.ComputeDispatchDesc = &.{},
+    shader_buffer_bindings: []const ShaderBufferBinding = &.{},
     dt: f32 = 0.0,
 };
 
@@ -905,6 +1066,23 @@ pub const PbrBackendVTable = struct {
     ) void = null,
     /// Optional shader entry points for the next custom material submission.
     setCustomShaderEntries: ?*const fn (ctx: *anyopaque, vertex_entry: []const u8, fragment_entry: []const u8) void = null,
+    /// Optional: sets pass-specific custom WGSL overrides and entry points for the next `submitLitMesh` or `submitShadowCaster` call.
+    setCustomPassShaders: ?*const fn (
+        ctx: *anyopaque,
+        pass: materials.PassKind,
+        vertex_entry: []const u8,
+        fragment_entry: []const u8,
+        vs_wgsl: ?[]const u8,
+        fs_wgsl: ?[]const u8,
+    ) void = null,
+    /// Optional: sets custom binding declarations and resolved custom resources for the next draw call.
+    setCustomBindings: ?*const fn (
+        ctx: *anyopaque,
+        bindings: []const materials.BindingDesc,
+        resources: []const materials.CustomResourceBinding,
+    ) void = null,
+    /// Optional: submits a compute dispatch recorded for the current frame.
+    dispatchCompute: ?*const fn (ctx: *anyopaque, desc: materials.ComputeDispatchDesc) anyerror!void = null,
     endPbrFrame: *const fn (ctx: *anyopaque) anyerror!void,
 };
 
@@ -942,4 +1120,56 @@ test "MaterialRegistry: 10k updateTyped calls keep shader revision constant and 
         try std.testing.expect(reg.remove(tmp));
     }
     try std.testing.expectEqual(@as(usize, 1), reg.typed.slots.items.len);
+}
+
+test "MaterialRegistry.updateShaderSourcesById and setCustomResources" {
+    const CustomPassMat = struct {
+        gain: f32 = 1.0,
+    };
+    var reg = try MaterialRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+
+    try reg.registerType(CustomPassMat, .{
+        .name = "custom_pass_mat",
+        .shaders = .{
+            .vertex = .{ .id = 100, .revision = 1 },
+            .fragment = .{ .id = 200, .revision = 1 },
+            .shadow_vertex = .{ .id = 101, .revision = 1 },
+            .prepass_fragment = .{ .id = 202, .revision = 1 },
+        },
+    });
+    const h = try reg.addTyped(CustomPassMat, .{});
+
+    try std.testing.expectEqual(@as(usize, 1), try reg.updateShaderSourcesById(200, "fs_v2", 4));
+    try std.testing.expectEqual(@as(usize, 1), try reg.updateShaderSourcesById(101, "shadow_vs_v2", 5));
+    try std.testing.expectEqual(@as(usize, 1), try reg.updateShaderSourcesById(202, "prepass_fs_v2", 6));
+    try std.testing.expectEqual(@as(usize, 0), try reg.updateShaderSourcesById(999, "unused", 2));
+
+    const desc = reg.getSlotDescriptor(h).?;
+    try std.testing.expectEqualStrings("fs_v2", desc.compiled_fs_wgsl.?);
+    try std.testing.expectEqual(@as(u32, 4), desc.shaders.fragment.revision);
+    try std.testing.expectEqualStrings("shadow_vs_v2", desc.compiled_shadow_vs_wgsl.?);
+    try std.testing.expectEqual(@as(u32, 5), desc.shaders.shadow_vertex.?.revision);
+    try std.testing.expectEqualStrings("prepass_fs_v2", desc.compiled_prepass_fs_wgsl.?);
+    try std.testing.expectEqual(@as(u32, 6), desc.shaders.prepass_fragment.?.revision);
+
+    try std.testing.expect(try reg.setCustomResources(h, &.{
+        .{ .group = 2, .binding = 0, .kind = .sampled_texture, .texture_id = 42 },
+        .{ .group = 2, .binding = 1, .kind = .uniform_bytes, .uniform_bytes = "abcd" },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), reg.getSlotCustomResources(h).len);
+    try std.testing.expectEqual(@as(u64, 42), reg.getSlotCustomResources(h)[0].texture_id);
+    try std.testing.expectEqualStrings("abcd", reg.getSlotCustomResources(h)[1].uniform_bytes);
+
+    // Updating replaces and frees previous owned slices.
+    try std.testing.expect(try reg.setCustomResources(h, &.{
+        .{ .group = 2, .binding = 2, .kind = .sampler, .sampler_id = 99 },
+    }));
+    try std.testing.expectEqual(@as(usize, 1), reg.getSlotCustomResources(h).len);
+    try std.testing.expectEqual(@as(u64, 99), reg.getSlotCustomResources(h)[0].sampler_id);
+
+    const frame = ExtractedPbrFrame{};
+    try std.testing.expectEqual(@as(u8, 1), frame.sample_count);
+    try std.testing.expectEqual(@as(usize, 0), frame.compute_dispatches.len);
+    try std.testing.expectEqual(@as(usize, 0), frame.shader_buffer_bindings.len);
 }

@@ -50,7 +50,8 @@ fn main(
     _ = in_normal;
     var out: VertexOutput;
     out.v_uv = in_uv;
-    let skinned_pos = skinPosition(in_pos, in_joints, in_weights);
+    var skinned_pos = skinPosition(in_pos, in_joints, in_weights);
+    // @zengy:hook vertex_deform
     out.gl_Position = global.light_mvp * vec4<f32>(skinned_pos, 1.0);
     return out;
 }

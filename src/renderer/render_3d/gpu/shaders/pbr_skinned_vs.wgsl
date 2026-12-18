@@ -66,8 +66,9 @@ fn main(
         if (w.w > 0.0) { skin_mat += joint_matrices[base + in_joints.w] * (w.w * inv_w); }
     }
 
-    let local_pos = skin_mat * vec4<f32>(in_pos, 1.0);
+    var local_pos = skin_mat * vec4<f32>(in_pos, 1.0);
     let local_norm = (mat3x3<f32>(skin_mat[0].xyz, skin_mat[1].xyz, skin_mat[2].xyz) * in_normal);
+    // @zengy:hook vertex_deform
 
     let wp = global.model * local_pos;
     let world_normal = normalize(mat3x3<f32>(global.normal_matrix[0].xyz, global.normal_matrix[1].xyz, global.normal_matrix[2].xyz) * local_norm);

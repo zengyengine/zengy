@@ -2080,6 +2080,7 @@ fn main_1() {
             roughness_18 = pow(clamp(((_e230 * _e231) + _e233), 0.0000041f, 1f), 0.25f);
         }
     }
+    // @zengy:hook surface_modify
     let _e241 = global_4.mat_params;
     let _e244 = global_4.mat_params;
     let _e248 = albedo_a;
@@ -2642,6 +2643,7 @@ fn main_1() {
             color = mix(_e1215, _e1216.xyz, vec3(clamp(_e1218, 0f, 1f)));
         }
     }
+    // @zengy:hook post_lighting
     let _e1224 = color;
     let _e1225 = global_4.layer_info;
     let _e1227 = (_e1224 * _e1225.z);

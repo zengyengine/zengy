@@ -37,6 +37,8 @@ pub const materials = @import("materials.zig");
 pub const material_layout = @import("material_layout.zig");
 pub const shaders = @import("shaders.zig");
 pub const shader_buffer = @import("shader_buffer.zig");
+pub const pipeline_cache = @import("pipeline_cache.zig");
+pub const wesl_library = @import("wesl_library.zig");
 pub const ibl = @import("ibl.zig");
 pub const cluster = @import("cluster.zig");
 
@@ -81,6 +83,7 @@ pub const MeshRef = struct {
     bounds_offset: [3]f32 = .{ 0.0, 0.0, 0.0 },
     bounds_override: bool = false,
     color: [4]f32 = .{ 1.0, 1.0, 1.0, 1.0 },
+    vertex_layout_hash: u64 = 0,
 };
 
 /// Maximum number of pre-authored lower-detail meshes attached to one `MeshRef`.
@@ -151,11 +154,21 @@ pub const ExtractedMeshDraw = struct {
     material_type_id: u64 = 0,
     spec_key_hash: u64 = 0,
     pipeline_state: materials.MaterialPipelineState = .{},
+    bounds_expansion: f32 = 0.0,
     custom_uniforms: ?[]const u8 = null,
     custom_vs_wgsl: ?[]const u8 = null,
     custom_fs_wgsl: ?[]const u8 = null,
     vertex_entry: []const u8 = "main",
     fragment_entry: []const u8 = "main",
+    custom_prepass_vs_wgsl: ?[]const u8 = null,
+    custom_prepass_fs_wgsl: ?[]const u8 = null,
+    prepass_vertex_entry: []const u8 = "main",
+    prepass_fragment_entry: []const u8 = "main",
+    custom_bindings: []const materials.BindingDesc = &.{},
+    custom_resources: []const materials.CustomResourceBinding = &.{},
+    is_skinned: bool = false,
+    sample_count: u8 = 1,
+    vertex_layout_hash: u64 = 0,
     resolved_material: ?pbr.StandardMaterial = null,
     bounds_radius: f32 = 0.0,
     layers: u32 = pbr.DEFAULT_LAYER,
@@ -169,8 +182,22 @@ pub const ShadowCasterDraw = struct {
     material_handle: ?pbr.MaterialHandle = null,
     material_type_id: u64 = 0,
     material_revision: u32 = 0,
+    spec_key_hash: u64 = 0,
+    pipeline_state: materials.MaterialPipelineState = .{},
+    bounds_expansion: f32 = 0.0,
+    custom_uniforms: ?[]const u8 = null,
+    custom_shadow_vs_wgsl: ?[]const u8 = null,
+    custom_shadow_fs_wgsl: ?[]const u8 = null,
+    shadow_vertex_entry: []const u8 = "main",
+    shadow_fragment_entry: []const u8 = "main",
+    custom_bindings: []const materials.BindingDesc = &.{},
+    custom_resources: []const materials.CustomResourceBinding = &.{},
+    is_skinned: bool = false,
+    sample_count: u8 = 1,
+    vertex_layout_hash: u64 = 0,
     resolved_material: ?pbr.StandardMaterial = null,
     layers: u32 = pbr.DEFAULT_LAYER,
+    joint_matrices: ?[]const [16]f32 = null,
 };
 
 /// Extracts visible 3D meshes, lights, environment, and post-processing state for GPU submission.
@@ -181,9 +208,14 @@ pub const Render3DService = struct {
     };
 
     allocator: std.mem.Allocator,
-    shader_cache: shaders.ShaderReloadCache,
+    shader_lib: shaders.ShaderLibrary,
+    shader_reload_cache: shaders.ShaderReloadCache,
     shader_validator: ?shaders.ShaderReloadCache.Validator = null,
     shader_validator_context: ?*anyopaque = null,
+    shader_buffers: shader_buffer.ShaderBufferRegistry,
+    pipeline_cache: pipeline_cache.PipelineCache,
+    compute_dispatches: std.ArrayList(materials.ComputeDispatchDesc) = .empty,
+    shader_uri_ids: std.StringHashMapUnmanaged(u64) = .empty,
     extracted_draws: std.ArrayList(ExtractedMeshDraw),
     shadow_casters: std.ArrayList(ShadowCasterDraw) = .empty,
     directional_lights: std.ArrayList(pbr.ExtractedDirectionalLight) = .empty,
@@ -198,6 +230,7 @@ pub const Render3DService = struct {
     asset_event_sub_id: ?u64 = null,
     active_cameras: usize,
     culled_count: usize,
+    sample_count: u8 = 1,
     lod_frame_index: u64 = 0,
     lod_history: std.AutoHashMapUnmanaged(u128, LodHistory) = .empty,
     stale_lod_keys: std.ArrayList(u128) = .empty,
@@ -210,11 +243,23 @@ pub const Render3DService = struct {
     view_proj: math3d.Mat4,
     viewport_aspect: f32,
 
-    /// Initializes an empty `Render3DService` with a default 16:9 viewport aspect ratio.
-    pub fn init(allocator: std.mem.Allocator) Render3DService {
+    /// Initializes a `Render3DService` with built-in WESL modules, shader reload cache,
+    /// storage buffer registry, pipeline specialization cache, and a default 16:9 viewport aspect ratio.
+    pub fn init(allocator: std.mem.Allocator) !Render3DService {
+        var shader_lib = shaders.ShaderLibrary.init(allocator);
+        errdefer shader_lib.deinit();
+        try wesl_library.registerBuiltinModules(&shader_lib);
+
+        var reload_cache = shaders.ShaderReloadCache.init(allocator);
+        errdefer reload_cache.deinit();
+        try wesl_library.registerBuiltinModules(&reload_cache.library);
+
         return .{
             .allocator = allocator,
-            .shader_cache = shaders.ShaderReloadCache.init(allocator),
+            .shader_lib = shader_lib,
+            .shader_reload_cache = reload_cache,
+            .shader_buffers = shader_buffer.ShaderBufferRegistry.init(allocator),
+            .pipeline_cache = pipeline_cache.PipelineCache.init(allocator, null),
             .extracted_draws = .empty,
             .camera_culling_pool = culling_contracts.CameraCullingPool.init(allocator),
             .active_cameras = 0,
@@ -224,9 +269,17 @@ pub const Render3DService = struct {
         };
     }
 
-    /// Releases extracted draw/light lists and frees any queued asset event strings.
+    /// Releases extracted draw/light lists, shader caches, pipeline cache, and queued asset events.
     pub fn deinit(self: *Render3DService) void {
-        self.shader_cache.deinit();
+        self.clearComputeDispatches();
+        self.compute_dispatches.deinit(self.allocator);
+        var uri_it = self.shader_uri_ids.keyIterator();
+        while (uri_it.next()) |k| self.allocator.free(k.*);
+        self.shader_uri_ids.deinit(self.allocator);
+        self.pipeline_cache.deinit(null);
+        self.shader_buffers.deinit();
+        self.shader_reload_cache.deinit();
+        self.shader_lib.deinit();
         self.extracted_draws.deinit(self.allocator);
         self.shadow_casters.deinit(self.allocator);
         self.directional_lights.deinit(self.allocator);
@@ -242,6 +295,141 @@ pub const Render3DService = struct {
             if (ev.error_name) |err| self.allocator.free(err);
         }
         self.pending_asset_events.deinit(self.allocator);
+    }
+
+    fn cloneComputeDispatch(self: *Render3DService, desc: materials.ComputeDispatchDesc) !materials.ComputeDispatchDesc {
+        var cloned = desc;
+        if (@hasField(materials.ComputeDispatchDesc, "bindings")) {
+            if (desc.bindings.len > 0) {
+                cloned.bindings = try self.allocator.dupe(materials.BindingDesc, desc.bindings);
+            } else {
+                cloned.bindings = &.{};
+            }
+        }
+        if (@hasField(materials.ComputeDispatchDesc, "resources")) {
+            if (desc.resources.len > 0) {
+                const res_copy = try self.allocator.alloc(materials.CustomResourceBinding, desc.resources.len);
+                var copied: usize = 0;
+                errdefer {
+                    for (res_copy[0..copied]) |r| {
+                        if (r.uniform_bytes.len > 0) self.allocator.free(r.uniform_bytes);
+                    }
+                    self.allocator.free(res_copy);
+                    if (@hasField(materials.ComputeDispatchDesc, "bindings") and cloned.bindings.len > 0) {
+                        self.allocator.free(cloned.bindings);
+                    }
+                }
+                for (desc.resources, 0..) |r, i| {
+                    res_copy[i] = r;
+                    if (r.uniform_bytes.len > 0) {
+                        res_copy[i].uniform_bytes = try self.allocator.dupe(u8, r.uniform_bytes);
+                    }
+                    copied += 1;
+                }
+                cloned.resources = res_copy;
+            } else {
+                cloned.resources = &.{};
+            }
+        }
+        return cloned;
+    }
+
+    fn freeComputeDispatch(self: *Render3DService, desc: materials.ComputeDispatchDesc) void {
+        if (@hasField(materials.ComputeDispatchDesc, "bindings")) {
+            if (desc.bindings.len > 0) self.allocator.free(desc.bindings);
+        }
+        if (@hasField(materials.ComputeDispatchDesc, "resources")) {
+            if (desc.resources.len > 0) {
+                for (desc.resources) |r| {
+                    if (r.uniform_bytes.len > 0) self.allocator.free(r.uniform_bytes);
+                }
+                self.allocator.free(desc.resources);
+            }
+        }
+    }
+
+    /// Frees any owned slices on queued compute dispatches and clears the queue.
+    pub fn clearComputeDispatches(self: *Render3DService) void {
+        for (self.compute_dispatches.items) |desc| {
+            self.freeComputeDispatch(desc);
+        }
+        self.compute_dispatches.clearRetainingCapacity();
+    }
+
+    /// Queues a compute dispatch to be submitted during `.render_extract`, cloning any owned binding/resource slices.
+    pub fn dispatchCompute(self: *Render3DService, desc: materials.ComputeDispatchDesc) !void {
+        const owned = try self.cloneComputeDispatch(desc);
+        errdefer self.freeComputeDispatch(owned);
+        try self.compute_dispatches.append(self.allocator, owned);
+    }
+
+    /// Sets the active MSAA sample count used for forward pass pipeline specialization.
+    pub fn setSampleCount(self: *Render3DService, count: u8) void {
+        if (count > 0) self.sample_count = count;
+    }
+
+    /// Associates a shader asset URI with a numeric `ShaderHandle.id` for hot-reload propagation.
+    pub fn registerShaderUri(self: *Render3DService, uri: []const u8, shader_id: u64) !void {
+        if (self.shader_uri_ids.getEntry(uri)) |existing| {
+            existing.value_ptr.* = shader_id;
+            return;
+        }
+        const key_copy = try self.allocator.dupe(u8, uri);
+        errdefer self.allocator.free(key_copy);
+        try self.shader_uri_ids.put(self.allocator, key_copy, shader_id);
+    }
+
+    /// Computes a deterministic fallback `ShaderHandle.id` from a shader URI.
+    pub fn shaderIdFromUri(uri: []const u8) u64 {
+        return std.hash.Wyhash.hash(0x5348414445525552, uri);
+    }
+
+    /// Discovers unique WESL/WGSL import URIs referenced by `source` relative to `uri`.
+    pub fn discoverShaderDependencies(allocator: std.mem.Allocator, uri: []const u8, source: []const u8) ![][]u8 {
+        var deps: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (deps.items) |d| allocator.free(d);
+            deps.deinit(allocator);
+        }
+        var lines = std.mem.splitScalar(u8, source, '\n');
+        while (lines.next()) |line| {
+            const parsed = shaders.parseImportLine(allocator, uri, line) catch continue;
+            if (parsed) |dep_uri| {
+                var duplicate = false;
+                for (deps.items) |existing| {
+                    if (std.mem.eql(u8, existing, dep_uri)) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate) {
+                    allocator.free(dep_uri);
+                } else {
+                    try deps.append(allocator, dep_uri);
+                }
+            }
+        }
+        return deps.toOwnedSlice(allocator);
+    }
+
+    /// Frees a dependency URI slice returned by `discoverShaderDependencies`.
+    pub fn freeShaderDependencies(allocator: std.mem.Allocator, deps: [][]u8) void {
+        for (deps) |d| allocator.free(d);
+        allocator.free(deps);
+    }
+
+    /// Registers a shader URI and source into `shader_reload_cache` so its WESL imports
+    /// are tracked for hot-reload propagation.
+    pub fn registerShaderWithImports(
+        self: *Render3DService,
+        uri: []const u8,
+        source: []const u8,
+        shader_id: u64,
+        features: shaders.ShaderFeatureSet,
+    ) !usize {
+        try self.registerShaderUri(uri, shader_id);
+        try self.shader_reload_cache.library.register(uri, source);
+        return self.shader_reload_cache.add(uri, features);
     }
 
     fn onAssetEvent(user_data: ?*anyopaque, env: engine.EventEnvelope) void {
@@ -377,13 +565,16 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
 
     const mat_reg_opt = ctx.resources.get(pbr.MaterialRegistry);
     if (svc.pending_asset_events.items.len > 0) {
-        if (ctx.resources.get(assets.AssetService)) |asset_svc| {
+        const asset_svc_opt = ctx.resources.get(assets.AssetService);
+        if (asset_svc_opt) |asset_svc| {
             for (svc.pending_asset_events.items) |event| {
-                _ = try svc.shader_cache.processAssetEvent(asset_svc, event, svc.shader_validator, svc.shader_validator_context);
+                if (std.mem.endsWith(u8, event.uri, ".wesl") or std.mem.endsWith(u8, event.uri, ".wgsl")) {
+                    _ = svc.shader_reload_cache.processAssetEvent(asset_svc, event, svc.shader_validator, svc.shader_validator_context) catch {};
+                }
             }
         }
         if (ctx.resources.get(GltfRuntimeBridge)) |mut_bridge| {
-            if (ctx.resources.get(assets.AssetService)) |asset_svc| {
+            if (asset_svc_opt) |asset_svc| {
                 if (mat_reg_opt) |mat_reg| {
                     mut_bridge.processEvents(asset_svc, mat_reg, svc.pending_asset_events.items);
                 }
@@ -394,6 +585,17 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             if (ev.error_name) |err| svc.allocator.free(err);
         }
         svc.pending_asset_events.clearRetainingCapacity();
+    }
+
+    const published_updates = try svc.shader_reload_cache.drainPublishedUpdates(svc.allocator);
+    defer shaders.freePublishedUpdates(svc.allocator, published_updates);
+    for (published_updates) |upd| {
+        const shader_id = svc.shader_uri_ids.get(upd.uri) orelse Render3DService.shaderIdFromUri(upd.uri);
+        const rev_u32: u32 = @truncate(upd.revision);
+        svc.pipeline_cache.invalidateShader(shader_id, rev_u32);
+        if (mat_reg_opt) |mat_reg| {
+            _ = try mat_reg.updateShaderSourcesById(shader_id, upd.source, rev_u32);
+        }
     }
 
     const cam_svc = ctx.resources.get(camera.CameraService) orelse {
@@ -549,15 +751,59 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 (if (m.material_handle) |mh| mr.*.getSlotDescriptor(mh) else null)
             else
                 null;
-            // Full structural specialization key (shader IDs/revisions, entries, features, bindings, PipelineState).
-            const spec_key_hash: u64 = if (slot_desc_opt) |d|
-                materials.MaterialSpecializationKey.fromDescriptor(d, &.{}, 0, 1).hash()
+            const custom_resources: []const materials.CustomResourceBinding = if (mat_reg_opt) |mr|
+                (if (m.material_handle) |mh| mr.*.getSlotCustomResources(mh) else &.{})
             else
-                0;
+                &.{};
+            const joint_matrices: ?[]const [16]f32 = if (ctx.world.get(row.entity, scene.skin.JointMatrices)) |jm|
+                jm.matrices
+            else if (ctx.world.get(row.entity, scene.skin.SkinBinding)) |sb|
+                (if (ctx.world.get(sb.skeleton, scene.skin.JointMatrices)) |jm| jm.matrices else null)
+            else
+                null;
+            const is_skinned = has_skin or joint_matrices != null;
+            const sample_count = svc.sample_count;
+            const vertex_layout_hash: u64 = if (m.vertex_layout_hash != 0)
+                m.vertex_layout_hash
+            else if (is_skinned)
+                0x534B494E5F565458
+            else
+                0x5354445F56545831;
+
+            const fwd_pass_opt: ?materials.ResolvedPassShaders = if (slot_desc_opt) |d| d.resolvePassShaders(.forward) else null;
+            const prepass_opt: ?materials.ResolvedPassShaders = if (slot_desc_opt) |d| d.resolvePassShaders(.depth_prepass) else null;
+            const shadow_pass_opt: ?materials.ResolvedPassShaders = if (slot_desc_opt) |d| d.resolvePassShaders(.shadow_pass) else null;
+
+            // Full structural specialization key (shader IDs/revisions, entries, features, bindings, PipelineState, skinning, MSAA).
+            const spec_key_hash: u64 = if (slot_desc_opt) |d| blk: {
+                var key = materials.MaterialSpecializationKey.fromDescriptor(d, &.{}, vertex_layout_hash, sample_count);
+                key.pass_kind = .forward;
+                key.is_skinned = is_skinned;
+                break :blk key.hash();
+            } else 0;
+            const shadow_spec_key_hash: u64 = if (slot_desc_opt) |d| blk: {
+                const sp = shadow_pass_opt.?;
+                var key = materials.MaterialSpecializationKey.fromDescriptor(d, &.{}, vertex_layout_hash, 1);
+                key.vertex_shader_id = sp.vertex.id;
+                key.vertex_revision = sp.vertex.revision;
+                key.fragment_shader_id = sp.fragment.id;
+                key.fragment_revision = sp.fragment.revision;
+                key.pass_kind = .shadow_pass;
+                key.is_skinned = is_skinned;
+                break :blk key.hash();
+            } else 0;
             const pipeline_state: materials.MaterialPipelineState = if (slot_desc_opt) |d| d.pipeline else .{};
             const bounds_expansion: f32 = pipeline_state.bounds_expansion;
-            const custom_vs_wgsl: ?[]const u8 = if (slot_desc_opt) |d| d.compiled_vs_wgsl else null;
-            const custom_fs_wgsl: ?[]const u8 = if (slot_desc_opt) |d| d.compiled_fs_wgsl else null;
+            const custom_bindings: []const materials.BindingDesc = if (slot_desc_opt) |d| d.bindings else &.{};
+            const custom_vs_wgsl: ?[]const u8 = if (fwd_pass_opt) |fp| fp.vs_wgsl else null;
+            const custom_fs_wgsl: ?[]const u8 = if (fwd_pass_opt) |fp| fp.fs_wgsl else null;
+            const vertex_entry: []const u8 = if (fwd_pass_opt) |fp| fp.vertex_entry else "main";
+            const fragment_entry: []const u8 = if (fwd_pass_opt) |fp| fp.fragment_entry else "main";
+            const custom_prepass_vs_wgsl: ?[]const u8 = if (prepass_opt) |pp_s| pp_s.vs_wgsl else null;
+            const custom_prepass_fs_wgsl: ?[]const u8 = if (prepass_opt) |pp_s| pp_s.fs_wgsl else null;
+            const prepass_vertex_entry: []const u8 = if (prepass_opt) |pp_s| pp_s.vertex_entry else "main";
+            const prepass_fragment_entry: []const u8 = if (prepass_opt) |pp_s| pp_s.fragment_entry else "main";
+
             const alpha_mode: pbr.AlphaMode = if (resolved_material) |rm| rm.alpha_mode else .opaque_;
             const double_sided: bool = (if (resolved_material) |rm| rm.double_sided else false) or pipeline_state.cull == .none;
             const skinning_mode: culling_contracts.SkinningMode = if (has_skin) .skinned_static_bounds else .none;
@@ -634,7 +880,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                     .has_bounds = has_valid_bounds,
                     .material_handle = m.material_handle,
                     .material_type_id = mat_type_id,
-                    .material_revision = @truncate(spec_key_hash),
+                    .material_revision = @truncate(shadow_spec_key_hash),
                     .resolved_material = resolved_material,
                     .alpha_mode = alpha_mode,
                     .layers = layers,
@@ -651,19 +897,27 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                         .model_matrix = model,
                         .material_handle = m.material_handle,
                         .material_type_id = mat_type_id,
-                        .material_revision = @truncate(spec_key_hash),
+                        .material_revision = @truncate(shadow_spec_key_hash),
+                        .spec_key_hash = shadow_spec_key_hash,
+                        .pipeline_state = pipeline_state,
+                        .bounds_expansion = bounds_expansion,
+                        .custom_uniforms = custom_uniforms,
+                        .custom_shadow_vs_wgsl = if (shadow_pass_opt) |sp| sp.vs_wgsl else null,
+                        .custom_shadow_fs_wgsl = if (shadow_pass_opt) |sp| sp.fs_wgsl else null,
+                        .shadow_vertex_entry = if (shadow_pass_opt) |sp| sp.vertex_entry else "main",
+                        .shadow_fragment_entry = if (shadow_pass_opt) |sp| sp.fragment_entry else "main",
+                        .custom_bindings = custom_bindings,
+                        .custom_resources = custom_resources,
+                        .is_skinned = is_skinned,
+                        .sample_count = 1,
+                        .vertex_layout_hash = vertex_layout_hash,
                         .resolved_material = resolved_material,
                         .layers = layers,
+                        .joint_matrices = joint_matrices,
                     });
                 }
                 continue;
             }
-            const joint_matrices: ?[]const [16]f32 = if (ctx.world.get(row.entity, scene.skin.JointMatrices)) |jm|
-                jm.matrices
-            else if (ctx.world.get(row.entity, scene.skin.SkinBinding)) |sb|
-                (if (ctx.world.get(sb.skeleton, scene.skin.JointMatrices)) |jm| jm.matrices else null)
-            else
-                null;
             const mvp = math3d.Mat4.mul(vp, model);
             try svc.extracted_draws.append(svc.allocator, .{
                 .entity = row.entity,
@@ -677,11 +931,21 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 .material_type_id = mat_type_id,
                 .spec_key_hash = spec_key_hash,
                 .pipeline_state = pipeline_state,
+                .bounds_expansion = bounds_expansion,
                 .custom_uniforms = custom_uniforms,
                 .custom_vs_wgsl = custom_vs_wgsl,
                 .custom_fs_wgsl = custom_fs_wgsl,
-                .vertex_entry = if (slot_desc_opt) |d| d.shaders.vertex_entry else "main",
-                .fragment_entry = if (slot_desc_opt) |d| d.shaders.fragment_entry else "main",
+                .vertex_entry = vertex_entry,
+                .fragment_entry = fragment_entry,
+                .custom_prepass_vs_wgsl = custom_prepass_vs_wgsl,
+                .custom_prepass_fs_wgsl = custom_prepass_fs_wgsl,
+                .prepass_vertex_entry = prepass_vertex_entry,
+                .prepass_fragment_entry = prepass_fragment_entry,
+                .custom_bindings = custom_bindings,
+                .custom_resources = custom_resources,
+                .is_skinned = is_skinned,
+                .sample_count = sample_count,
+                .vertex_layout_hash = vertex_layout_hash,
                 .resolved_material = resolved_material,
                 .bounds_radius = bounds_radius,
                 .layers = layers,
@@ -852,6 +1116,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             .camera_key = @bitCast(primary.entity),
             .viewport_origin = .{ @intFromFloat(primary.computed.viewport_pos[0]), @intFromFloat(primary.computed.viewport_pos[1]) },
             .viewport_size = .{ @intFromFloat(primary.computed.viewport_size[0]), @intFromFloat(primary.computed.viewport_size[1]) },
+            .sample_count = svc.sample_count,
             .dynamic_gi = if (ctx.resources.getConst(pbr.DynamicGiGrid)) |grid| grid.* else .{},
             .gpu_gi = if (ctx.resources.getConst(pbr.GpuGiInput)) |input| input.* else .{},
             .camera_position = if (cam_pose) |cp| cp.position else .{ 0, 0, 0 },
@@ -868,12 +1133,18 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             .spot_lights = svc.spot_lights.items,
             .rect_lights = svc.rect_lights.items,
             .reflection_probes = svc.reflection_probes.items,
+            .compute_dispatches = svc.compute_dispatches.items,
             .dt = ctx.dt,
         };
 
         if (svc.pbr_backend) |be| {
             const mat_reg = ctx.resources.getConst(pbr.MaterialRegistry);
             try be.beginPbrFrame(be.ctx, &svc.pbr_frame);
+            if (be.dispatchCompute) |dc| {
+                for (svc.compute_dispatches.items) |desc| {
+                    try dc(be.ctx, desc);
+                }
+            }
             for (svc.extracted_draws.items) |draw| {
                 const mat: pbr.StandardMaterial = draw.resolved_material orelse if (draw.material_handle) |mh|
                     if (mat_reg) |reg| (reg.getConst(mh) orelse &pbr.StandardMaterial{}).* else .{}
@@ -887,11 +1158,23 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                     set_custom(be.ctx, draw.material_handle, draw.material_type_id, draw.spec_key_hash, draw.pipeline_state, draw.custom_uniforms, draw.custom_vs_wgsl, draw.custom_fs_wgsl);
                     if (be.setCustomShaderEntries) |set_entries| set_entries(be.ctx, draw.vertex_entry, draw.fragment_entry);
                 }
+                if (be.setCustomPassShaders) |set_pass| {
+                    set_pass(be.ctx, .depth_prepass, draw.prepass_vertex_entry, draw.prepass_fragment_entry, draw.custom_prepass_vs_wgsl, draw.custom_prepass_fs_wgsl);
+                }
+                if (be.setCustomBindings) |set_bindings| {
+                    set_bindings(be.ctx, draw.custom_bindings, draw.custom_resources);
+                }
                 try be.submitLitMesh(be.ctx, @bitCast(draw.entity), draw.mesh_asset, draw.model_matrix.m, draw.mvp_matrix.m, mat, draw.color);
             }
             if (be.submitShadowCaster) |submit_sc| {
                 for (svc.shadow_casters.items) |sc| {
                     if (be.setDrawLayers) |set_layers| set_layers(be.ctx, sc.layers);
+                    if (be.setCustomPassShaders) |set_pass| {
+                        set_pass(be.ctx, .shadow_pass, sc.shadow_vertex_entry, sc.shadow_fragment_entry, sc.custom_shadow_vs_wgsl, sc.custom_shadow_fs_wgsl);
+                    }
+                    if (be.setCustomBindings) |set_bindings| {
+                        set_bindings(be.ctx, sc.custom_bindings, sc.custom_resources);
+                    }
                     try submit_sc(be.ctx, sc.mesh_asset, sc.model_matrix.m);
                 }
             }
@@ -899,6 +1182,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
         }
     }
 
+    svc.clearComputeDispatches();
     if (prune_lod_history) try svc.pruneLodHistory();
 }
 
@@ -921,7 +1205,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     };
 
     if (owns_render_service) {
-        var service = Render3DService.init(app.allocator);
+        var service = try Render3DService.init(app.allocator);
         var transferred = false;
         errdefer if (!transferred) service.deinit();
         try app.resources.insert(Render3DService, service);
@@ -1597,7 +1881,7 @@ test "render3d module preserves pre-existing service resources on shutdown" {
     var app = engine.App.init(std.testing.allocator, .{});
     defer app.deinit();
 
-    try app.resources.insert(Render3DService, Render3DService.init(app.allocator));
+    try app.resources.insert(Render3DService, try Render3DService.init(app.allocator));
     try app.resources.insert(pbr.MaterialRegistry, try pbr.MaterialRegistry.init(app.allocator));
     try app.resources.insert(pbr.AmbientLight, .{});
     try app.resources.insert(pbr.SkyEnvironment, .{});
@@ -1635,4 +1919,35 @@ test "render3d module releases only resources it created" {
     try std.testing.expect(!app.resources.contains(pbr.AmbientLight));
     try std.testing.expect(!app.resources.contains(pbr.SkyEnvironment));
     try std.testing.expect(!app.resources.contains(pbr.FogSettings));
+}
+
+test "Render3DService wires shader_lib, shader_reload_cache, pipeline_cache, shader_buffers, and compute_dispatches" {
+    var svc = try Render3DService.init(std.testing.allocator);
+    defer svc.deinit();
+
+    // Built-in WESL modules must be registered in both shader_lib and shader_reload_cache.library.
+    try std.testing.expect(svc.shader_lib.get("zengy://pbr/surface.wesl") != null);
+    try std.testing.expect(svc.shader_lib.get("zengy://pbr/lighting.wesl") != null);
+    try std.testing.expect(svc.shader_reload_cache.library.get("zengy://pbr/surface.wesl") != null);
+
+    // Dependency discovery and registration with imports.
+    const src = "import zengy::pbr::surface;\nimport zengy::pbr::surface;\nfn fs_main() -> vec4<f32> { return vec4<f32>(1.0); }\n";
+    const deps = try Render3DService.discoverShaderDependencies(std.testing.allocator, "game://test_mat.wesl", src);
+    defer Render3DService.freeShaderDependencies(std.testing.allocator, deps);
+    try std.testing.expectEqual(@as(usize, 1), deps.len);
+    try std.testing.expectEqualStrings("zengy://pbr/surface.wesl", deps[0]);
+
+    const idx = try svc.registerShaderWithImports("game://test_mat.wesl", src, 7001, .{});
+    try std.testing.expectEqual(@as(usize, 0), idx);
+
+    // PipelineCache and ShaderBufferRegistry are functional.
+    _ = try svc.pipeline_cache.request(.{ .kind = .render_3d, .spec_hash = 0x11, .shader_id = 7001, .shader_revision = 1 }, pipeline_cache.NORMAL_PRIORITY);
+    const buf_h = try svc.shader_buffers.add(u32, &.{ 1, 2, 3, 4 });
+    try std.testing.expectEqual(@as(usize, 16), svc.shader_buffers.get(buf_h).?.bytes().len);
+
+    // Compute dispatch queueing and cleanup.
+    try svc.dispatchCompute(.{ .workgroups = .{ 4, 1, 1 } });
+    try std.testing.expectEqual(@as(usize, 1), svc.compute_dispatches.items.len);
+    svc.clearComputeDispatches();
+    try std.testing.expectEqual(@as(usize, 0), svc.compute_dispatches.items.len);
 }

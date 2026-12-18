@@ -1,9 +1,10 @@
 //! Shader assets, `.wesl`/`.wgsl` loaders, and CPU-side WESL → WGSL linker.
 //!
 //! Supports WESL modular imports (`import zengy::pbr::surface;`,
-//! `import super::common::noise;`, `import path::{a, b as c};`),
-//! conditional compilation (`@if(FLAG)`, `@if(!FLAG)`, `&&`, `||`),
-//! and legacy `#import "URI"` directives.
+//! `import super::common::noise;`, `import path::{a, b as c};`,
+//! `import path as ns;`), conditional compilation (`@if(FLAG)`, `@if(!FLAG)`,
+//! `&&`, `||`, typed constant comparisons), specialization constant
+//! injection (`const`/`override`), and legacy `#import "URI"` directives.
 //!
 //! Composition runs deterministically on CPU (headless-safe) and records a
 //! `LineMapping` table from generated WGSL lines back to original source URIs
@@ -33,16 +34,129 @@ pub const ShaderAsset = struct {
 /// Typed handle to a `ShaderAsset`.
 pub const ShaderHandle = assets.TypedAssetHandle(ShaderAsset);
 
-/// Set of active feature flags used to evaluate WESL `@if(...)` directives.
+/// Typed specialization constant value for WESL `@if(...)` evaluation and WGSL `const`/`override` injection.
+pub const ShaderConstValue = union(enum) {
+    bool_val: bool,
+    i32_val: i32,
+    u32_val: u32,
+    f32_val: f32,
+
+    /// Formats the constant as a WGSL type name (`bool`, `i32`, `u32`, `f32`).
+    pub fn wgslType(self: ShaderConstValue) []const u8 {
+        return switch (self) {
+            .bool_val => "bool",
+            .i32_val => "i32",
+            .u32_val => "u32",
+            .f32_val => "f32",
+        };
+    }
+
+    /// Formats the constant as a WGSL literal string.
+    pub fn formatWgslLiteral(self: ShaderConstValue, buf: []u8) ![]const u8 {
+        return switch (self) {
+            .bool_val => |v| if (v) "true" else "false",
+            .i32_val => |v| std.fmt.bufPrint(buf, "{d}i", .{v}),
+            .u32_val => |v| std.fmt.bufPrint(buf, "{d}u", .{v}),
+            .f32_val => |v| blk: {
+                const s = try std.fmt.bufPrint(buf, "{d}", .{v});
+                if (std.mem.indexOfScalar(u8, s, '.') == null and std.mem.indexOfScalar(u8, s, 'e') == null and std.mem.indexOfScalar(u8, s, 'E') == null) {
+                    if (s.len + 2 <= buf.len) {
+                        buf[s.len] = '.';
+                        buf[s.len + 1] = '0';
+                        break :blk buf[0 .. s.len + 2];
+                    }
+                }
+                break :blk s;
+            },
+        };
+    }
+};
+
+/// Named specialization constant entry for `ShaderFeatureSet`.
+pub const ShaderConstEntry = struct {
+    name: []const u8,
+    value: ShaderConstValue,
+};
+
+/// Dynamic map of named typed specialization constants (`ShaderConstValue`).
+pub const ShaderConstMap = struct {
+    allocator: std.mem.Allocator,
+    entries: std.StringHashMapUnmanaged(ShaderConstValue) = .empty,
+
+    /// Initializes an empty `ShaderConstMap`.
+    pub fn init(allocator: std.mem.Allocator) ShaderConstMap {
+        return .{ .allocator = allocator };
+    }
+
+    /// Frees all owned keys and map storage.
+    pub fn deinit(self: *ShaderConstMap) void {
+        var it = self.entries.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.entries.deinit(self.allocator);
+    }
+
+    /// Inserts or replaces a specialization constant `name` with `value`.
+    pub fn put(self: *ShaderConstMap, name: []const u8, value: ShaderConstValue) !void {
+        if (self.entries.getEntry(name)) |existing| {
+            existing.value_ptr.* = value;
+            return;
+        }
+        const copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(copy);
+        try self.entries.put(self.allocator, copy, value);
+    }
+
+    /// Looks up a specialization constant by `name`.
+    pub fn get(self: *const ShaderConstMap, name: []const u8) ?ShaderConstValue {
+        return self.entries.get(name);
+    }
+
+    /// Materializes the map into an owned slice of `ShaderConstEntry`.
+    pub fn toOwnedEntries(self: *const ShaderConstMap, allocator: std.mem.Allocator) ![]ShaderConstEntry {
+        var list: std.ArrayList(ShaderConstEntry) = .empty;
+        errdefer list.deinit(allocator);
+        var it = self.entries.iterator();
+        while (it.next()) |e| {
+            try list.append(allocator, .{ .name = e.key_ptr.*, .value = e.value_ptr.* });
+        }
+        return list.toOwnedSlice(allocator);
+    }
+};
+
+/// Set of active feature flags and typed specialization constants used to evaluate WESL `@if(...)` directives.
 pub const ShaderFeatureSet = struct {
     flags: []const []const u8 = &.{},
+    constants: []const ShaderConstEntry = &.{},
 
-    /// Returns true if `name` is present in `flags`.
+    /// Returns true if `name` is present in `flags`, or is a truthy specialization constant.
     pub fn has(self: ShaderFeatureSet, name: []const u8) bool {
         for (self.flags) |f| {
             if (std.mem.eql(u8, f, name)) return true;
         }
+        if (self.getConst(name)) |val| {
+            return switch (val) {
+                .bool_val => |b| b,
+                .i32_val => |v| v != 0,
+                .u32_val => |v| v != 0,
+                .f32_val => |v| v != 0.0,
+            };
+        }
         return false;
+    }
+
+    /// Looks up a typed specialization constant by `name`.
+    pub fn getConst(self: ShaderFeatureSet, name: []const u8) ?ShaderConstValue {
+        for (self.constants) |c| {
+            if (std.mem.eql(u8, c.name, name)) return c.value;
+        }
+        return null;
+    }
+
+    fn getConstEntry(self: ShaderFeatureSet, name: []const u8) ?ShaderConstEntry {
+        for (self.constants) |c| {
+            if (std.mem.eql(u8, c.name, name)) return c;
+        }
+        return null;
     }
 };
 
@@ -125,6 +239,16 @@ pub const ShaderLibrary = struct {
         try self.entries.put(self.allocator, key_copy, val_copy);
     }
 
+    /// Removes a shader module under `uri`, returning `true` if an entry existed.
+    pub fn remove(self: *ShaderLibrary, uri: []const u8) bool {
+        if (self.entries.fetchRemove(uri)) |kv| {
+            self.allocator.free(kv.key);
+            self.allocator.free(kv.value);
+            return true;
+        }
+        return false;
+    }
+
     pub fn get(self: *const ShaderLibrary, uri: []const u8) ?[]const u8 {
         return self.entries.get(uri);
     }
@@ -195,13 +319,6 @@ pub fn weslPathToUri(allocator: std.mem.Allocator, importer_uri: []const u8, mod
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         try out.appendSlice(allocator, "zengy://");
-        for (rest) |ch| {
-            if (ch == ':') continue;
-            try out.append(allocator, ch);
-        }
-        // Replace "::" boundaries properly.
-        out.clearRetainingCapacity();
-        try out.appendSlice(allocator, "zengy://");
         var it = std.mem.splitSequence(u8, rest, "::");
         var first = true;
         while (it.next()) |seg| {
@@ -263,8 +380,44 @@ pub fn weslPathToUri(allocator: std.mem.Allocator, importer_uri: []const u8, mod
     return resolveImportUri(allocator, importer_uri, rel.items);
 }
 
-/// Parses `#import "URI"` or WESL `import path::...;` if `line` is an import statement.
-pub fn parseImportLine(allocator: std.mem.Allocator, importer_uri: []const u8, line: []const u8) !?[]u8 {
+/// A single item inside a selective WESL import (`import path::{Foo, Bar as Baz};`).
+pub const ImportItem = struct {
+    name: []const u8,
+    alias: ?[]const u8 = null,
+};
+
+/// Classification of a parsed WESL or legacy `#import` statement.
+pub const ImportKind = enum {
+    legacy_hash_import,
+    module_import,
+    namespace_alias,
+    selective,
+};
+
+/// Structured representation of a parsed WESL/`#import` directive.
+pub const ParsedImport = struct {
+    allocator: std.mem.Allocator,
+    uri: []u8,
+    kind: ImportKind,
+    namespace_alias: ?[]const u8 = null,
+    items: []ImportItem = &.{},
+
+    /// Frees owned URI and selective item slice.
+    pub fn deinit(self: *ParsedImport) void {
+        self.allocator.free(self.uri);
+        if (self.items.len > 0) {
+            self.allocator.free(self.items);
+        }
+    }
+};
+
+/// Parses `#import "URI"` or WESL `import ...;` into a structured `ParsedImport`.
+/// Supports:
+/// - `#import "URI"`
+/// - `import path::module;`
+/// - `import path::module as ns;`
+/// - `import path::module::{Foo, Bar as Baz};`
+pub fn parseImportDirective(allocator: std.mem.Allocator, importer_uri: []const u8, line: []const u8) !?ParsedImport {
     const trimmed = std.mem.trim(u8, line, " \t\r");
     if (std.mem.startsWith(u8, trimmed, "#import")) {
         const rest = std.mem.trimStart(u8, trimmed["#import".len..], " \t");
@@ -273,7 +426,11 @@ pub fn parseImportLine(allocator: std.mem.Allocator, importer_uri: []const u8, l
         const uri = rest[1..end_quote];
         const trailing = std.mem.trim(u8, rest[end_quote + 1 ..], " \t");
         if (trailing.len > 0 and !std.mem.startsWith(u8, trailing, "//")) return null;
-        return try resolveImportUri(allocator, importer_uri, uri);
+        return .{
+            .allocator = allocator,
+            .uri = try resolveImportUri(allocator, importer_uri, uri),
+            .kind = .legacy_hash_import,
+        };
     }
     if (std.mem.startsWith(u8, trimmed, "import ") or std.mem.startsWith(u8, trimmed, "import\t")) {
         var rest = std.mem.trimStart(u8, trimmed["import".len..], " \t");
@@ -282,20 +439,146 @@ pub fn parseImportLine(allocator: std.mem.Allocator, importer_uri: []const u8, l
         }
         rest = std.mem.trimEnd(u8, rest, " \t;");
         if (rest.len == 0) return null;
-        // Strip optional `::{item1, item2}` or `::item`? Keep module path before `::{` if braced.
-        const mod_part = if (std.mem.indexOf(u8, rest, "::{")) |brace|
-            rest[0..brace]
-        else if (std.mem.indexOf(u8, rest, " as ")) |as_idx|
-            rest[0..as_idx]
+
+        if (std.mem.indexOf(u8, rest, "::{")) |brace_start| {
+            const mod_part = std.mem.trim(u8, rest[0..brace_start], " \t");
+            const close_brace = std.mem.lastIndexOfScalar(u8, rest, '}') orelse return error.ShaderSyntaxError;
+            const inner = rest[brace_start + 3 .. close_brace];
+            var items_list: std.ArrayList(ImportItem) = .empty;
+            errdefer items_list.deinit(allocator);
+
+            var it = std.mem.splitScalar(u8, inner, ',');
+            while (it.next()) |raw_item| {
+                const item_str = std.mem.trim(u8, raw_item, " \t");
+                if (item_str.len == 0) continue;
+                if (std.mem.indexOf(u8, item_str, " as ")) |as_idx| {
+                    const sym = std.mem.trim(u8, item_str[0..as_idx], " \t");
+                    const alias_name = std.mem.trim(u8, item_str[as_idx + 4 ..], " \t");
+                    if (sym.len == 0 or alias_name.len == 0) return error.ShaderSyntaxError;
+                    try items_list.append(allocator, .{ .name = sym, .alias = alias_name });
+                } else {
+                    try items_list.append(allocator, .{ .name = item_str, .alias = null });
+                }
+            }
+            const uri = try weslPathToUri(allocator, importer_uri, mod_part);
+            errdefer allocator.free(uri);
+            return .{
+                .allocator = allocator,
+                .uri = uri,
+                .kind = .selective,
+                .items = try items_list.toOwnedSlice(allocator),
+            };
+        }
+
+        if (std.mem.indexOf(u8, rest, " as ")) |as_idx| {
+            const mod_part = std.mem.trim(u8, rest[0..as_idx], " \t");
+            const ns = std.mem.trim(u8, rest[as_idx + 4 ..], " \t");
+            if (mod_part.len == 0 or ns.len == 0) return error.ShaderSyntaxError;
+            return .{
+                .allocator = allocator,
+                .uri = try weslPathToUri(allocator, importer_uri, mod_part),
+                .kind = .namespace_alias,
+                .namespace_alias = ns,
+            };
+        }
+
+        const default_ns = if (std.mem.lastIndexOf(u8, rest, "::")) |sep|
+            std.mem.trim(u8, rest[sep + 2 ..], " \t")
         else
-            rest;
-        return try weslPathToUri(allocator, importer_uri, mod_part);
+            std.mem.trim(u8, rest, " \t");
+
+        return .{
+            .allocator = allocator,
+            .uri = try weslPathToUri(allocator, importer_uri, rest),
+            .kind = .module_import,
+            .namespace_alias = if (default_ns.len > 0) default_ns else null,
+        };
     }
     return null;
 }
 
+/// Parses `#import "URI"` or WESL `import path::...;` if `line` is an import statement.
+pub fn parseImportLine(allocator: std.mem.Allocator, importer_uri: []const u8, line: []const u8) !?[]u8 {
+    const parsed = (try parseImportDirective(allocator, importer_uri, line)) orelse return null;
+    if (parsed.items.len > 0) allocator.free(parsed.items);
+    return parsed.uri;
+}
+
+const EvalAtom = union(enum) {
+    bool_v: bool,
+    int_v: i64,
+    uint_v: u64,
+    float_v: f64,
+};
+
+fn resolveEvalAtom(token_raw: []const u8, features: ShaderFeatureSet) ?EvalAtom {
+    const token = std.mem.trim(u8, token_raw, " \t");
+    if (token.len == 0) return null;
+    if (std.mem.eql(u8, token, "true")) return .{ .bool_v = true };
+    if (std.mem.eql(u8, token, "false")) return .{ .bool_v = false };
+
+    if (features.getConst(token)) |cv| {
+        return switch (cv) {
+            .bool_val => |b| .{ .bool_v = b },
+            .i32_val => |v| .{ .int_v = v },
+            .u32_val => |v| .{ .uint_v = v },
+            .f32_val => |v| .{ .float_v = v },
+        };
+    }
+
+    if (std.mem.endsWith(u8, token, "u") and token.len > 1) {
+        if (std.fmt.parseInt(u64, token[0 .. token.len - 1], 0)) |v| return .{ .uint_v = v } else |_| {}
+    }
+    if (std.mem.endsWith(u8, token, "i") and token.len > 1) {
+        if (std.fmt.parseInt(i64, token[0 .. token.len - 1], 0)) |v| return .{ .int_v = v } else |_| {}
+    }
+    if (std.mem.endsWith(u8, token, "f") and token.len > 1) {
+        if (std.fmt.parseFloat(f64, token[0 .. token.len - 1])) |v| return .{ .float_v = v } else |_| {}
+    }
+    if (std.mem.indexOfAny(u8, token, ".eE") != null) {
+        if (std.fmt.parseFloat(f64, token)) |v| return .{ .float_v = v } else |_| {}
+    }
+    if (std.fmt.parseInt(i64, token, 0)) |v| return .{ .int_v = v } else |_| {}
+
+    return .{ .bool_v = features.has(token) };
+}
+
+fn atomAsFloat(a: EvalAtom) ?f64 {
+    return switch (a) {
+        .int_v => |v| @floatFromInt(v),
+        .uint_v => |v| @floatFromInt(v),
+        .float_v => |v| v,
+        .bool_v => null,
+    };
+}
+
+fn compareEvalAtoms(lhs: EvalAtom, op: []const u8, rhs: EvalAtom) bool {
+    if (std.mem.eql(u8, op, "==") or std.mem.eql(u8, op, "!=")) {
+        const eq = switch (lhs) {
+            .bool_v => |lb| switch (rhs) {
+                .bool_v => |rb| lb == rb,
+                else => false,
+            },
+            .int_v, .uint_v, .float_v => blk: {
+                const lf = atomAsFloat(lhs) orelse break :blk false;
+                const rf = atomAsFloat(rhs) orelse break :blk false;
+                break :blk lf == rf;
+            },
+        };
+        return if (std.mem.eql(u8, op, "==")) eq else !eq;
+    }
+    const lf = atomAsFloat(lhs) orelse return false;
+    const rf = atomAsFloat(rhs) orelse return false;
+    if (std.mem.eql(u8, op, ">=")) return lf >= rf;
+    if (std.mem.eql(u8, op, "<=")) return lf <= rf;
+    if (std.mem.eql(u8, op, ">")) return lf > rf;
+    if (std.mem.eql(u8, op, "<")) return lf < rf;
+    return false;
+}
+
 /// Evaluates a WESL `@if(EXPR)` boolean expression against `features`.
-/// Supports `!FLAG`, nested parentheses `(A || B) && C`, `&&`, and `||`.
+/// Supports `!FLAG`, nested parentheses `(A || B) && C`, `&&`, `||`,
+/// and typed constant comparisons (`==`, `!=`, `>=`, `<=`, `>`, `<`).
 pub fn evalFeatureExpr(expr: []const u8, features: ShaderFeatureSet) bool {
     var trimmed = std.mem.trim(u8, expr, " \t");
     if (trimmed.len == 0) return false;
@@ -347,6 +630,29 @@ pub fn evalFeatureExpr(expr: []const u8, features: ShaderFeatureSet) bool {
     }
     if (has_and) return evalFeatureExpr(trimmed[start..], features);
 
+    // Check top-level comparison operators (`==`, `!=`, `>=`, `<=`, `>`, `<`).
+    const ops = [_][]const u8{ "==", "!=", ">=", "<=", ">", "<" };
+    depth = 0;
+    i = 0;
+    while (i < trimmed.len) : (i += 1) {
+        if (trimmed[i] == '(') {
+            depth += 1;
+            continue;
+        } else if (trimmed[i] == ')') {
+            depth -= 1;
+            continue;
+        }
+        if (depth == 0) {
+            for (ops) |op| {
+                if (i + op.len <= trimmed.len and std.mem.eql(u8, trimmed[i .. i + op.len], op)) {
+                    const lhs = resolveEvalAtom(trimmed[0..i], features) orelse return false;
+                    const rhs = resolveEvalAtom(trimmed[i + op.len ..], features) orelse return false;
+                    return compareEvalAtoms(lhs, op, rhs);
+                }
+            }
+        }
+    }
+
     if (trimmed[0] == '!') {
         return !evalFeatureExpr(trimmed[1..], features);
     }
@@ -393,6 +699,19 @@ pub fn composeWithFeatures(
     resolver: SourceResolver,
     features: ShaderFeatureSet,
 ) !ComposedShader {
+    return composeWithDiagnostics(allocator, root_uri, resolver, features, null);
+}
+
+/// Links `root_uri` and all transitive WESL/`#import` dependencies into standard WGSL,
+/// recording a `ShaderCompileDiagnostic` (with `uri` and `line`) in `out_diagnostic` on failure.
+/// Caller owns `out_diagnostic.uri` and `out_diagnostic.message` if populated (allocated via `allocator`).
+pub fn composeWithDiagnostics(
+    allocator: std.mem.Allocator,
+    root_uri: []const u8,
+    resolver: SourceResolver,
+    features: ShaderFeatureSet,
+    out_diagnostic: ?*?ShaderCompileDiagnostic,
+) !ComposedShader {
     var out_src: std.ArrayList(u8) = .empty;
     errdefer out_src.deinit(allocator);
 
@@ -414,8 +733,14 @@ pub fn composeWithFeatures(
     var active = std.StringHashMap(void).init(allocator);
     defer active.deinit();
 
+    var overridden_consts = std.StringHashMap(void).init(allocator);
+    defer overridden_consts.deinit();
+
     var composed_line: u32 = 1;
-    try composeRecursive(
+    var diag_state: ComposeDiagnosticState = .{ .allocator = allocator };
+    errdefer diag_state.deinit();
+
+    composeRecursive(
         allocator,
         root_uri,
         resolver,
@@ -425,9 +750,57 @@ pub fn composeWithFeatures(
         &deps,
         &visited,
         &active,
+        &overridden_consts,
         &composed_line,
         true,
-    );
+        &diag_state,
+    ) catch |err| {
+        if (out_diagnostic) |slot| {
+            if (diag_state.uri != null) {
+                slot.* = .{
+                    .stage = .compose,
+                    .uri = diag_state.uri.?,
+                    .line = diag_state.line,
+                    .message = diag_state.message orelse try allocator.dupe(u8, @errorName(err)),
+                };
+                diag_state.uri = null;
+                diag_state.message = null;
+            }
+        }
+        return err;
+    };
+    diag_state.deinit();
+
+    // Inject typed specialization constants not already declared as `override` in-place.
+    if (features.constants.len > 0) {
+        var header: std.ArrayList(u8) = .empty;
+        defer header.deinit(allocator);
+        var header_lines: u32 = 0;
+        var lit_buf: [64]u8 = undefined;
+
+        for (features.constants) |c| {
+            if (overridden_consts.contains(c.name)) continue;
+            const lit = try c.value.formatWgslLiteral(&lit_buf);
+            try header.appendSlice(allocator, "const ");
+            try header.appendSlice(allocator, c.name);
+            try header.appendSlice(allocator, ": ");
+            try header.appendSlice(allocator, c.value.wgslType());
+            try header.appendSlice(allocator, " = ");
+            try header.appendSlice(allocator, lit);
+            try header.appendSlice(allocator, ";\n");
+            header_lines += 1;
+        }
+
+        if (header_lines > 0) {
+            for (line_map.items) |*m| {
+                m.composed_start_line += header_lines;
+            }
+            const body = try out_src.toOwnedSlice(allocator);
+            defer allocator.free(body);
+            try out_src.appendSlice(allocator, header.items);
+            try out_src.appendSlice(allocator, body);
+        }
+    }
 
     const src_slice = try out_src.toOwnedSlice(allocator);
     errdefer allocator.free(src_slice);
@@ -444,6 +817,53 @@ pub fn composeWithFeatures(
         .line_map = lm_slice,
         .dependencies = deps_slice,
     };
+}
+
+const ComposeDiagnosticState = struct {
+    allocator: std.mem.Allocator,
+    uri: ?[]u8 = null,
+    line: u32 = 0,
+    message: ?[]u8 = null,
+
+    fn deinit(self: *ComposeDiagnosticState) void {
+        if (self.uri) |u| self.allocator.free(u);
+        if (self.message) |m| self.allocator.free(m);
+        self.uri = null;
+        self.message = null;
+    }
+
+    fn set(self: *ComposeDiagnosticState, uri: []const u8, line: u32, msg: []const u8) void {
+        if (self.uri != null) return;
+        self.uri = self.allocator.dupe(u8, uri) catch null;
+        self.line = line;
+        self.message = self.allocator.dupe(u8, msg) catch null;
+    }
+};
+
+const SymbolKind = enum {
+    function,
+    type_decl,
+    const_decl,
+    var_decl,
+};
+
+const DeclaredSymbol = struct {
+    name: []const u8,
+    kind: SymbolKind,
+};
+
+fn isIdentChar(ch: u8) bool {
+    return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_';
+}
+
+fn isIdentStart(ch: u8) bool {
+    return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_';
+}
+
+fn readIdent(s: []const u8, start: usize) []const u8 {
+    var i = start;
+    while (i < s.len and isIdentChar(s[i])) : (i += 1) {}
+    return s[start..i];
 }
 
 const Delimiters = struct {
@@ -483,6 +903,160 @@ const Delimiters = struct {
     }
 };
 
+fn collectDeclaredSymbols(allocator: std.mem.Allocator, src: []const u8, out: *std.ArrayList(DeclaredSymbol)) !void {
+    var depth: i32 = 0;
+    var block_depth: usize = 0;
+    var it = std.mem.splitScalar(u8, src, '\n');
+    while (it.next()) |raw_line| {
+        const line_no_cr = std.mem.trimEnd(u8, raw_line, "\r");
+        const line = if (std.mem.indexOf(u8, line_no_cr, "//")) |c|
+            std.mem.trim(u8, line_no_cr[0..c], " \t")
+        else
+            std.mem.trim(u8, line_no_cr, " \t");
+
+        if (depth == 0 and block_depth == 0 and line.len > 0) {
+            if (std.mem.startsWith(u8, line, "fn ") or std.mem.startsWith(u8, line, "fn\t")) {
+                const rest = std.mem.trimStart(u8, line[2..], " \t");
+                const name = readIdent(rest, 0);
+                if (name.len > 0) try out.append(allocator, .{ .name = name, .kind = .function });
+            } else if (std.mem.startsWith(u8, line, "struct ") or std.mem.startsWith(u8, line, "struct\t")) {
+                const rest = std.mem.trimStart(u8, line[6..], " \t");
+                const name = readIdent(rest, 0);
+                if (name.len > 0) try out.append(allocator, .{ .name = name, .kind = .type_decl });
+            } else if (std.mem.startsWith(u8, line, "alias ") or std.mem.startsWith(u8, line, "alias\t")) {
+                const rest = std.mem.trimStart(u8, line[5..], " \t");
+                const name = readIdent(rest, 0);
+                if (name.len > 0) try out.append(allocator, .{ .name = name, .kind = .type_decl });
+            } else if (std.mem.startsWith(u8, line, "const ") or std.mem.startsWith(u8, line, "const\t")) {
+                const rest = std.mem.trimStart(u8, line[5..], " \t");
+                const name = readIdent(rest, 0);
+                if (name.len > 0) try out.append(allocator, .{ .name = name, .kind = .const_decl });
+            } else if (std.mem.startsWith(u8, line, "override ") or std.mem.startsWith(u8, line, "override\t")) {
+                const rest = std.mem.trimStart(u8, line[8..], " \t");
+                const name = readIdent(rest, 0);
+                if (name.len > 0) try out.append(allocator, .{ .name = name, .kind = .const_decl });
+            } else if (std.mem.startsWith(u8, line, "var")) {
+                var rest = line[3..];
+                if (rest.len > 0 and rest[0] == '<') {
+                    if (std.mem.indexOfScalar(u8, rest, '>')) |gt| {
+                        rest = rest[gt + 1 ..];
+                    }
+                }
+                if (rest.len > 0 and (rest[0] == ' ' or rest[0] == '\t' or rest[0] == '<')) {
+                    const trimmed_rest = std.mem.trimStart(u8, rest, " \t");
+                    const name = readIdent(trimmed_rest, 0);
+                    if (name.len > 0) try out.append(allocator, .{ .name = name, .kind = .var_decl });
+                }
+            }
+        }
+        var b = Delimiters{ .block_depth = block_depth };
+        b.scan(line_no_cr);
+        block_depth = b.block_depth;
+        depth += b.open - b.close;
+        if (depth < 0) depth = 0;
+    }
+}
+
+fn findDeclaredSymbol(syms: []const DeclaredSymbol, name: []const u8) ?DeclaredSymbol {
+    for (syms) |s| {
+        if (std.mem.eql(u8, s.name, name)) return s;
+    }
+    return null;
+}
+
+const ImportedSymbolBinding = struct {
+    source_uri: []u8,
+    original_name: []u8,
+    kind: SymbolKind,
+};
+
+const SymbolAliasRewrite = struct {
+    alias_name: []const u8,
+    target_name: []const u8,
+};
+
+fn rewriteLineIdentifiersAndNamespaces(
+    allocator: std.mem.Allocator,
+    line: []const u8,
+    namespaces: *const std.StringHashMap([]const u8),
+    fn_rewrites: []const SymbolAliasRewrite,
+    out: *std.ArrayList(u8),
+) !void {
+    if (namespaces.count() == 0 and fn_rewrites.len == 0) {
+        try out.appendSlice(allocator, line);
+        return;
+    }
+
+    var i: usize = 0;
+    while (i < line.len) {
+        if (isIdentStart(line[i])) {
+            const ident = readIdent(line, i);
+            const after = i + ident.len;
+            if (after + 2 <= line.len and line[after] == ':' and line[after + 1] == ':') {
+                if (namespaces.contains(ident)) {
+                    const sym_start = after + 2;
+                    if (sym_start < line.len and isIdentStart(line[sym_start])) {
+                        const sym = readIdent(line, sym_start);
+                        try out.appendSlice(allocator, sym);
+                        i = sym_start + sym.len;
+                        continue;
+                    }
+                }
+            }
+            const preceded_by_dot_or_colon = i > 0 and (line[i - 1] == '.' or line[i - 1] == ':');
+            if (!preceded_by_dot_or_colon) {
+                var replaced = false;
+                for (fn_rewrites) |rw| {
+                    if (std.mem.eql(u8, ident, rw.alias_name)) {
+                        try out.appendSlice(allocator, rw.target_name);
+                        i = after;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (replaced) continue;
+            }
+            try out.appendSlice(allocator, ident);
+            i = after;
+        } else {
+            try out.append(allocator, line[i]);
+            i += 1;
+        }
+    }
+}
+
+fn tryRewriteOverrideLine(
+    allocator: std.mem.Allocator,
+    line: []const u8,
+    features: ShaderFeatureSet,
+    overridden_consts: *std.StringHashMap(void),
+    out_src: *std.ArrayList(u8),
+) !bool {
+    if (features.constants.len == 0) return false;
+    const trimmed = std.mem.trimStart(u8, line, " \t");
+    if (!std.mem.startsWith(u8, trimmed, "override ") and !std.mem.startsWith(u8, trimmed, "override\t")) return false;
+    const after_kw = std.mem.trimStart(u8, trimmed["override".len..], " \t");
+    const name = readIdent(after_kw, 0);
+    if (name.len == 0) return false;
+    const entry = features.getConstEntry(name) orelse return false;
+
+    var lit_buf: [64]u8 = undefined;
+    const lit = try entry.value.formatWgslLiteral(&lit_buf);
+
+    try out_src.appendSlice(allocator, "const ");
+    try out_src.appendSlice(allocator, entry.name);
+    try out_src.appendSlice(allocator, ": ");
+    try out_src.appendSlice(allocator, entry.value.wgslType());
+    try out_src.appendSlice(allocator, " = ");
+    try out_src.appendSlice(allocator, lit);
+    try out_src.appendSlice(allocator, ";\n");
+
+    if (!overridden_consts.contains(entry.name)) {
+        try overridden_consts.put(entry.name, {});
+    }
+    return true;
+}
+
 fn composeRecursive(
     allocator: std.mem.Allocator,
     uri: []const u8,
@@ -493,13 +1067,21 @@ fn composeRecursive(
     deps: *std.ArrayList([]u8),
     visited: *std.StringHashMap(void),
     active: *std.StringHashMap(void),
+    overridden_consts: *std.StringHashMap(void),
     composed_line: *u32,
     is_root: bool,
-) !void {
-    if (active.contains(uri)) return error.ShaderImportCycle;
+    diag_state: *ComposeDiagnosticState,
+) anyerror!void {
+    if (active.contains(uri)) {
+        diag_state.set(uri, 1, "circular shader import detected");
+        return error.ShaderImportCycle;
+    }
     if (visited.contains(uri)) return;
 
-    const src = resolver.resolve(uri) orelse return error.ShaderImportNotFound;
+    const src = resolver.resolve(uri) orelse {
+        diag_state.set(uri, 1, "imported shader module not found");
+        return error.ShaderImportNotFound;
+    };
 
     const active_key = try allocator.dupe(u8, uri);
     defer allocator.free(active_key);
@@ -514,6 +1096,36 @@ fn composeRecursive(
         try deps.append(allocator, dep_copy);
         in_deps = true;
     }
+
+    var namespaces = std.StringHashMap([]const u8).init(allocator);
+    defer {
+        var ns_it = namespaces.keyIterator();
+        while (ns_it.next()) |k| allocator.free(k.*);
+        namespaces.deinit();
+    }
+
+    var imported_symbols = std.StringHashMap(ImportedSymbolBinding).init(allocator);
+    defer {
+        var sym_it = imported_symbols.iterator();
+        while (sym_it.next()) |e| {
+            allocator.free(e.key_ptr.*);
+            allocator.free(e.value_ptr.source_uri);
+            allocator.free(e.value_ptr.original_name);
+        }
+        imported_symbols.deinit();
+    }
+
+    var fn_rewrites: std.ArrayList(SymbolAliasRewrite) = .empty;
+    defer {
+        for (fn_rewrites.items) |rw| {
+            allocator.free(rw.alias_name);
+            allocator.free(rw.target_name);
+        }
+        fn_rewrites.deinit(allocator);
+    }
+
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(allocator);
 
     var src_line: u32 = 1;
     var chunk_start_composed: u32 = composed_line.*;
@@ -602,8 +1214,14 @@ fn composeRecursive(
             continue;
         }
 
-        if (try parseImportLine(allocator, uri, line)) |resolved| {
-            defer allocator.free(resolved);
+        const maybe_import = parseImportDirective(allocator, uri, line) catch |err| {
+            diag_state.set(uri, src_line, "invalid import syntax");
+            return err;
+        };
+        if (maybe_import) |parsed_val| {
+            var parsed = parsed_val;
+            defer parsed.deinit();
+
             if (chunk_lines > 0) {
                 const map_uri = try allocator.dupe(u8, uri);
                 errdefer allocator.free(map_uri);
@@ -615,9 +1233,10 @@ fn composeRecursive(
                 });
                 chunk_lines = 0;
             }
-            try composeRecursive(
+
+            composeRecursive(
                 allocator,
-                resolved,
+                parsed.uri,
                 resolver,
                 features,
                 out_src,
@@ -625,13 +1244,146 @@ fn composeRecursive(
                 deps,
                 visited,
                 active,
+                overridden_consts,
                 composed_line,
                 false,
-            );
+                diag_state,
+            ) catch |err| {
+                if (err == error.ShaderImportNotFound) {
+                    diag_state.set(uri, src_line, "imported shader module not found");
+                } else {
+                    diag_state.set(uri, src_line, @errorName(err));
+                }
+                return err;
+            };
+
+            if (parsed.namespace_alias) |ns| {
+                if (!namespaces.contains(ns)) {
+                    const ns_copy = try allocator.dupe(u8, ns);
+                    errdefer allocator.free(ns_copy);
+                    try namespaces.put(ns_copy, "");
+                }
+            }
+
+            if (resolver.resolve(parsed.uri)) |dep_src| {
+                var dep_syms: std.ArrayList(DeclaredSymbol) = .empty;
+                defer dep_syms.deinit(allocator);
+                try collectDeclaredSymbols(allocator, dep_src, &dep_syms);
+
+                switch (parsed.kind) {
+                    .selective => {
+                        for (parsed.items) |item| {
+                            const sym = findDeclaredSymbol(dep_syms.items, item.name) orelse {
+                                diag_state.set(uri, src_line, "selective import symbol not found in module");
+                                return error.ShaderImportSymbolNotFound;
+                            };
+                            const local_name = item.alias orelse item.name;
+                            if (imported_symbols.get(local_name)) |existing| {
+                                if (!std.mem.eql(u8, existing.source_uri, parsed.uri) or
+                                    !std.mem.eql(u8, existing.original_name, item.name))
+                                {
+                                    diag_state.set(uri, src_line, "unaliased symbol collision across imported modules");
+                                    return error.ShaderSymbolCollision;
+                                }
+                            } else {
+                                const k_copy = try allocator.dupe(u8, local_name);
+                                errdefer allocator.free(k_copy);
+                                const u_copy = try allocator.dupe(u8, parsed.uri);
+                                errdefer allocator.free(u_copy);
+                                const n_copy = try allocator.dupe(u8, item.name);
+                                errdefer allocator.free(n_copy);
+                                try imported_symbols.put(k_copy, .{
+                                    .source_uri = u_copy,
+                                    .original_name = n_copy,
+                                    .kind = sym.kind,
+                                });
+                            }
+
+                            if (item.alias) |alias_name| {
+                                switch (sym.kind) {
+                                    .type_decl => {
+                                        const alias_start = composed_line.*;
+                                        try out_src.appendSlice(allocator, "alias ");
+                                        try out_src.appendSlice(allocator, alias_name);
+                                        try out_src.appendSlice(allocator, " = ");
+                                        try out_src.appendSlice(allocator, item.name);
+                                        try out_src.appendSlice(allocator, ";\n");
+                                        composed_line.* += 1;
+                                        const map_uri = try allocator.dupe(u8, uri);
+                                        errdefer allocator.free(map_uri);
+                                        try line_map.append(allocator, .{
+                                            .composed_start_line = alias_start,
+                                            .line_count = 1,
+                                            .source_uri = map_uri,
+                                            .source_start_line = src_line,
+                                        });
+                                    },
+                                    .const_decl => {
+                                        const alias_start = composed_line.*;
+                                        try out_src.appendSlice(allocator, "const ");
+                                        try out_src.appendSlice(allocator, alias_name);
+                                        try out_src.appendSlice(allocator, " = ");
+                                        try out_src.appendSlice(allocator, item.name);
+                                        try out_src.appendSlice(allocator, ";\n");
+                                        composed_line.* += 1;
+                                        const map_uri = try allocator.dupe(u8, uri);
+                                        errdefer allocator.free(map_uri);
+                                        try line_map.append(allocator, .{
+                                            .composed_start_line = alias_start,
+                                            .line_count = 1,
+                                            .source_uri = map_uri,
+                                            .source_start_line = src_line,
+                                        });
+                                    },
+                                    .function, .var_decl => {
+                                        const a_copy = try allocator.dupe(u8, alias_name);
+                                        errdefer allocator.free(a_copy);
+                                        const t_copy = try allocator.dupe(u8, item.name);
+                                        errdefer allocator.free(t_copy);
+                                        try fn_rewrites.append(allocator, .{
+                                            .alias_name = a_copy,
+                                            .target_name = t_copy,
+                                        });
+                                    },
+                                }
+                            }
+                        }
+                    },
+                    .module_import, .legacy_hash_import => {
+                        for (dep_syms.items) |sym| {
+                            if (imported_symbols.get(sym.name)) |existing| {
+                                if (!std.mem.eql(u8, existing.source_uri, parsed.uri)) {
+                                    diag_state.set(uri, src_line, "unaliased symbol collision across imported modules");
+                                    return error.ShaderSymbolCollision;
+                                }
+                            } else {
+                                const k_copy = try allocator.dupe(u8, sym.name);
+                                errdefer allocator.free(k_copy);
+                                const u_copy = try allocator.dupe(u8, parsed.uri);
+                                errdefer allocator.free(u_copy);
+                                const n_copy = try allocator.dupe(u8, sym.name);
+                                errdefer allocator.free(n_copy);
+                                try imported_symbols.put(k_copy, .{
+                                    .source_uri = u_copy,
+                                    .original_name = n_copy,
+                                    .kind = sym.kind,
+                                });
+                            }
+                        }
+                    },
+                    .namespace_alias => {},
+                }
+            }
+
             chunk_start_composed = composed_line.*;
             chunk_start_src = src_line + 1;
+        } else if (try tryRewriteOverrideLine(allocator, line, features, overridden_consts, out_src)) {
+            composed_line.* += 1;
+            chunk_lines += 1;
         } else {
-            try out_src.appendSlice(allocator, line);
+            line_buf.clearRetainingCapacity();
+            try rewriteLineIdentifiersAndNamespaces(allocator, line, &namespaces, fn_rewrites.items, &line_buf);
+            try out_src.appendSlice(allocator, line_buf.items);
             try out_src.append(allocator, '\n');
             composed_line.* += 1;
             chunk_lines += 1;
@@ -700,70 +1452,146 @@ pub const ShaderAssetLoader = struct {
 pub const ReloadableShader = struct {
     root: []const u8,
     flags: []const []const u8,
+    constants: []const ShaderConstEntry = &.{},
     composed: ComposedShader,
     revision: u64 = 1,
     dirty: bool = false,
+    invalidated: bool = false,
 };
 
+/// Summary of a `ShaderReloadCache` update or removal pass.
 pub const ShaderReloadReport = struct {
     updated: usize = 0,
     failed: usize = 0,
+    invalidated: usize = 0,
 };
 
+/// Published shader update drained by `Render3DService` / `MaterialRegistry` to bump material revisions.
+pub const PublishedShaderUpdate = struct {
+    allocator: std.mem.Allocator,
+    uri: []u8,
+    revision: u64,
+    source: []u8,
+
+    /// Frees owned `uri` and `source` buffers.
+    pub fn deinit(self: *PublishedShaderUpdate) void {
+        self.allocator.free(self.uri);
+        self.allocator.free(self.source);
+    }
+};
+
+/// Frees a slice of `PublishedShaderUpdate` returned by `ShaderReloadCache.drainPublishedUpdates`.
+pub fn freePublishedUpdates(allocator: std.mem.Allocator, updates: []PublishedShaderUpdate) void {
+    for (updates) |*u| u.deinit();
+    allocator.free(updates);
+}
+
 /// Owns shader sources and tracks transitive imports for incremental recomposition.
-/// Route source changes through updateSource. The optional validator can compile a candidate
-/// before publication. Its arguments are borrowed only for the duration of the call.
+/// Route source changes through `updateSource` and removals through `removeSource`.
+/// The optional validator can compile a candidate before publication. Its arguments are
+/// borrowed only for the duration of the call.
 pub const ShaderReloadCache = struct {
     allocator: std.mem.Allocator,
     library: ShaderLibrary,
     shaders: std.ArrayList(ReloadableShader) = .empty,
+    pending_updates: std.ArrayListUnmanaged(PublishedShaderUpdate) = .empty,
     pub const Validator = *const fn (?*anyopaque, usize, *const ComposedShader) bool;
 
+    /// Initializes an empty `ShaderReloadCache`.
     pub fn init(allocator: std.mem.Allocator) ShaderReloadCache {
         return .{ .allocator = allocator, .library = ShaderLibrary.init(allocator) };
     }
 
+    /// Frees all cached shaders, feature flags/constants, pending updates, and source library entries.
     pub fn deinit(self: *ShaderReloadCache) void {
         for (self.shaders.items) |*shader| {
             shader.composed.deinit();
             self.allocator.free(shader.root);
             for (shader.flags) |flag| self.allocator.free(flag);
             self.allocator.free(shader.flags);
+            for (shader.constants) |c| self.allocator.free(c.name);
+            if (shader.constants.len > 0) self.allocator.free(shader.constants);
         }
         self.shaders.deinit(self.allocator);
+        for (self.pending_updates.items) |*u| u.deinit();
+        self.pending_updates.deinit(self.allocator);
         self.library.deinit();
     }
 
-    /// Adds a root and copies its feature flags. The returned index remains stable.
+    /// Adds a root and copies its feature flags and constants. The returned index remains stable.
     pub fn add(self: *ShaderReloadCache, root: []const u8, features: ShaderFeatureSet) !usize {
         const root_copy = try self.allocator.dupe(u8, root);
         errdefer self.allocator.free(root_copy);
+
         const flags = try self.allocator.alloc([]const u8, features.flags.len);
-        var copied: usize = 0;
+        var copied_flags: usize = 0;
         errdefer {
-            for (flags[0..copied]) |flag| self.allocator.free(flag);
+            for (flags[0..copied_flags]) |flag| self.allocator.free(flag);
             self.allocator.free(flags);
         }
         for (features.flags, 0..) |flag, i| {
             flags[i] = try self.allocator.dupe(u8, flag);
-            copied += 1;
+            copied_flags += 1;
         }
-        var composed = try composeWithFeatures(self.allocator, root, self.library.asResolver(), .{ .flags = flags });
+
+        const constants: []ShaderConstEntry = if (features.constants.len > 0)
+            try self.allocator.alloc(ShaderConstEntry, features.constants.len)
+        else
+            &.{};
+        var copied_consts: usize = 0;
+        errdefer {
+            for (constants[0..copied_consts]) |c| self.allocator.free(c.name);
+            if (constants.len > 0) self.allocator.free(constants);
+        }
+        for (features.constants, 0..) |c, i| {
+            constants[i] = .{
+                .name = try self.allocator.dupe(u8, c.name),
+                .value = c.value,
+            };
+            copied_consts += 1;
+        }
+
+        var composed = try composeWithFeatures(
+            self.allocator,
+            root,
+            self.library.asResolver(),
+            .{ .flags = flags, .constants = constants },
+        );
         errdefer composed.deinit();
         const index = self.shaders.items.len;
-        try self.shaders.append(self.allocator, .{ .root = root_copy, .flags = flags, .composed = composed });
+        try self.shaders.append(self.allocator, .{
+            .root = root_copy,
+            .flags = flags,
+            .constants = constants,
+            .composed = composed,
+        });
         return index;
     }
 
     /// Feed an asset lifecycle event into the cache. Non-shader events are ignored.
-    pub fn processAssetEvent(self: *ShaderReloadCache, service: *const assets.AssetService, event: assets.AssetEvent, validator: ?Validator, context: ?*anyopaque) !ShaderReloadReport {
+    pub fn processAssetEvent(
+        self: *ShaderReloadCache,
+        service: *const assets.AssetService,
+        event: assets.AssetEvent,
+        validator: ?Validator,
+        context: ?*anyopaque,
+    ) !ShaderReloadReport {
+        if (event.kind == .removed) {
+            return self.removeSource(event.uri, validator, context);
+        }
         if (event.kind != .added and event.kind != .modified and event.kind != .loaded_with_dependencies) return .{};
         const shader = service.getTyped(ShaderAsset, event.handle) orelse return .{};
         return self.updateSource(shader.uri, shader.source, validator, context);
     }
 
     /// Recompose affected roots. Failed composition or validation preserves the previous revision.
-    pub fn updateSource(self: *ShaderReloadCache, uri: []const u8, source: []const u8, validator: ?Validator, context: ?*anyopaque) !ShaderReloadReport {
+    pub fn updateSource(
+        self: *ShaderReloadCache,
+        uri: []const u8,
+        source: []const u8,
+        validator: ?Validator,
+        context: ?*anyopaque,
+    ) !ShaderReloadReport {
         const changed = if (self.library.get(uri)) |old| !std.mem.eql(u8, old, source) else true;
         if (changed) try self.library.register(uri, source);
         var report = ShaderReloadReport{};
@@ -773,7 +1601,12 @@ pub const ShaderReloadCache = struct {
                 if (std.mem.eql(u8, dep, uri)) affected = true;
             }
             if (!affected or (!changed and !shader.dirty)) continue;
-            var candidate = composeWithFeatures(self.allocator, shader.root, self.library.asResolver(), .{ .flags = shader.flags }) catch {
+            var candidate = composeWithFeatures(
+                self.allocator,
+                shader.root,
+                self.library.asResolver(),
+                .{ .flags = shader.flags, .constants = shader.constants },
+            ) catch {
                 shader.dirty = true;
                 report.failed += 1;
                 continue;
@@ -786,13 +1619,118 @@ pub const ShaderReloadCache = struct {
                     continue;
                 }
             }
+            const next_rev = shader.revision + 1;
+            try self.enqueuePublishedUpdate(shader.root, next_rev, candidate.source);
             shader.composed.deinit();
             shader.composed = candidate;
             shader.dirty = false;
-            shader.revision += 1;
+            shader.invalidated = false;
+            shader.revision = next_rev;
             report.updated += 1;
         }
         return report;
+    }
+
+    /// Removes `uri` from the source library and invalidates or recomposes affected roots.
+    pub fn removeSource(
+        self: *ShaderReloadCache,
+        uri: []const u8,
+        validator: ?Validator,
+        context: ?*anyopaque,
+    ) !ShaderReloadReport {
+        _ = self.library.remove(uri);
+        var report = ShaderReloadReport{};
+        for (self.shaders.items, 0..) |*shader, index| {
+            const is_root = std.mem.eql(u8, shader.root, uri);
+            var depends = false;
+            for (shader.composed.dependencies) |dep| {
+                if (std.mem.eql(u8, dep, uri)) {
+                    depends = true;
+                    break;
+                }
+            }
+            if (!is_root and !depends) continue;
+            if (is_root) {
+                shader.dirty = true;
+                shader.invalidated = true;
+                report.invalidated += 1;
+                continue;
+            }
+            var candidate = composeWithFeatures(
+                self.allocator,
+                shader.root,
+                self.library.asResolver(),
+                .{ .flags = shader.flags, .constants = shader.constants },
+            ) catch {
+                shader.dirty = true;
+                shader.invalidated = true;
+                report.failed += 1;
+                report.invalidated += 1;
+                continue;
+            };
+            if (validator) |validate| {
+                if (!validate(context, index, &candidate)) {
+                    candidate.deinit();
+                    shader.dirty = true;
+                    shader.invalidated = true;
+                    report.failed += 1;
+                    report.invalidated += 1;
+                    continue;
+                }
+            }
+            const next_rev = shader.revision + 1;
+            self.enqueuePublishedUpdate(shader.root, next_rev, candidate.source) catch |err| {
+                candidate.deinit();
+                return err;
+            };
+            shader.composed.deinit();
+            shader.composed = candidate;
+            shader.dirty = false;
+            shader.invalidated = false;
+            shader.revision = next_rev;
+            report.updated += 1;
+        }
+        return report;
+    }
+
+    /// Drains all newly published shader updates since the last drain.
+    /// Caller owns the returned slice and must free it with `freePublishedUpdates`.
+    pub fn drainPublishedUpdates(self: *ShaderReloadCache, allocator: std.mem.Allocator) ![]PublishedShaderUpdate {
+        if (self.pending_updates.items.len == 0) return &.{};
+        var out = try allocator.alloc(PublishedShaderUpdate, self.pending_updates.items.len);
+        var copied: usize = 0;
+        errdefer {
+            for (out[0..copied]) |*u| u.deinit();
+            allocator.free(out);
+        }
+        for (self.pending_updates.items, 0..) |u, i| {
+            const uri_copy = try allocator.dupe(u8, u.uri);
+            errdefer allocator.free(uri_copy);
+            const src_copy = try allocator.dupe(u8, u.source);
+            out[i] = .{
+                .allocator = allocator,
+                .uri = uri_copy,
+                .revision = u.revision,
+                .source = src_copy,
+            };
+            copied += 1;
+        }
+        for (self.pending_updates.items) |*u| u.deinit();
+        self.pending_updates.clearRetainingCapacity();
+        return out;
+    }
+
+    fn enqueuePublishedUpdate(self: *ShaderReloadCache, uri: []const u8, revision: u64, source: []const u8) !void {
+        const uri_copy = try self.allocator.dupe(u8, uri);
+        errdefer self.allocator.free(uri_copy);
+        const src_copy = try self.allocator.dupe(u8, source);
+        errdefer self.allocator.free(src_copy);
+        try self.pending_updates.append(self.allocator, .{
+            .allocator = self.allocator,
+            .uri = uri_copy,
+            .revision = revision,
+            .source = src_copy,
+        });
     }
 };
 
@@ -977,4 +1915,136 @@ test "shader source updates recompose transitive dependents and preserve rejecte
     try std.testing.expectEqual(@as(usize, 1), accepted.updated);
     try std.testing.expectEqual(@as(u64, 2), cache.shaders.items[index].revision);
     try std.testing.expect(std.mem.indexOf(u8, cache.shaders.items[index].composed.source, "changed_again") != null);
+}
+
+test "WESL selective imports, aliases, namespace resolution, and symbol collision detection" {
+    var lib = ShaderLibrary.init(std.testing.allocator);
+    defer lib.deinit();
+
+    try lib.register("game://math/vec_utils.wesl",
+        \\struct VecPair { a: vec3<f32>, b: vec3<f32>, }
+        \\fn helper_add(x: f32, y: f32) -> f32 { return x + y; }
+        \\
+    );
+    try lib.register("game://math/extra.wesl",
+        \\fn helper_add(x: f32, y: f32) -> f32 { return x * y; }
+        \\
+    );
+    try lib.register("game://main.wesl",
+        \\import math::vec_utils::{VecPair as Pair, helper_add as add_vals};
+        \\fn use_it(p: Pair) -> f32 { return add_vals(p.a.x, p.b.y); }
+        \\
+    );
+
+    var composed = try compose(std.testing.allocator, "game://main.wesl", lib.asResolver());
+    defer composed.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, composed.source, "alias Pair = VecPair;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, composed.source, "return helper_add(p.a.x, p.b.y);") != null);
+
+    // Namespace-qualified import: `import path as ns;`
+    try lib.register("game://ns_user.wesl",
+        \\import math::vec_utils as vu;
+        \\fn f() -> f32 { return vu::helper_add(1.0, 2.0); }
+        \\
+    );
+    var ns_comp = try compose(std.testing.allocator, "game://ns_user.wesl", lib.asResolver());
+    defer ns_comp.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, ns_comp.source, "return helper_add(1.0, 2.0);") != null);
+
+    // Missing selective symbol -> error + diagnostic:
+    try lib.register("game://missing_sym.wesl", "import math::vec_utils::{DoesNotExist};\n");
+    var diag: ?ShaderCompileDiagnostic = null;
+    try std.testing.expectError(
+        error.ShaderImportSymbolNotFound,
+        composeWithDiagnostics(std.testing.allocator, "game://missing_sym.wesl", lib.asResolver(), .{}, &diag),
+    );
+    try std.testing.expect(diag != null);
+    try std.testing.expectEqualStrings("game://missing_sym.wesl", diag.?.uri);
+    try std.testing.expectEqual(@as(u32, 1), diag.?.line);
+    std.testing.allocator.free(diag.?.uri);
+    std.testing.allocator.free(diag.?.message);
+
+    // Unaliased symbol collision -> error + diagnostic:
+    try lib.register("game://collide.wesl",
+        \\import math::vec_utils::{helper_add};
+        \\import math::extra::{helper_add};
+        \\
+    );
+    var col_diag: ?ShaderCompileDiagnostic = null;
+    try std.testing.expectError(
+        error.ShaderSymbolCollision,
+        composeWithDiagnostics(std.testing.allocator, "game://collide.wesl", lib.asResolver(), .{}, &col_diag),
+    );
+    try std.testing.expect(col_diag != null);
+    try std.testing.expectEqual(@as(u32, 2), col_diag.?.line);
+    std.testing.allocator.free(col_diag.?.uri);
+    std.testing.allocator.free(col_diag.?.message);
+}
+
+test "WESL typed specialization constants evaluate @if comparisons and inject const/override" {
+    var lib = ShaderLibrary.init(std.testing.allocator);
+    defer lib.deinit();
+
+    try lib.register("game://spec.wesl",
+        \\override MAX_LIGHTS: u32 = 1u;
+        \\@if(MAX_LIGHTS > 2 && USE_FOG == true)
+        \\fn fog_lights() -> u32 { return MAX_LIGHTS + EXTRA_BIAS; }
+        \\@if(MAX_LIGHTS == 1)
+        \\fn single_light() -> u32 { return 1u; }
+        \\
+    );
+
+    var const_map = ShaderConstMap.init(std.testing.allocator);
+    defer const_map.deinit();
+    try const_map.put("MAX_LIGHTS", .{ .u32_val = 4 });
+    try const_map.put("USE_FOG", .{ .bool_val = true });
+    try const_map.put("EXTRA_BIAS", .{ .u32_val = 2 });
+
+    const entries = try const_map.toOwnedEntries(std.testing.allocator);
+    defer std.testing.allocator.free(entries);
+
+    var comp = try composeWithFeatures(
+        std.testing.allocator,
+        "game://spec.wesl",
+        lib.asResolver(),
+        .{ .constants = entries },
+    );
+    defer comp.deinit();
+
+    try std.testing.expect(std.mem.indexOf(u8, comp.source, "const MAX_LIGHTS: u32 = 4u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp.source, "const EXTRA_BIAS: u32 = 2u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp.source, "fn fog_lights()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp.source, "fn single_light()") == null);
+}
+
+test "ShaderReloadCache handles drainPublishedUpdates and removeSource invalidation" {
+    var cache = ShaderReloadCache.init(std.testing.allocator);
+    defer cache.deinit();
+
+    _ = try cache.updateSource("game://dep.wesl", "fn dep_val() -> f32 { return 1.0; }\n", null, null);
+    _ = try cache.updateSource("game://mat.wesl", "import dep;\nfn mat_main() -> f32 { return dep_val(); }\n", null, null);
+    const idx = try cache.add("game://mat.wesl", .{});
+    try std.testing.expectEqual(@as(u64, 1), cache.shaders.items[idx].revision);
+
+    const upd = try cache.updateSource("game://dep.wesl", "fn dep_val() -> f32 { return 2.5; }\n", null, null);
+    try std.testing.expectEqual(@as(usize, 1), upd.updated);
+    try std.testing.expectEqual(@as(u64, 2), cache.shaders.items[idx].revision);
+
+    const drained = try cache.drainPublishedUpdates(std.testing.allocator);
+    defer freePublishedUpdates(std.testing.allocator, drained);
+    try std.testing.expectEqual(@as(usize, 1), drained.len);
+    try std.testing.expectEqualStrings("game://mat.wesl", drained[0].uri);
+    try std.testing.expectEqual(@as(u64, 2), drained[0].revision);
+    try std.testing.expect(std.mem.indexOf(u8, drained[0].source, "return 2.5;") != null);
+
+    const drained_empty = try cache.drainPublishedUpdates(std.testing.allocator);
+    defer freePublishedUpdates(std.testing.allocator, drained_empty);
+    try std.testing.expectEqual(@as(usize, 0), drained_empty.len);
+
+    const rem = try cache.removeSource("game://dep.wesl", null, null);
+    try std.testing.expectEqual(@as(usize, 1), rem.failed);
+    try std.testing.expectEqual(@as(usize, 1), rem.invalidated);
+    try std.testing.expect(cache.shaders.items[idx].invalidated);
+    try std.testing.expect(cache.shaders.items[idx].dirty);
+    try std.testing.expectEqual(@as(u64, 2), cache.shaders.items[idx].revision);
 }

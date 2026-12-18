@@ -187,8 +187,14 @@ pub const Gpu = struct {
     m_pbr_screen_fs: ?gpu.ShaderModuleHandle = null,
     m_shadow_vs: gpu.ShaderModuleHandle = undefined,
     m_shadow_skinned_vs: gpu.ShaderModuleHandle = undefined,
+    m_shadow_fs: gpu.ShaderModuleHandle = undefined,
     pbr_custom_pl: gpu.PipelineLayoutHandle = undefined,
     pbr_custom_skinned_pl: gpu.PipelineLayoutHandle = undefined,
+    dummy_ubo: gpu.BufferHandle = undefined,
+    dummy_sbo: gpu.BufferHandle = undefined,
+    custom_bind_group_layouts: std.AutoHashMapUnmanaged(u64, gpu.BindGroupLayoutHandle) = .empty,
+    custom_group_layouts: std.AutoHashMapUnmanaged(CustomGroupLayoutKey, gpu.BindGroupLayoutHandle) = .empty,
+    custom_pipeline_layouts: std.AutoHashMapUnmanaged(CustomPipelineLayoutKey, gpu.PipelineLayoutHandle) = .empty,
 
     // Pipelines: lit pass variants.
     pbr_opaque: gpu.RenderPipelineHandle = undefined,
@@ -271,6 +277,21 @@ pub const Gpu = struct {
     postfx_format: ?gpu.TextureFormat = null,
 
     pub const Image = struct { texture: gpu.TextureHandle, view: gpu.TextureViewHandle };
+
+    /// Cache key for custom bind group layouts on groups 1..3.
+    pub const CustomGroupLayoutKey = struct {
+        bindings_hash: u64,
+        group: u32,
+        is_skinned: bool,
+        pass_kind: materials.PassKind,
+    };
+
+    /// Cache key for custom pipeline layouts specialized by bindings, skinning, and pass kind.
+    pub const CustomPipelineLayoutKey = struct {
+        bindings_hash: u64,
+        is_skinned: bool,
+        pass_kind: materials.PassKind,
+    };
 
     /// Colour bytes per sample of the transport lit pass, including HDR motion vectors.
     pub const screen_color_bytes: u32 = screen_transport.MIN_PBR_COLOR_ATTACHMENT_BYTES_PER_SAMPLE;
@@ -359,6 +380,9 @@ pub const Gpu = struct {
 
     pub fn deinit(self: *Gpu) void {
         const allocator = self.allocator;
+        self.custom_bind_group_layouts.deinit(allocator);
+        self.custom_group_layouts.deinit(allocator);
+        self.custom_pipeline_layouts.deinit(allocator);
         self.rollbackTracked(0);
         self.tracked.deinit(allocator);
         allocator.destroy(self);
@@ -538,6 +562,7 @@ pub const Gpu = struct {
         self.m_shadow_vs = try self.newShader("shadow vs", sh.shadow_vs);
         self.m_shadow_skinned_vs = try self.newShader("shadow skinned vs", sh.shadow_skinned_vs);
         const shadow_fs = try self.newShader("shadow fs", sh.shadow_fs);
+        self.m_shadow_fs = shadow_fs;
         const shadow_mask_fs = try self.newShader("shadow mask fs", sh.shadow_mask_fs);
 
         // --- lit pass pipelines
@@ -773,6 +798,12 @@ pub const Gpu = struct {
         self.histogram = try self.newBuffer(.{ .label = "exposure histogram", .size = 66 * 4, .usage = .{ .storage = true, .copy_dst = true } });
         const zeros = std.mem.zeroes([66 * 4]u8);
         try self.device.writeBuffer(self.histogram, 0, &zeros);
+
+        self.dummy_ubo = try self.newBuffer(.{ .label = "custom dummy ubo", .size = 256, .usage = .{ .uniform = true, .copy_dst = true } });
+        self.dummy_sbo = try self.newBuffer(.{ .label = "custom dummy sbo", .size = 256, .usage = .{ .storage = true, .copy_dst = true } });
+        const zeros256 = std.mem.zeroes([256]u8);
+        try self.device.writeBuffer(self.dummy_ubo, 0, &zeros256);
+        try self.device.writeBuffer(self.dummy_sbo, 0, &zeros256);
     }
 
     /// True when the adapter can hold the five colour attachments of the transport lit pass.
@@ -1031,25 +1062,365 @@ pub const Gpu = struct {
         \\}
     ;
 
+    /// Options controlling custom material pipeline compilation across forward, shadow, and prepass passes.
+    pub const CustomPipelineOptions = struct {
+        vs_wgsl: ?[]const u8 = null,
+        fs_wgsl: ?[]const u8 = null,
+        vertex_entry: []const u8 = "main",
+        fragment_entry: []const u8 = "main",
+        bindings: []const materials.BindingDesc = &.{},
+        bindings_hash: u64 = 0,
+        pass_kind: materials.PassKind = .forward,
+        pipeline_state: materials.MaterialPipelineState = .{},
+        double_sided_fallback: bool = false,
+        blend_fallback: bool = false,
+        reuse_depth: bool = false,
+        is_skinned: bool = false,
+        transport: bool = false,
+        motion_vectors: bool = false,
+    };
+
+    /// Computes a deterministic 64-bit hash over `bindings` matching `MaterialSpecializationKey.fromDescriptor`.
+    pub fn hashBindings(bindings: []const materials.BindingDesc) u64 {
+        if (bindings.len == 0) return 0;
+        var bh = std.hash.Wyhash.init(0x42494E44);
+        for (bindings) |b| {
+            bh.update(std.mem.asBytes(&b.group));
+            bh.update(std.mem.asBytes(&b.binding));
+            bh.update(std.mem.asBytes(&@intFromEnum(b.kind)));
+            bh.update(std.mem.asBytes(&b.min_size));
+            bh.update(std.mem.asBytes(&b.visibility.vertex));
+            bh.update(std.mem.asBytes(&b.visibility.fragment));
+            bh.update(std.mem.asBytes(&b.visibility.compute));
+        }
+        return bh.final();
+    }
+
+    /// Converts a `materials.BindingDesc` into a backend-neutral `gpu.BindGroupLayoutEntry`.
+    pub fn toGpuLayoutEntry(b: materials.BindingDesc) !gpu.BindGroupLayoutEntry {
+        const stages: gpu.ShaderStages = .{
+            .vertex = b.visibility.vertex,
+            .fragment = b.visibility.fragment,
+            .compute = b.visibility.compute,
+        };
+        const kind: gpu.BindingKind = switch (b.kind) {
+            .uniform_buffer => .{ .buffer = .{
+                .type = .uniform,
+                .has_dynamic_offset = (b.group == 0 and b.binding == 3),
+                .min_binding_size = b.min_size,
+            } },
+            .sampled_texture => .{ .texture = .{
+                .sample_type = .float,
+                .view_dimension = .d2,
+                .multisampled = false,
+            } },
+            .sampler => .{ .sampler = .{ .type = .filtering } },
+            .read_only_storage_buffer => .{ .buffer = .{
+                .type = .read_only_storage,
+                .has_dynamic_offset = false,
+                .min_binding_size = b.min_size,
+            } },
+            .storage_buffer => .{ .buffer = .{
+                .type = .storage,
+                .has_dynamic_offset = false,
+                .min_binding_size = b.min_size,
+            } },
+            .storage_texture => .{ .storage_texture = .{
+                .access = switch (b.access orelse .write_only) {
+                    .read_only => .read_only,
+                    .write_only => .write_only,
+                    .read_write => .read_write,
+                },
+                .format = switch (b.texture_format orelse .rgba16_float) {
+                    .rgba8_unorm, .rgba8_snorm => .rgba8_unorm,
+                    .rgba16_float => .rgba16_float,
+                    .rgba32_float => .rgba32_float,
+                    .r32_float => .r32_float,
+                    .r32_uint => .r32_uint,
+                    .rg32_float => .rg32_float,
+                    .bgra8_unorm => .bgra8_unorm,
+                },
+                .view_dimension = .d2,
+            } },
+        };
+        return .{ .binding = b.binding, .visibility = stages, .kind = kind };
+    }
+
+    fn hasWgslFn(wgsl: []const u8, name: []const u8) bool {
+        if (name.len == 0) return false;
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, wgsl, pos, "fn")) |fn_idx| {
+            const before_ok = fn_idx == 0 or (!std.ascii.isAlphanumeric(wgsl[fn_idx - 1]) and wgsl[fn_idx - 1] != '_');
+            var p = fn_idx + 2;
+            const has_ws = p < wgsl.len and (wgsl[p] == ' ' or wgsl[p] == '\t' or wgsl[p] == '\n' or wgsl[p] == '\r');
+            if (before_ok and has_ws) {
+                while (p < wgsl.len and (wgsl[p] == ' ' or wgsl[p] == '\t' or wgsl[p] == '\n' or wgsl[p] == '\r')) : (p += 1) {}
+                if (p + name.len <= wgsl.len and std.mem.eql(u8, wgsl[p .. p + name.len], name)) {
+                    const after = p + name.len;
+                    if (after < wgsl.len and (wgsl[after] == '(' or wgsl[after] == ' ' or wgsl[after] == '\t')) {
+                        return true;
+                    }
+                }
+            }
+            pos = fn_idx + 2;
+        }
+        return false;
+    }
+
+    /// Resolves the effective WGSL entry point, defaulting empty strings to `"main"` and falling back to
+    /// `"main"` when a custom shader defines `fn main` instead of the default `vs_main` / `fs_main` name.
+    pub fn resolveEntryPoint(wgsl: []const u8, requested: []const u8) []const u8 {
+        if (requested.len == 0) return "main";
+        if (hasWgslFn(wgsl, requested)) return requested;
+        if (!std.mem.eql(u8, requested, "main") and hasWgslFn(wgsl, "main")) return "main";
+        return requested;
+    }
+
+    /// Returns or creates the group-0 `BindGroupLayoutHandle` for custom material `bindings`.
+    /// Falls back to `l_material_custom` when `bindings.len == 0`.
+    pub fn getOrCreateCustomBindGroupLayout(
+        self: *Gpu,
+        bindings_hash: u64,
+        bindings: []const materials.BindingDesc,
+    ) !gpu.BindGroupLayoutHandle {
+        if (bindings.len == 0) return self.l_material_custom;
+        const effective_hash = if (bindings_hash != 0) bindings_hash else hashBindings(bindings);
+        if (self.custom_bind_group_layouts.get(effective_hash)) |cached| return cached;
+
+        const f = frag;
+        var entries: std.ArrayList(gpu.BindGroupLayoutEntry) = .empty;
+        defer entries.deinit(self.allocator);
+        try entries.appendSlice(self.allocator, &.{
+            tex(0, .float, f), samp(32, .filtering, f),
+            tex(1, .float, f), samp(33, .filtering, f),
+            tex(2, .float, f), samp(34, .filtering, f),
+            tex(8, .float, f), samp(40, .filtering, f),
+            tex(9, .float, f), samp(41, .filtering, f),
+        });
+        var has_g0_b3 = false;
+        for (bindings) |b| {
+            if (b.group == 0 and b.binding == 3) {
+                has_g0_b3 = true;
+                break;
+            }
+        }
+        if (!has_g0_b3) {
+            try entries.append(self.allocator, ubo(3, 0, .{ .vertex = true, .fragment = true }));
+        }
+        for (bindings) |b| {
+            if (b.group != 0) continue;
+            try entries.append(self.allocator, try toGpuLayoutEntry(b));
+        }
+        const bgl = try self.newLayout(entries.items);
+        try self.custom_bind_group_layouts.put(self.allocator, effective_hash, bgl);
+        return bgl;
+    }
+
+    /// Returns or creates a cached `BindGroupLayoutHandle` for group `1..3` combining standard
+    /// pass bindings with any custom material `bindings` declared for that group.
+    pub fn getOrCreateCustomGroupLayout(
+        self: *Gpu,
+        bindings_hash: u64,
+        bindings: []const materials.BindingDesc,
+        group: u32,
+        is_skinned: bool,
+        pass_kind: materials.PassKind,
+    ) !gpu.BindGroupLayoutHandle {
+        const is_depth_pass = pass_kind == .shadow_pass or pass_kind == .depth_prepass;
+        var has_group_bindings = false;
+        for (bindings) |b| {
+            if (b.group == group) {
+                has_group_bindings = true;
+                break;
+            }
+        }
+        if (!has_group_bindings) {
+            return switch (group) {
+                1 => if (is_depth_pass)
+                    (if (is_skinned) self.l_vs_shadow_skinned else self.l_vs_shadow)
+                else
+                    (if (is_skinned) self.l_vs_pbr_skinned else self.l_vs_pbr),
+                2 => if (is_depth_pass) self.l_mask_tex else self.l_frame,
+                3 => if (is_depth_pass) self.l_mask_params else self.l_fs_pbr,
+                else => self.l_empty,
+            };
+        }
+        const effective_hash = if (bindings_hash != 0) bindings_hash else hashBindings(bindings);
+        const key = CustomGroupLayoutKey{
+            .bindings_hash = effective_hash,
+            .group = group,
+            .is_skinned = is_skinned,
+            .pass_kind = if (is_depth_pass) .shadow_pass else .forward,
+        };
+        if (self.custom_group_layouts.get(key)) |cached| return cached;
+
+        var entries: std.ArrayList(gpu.BindGroupLayoutEntry) = .empty;
+        defer entries.deinit(self.allocator);
+        switch (group) {
+            1 => {
+                if (is_depth_pass) {
+                    if (is_skinned) {
+                        try entries.appendSlice(self.allocator, &.{ ubo(0, 80, vert), sbo(1, true, vert) });
+                    } else {
+                        try entries.append(self.allocator, ubo(0, 64, vert));
+                    }
+                } else {
+                    if (is_skinned) {
+                        try entries.appendSlice(self.allocator, &.{ ubo(0, @sizeOf(layout.PbrVertUniforms), vert), sbo(1, true, vert) });
+                    } else {
+                        try entries.append(self.allocator, ubo(0, @sizeOf(layout.PbrVertUniforms), vert));
+                    }
+                }
+            },
+            2 => {
+                if (is_depth_pass) {
+                    try entries.appendSlice(self.allocator, &.{ tex(0, .float, frag), samp(32, .filtering, frag) });
+                } else {
+                    const f = frag;
+                    try entries.appendSlice(self.allocator, &.{
+                        tex(3, .depth, f),         samp(35, .comparison, f),
+                        tex(4, .float, f),         samp(36, .filtering, f),
+                        tex(5, .float, f),         samp(37, .filtering, f),
+                        tex(6, .float, f),         samp(38, .filtering, f),
+                        tex(7, .depth, f),         samp(39, .comparison, f),
+                        tex(10, .unfilterable, f), samp(42, .non_filtering, f),
+                        tex(11, .unfilterable, f), samp(43, .non_filtering, f),
+                        tex(12, .float, f),        samp(44, .filtering, f),
+                        tex(13, .unfilterable, f), samp(45, .non_filtering, f),
+                        sbo(14, true, f),          sbo(15, true, f),
+                        sbo(16, true, f),          sbo(17, true, f),
+                        tex(18, .float, f),        samp(46, .filtering, f),
+                        tex(19, .depth, f),
+                    });
+                }
+            },
+            3 => {
+                if (is_depth_pass) {
+                    try entries.append(self.allocator, ubo(0, @sizeOf(layout.ShadowMaskParams), frag));
+                } else {
+                    try entries.append(self.allocator, ubo(0, @sizeOf(layout.PbrFragUniforms), frag));
+                }
+            },
+            else => {},
+        }
+        for (bindings) |b| {
+            if (b.group != group) continue;
+            try entries.append(self.allocator, try toGpuLayoutEntry(b));
+        }
+        const bgl = try self.newLayout(entries.items);
+        try self.custom_group_layouts.put(self.allocator, key, bgl);
+        return bgl;
+    }
+
+    /// Returns or creates a `PipelineLayoutHandle` specialized by `bindings_hash`, `is_skinned`, and `pass_kind`
+    /// across bind groups 0..3. Uses `pbr_custom_pl` / `pbr_custom_skinned_pl` when `bindings.len == 0` for forward passes.
+    pub fn getOrCreateCustomPipelineLayout(
+        self: *Gpu,
+        bindings_hash: u64,
+        bindings: []const materials.BindingDesc,
+        is_skinned: bool,
+        pass_kind: materials.PassKind,
+    ) !gpu.PipelineLayoutHandle {
+        const is_depth_pass = pass_kind == .shadow_pass or pass_kind == .depth_prepass;
+        if (bindings.len == 0 and !is_depth_pass) {
+            return if (is_skinned) self.pbr_custom_skinned_pl else self.pbr_custom_pl;
+        }
+        const effective_hash = if (bindings.len == 0) 0 else if (bindings_hash != 0) bindings_hash else hashBindings(bindings);
+        const key = CustomPipelineLayoutKey{
+            .bindings_hash = effective_hash,
+            .is_skinned = is_skinned,
+            .pass_kind = if (is_depth_pass) .shadow_pass else .forward,
+        };
+        if (self.custom_pipeline_layouts.get(key)) |cached| return cached;
+
+        const g0 = if (bindings.len == 0 and is_depth_pass)
+            self.l_empty
+        else
+            try self.getOrCreateCustomBindGroupLayout(effective_hash, bindings);
+        const g1 = try self.getOrCreateCustomGroupLayout(effective_hash, bindings, 1, is_skinned, pass_kind);
+        const g2 = try self.getOrCreateCustomGroupLayout(effective_hash, bindings, 2, is_skinned, pass_kind);
+        const g3 = try self.getOrCreateCustomGroupLayout(effective_hash, bindings, 3, is_skinned, pass_kind);
+        const pl = try self.newPipelineLayout(&.{ g0, g1, g2, g3 });
+        try self.custom_pipeline_layouts.put(self.allocator, key, pl);
+        return pl;
+    }
+
+    /// Converts live `device.capabilities().limits` into `materials.DeviceLimits` with safe defaults.
+    pub fn deviceLimits(device: gpu.GpuDevice) materials.DeviceLimits {
+        const l = device.capabilities().limits;
+        return .{
+            .max_bind_groups = if (l.max_bind_groups > 0) l.max_bind_groups else 4,
+            .max_bindings_per_group = if (l.max_bindings_per_bind_group > 0) l.max_bindings_per_bind_group else 16,
+            .max_uniform_buffer_size = if (l.max_uniform_buffer_binding_size > 0) l.max_uniform_buffer_binding_size else 65536,
+            .min_uniform_offset_alignment = if (l.min_uniform_buffer_offset_alignment > 0) l.min_uniform_buffer_offset_alignment else 256,
+        };
+    }
+
+    /// Reconciles `requested` material limits against `device` capabilities.
+    pub fn reconcileDeviceLimits(device: gpu.GpuDevice, requested: materials.DeviceLimits) materials.DeviceLimits {
+        return requested.reconcile(deviceLimits(device));
+    }
+
+    /// Reconciles `requested` material limits against `GraphicsDeviceService` when a GPU device is active.
+    pub fn reconcileServiceLimits(service: *const graphics.GraphicsDeviceService, requested: materials.DeviceLimits) materials.DeviceLimits {
+        const dev = service.gpu_device orelse return requested;
+        return reconcileDeviceLimits(dev, requested);
+    }
+
+    /// Validates `mat_desc` against the reconciled device limits of `device`.
+    pub fn validateMaterialForDevice(device: gpu.GpuDevice, mat_desc: materials.MaterialDescriptor) !void {
+        try materials.validateDescriptor(mat_desc, deviceLimits(device));
+    }
+
     /// Attempts to compile a custom material render pipeline without falling back on error,
     /// allowing callers to preserve the last valid revision on hot-reload failure.
-    pub fn tryCompileCustomPipeline(
-        self: *Gpu,
-        vs_wgsl: ?[]const u8,
-        fs_wgsl: ?[]const u8,
-        vertex_entry: []const u8,
-        fragment_entry: []const u8,
-        pipeline_state: materials.MaterialPipelineState,
-        double_sided_fallback: bool,
-        blend_fallback: bool,
-        reuse_depth: bool,
-        is_skinned: bool,
-        transport: bool,
-        motion_vectors: bool,
-    ) !gpu.RenderPipelineHandle {
-        const effective_blend: materials.BlendMode = if (pipeline_state.blend != .none)
-            pipeline_state.blend
-        else if (blend_fallback)
+    pub fn tryCompileCustomPipeline(self: *Gpu, opts: CustomPipelineOptions) !gpu.RenderPipelineHandle {
+        const pl = try self.getOrCreateCustomPipelineLayout(opts.bindings_hash, opts.bindings, opts.is_skinned, opts.pass_kind);
+        const vbufs = if (opts.is_skinned) &skinned_mesh_vertex_buffers else &mesh_vertex_buffers;
+        const cull_mode: gpu.CullMode = if (opts.double_sided_fallback) .none else switch (opts.pipeline_state.cull) {
+            .none => .none,
+            .front => .front,
+            .back => .back,
+        };
+
+        if (opts.pass_kind == .shadow_pass or opts.pass_kind == .depth_prepass) {
+            const default_vs = if (opts.is_skinned) self.m_shadow_skinned_vs else self.m_shadow_vs;
+            var composed_vs: ?[]u8 = null;
+            defer if (composed_vs) |buf| self.allocator.free(buf);
+            var vs_mod = default_vs;
+            var vs_entry: []const u8 = "main";
+            if (opts.vs_wgsl) |src| {
+                if (shader_source.isHookOnlyVertexShader(src)) {
+                    const base_vs = if (opts.is_skinned) sh.shadow_skinned_vs else sh.shadow_vs;
+                    composed_vs = try shader_source.composeExtendedPbrVertex(self.allocator, base_vs, src);
+                    vs_mod = try self.newShader("custom shadow vs (extended)", composed_vs.?);
+                    vs_entry = "main";
+                } else {
+                    vs_mod = try self.newShader("custom shadow vs", src);
+                    vs_entry = resolveEntryPoint(src, opts.vertex_entry);
+                }
+            }
+            defer if (opts.vs_wgsl != null) self.destroyTemporaryShader(vs_mod);
+            const fs_mod = if (opts.fs_wgsl) |src| try self.newShader("custom shadow fs", src) else self.m_shadow_fs;
+            defer if (opts.fs_wgsl != null) self.destroyTemporaryShader(fs_mod);
+            const fs_entry: ?[]const u8 = if (opts.fs_wgsl) |src| resolveEntryPoint(src, opts.fragment_entry) else "main";
+            return self.newRender(.{
+                .label = if (opts.pass_kind == .shadow_pass) "custom shadow" else "custom depth prepass",
+                .layout = pl,
+                .shader = vs_mod,
+                .fragment_shader = fs_mod,
+                .vertex_entry = vs_entry,
+                .fragment_entry = fs_entry,
+                .vertex_buffers = vbufs,
+                .color_targets = &.{},
+                .depth_stencil = .{ .format = depth_format, .depth_write = true, .depth_compare = .less },
+                .cull_mode = cull_mode,
+            });
+        }
+
+        const effective_blend: materials.BlendMode = if (opts.pipeline_state.blend != .none)
+            opts.pipeline_state.blend
+        else if (opts.blend_fallback)
             .alpha
         else
             .none;
@@ -1065,21 +1436,45 @@ pub const Gpu = struct {
                 .alpha = .{ .src_factor = .dst_alpha, .dst_factor = .zero, .operation = .add },
             },
         };
-        const cull_mode: gpu.CullMode = if (double_sided_fallback) .none else switch (pipeline_state.cull) {
-            .none => .none,
-            .front => .front,
-            .back => .back,
-        };
-        const depth_write = pipeline_state.depth_write and (effective_blend == .none);
-        const pl = if (is_skinned) self.pbr_custom_skinned_pl else self.pbr_custom_pl;
-        const vbufs = if (is_skinned) &skinned_mesh_vertex_buffers else &mesh_vertex_buffers;
-        const default_vs = if (is_skinned) self.m_pbr_skinned_vs else self.m_pbr_vs;
-        const default_fs = if (transport) (self.m_pbr_screen_fs orelse self.m_pbr_fs) else self.m_pbr_fs;
+        const depth_write = opts.pipeline_state.depth_write and (effective_blend == .none);
+        const default_vs = if (opts.is_skinned) self.m_pbr_skinned_vs else self.m_pbr_vs;
+        const default_fs = if (opts.transport) (self.m_pbr_screen_fs orelse self.m_pbr_fs) else self.m_pbr_fs;
 
-        const vs_mod = if (vs_wgsl) |src| try self.newShader("custom vs", src) else default_vs;
-        defer if (vs_wgsl != null) self.destroyTemporaryShader(vs_mod);
-        const fs_mod = if (fs_wgsl) |src| try self.newShader("custom fs", src) else default_fs;
-        defer if (fs_wgsl != null) self.destroyTemporaryShader(fs_mod);
+        var composed_vs: ?[]u8 = null;
+        defer if (composed_vs) |buf| self.allocator.free(buf);
+        var vs_mod = default_vs;
+        var vs_entry: []const u8 = "main";
+        if (opts.vs_wgsl) |src| {
+            if (shader_source.isHookOnlyVertexShader(src)) {
+                const base_vs = if (opts.is_skinned) sh.pbr_skinned_vs else sh.pbr_vs;
+                composed_vs = try shader_source.composeExtendedPbrVertex(self.allocator, base_vs, src);
+                vs_mod = try self.newShader("custom vs (extended)", composed_vs.?);
+                vs_entry = "main";
+            } else {
+                vs_mod = try self.newShader("custom vs", src);
+                vs_entry = resolveEntryPoint(src, opts.vertex_entry);
+            }
+        }
+        defer if (opts.vs_wgsl != null) self.destroyTemporaryShader(vs_mod);
+
+        var composed_fs: ?[]u8 = null;
+        defer if (composed_fs) |buf| self.allocator.free(buf);
+        var fs_mod = default_fs;
+        var fs_entry: []const u8 = "main";
+        if (opts.fs_wgsl) |src| {
+            if (shader_source.isHookOnlyFragmentShader(src)) {
+                const raw_fs = if (opts.transport) sh.pbr_screen_fs else sh.pbr_fs;
+                const prefixed = try shader_source.compose(self.allocator, shader_source.common_prefix, raw_fs);
+                defer self.allocator.free(prefixed);
+                composed_fs = try shader_source.composeExtendedPbrFragment(self.allocator, prefixed, src);
+                fs_mod = try self.newShader("custom fs (extended)", composed_fs.?);
+                fs_entry = "main";
+            } else {
+                fs_mod = try self.newShader("custom fs", src);
+                fs_entry = resolveEntryPoint(src, opts.fragment_entry);
+            }
+        }
+        defer if (opts.fs_wgsl != null) self.destroyTemporaryShader(fs_mod);
 
         const hdr_target: gpu.ColorTargetState = .{ .format = hdr_format, .blend = blend_state };
         const targets = [_]gpu.ColorTargetState{ hdr_target, .{ .format = .rgba16_float } };
@@ -1089,11 +1484,11 @@ pub const Gpu = struct {
             .layout = pl,
             .shader = vs_mod,
             .fragment_shader = fs_mod,
-            .vertex_entry = if (vs_wgsl != null) vertex_entry else "main",
-            .fragment_entry = if (fs_wgsl != null) fragment_entry else "main",
+            .vertex_entry = vs_entry,
+            .fragment_entry = fs_entry,
             .vertex_buffers = vbufs,
-            .color_targets = if (transport) &transport_targets else targets[0..if (motion_vectors) 2 else 1],
-            .depth_stencil = .{ .format = depth_format, .depth_write = depth_write, .depth_compare = if (reuse_depth) .less_equal else .less },
+            .color_targets = if (opts.transport) &transport_targets else targets[0..if (opts.motion_vectors) 2 else 1],
+            .depth_stencil = .{ .format = depth_format, .depth_write = depth_write, .depth_compare = if (opts.reuse_depth) .less_equal else .less },
             .cull_mode = cull_mode,
         });
     }
@@ -1105,15 +1500,19 @@ pub const Gpu = struct {
         is_skinned: bool,
         transport: bool,
         motion_vectors: bool,
+        bindings_hash: u64,
+        bindings: []const materials.BindingDesc,
     ) !gpu.RenderPipelineHandle {
-        const pl = if (is_skinned) self.pbr_custom_skinned_pl else self.pbr_custom_pl;
+        const pl = try self.getOrCreateCustomPipelineLayout(bindings_hash, bindings, is_skinned, .forward);
         const vbufs = if (is_skinned) &skinned_mesh_vertex_buffers else &mesh_vertex_buffers;
         const default_vs = if (is_skinned) self.m_pbr_skinned_vs else self.m_pbr_vs;
         const err_fs = try self.newShader("custom error fs", error_fallback_fs);
+        defer self.destroyTemporaryShader(err_fs);
         return self.pbrPipelineWithBuffers(pl, default_vs, err_fs, vbufs, true, false, reuse_depth, transport, motion_vectors);
     }
 
-    fn destroyTemporaryShader(self: *Gpu, handle: gpu.ShaderModuleHandle) void {
+    /// Destroys a temporary `ShaderModuleHandle` immediately after pipeline creation and untracks it.
+    pub fn destroyTemporaryShader(self: *Gpu, handle: gpu.ShaderModuleHandle) void {
         self.device.destroyShaderModule(handle);
         for (self.tracked.items, 0..) |item, i| switch (item) {
             .shader => |tracked| if (tracked.eql(handle)) {
@@ -1141,3 +1540,70 @@ pub const Gpu = struct {
         };
     }
 };
+
+test "resolveEntryPoint falls back to main when custom shader defines fn main" {
+    const wgsl_main =
+        \\@vertex
+        \\fn main(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+        \\    return vec4<f32>(pos, 1.0);
+        \\}
+    ;
+    const wgsl_named =
+        \\@vertex
+        \\fn vs_custom(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+        \\    return vec4<f32>(pos, 1.0);
+        \\}
+    ;
+    try std.testing.expectEqualStrings("main", Gpu.resolveEntryPoint(wgsl_main, ""));
+    try std.testing.expectEqualStrings("main", Gpu.resolveEntryPoint(wgsl_main, "vs_main"));
+    try std.testing.expectEqualStrings("vs_custom", Gpu.resolveEntryPoint(wgsl_named, "vs_custom"));
+}
+
+test "toGpuLayoutEntry maps custom BindingDesc kinds accurately" {
+    const sbo_ro = try Gpu.toGpuLayoutEntry(.{ .group = 0, .binding = 4, .kind = .read_only_storage_buffer, .min_size = 64 });
+    try std.testing.expectEqual(gpu.BufferBindingType.read_only_storage, sbo_ro.kind.buffer.type);
+    try std.testing.expectEqual(@as(u64, 64), sbo_ro.kind.buffer.min_binding_size);
+
+    const stex = try Gpu.toGpuLayoutEntry(.{
+        .group = 0,
+        .binding = 5,
+        .kind = .storage_texture,
+        .texture_format = .rgba16_float,
+        .access = .read_write,
+        .visibility = .{ .compute = true },
+    });
+    try std.testing.expectEqual(gpu.StorageTextureAccess.read_write, stex.kind.storage_texture.access);
+    try std.testing.expectEqual(gpu.TextureFormat.rgba16_float, stex.kind.storage_texture.format);
+    try std.testing.expect(stex.visibility.compute);
+}
+
+test "hashBindings is zero for empty and distinct for different bindings" {
+    try std.testing.expectEqual(@as(u64, 0), Gpu.hashBindings(&.{}));
+    const a = Gpu.hashBindings(&.{.{ .group = 0, .binding = 4, .kind = .sampled_texture }});
+    const b = Gpu.hashBindings(&.{.{ .group = 0, .binding = 5, .kind = .sampled_texture }});
+    try std.testing.expect(a != 0 and a != b);
+}
+
+test "ExtendedMaterial hooks compose cleanly into production PBR and shadow WGSL shaders" {
+    const vs_hook = "fn zengy_vertex_deform(local_pos: vec3<f32>, local_normal: vec3<f32>, uv: vec2<f32>) -> vec3<f32> { return local_pos + local_normal * 0.05; }";
+    for ([_][]const u8{ sh.pbr_vs, sh.shadow_vs, sh.pbr_skinned_vs, sh.shadow_skinned_vs }) |base_vs| {
+        const composed = try shader_source.composeExtendedPbrVertex(std.testing.allocator, base_vs, vs_hook);
+        defer std.testing.allocator.free(composed);
+        try std.testing.expect(std.mem.indexOf(u8, composed, "zengy_vertex_deform(") != null);
+        const first = std.mem.indexOf(u8, composed, "zengy_vertex_deform(").?;
+        try std.testing.expect(std.mem.indexOfPos(u8, composed, first + 1, "zengy_vertex_deform(") != null);
+    }
+
+    const fs_hook =
+        \\fn zengy_alpha_coverage(alpha: f32, world_pos: vec3<f32>, uv: vec2<f32>) -> bool { return alpha > 0.25; }
+        \\fn zengy_surface_modify(surface: ZengyPbrSurface, world_pos: vec3<f32>, uv: vec2<f32>) -> ZengyPbrSurface { return surface; }
+        \\fn zengy_post_lighting(lit_color: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>) -> vec3<f32> { return lit_color; }
+    ;
+    for ([_][]const u8{ sh.pbr_fs, sh.pbr_screen_fs }) |base_fs| {
+        const composed = try shader_source.composeExtendedPbrFragment(std.testing.allocator, base_fs, fs_hook);
+        defer std.testing.allocator.free(composed);
+        try std.testing.expect(std.mem.indexOf(u8, composed, "zengy_alpha_coverage(albedo_a.w, v_world_pos_1, v_uv_1)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, composed, "zengy_surface_modify(_zengy_surf, v_world_pos_1, v_uv_1)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, composed, "color = zengy_post_lighting(color, v_world_pos_1, v_uv_1);") != null);
+    }
+}
