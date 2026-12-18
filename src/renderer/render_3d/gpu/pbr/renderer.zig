@@ -372,6 +372,12 @@ pub const PbrRenderer = struct {
         prepass_fragment_entry: []const u8 = "main",
     };
 
+    fn needsCustomSlot(has_forward_state: bool, data: DrawCustomData) bool {
+        return has_forward_state or data.shadow_vs_wgsl != null or
+            data.shadow_fs_wgsl != null or data.prepass_vs_wgsl != null or
+            data.prepass_fs_wgsl != null or data.bindings_len != 0;
+    }
+
     const ShadowCasterCustomData = struct {
         material_handle: ?pbr.MaterialHandle = null,
         material_type_id: u64 = 0,
@@ -2458,7 +2464,9 @@ pub const PbrRenderer = struct {
             @memset(self.custom_slots.items, .{});
             for (self.queued_draws.items, 0..) |qm, idx| {
                 const dcd = if (idx < self.draw_custom_data.items.len) self.draw_custom_data.items[idx] else DrawCustomData{};
-                if (qm.custom_vs_wgsl == null and qm.custom_fs_wgsl == null and dcd.shadow_vs_wgsl == null and dcd.bindings_len == 0 and qm.custom_uniforms == null) continue;
+                const has_forward_state = qm.custom_vs_wgsl != null or
+                    qm.custom_fs_wgsl != null or qm.custom_uniforms != null;
+                if (!needsCustomSlot(has_forward_state, dcd)) continue;
                 const u_len = if (qm.custom_uniforms) |u_bytes| u_bytes.len else 0;
                 const bind_size = std.mem.alignForward(usize, @max(u_len, 16), 16);
                 const slot_stride = std.mem.alignForward(usize, @max(bind_size, 64), 256);
@@ -2559,7 +2567,7 @@ pub const PbrRenderer = struct {
     ) !void {
         const crb = findCustomResource(resources, b.group, b.binding);
         try key_parts.append(self.allocator, b.binding);
-        try key_parts.append(self.allocator, @intFromEnum(b.kind));
+        try key_parts.append(self.allocator, @backingInt(b.kind));
         switch (b.kind) {
             .uniform_buffer => {
                 if (b.group == 0 and b.binding == 3 and self.custom_ubo != null and (crb == null or crb.?.uniform_bytes.len == 0)) {
@@ -2965,7 +2973,7 @@ pub const PbrRenderer = struct {
         var slot_hasher = std.hash.Wyhash.init(0x5107CAFE);
         slot_hasher.update(std.mem.asBytes(&req.material_type_id));
         slot_hasher.update(&.{flags_byte});
-        slot_hasher.update(std.mem.asBytes(&@intFromEnum(req.pass_kind)));
+        slot_hasher.update(std.mem.asBytes(&@backingInt(req.pass_kind)));
         slot_hasher.update(std.mem.asBytes(&req.bindings_hash));
         const slot_key = slot_hasher.final();
 
@@ -2973,7 +2981,7 @@ pub const PbrRenderer = struct {
         hasher.update(std.mem.asBytes(&req.material_type_id));
         hasher.update(std.mem.asBytes(&req.spec_key_hash));
         hasher.update(&.{flags_byte});
-        hasher.update(std.mem.asBytes(&@intFromEnum(req.pass_kind)));
+        hasher.update(std.mem.asBytes(&@backingInt(req.pass_kind)));
         hasher.update(std.mem.asBytes(&req.bindings_hash));
         const pipe_key = hasher.final();
 
@@ -5826,7 +5834,6 @@ test "SHD-04 & SHD-05: submitShadowCaster preserves joint_matrices and alpha_mod
     try std.testing.expectEqual(@as(usize, 1), scd.joint_matrices.?.len);
 }
 
-
 test "compute queue owns its pipeline after the caller frees the descriptor" {
     const allocator = std.testing.allocator;
     var r3d = base.Renderer3D.init(allocator);
@@ -5844,4 +5851,14 @@ test "compute queue owns its pipeline after the caller frees the descriptor" {
     };
     allocator.free(source);
     try std.testing.expectEqualStrings("@compute @workgroup_size(1) fn main() {}", renderer.queued_compute_dispatches.items[0].pipeline.shader.compiled_cs_wgsl.?);
+}
+
+test "custom uniform slots include shadow and prepass-only shaders" {
+    try std.testing.expect(!PbrRenderer.needsCustomSlot(false, .{}));
+    try std.testing.expect(PbrRenderer.needsCustomSlot(true, .{}));
+    try std.testing.expect(PbrRenderer.needsCustomSlot(false, .{ .shadow_vs_wgsl = "vertex" }));
+    try std.testing.expect(PbrRenderer.needsCustomSlot(false, .{ .shadow_fs_wgsl = "fragment" }));
+    try std.testing.expect(PbrRenderer.needsCustomSlot(false, .{ .prepass_vs_wgsl = "vertex" }));
+    try std.testing.expect(PbrRenderer.needsCustomSlot(false, .{ .prepass_fs_wgsl = "fragment" }));
+    try std.testing.expect(PbrRenderer.needsCustomSlot(false, .{ .bindings_len = 1 }));
 }
