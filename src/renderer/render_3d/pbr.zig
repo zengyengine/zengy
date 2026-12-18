@@ -594,6 +594,8 @@ pub const SkyEnvironment = struct {
     hdri_height: u32 = 0,
     hdri_exposure_ev: f32 = 0.0,
     hdri_rotation_rad: f32 = 0.0,
+    /// Angular radius of an HDRI sun aligned with the directional light. Zero preserves the source.
+    hdri_sun_radius_rad: f32 = 0.0,
 };
 
 /// Volumetric froxel fog configuration.

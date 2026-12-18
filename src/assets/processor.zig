@@ -190,7 +190,7 @@ pub const ProcessorRegistry = struct {
 pub const CookedAsset = struct {
     pub const magic: [4]u8 = .{ 'Z', 'A', 'S', 'T' };
     /// Current layout. Files of an older version are not read; re-cook them from source.
-    pub const format_version: u32 = 3;
+    pub const format_version: u32 = 4;
     /// Bytes before the kind: magic, version, content hash, processor version, settings hash and cache key.
     const header_bytes: usize = 4 + 4 + 8 + 4 + 8 + 8;
 

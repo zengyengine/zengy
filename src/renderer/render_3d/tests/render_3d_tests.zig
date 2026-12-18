@@ -3272,3 +3272,10 @@ test "Render3D A07 culling contracts isolate multiple cameras, group bins, sort 
     }
     try testing.expect(found_merged_opaque_bin);
 }
+
+test "glTF material conversion preserves normal and occlusion factors" {
+    const material = render_3d.gltf.GltfMaterial{ .normal_scale = 0.35, .occlusion_strength = 0.65 };
+    const converted = render_3d.GltfRuntimeBridge.toStandardMaterial(&material);
+    try testing.expectApproxEqAbs(@as(f32, 0.35), converted.normal_scale, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.65), converted.ao_strength, 1e-6);
+}

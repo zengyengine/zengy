@@ -117,6 +117,7 @@ pub const VolFogParams = extern struct {
     local_rect: [16][4]f32,
     cascade_info: [4]f32,
     froxel_params: [4]f32,
+    fog_extra: [4]f32,
 };
 
 /// Uniforms for `volumetric_composite.frag`; layout must match its std140 block.
@@ -125,6 +126,7 @@ pub const VolCompositeParams = extern struct {
     cam_pos: [4]f32,
     vol_size_dist: [4]f32,
     fog_color_density: [4]f32,
+    fog_extra: [4]f32,
 };
 
 pub const GpuPointLight = extern struct {

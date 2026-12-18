@@ -205,7 +205,7 @@ const GltfMaterialCodec = struct {
         try writeF32(&out, allocator, mat.metallic_factor);
         try writeF32(&out, allocator, mat.roughness_factor);
         for (mat.emissive_factor) |e| try writeF32(&out, allocator, e);
-        try out.append(allocator, @intFromEnum(mat.alpha_mode));
+        try out.append(allocator, @backingInt(mat.alpha_mode));
         try writeF32(&out, allocator, mat.alpha_cutoff);
         try out.append(allocator, @intFromBool(mat.double_sided));
         try writeOptIndex(&out, allocator, mat.base_color_tex);
@@ -213,6 +213,8 @@ const GltfMaterialCodec = struct {
         try writeOptIndex(&out, allocator, mat.normal_tex);
         try writeOptIndex(&out, allocator, mat.occlusion_tex);
         try writeOptIndex(&out, allocator, mat.emissive_tex);
+        try writeF32(&out, allocator, mat.normal_scale);
+        try writeF32(&out, allocator, mat.occlusion_strength);
         return try out.toOwnedSlice(allocator);
     }
 
@@ -252,6 +254,11 @@ const GltfMaterialCodec = struct {
         mat.normal_tex = try readOptIndex(bytes, &off);
         mat.occlusion_tex = try readOptIndex(bytes, &off);
         mat.emissive_tex = try readOptIndex(bytes, &off);
+        if (off != bytes.len) {
+            if (bytes.len - off != 8) return error.InvalidCookedAsset;
+            mat.normal_scale = try readF32(bytes, &off);
+            mat.occlusion_strength = try readF32(bytes, &off);
+        }
         if (off != bytes.len) return error.InvalidCookedAsset;
 
         const ptr = try allocator.create(gltf.GltfMaterial);
@@ -605,6 +612,8 @@ pub const GltfRuntimeBridge = struct {
         return .{
             .base_color = gmat.base_color_factor,
             .emissive = .{ gmat.emissive_factor[0], gmat.emissive_factor[1], gmat.emissive_factor[2], 1.0 },
+            .normal_scale = gmat.normal_scale,
+            .ao_strength = gmat.occlusion_strength,
             .metallic = gmat.metallic_factor,
             .roughness = gmat.roughness_factor,
             .alpha_mode = gmat.alpha_mode,
@@ -1455,3 +1464,21 @@ pub const GltfRuntimeBridge = struct {
         return drained.items.len;
     }
 };
+
+test "glTF material codec preserves normal scale and occlusion strength" {
+    const allocator = std.testing.allocator;
+    const material = gltf.GltfMaterial{ .normal_scale = 0.35, .occlusion_strength = 0.65 };
+    const bytes = try GltfMaterialCodec.encode(allocator, &material);
+    defer allocator.free(bytes);
+    const decoded = try GltfMaterialCodec.decode(allocator, bytes);
+    defer GltfMaterialCodec.destroy(allocator, decoded);
+    const result: *const gltf.GltfMaterial = @ptrCast(@alignCast(decoded));
+    try std.testing.expectApproxEqAbs(material.normal_scale, result.normal_scale, 1e-6);
+    try std.testing.expectApproxEqAbs(material.occlusion_strength, result.occlusion_strength, 1e-6);
+    const legacy = try GltfMaterialCodec.decode(allocator, bytes[0 .. bytes.len - 8]);
+    defer GltfMaterialCodec.destroy(allocator, legacy);
+    const legacy_mat: *const gltf.GltfMaterial = @ptrCast(@alignCast(legacy));
+    try std.testing.expectEqual(@as(f32, 1), legacy_mat.normal_scale);
+    try std.testing.expectEqual(@as(f32, 1), legacy_mat.occlusion_strength);
+    try std.testing.expectError(error.InvalidCookedAsset, GltfMaterialCodec.decode(allocator, bytes[0 .. bytes.len - 1]));
+}

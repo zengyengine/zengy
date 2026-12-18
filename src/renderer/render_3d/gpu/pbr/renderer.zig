@@ -184,6 +184,7 @@ pub const PbrRenderer = struct {
     last_hdri_rot: f32 = 0.0,
     last_sun_size: f32 = 0.0,
     last_sun_disk: pbr.SunDisk = .none,
+    last_hdri_sun_radius: f32 = 0,
     last_analytic_sun: bool = false,
     last_hdri_width: u32 = 0,
     last_hdri_height: u32 = 0,
@@ -311,7 +312,14 @@ pub const PbrRenderer = struct {
     rendered_this_frame: bool = false,
     model_history: std.AutoHashMapUnmanaged(u64, [16]f32) = .empty,
     model_history_pending: std.AutoHashMapUnmanaged(u64, [16]f32) = .empty,
+    joint_history: std.AutoHashMapUnmanaged(u64, [2]u32) = .empty,
+    joint_history_pending: std.AutoHashMapUnmanaged(u64, [2]u32) = .empty,
+    joint_history_data: std.ArrayList([16]f32) = .empty,
+    joint_history_data_pending: std.ArrayList([16]f32) = .empty,
+    previous_joint_offsets: std.ArrayList([2]u32) = .empty,
     motion_history_valid: bool = false,
+    previous_probe_texture: u64 = 0,
+    warned_directional_limit: bool = false,
     previous_camera_key: u64 = 0,
     previous_view_proj: [16]f32 = @splat(0),
 
@@ -450,6 +458,11 @@ pub const PbrRenderer = struct {
         self.reflection_probes_copy.deinit(a);
         self.model_history.deinit(a);
         self.model_history_pending.deinit(a);
+        self.joint_history.deinit(a);
+        self.joint_history_pending.deinit(a);
+        self.joint_history_data.deinit(a);
+        self.joint_history_data_pending.deinit(a);
+        self.previous_joint_offsets.deinit(a);
         self.gpu_shader_buffers.deinit(a);
         self.clearQueuedComputeDispatches();
         self.queued_compute_dispatches.deinit(a);
@@ -1102,6 +1115,8 @@ pub const PbrRenderer = struct {
         if (!self.rendered_this_frame) return;
         std.mem.swap(@TypeOf(self.model_history), &self.model_history, &self.model_history_pending);
         self.model_history_pending.clearRetainingCapacity();
+        std.mem.swap(@TypeOf(self.joint_history), &self.joint_history, &self.joint_history_pending);
+        std.mem.swap(@TypeOf(self.joint_history_data), &self.joint_history_data, &self.joint_history_data_pending);
         self.previous_camera_key = self.frame_data.camera_key;
         self.previous_view_proj = self.frame_data.view_proj;
         self.motion_history_valid = true;
@@ -1109,8 +1124,16 @@ pub const PbrRenderer = struct {
 
     fn stageMotionHistory(self: *PbrRenderer) !void {
         self.model_history_pending.clearRetainingCapacity();
+        self.joint_history_pending.clearRetainingCapacity();
+        self.joint_history_data_pending.clearRetainingCapacity();
         for (self.queued_draws.items) |draw| {
             try self.model_history_pending.put(self.allocator, draw.entity_key, draw.model_matrix);
+            if (draw.joint_matrices) |joints| {
+                if (joints.len == 0) continue;
+                const range = [2]u32{ @intCast(self.joint_history_data_pending.items.len), @intCast(joints.len) };
+                try self.joint_history_data_pending.appendSlice(self.allocator, joints);
+                try self.joint_history_pending.put(self.allocator, draw.entity_key, range);
+            }
         }
     }
 
@@ -1793,19 +1816,21 @@ pub const PbrRenderer = struct {
                         break :blk try ibl.generatePhysicalAtmosphereEquirectSky(self.allocator, sky_cfg, job.request.sun_dir, job.request.sun_col, job.request.sun_int, layout.ENV_W, layout.ENV_H, true);
                     } else try ibl.generateProceduralEquirectSky(self.allocator, sky_cfg, job.request.sun_dir, job.request.sun_col, job.request.sun_int, layout.ENV_W, layout.ENV_H);
                     job.sky = sky_f32;
-                    if (job.request.analytic_sun and !has_hdri and sky_cfg.sun_disk != .none) {
+                    if (job.request.analytic_sun and has_hdri and sky_cfg.hdri_sun_radius_rad > 0) {
+                        job.sky_no_sun = try ibl.suppressSunDiskCopy(self.allocator, sky_f32, layout.ENV_W, layout.ENV_H, job.request.sun_dir, sky_cfg.hdri_sun_radius_rad);
+                    } else if (job.request.analytic_sun and !has_hdri and sky_cfg.sun_disk != .none) {
                         job.sky_no_sun = if (sky_cfg.kind == .physical)
                             try ibl.generatePhysicalAtmosphereEquirectSky(self.allocator, sky_cfg, job.request.sun_dir, job.request.sun_col, job.request.sun_int, layout.ENV_W, layout.ENV_H, false)
                         else
                             try ibl.generateProceduralEquirectSky(self.allocator, sky_cfg, job.request.sun_dir, job.request.sun_col, 0.0, layout.ENV_W, layout.ENV_H);
                     }
-                    job.mips[0] = try self.allocator.dupe([4]f32, sky_f32);
+                    job.mips[0] = try self.allocator.dupe([4]f32, if (has_hdri) job.sky_no_sun orelse sky_f32 else sky_f32);
                     job.next_level = 1;
                     job.stage = .mips;
                 }
             },
             .mips => {
-                const sky_f32 = job.sky.?;
+                const sky_f32 = if (sky_cfg.kind == .hdri) job.sky_no_sun orelse job.sky.? else job.sky.?;
                 // One level per step; for `.unlimited` the caller loops until the job finishes.
                 job.mips[job.next_level] = try ibl.buildPrefilteredEnvMipLevel(self.allocator, sky_f32, layout.ENV_W, layout.ENV_H, layout.ENV_MIPS, job.next_level);
                 job.next_level += 1;
@@ -3439,9 +3464,11 @@ pub const PbrRenderer = struct {
         const pre_gain = @exp2(pre_log2);
         const unjittered_projection = self.frame_data.proj_matrix;
         const projection_key = std.hash.Wyhash.hash(0, std.mem.asBytes(&unjittered_projection));
+        var aa_mode = pp.anti_aliasing;
         var taa_enabled = false;
         if (prism_frame) |active| {
             const effective = try self.prism_service.?.resolveView(active.view_id);
+            aa_mode = if (effective.anti_aliasing == .fxaa) .fxaa else .none;
             taa_enabled = effective.anti_aliasing == .taa;
         }
         if (taa_enabled) {
@@ -3564,6 +3591,12 @@ pub const PbrRenderer = struct {
             (fog.density > 0.0 or (!fog.volumetric.physical_scattering and fog.volumetric.scattering > 0.0));
 
         const dirs = self.frame_data.directional_lights;
+        if (dirs.len > 1 and !self.warned_directional_limit) {
+            std.log.warn("PBR supports one shadowed directional light; using the first of {d}", .{dirs.len});
+            self.warned_directional_limit = true;
+        } else if (dirs.len <= 1) {
+            self.warned_directional_limit = false;
+        }
         const sun_dir: [3]f32 = if (dirs.len > 0) .{ -dirs[0].direction[0], -dirs[0].direction[1], -dirs[0].direction[2] } else .{ 0.4, 0.8, 0.45 };
         const sun_col: [3]f32 = if (dirs.len > 0) dirs[0].color else .{ 1.0, 0.96, 0.90 };
         const sun_int: f32 = if (dirs.len > 0) dirs[0].illuminance_lux / 10_000.0 else 1.0;
@@ -3595,7 +3628,9 @@ pub const PbrRenderer = struct {
             hdri_hash != self.last_hdri_hash or
             (sky_cfg.kind == .hdri and self.last_hdri_rot != sky_cfg.hdri_rotation_rad) or
             self.last_sun_size != sky_cfg.sun_size or
-            self.last_sun_disk != sky_cfg.sun_disk;
+            self.last_sun_disk != sky_cfg.sun_disk or
+            self.last_hdri_sun_radius != sky_cfg.hdri_sun_radius_rad or
+            (sky_cfg.kind == .hdri and sky_cfg.hdri_sun_radius_rad > 0 and dsun > 0.0001);
         if (sky_changed) {
             // The very first build is always synchronous: there is no previous environment to keep showing.
             const first_build = !self.ibl_initialized;
@@ -3634,6 +3669,7 @@ pub const PbrRenderer = struct {
             self.last_hdri_rot = sky_cfg.hdri_rotation_rad;
             self.last_sun_size = sky_cfg.sun_size;
             self.last_sun_disk = sky_cfg.sun_disk;
+            self.last_hdri_sun_radius = sky_cfg.hdri_sun_radius_rad;
             self.last_analytic_sun = analytic_sun;
             self.last_hdri_width = sky_cfg.hdri_width;
             self.last_hdri_height = sky_cfg.hdri_height;
@@ -3681,6 +3717,21 @@ pub const PbrRenderer = struct {
                     }
                 }
                 self.joint_palette_offsets.items[slot_idx] = 0;
+            }
+            try self.previous_joint_offsets.resize(self.allocator, self.queued_draws.items.len);
+            @memset(self.previous_joint_offsets.items, .{ 0, 0 });
+            if (self.motion_history_valid and self.previous_camera_key == self.frame_data.camera_key) {
+                for (self.queued_draws.items, 0..) |draw, index| {
+                    if (!draw.motion_history_valid) continue;
+                    const joints = draw.joint_matrices orelse continue;
+                    const range = self.joint_history.get(draw.entity_key) orelse continue;
+                    if (range[1] == 0 or range[1] != joints.len) continue;
+                    const start: usize = range[0];
+                    const end = start + range[1];
+                    if (end > self.joint_history_data.items.len) continue;
+                    self.previous_joint_offsets.items[index] = .{ @intCast(self.joint_palette_scratch.items.len), range[1] };
+                    try self.joint_palette_scratch.appendSlice(self.allocator, self.joint_history_data.items[start..end]);
+                }
             }
             const need_joints = self.joint_palette_scratch.items.len;
             if (need_joints > 0) {
@@ -3841,7 +3892,7 @@ pub const PbrRenderer = struct {
             cl_lights.points[i] = .{
                 .pos_range = .{ pl.position[0], pl.position[1], pl.position[2], pl.range },
                 .col_radius = .{ pl.color[0] * sc, pl.color[1] * sc, pl.color[2] * sc, tile_id },
-                .shadow_params = .{ pl.radius, @floatFromInt(pl.layers & pbr.ALL_LAYERS), pl.specular_scale, 0 },
+                .shadow_params = .{ pl.radius, @floatFromInt(pl.layers & pbr.ALL_LAYERS), pl.specular_scale, pl.shadow_depth_bias },
             };
         }
 
@@ -3888,28 +3939,42 @@ pub const PbrRenderer = struct {
         var probe_view: gpu.TextureViewHandle = g.env_prefilter.view;
         var authored_probe: ?usize = null;
         var best_probe_score: f32 = -1;
+        var previous_probe: ?usize = null;
+        var previous_probe_score: f32 = -1;
         for (self.frame_data.reflection_probes[0..pr_count], 0..) |pr, i| {
-            if (pr.environment_texture == 0) continue;
+            if (pr.environment_texture == 0 or !std.math.isFinite(pr.intensity) or pr.intensity <= 0) continue;
             const entry = input.textures.get(pr.environment_texture) orelse continue;
             const cam = self.frame_data.camera_position;
             const dx = cam[0] - pr.position[0];
             const dy = cam[1] - pr.position[1];
             const dz = cam[2] - pr.position[2];
             const score = @max(pr.intensity, 0) / (1 + dx * dx + dy * dy + dz * dz);
+            if (pr.environment_texture == self.previous_probe_texture and score > previous_probe_score) {
+                previous_probe = i;
+                previous_probe_score = score;
+            }
             if (score > best_probe_score) {
                 best_probe_score = score;
                 authored_probe = i;
                 probe_view = entry.view;
             }
         }
+        if (previous_probe) |i| {
+            if (best_probe_score < previous_probe_score * 1.15) {
+                authored_probe = i;
+                probe_view = input.textures.get(self.frame_data.reflection_probes[i].environment_texture).?.view;
+            }
+        }
+        self.previous_probe_texture = if (authored_probe) |i| self.frame_data.reflection_probes[i].environment_texture else 0;
         for (0..pr_count) |i| {
             const pr = self.frame_data.reflection_probes[i];
+            const available_mips = if (input.textures.get(pr.environment_texture)) |entry| @max(entry.mip_levels, 1) else 1;
             cl_lights.probes[i] = .{
                 .pos_int = .{ pr.position[0], pr.position[1], pr.position[2], pr.intensity },
                 .half_blend = .{ pr.half_extents[0], pr.half_extents[1], pr.half_extents[2], pr.blend_distance },
                 .sky_box = .{ pr.sky_tint[0], pr.sky_tint[1], pr.sky_tint[2], if (pr.box_projection) 1.0 else 0.0 },
                 .ground_pad = .{ pr.ground_tint[0], pr.ground_tint[1], pr.ground_tint[2], pr.diffuse_scale },
-                .environment_info = .{ if (authored_probe != null and authored_probe.? == i) 1 else 0, @floatFromInt(std.math.clamp(pr.environment_mips, 1, 16) - 1), 0, 0 },
+                .environment_info = .{ if (authored_probe != null and authored_probe.? == i) 1 else 0, @floatFromInt(std.math.clamp(pr.environment_mips, 1, @min(available_mips, 16)) - 1), 0, 0 },
             };
         }
 
@@ -4401,8 +4466,8 @@ pub const PbrRenderer = struct {
                 .grade_params = .{ pp.color_adjustments.exposure_ev + camera_ev_bias + pre_log2, pp.color_adjustments.contrast, pp.color_adjustments.saturation, @floatFromInt(@backingInt(pp.tonemap_mode)) },
                 .grade_tint_look = .{ pp.color_adjustments.filter_tint[0], pp.color_adjustments.filter_tint[1], pp.color_adjustments.filter_tint[2], if (pp.tonemap_look == .punchy) 1.0 else 0.0 },
                 .vignette_params = .{ pp.vignette.color[0], pp.vignette.color[1], pp.vignette.color[2], if (pp.vignette.enabled) pp.vignette.intensity else 0.0 },
-                .vignette_extra = .{ pp.vignette.smoothness, if (pp.auto_exposure.enabled) 1.0 else 0.0, if (!taa_enabled and pp.anti_aliasing == .fxaa) 1.0 else 0.0, pre_gain },
-                .local_exposure = .{ physical_cfg.local_exposure_strength, physical_cfg.local_exposure_radius, physical_cfg.local_exposure_max_stops, 0 },
+                .vignette_extra = .{ pp.vignette.smoothness, if (pp.auto_exposure.enabled) 1.0 else 0.0, if (aa_mode == .fxaa) 1.0 else 0.0, pre_gain },
+                .local_exposure = .{ physical_cfg.local_exposure_strength, physical_cfg.local_exposure_radius, physical_cfg.local_exposure_max_stops, if (input.target.color_format.isSrgb()) 1 else 0 },
             };
             const group = try groups.get(frame_res.key(&.{ 0x9057, frame_res.bits(scene.view), frame_res.bits(bloom_view), frame_res.bits(g.exposure.view) }), .{ .layout = g.l_post, .entries = &.{
                 .{ .binding = 0, .resource = .{ .texture_view = scene.view } },
@@ -4844,6 +4909,7 @@ pub const PbrRenderer = struct {
             .local_rect = local_sh.atlas_rect,
             .point_shadow = vf_pt_shadow,
             .cascade_info = .{ vc.cascade_count, jitter_offset, @floatFromInt(std.math.clamp(vol_cfg.raymarch_steps, 8, 128)), if (vol_cfg.physical_scattering) 1.0 else 0.0 },
+            .fog_extra = .{ fogc.start_distance, 0, 0, 0 },
             .froxel_params = .{ @floatFromInt(fw), @floatFromInt(fh), @floatFromInt(froxel_slices), if (froxel_on) 1 else 0 },
         };
 
@@ -4897,6 +4963,7 @@ pub const PbrRenderer = struct {
             key_hasher.update(std.mem.asBytes(&vfp.sun_dir_int));
             key_hasher.update(std.mem.asBytes(&vfp.sun_col_aniso));
             key_hasher.update(std.mem.asBytes(&vfp.fog_col_scat));
+            key_hasher.update(std.mem.asBytes(&vfp.fog_extra));
             key_hasher.update(std.mem.asBytes(&vfp.cam_pos_density[3]));
             key_hasher.update(std.mem.asBytes(&vfp.spot_pos_range));
             key_hasher.update(std.mem.asBytes(&vfp.spot_dir_cos));
@@ -4990,11 +5057,12 @@ pub const PbrRenderer = struct {
         }
 
         // Physically based composition on the HDR scene: L = L_scene * T + L_scatter.
-        // Pass 0 multiplies by T; pass 1 adds the upsampled in-scatter plus the ambient fog colour (1 - T) * C.
+        // Pass 0 multiplies by T; pass 1 adds the upsampled, integrated in-scatter.
         const vc_base = layout.VolCompositeParams{
             .inv_view_proj = inv_view_proj,
             .cam_pos = .{ self.frame_data.camera_position[0], self.frame_data.camera_position[1], self.frame_data.camera_position[2], vc.pre_gain },
             .vol_size_dist = .{ @floatFromInt(vol_w), @floatFromInt(vol_h), vol_cfg.max_distance, 0 },
+            .fog_extra = .{ fogc.start_distance, 0, 0, 0 },
             .fog_color_density = .{ fogc.color[0], fogc.color[1], fogc.color[2], fogc.density },
         };
         const comp_group = try groups.get(frame_res.key(&.{ 0x70a4, frame_res.bits(vol_final.view), frame_res.bits(depth_view) }), .{ .layout = vol.l_composite, .entries = &.{
@@ -5591,7 +5659,7 @@ pub const PbrRenderer = struct {
                     .shadow_offset = .{ lp.normal_offset_texels, 0, 0, if (qm.motion_history_valid) 1.0 else 0.0 },
                     .cascade_texel = lp.cascade_texel_world,
                     .to_sun = .{ dl_dir[0], dl_dir[1], dl_dir[2], 0 },
-                    .skin_info = .{ skin_offset, skin_count, 0, 0 },
+                    .skin_info = .{ skin_offset, skin_count, self.previous_joint_offsets.items[entry.index][0], self.previous_joint_offsets.items[entry.index][1] },
                 };
                 sh_arr[5][3] = if (mat.alpha_mode == .blend) 1.0 else 0.0;
                 const fu = layout.PbrFragUniforms{

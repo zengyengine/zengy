@@ -99,7 +99,7 @@ const Pose = enum { gallery, vol_room, closeup, materials, glass, sky };
 const Scenario = struct {
     name: []const u8,
     pose: Pose = .gallery,
-    fog: bool = true,
+    fog: bool = false,
     ssao: bool = true,
     shadows: bool = true,
     bloom: bool = true,
@@ -182,12 +182,14 @@ const AcneCheck = enum {
     expect_clean,
 };
 
-const DEFAULT_SUN_DIR = [3]f32{ -0.45, -0.75, -0.45 };
+const DEFAULT_SUN_DIR = [3]f32{ -0.537, -0.425, 0.729 };
 /// Sun low over the horizon: surfaces face it at a grazing angle, which is where shadow acne appears.
 const GRAZING_SUN_DIR = [3]f32{ -0.9, -0.16, -0.4 };
 
 const SCENARIOS = [_]Scenario{
+    .{ .name = "gallery_neutral", .fog = false, .bloom = false, .ssao = false },
     .{ .name = "gallery_default" },
+    .{ .name = "gallery_fog_on", .fog = true },
     .{ .name = "gallery_fog_off", .fog = false },
     .{ .name = "gallery_ssao_off", .ssao = false },
     .{ .name = "gallery_shadows_off", .shadows = false },
@@ -196,7 +198,7 @@ const SCENARIOS = [_]Scenario{
     .{ .name = "gallery_dusk", .sky_preset = 2 },
     .{ .name = "closeup_default", .pose = .closeup },
     .{ .name = "closeup_fog_off", .pose = .closeup, .fog = false },
-    .{ .name = "vol_room_default", .pose = .vol_room },
+    .{ .name = "vol_room_default", .pose = .vol_room, .fog = true },
     .{ .name = "vol_room_fog_off", .pose = .vol_room, .fog = false },
     .{ .name = "materials_default", .pose = .materials },
     .{ .name = "glass_study", .pose = .glass, .fog = false, .bloom = false },
@@ -209,13 +211,13 @@ const SCENARIOS = [_]Scenario{
     .{ .name = "materials_reuse_depth", .pose = .materials, .reuse_depth = true, .golden_of = "materials_default" },
     // The dim fog composite shifts many RGB8 pixels by at most 10/255 on RX 7600 while scene and HDR metrics stay
     // effectively unchanged; cap the per-channel delta and allow that broad quantization shift.
-    .{ .name = "vol_room_reuse_depth", .pose = .vol_room, .reuse_depth = true, .max_delta = 10, .max_fraction = 0.95, .golden_of = "vol_room_default" },
+    .{ .name = "vol_room_reuse_depth", .pose = .vol_room, .fog = true, .reuse_depth = true, .max_delta = 10, .max_fraction = 0.95, .golden_of = "vol_room_default" },
     .{ .name = "gallery_dusk_sliced_ibl", .sky_preset = 2, .sliced_ibl = true, .golden_of = "gallery_dusk" },
     // Phase 4: temporal volumetric fog. A static camera must converge to the single-frame result, stay stable from
     // frame to frame, and a moving camera must not leave ghosts once it stops.
-    .{ .name = "vol_room_temporal", .pose = .vol_room, .temporal = true, .stability = true, .max_delta = 16, .golden_of = "vol_room_default" },
-    .{ .name = "gallery_temporal_shake", .temporal = true, .shake = true, .max_delta = 16, .golden_of = "gallery_default" },
-    .{ .name = "gallery_temporal", .temporal = true, .stability = true, .max_delta = 16, .golden_of = "gallery_default" },
+    .{ .name = "vol_room_temporal", .pose = .vol_room, .fog = true, .temporal = true, .stability = true, .max_delta = 16, .golden_of = "vol_room_default" },
+    .{ .name = "gallery_temporal_shake", .fog = true, .temporal = true, .shake = true, .max_delta = 16, .golden_of = "gallery_fog_on" },
+    .{ .name = "gallery_temporal", .fog = true, .temporal = true, .stability = true, .max_delta = 16, .golden_of = "gallery_fog_on" },
     // Stage 02: move the camera through the gallery, settle, then compare a stable TAA frame with its golden.
     .{ .name = "gallery_taa_camera_motion", .taa = true, .fog = false, .shake = true, .stability = true, .max_stability_fraction = 0.02, .max_stability_delta = 160 },
     // Phase 03: physical sky and opt-in cinematic effects. Motion blur keeps a small caster moving during capture.
@@ -237,15 +239,15 @@ const SCENARIOS = [_]Scenario{
     // it only slightly; normal offset and PCSS change it on purpose and own goldens.
     .{ .name = "gallery_shadow_prioritize", .shadow_prioritize = true, .golden_of = "gallery_default" },
     .{ .name = "gallery_shadow_cache", .shadow_cache = true, .golden_of = "gallery_default" },
-    .{ .name = "vol_room_shadow_cache", .pose = .vol_room, .shadow_cache = true, .golden_of = "vol_room_default" },
+    .{ .name = "vol_room_shadow_cache", .pose = .vol_room, .fog = true, .shadow_cache = true, .golden_of = "vol_room_default" },
     // Adaptive atlas tiles shift this dim fog composite by at most 9/255 per channel on RX 7600.
-    .{ .name = "vol_room_shadow_adaptive", .pose = .vol_room, .shadow_adaptive = true, .max_delta = 9, .max_fraction = 0.5, .golden_of = "vol_room_default" },
+    .{ .name = "vol_room_shadow_adaptive", .pose = .vol_room, .fog = true, .shadow_adaptive = true, .max_delta = 9, .max_fraction = 0.5, .golden_of = "vol_room_default" },
     .{ .name = "gallery_normal_offset", .shadow_normal_offset = true },
     // Remaining Phase 3-5 coverage: a cut must not smear history, half-resolution temporal matches half-resolution
     // single frame, caches match an uncached run after a caster moved, and a re-uploaded HDRI is converted in slices.
-    .{ .name = "gallery_temporal_cut", .temporal = true, .cut = true, .max_delta = 16, .golden_of = "gallery_default" },
-    .{ .name = "gallery_half_res", .vol_half = true },
-    .{ .name = "gallery_temporal_half", .vol_half = true, .temporal = true, .stability = true, .max_delta = 16, .golden_of = "gallery_half_res" },
+    .{ .name = "gallery_temporal_cut", .fog = true, .temporal = true, .cut = true, .max_delta = 16, .golden_of = "gallery_fog_on" },
+    .{ .name = "gallery_half_res", .fog = true, .vol_half = true },
+    .{ .name = "gallery_temporal_half", .fog = true, .vol_half = true, .temporal = true, .stability = true, .max_delta = 16, .golden_of = "gallery_half_res" },
     .{ .name = "materials_nudge", .pose = .materials, .nudge = true },
     .{ .name = "materials_nudge_cache", .pose = .materials, .nudge = true, .shadow_cache = true, .golden_of = "materials_nudge" },
     .{ .name = "gallery_hdri_swap_sliced", .hdri_swap = true, .sliced_ibl = true, .golden_of = "gallery_default" },
@@ -1343,8 +1345,8 @@ pub fn main(init: std.process.Init) !void {
     try app.world.set(cam_e, camera.FreeCamera, .{ .walk_speed = 7.0, .run_speed = 16.0, .scroll_factor = 0.0 });
     try app.world.set(cam_e, camera.FreeCameraState, .{});
     try app.world.set(cam_e, render_3d.pbr.PostProcessSettings, .{
-        .auto_exposure = .{ .enabled = true, .min_ev100 = -2.0, .max_ev100 = 3.0, .speed_brighten = 1.5, .speed_darken = 3.0 },
-        .bloom = .{ .enabled = true, .intensity = 0.25, .threshold = 1.2, .scatter = 0.7 },
+        .auto_exposure = .{ .enabled = false, .min_ev100 = -2.0, .max_ev100 = 3.0, .speed_brighten = 1.5, .speed_darken = 3.0 },
+        .bloom = .{ .enabled = true, .intensity = 0.10, .threshold = 1.2, .scatter = 0.7 },
         .ssao = .{ .enabled = true, .radius = 0.65, .intensity = 1.2, .bias = 0.03 },
         .contact_shadows = .{ .enabled = true, .length = 0.45, .thickness = 0.12, .opacity = 0.8 },
         .tonemap_mode = .agx,
@@ -1371,11 +1373,11 @@ pub fn main(init: std.process.Init) !void {
         .brightness = 0.04,
     });
     try app.resources.insert(render_3d.pbr.FogSettings, .{
-        .enabled = true,
+        .enabled = false,
         .density = 0.014,
         .start_distance = 4.0,
         .volumetric = .{
-            .enabled = true,
+            .enabled = false,
             .anisotropy = 0.68,
             .scattering = 0.22,
             .max_distance = 75.0,
@@ -1385,7 +1387,7 @@ pub fn main(init: std.process.Init) !void {
     try app.world.set(sun_e, render_3d.pbr.DirectionalLight, .{
         .color = .{ 1.0, 0.96, 0.90 },
         .illuminance_lux = 24000.0,
-        .direction = .{ -0.45, -0.75, -0.45 },
+        .direction = DEFAULT_SUN_DIR,
         .shadows_enabled = true,
         .pcss_enabled = true,
     });
@@ -1510,7 +1512,7 @@ pub fn main(init: std.process.Init) !void {
             });
             const se = try app.world.spawn();
             const x = (@as(f32, @floatFromInt(col)) - 2.0) * 1.6;
-            const y = 0.6 + @as(f32, @floatFromInt(row)) * 1.35;
+            const y = 0.30 + @as(f32, @floatFromInt(row)) * 1.35;
             try app.world.set(se, render_3d.Transform3D, .{ .position = .{ x, y, 0.0 } });
             try app.world.set(se, render_3d.MeshRef, .{
                 .mesh_asset = @bitCast(gpu_sphere),

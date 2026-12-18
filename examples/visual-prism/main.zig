@@ -630,6 +630,7 @@ fn loadJsonScene(st: *PrismShowcaseState, idx: usize) !void {
     st.scene_name_len = nlen;
 
     // Update camera pose & trigger temporal camera-cut + Helios cache reset.
+    if (st.app.world.get(st.cam_entity, camera.FreeCameraState)) |state| state.initialized = false;
     if (st.app.world.get(st.cam_entity, camera.CameraPose)) |pose| {
         pose.* = camera.CameraPose.lookAt(sc.camera_pos, sc.camera_target, .{ 0, 1, 0 });
     }
@@ -1190,6 +1191,16 @@ fn updatePrismShowcase(ctx: *engine.SystemContext) !void {
             .ultra => .low,
         };
         const pc = prism.extensions.presetConfig(st.preset);
+        if (ctx.resources.get(prism.PrismService)) |service| {
+            service.views.default_settings.anti_aliasing = pc.anti_aliasing;
+            for (service.views.slots.items) |*slot| {
+                const view = if (slot.*) |*state| state else continue;
+                if (view.settings.anti_aliasing == pc.anti_aliasing) continue;
+                view.settings.anti_aliasing = pc.anti_aliasing;
+                service.views.invalidateHistory(view.id);
+                service.history.resetView(view.id);
+            }
+        }
         st.graph_opts.enable_ssao = pc.ssao_enabled;
         st.graph_opts.enable_volumetric = pc.volumetric_enabled;
         st.graph_opts.enable_bloom = pc.bloom_enabled;
@@ -1278,11 +1289,11 @@ fn updatePrismShowcase(ctx: *engine.SystemContext) !void {
             st.gi_dirty = true;
         }
         if (ctx.resources.get(render_3d.pbr.AmbientLight)) |amb| {
-            amb.brightness = 0.02 * (1.0 - st.indoor_blend);
+            amb.brightness = 0.02;
         }
     } else {
         st.indoor_blend = 0.0;
-        if (ctx.resources.get(render_3d.pbr.AmbientLight)) |amb| amb.brightness = 0.05;
+        if (ctx.resources.get(render_3d.pbr.AmbientLight)) |amb| amb.brightness = if (st.scene_index == 5) 0.02 else 0.05;
     }
 
     // Stages 06-09 live evaluation & optional 3D debug volumes ([P] toggle).
