@@ -215,6 +215,7 @@ fn startModule(raw_app: *anyopaque) !void {
         }
     }
     if (app.resources.get(PbrRenderer)) |pbr| {
+        pbr.setMaterialRegistry(app.resources.get(render_3d.pbr.MaterialRegistry));
         if (app.resources.get(dev_tools.FrameProfilerService)) |prof| {
             pbr.setTimingSink(.{
                 .ctx = prof,
@@ -261,6 +262,7 @@ fn stopModule(raw_app: *anyopaque) void {
     if (app.resources.get(PbrRenderer)) |pbr| {
         pbr.setTimingSink(null);
         pbr.setShaderBufferRegistry(null);
+        pbr.setMaterialRegistry(null);
     }
     if (app.resources.get(prism.PrismService)) |psvc| {
         if (app.resources.get(PbrRenderer)) |pbr| pbr.clearPrismService(psvc);

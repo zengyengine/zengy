@@ -164,6 +164,10 @@ pub const ExtractedMeshDraw = struct {
     custom_prepass_fs_wgsl: ?[]const u8 = null,
     prepass_vertex_entry: []const u8 = "main",
     prepass_fragment_entry: []const u8 = "main",
+    custom_shadow_vs_wgsl: ?[]const u8 = null,
+    custom_shadow_fs_wgsl: ?[]const u8 = null,
+    shadow_vertex_entry: []const u8 = "main",
+    shadow_fragment_entry: []const u8 = "main",
     custom_bindings: []const materials.BindingDesc = &.{},
     custom_resources: []const materials.CustomResourceBinding = &.{},
     is_skinned: bool = false,
@@ -803,6 +807,10 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             const custom_prepass_fs_wgsl: ?[]const u8 = if (prepass_opt) |pp_s| pp_s.fs_wgsl else null;
             const prepass_vertex_entry: []const u8 = if (prepass_opt) |pp_s| pp_s.vertex_entry else "main";
             const prepass_fragment_entry: []const u8 = if (prepass_opt) |pp_s| pp_s.fragment_entry else "main";
+            const custom_shadow_vs_wgsl: ?[]const u8 = if (shadow_pass_opt) |sp| sp.vs_wgsl else null;
+            const custom_shadow_fs_wgsl: ?[]const u8 = if (shadow_pass_opt) |sp| sp.fs_wgsl else null;
+            const shadow_vertex_entry: []const u8 = if (shadow_pass_opt) |sp| sp.vertex_entry else "main";
+            const shadow_fragment_entry: []const u8 = if (shadow_pass_opt) |sp| sp.fragment_entry else "main";
 
             const alpha_mode: pbr.AlphaMode = if (resolved_material) |rm| rm.alpha_mode else .opaque_;
             const double_sided: bool = (if (resolved_material) |rm| rm.double_sided else false) or pipeline_state.cull == .none;
@@ -902,10 +910,10 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                         .pipeline_state = pipeline_state,
                         .bounds_expansion = bounds_expansion,
                         .custom_uniforms = custom_uniforms,
-                        .custom_shadow_vs_wgsl = if (shadow_pass_opt) |sp| sp.vs_wgsl else null,
-                        .custom_shadow_fs_wgsl = if (shadow_pass_opt) |sp| sp.fs_wgsl else null,
-                        .shadow_vertex_entry = if (shadow_pass_opt) |sp| sp.vertex_entry else "main",
-                        .shadow_fragment_entry = if (shadow_pass_opt) |sp| sp.fragment_entry else "main",
+                        .custom_shadow_vs_wgsl = custom_shadow_vs_wgsl,
+                        .custom_shadow_fs_wgsl = custom_shadow_fs_wgsl,
+                        .shadow_vertex_entry = shadow_vertex_entry,
+                        .shadow_fragment_entry = shadow_fragment_entry,
                         .custom_bindings = custom_bindings,
                         .custom_resources = custom_resources,
                         .is_skinned = is_skinned,
@@ -941,6 +949,10 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 .custom_prepass_fs_wgsl = custom_prepass_fs_wgsl,
                 .prepass_vertex_entry = prepass_vertex_entry,
                 .prepass_fragment_entry = prepass_fragment_entry,
+                .custom_shadow_vs_wgsl = custom_shadow_vs_wgsl,
+                .custom_shadow_fs_wgsl = custom_shadow_fs_wgsl,
+                .shadow_vertex_entry = shadow_vertex_entry,
+                .shadow_fragment_entry = shadow_fragment_entry,
                 .custom_bindings = custom_bindings,
                 .custom_resources = custom_resources,
                 .is_skinned = is_skinned,
@@ -1160,6 +1172,9 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 }
                 if (be.setCustomPassShaders) |set_pass| {
                     set_pass(be.ctx, .depth_prepass, draw.prepass_vertex_entry, draw.prepass_fragment_entry, draw.custom_prepass_vs_wgsl, draw.custom_prepass_fs_wgsl);
+                    if (draw.custom_shadow_vs_wgsl != null or draw.custom_shadow_fs_wgsl != null) {
+                        set_pass(be.ctx, .shadow_pass, draw.shadow_vertex_entry, draw.shadow_fragment_entry, draw.custom_shadow_vs_wgsl, draw.custom_shadow_fs_wgsl);
+                    }
                 }
                 if (be.setCustomBindings) |set_bindings| {
                     set_bindings(be.ctx, draw.custom_bindings, draw.custom_resources);
