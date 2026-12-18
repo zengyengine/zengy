@@ -276,7 +276,7 @@ pub const PbrRenderer = struct {
     custom_pipelines: std.AutoHashMapUnmanaged(u64, gpu.RenderPipelineHandle) = .empty,
     custom_last_valid: std.AutoHashMapUnmanaged(u64, gpu.RenderPipelineHandle) = .empty,
     custom_error_pipelines: std.AutoHashMapUnmanaged(u64, gpu.RenderPipelineHandle) = .empty,
-    pending_descriptors: std.AutoHashMapUnmanaged(u64, CustomPipelineRequest) = .empty,
+    pending_descriptors: std.AutoHashMapUnmanaged(u64, OwnedCustomPipelineRequest) = .empty,
     pipeline_cache: pipeline_cache.PipelineCache,
     custom_retirement_queue: shaders.SubmissionRetirementQueue(gpu.RenderPipelineHandle),
     submission_serial: u64 = 0,
@@ -387,6 +387,8 @@ pub const PbrRenderer = struct {
         bindings_len: u32 = 0,
         resources_start: u32 = 0,
         resources_len: u32 = 0,
+        joint_matrices: ?[]const [16]f32 = null,
+        alpha_mode: pbr.AlphaMode = .opaque_,
     };
 
     const CustomUniformSlot = struct {
@@ -451,6 +453,7 @@ pub const PbrRenderer = struct {
         self.custom_pipelines.deinit(a);
         self.custom_last_valid.deinit(a);
         self.custom_error_pipelines.deinit(a);
+        self.clearPendingDescriptors();
         self.pending_descriptors.deinit(a);
         self.pipeline_cache.deinit(null);
         self.custom_retirement_queue.pending.deinit(a);
@@ -1190,6 +1193,20 @@ pub const PbrRenderer = struct {
         }
     }
 
+    fn convertCustomResourceBinding(r: materials.CustomResourceBinding) ComputeResourceBinding {
+        return .{
+            .group = r.group,
+            .binding = r.binding,
+            .resource = switch (r.kind) {
+                .storage_buffer => .{ .shader_buffer = .{ .index = r.buffer_index, .generation = r.buffer_generation } },
+                .storage_texture => .{ .storage_texture = r.texture_id },
+                .sampled_texture => .{ .sampled_texture = r.texture_id },
+                .sampler => .{ .sampler_id = r.sampler_id },
+                .uniform_bytes => .{ .uniform_bytes = .{ .bytes = r.uniform_bytes } },
+            },
+        };
+    }
+
     fn dispatchComputeImpl(self: *PbrRenderer, req: anytype) !void {
         const T = @TypeOf(req);
         if (T == QueuedComputeDispatch) {
@@ -1197,6 +1214,24 @@ pub const PbrRenderer = struct {
             return;
         }
         if (T == materials.ComputeDispatchDesc) {
+            if (@hasField(materials.ComputeDispatchDesc, "pipeline")) {
+                const pipeline = req.pipeline orelse return error.MissingComputePipeline;
+                if (pipeline.shader.compiled_cs_wgsl == null) return error.MissingComputeShader;
+                var scratch: std.ArrayList(ComputeResourceBinding) = .empty;
+                defer scratch.deinit(self.allocator);
+                if (@hasField(materials.ComputeDispatchDesc, "resources")) {
+                    for (req.resources) |r| {
+                        try scratch.append(self.allocator, convertCustomResourceBinding(r));
+                    }
+                }
+                try self.queueComputeDispatch(.{
+                    .pipeline = pipeline,
+                    .dispatch = req,
+                    .resources = scratch.items,
+                });
+            } else {
+                return error.MissingComputePipeline;
+            }
             return;
         }
         if (@hasField(T, "pipeline") and @hasField(T, "dispatch")) {
@@ -1211,14 +1246,7 @@ pub const PbrRenderer = struct {
                     if (@TypeOf(r) == ComputeResourceBinding) {
                         try scratch.append(self.allocator, r);
                     } else if (@TypeOf(r) == materials.CustomResourceBinding) {
-                        switch (r.kind) {
-                            .storage_buffer => try scratch.append(self.allocator, .{
-                                .group = r.group,
-                                .binding = r.binding,
-                                .resource = .{ .shader_buffer = .{ .index = r.buffer_index, .generation = r.buffer_generation } },
-                            }),
-                            else => {},
-                        }
+                        try scratch.append(self.allocator, convertCustomResourceBinding(r));
                     }
                 }
                 q.resources = scratch.items;
@@ -1227,6 +1255,13 @@ pub const PbrRenderer = struct {
                 try self.queueComputeDispatch(q);
             }
         }
+    }
+
+    fn resolveMaterialAlphaMode(self: *const PbrRenderer, handle: ?pbr.MaterialHandle) pbr.AlphaMode {
+        const mh = handle orelse return .opaque_;
+        const reg = self.material_registry orelse return .opaque_;
+        const mat = reg.getConst(mh) orelse return .opaque_;
+        return mat.alpha_mode;
     }
 
     fn submitShadowCaster(raw: *anyopaque, mesh_asset: u64, model_matrix: [16]f32) anyerror!void {
@@ -1257,6 +1292,8 @@ pub const PbrRenderer = struct {
             .bindings_len = b_len,
             .resources_start = r_start,
             .resources_len = r_len,
+            .joint_matrices = self.pending_joint_matrices,
+            .alpha_mode = self.resolveMaterialAlphaMode(self.pending_material_handle),
         });
         errdefer _ = self.shadow_caster_custom_data.pop();
         var caster: layout.QueuedShadowCaster = .{ .mesh_asset = mesh_asset, .model_matrix = model_matrix, .layers = self.pending_layers };
@@ -1340,7 +1377,7 @@ pub const PbrRenderer = struct {
         self.custom_pipelines.clearRetainingCapacity();
         self.custom_last_valid.clearRetainingCapacity();
         self.custom_error_pipelines.clearRetainingCapacity();
-        self.pending_descriptors.clearRetainingCapacity();
+        self.clearPendingDescriptors();
         const ReleaseDestroyer = struct {
             threadlocal var gpu_ptr: ?*Gpu = null;
             fn destroy(raw_handle: u64) void {
@@ -2203,19 +2240,25 @@ pub const PbrRenderer = struct {
                 self.draw_custom_resources_pool.items[scd.resources_start..][0..scd.resources_len]
             else
                 &.{};
+            const sc_is_skinned = (scd.joint_matrices != null or (if (@hasField(layout.QueuedShadowCaster, "is_skinned")) sc.is_skinned else false));
+            const sc_can_skin = sc_is_skinned and scd.joint_matrices != null and mesh.skin_buffer != null and self.joint_palette_buffer != null;
             const is_custom_caster = sc_vs != null or sc_fs != null or sc_bindings.len > 0;
             const sc_custom_pipe: ?gpu.RenderPipelineHandle = if (is_custom_caster) blk: {
                 const sc_tid: u64 = if (@hasField(layout.QueuedShadowCaster, "material_type_id")) sc.material_type_id else scd.material_type_id;
                 const sc_spec: u64 = if (@hasField(layout.QueuedShadowCaster, "spec_key_hash")) sc.spec_key_hash else scd.spec_key_hash;
                 const sc_pstate: materials.MaterialPipelineState = if (sc_desc_opt) |d| d.pipeline else scd.pipeline_state;
                 const sc_vs_entry = if (scd.shadow_vs_wgsl != null) scd.shadow_vertex_entry else if (sc_desc_opt) |d| (if (d.shaders.shadow_vertex != null or d.compiled_shadow_vs_wgsl != null) d.shaders.shadow_vertex_entry else d.shaders.vertex_entry) else "main";
-                const sc_fs_entry = if (scd.shadow_fs_wgsl != null) scd.shadow_fragment_entry else if (sc_desc_opt) |d| d.shaders.shadow_fragment_entry else "main";
+                const effective_sc_fs: ?[]const u8 = sc_fs orelse (if (scd.alpha_mode == .mask) shadow_mask_fs_wgsl else null);
+                const sc_fs_entry = if (sc_fs != null)
+                    (if (scd.shadow_fs_wgsl != null) scd.shadow_fragment_entry else if (sc_desc_opt) |d| d.shaders.shadow_fragment_entry else "main")
+                else
+                    "main";
                 break :blk try self.resolveCustomPipeline(g, .{
                     .material_type_id = sc_tid,
                     .spec_key_hash = sc_spec,
                     .pass_kind = .shadow_pass,
                     .vs_wgsl = sc_vs,
-                    .fs_wgsl = sc_fs,
+                    .fs_wgsl = effective_sc_fs,
                     .vertex_entry = sc_vs_entry,
                     .fragment_entry = sc_fs_entry,
                     .bindings = sc_bindings,
@@ -2224,16 +2267,30 @@ pub const PbrRenderer = struct {
                     .double_sided_fallback = sc_pstate.cull == .none,
                     .blend_fallback = false,
                     .reuse_depth = false,
-                    .is_skinned = false,
+                    .is_skinned = sc_is_skinned,
                     .transport = false,
                     .motion_vectors = false,
                 });
             } else null;
-            const sc_pipe = sc_custom_pipe orelse g.shadow_opaque;
+            const sc_default_pipe = if (sc_can_skin)
+                (if (scd.alpha_mode == .mask) g.shadow_mask_skinned else g.shadow_skinned_opaque)
+            else if (scd.alpha_mode == .mask)
+                g.shadow_mask
+            else
+                g.shadow_opaque;
+            const sc_pipe = sc_custom_pipe orelse sc_default_pipe;
             if (active == null or !active.?.eql(sc_pipe)) {
                 try rec.setRenderPipeline(sc_pipe);
                 active = sc_pipe;
             }
+            const sc_mat_opt: ?*const pbr.StandardMaterial = if (self.material_registry) |reg|
+                (if (sc_mh) |mh| reg.getConst(mh) else null)
+            else
+                null;
+            const sc_base_view = if (sc_mat_opt) |m|
+                (if (store.get(m.base_color_tex)) |e| e.view else g.white.view)
+            else
+                g.white.view;
             if (sc_custom_pipe != null) {
                 if (sc_bindings.len > 0) {
                     const sc_slot_idx = self.queued_draws.items.len + sci;
@@ -2257,19 +2314,74 @@ pub const PbrRenderer = struct {
                 } else {
                     try rec.setBindGroup(0, g.empty_group, &.{});
                 }
-                const g2 = try self.resolveCustomGroup2Shadow(g, groups, store, sc_bindings_hash, sc_bindings, sc_resources, scd.resources_start, g.white.view);
+                const g2 = try self.resolveCustomGroup2Shadow(g, groups, store, sc_bindings_hash, sc_bindings, sc_resources, scd.resources_start, sc_base_view);
                 try rec.setBindGroup(2, g2, &.{});
+                const sc_mask_offset: u32 = if (scd.alpha_mode == .mask) blk: {
+                    const params = if (sc_mat_opt) |m| layout.ShadowMaskParams{
+                        .base_color = m.base_color,
+                        .params = .{ m.alpha_cutoff, 0, 0, 0 },
+                    } else layout.ShadowMaskParams{
+                        .base_color = .{ 1, 1, 1, 1 },
+                        .params = .{ 0.5, 0, 0, 0 },
+                    };
+                    break :blk try pushSlot(&self.mask_scratch, self.allocator, sm, std.mem.asBytes(&params));
+                } else 0;
                 const g3 = try self.resolveCustomGroup3Shadow(g, groups, store, sc_bindings_hash, sc_bindings, sc_resources, scd.resources_start);
-                try rec.setBindGroup(3, g3, &.{0});
+                try rec.setBindGroup(3, g3, &.{sc_mask_offset});
+            } else if (scd.alpha_mode == .mask) {
+                const group = try groups.get(frame_res.key(&.{ 0x6d61, frame_res.bits(sc_base_view) }), .{ .layout = g.l_mask_tex, .entries = &.{
+                    .{ .binding = 0, .resource = .{ .texture_view = sc_base_view } },
+                    .{ .binding = 32, .resource = .{ .sampler = g.material } },
+                } });
+                try rec.setBindGroup(2, group, &.{});
+                const params = if (sc_mat_opt) |m| layout.ShadowMaskParams{
+                    .base_color = m.base_color,
+                    .params = .{ m.alpha_cutoff, 0, 0, 0 },
+                } else layout.ShadowMaskParams{
+                    .base_color = .{ 1, 1, 1, 1 },
+                    .params = .{ 0.5, 0, 0, 0 },
+                };
+                const mask_offset = try pushSlot(&self.mask_scratch, self.allocator, sm, std.mem.asBytes(&params));
+                try rec.setBindGroup(3, self.mask_group(), &.{mask_offset});
             }
             const lmvp = math3d.Mat4.mul(light_vp, .{ .m = sc.model_matrix });
-            const offset = try pushSlot(&self.shadow_scratch, self.allocator, sl, std.mem.asBytes(&lmvp.m));
-            const g1 = if (sc_custom_pipe != null)
-                try self.resolveCustomGroup1Shadow(g, groups, store, sc_bindings_hash, sc_bindings, sc_resources, scd.resources_start, false, null)
-            else
-                self.shadow_group();
-            try rec.setBindGroup(1, g1, &.{offset});
-            try rec.setVertexBuffer(0, mesh.vertex_buffer, 0, 0);
+            if (sc_can_skin) {
+                const jm = scd.joint_matrices.?;
+                const sc_joint_idx = self.queued_draws.items.len + sci;
+                const skin_off: u32 = if (sc_joint_idx < self.joint_palette_offsets.items.len) self.joint_palette_offsets.items[sc_joint_idx] else 0;
+                const skin_cnt: u32 = @intCast(jm.len);
+                const ShadowSkinnedUniforms = extern struct {
+                    light_mvp: [16]f32,
+                    skin_info: [4]u32,
+                };
+                const su = ShadowSkinnedUniforms{
+                    .light_mvp = lmvp.m,
+                    .skin_info = .{ skin_off, skin_cnt, 0, 0 },
+                };
+                const offset = try pushSlot(&self.shadow_scratch, self.allocator, sl, std.mem.asBytes(&su));
+                const jbuf = self.joint_palette_buffer.?;
+                const shadow_skinned_group = if (sc_custom_pipe != null)
+                    try self.resolveCustomGroup1Shadow(g, groups, store, sc_bindings_hash, sc_bindings, sc_resources, scd.resources_start, true, jbuf)
+                else
+                    try groups.get(frame_res.key(&.{ 0x6d62, frame_res.bits(self.shadow_vs.buffer.?), frame_res.bits(jbuf) }), .{
+                        .layout = g.l_vs_shadow_skinned,
+                        .entries = &.{
+                            .{ .binding = 0, .resource = .{ .buffer = .{ .buffer = self.shadow_vs.buffer.?, .offset = 0, .size = 80 } } },
+                            .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = jbuf, .offset = 0, .size = self.joint_palette_capacity * @sizeOf([16]f32) } } },
+                        },
+                    });
+                try rec.setBindGroup(1, shadow_skinned_group, &.{offset});
+                try rec.setVertexBuffer(0, mesh.vertex_buffer, 0, 0);
+                try rec.setVertexBuffer(1, mesh.skin_buffer.?, 0, 0);
+            } else {
+                const offset = try pushSlot(&self.shadow_scratch, self.allocator, sl, std.mem.asBytes(&lmvp.m));
+                const g1 = if (sc_custom_pipe != null)
+                    try self.resolveCustomGroup1Shadow(g, groups, store, sc_bindings_hash, sc_bindings, sc_resources, scd.resources_start, false, null)
+                else
+                    self.shadow_group();
+                try rec.setBindGroup(1, g1, &.{offset});
+                try rec.setVertexBuffer(0, mesh.vertex_buffer, 0, 0);
+            }
             try rec.setIndexBuffer(mesh.index_buffer, .uint32, 0, 0);
             try rec.drawIndexed(mesh.index_count, 1, 0, 0, 0);
         }
@@ -2292,6 +2404,37 @@ pub const PbrRenderer = struct {
         is_skinned: bool,
         transport: bool,
         motion_vectors: bool,
+    };
+
+    const OwnedCustomPipelineRequest = struct {
+        req: CustomPipelineRequest,
+        slot_key: u64,
+
+        fn clone(allocator: std.mem.Allocator, req: CustomPipelineRequest, slot_key: u64) !OwnedCustomPipelineRequest {
+            var cloned = req;
+            cloned.vs_wgsl = if (req.vs_wgsl) |s| try allocator.dupe(u8, s) else null;
+            errdefer if (cloned.vs_wgsl) |s| allocator.free(s);
+            cloned.fs_wgsl = if (req.fs_wgsl) |s| try allocator.dupe(u8, s) else null;
+            errdefer if (cloned.fs_wgsl) |s| allocator.free(s);
+            cloned.vertex_entry = try allocator.dupe(u8, req.vertex_entry);
+            errdefer allocator.free(cloned.vertex_entry);
+            cloned.fragment_entry = try allocator.dupe(u8, req.fragment_entry);
+            errdefer allocator.free(cloned.fragment_entry);
+            cloned.bindings = if (req.bindings.len > 0) try allocator.dupe(materials.BindingDesc, req.bindings) else &.{};
+            return .{
+                .req = cloned,
+                .slot_key = slot_key,
+            };
+        }
+
+        fn deinit(self: *OwnedCustomPipelineRequest, allocator: std.mem.Allocator) void {
+            if (self.req.vs_wgsl) |s| allocator.free(s);
+            if (self.req.fs_wgsl) |s| allocator.free(s);
+            allocator.free(self.req.vertex_entry);
+            allocator.free(self.req.fragment_entry);
+            if (self.req.bindings.len > 0) allocator.free(self.req.bindings);
+            self.* = undefined;
+        }
     };
 
     fn prepareCustomUniformBuffer(self: *PbrRenderer, device: gpu.GpuDevice) !void {
@@ -2768,6 +2911,35 @@ pub const PbrRenderer = struct {
         return compiled;
     }
 
+    fn clearPendingDescriptors(self: *PbrRenderer) void {
+        var it = self.pending_descriptors.valueIterator();
+        while (it.next()) |owned| {
+            owned.deinit(self.allocator);
+        }
+        self.pending_descriptors.clearRetainingCapacity();
+    }
+
+    fn publishCompiledCustomPipeline(self: *PbrRenderer, pipe_key: u64, slot_key: u64, compiled: gpu.RenderPipelineHandle) !void {
+        if (self.custom_last_valid.get(slot_key)) |old_valid| {
+            try self.custom_retirement_queue.retire(old_valid, self.submission_serial + 1);
+            // Preserve PR #33's fresh-iterator removal loop for custom_pipelines invalidation.
+            while (true) {
+                var iterator = self.custom_pipelines.iterator();
+                var victim: ?u64 = null;
+                while (iterator.next()) |cache_entry| {
+                    if (cache_entry.value_ptr.*.eql(old_valid)) {
+                        victim = cache_entry.key_ptr.*;
+                        break;
+                    }
+                }
+                const key = victim orelse break;
+                _ = self.custom_pipelines.remove(key);
+            }
+        }
+        try self.custom_last_valid.put(self.allocator, slot_key, compiled);
+        try self.custom_pipelines.put(self.allocator, pipe_key, compiled);
+    }
+
     fn resolveCustomPipeline(self: *PbrRenderer, g: *Gpu, req: CustomPipelineRequest) !?gpu.RenderPipelineHandle {
         const flags_byte: u8 =
             (@as(u8, @intFromBool(req.double_sided_fallback)) << 0) |
@@ -2794,7 +2966,15 @@ pub const PbrRenderer = struct {
 
         if (self.custom_pipelines.get(pipe_key)) |cached| return cached;
 
-        try self.pending_descriptors.put(self.allocator, pipe_key, req);
+        if (self.pending_descriptors.getPtr(pipe_key)) |existing| {
+            const replacement = try OwnedCustomPipelineRequest.clone(self.allocator, req, slot_key);
+            existing.deinit(self.allocator);
+            existing.* = replacement;
+        } else {
+            var owned_req = try OwnedCustomPipelineRequest.clone(self.allocator, req, slot_key);
+            errdefer owned_req.deinit(self.allocator);
+            try self.pending_descriptors.put(self.allocator, pipe_key, owned_req);
+        }
 
         // Track specialization request in PipelineCache.
         const cache_key = pipeline_cache.PipelineCacheKey{
@@ -2816,14 +2996,26 @@ pub const PbrRenderer = struct {
             renderer: *PbrRenderer,
             g: *Gpu,
             pipe_key: u64,
+            slot_key: u64,
             req: CustomPipelineRequest,
             result: ?gpu.RenderPipelineHandle = null,
             err: ?anyerror = null,
 
             fn compile(raw: *anyopaque, selected_key: pipeline_cache.PipelineCacheKey) anyerror!u64 {
                 const ctx: *@This() = @ptrCast(@alignCast(raw));
-                const target_req = ctx.renderer.pending_descriptors.get(selected_key.spec_hash) orelse
-                    (if (selected_key.spec_hash == ctx.pipe_key) ctx.req else return error.MissingPipelineDescriptor);
+                const pending_opt = ctx.renderer.pending_descriptors.get(selected_key.spec_hash);
+                const target_req = if (pending_opt) |owned|
+                    owned.req
+                else if (selected_key.spec_hash == ctx.pipe_key)
+                    ctx.req
+                else
+                    return error.MissingPipelineDescriptor;
+                const target_slot_key = if (pending_opt) |owned|
+                    owned.slot_key
+                else if (selected_key.spec_hash == ctx.pipe_key)
+                    ctx.slot_key
+                else
+                    return error.MissingPipelineDescriptor;
                 const compiled = ctx.g.tryCompileCustomPipeline(.{
                     .vs_wgsl = target_req.vs_wgsl,
                     .fs_wgsl = target_req.fs_wgsl,
@@ -2843,40 +3035,27 @@ pub const PbrRenderer = struct {
                     if (selected_key.spec_hash == ctx.pipe_key) {
                         ctx.err = e;
                     }
-                    _ = ctx.renderer.pending_descriptors.remove(selected_key.spec_hash);
+                    if (ctx.renderer.pending_descriptors.fetchRemove(selected_key.spec_hash)) |removed| {
+                        var owned = removed.value;
+                        owned.deinit(ctx.renderer.allocator);
+                    }
                     return e;
                 };
-                _ = ctx.renderer.pending_descriptors.remove(selected_key.spec_hash);
+                if (ctx.renderer.pending_descriptors.fetchRemove(selected_key.spec_hash)) |removed| {
+                    var owned = removed.value;
+                    owned.deinit(ctx.renderer.allocator);
+                }
+                try ctx.renderer.publishCompiledCustomPipeline(selected_key.spec_hash, target_slot_key, compiled);
                 if (selected_key.spec_hash == ctx.pipe_key) {
                     ctx.result = compiled;
-                } else {
-                    try ctx.renderer.custom_pipelines.put(ctx.renderer.allocator, selected_key.spec_hash, compiled);
                 }
                 return @bitCast(compiled);
             }
         };
-        var compile_ctx = CompileCtx{ .renderer = self, .g = g, .pipe_key = pipe_key, .req = req };
+        var compile_ctx = CompileCtx{ .renderer = self, .g = g, .pipe_key = pipe_key, .slot_key = slot_key, .req = req };
         try self.pipeline_cache.processQueue(1, &compile_ctx, CompileCtx.compile);
 
         if (compile_ctx.result) |compiled| {
-            if (self.custom_last_valid.get(slot_key)) |old_valid| {
-                try self.custom_retirement_queue.retire(old_valid, self.submission_serial);
-                // Preserve PR #33's fresh-iterator removal loop for custom_pipelines invalidation.
-                while (true) {
-                    var iterator = self.custom_pipelines.iterator();
-                    var victim: ?u64 = null;
-                    while (iterator.next()) |cache_entry| {
-                        if (cache_entry.value_ptr.*.eql(old_valid)) {
-                            victim = cache_entry.key_ptr.*;
-                            break;
-                        }
-                    }
-                    const key = victim orelse break;
-                    _ = self.custom_pipelines.remove(key);
-                }
-            }
-            try self.custom_last_valid.put(self.allocator, slot_key, compiled);
-            try self.custom_pipelines.put(self.allocator, pipe_key, compiled);
             return compiled;
         } else {
             if (compile_ctx.err) |err| {
@@ -3439,7 +3618,8 @@ pub const PbrRenderer = struct {
         try self.ensureDrawBuffer(g, &self.shadow_vs, g.l_vs_shadow, 64, (budget.shadow + 16) * shadow_slot, "shadow vs uniforms");
         {
             self.joint_palette_scratch.clearRetainingCapacity();
-            try self.joint_palette_offsets.resize(self.allocator, self.queued_draws.items.len);
+            const total_joint_slots = self.queued_draws.items.len + self.shadow_caster_custom_data.items.len;
+            try self.joint_palette_offsets.resize(self.allocator, total_joint_slots);
             for (self.queued_draws.items, 0..) |qm, qi| {
                 if (qm.joint_matrices) |jm| {
                     if (jm.len > 0) {
@@ -3449,6 +3629,17 @@ pub const PbrRenderer = struct {
                     }
                 }
                 self.joint_palette_offsets.items[qi] = 0;
+            }
+            for (self.shadow_caster_custom_data.items, 0..) |scd, sci| {
+                const slot_idx = self.queued_draws.items.len + sci;
+                if (scd.joint_matrices) |jm| {
+                    if (jm.len > 0) {
+                        self.joint_palette_offsets.items[slot_idx] = @intCast(self.joint_palette_scratch.items.len);
+                        try self.joint_palette_scratch.appendSlice(self.allocator, jm);
+                        continue;
+                    }
+                }
+                self.joint_palette_offsets.items[slot_idx] = 0;
             }
             const need_joints = self.joint_palette_scratch.items.len;
             if (need_joints > 0) {
@@ -5470,3 +5661,155 @@ pub const PbrRenderer = struct {
         if (self.timing_sink) |sink| if (sink.submission) |publish| publish(sink.ctx, self.submission_stats);
     }
 };
+
+test "SHD-01: dispatchComputeImpl queues ComputeDispatchDesc and validates pipeline and shader" {
+    const allocator = std.testing.allocator;
+    var r3d = base.Renderer3D.init(allocator);
+    defer r3d.deinit();
+    var pbr_renderer = try PbrRenderer.init(allocator, &r3d);
+    defer pbr_renderer.deinit();
+
+    const resources = [_]materials.CustomResourceBinding{
+        .{ .group = 0, .binding = 0, .kind = .storage_buffer, .buffer_index = 1, .buffer_generation = 2 },
+        .{ .group = 0, .binding = 1, .kind = .storage_texture, .texture_id = 11 },
+        .{ .group = 0, .binding = 2, .kind = .sampled_texture, .texture_id = 22 },
+        .{ .group = 0, .binding = 3, .kind = .sampler, .sampler_id = 33 },
+        .{ .group = 0, .binding = 4, .kind = .uniform_bytes, .uniform_bytes = "abcd" },
+    };
+    const valid_pipe = materials.ComputePipelineDesc{
+        .name = "test_compute",
+        .shader = .{
+            .shader = .{ .id = 1, .revision = 1 },
+            .compiled_cs_wgsl = "@compute @workgroup_size(1) fn cs_main() {}",
+        },
+    };
+
+    if (@hasField(materials.ComputeDispatchDesc, "pipeline")) {
+        try std.testing.expectError(error.MissingComputePipeline, pbr_renderer.dispatchComputeImpl(materials.ComputeDispatchDesc{
+            .pipeline = null,
+        }));
+        var no_shader_pipe = valid_pipe;
+        no_shader_pipe.shader.compiled_cs_wgsl = null;
+        try std.testing.expectError(error.MissingComputeShader, pbr_renderer.dispatchComputeImpl(materials.ComputeDispatchDesc{
+            .pipeline = no_shader_pipe,
+        }));
+        try pbr_renderer.dispatchComputeImpl(materials.ComputeDispatchDesc{
+            .pipeline = valid_pipe,
+            .workgroups = .{ 2, 3, 4 },
+            .resources = &resources,
+        });
+    } else {
+        try std.testing.expectError(error.MissingComputePipeline, pbr_renderer.dispatchComputeImpl(materials.ComputeDispatchDesc{}));
+        try pbr_renderer.dispatchComputeImpl(.{
+            .pipeline = valid_pipe,
+            .dispatch = materials.ComputeDispatchDesc{ .workgroups = .{ 2, 3, 4 } },
+            .resources = &resources,
+        });
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), pbr_renderer.queued_compute_dispatches.items.len);
+    const queued = pbr_renderer.queued_compute_dispatches.items[0];
+    try std.testing.expectEqual(@as(usize, 5), queued.resources.len);
+    try std.testing.expectEqual(shader_buffer.ShaderBufferHandle{ .index = 1, .generation = 2 }, queued.resources[0].resource.shader_buffer);
+    try std.testing.expectEqual(@as(u64, 11), queued.resources[1].resource.storage_texture);
+    try std.testing.expectEqual(@as(u64, 22), queued.resources[2].resource.sampled_texture);
+    try std.testing.expectEqual(@as(u64, 33), queued.resources[3].resource.sampler_id);
+    try std.testing.expectEqualStrings("abcd", queued.resources[4].resource.uniform_bytes.bytes);
+}
+
+test "SHD-02: OwnedCustomPipelineRequest outlives freed source slices" {
+    const allocator = std.testing.allocator;
+    const vs = try allocator.dupe(u8, "@vertex fn vs_main() {}");
+    const fs = try allocator.dupe(u8, "@fragment fn fs_main() {}");
+    const v_entry = try allocator.dupe(u8, "vs_main");
+    const f_entry = try allocator.dupe(u8, "fs_main");
+    const bindings = try allocator.dupe(materials.BindingDesc, &.{
+        .{ .group = 0, .binding = 0, .kind = .uniform_buffer, .min_size = 64 },
+    });
+
+    var owned = try PbrRenderer.OwnedCustomPipelineRequest.clone(allocator, .{
+        .material_type_id = 7,
+        .spec_key_hash = 99,
+        .pass_kind = .forward,
+        .vs_wgsl = vs,
+        .fs_wgsl = fs,
+        .vertex_entry = v_entry,
+        .fragment_entry = f_entry,
+        .bindings = bindings,
+        .bindings_hash = 123,
+        .pipeline_state = .{},
+        .double_sided_fallback = false,
+        .blend_fallback = false,
+        .reuse_depth = false,
+        .is_skinned = false,
+        .transport = false,
+        .motion_vectors = false,
+    }, 0xABCD);
+    defer owned.deinit(allocator);
+
+    allocator.free(vs);
+    allocator.free(fs);
+    allocator.free(v_entry);
+    allocator.free(f_entry);
+    allocator.free(bindings);
+
+    try std.testing.expectEqual(@as(u64, 0xABCD), owned.slot_key);
+    try std.testing.expectEqualStrings("@vertex fn vs_main() {}", owned.req.vs_wgsl.?);
+    try std.testing.expectEqualStrings("@fragment fn fs_main() {}", owned.req.fs_wgsl.?);
+    try std.testing.expectEqualStrings("vs_main", owned.req.vertex_entry);
+    try std.testing.expectEqualStrings("fs_main", owned.req.fragment_entry);
+    try std.testing.expectEqual(@as(usize, 1), owned.req.bindings.len);
+    try std.testing.expectEqual(@as(u64, 64), owned.req.bindings[0].min_size);
+}
+
+test "SHD-03 & SHD-06: publishCompiledCustomPipeline retires old_valid at submission_serial + 1" {
+    const allocator = std.testing.allocator;
+    var r3d = base.Renderer3D.init(allocator);
+    defer r3d.deinit();
+    var pbr_renderer = try PbrRenderer.init(allocator, &r3d);
+    defer pbr_renderer.deinit();
+
+    const old_handle: gpu.RenderPipelineHandle = @bitCast(@as(u64, 10));
+    const new_handle: gpu.RenderPipelineHandle = @bitCast(@as(u64, 20));
+    const slot_key: u64 = 0x1111;
+    const old_pipe_key: u64 = 0x2222;
+    const new_pipe_key: u64 = 0x3333;
+
+    pbr_renderer.submission_serial = 41;
+    try pbr_renderer.publishCompiledCustomPipeline(old_pipe_key, slot_key, old_handle);
+    try pbr_renderer.publishCompiledCustomPipeline(new_pipe_key, slot_key, new_handle);
+
+    try std.testing.expectEqual(new_handle, pbr_renderer.custom_last_valid.get(slot_key).?);
+    try std.testing.expect(pbr_renderer.custom_pipelines.get(old_pipe_key) == null);
+    try std.testing.expectEqual(new_handle, pbr_renderer.custom_pipelines.get(new_pipe_key).?);
+    try std.testing.expectEqual(@as(usize, 1), pbr_renderer.custom_retirement_queue.pending.items.len);
+    try std.testing.expectEqual(old_handle, pbr_renderer.custom_retirement_queue.pending.items[0].item);
+    try std.testing.expectEqual(@as(u64, 42), pbr_renderer.custom_retirement_queue.pending.items[0].last_used_serial);
+}
+
+test "SHD-04 & SHD-05: submitShadowCaster preserves joint_matrices and alpha_mode" {
+    const allocator = std.testing.allocator;
+    var r3d = base.Renderer3D.init(allocator);
+    defer r3d.deinit();
+    var pbr_renderer = try PbrRenderer.init(allocator, &r3d);
+    defer pbr_renderer.deinit();
+
+    var mat_reg = try pbr.MaterialRegistry.init(allocator);
+    defer mat_reg.deinit();
+    const mask_handle = try mat_reg.add(.{ .alpha_mode = .mask, .alpha_cutoff = 0.4 });
+    pbr_renderer.material_registry = &mat_reg;
+    pbr_renderer.active_view_renderer = &pbr_renderer;
+
+    const joints = [_][16]f32{math3d.Mat4.identity().m};
+    pbr_renderer.pending_material_handle = mask_handle;
+    pbr_renderer.pending_joint_matrices = &joints;
+
+    try PbrRenderer.submitShadowCaster(@ptrCast(&pbr_renderer), 1, math3d.Mat4.identity().m);
+
+    try std.testing.expectEqual(@as(usize, 1), pbr_renderer.shadow_caster_custom_data.items.len);
+    const scd = pbr_renderer.shadow_caster_custom_data.items[0];
+    try std.testing.expectEqual(pbr.AlphaMode.mask, scd.alpha_mode);
+    try std.testing.expect(scd.joint_matrices != null);
+    try std.testing.expectEqual(@as(usize, 1), scd.joint_matrices.?.len);
+}
+

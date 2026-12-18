@@ -562,10 +562,53 @@ pub const ComputePipelineDesc = struct {
     }
 };
 
-/// Compute dispatch dimensions for executing a compute pipeline.
+/// Compute dispatch dimensions, optional pipeline descriptor, and resource bindings for executing a compute pipeline.
 pub const ComputeDispatchDesc = struct {
     workgroups: [3]u32 = .{ 1, 1, 1 },
     workgroup_size: [3]u32 = .{ 64, 1, 1 },
+    pipeline: ?ComputePipelineDesc = null,
+    resources: []const CustomResourceBinding = &.{},
+
+    /// Clones `self`, including `pipeline` and `resources` (and their `uniform_bytes`), using `allocator`.
+    pub fn clone(self: ComputeDispatchDesc, allocator: std.mem.Allocator) !ComputeDispatchDesc {
+        var out = self;
+        out.pipeline = if (self.pipeline) |p| try p.clone(allocator) else null;
+        errdefer if (out.pipeline) |p| p.deinitOwned(allocator);
+
+        if (self.resources.len > 0) {
+            const res_copy = try allocator.alloc(CustomResourceBinding, self.resources.len);
+            var copied: usize = 0;
+            errdefer {
+                for (res_copy[0..copied]) |r| {
+                    if (r.uniform_bytes.len > 0) allocator.free(r.uniform_bytes);
+                }
+                allocator.free(res_copy);
+            }
+            for (self.resources, 0..) |r, i| {
+                res_copy[i] = r;
+                res_copy[i].uniform_bytes = if (r.uniform_bytes.len > 0)
+                    try allocator.dupe(u8, r.uniform_bytes)
+                else
+                    &.{};
+                copied += 1;
+            }
+            out.resources = res_copy;
+        } else {
+            out.resources = &.{};
+        }
+        return out;
+    }
+
+    /// Frees slices owned by a dispatch descriptor previously created with `clone`.
+    pub fn deinitOwned(self: ComputeDispatchDesc, allocator: std.mem.Allocator) void {
+        if (self.pipeline) |p| p.deinitOwned(allocator);
+        if (self.resources.len > 0) {
+            for (self.resources) |r| {
+                if (r.uniform_bytes.len > 0) allocator.free(r.uniform_bytes);
+            }
+            allocator.free(self.resources);
+        }
+    }
 };
 
 /// A typed generational handle into `MaterialRegistry`.
@@ -1130,6 +1173,27 @@ test "ComputeShaderDesc, ComputePipelineDesc, ComputeDispatchDesc, and CustomRes
     const dispatch = ComputeDispatchDesc{};
     try std.testing.expectEqual([3]u32{ 1, 1, 1 }, dispatch.workgroups);
     try std.testing.expectEqual([3]u32{ 64, 1, 1 }, dispatch.workgroup_size);
+    try std.testing.expect(dispatch.pipeline == null);
+    try std.testing.expectEqual(@as(usize, 0), dispatch.resources.len);
+
+    var tmp_uniform = [_]u8{ 1, 2, 3, 4 };
+    const full_dispatch = ComputeDispatchDesc{
+        .workgroups = .{ 8, 2, 1 },
+        .workgroup_size = .{ 32, 1, 1 },
+        .pipeline = pipe,
+        .resources = &.{.{
+            .group = 0,
+            .binding = 3,
+            .kind = .uniform_bytes,
+            .uniform_bytes = &tmp_uniform,
+        }},
+    };
+    const cloned_dispatch = try full_dispatch.clone(std.testing.allocator);
+    defer cloned_dispatch.deinitOwned(std.testing.allocator);
+    tmp_uniform[0] = 99;
+    try std.testing.expectEqualStrings("cull", cloned_dispatch.pipeline.?.name);
+    try std.testing.expectEqual(@as(usize, 1), cloned_dispatch.resources.len);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, cloned_dispatch.resources[0].uniform_bytes);
 
     const crb = CustomResourceBinding{
         .group = 3,

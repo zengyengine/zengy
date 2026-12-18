@@ -190,6 +190,8 @@ pub const ShadowCasterDraw = struct {
     pipeline_state: materials.MaterialPipelineState = .{},
     bounds_expansion: f32 = 0.0,
     custom_uniforms: ?[]const u8 = null,
+    custom_vs_wgsl: ?[]const u8 = null,
+    custom_fs_wgsl: ?[]const u8 = null,
     custom_shadow_vs_wgsl: ?[]const u8 = null,
     custom_shadow_fs_wgsl: ?[]const u8 = null,
     shadow_vertex_entry: []const u8 = "main",
@@ -302,54 +304,11 @@ pub const Render3DService = struct {
     }
 
     fn cloneComputeDispatch(self: *Render3DService, desc: materials.ComputeDispatchDesc) !materials.ComputeDispatchDesc {
-        var cloned = desc;
-        if (@hasField(materials.ComputeDispatchDesc, "bindings")) {
-            if (desc.bindings.len > 0) {
-                cloned.bindings = try self.allocator.dupe(materials.BindingDesc, desc.bindings);
-            } else {
-                cloned.bindings = &.{};
-            }
-        }
-        if (@hasField(materials.ComputeDispatchDesc, "resources")) {
-            if (desc.resources.len > 0) {
-                const res_copy = try self.allocator.alloc(materials.CustomResourceBinding, desc.resources.len);
-                var copied: usize = 0;
-                errdefer {
-                    for (res_copy[0..copied]) |r| {
-                        if (r.uniform_bytes.len > 0) self.allocator.free(r.uniform_bytes);
-                    }
-                    self.allocator.free(res_copy);
-                    if (@hasField(materials.ComputeDispatchDesc, "bindings") and cloned.bindings.len > 0) {
-                        self.allocator.free(cloned.bindings);
-                    }
-                }
-                for (desc.resources, 0..) |r, i| {
-                    res_copy[i] = r;
-                    if (r.uniform_bytes.len > 0) {
-                        res_copy[i].uniform_bytes = try self.allocator.dupe(u8, r.uniform_bytes);
-                    }
-                    copied += 1;
-                }
-                cloned.resources = res_copy;
-            } else {
-                cloned.resources = &.{};
-            }
-        }
-        return cloned;
+        return desc.clone(self.allocator);
     }
 
     fn freeComputeDispatch(self: *Render3DService, desc: materials.ComputeDispatchDesc) void {
-        if (@hasField(materials.ComputeDispatchDesc, "bindings")) {
-            if (desc.bindings.len > 0) self.allocator.free(desc.bindings);
-        }
-        if (@hasField(materials.ComputeDispatchDesc, "resources")) {
-            if (desc.resources.len > 0) {
-                for (desc.resources) |r| {
-                    if (r.uniform_bytes.len > 0) self.allocator.free(r.uniform_bytes);
-                }
-                self.allocator.free(desc.resources);
-            }
-        }
+        desc.deinitOwned(self.allocator);
     }
 
     /// Frees any owned slices on queued compute dispatches and clears the queue.
@@ -910,6 +869,8 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                         .pipeline_state = pipeline_state,
                         .bounds_expansion = bounds_expansion,
                         .custom_uniforms = custom_uniforms,
+                        .custom_vs_wgsl = custom_vs_wgsl,
+                        .custom_fs_wgsl = custom_fs_wgsl,
                         .custom_shadow_vs_wgsl = custom_shadow_vs_wgsl,
                         .custom_shadow_fs_wgsl = custom_shadow_fs_wgsl,
                         .shadow_vertex_entry = shadow_vertex_entry,
@@ -1184,6 +1145,13 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             if (be.submitShadowCaster) |submit_sc| {
                 for (svc.shadow_casters.items) |sc| {
                     if (be.setDrawLayers) |set_layers| set_layers(be.ctx, sc.layers);
+                    if (sc.joint_matrices) |jm| {
+                        if (be.setJointMatrices) |set_joints| set_joints(be.ctx, jm);
+                    }
+                    if (be.setCustomMaterial) |set_custom| {
+                        set_custom(be.ctx, sc.material_handle, sc.material_type_id, sc.spec_key_hash, sc.pipeline_state, sc.custom_uniforms, sc.custom_vs_wgsl, sc.custom_fs_wgsl);
+                        if (be.setCustomShaderEntries) |set_entries| set_entries(be.ctx, sc.shadow_vertex_entry, sc.shadow_fragment_entry);
+                    }
                     if (be.setCustomPassShaders) |set_pass| {
                         set_pass(be.ctx, .shadow_pass, sc.shadow_vertex_entry, sc.shadow_fragment_entry, sc.custom_shadow_vs_wgsl, sc.custom_shadow_fs_wgsl);
                     }
@@ -1965,4 +1933,234 @@ test "Render3DService wires shader_lib, shader_reload_cache, pipeline_cache, sha
     try std.testing.expectEqual(@as(usize, 1), svc.compute_dispatches.items.len);
     svc.clearComputeDispatches();
     try std.testing.expectEqual(@as(usize, 0), svc.compute_dispatches.items.len);
+}
+
+test "Render3DService.dispatchCompute clones pipeline and resource uniform_bytes" {
+    var svc = try Render3DService.init(std.testing.allocator);
+    defer svc.deinit();
+
+    const name_buf = try std.testing.allocator.dupe(u8, "cull_pass");
+    const entry_buf = try std.testing.allocator.dupe(u8, "cs_cull");
+    const wgsl_buf = try std.testing.allocator.dupe(u8, "@compute fn cs_cull() {}");
+    const flag_buf = try std.testing.allocator.dupe(u8, "USE_BOUNDS");
+    const flags_arr = try std.testing.allocator.dupe([]const u8, &.{flag_buf});
+    const bindings_arr = try std.testing.allocator.dupe(materials.BindingDesc, &.{
+        .{ .group = 0, .binding = 3, .kind = .storage_buffer, .visibility = .{ .compute = true } },
+    });
+    const uniform_buf = try std.testing.allocator.dupe(u8, &.{ 10, 20, 30, 40 });
+    const resources_arr = try std.testing.allocator.dupe(materials.CustomResourceBinding, &.{
+        .{ .group = 0, .binding = 3, .kind = .uniform_bytes, .uniform_bytes = uniform_buf },
+    });
+
+    try svc.dispatchCompute(.{
+        .workgroups = .{ 8, 2, 1 },
+        .workgroup_size = .{ 32, 1, 1 },
+        .pipeline = .{
+            .name = name_buf,
+            .shader = .{
+                .shader = .{ .id = 99, .revision = 2 },
+                .entry_point = entry_buf,
+                .compiled_cs_wgsl = wgsl_buf,
+                .workgroup_size = .{ 32, 1, 1 },
+            },
+            .bindings = bindings_arr,
+            .feature_flags = flags_arr,
+        },
+        .resources = resources_arr,
+    });
+
+    // Free all caller-owned buffers immediately; Render3DService must own deep copies.
+    std.testing.allocator.free(uniform_buf);
+    std.testing.allocator.free(resources_arr);
+    std.testing.allocator.free(bindings_arr);
+    std.testing.allocator.free(flag_buf);
+    std.testing.allocator.free(flags_arr);
+    std.testing.allocator.free(wgsl_buf);
+    std.testing.allocator.free(entry_buf);
+    std.testing.allocator.free(name_buf);
+
+    try std.testing.expectEqual(@as(usize, 1), svc.compute_dispatches.items.len);
+    const stored = svc.compute_dispatches.items[0];
+    try std.testing.expectEqualStrings("cull_pass", stored.pipeline.?.name);
+    try std.testing.expectEqualStrings("cs_cull", stored.pipeline.?.shader.entry_point);
+    try std.testing.expectEqualStrings("@compute fn cs_cull() {}", stored.pipeline.?.shader.compiled_cs_wgsl.?);
+    try std.testing.expectEqualStrings("USE_BOUNDS", stored.pipeline.?.feature_flags[0]);
+    try std.testing.expectEqual(@as(usize, 1), stored.pipeline.?.bindings.len);
+    try std.testing.expectEqual(@as(usize, 1), stored.resources.len);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 40 }, stored.resources[0].uniform_bytes);
+}
+
+test "extract3DSystem preserves and forwards ShadowCasterDraw material and skinning state" {
+    const ShadowTestMat = struct {
+        tint: [4]f32 = .{ 1, 0.5, 0.25, 1 },
+    };
+
+    const MockCapture = struct {
+        shadow_calls: usize = 0,
+        layers: u32 = 0,
+        joint_count: usize = 0,
+        mat_type_id: u64 = 0,
+        spec_key_hash: u64 = 0,
+        has_uniforms: bool = false,
+        vs_wgsl: ?[]const u8 = null,
+        fs_wgsl: ?[]const u8 = null,
+        entry_vs: []const u8 = "",
+        entry_fs: []const u8 = "",
+        pass_kind: ?materials.PassKind = null,
+        pass_vs: ?[]const u8 = null,
+        pass_fs: ?[]const u8 = null,
+        binding_count: usize = 0,
+
+        fn beginPbrFrame(_: *anyopaque, _: *const pbr.ExtractedPbrFrame) anyerror!void {}
+        fn submitLitMesh(_: *anyopaque, _: u64, _: u64, _: [16]f32, _: [16]f32, _: pbr.StandardMaterial, _: [4]f32) anyerror!void {}
+        fn endPbrFrame(_: *anyopaque) anyerror!void {}
+
+        fn setDrawLayers(ctx: *anyopaque, layers: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.layers = layers;
+        }
+        fn setJointMatrices(ctx: *anyopaque, jm: []const [16]f32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.joint_count = jm.len;
+        }
+        fn setCustomMaterial(
+            ctx: *anyopaque,
+            _: ?pbr.MaterialHandle,
+            type_id: u64,
+            spec_key_hash: u64,
+            _: materials.MaterialPipelineState,
+            uniforms: ?[]const u8,
+            vs_wgsl: ?[]const u8,
+            fs_wgsl: ?[]const u8,
+        ) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mat_type_id = type_id;
+            self.spec_key_hash = spec_key_hash;
+            self.has_uniforms = uniforms != null;
+            self.vs_wgsl = vs_wgsl;
+            self.fs_wgsl = fs_wgsl;
+        }
+        fn setCustomShaderEntries(ctx: *anyopaque, vs_entry: []const u8, fs_entry: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.entry_vs = vs_entry;
+            self.entry_fs = fs_entry;
+        }
+        fn setCustomPassShaders(
+            ctx: *anyopaque,
+            pass: materials.PassKind,
+            _: []const u8,
+            _: []const u8,
+            vs_wgsl: ?[]const u8,
+            fs_wgsl: ?[]const u8,
+        ) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.pass_kind = pass;
+            self.pass_vs = vs_wgsl;
+            self.pass_fs = fs_wgsl;
+        }
+        fn setCustomBindings(ctx: *anyopaque, bindings: []const materials.BindingDesc, _: []const materials.CustomResourceBinding) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.binding_count = bindings.len;
+        }
+        fn submitShadowCaster(ctx: *anyopaque, _: u64, _: [16]f32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.shadow_calls += 1;
+        }
+    };
+
+    var app = engine.App.init(std.testing.allocator, .{ .max_frames = 1 });
+    defer app.deinit();
+
+    try app.registerModule(camera.module());
+    try buildModule(&app);
+    defer stopModule(&app);
+
+    const svc = app.resources.get(Render3DService).?;
+    const mat_reg = app.resources.get(pbr.MaterialRegistry).?;
+
+    try mat_reg.registerType(ShadowTestMat, .{
+        .name = "shadow_test_mat",
+        .shaders = .{
+            .vertex = .{ .id = 101 },
+            .fragment = .{ .id = 102 },
+            .shadow_vertex = .{ .id = 103 },
+            .shadow_fragment = .{ .id = 104 },
+            .shadow_vertex_entry = "shadow_vs",
+            .shadow_fragment_entry = "shadow_fs",
+        },
+        .compiled_vs_wgsl = "fwd_vs_src",
+        .compiled_fs_wgsl = "fwd_fs_src",
+        .compiled_shadow_vs_wgsl = "shadow_vs_src",
+        .compiled_shadow_fs_wgsl = "shadow_fs_src",
+        .bindings = &.{.{ .group = 3, .binding = 1, .kind = .uniform_buffer, .min_size = 16 }},
+        .uniform_layout = .{
+            .total_size = 16,
+            .fields = &.{.{ .field_name = "tint", .offset = 0, .kind = .vec4f }},
+        },
+    });
+    const mh = try mat_reg.addTyped(ShadowTestMat, .{});
+
+    var capture = MockCapture{};
+    svc.setPbrBackend(.{
+        .ctx = &capture,
+        .beginPbrFrame = MockCapture.beginPbrFrame,
+        .submitLitMesh = MockCapture.submitLitMesh,
+        .submitShadowCaster = MockCapture.submitShadowCaster,
+        .setDrawLayers = MockCapture.setDrawLayers,
+        .setJointMatrices = MockCapture.setJointMatrices,
+        .setCustomMaterial = MockCapture.setCustomMaterial,
+        .setCustomShaderEntries = MockCapture.setCustomShaderEntries,
+        .setCustomPassShaders = MockCapture.setCustomPassShaders,
+        .setCustomBindings = MockCapture.setCustomBindings,
+        .endPbrFrame = MockCapture.endPbrFrame,
+    });
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{ .order = 0 });
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+
+    // Place mesh behind camera so it is frustum-culled and routed into shadow_casters.
+    const caster = try app.world.spawn();
+    try app.world.set(caster, Transform3D, .{ .position = .{ 0, 0, 50 } });
+    try app.world.set(caster, MeshRef, .{
+        .mesh_asset = 42,
+        .material_handle = mh,
+        .bounds_radius = 0.5,
+        .bounds_override = true,
+    });
+    try app.world.set(caster, pbr.RenderLayers, .{ .mask = 0b101 });
+    var jm = try scene.skin.JointMatrices.init(std.testing.allocator, 2);
+    var jm_owned = true;
+    errdefer if (jm_owned) jm.deinit();
+    try app.world.set(caster, scene.skin.JointMatrices, jm);
+    jm_owned = false;
+
+    try app.initialize();
+    try app.tick(1.0 / 60.0);
+
+    try std.testing.expectEqual(@as(usize, 0), svc.extracted_draws.items.len);
+    try std.testing.expectEqual(@as(usize, 1), svc.shadow_casters.items.len);
+    const sc = svc.shadow_casters.items[0];
+    try std.testing.expectEqualStrings("fwd_vs_src", sc.custom_vs_wgsl.?);
+    try std.testing.expectEqualStrings("fwd_fs_src", sc.custom_fs_wgsl.?);
+    try std.testing.expectEqualStrings("shadow_vs_src", sc.custom_shadow_vs_wgsl.?);
+    try std.testing.expectEqualStrings("shadow_fs_src", sc.custom_shadow_fs_wgsl.?);
+    try std.testing.expectEqual(@as(usize, 2), sc.joint_matrices.?.len);
+    try std.testing.expectEqual(@as(u32, 0b101), sc.layers);
+
+    try std.testing.expectEqual(@as(usize, 1), capture.shadow_calls);
+    try std.testing.expectEqual(@as(u32, 0b101), capture.layers);
+    try std.testing.expectEqual(@as(usize, 2), capture.joint_count);
+    try std.testing.expect(capture.mat_type_id != 0);
+    try std.testing.expect(capture.spec_key_hash != 0);
+    try std.testing.expect(capture.has_uniforms);
+    try std.testing.expectEqualStrings("fwd_vs_src", capture.vs_wgsl.?);
+    try std.testing.expectEqualStrings("fwd_fs_src", capture.fs_wgsl.?);
+    try std.testing.expectEqualStrings("shadow_vs", capture.entry_vs);
+    try std.testing.expectEqualStrings("shadow_fs", capture.entry_fs);
+    try std.testing.expectEqual(materials.PassKind.shadow_pass, capture.pass_kind.?);
+    try std.testing.expectEqualStrings("shadow_vs_src", capture.pass_vs.?);
+    try std.testing.expectEqualStrings("shadow_fs_src", capture.pass_fs.?);
+    try std.testing.expectEqual(@as(usize, 1), capture.binding_count);
 }
