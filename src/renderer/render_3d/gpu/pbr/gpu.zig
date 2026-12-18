@@ -1096,6 +1096,15 @@ pub const Gpu = struct {
         return bh.final();
     }
 
+    /// Converts a compute binding without PBR's dynamic uniform offset convention.
+    pub fn toComputeLayoutEntry(b: materials.BindingDesc) !gpu.BindGroupLayoutEntry {
+        var entry = try toGpuLayoutEntry(b);
+        if (b.kind == .uniform_buffer) {
+            entry.kind.buffer.has_dynamic_offset = false;
+        }
+        return entry;
+    }
+
     /// Converts a `materials.BindingDesc` into a backend-neutral `gpu.BindGroupLayoutEntry`.
     pub fn toGpuLayoutEntry(b: materials.BindingDesc) !gpu.BindGroupLayoutEntry {
         const stages: gpu.ShaderStages = .{

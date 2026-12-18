@@ -503,6 +503,16 @@ pub const PbrRenderer = struct {
     /// Queues a custom compute dispatch to execute during the next `renderView` before shadow and lit passes.
     pub fn queueComputeDispatch(self: *PbrRenderer, item: QueuedComputeDispatch) !void {
         var copy = item;
+        copy.pipeline = try item.pipeline.clone(self.allocator);
+        errdefer copy.pipeline.deinitOwned(self.allocator);
+        copy.resources = &.{};
+        errdefer {
+            for (copy.resources) |resource| {
+                if (resource.resource == .uniform_bytes and resource.resource.uniform_bytes.bytes.len > 0)
+                    self.allocator.free(resource.resource.uniform_bytes.bytes);
+            }
+            if (copy.resources.len > 0) self.allocator.free(copy.resources);
+        }
         if (item.resources.len > 0) {
             const owned_resources = try self.allocator.dupe(ComputeResourceBinding, item.resources);
             var cloned_bytes: usize = 0;
@@ -529,6 +539,7 @@ pub const PbrRenderer = struct {
 
     fn clearQueuedComputeDispatches(self: *PbrRenderer) void {
         for (self.queued_compute_dispatches.items) |item| {
+            item.pipeline.deinitOwned(self.allocator);
             for (item.resources) |r| {
                 if (r.resource == .uniform_bytes and r.resource.uniform_bytes.bytes.len > 0) {
                     self.allocator.free(r.resource.uniform_bytes.bytes);
@@ -1911,9 +1922,10 @@ pub const PbrRenderer = struct {
             if (mask_only and qm.material.alpha_mode != .mask) continue;
             n += 1;
         }
-        if (mask_only) return n;
-        for (self.shadow_casters.items) |sc| {
-            if (pbr.layersOverlap(layers, sc.layers)) n += 1;
+        for (self.shadow_casters.items, 0..) |sc, index| {
+            if (!pbr.layersOverlap(layers, sc.layers)) continue;
+            if (mask_only and (index >= self.shadow_caster_custom_data.items.len or self.shadow_caster_custom_data.items[index].alpha_mode != .mask)) continue;
+            n += 1;
         }
         return n;
     }
@@ -2922,6 +2934,7 @@ pub const PbrRenderer = struct {
     fn publishCompiledCustomPipeline(self: *PbrRenderer, pipe_key: u64, slot_key: u64, compiled: gpu.RenderPipelineHandle) !void {
         if (self.custom_last_valid.get(slot_key)) |old_valid| {
             try self.custom_retirement_queue.retire(old_valid, self.submission_serial + 1);
+            self.pipeline_cache.forgetHandle(@bitCast(old_valid));
             // Preserve PR #33's fresh-iterator removal loop for custom_pipelines invalidation.
             while (true) {
                 var iterator = self.custom_pipelines.iterator();
@@ -3176,7 +3189,7 @@ pub const PbrRenderer = struct {
                     var bgl_entries: std.ArrayList(gpu.BindGroupLayoutEntry) = .empty;
                     defer bgl_entries.deinit(self.allocator);
                     for (item.pipeline.bindings) |b| {
-                        if (b.group == g_idx) try bgl_entries.append(self.allocator, try Gpu.toGpuLayoutEntry(b));
+                        if (b.group == g_idx) try bgl_entries.append(self.allocator, try Gpu.toComputeLayoutEntry(b));
                     }
                     if (bgl_entries.items.len > 0) {
                         var lh = std.hash.Wyhash.init(0xC009B610);
@@ -3227,7 +3240,7 @@ pub const PbrRenderer = struct {
 
                 for (item.pipeline.bindings) |b| {
                     if (b.group != g_idx) continue;
-                    try bgl_entries.append(self.allocator, try Gpu.toGpuLayoutEntry(b));
+                    try bgl_entries.append(self.allocator, try Gpu.toComputeLayoutEntry(b));
                     var matched: ?ComputeResourceBinding = null;
                     for (item.resources) |r| {
                         if (r.group == g_idx and r.binding == b.binding) {
@@ -5813,3 +5826,22 @@ test "SHD-04 & SHD-05: submitShadowCaster preserves joint_matrices and alpha_mod
     try std.testing.expectEqual(@as(usize, 1), scd.joint_matrices.?.len);
 }
 
+
+test "compute queue owns its pipeline after the caller frees the descriptor" {
+    const allocator = std.testing.allocator;
+    var r3d = base.Renderer3D.init(allocator);
+    defer r3d.deinit();
+    var renderer = try PbrRenderer.init(allocator, &r3d);
+    defer renderer.deinit();
+    const source = try allocator.dupe(u8, "@compute @workgroup_size(1) fn main() {}");
+    const pipeline = materials.ComputePipelineDesc{
+        .name = "owned",
+        .shader = .{ .shader = .{ .id = 1, .revision = 1 }, .compiled_cs_wgsl = source },
+    };
+    renderer.dispatchComputeImpl(materials.ComputeDispatchDesc{ .pipeline = pipeline }) catch |err| {
+        allocator.free(source);
+        return err;
+    };
+    allocator.free(source);
+    try std.testing.expectEqualStrings("@compute @workgroup_size(1) fn main() {}", renderer.queued_compute_dispatches.items[0].pipeline.shader.compiled_cs_wgsl.?);
+}

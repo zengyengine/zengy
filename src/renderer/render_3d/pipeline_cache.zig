@@ -294,6 +294,18 @@ pub const PipelineCache = struct {
         }
     }
 
+    /// Removes all cache references to a handle owned by an external retirement queue.
+    /// Future requests for these specializations are compiled again.
+    pub fn forgetHandle(self: *PipelineCache, handle: u64) void {
+        for (self.entries.items) |*entry| {
+            if (entry.pipeline_handle != handle and entry.last_valid_handle != handle) continue;
+            _ = self.lookup.remove(.{ .spec_hash = entry.spec_hash, .kind = entry.kind });
+            entry.pipeline_handle = null;
+            entry.last_valid_handle = null;
+            entry.status = .failed;
+        }
+    }
+
     /// Marks entries referencing `shader_id` stale and re-queues them at `new_revision`.
     ///
     /// Preserves `last_valid_handle` on each entry so rendering continues uninterrupted until
@@ -573,4 +585,19 @@ test "PipelineCache preserves last_valid_handle on shader invalidation and compi
     try std.testing.expectEqual(@as(u64, 3), st.fallback_uses);
     try std.testing.expectEqual(@as(usize, 1), st.ready_count);
     try std.testing.expectEqual(@as(usize, 0), st.failed_count);
+}
+
+test "forgetHandle removes retired pipelines from lookup" {
+    var cache = PipelineCache.init(std.testing.allocator, null);
+    defer cache.deinit(null);
+    var compiler = MockCompiler{ .allocator = std.testing.allocator };
+    defer compiler.deinit();
+    const key = PipelineCacheKey{ .spec_hash = 123 };
+    _ = try cache.request(key, NORMAL_PRIORITY);
+    try cache.processQueue(1, &compiler, MockCompiler.compile);
+    const handle = (try cache.request(key, NORMAL_PRIORITY)).?;
+    cache.forgetHandle(handle);
+    try std.testing.expect((try cache.request(key, NORMAL_PRIORITY)) == null);
+    try cache.processQueue(1, &compiler, MockCompiler.compile);
+    try std.testing.expect((try cache.request(key, NORMAL_PRIORITY)).? != handle);
 }
