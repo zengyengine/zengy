@@ -206,9 +206,10 @@ pub const PBR_BRDF_WESL =
     \\}
     \\fn zengy_distribution_ggx(ndoth_in: f32, alpha2_in: f32) -> f32 {
     \\    let ndoth = clamp(ndoth_in, 0.0, 1.0);
-    \\    let alpha2 = max(alpha2_in, 1e-6);
-    \\    let denom = ndoth * ndoth * (alpha2 - 1.0) + 1.0;
-    \\    return alpha2 / max(ZENGY_PI * denom * denom, 1e-8);
+    \\    let a = clamp(sqrt(max(alpha2_in, 0.0)), 0.045 * 0.045, 1.0);
+    \\    let one_minus = 1.0 - ndoth * ndoth;
+    \\    let k = a / max(one_minus + (ndoth * a) * (ndoth * a), 1e-12);
+    \\    return min((k * k) / ZENGY_PI, 1e6);
     \\}
     \\fn zengy_smith_ggx_correlated(ndotv_in: f32, ndotl_in: f32, alpha2_in: f32) -> f32 {
     \\    let ndotv = clamp(ndotv_in, 0.0, 1.0);
@@ -570,4 +571,18 @@ test "P0-03 canonical ZengyPbrSurface and hook signatures" {
     try std.testing.expect(std.mem.indexOf(u8, composed.source, "fn zengy_surface_modify(surface: ZengyPbrSurface, world_pos: vec3<f32>, uv: vec2<f32>) -> ZengyPbrSurface") != null);
     try std.testing.expect(std.mem.indexOf(u8, composed.source, "fn zengy_alpha_coverage(alpha: f32, world_pos: vec3<f32>, uv: vec2<f32>) -> bool") != null);
     try std.testing.expect(std.mem.indexOf(u8, composed.source, "fn zengy_post_lighting(lit_color: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>) -> vec3<f32>") != null);
+}
+
+test "zengy::pbr::brdf exposes numerically stable zengy_distribution_ggx" {
+    var lib = shaders.ShaderLibrary.init(std.testing.allocator);
+    defer lib.deinit();
+    try registerBuiltinModules(&lib);
+
+    var composed = try shaders.compose(std.testing.allocator, "zengy://pbr/brdf.wesl", lib.asResolver());
+    defer composed.deinit();
+
+    try std.testing.expect(std.mem.indexOf(u8, composed.source, "fn zengy_distribution_ggx(ndoth_in: f32, alpha2_in: f32) -> f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, composed.source, "let one_minus = 1.0 - ndoth * ndoth;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, composed.source, "return min((k * k) / ZENGY_PI, 1e6);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, composed.source, "zengy_distribution_ggx(ndoth, alpha2)") != null);
 }

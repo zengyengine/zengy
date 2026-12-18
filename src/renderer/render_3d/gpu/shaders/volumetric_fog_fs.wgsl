@@ -19,6 +19,7 @@ struct VolFogParams {
     local_rect: array<vec4<f32>, 16>,
     cascade_info: vec4<f32>,
     froxel_params: vec4<f32>,
+    fog_extra: vec4<f32>,
 }
 
 struct FragmentOutput {
@@ -556,6 +557,10 @@ fn injectFroxel() {
     let _e155 = lo;
     let _e156 = hi;
     distance = mix(_e155, _e156, 0.5f);
+    if (distance < max(global.fog_extra.x, 0.0)) {
+        frag_color = vec4(0f);
+        return;
+    }
     let _e160 = global.cam_pos_density;
     let _e162 = dir;
     let _e163 = distance;
@@ -716,6 +721,12 @@ fn main_1() {
             return;
         }
     }
+    let t_start = min(max(global.fog_extra.x, 0.0), max_dist_1);
+    let march_span = max(max_dist_1 - t_start, 0.0);
+    if (march_span <= 0.0001) {
+        frag_color = vec4<f32>(0.0, 0.0, 0.0, max_dist_1);
+        return;
+    }
     let _e139 = global.sun_dir_int;
     let _e141 = global.sun_dir_int;
     let _e143 = global.sun_dir_int;
@@ -743,9 +754,8 @@ fn main_1() {
     phase_3 = _e186;
     let _e188 = global.cascade_info;
     steps = clamp(i32((_e188.z + 0.5f)), 8i, 128i);
-    let _e197 = max_dist_1;
     let _e198 = steps;
-    step_len = (_e197 / f32(_e198));
+    step_len = (march_span / f32(_e198));
     let _e202 = gl_FragCoord_1;
     let _e204 = ign(_e202.xy);
     let _e205 = global.cascade_info;
@@ -800,7 +810,7 @@ fn main_1() {
             let _e280 = i_1;
             let _e282 = jitter;
             let _e284 = step_len;
-            t = ((f32(_e280) + _e282) * _e284);
+            t = t_start + ((f32(_e280) + _e282) * _e284);
             let _e287 = global.cam_pos_density;
             let _e289 = ray_dir_2;
             let _e290 = t;

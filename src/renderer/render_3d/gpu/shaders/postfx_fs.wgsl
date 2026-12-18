@@ -156,6 +156,17 @@ fn linearToSrgb(c_2: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(_e24, _e27, _e30);
 }
 
+fn srgbToLinear1_(c: f32) -> f32 {
+    if (c <= 0.04045f) {
+        return c / 12.92f;
+    }
+    return pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
+fn srgbToLinear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(srgbToLinear1_(c.x), srgbToLinear1_(c.y), srgbToLinear1_(c.z));
+}
+
 fn acesFit(x: vec3<f32>) -> vec3<f32> {
     var x_1: vec3<f32>;
 
@@ -625,8 +636,13 @@ fn main_1() {
     dither = ((_e668 - 0.5f) / 255f);
     let _e674 = srgb;
     let _e675 = dither;
-    let _e682 = clamp((_e674 + vec3(_e675)), vec3(0f), vec3(1f));
-    frag_color = vec4<f32>(_e682.x, _e682.y, _e682.z, 1f);
+    let srgb_dithered = clamp((_e674 + vec3(_e675)), vec3(0f), vec3(1f));
+    if (global.local_exposure.w > 0.5f) {
+        let lin_out = srgbToLinear(srgb_dithered);
+        frag_color = vec4<f32>(lin_out.x, lin_out.y, lin_out.z, 1f);
+    } else {
+        frag_color = vec4<f32>(srgb_dithered.x, srgb_dithered.y, srgb_dithered.z, 1f);
+    }
     return;
 }
 

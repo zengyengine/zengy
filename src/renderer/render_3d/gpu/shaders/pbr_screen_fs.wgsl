@@ -305,34 +305,7 @@ fn packRgb(v_16: vec3<f32>) -> f32 {
 }
 
 fn distributionGGX(N: vec3<f32>, H: vec3<f32>, roughness: f32) -> f32 {
-    var N_1: vec3<f32>;
-    var H_1: vec3<f32>;
-    var roughness_1: f32;
-    var a: f32;
-    var a2_: f32;
-    var NdotH: f32;
-    var denom: f32;
-
-    N_1 = N;
-    H_1 = H;
-    roughness_1 = zengyPerceptualRoughness(roughness);
-    let _e115 = roughness_1;
-    let _e116 = roughness_1;
-    a = (_e115 * _e116);
-    let _e119 = a;
-    let _e120 = a;
-    a2_ = (_e119 * _e120);
-    let _e123 = N_1;
-    let _e124 = H_1;
-    NdotH = max(dot(_e123, _e124), 0f);
-    let _e129 = NdotH;
-    let _e130 = NdotH;
-    let _e132 = a2_;
-    denom = (((_e129 * _e130) * (_e132 - 1f)) + 1f);
-    let _e139 = a2_;
-    let _e140 = denom;
-    let _e142 = denom;
-    return (_e139 / max(((PI * _e140) * _e142), 0.0001f));
+    return zengyDistributionGGX(max(dot(N, H), 0.0), roughness);
 }
 
 fn fresnelSchlick(cosTheta: f32, F0_: vec3<f32>) -> vec3<f32> {
@@ -790,7 +763,7 @@ fn sampleLocalTile(tile_idx: i32, world_pos: vec3<f32>, bias_1: f32, rot_3: f32,
     return (_e412 / f32(_e413));
 }
 
-fn samplePointShadow(base_tile: i32, light_pos_1: vec3<f32>, N_10: vec3<f32>, L_6: vec3<f32>, rot_5: f32, light_size_2: f32) -> f32 {
+fn samplePointShadow(base_tile: i32, light_pos_1: vec3<f32>, N_10: vec3<f32>, L_6: vec3<f32>, rot_5: f32, light_size_2: f32, depth_bias: f32) -> f32 {
     var base_tile_1: i32;
     var light_pos_2: vec3<f32>;
     var N_11: vec3<f32>;
@@ -870,7 +843,7 @@ fn samplePointShadow(base_tile: i32, light_pos_1: vec3<f32>, N_10: vec3<f32>, L_
     let _e187 = L_7;
     slope_1 = (1f - max(dot(_e186, _e187), 0f));
     let _e194 = slope_1;
-    bias_3 = (0.0015f + (_e194 * 0.0045f));
+    bias_3 = zengyLocalShadowBias(depth_bias, _e194, true);
     let _e199 = base_tile_1;
     let _e200 = face;
     let _e202 = v_world_pos_1;
@@ -2088,6 +2061,7 @@ fn main_1() {
             N_22 = -(_e205);
         }
     }
+    let geom_N = N_22;
     let _e207 = global_4.camera_pos_fog;
     let _e209 = v_world_pos_1;
     V_14 = normalize((_e207.xyz - _e209));
@@ -2124,6 +2098,7 @@ fn main_1() {
             roughness_18 = pow(clamp(((_e249 * _e250) + _e252), 0.0000041f, 1f), 0.25f);
         }
     }
+    var _zengy_hook_ao: f32 = 1.0;
     // @zengy:hook surface_modify
     let _e260 = global_4.mat_params;
     let _e263 = global_4.mat_params;
@@ -2170,10 +2145,7 @@ fn main_1() {
         {
             let _e343 = global_4.dir_light_dir;
             L_12 = normalize(_e343.xyz);
-            let _e347 = N_22;
-            let _e348 = L_12;
-            let _e349 = view_depth_4;
-            let _e350 = sampleShadowCSM(_e347, _e348, _e349);
+            let _e350 = sampleShadowCSM(geom_N, L_12, view_depth_4);
             let _e351 = contact_shadow;
             vis_1 = (_e350 * _e351);
             let _e354 = Lo;
@@ -2240,16 +2212,7 @@ fn main_1() {
                     let _e473 = range_3;
                     if (_e472 < _e473) {
                         {
-                            let _e476 = dist_3;
-                            let _e477 = range_3;
-                            att_2 = clamp((1f - pow((_e476 / _e477), 4f)), 0f, 1f);
-                            let _e486 = att_2;
-                            let _e487 = att_2;
-                            let _e489 = dist_3;
-                            let _e490 = dist_3;
-                            let _e494 = pl;
-                            let _e497 = pl;
-                            att_2 = ((_e486 * _e487) / (((_e489 * _e490) + 1f) + (_e494.shadow_params.x * _e497.shadow_params.x)));
+                            att_2 = zengyDistanceAttenuation(dist_3, range_3, pl.shadow_params.x);
                             let _e503 = to_l_1;
                             let _e504 = dist_3;
                             L_13 = (_e503 / vec3(max(_e504, 0.0001f)));
@@ -2262,11 +2225,10 @@ fn main_1() {
                             if (_e515.col_radius.w >= 0f) {
                                 let _e520 = pl;
                                 let _e526 = pl;
-                                let _e529 = N_22;
                                 let _e530 = L_13;
                                 let _e531 = rot_7;
                                 let _e532 = pl;
-                                let _e535 = samplePointShadow(i32((_e520.col_radius.w + 0.5f)), _e526.pos_range.xyz, _e529, _e530, _e531, _e532.shadow_params.x);
+                                let _e535 = samplePointShadow(i32((_e520.col_radius.w + 0.5f)), _e526.pos_range.xyz, geom_N, _e530, _e531, _e532.shadow_params.x, _e532.shadow_params.w);
                                 local_21 = _e535;
                             } else {
                                 local_21 = 1f;
@@ -2341,23 +2303,15 @@ fn main_1() {
                             let _e639 = sl;
                             let _e643 = eps;
                             cone = clamp(((_e638 - _e639.col_cos_outer.w) / _e643), 0f, 1f);
-                            let _e650 = dist_4;
-                            let _e651 = range_4;
-                            att_3 = clamp((1f - pow((_e650 / _e651), 4f)), 0f, 1f);
-                            let _e660 = att_3;
-                            let _e661 = att_3;
-                            let _e663 = dist_4;
-                            let _e664 = dist_4;
-                            att_3 = ((_e660 * _e661) / ((_e663 * _e664) + 1f));
+                            cone = cone * cone;
+                            att_3 = zengyDistanceAttenuation(dist_4, range_4, sl.shadow_params.z);
                             let _e669 = cone;
                             let _e672 = N_22;
                             let _e673 = L_14;
                             if ((_e669 <= 0f) || (dot(_e672, _e673) <= 0f)) {
                                 continue;
                             }
-                            let _e680 = N_22;
-                            let _e681 = L_14;
-                            spot_bias = (0.0012f + ((1f - max(dot(_e680, _e681), 0f)) * 0.004f));
+                            spot_bias = zengyLocalShadowBias(sl.shadow_params.y, 1.0 - max(dot(geom_N, L_14), 0.0), false);
                             let _e690 = sl;
                             if (_e690.shadow_params.x >= 0f) {
                                 let _e695 = sl;
@@ -2651,15 +2605,9 @@ fn main_1() {
     let _e1158 = v_uv_1;
     let _e1159 = textureSample(zengy_u_ao_tex_image, zengy_u_ao_tex_sampler, _e1158);
     ao_tex_val = _e1159.x;
-    let _e1163 = ao_tex_val;
-    let _e1164 = global_4.mat_params;
-    let _e1167 = ssao;
-    diff_ao = (mix(1f, _e1163, _e1164.w) * _e1167);
-    let _e1170 = NdotV_2;
-    let _e1171 = diff_ao;
-    let _e1175 = roughness_18;
-    let _e1183 = diff_ao;
-    spec_ao = clamp(((pow((_e1170 + _e1171), exp2(((-16f * _e1175) - 1f))) - 1f) + _e1183), 0f, 1f);
+    let _mat_ao = mix(1f, ao_tex_val, global_4.mat_params.w) * _zengy_hook_ao;
+    diff_ao = zengyCombineDiffuseAo(_mat_ao, ssao);
+    spec_ao = zengySpecularOcclusion(NdotV_2, diff_ao, roughness_18);
     let _e1189 = kD_env;
     let _e1190 = diffuse_ibl;
     let _e1192 = diff_ao;

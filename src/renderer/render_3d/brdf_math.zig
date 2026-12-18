@@ -148,3 +148,92 @@ pub fn layeredDiffuseWhiteFurnaceReflectance(f0_in: f32, ndotv_in: f32, metallic
     const transmission_out = 1.0 - fresnel_v;
     return @floatCast(@as(f64, 1.0 - metallic) * @as(f64, transmission_out) * mean_transmission_in);
 }
+
+/// Evaluates the numerically stable GGX/Trowbridge-Reitz normal distribution function `D_GGX`.
+/// Clamps `ndoth_in` to `[0, 1]` and `perceptual_roughness_in` to `[0.045, 1.0]`.
+pub fn distributionGgx(ndoth_in: f32, perceptual_roughness_in: f32) f32 {
+    const ndoth = std.math.clamp(ndoth_in, 0.0, 1.0);
+    const roughness = std.math.clamp(perceptual_roughness_in, 0.045, 1.0);
+    const a = roughness * roughness;
+    const one_minus_nohsquared = 1.0 - ndoth * ndoth;
+    const denom = one_minus_nohsquared + (ndoth * a) * (ndoth * a);
+    const k = a / @max(denom, 1e-12);
+    return @min((k * k) / std.math.pi, 1e6);
+}
+
+/// Computes surface-slope-scaled depth bias for local point and spot shadow maps.
+pub fn localShadowBias(bias_param: f32, slope_in: f32, is_point: bool) f32 {
+    const b = @max(bias_param, 0.0);
+    const slope = std.math.clamp(slope_in, 0.0, 1.0);
+    const scale = b / 0.02;
+    const base: f32 = if (is_point) 0.0015 else 0.0012;
+    const slope_k: f32 = if (is_point) 0.0045 else 0.004;
+    return scale * (base + slope * slope_k);
+}
+
+/// Computes smooth finite-range inverse-square distance attenuation with a finite source radius floor.
+pub fn distanceAttenuation(dist: f32, range_in: f32, radius: f32) f32 {
+    const range = @max(range_in, 0.001);
+    if (dist >= range) return 0.0;
+    const ratio = dist / range;
+    const r2 = ratio * ratio;
+    const window = std.math.clamp(1.0 - r2 * r2, 0.0, 1.0);
+    const r_eff = @max(radius, 0.01);
+    return 0.5 * (window * window) / @max(dist * dist, r_eff * r_eff);
+}
+
+/// Combines material ambient occlusion and screen-space AO without double-darkening.
+pub fn combineDiffuseAo(mat_ao: f32, ssao: f32) f32 {
+    return std.math.clamp(@min(mat_ao, ssao), 0.0, 1.0);
+}
+
+/// Approximates roughness- and view-angle-dependent specular ambient occlusion from diffuse `ao`.
+pub fn specularOcclusion(ndotv: f32, ao: f32, roughness: f32) f32 {
+    const base = @max(ndotv + ao, 0.0001);
+    return std.math.clamp(std.math.pow(f32, base, std.math.exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+
+test "distributionGgx is finite, clamped, and peak-accurate for smooth surfaces" {
+    const d_smooth = distributionGgx(1.0, 0.0);
+    const a_min: f32 = 0.045 * 0.045;
+    const expected_peak: f32 = 1.0 / (std.math.pi * a_min * a_min);
+    try std.testing.expectApproxEqAbs(expected_peak, d_smooth, 1e-2);
+    try std.testing.expect(std.math.isFinite(d_smooth));
+    try std.testing.expect(d_smooth <= 1e6);
+
+    const d_rough = distributionGgx(0.0, 1.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / std.math.pi), d_rough, 1e-6);
+
+    // Clamps ndoth outside [0, 1] and preserves near-1 stability.
+    try std.testing.expectEqual(distributionGgx(1.0, 0.045), distributionGgx(1.5, 0.045));
+    try std.testing.expectEqual(distributionGgx(0.0, 0.5), distributionGgx(-0.5, 0.5));
+    try std.testing.expect(distributionGgx(0.99999, 0.045) > 0.0);
+}
+
+test "localShadowBias scales by bias_param, slope, and light type" {
+    try std.testing.expectEqual(@as(f32, 0.0), localShadowBias(-0.5, 0.5, false));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0012), localShadowBias(0.02, 0.0, false), 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0052), localShadowBias(0.02, 1.0, false), 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0015), localShadowBias(0.02, 0.0, true), 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0060), localShadowBias(0.02, 1.0, true), 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0120), localShadowBias(0.04, 2.0, true), 1e-7);
+}
+
+test "distanceAttenuation handles zero range, radius floor, and cutoff" {
+    try std.testing.expectEqual(@as(f32, 0.0), distanceAttenuation(10.0, 10.0, 0.1));
+    try std.testing.expectEqual(@as(f32, 0.0), distanceAttenuation(15.0, 10.0, 0.1));
+    try std.testing.expect(distanceAttenuation(0.0, 10.0, 0.0) == 0.5 / (0.01 * 0.01));
+    try std.testing.expectApproxEqAbs(0.5 / 0.04, distanceAttenuation(0.1, 10.0, 0.2), 1e-5);
+    try std.testing.expect(distanceAttenuation(2.0, 10.0, 0.01) > distanceAttenuation(5.0, 10.0, 0.01));
+}
+
+test "combineDiffuseAo and specularOcclusion stay bounded and physically ordered" {
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), combineDiffuseAo(0.3, 0.8), 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.0), combineDiffuseAo(-0.2, 0.5));
+    try std.testing.expectEqual(@as(f32, 1.0), combineDiffuseAo(1.5, 1.2));
+
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), specularOcclusion(0.5, 1.0, 0.5), 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.0), specularOcclusion(0.0, 0.0, 0.0));
+    try std.testing.expect(specularOcclusion(0.1, 0.4, 0.1) < specularOcclusion(0.9, 0.4, 0.1));
+    try std.testing.expect(specularOcclusion(0.1, 0.4, 0.1) < specularOcclusion(0.1, 0.4, 0.9));
+}

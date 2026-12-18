@@ -133,6 +133,11 @@ pub const TextureFormat = enum {
         };
     }
 
+    /// Returns true if the texture format uses sRGB color encoding/decoding.
+    pub fn isSrgb(self: TextureFormat) bool {
+        return self == .rgba8_unorm_srgb or self == .bgra8_unorm_srgb;
+    }
+
     /// Bytes per texel for uncompressed color formats; 0 for depth formats (not directly copyable).
     pub fn bytesPerTexel(self: TextureFormat) u32 {
         return switch (self) {
@@ -1007,4 +1012,9 @@ test "aligned row pitch and format sizes" {
     try std.testing.expectEqual(@as(u32, 512), alignedBytesPerRow(257));
     try std.testing.expectEqual(@as(u32, 8), TextureFormat.rgba16_float.bytesPerTexel());
     try std.testing.expect(TextureFormat.depth32_float.isDepth());
+    try std.testing.expect(TextureFormat.rgba8_unorm_srgb.isSrgb());
+    try std.testing.expect(TextureFormat.bgra8_unorm_srgb.isSrgb());
+    try std.testing.expect(!TextureFormat.rgba8_unorm.isSrgb());
+    try std.testing.expect(!TextureFormat.bgra8_unorm.isSrgb());
+    try std.testing.expect(!TextureFormat.rgba16_float.isSrgb());
 }

@@ -103,34 +103,58 @@ pub const GltfGpuAdapter = struct {
         image: ?*const render_3d.gltf.GltfImage,
         color_space: render_3d.ColorSpace,
     ) anyerror!u64 {
-        _ = texture;
         const self: *GltfGpuAdapter = @ptrCast(@alignCast(ctx));
         const device = self.graphics_svc.gpu_device orelse return error.MissingGraphicsDevice;
         const is_srgb = color_space == .srgb;
 
-        if (image) |img| {
-            if (img.data) |bytes| {
-                if (image_decode.decodePng(self.graphics_svc.textures.allocator, bytes)) |decoded| {
-                    defer decoded.deinit(self.graphics_svc.textures.allocator);
-                    return try self.graphics_svc.textures.createRgba8(
-                        device,
-                        decoded.width,
-                        decoded.height,
-                        decoded.pixels,
-                        is_srgb,
-                    );
-                } else |_| {}
-            }
-        }
+        const img = image orelse {
+            std.log.warn(
+                "Missing glTF image for texture (name={s}, mime=<none>, uri=<none>, color_space={s}): {s}",
+                .{ texture.name orelse "<unnamed>", @tagName(color_space), @errorName(error.MissingImage) },
+            );
+            return 0;
+        };
+        const bytes = img.data orelse {
+            std.log.warn(
+                "Missing glTF image byte payload (name={s}, mime={s}, uri={s}, color_space={s}): {s}",
+                .{
+                    img.name orelse "<unnamed>",
+                    img.mime_type orelse "<unknown>",
+                    img.uri orelse "<embedded>",
+                    @tagName(color_space),
+                    @errorName(error.MissingImageData),
+                },
+            );
+            return 0;
+        };
 
-        const fallback = if (is_srgb)
-            &[_]u8{ 255, 255, 255, 255 }
-        else
-            &[_]u8{ 128, 128, 255, 255 };
-        return try self.graphics_svc.textures.createRgba8(device, 1, 1, fallback, is_srgb);
+        const decoded = image_decode.decodeImage(self.graphics_svc.textures.allocator, bytes) catch |err| {
+            std.log.warn(
+                "Failed to decode glTF image (name={s}, mime={s}, uri={s}, color_space={s}): {s}",
+                .{
+                    img.name orelse "<unnamed>",
+                    img.mime_type orelse "<unknown>",
+                    img.uri orelse "<embedded>",
+                    @tagName(color_space),
+                    @errorName(err),
+                },
+            );
+            // Returning 0 leaves the slot unset so resolveMaterialTextures keeps 0 and
+            // PbrRenderer.litPass selects the role-appropriate fallback (flat_normal vs white).
+            return 0;
+        };
+        defer decoded.deinit(self.graphics_svc.textures.allocator);
+        return try self.graphics_svc.textures.createRgba8(
+            device,
+            decoded.width,
+            decoded.height,
+            decoded.pixels,
+            is_srgb,
+        );
     }
 
     fn destroyTexture(ctx: *anyopaque, tex_id: u64) void {
+        if (tex_id == 0) return;
         const self: *GltfGpuAdapter = @ptrCast(@alignCast(ctx));
         const device = self.graphics_svc.gpu_device orelse return;
         self.r3d.forgetTexture(device, tex_id);

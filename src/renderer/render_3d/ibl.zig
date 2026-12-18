@@ -280,15 +280,47 @@ pub fn fillPhysicalAtmosphereEquirectSky(
 pub fn rotateEquirectColumns(allocator: std.mem.Allocator, pixels: [][4]f32, width: u32, height: u32, turns: f32) !void {
     const w: usize = width;
     const h: usize = height;
-    if (w == 0 or h == 0 or pixels.len < w * h) return;
-    const shift: usize = @as(usize, @intFromFloat(@round(@mod(turns, 1.0) * @as(f32, @floatFromInt(w))))) % w;
-    if (shift == 0) return;
+    if (w <= 1 or h == 0 or pixels.len < w * h or !std.math.isFinite(turns)) return;
+
+    const w_f: f32 = @floatFromInt(w);
+    const shift_f = @mod(turns, 1.0) * w_f;
+    const nearest = @round(shift_f);
+
+    if (@abs(shift_f - nearest) < 1e-5) {
+        const shift: usize = @as(usize, @intFromFloat(nearest)) % w;
+        if (shift == 0) return;
+
+        const tmp = try allocator.alloc([4]f32, w * h);
+        defer allocator.free(tmp);
+        for (0..h) |row| {
+            for (0..w) |col| {
+                tmp[row * w + col] = pixels[row * w + (col + shift) % w];
+            }
+        }
+        @memcpy(pixels[0 .. w * h], tmp);
+        return;
+    }
+
+    const base_col_f = @floor(shift_f);
+    const shift_int: usize = @as(usize, @intFromFloat(base_col_f)) % w;
+    const alpha = shift_f - base_col_f;
+    const inv_alpha = 1.0 - alpha;
 
     const tmp = try allocator.alloc([4]f32, w * h);
     defer allocator.free(tmp);
     for (0..h) |row| {
+        const row_base = row * w;
         for (0..w) |col| {
-            tmp[row * w + col] = pixels[row * w + (col + shift) % w];
+            const c0 = (col + shift_int) % w;
+            const c1 = (c0 + 1) % w;
+            const p0 = pixels[row_base + c0];
+            const p1 = pixels[row_base + c1];
+            tmp[row_base + col] = .{
+                p0[0] * inv_alpha + p1[0] * alpha,
+                p0[1] * inv_alpha + p1[1] * alpha,
+                p0[2] * inv_alpha + p1[2] * alpha,
+                p0[3] * inv_alpha + p1[3] * alpha,
+            };
         }
     }
     @memcpy(pixels[0 .. w * h], tmp);
@@ -606,7 +638,9 @@ pub fn loadRadianceHdrFromMemory(allocator: std.mem.Allocator, data: []const u8)
     return .{ .allocator = allocator, .width = width, .height = height, .pixels = pixels };
 }
 
-/// Resizes an equirectangular HDR image using bilinear filtering for fast IBL projection.
+/// Resizes an equirectangular HDR image.
+/// Uses solid-angle-weighted (`sin(theta)`) area integration when downscaling along either axis,
+/// and clamped-vertical / wrapped-horizontal bilinear filtering when upscaling or copying at equal size.
 pub fn downsampleEquirectRgba32f(
     allocator: std.mem.Allocator,
     src: []const [4]f32,
@@ -615,10 +649,71 @@ pub fn downsampleEquirectRgba32f(
     dst_w: u32,
     dst_h: u32,
 ) ![][4]f32 {
+    if (dst_w == 0 or dst_h == 0) {
+        return try allocator.alloc([4]f32, 0);
+    }
     const dst = try allocator.alloc([4]f32, @as(usize, dst_w) * @as(usize, dst_h));
+    if (src_w == 0 or src_h == 0 or src.len < @as(usize, src_w) * @as(usize, src_h)) {
+        @memset(dst, .{ 0.0, 0.0, 0.0, 1.0 });
+        return dst;
+    }
+
+    if (src_w > dst_w or src_h > dst_h) {
+        const src_w_f: f64 = @floatFromInt(src_w);
+        const src_h_f: f64 = @floatFromInt(src_h);
+        const dst_w_f: f64 = @floatFromInt(dst_w);
+        const dst_h_f: f64 = @floatFromInt(dst_h);
+
+        for (0..dst_h) |y| {
+            const fy0 = (@as(f64, @floatFromInt(y)) * src_h_f) / dst_h_f;
+            const fy1 = (@as(f64, @floatFromInt(y + 1)) * src_h_f) / dst_h_f;
+            const sy_lo: usize = @min(@as(usize, @intFromFloat(@floor(fy0))), @as(usize, src_h - 1));
+            const sy_hi: usize = @max(sy_lo + 1, @min(@as(usize, @intFromFloat(@ceil(fy1))), @as(usize, src_h)));
+
+            for (0..dst_w) |x| {
+                const fx0 = (@as(f64, @floatFromInt(x)) * src_w_f) / dst_w_f;
+                const fx1 = (@as(f64, @floatFromInt(x + 1)) * src_w_f) / dst_w_f;
+                const sx_lo: usize = @min(@as(usize, @intFromFloat(@floor(fx0))), @as(usize, src_w - 1));
+                const sx_hi: usize = @max(sx_lo + 1, @min(@as(usize, @intFromFloat(@ceil(fx1))), @as(usize, src_w)));
+
+                var acc = [3]f64{ 0.0, 0.0, 0.0 };
+                var weight_sum: f64 = 0.0;
+                for (sy_lo..sy_hi) |sy| {
+                    const oy = @min(fy1, @as(f64, @floatFromInt(sy + 1))) - @max(fy0, @as(f64, @floatFromInt(sy)));
+                    if (oy <= 0.0) continue;
+                    const sin_theta = @sin(std.math.pi * (@as(f64, @floatFromInt(sy)) + 0.5) / src_h_f);
+                    const row_w = oy * sin_theta;
+                    const row_base = sy * src_w;
+                    for (sx_lo..sx_hi) |sx| {
+                        const ox = @min(fx1, @as(f64, @floatFromInt(sx + 1))) - @max(fx0, @as(f64, @floatFromInt(sx)));
+                        if (ox <= 0.0) continue;
+                        const w = ox * row_w;
+                        const p = src[row_base + sx];
+                        acc[0] += @as(f64, p[0]) * w;
+                        acc[1] += @as(f64, p[1]) * w;
+                        acc[2] += @as(f64, p[2]) * w;
+                        weight_sum += w;
+                    }
+                }
+                dst[y * dst_w + x] = if (weight_sum > 0.0)
+                    .{
+                        @floatCast(acc[0] / weight_sum),
+                        @floatCast(acc[1] / weight_sum),
+                        @floatCast(acc[2] / weight_sum),
+                        1.0,
+                    }
+                else
+                    .{ 0.0, 0.0, 0.0, 1.0 };
+            }
+        }
+        return dst;
+    }
+
+    const max_y_f: f32 = @floatFromInt(src_h - 1);
     for (0..dst_h) |y| {
-        const fy = (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(dst_h)) * @as(f32, @floatFromInt(src_h)) - 0.5;
-        const y0: usize = @intCast(std.math.clamp(@as(isize, @intFromFloat(@floor(fy))), 0, @as(isize, @intCast(src_h - 1))));
+        const fy_raw = (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(dst_h)) * @as(f32, @floatFromInt(src_h)) - 0.5;
+        const fy = std.math.clamp(fy_raw, 0.0, max_y_f);
+        const y0: usize = @min(@as(usize, @intFromFloat(@floor(fy))), @as(usize, src_h - 1));
         const y1: usize = @min(y0 + 1, src_h - 1);
         const wy = std.math.clamp(fy - @floor(fy), 0.0, 1.0);
         for (0..dst_w) |x| {
@@ -642,6 +737,202 @@ pub fn downsampleEquirectRgba32f(
     return dst;
 }
 
+/// Computes the solid-angle-weighted spherical mean Rec.709 luminance of an equirectangular HDR image.
+pub fn sphericalMeanLuminance(pixels: []const [4]f32, width: u32, height: u32) f64 {
+    const w: usize = width;
+    const h: usize = height;
+    if (w == 0 or h == 0 or pixels.len < w * h) return 0.0;
+
+    const h_f: f64 = @floatFromInt(h);
+    const w_f: f64 = @floatFromInt(w);
+    var weighted_sum: f64 = 0.0;
+    var weight_sum: f64 = 0.0;
+
+    for (0..h) |y| {
+        const sin_theta = @sin((@as(f64, @floatFromInt(y)) + 0.5) / h_f * std.math.pi);
+        const row_base = y * w;
+        var row_lum: f64 = 0.0;
+        for (0..w) |x| {
+            const px = pixels[row_base + x];
+            row_lum += 0.2126 * @as(f64, px[0]) + 0.7152 * @as(f64, px[1]) + 0.0722 * @as(f64, px[2]);
+        }
+        weighted_sum += row_lum * sin_theta;
+        weight_sum += sin_theta * w_f;
+    }
+    if (weight_sum <= 0.0) return 0.0;
+    return weighted_sum / weight_sum;
+}
+
+/// Peak direction and luminance extracted from an equirectangular environment map.
+pub const EquirectPeak = struct {
+    /// Unit direction pointing toward the brightest sky texel (`skyDirectionFromUv`).
+    direction: [3]f32,
+    /// Unit ray direction pointing from the brightest sky texel toward the scene (`-direction`).
+    ray_direction: [3]f32,
+    /// Horizontal texel coordinate of the brightest texel.
+    pixel_x: u32,
+    /// Vertical texel coordinate of the brightest texel.
+    pixel_y: u32,
+    /// Linear Rec.709 luminance of the brightest texel.
+    luminance: f32,
+};
+
+/// Finds the brightest texel in an equirectangular map and returns its world and ray directions.
+pub fn findBrightestDirection(pixels: []const [4]f32, width: u32, height: u32) EquirectPeak {
+    const w: usize = width;
+    const h: usize = height;
+    if (w == 0 or h == 0 or pixels.len < w * h) {
+        return .{
+            .direction = .{ 0.0, 1.0, 0.0 },
+            .ray_direction = .{ 0.0, -1.0, 0.0 },
+            .pixel_x = 0,
+            .pixel_y = 0,
+            .luminance = 0.0,
+        };
+    }
+
+    var best_x: u32 = 0;
+    var best_y: u32 = 0;
+    var best_lum: f32 = 0.0;
+    var found = false;
+
+    for (0..h) |y| {
+        const row_base = y * w;
+        for (0..w) |x| {
+            const px = pixels[row_base + x];
+            const lum = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
+            if (!std.math.isFinite(lum)) continue;
+            if (!found or lum > best_lum) {
+                found = true;
+                best_lum = lum;
+                best_x = @intCast(x);
+                best_y = @intCast(y);
+            }
+        }
+    }
+
+    if (!found) {
+        return .{
+            .direction = .{ 0.0, 1.0, 0.0 },
+            .ray_direction = .{ 0.0, -1.0, 0.0 },
+            .pixel_x = 0,
+            .pixel_y = 0,
+            .luminance = 0.0,
+        };
+    }
+
+    const u = (@as(f32, @floatFromInt(best_x)) + 0.5) / @as(f32, @floatFromInt(width));
+    const v = (@as(f32, @floatFromInt(best_y)) + 0.5) / @as(f32, @floatFromInt(height));
+    const dir = skyDirectionFromUv(u, v);
+    return .{
+        .direction = dir,
+        .ray_direction = .{ -dir[0], -dir[1], -dir[2] },
+        .pixel_x = best_x,
+        .pixel_y = best_y,
+        .luminance = best_lum,
+    };
+}
+
+/// Copies `pixels` and smoothly clamps/replaces texels inside `angular_radius_rad` around `sun_dir`
+/// toward the surrounding ring average (`[1.15 * r, 2.0 * r]`) to prevent double-counting the sun in SH.
+pub fn suppressSunDiskCopy(
+    allocator: std.mem.Allocator,
+    pixels: []const [4]f32,
+    width: u32,
+    height: u32,
+    sun_dir: [3]f32,
+    angular_radius_rad: f32,
+) ![][4]f32 {
+    const out = try allocator.dupe([4]f32, pixels);
+    const w: usize = width;
+    const h: usize = height;
+    if (w == 0 or h == 0 or pixels.len < w * h) return out;
+
+    const len_sq = @as(f64, sun_dir[0]) * sun_dir[0] + @as(f64, sun_dir[1]) * sun_dir[1] + @as(f64, sun_dir[2]) * sun_dir[2];
+    if (!std.math.isFinite(len_sq) or len_sq <= 1e-12 or !std.math.isFinite(angular_radius_rad) or angular_radius_rad <= 0.0) {
+        return out;
+    }
+
+    const inv_len = 1.0 / @sqrt(len_sq);
+    const sun = [3]f64{
+        @as(f64, sun_dir[0]) * inv_len,
+        @as(f64, sun_dir[1]) * inv_len,
+        @as(f64, sun_dir[2]) * inv_len,
+    };
+
+    const r = std.math.clamp(@as(f64, angular_radius_rad), 0.0, std.math.pi);
+    if (r * 1.15 >= std.math.pi) return out;
+
+    const cos_disk = @cos(r);
+    const cos_core = @cos(r * 0.7);
+    const cos_ring_in = @cos(@min(r * 1.15, std.math.pi));
+    const cos_ring_out = @cos(@min(r * 2.0, std.math.pi));
+
+    const w_f32: f32 = @floatFromInt(w);
+    const h_f32: f32 = @floatFromInt(h);
+    const h_f64: f64 = @floatFromInt(h);
+
+    var ring_acc = [3]f64{ 0.0, 0.0, 0.0 };
+    var ring_weight: f64 = 0.0;
+    for (0..h) |y| {
+        const v = (@as(f32, @floatFromInt(y)) + 0.5) / h_f32;
+        const sin_theta = @sin((@as(f64, @floatFromInt(y)) + 0.5) / h_f64 * std.math.pi);
+        const row_base = y * w;
+        for (0..w) |x| {
+            const u = (@as(f32, @floatFromInt(x)) + 0.5) / w_f32;
+            const dir = skyDirectionFromUv(u, v);
+            const cos_t = std.math.clamp(
+                @as(f64, dir[0]) * sun[0] + @as(f64, dir[1]) * sun[1] + @as(f64, dir[2]) * sun[2],
+                -1.0,
+                1.0,
+            );
+            if (cos_t <= cos_ring_in and cos_t >= cos_ring_out) {
+                const px = pixels[row_base + x];
+                if (!std.math.isFinite(px[0]) or !std.math.isFinite(px[1]) or !std.math.isFinite(px[2])) continue;
+                ring_acc[0] += @as(f64, px[0]) * sin_theta;
+                ring_acc[1] += @as(f64, px[1]) * sin_theta;
+                ring_acc[2] += @as(f64, px[2]) * sin_theta;
+                ring_weight += sin_theta;
+            }
+        }
+    }
+    if (ring_weight <= 0.0) return out;
+
+    const ring_avg = [3]f32{
+        @floatCast(ring_acc[0] / ring_weight),
+        @floatCast(ring_acc[1] / ring_weight),
+        @floatCast(ring_acc[2] / ring_weight),
+    };
+
+    const denom = @max(cos_core - cos_disk, 1e-12);
+    for (0..h) |y| {
+        const v = (@as(f32, @floatFromInt(y)) + 0.5) / h_f32;
+        const row_base = y * w;
+        for (0..w) |x| {
+            const u = (@as(f32, @floatFromInt(x)) + 0.5) / w_f32;
+            const dir = skyDirectionFromUv(u, v);
+            const cos_t = std.math.clamp(
+                @as(f64, dir[0]) * sun[0] + @as(f64, dir[1]) * sun[1] + @as(f64, dir[2]) * sun[2],
+                -1.0,
+                1.0,
+            );
+            if (cos_t >= cos_disk) {
+                const t = std.math.clamp((cos_t - cos_disk) / denom, 0.0, 1.0);
+                const blend: f32 = @floatCast(t * t * (3.0 - 2.0 * t));
+                const idx = row_base + x;
+                const px = out[idx];
+                for (0..3) |c_i| {
+                    const c_val = if (std.math.isFinite(px[c_i])) @min(px[c_i], ring_avg[c_i]) else ring_avg[c_i];
+                    const src_val = if (std.math.isFinite(px[c_i])) px[c_i] else ring_avg[c_i];
+                    out[idx][c_i] = src_val * (1.0 - blend) + c_val * blend;
+                }
+            }
+        }
+    }
+
+    return out;
+}
+
 test "physical sky scattering phase depends on the view direction" {
     const forward = scatteringPhases(.{ 0, 0, -1 }, .{ 0, 0, -1 });
     const backward = scatteringPhases(.{ 0, 0, 1 }, .{ 0, 0, -1 });
@@ -658,4 +949,122 @@ test "compact ambient sky samples come from the diffuse IBL SH" {
     try std.testing.expectEqual(evaluateSkyDiffuse(&sh, .{ 1, 0, 0 }), samples.horizon);
     try std.testing.expectEqual(evaluateSkyDiffuse(&sh, .{ 0, -1, 0 }), samples.ground);
     try std.testing.expect(samples.zenith[0] > samples.ground[0]);
+}
+
+test "downsampleEquirectRgba32f integrates all overlapping source texels with solid angle weight" {
+    const alloc = std.testing.allocator;
+    // 8x4 source with a single bright sub-cell impulse at (3, 1) that bilinear sampling would skip.
+    var src: [8 * 4][4]f32 = @splat(.{ 0.0, 0.0, 0.0, 1.0 });
+    src[1 * 8 + 3] = .{ 10.0, 20.0, 30.0, 1.0 };
+
+    const ds = try downsampleEquirectRgba32f(alloc, &src, 8, 4, 2, 1);
+    defer alloc.free(ds);
+    try std.testing.expectEqual(@as(usize, 2), ds.len);
+    // Impulse at sx=3 falls in left half [0..4), so dst[0] captures energy while dst[1] stays zero.
+    try std.testing.expect(ds[0][0] > 0.0 and ds[0][1] > ds[0][0] and ds[0][2] > ds[0][1]);
+    try std.testing.expectEqual(@as(f32, 0.0), ds[1][0]);
+    try std.testing.expectEqual(@as(f32, 1.0), ds[0][3]);
+
+    // Equatorial rows get larger sin(theta) solid-angle weight than polar rows.
+    var banded: [2 * 4][4]f32 = @splat(.{ 0.0, 0.0, 0.0, 1.0 });
+    banded[0 * 2 + 0] = .{ 1.0, 1.0, 1.0, 1.0 }; // polar row (sy = 0)
+    banded[0 * 2 + 1] = .{ 1.0, 1.0, 1.0, 1.0 };
+    banded[1 * 2 + 0] = .{ 3.0, 3.0, 3.0, 1.0 }; // near-equator row (sy = 1)
+    banded[1 * 2 + 1] = .{ 3.0, 3.0, 3.0, 1.0 };
+    const ds_band = try downsampleEquirectRgba32f(alloc, &banded, 2, 4, 1, 2);
+    defer alloc.free(ds_band);
+    const w0 = @sin(std.math.pi * 0.5 / 4.0);
+    const w1 = @sin(std.math.pi * 1.5 / 4.0);
+    const expected_top: f32 = @floatCast((1.0 * w0 + 3.0 * w1) / (w0 + w1));
+    try std.testing.expectApproxEqAbs(expected_top, ds_band[0][0], 1e-5);
+
+    // Mixed axis (downscale width, upscale height) works without OOB.
+    const mixed = try downsampleEquirectRgba32f(alloc, &banded, 2, 4, 1, 6);
+    defer alloc.free(mixed);
+    try std.testing.expectEqual(@as(usize, 6), mixed.len);
+
+    // Zero-dimension edge cases never underflow or fail.
+    const empty_dst = try downsampleEquirectRgba32f(alloc, &src, 8, 4, 0, 2);
+    defer alloc.free(empty_dst);
+    try std.testing.expectEqual(@as(usize, 0), empty_dst.len);
+
+    const zero_src = try downsampleEquirectRgba32f(alloc, &.{}, 0, 0, 2, 2);
+    defer alloc.free(zero_src);
+    try std.testing.expectEqual(@as(usize, 4), zero_src.len);
+    try std.testing.expectEqual([4]f32{ 0.0, 0.0, 0.0, 1.0 }, zero_src[0]);
+}
+
+test "downsampleEquirectRgba32f upscale clamps top border cleanly without row-1 bleed" {
+    const alloc = std.testing.allocator;
+    const src = [_][4]f32{
+        .{ 1.0, 0.0, 0.0, 1.0 }, .{ 1.0, 0.0, 0.0, 1.0 },
+        .{ 0.0, 1.0, 0.0, 1.0 }, .{ 0.0, 1.0, 0.0, 1.0 },
+    };
+    const up = try downsampleEquirectRgba32f(alloc, &src, 2, 2, 4, 4);
+    defer alloc.free(up);
+    // Top row has fy_raw = -0.25 -> clamped to 0.0 -> pure row 0 (no row-1 green bleed).
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), up[0][0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), up[0][1], 1e-6);
+    // Bottom row clamped cleanly to row 1.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), up[3 * 4][0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), up[3 * 4][1], 1e-6);
+}
+
+test "rotateEquirectColumns preserves exact integer shifts and linearly interpolates fractional shifts" {
+    const alloc = std.testing.allocator;
+    var exact = [_][4]f32{
+        .{ 0, 0, 0, 1 }, .{ 1, 0, 0, 1 }, .{ 2, 0, 0, 1 }, .{ 3, 0, 0, 1 },
+    };
+    try rotateEquirectColumns(alloc, &exact, 4, 1, 0.25);
+    try std.testing.expectEqual(@as(f32, 1), exact[0][0]);
+    try std.testing.expectEqual(@as(f32, 2), exact[1][0]);
+    try std.testing.expectEqual(@as(f32, 3), exact[2][0]);
+    try std.testing.expectEqual(@as(f32, 0), exact[3][0]);
+
+    var frac = [_][4]f32{
+        .{ 0, 0, 0, 1 }, .{ 2, 0, 0, 1 }, .{ 4, 0, 0, 1 }, .{ 6, 0, 0, 1 },
+    };
+    try rotateEquirectColumns(alloc, &frac, 4, 1, 0.125); // 0.5 columns shift
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), frac[0][0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), frac[1][0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), frac[2][0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), frac[3][0], 1e-6); // wraps 6 and 0
+}
+
+test "sphericalMeanLuminance, findBrightestDirection, and suppressSunDiskCopy handle HDR peaks and edge cases" {
+    const alloc = std.testing.allocator;
+    const w: u32 = 32;
+    const h: u32 = 16;
+    var pixels = try alloc.alloc([4]f32, w * h);
+    defer alloc.free(pixels);
+
+    for (pixels) |*p| p.* = .{ 1.0, 1.0, 1.0, 1.0 };
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), sphericalMeanLuminance(pixels, w, h), 1e-6);
+
+    const sun_px_x: u32 = 16;
+    const sun_px_y: u32 = 4;
+    pixels[sun_px_y * w + sun_px_x] = .{ 100.0, 100.0, 100.0, 1.0 };
+
+    const peak = findBrightestDirection(pixels, w, h);
+    try std.testing.expectEqual(sun_px_x, peak.pixel_x);
+    try std.testing.expectEqual(sun_px_y, peak.pixel_y);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), peak.luminance, 1e-4);
+    try std.testing.expectApproxEqAbs(-peak.direction[0], peak.ray_direction[0], 1e-6);
+    try std.testing.expectApproxEqAbs(-peak.direction[1], peak.ray_direction[1], 1e-6);
+    try std.testing.expectApproxEqAbs(-peak.direction[2], peak.ray_direction[2], 1e-6);
+
+    const suppressed = try suppressSunDiskCopy(alloc, pixels, w, h, peak.direction, 0.25);
+    defer alloc.free(suppressed);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), suppressed[sun_px_y * w + sun_px_x][0], 1e-4);
+    try std.testing.expect(sphericalMeanLuminance(suppressed, w, h) < sphericalMeanLuminance(pixels, w, h));
+
+    // Zero sun_dir leaves copy unchanged.
+    const untouched_zero = try suppressSunDiskCopy(alloc, pixels, w, h, .{ 0.0, 0.0, 0.0 }, 0.25);
+    defer alloc.free(untouched_zero);
+    try std.testing.expectEqual(@as(f32, 100.0), untouched_zero[sun_px_y * w + sun_px_x][0]);
+
+    // Tiny radius where ring has 0 texels leaves copy unchanged.
+    const untouched_tiny = try suppressSunDiskCopy(alloc, pixels, w, h, peak.direction, 1e-4);
+    defer alloc.free(untouched_tiny);
+    try std.testing.expectEqual(@as(f32, 100.0), untouched_tiny[sun_px_y * w + sun_px_x][0]);
 }

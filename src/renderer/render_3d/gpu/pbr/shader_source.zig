@@ -8,6 +8,15 @@ pub const common_prefix =
     \\fn zengyPerceptualRoughness(value: f32) -> f32 {
     \\    return clamp(value, 0.045, 1.0);
     \\}
+    \\fn zengyDistributionGGX(ndoth_in: f32, roughness_in: f32) -> f32 {
+    \\    let ndoth = clamp(ndoth_in, 0.0, 1.0);
+    \\    let r = zengyPerceptualRoughness(roughness_in);
+    \\    let a = r * r;
+    \\    let one_minus = 1.0 - ndoth * ndoth;
+    \\    let denom = one_minus + (ndoth * a) * (ndoth * a);
+    \\    let k = a / max(denom, 1e-12);
+    \\    return min((k * k) / 3.14159265, 1e6);
+    \\}
     \\fn zengyGeometrySmithGGXCorrelated(ndotv_in: f32, ndotl_in: f32, roughness_in: f32) -> f32 {
     \\    let ndotv = clamp(ndotv_in, 0.0, 1.0);
     \\    let ndotl = clamp(ndotl_in, 0.0, 1.0);
@@ -18,6 +27,30 @@ pub const common_prefix =
     \\    let lambda_v = ndotl * sqrt(max(ndotv * ndotv * (1.0 - alpha2) + alpha2, 0.0));
     \\    let lambda_l = ndotv * sqrt(max(ndotl * ndotl * (1.0 - alpha2) + alpha2, 0.0));
     \\    return clamp((2.0 * ndotv * ndotl) / max(lambda_v + lambda_l, 1e-8), 0.0, 1.0);
+    \\}
+    \\fn zengyLocalShadowBias(bias_param: f32, slope_in: f32, is_point: bool) -> f32 {
+    \\    let b = max(bias_param, 0.0);
+    \\    let slope = clamp(slope_in, 0.0, 1.0);
+    \\    let scale = b / 0.02;
+    \\    let base = select(0.0012, 0.0015, is_point);
+    \\    let slope_k = select(0.004, 0.0045, is_point);
+    \\    return scale * (base + slope * slope_k);
+    \\}
+    \\fn zengyDistanceAttenuation(dist: f32, range_in: f32, radius: f32) -> f32 {
+    \\    let range = max(range_in, 0.001);
+    \\    if (dist >= range) { return 0.0; }
+    \\    let ratio = dist / range;
+    \\    let r2 = ratio * ratio;
+    \\    let window = clamp(1.0 - r2 * r2, 0.0, 1.0);
+    \\    let r_eff = max(radius, 0.01);
+    \\    return 0.5 * (window * window) / max(dist * dist, r_eff * r_eff);
+    \\}
+    \\fn zengyCombineDiffuseAo(mat_ao: f32, ssao: f32) -> f32 {
+    \\    return clamp(min(mat_ao, ssao), 0.0, 1.0);
+    \\}
+    \\fn zengySpecularOcclusion(ndotv: f32, ao: f32, roughness: f32) -> f32 {
+    \\    let base = max(ndotv + ao, 0.0001);
+    \\    return clamp(pow(base, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
     \\}
 ;
 
@@ -143,6 +176,7 @@ pub fn composeExtendedPbrFragment(
                 \\    roughness_18 = clamp(_zengy_surf.roughness, 0.045f, 1f);
                 \\    emissive_rgb = _zengy_surf.emissive;
                 \\    N_22 = normalize(_zengy_surf.normal);
+                \\    _zengy_hook_ao = clamp(_zengy_surf.ao, 0.0, 1.0);
             );
         }
         cursor = surf_idx + hook_anchor_surface_modify.len;
@@ -200,6 +234,7 @@ test "composeExtendedPbrVertex and Fragment require explicit hook anchors and in
 
     const fake_fs =
         \\fn main_1() {
+        \\    var _zengy_hook_ao: f32 = 1.0;
         \\    // @zengy:hook surface_modify
         \\    F0_14 = mix(vec3(0.04), albedo_a.xyz, vec3(metallic_10));
         \\    // @zengy:hook post_lighting
@@ -212,6 +247,7 @@ test "composeExtendedPbrVertex and Fragment require explicit hook anchors and in
     try std.testing.expect(std.mem.indexOf(u8, composed_fs, "struct ZengyPbrSurface") != null);
     try std.testing.expect(std.mem.indexOf(u8, composed_fs, "zengy_alpha_coverage(albedo_a.w, v_world_pos_1, v_uv_1)") != null);
     try std.testing.expect(std.mem.indexOf(u8, composed_fs, "zengy_surface_modify(_zengy_surf, v_world_pos_1, v_uv_1)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, composed_fs, "_zengy_hook_ao = clamp(_zengy_surf.ao, 0.0, 1.0);") != null);
     try std.testing.expect(std.mem.indexOf(u8, composed_fs, "color = zengy_post_lighting(color, v_world_pos_1, v_uv_1);") != null);
 
     try std.testing.expectError(

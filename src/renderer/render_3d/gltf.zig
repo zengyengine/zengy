@@ -109,6 +109,10 @@ pub const GltfMaterial = struct {
     normal_tex: ?usize = null,
     occlusion_tex: ?usize = null,
     emissive_tex: ?usize = null,
+    /// Scalar multiplier applied to sampled tangent-space normal XY components (`normalTexture.scale`).
+    normal_scale: f32 = 1.0,
+    /// Scalar multiplier controlling ambient occlusion influence (`occlusionTexture.strength`).
+    occlusion_strength: f32 = 1.0,
 
     pub fn deinit(self: *GltfMaterial, allocator: std.mem.Allocator) void {
         if (self.name) |n| allocator.free(n);
@@ -749,6 +753,20 @@ pub fn loadGltfSceneFromMemory(
     return loadGltfSceneInternal(allocator, bytes, external_buffers, null);
 }
 
+fn parseTextureInfoIndex(obj: std.json.ObjectMap, slot_name: []const u8, mat_name: ?[]const u8) !usize {
+    const idx = try jsonUsize(obj.get("index") orelse return error.InvalidGltf);
+    if (obj.get("texCoord")) |tc_val| {
+        const tc = try jsonUsize(tc_val);
+        if (tc != 0) {
+            std.log.warn(
+                "glTF material \"{s}\" {s} uses texCoord={d}, which is unsupported (using TEXCOORD_0)",
+                .{ mat_name orelse "<unnamed>", slot_name, tc },
+            );
+        }
+    }
+    return idx;
+}
+
 fn loadGltfSceneInternal(
     allocator: std.mem.Allocator,
     bytes: []const u8,
@@ -862,11 +880,11 @@ fn loadGltfSceneInternal(
                 if (pbr_obj.get("roughnessFactor")) |rf| mat.roughness_factor = try jsonFloat(rf);
                 if (pbr_obj.get("baseColorTexture")) |bct| {
                     const bct_obj = try jsonObject(bct);
-                    mat.base_color_tex = try jsonUsize(bct_obj.get("index") orelse return error.InvalidGltf);
+                    mat.base_color_tex = try parseTextureInfoIndex(bct_obj, "baseColorTexture", mat.name);
                 }
                 if (pbr_obj.get("metallicRoughnessTexture")) |mrt| {
                     const mrt_obj = try jsonObject(mrt);
-                    mat.metallic_roughness_tex = try jsonUsize(mrt_obj.get("index") orelse return error.InvalidGltf);
+                    mat.metallic_roughness_tex = try parseTextureInfoIndex(mrt_obj, "metallicRoughnessTexture", mat.name);
                 }
             }
             if (m_obj.get("emissiveFactor")) |ef| {
@@ -889,15 +907,17 @@ fn loadGltfSceneInternal(
             if (m_obj.get("doubleSided")) |ds| mat.double_sided = try jsonBool(ds);
             if (m_obj.get("normalTexture")) |nt| {
                 const nt_obj = try jsonObject(nt);
-                mat.normal_tex = try jsonUsize(nt_obj.get("index") orelse return error.InvalidGltf);
+                mat.normal_tex = try parseTextureInfoIndex(nt_obj, "normalTexture", mat.name);
+                if (nt_obj.get("scale")) |sc| mat.normal_scale = try jsonFloat(sc);
             }
             if (m_obj.get("occlusionTexture")) |ot| {
                 const ot_obj = try jsonObject(ot);
-                mat.occlusion_tex = try jsonUsize(ot_obj.get("index") orelse return error.InvalidGltf);
+                mat.occlusion_tex = try parseTextureInfoIndex(ot_obj, "occlusionTexture", mat.name);
+                if (ot_obj.get("strength")) |st| mat.occlusion_strength = try jsonFloat(st);
             }
             if (m_obj.get("emissiveTexture")) |et| {
                 const et_obj = try jsonObject(et);
-                mat.emissive_tex = try jsonUsize(et_obj.get("index") orelse return error.InvalidGltf);
+                mat.emissive_tex = try parseTextureInfoIndex(et_obj, "emissiveTexture", mat.name);
             }
             materials[mi] = mat;
         }
@@ -1299,3 +1319,47 @@ pub fn createCubeMesh(allocator: std.mem.Allocator, h: f32) !MeshData {
         .bounds_radius = bounds.radius,
     };
 }
+
+test "loadGltfSceneFromMemory parses normalTexture.scale, occlusionTexture.strength, and handles texCoord" {
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "textures": [{}, {}],
+        \\  "materials": [
+        \\    {
+        \\      "name": "CustomFactors",
+        \\      "pbrMetallicRoughness": {
+        \\        "baseColorTexture": { "index": 0, "texCoord": 0 },
+        \\        "metallicRoughnessTexture": { "index": 1, "texCoord": 1 }
+        \\      },
+        \\      "normalTexture": { "index": 0, "scale": 0.35, "texCoord": 2 },
+        \\      "occlusionTexture": { "index": 1, "strength": 0.65 },
+        \\      "emissiveTexture": { "index": 0 }
+        \\    },
+        \\    {
+        \\      "name": "DefaultFactors",
+        \\      "normalTexture": { "index": 0 },
+        \\      "occlusionTexture": { "index": 1 }
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    var sc = try loadGltfSceneFromMemory(std.testing.allocator, json, null);
+    defer sc.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), sc.materials.len);
+    const custom = sc.materials[0];
+    try std.testing.expectEqual(@as(?usize, 0), custom.base_color_tex);
+    try std.testing.expectEqual(@as(?usize, 1), custom.metallic_roughness_tex);
+    try std.testing.expectEqual(@as(?usize, 0), custom.normal_tex);
+    try std.testing.expectEqual(@as(?usize, 1), custom.occlusion_tex);
+    try std.testing.expectEqual(@as(?usize, 0), custom.emissive_tex);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.35), custom.normal_scale, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.65), custom.occlusion_strength, 1e-6);
+
+    const defaults = sc.materials[1];
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), defaults.normal_scale, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), defaults.occlusion_strength, 1e-6);
+}
+
