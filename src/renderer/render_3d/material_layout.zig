@@ -373,7 +373,7 @@ fn validateWgslVariable(
                 else => return error.WgslBindingKindMismatch,
             }
         },
-        .read_only_storage_buffer => return error.WgslBindingKindMismatch,
+        .read_only_storage_buffer, .storage_buffer, .storage_texture => return error.WgslBindingKindMismatch,
     }
 }
 

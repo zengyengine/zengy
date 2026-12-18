@@ -1326,12 +1326,62 @@ test "custom material: hot-reload invalid shader rolls back to last valid pipeli
     defer std.testing.allocator.free(p3);
     const c3 = px(p3, 64, 32, 32);
     try std.testing.expect(c3[2] > c3[0] + 40 and c3[2] > c3[1] + 40);
-    try std.testing.expectEqual(@as(usize, 1), f.renderer.retired_custom_pipelines.items.len);
+    try std.testing.expect(f.renderer.custom_retirement_queue.pending.items.len >= 1);
 
-    // 4. Next frame collects retired pipeline cleanly.
-    try backend.beginPbrFrame(backend.ctx, &data);
-    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x9999, 3, .{}, null, null, fs_blue);
-    try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
-    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
-    try std.testing.expectEqual(@as(usize, 0), f.renderer.retired_custom_pipelines.items.len);
+    // 4. Subsequent frames collect retired pipelines once the GPU submission serial advances.
+    const max_frames: usize = 16;
+    var drained = false;
+    for (0..max_frames) |_| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x9999, 3, .{}, null, null, fs_blue);
+        try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+        std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+        if (f.renderer.custom_retirement_queue.pending.items.len == 0) {
+            drained = true;
+            break;
+        }
+    }
+    try std.testing.expect(drained);
+}
+
+test "custom material: animated procedural bands change pixels without recompilation" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 2.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 0.5, 3.2 }, 1.0);
+    data.directional_lights = &sun;
+    const model = math3d.Mat4.identity();
+    const shader =
+        \\struct Params { value: vec4<f32>, }
+        \\struct FragOut { @location(0) color: vec4<f32>, @location(1) motion: vec4<f32>, }
+        \\@group(0) @binding(3) var<uniform> params: Params;
+        \\@fragment
+        \\fn main(@location(0) position: vec3<f32>) -> FragOut {
+        \\    let band = step(0.0, sin(position.x * 12.0 + params.value.x));
+        \\    let color = mix(vec3<f32>(0.05, 0.15, 0.9), vec3<f32>(0.9, 0.15, 0.05), band);
+        \\    return FragOut(vec4<f32>(color, 1.0), vec4<f32>(0.0));
+        \\}
+    ;
+    const times = [_][4]f32{ .{ 0, 0, 0, 0 }, .{ 3.14159, 0, 0, 0 } };
+    var images: [2][]u8 = undefined;
+    var count: usize = 0;
+    defer for (images[0..count]) |image| std.testing.allocator.free(image);
+    for (&times, 0..) |*params, index| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0xBADD, 1, .{}, std.mem.asBytes(params), null, shader);
+        try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+        images[index] = try f.renderFrame(64, 64, .rgba8_unorm);
+        count += 1;
+    }
+    var changed: usize = 0;
+    for (0..64 * 64) |index| {
+        const a = images[0][index * 4];
+        const b = images[1][index * 4];
+        if (@max(a, b) - @min(a, b) > 40) changed += 1;
+    }
+    try std.testing.expect(changed > 100);
+    try std.testing.expectEqual(@as(usize, 1), f.renderer.custom_pipelines.count());
 }

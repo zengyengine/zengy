@@ -207,9 +207,15 @@ fn startModule(raw_app: *anyopaque) !void {
     }
     // The frontend extracts lights, materials and cameras; this renderer is its PBR backend.
     if (app.resources.get(render_3d.Render3DService)) |frontend| {
-        if (app.resources.get(PbrRenderer)) |pbr| frontend.setPbrBackend(pbr.vtable());
+        if (app.resources.get(PbrRenderer)) |pbr| {
+            frontend.setPbrBackend(pbr.vtable());
+            if (@hasField(render_3d.Render3DService, "shader_buffers")) {
+                pbr.setShaderBufferRegistry(&frontend.shader_buffers);
+            }
+        }
     }
     if (app.resources.get(PbrRenderer)) |pbr| {
+        pbr.setMaterialRegistry(app.resources.get(render_3d.pbr.MaterialRegistry));
         if (app.resources.get(dev_tools.FrameProfilerService)) |prof| {
             pbr.setTimingSink(.{
                 .ctx = prof,
@@ -253,7 +259,11 @@ fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     if (app.resources.get(gizmos.GizmoService)) |giz| giz.setBackend(null);
     if (app.resources.get(render_3d.Render3DService)) |frontend| frontend.setPbrBackend(null);
-    if (app.resources.get(PbrRenderer)) |pbr| pbr.setTimingSink(null);
+    if (app.resources.get(PbrRenderer)) |pbr| {
+        pbr.setTimingSink(null);
+        pbr.setShaderBufferRegistry(null);
+        pbr.setMaterialRegistry(null);
+    }
     if (app.resources.get(prism.PrismService)) |psvc| {
         if (app.resources.get(PbrRenderer)) |pbr| pbr.clearPrismService(psvc);
         psvc.setBackend(null);

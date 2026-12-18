@@ -98,6 +98,7 @@ fn main(@location(0) in_pos: vec3<f32>, @location(1) in_normal: vec3<f32>, @loca
     in_pos_1 = in_pos;
     in_normal_1 = in_normal;
     in_uv_1 = in_uv;
+    // @zengy:hook vertex_deform
     main_1();
     let _e36 = gl_Position;
     let _e38 = v_world_pos;
