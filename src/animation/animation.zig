@@ -37,6 +37,10 @@ pub const AnimationClock = player.AnimationClock;
 pub const ActiveAnimation = player.ActiveAnimation;
 pub const AnimationPlayer = player.AnimationPlayer;
 pub const AnimationTarget = player.AnimationTarget;
+/// How an `AnimationPlayer` combines active clip weights (relative or accumulated on the rest pose).
+pub const AnimationBlendMode = player.AnimationBlendMode;
+/// Rest local pose of an animated node, used by `AnimationBlendMode.from_rest` players.
+pub const AnimationRestPose = player.AnimationRestPose;
 pub const MorphWeights = player.MorphWeights;
 pub const AnimationTransitions = player.AnimationTransitions;
 pub const AnimationMask = player.AnimationMask;

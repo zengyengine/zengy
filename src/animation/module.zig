@@ -34,6 +34,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     _ = try app.registerComponent(GlobalTransform3D);
     _ = try app.registerComponent(player.AnimationPlayer);
     _ = try app.registerComponent(player.AnimationTarget);
+    _ = try app.registerComponent(player.AnimationRestPose);
     _ = try app.registerComponent(player.AnimationTransitions);
     _ = try app.registerComponent(player.AnimationMask);
     _ = try app.registerComponent(player.AnimationGraph);
@@ -77,7 +78,7 @@ fn buildModule(raw_app: *anyopaque) !void {
         .name = "animation.apply_frame",
         .sets = &.{systems.SetApply.name},
         .stage = .update,
-        .reads = accessPair(.{ player.AnimationTarget, player.AnimationPlayer, player.AnimationGraph }, .{systems.AnimationService}),
+        .reads = accessPair(.{ player.AnimationTarget, player.AnimationPlayer, player.AnimationGraph, player.AnimationRestPose }, .{systems.AnimationService}),
         .writes = engine.access.components(.{ LocalTransform3D, player.MorphWeights }),
         .run = systems.animationApplyFrameSystem,
     });
@@ -92,7 +93,7 @@ fn buildModule(raw_app: *anyopaque) !void {
         .name = "animation.apply_fixed",
         .stage = .fixed_update,
         .after = &.{"animation.advance_fixed"},
-        .reads = accessPair(.{ player.AnimationTarget, player.AnimationPlayer, player.AnimationGraph }, .{systems.AnimationService}),
+        .reads = accessPair(.{ player.AnimationTarget, player.AnimationPlayer, player.AnimationGraph, player.AnimationRestPose }, .{systems.AnimationService}),
         .writes = engine.access.components(.{ LocalTransform3D, player.MorphWeights }),
         .run = systems.animationApplyFixedSystem,
     });

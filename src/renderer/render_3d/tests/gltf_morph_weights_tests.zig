@@ -130,6 +130,27 @@ test "glTF weights channels sample their keyframes and drive MorphWeights" {
     try testing.expectApproxEqAbs(@as(f32, 0.25), mw.weights[1], 1e-5);
 }
 
+test "glTF mesh default weights seed MorphWeights.rest_weights for from_rest players" {
+    const src = try morphGltf("LINEAR", &.{ 0.0, 0.0, 1.0, 0.5 });
+    defer testing.allocator.free(src);
+    var sp: Spawned = undefined;
+    try sp.spawn(src);
+    defer sp.deinit();
+
+    const face = sp.inst.getNodeEntity(0).?;
+    try testing.expectEqualSlices(f32, &.{ 0.25, 0.5 }, sp.app.world.getConst(face, animation.MorphWeights).?.rest_weights[0..2]);
+
+    const player = sp.app.world.get(sp.inst.player_entity.?, animation.AnimationPlayer).?;
+    player.blend_mode = .from_rest;
+    player.play(sp.inst.clips[0], .once);
+    player.get(sp.inst.clips[0]).?.weight = 0.5;
+    try sp.app.tick(0.5);
+    // The clip samples (0.5, 0.25) at t = 0.5; at weight 0.5 the result lands halfway from the defaults.
+    const mw = sp.app.world.getConst(face, animation.MorphWeights).?;
+    try testing.expectApproxEqAbs(@as(f32, 0.375), mw.weights[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.375), mw.weights[1], 1e-5);
+}
+
 test "glTF cubic spline weights channels import with a three-part stride" {
     // Per key: in-tangents, values, out-tangents for two morphs; zero tangents.
     const src = try morphGltf("CUBICSPLINE", &.{ 0, 0, 0.0, 0.0, 0, 0, 0, 0, 1.0, 0.5, 0, 0 });

@@ -5,12 +5,29 @@
 //! Animator's bone count grows. `evaluate` gathers inputs into a fixed array owned by the evaluator, calls
 //! each node's callback, and writes the result into a slot. In steady state it performs no heap allocation,
 //! so repeated frames never grow memory.
+//!
+//! Root motion (`evaluateWithRootMotion`): next to each value slot the evaluator keeps the root-motion delta that
+//! value carries. Before each callback it gathers the deltas of the node's inputs and resets the node's output delta
+//! to zero; after the callback it stores the (sanitized) reported delta in the node's output slot. The delta of the
+//! plan's output slot is the graph's root motion for the frame. Without a root target nothing is tracked and the
+//! node context carries no root-motion storage, so evaluation is identical to `evaluateWithPoseAndMasks`.
 
 const std = @import("std");
 const graph = @import("graph.zig");
 const node_registry = @import("node_registry.zig");
 const compiler = @import("compiler.zig");
 const pose_mod = @import("../pose.zig");
+
+/// Root-motion delta carried by each value slot (see `node_registry.RootMotionDelta`).
+pub const RootMotionDelta = node_registry.RootMotionDelta;
+
+/// Result of `Evaluator.evaluateWithRootMotion`.
+pub const RootMotionResult = struct {
+    /// Graph result, as `evaluateWithPoseAndMasks` returns it. Valid until the next evaluation.
+    value: graph.PinValue,
+    /// Root-motion delta carried by the graph result for this frame. Zero when no root target was given.
+    root_motion: RootMotionDelta = RootMotionDelta.zero,
+};
 
 /// Errors reported by `Evaluator.evaluate`, including every node callback error.
 pub const EvalError = node_registry.NodeError || error{
@@ -48,6 +65,11 @@ pub const Evaluator = struct {
     node_state_backup: []u128 = &.{},
     /// Scratch input array reused by every step. Entries are written before each callback reads them.
     input_buf: [graph.MAX_PINS_PER_NODE]?graph.PinValue = undefined,
+    /// Root-motion delta carried by each value slot, owned by the evaluator and sized by `prepare`. Written only
+    /// by `evaluateWithRootMotion` with a root target; an entry is valid for the output of its slot only.
+    slot_root_motion: []RootMotionDelta = &.{},
+    /// Scratch input deltas reused by every step when root motion is tracked.
+    root_motion_input_buf: [graph.MAX_PINS_PER_NODE]RootMotionDelta = undefined,
 
     /// Creates an evaluator with no storage. Allocates nothing until `prepare`.
     pub fn init(allocator: std.mem.Allocator) Evaluator {
@@ -60,6 +82,7 @@ pub const Evaluator = struct {
         if (self.skeleton_storage.len > 0) self.allocator.free(self.skeleton_storage);
         if (self.node_state_storage.len > 0) self.allocator.free(self.node_state_storage);
         if (self.node_state_backup.len > 0) self.allocator.free(self.node_state_backup);
+        if (self.slot_root_motion.len > 0) self.allocator.free(self.slot_root_motion);
         self.* = undefined;
     }
 
@@ -76,7 +99,7 @@ pub const Evaluator = struct {
         self.skeleton_storage = fresh;
     }
 
-    /// Ensures slot and node-state storage covers `plan`. Allocates only when the current storage is too
+    /// Ensures slot, root-motion and node-state storage covers `plan`. Allocates only when the current storage is too
     /// small, so calling it again for the same plan is free. Transactional: all required allocations complete before
     /// replacing existing storage, so on `error.OutOfMemory` previously prepared storage and state remain intact.
     /// Call during setup or prewarm, not per frame.
@@ -87,6 +110,14 @@ pub const Evaluator = struct {
             const fresh = try self.allocator.alloc(graph.PinValue, plan.slot_count);
             @memset(fresh, graph.PinValue.zero(.scalar));
             new_slots = fresh;
+        }
+
+        var new_root_motion: ?[]RootMotionDelta = null;
+        errdefer if (new_root_motion) |r| self.allocator.free(r);
+        if (self.slot_root_motion.len < plan.slot_count) {
+            const fresh = try self.allocator.alloc(RootMotionDelta, plan.slot_count);
+            @memset(fresh, RootMotionDelta.zero);
+            new_root_motion = fresh;
         }
 
         const state_words = stateWordsFor(plan.state_bytes);
@@ -105,6 +136,10 @@ pub const Evaluator = struct {
         if (new_slots) |fresh| {
             if (self.slots.len > 0) self.allocator.free(self.slots);
             self.slots = fresh;
+        }
+        if (new_root_motion) |fresh| {
+            if (self.slot_root_motion.len > 0) self.allocator.free(self.slot_root_motion);
+            self.slot_root_motion = fresh;
         }
         if (new_state) |fresh| {
             if (self.node_state_storage.len > 0) self.allocator.free(self.node_state_storage);
@@ -159,6 +194,27 @@ pub const Evaluator = struct {
         time_s: f64,
         event_sink: ?node_registry.EventSink,
     ) EvalError!graph.PinValue {
+        const result = try self.evaluateWithRootMotion(plan, clips, pose_source, runtime_masks, delta_s, time_s, event_sink, null);
+        return result.value;
+    }
+
+    /// Like `evaluateWithPoseAndMasks`, and also tracks root motion for the bone `root_motion_target`: each node
+    /// receives its inputs' deltas and may report its own (`NodeContext.reportRootMotion`), and the result carries
+    /// the delta of the plan's output value. Pass `null` to track nothing; the result's delta is then zero and the
+    /// evaluation is identical to `evaluateWithPoseAndMasks`. Poses never depend on root-motion tracking.
+    /// Does not allocate except for the skeleton warm-up documented on `evaluateWithPose`.
+    /// Errors: `EvalError`, as `evaluateWithPoseAndMasks`; node state is restored on failure.
+    pub fn evaluateWithRootMotion(
+        self: *Evaluator,
+        plan: *const compiler.CompiledPlan,
+        clips: []const ?*const graph.AnimationClip,
+        pose_source: ?*const pose_mod.PoseBuffer,
+        runtime_masks: [4]?@import("../player.zig").AnimationMask,
+        delta_s: f32,
+        time_s: f64,
+        event_sink: ?node_registry.EventSink,
+        root_motion_target: ?graph.TargetId,
+    ) EvalError!RootMotionResult {
         // Validate the whole plan before executing any step, so revoked owners
         // cannot leave preceding nodes partially evaluated.
         for (plan.steps) |step| {
@@ -168,6 +224,7 @@ pub const Evaluator = struct {
         }
         const required_state_words = stateWordsFor(plan.state_bytes);
         if (self.slots.len < plan.slot_count or
+            self.slot_root_motion.len < plan.slot_count or
             self.node_state_storage.len < required_state_words or
             self.node_state_backup.len < required_state_words or
             self.node_state_backup.len < self.node_state_storage.len or
@@ -205,6 +262,12 @@ pub const Evaluator = struct {
                 self.skeletonRegion(step.output_slot, bone_count)
             else
                 null;
+            var step_root_motion = RootMotionDelta.zero;
+            const tracking = root_motion_target != null;
+            const input_root_motion = self.root_motion_input_buf[0..if (tracking) step.input_slots.len else 0];
+            for (step.input_slots[0..input_root_motion.len], input_root_motion) |slot, *dst| {
+                dst.* = if (slot == graph.NO_SLOT) RootMotionDelta.zero else self.slot_root_motion[slot];
+            }
             const ctx = node_registry.NodeContext{
                 .inputs = inputs,
                 .params = step.params,
@@ -217,9 +280,13 @@ pub const Evaluator = struct {
                 .node_state = if (step.state_size == 0) &.{} else self.nodeState(step),
                 .event_sink = event_sink,
                 .node_hash = std.hash.Wyhash.hash(0, step.node_name),
+                .root_motion_target = root_motion_target,
+                .input_root_motion = input_root_motion,
+                .root_motion_out = if (tracking) &step_root_motion else null,
             };
             const produced = try step.evaluate(&ctx);
             if (step.output_slot == graph.NO_SLOT) continue;
+            if (tracking) self.slot_root_motion[step.output_slot] = step_root_motion.sanitized();
             const value = produced orelse return error.MissingNodeOutput;
             if (skeleton_out) |region| {
                 // The slot always points at the region the evaluator provided, whatever slice the callback
@@ -230,7 +297,10 @@ pub const Evaluator = struct {
                 self.slots[step.output_slot] = value;
             }
         }
-        return self.slots[plan.output_slot];
+        return .{
+            .value = self.slots[plan.output_slot],
+            .root_motion = if (root_motion_target != null) self.slot_root_motion[plan.output_slot] else RootMotionDelta.zero,
+        };
     }
 
     /// Returns the skeleton region of `slot` for `bone_count` bones. The caller guarantees `reserveSkeleton`

@@ -4,7 +4,7 @@
 //! - `Vertex3D`, `MeshData`, `createCubeMesh`, and `loadGltfFromMemory` (single-primitive fast path).
 //! - Full GLB 2.0 + glTF 2.0 scene importer (`loadGltfSceneFromMemory` -> `GltfScene`)
 //!   supporting multi-buffer (GLB BIN, base64 data URIs, external buffers), multi-mesh,
-//!   multi-primitive (with morph target count, `JOINTS_0`, `WEIGHTS_0`; `TRIANGLE_STRIP` and
+//!   multi-primitive (with morph target `POSITION`/`NORMAL` displacements, `JOINTS_0`, `WEIGHTS_0`; `TRIANGLE_STRIP` and
 //!   `TRIANGLE_FAN` primitives are expanded to triangle lists), PBR materials,
 //!   textures/images, node hierarchy and extras metadata, scenes, skins
 //!   (`inverseBindMatrices`), and animations (float or normalized integer sampler outputs).
@@ -76,6 +76,112 @@ pub const PrimitiveTopology = enum {
     triangles,
 };
 
+/// Maximum number of morph targets imported per primitive. Equal to `animation.MorphWeights.MAX_WEIGHTS`,
+/// so every imported target has a weight slot; further targets are dropped at import with a warning.
+pub const MAX_MORPH_TARGETS: usize = 64;
+
+/// Per-vertex morph target displacements of one primitive (glTF `primitive.targets`).
+///
+/// Both arrays are target-major and dense: the displacement of vertex `v` in target `t` is at
+/// `[t * vertex_count + v]`. A target without a `POSITION` (or `NORMAL`) accessor contributes zeros.
+/// `TANGENT` displacements are not imported because `Vertex3D` has no tangent. Owned by the allocator
+/// passed to `deinit`/`clone`.
+pub const MorphTargets = struct {
+    /// Number of imported targets (at most `MAX_MORPH_TARGETS`).
+    target_count: usize = 0,
+    /// Number of vertices of the primitive; every target holds exactly this many displacements.
+    vertex_count: usize = 0,
+    /// `target_count * vertex_count` position displacements in model units.
+    positions: [][3]f32 = &.{},
+    /// `target_count * vertex_count` normal displacements (added before renormalization).
+    normals: [][3]f32 = &.{},
+
+    /// Number of `[4]f32` slots of the GPU displacement buffer written by `packGpuDisplacements`.
+    pub fn gpuDisplacementLen(self: *const MorphTargets) usize {
+        return 1 + self.target_count * self.vertex_count * 2;
+    }
+
+    /// Writes the storage buffer layout read by the built-in WGSL morph path into `out`
+    /// (`out.len == gpuDisplacementLen()`): slot 0 is a header whose first two lanes hold the
+    /// bit patterns of `target_count` and `vertex_count` as `u32`; then, target-major, each vertex
+    /// takes two `vec4<f32>` slots, position displacement then normal displacement (`w = 0`), at
+    /// `1 + (t * vertex_count + v) * 2`.
+    pub fn packGpuDisplacements(self: *const MorphTargets, out: [][4]f32) void {
+        std.debug.assert(out.len == self.gpuDisplacementLen());
+        out[0] = .{
+            @bitCast(@as(u32, @intCast(self.target_count))),
+            @bitCast(@as(u32, @intCast(self.vertex_count))),
+            0,
+            0,
+        };
+        for (self.positions, self.normals, 0..) |dp, dn, i| {
+            out[1 + i * 2] = .{ dp[0], dp[1], dp[2], 0 };
+            out[2 + i * 2] = .{ dn[0], dn[1], dn[2], 0 };
+        }
+    }
+
+    /// Largest position displacement length of each target summed over all targets: the radius
+    /// growth that keeps a bounding sphere conservative for any weights in `[-1, 1]`.
+    pub fn maxDisplacementSum(self: *const MorphTargets) f32 {
+        var total: f32 = 0;
+        for (0..self.target_count) |t| {
+            var max_len: f32 = 0;
+            for (self.positions[t * self.vertex_count ..][0..self.vertex_count]) |d| {
+                max_len = @max(max_len, @sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+            }
+            total += max_len;
+        }
+        return total;
+    }
+
+    /// Deep-copies both displacement arrays into `allocator`.
+    pub fn clone(self: *const MorphTargets, allocator: std.mem.Allocator) !MorphTargets {
+        const positions = try allocator.dupe([3]f32, self.positions);
+        errdefer allocator.free(positions);
+        const normals = try allocator.dupe([3]f32, self.normals);
+        return .{ .target_count = self.target_count, .vertex_count = self.vertex_count, .positions = positions, .normals = normals };
+    }
+
+    /// Frees both displacement arrays.
+    pub fn deinit(self: *MorphTargets, allocator: std.mem.Allocator) void {
+        allocator.free(self.positions);
+        allocator.free(self.normals);
+        self.* = .{};
+    }
+};
+
+/// CPU reference of the GPU morph path: writes `base` deformed by `targets` and `weights` into `out`.
+///
+/// `position += sum(w_t * dpos_t)` and `normal = normalize(normal + sum(w_t * dnormal_t))` (a zero-length
+/// result keeps the base normal), with `t < min(weights.len, targets.target_count)`. UVs are copied.
+/// The built-in vertex shaders apply the same sums before skinning; they renormalize after skinning,
+/// which is the same direction for the rigid (or identity) transforms used here.
+pub fn applyMorphTargetsCpu(base: []const Vertex3D, targets: *const MorphTargets, weights: []const f32, out: []Vertex3D) void {
+    std.debug.assert(out.len == base.len);
+    const count = @min(weights.len, targets.target_count);
+    for (base, 0..) |vtx, v| {
+        var p = [3]f32{ vtx.x, vtx.y, vtx.z };
+        var n = [3]f32{ vtx.nx, vtx.ny, vtx.nz };
+        if (v < targets.vertex_count) {
+            for (0..count) |t| {
+                const w = weights[t];
+                const i = t * targets.vertex_count + v;
+                for (0..3) |c| {
+                    p[c] += w * targets.positions[i][c];
+                    n[c] += w * targets.normals[i][c];
+                }
+            }
+        }
+        const len = @sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (len > 1e-12) {
+            n = .{ n[0] / len, n[1] / len, n[2] / len };
+        } else {
+            n = .{ vtx.nx, vtx.ny, vtx.nz };
+        }
+        out[v] = .{ .x = p[0], .y = p[1], .z = p[2], .nx = n[0], .ny = n[1], .nz = n[2], .u = vtx.u, .v = vtx.v };
+    }
+}
+
 /// A single renderable primitive within a `GltfMesh`.
 pub const GltfPrimitive = struct {
     name: ?[]u8 = null,
@@ -83,13 +189,18 @@ pub const GltfPrimitive = struct {
     /// Topology of `mesh_data.indices`; `spawnGltfScene` only draws `.triangles`.
     topology: PrimitiveTopology = .triangles,
     material_index: ?usize = null,
+    /// Number of morph targets authored in `primitive.targets` (may exceed `MAX_MORPH_TARGETS`).
     morph_target_count: usize = 0,
+    /// Imported displacements of the first `MAX_MORPH_TARGETS` targets, or `null` without targets. Owned.
+    /// When present, `mesh_data.bounds_radius` already includes `MorphTargets.maxDisplacementSum()`.
+    morph_targets: ?MorphTargets = null,
     joint_indices: ?[][4]u16 = null,
     joint_weights: ?[][4]f32 = null,
 
     pub fn deinit(self: *GltfPrimitive, allocator: std.mem.Allocator) void {
         if (self.name) |n| allocator.free(n);
         self.mesh_data.deinit();
+        if (self.morph_targets) |*mt| mt.deinit(allocator);
         if (self.joint_indices) |ji| allocator.free(ji);
         if (self.joint_weights) |jw| allocator.free(jw);
     }
@@ -721,6 +832,74 @@ fn readNormalizedComponentF32(bytes: []const u8, offset: usize, comp_type: i64) 
     };
 }
 
+/// Reads one VEC3 morph target displacement accessor into `dst` (`dst.len` vertices). glTF 2.0 and
+/// `KHR_mesh_quantization` allow float, and signed byte/short either normalized or (for positions) raw.
+fn readMorphDisplacements(
+    scratch: AccessorScratch,
+    accessors: []const std.json.Value,
+    buffer_views: []const std.json.Value,
+    resolved_buffers: []const []const u8,
+    acc_idx: usize,
+    allow_raw_integers: bool,
+    dst: [][3]f32,
+) !void {
+    const view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, acc_idx);
+    if (!std.mem.eql(u8, view.type_str, "VEC3") or view.count != dst.len) return error.InvalidGltf;
+    const normalized = if ((try jsonObject(accessors[acc_idx])).get("normalized")) |nv| try jsonBool(nv) else false;
+    switch (view.component_type) {
+        5126 => {},
+        5120, 5122 => if (!normalized and !allow_raw_integers) return error.InvalidGltf,
+        else => return error.InvalidGltf,
+    }
+    const csz = try componentByteSize(view.component_type);
+    for (dst, 0..) |*d, vi| {
+        const base = view.offset + vi * view.stride;
+        for (0..3) |c| {
+            const off = base + c * csz;
+            d[c] = if (view.component_type == 5126 or normalized)
+                try readNormalizedComponentF32(view.bytes, off, view.component_type)
+            else switch (view.component_type) {
+                5120 => @floatFromInt(@as(i8, @bitCast(view.bytes[off]))),
+                else => @floatFromInt(std.mem.readInt(i16, view.bytes[off..][0..2], .little)),
+            };
+            if (!std.math.isFinite(d[c])) return error.InvalidGltf;
+        }
+    }
+}
+
+/// Imports `POSITION` and `NORMAL` displacements of `primitive.targets`. Targets past `MAX_MORPH_TARGETS`
+/// are dropped with a warning (their weights could not be stored in `animation.MorphWeights` either).
+fn parseMorphTargets(
+    allocator: std.mem.Allocator,
+    scratch: AccessorScratch,
+    target_items: []const std.json.Value,
+    accessors: []const std.json.Value,
+    buffer_views: []const std.json.Value,
+    resolved_buffers: []const []const u8,
+    vert_count: usize,
+) !?MorphTargets {
+    if (target_items.len == 0) return null;
+    const target_count = @min(target_items.len, MAX_MORPH_TARGETS);
+    if (target_items.len > MAX_MORPH_TARGETS) {
+        std.log.warn("glTF primitive has {d} morph targets; only the first {d} are imported", .{ target_items.len, MAX_MORPH_TARGETS });
+    }
+    const total = std.math.mul(usize, target_count, vert_count) catch return error.InvalidGltf;
+    const positions = try allocator.alloc([3]f32, total);
+    errdefer allocator.free(positions);
+    const normals = try allocator.alloc([3]f32, total);
+    errdefer allocator.free(normals);
+    @memset(positions, .{ 0, 0, 0 });
+    @memset(normals, .{ 0, 0, 0 });
+    for (target_items[0..target_count], 0..) |t_val, t| {
+        const t_obj = try jsonObject(t_val);
+        const dst_p = positions[t * vert_count ..][0..vert_count];
+        const dst_n = normals[t * vert_count ..][0..vert_count];
+        if (t_obj.get("POSITION")) |pv| try readMorphDisplacements(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(pv), true, dst_p);
+        if (t_obj.get("NORMAL")) |nv| try readMorphDisplacements(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(nv), false, dst_n);
+    }
+    return .{ .target_count = target_count, .vertex_count = vert_count, .positions = positions, .normals = normals };
+}
+
 fn parsePrimitive(
     allocator: std.mem.Allocator,
     scratch: AccessorScratch,
@@ -886,7 +1065,14 @@ fn parsePrimitive(
 
     const material_index: ?usize = if (prim.get("material")) |mv| try jsonUsize(mv) else null;
     const morph_target_count: usize = if (prim.get("targets")) |tv| (try jsonArray(tv)).len else 0;
-    const bounds = computeBounds(vertices);
+    var morph_targets: ?MorphTargets = if (prim.get("targets")) |tv|
+        try parseMorphTargets(allocator, scratch, try jsonArray(tv), accessors, buffer_views, resolved_buffers, vert_count)
+    else
+        null;
+    errdefer if (morph_targets) |*mt| mt.deinit(allocator);
+    var bounds = computeBounds(vertices);
+    // Keep culling conservative for any weights in [-1, 1]: the deformed mesh stays inside this sphere.
+    if (morph_targets) |*mt| bounds.radius += mt.maxDisplacementSum();
 
     return .{
         .name = null,
@@ -900,6 +1086,7 @@ fn parsePrimitive(
         .topology = topology,
         .material_index = material_index,
         .morph_target_count = morph_target_count,
+        .morph_targets = morph_targets,
         .joint_indices = joint_indices,
         .joint_weights = joint_weights,
     };

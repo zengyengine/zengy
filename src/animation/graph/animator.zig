@@ -21,13 +21,21 @@
 //! Schedule: manual evaluate functions run after Animator advance and before consumers read the output. Registered
 //! graph handles are evaluated once by `animatorAdvanceSystem`; use either the automatic handle or a manual helper
 //! for a given Animator in a frame.
-//! If an automatic graph Animator has `root_bone_target` set, its graph root delta is accumulated once into
-//! `Animator.root_motion` alongside the controller delta, and the sampled root displacement is cleared from the
-//! final pose before `animatorApplySystem` writes transforms. Manual graph helpers do not extract root motion.
-//! The graph root delta is the plain frame-to-frame difference of the graph's root output: the graph reports no
-//! loop wraps. Built-in clip sampling in a graph is clamped and never wraps, but a custom node that wraps its own
-//! time makes the root jump back by one cycle of root motion at each wrap; such a node should output a root that
-//! keeps advancing (or leave root motion to the Animator controller, whose clip states handle wraps).
+//!
+//! Root motion. If an automatic graph Animator has `root_bone_target` set (and that bone is bound), the advance system
+//! sets `GraphInstance.root_motion_target` to it before evaluating the graph. Every node that samples a clip for that
+//! bone then reports its own loop-aware delta for the frame (`builtin.clip_sample`: `prev -> end` plus `start -> curr`
+//! per forward wrap, the mirror image in reverse, `curr - prev` for a clamped clip), and the graph combines the deltas
+//! with the same weights it uses for poses (see `graph_builtins` and the contract in `node_registry`). The combined
+//! delta of the graph result (`GraphInstance.root_motion`) is accumulated once into `Animator.root_motion`, after the
+//! controller delta (translations add; the rotation is applied as `graph * controller`), and the sampled root
+//! displacement is cleared from the final pose before `animatorApplySystem` writes transforms. The final root pose is
+//! never differenced, so a looping clip inside the graph never makes the root jump back at a wrap. Nodes that sample
+//! no clip contribute zero; Animator sources carry zero because the controller's own root motion is already extracted
+//! from layer 0 and cleared from the pose they read. A custom node contributes only what it reports through
+//! `NodeContext.reportRootMotion`; one that reports nothing contributes zero and also stops its inputs' deltas.
+//! Manual graph helpers never write `Animator.root_motion`; a caller that wants the graph delta sets
+//! `GraphInstance.root_motion_target` and reads `GraphInstance.root_motion` after evaluating.
 //!
 //! Thread safety: not thread-safe. Every function here reads or writes the animation service and the
 //! world, so call them from the thread that runs the Animator systems.
@@ -176,7 +184,8 @@ pub fn evaluateSkeletonForAnimator(
 /// with the graph result. This feeds the existing `animatorApplySystem`, so schedule this call after
 /// `animatorAdvanceSystem` and before `animatorApplySystem` to write the graph pose to `LocalTransform3D` that frame.
 /// The Animator must already have an enabled controller with an evaluated state-machine pose. The graph is evaluated
-/// exactly once and its root-motion accumulator is left unchanged; this function does not extract or apply root motion.
+/// exactly once and `Animator.root_motion` is left unchanged; this function does not apply root motion (the graph's own
+/// delta is still available in `GraphInstance.root_motion` when the caller set `root_motion_target`).
 /// The instance remains caller-owned. The Animator output buffer is reused without allocation; a skeleton graph may
 /// still grow its own evaluator storage on the first call, as documented by `GraphInstance.evaluateWithPose`.
 /// Use this manual path only when `Animator.graph_handle` is null; a registered handle is already evaluated by the

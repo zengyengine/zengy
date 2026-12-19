@@ -34,6 +34,10 @@ pub const PbrVertUniforms = extern struct {
     to_sun: [4]f32 = .{ 0, 1, 0, 0 },
     /// x = joint_offset into joint_matrices storage buffer, y = joint_count (0 = unskinned).
     skin_info: [4]u32 = .{ 0, 0, 0, 0 },
+    /// Read only by `pbr_skinned_morph_vs.wgsl`: x = weight offset into the frame's morph weight buffer,
+    /// y = weight count (0 = no morph), z/w = offset/count of the previous frame's weights (w = 0: none).
+    /// The other vertex shaders declare the block without this trailing field.
+    morph_info: [4]u32 = .{ 0, 0, 0, 0 },
 };
 
 /// Per-instance transform data consumed by the opaque instanced PBR vertex shader.
@@ -295,6 +299,8 @@ pub const QueuedPbrDraw = struct {
     tint: [4]f32,
     layers: u32 = pbr.DEFAULT_LAYER,
     joint_matrices: ?[]const [16]f32 = null,
+    /// Morph weights of this draw as `{ offset, count }` into the renderer's frame weight list (count 0 = none).
+    morph_weights: [2]u32 = .{ 0, 0 },
 };
 
 pub const QueuedShadowCaster = struct {

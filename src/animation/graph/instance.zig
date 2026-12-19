@@ -106,6 +106,14 @@ pub const GraphInstance = struct {
     staged_event_drops: u64 = 0,
     observed_states: [4]?u32 = @splat(null),
     has_evaluated: bool = false,
+    /// Root bone whose motion the graph tracks, or `null` (the default) to track none. The Animator integration sets
+    /// it to `Animator.root_bone_target` before each automatic evaluation; a manual caller sets it before calling
+    /// `evaluate` or `evaluateWithPose`. Changing it never changes the poses a graph produces.
+    root_motion_target: ?graph.TargetId = null,
+    /// Root-motion delta of the last successful evaluation: the delta carried by the graph result, combined from
+    /// the clip-sampling nodes by the graph's own weights (see `node_registry` and `graph_builtins`). Zero when
+    /// `root_motion_target` was `null`. A failed evaluation leaves it unchanged.
+    root_motion: evaluator.RootMotionDelta = evaluator.RootMotionDelta.zero,
 
     /// Takes ownership of `plan` and acquires one lease per clip parameter, owned by `owner`.
     /// On error, `plan` is freed and every lease already acquired is released, so nothing leaks.
@@ -283,6 +291,7 @@ pub const GraphInstance = struct {
             self.dropped_events = old.dropped_events;
         }
         self.runtime_masks = old.runtime_masks;
+        self.root_motion_target = old.root_motion_target;
     }
 
     /// Migrates compatible state, plus explicitly mapped runtime parameter overrides.
@@ -368,7 +377,8 @@ pub const GraphInstance = struct {
     /// which grows only on the first evaluation or when the bone count increases. Storage is sized before graph
     /// time advances, so a failed growth leaves the instance unchanged.
     /// Graph time advances by `delta_s` only after the evaluation succeeds, so every failed call leaves `time_s`
-    /// unchanged. Every check, including the lease check, runs before that commit.
+    /// unchanged. Every check, including the lease check, runs before that commit. On success `root_motion` holds
+    /// the frame's root delta for `root_motion_target` (zero when it is `null`).
     /// Errors: as `evaluate`, plus `MissingPoseSource`, `UnknownPoseTarget` and `OutOfMemory` from the evaluator.
     pub fn evaluateWithPose(
         self: *GraphInstance,
@@ -391,7 +401,7 @@ pub const GraphInstance = struct {
         const previous_time_s = self.time_s;
         self.staged_event_len = 0;
         self.staged_event_drops = 0;
-        const value = try self.eval.evaluateWithPoseAndMasks(
+        const result = try self.eval.evaluateWithRootMotion(
             &self.plan,
             self.clip_payloads,
             pose_source,
@@ -399,7 +409,9 @@ pub const GraphInstance = struct {
             delta_s,
             next_time_s,
             .{ .userdata = self, .emit = stageGraphSignal },
+            self.root_motion_target,
         );
+        const value = result.value;
         for (self.staged_events[0..self.staged_event_len]) |maybe_event| {
             if (maybe_event) |event| self.queueEvent(event);
         }
@@ -408,6 +420,7 @@ pub const GraphInstance = struct {
         self.collectClipMarkers(previous_time_s, next_time_s, delta_s, !self.has_evaluated);
         self.time_s = next_time_s;
         self.has_evaluated = true;
+        self.root_motion = result.root_motion;
         return value;
     }
 

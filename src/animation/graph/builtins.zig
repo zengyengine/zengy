@@ -9,6 +9,23 @@
 //! adapts the pure solver to a local skeleton pose; custom modifiers can register skeleton-pose descriptors. Skeleton layer nodes consume runtime Animator
 //! masks; authored mask data and retargeting are not part of this slice. `event_signal` emits an identified
 //! signal when its scalar trigger crosses from low to high.
+//!
+//! Root motion (see `node_registry` for the contract). Only `clip_sample` produces root motion: it reports the
+//! frame's loop-aware delta of its clip when its `target` is the tracked root bone. Every other built-in combines
+//! the deltas of its inputs with the weights it uses for poses, and sources (constants, Animator pose and skeleton
+//! sources) carry zero:
+//! - `blend`, `blend_space_1d`, `layer_override`: `RootMotionDelta.blend(a, b, w)` with the node's pose weight.
+//! - `blend_space_2d`: the same sequential blend as its poses (`BlendResult2D.blendPoses`), over input deltas.
+//! - `additive`: base delta followed by the additive delta weighted by `w`, its translation rotated and scaled by
+//!   the current base pose as the pose formula does.
+//! - `layer_additive`: base delta followed by `(layer delta with the reference delta removed)` weighted by `w`.
+//! - `state_machine`: the selected input's delta; during a crossfade, the outgoing input's live delta blended with
+//!   the incoming one by the crossfade alpha (the pose fades from a frozen outgoing pose, but its source keeps moving).
+//! - `skeleton_set_bone`, `skeleton_mask_override`: the `pose`/`layer` delta flows only when the node's target is
+//!   the root bone; otherwise the `base` delta passes through.
+//! - `skeleton_layer_override`, `skeleton_layer_additive`: as their pose nodes when the runtime mask allows the root
+//!   bone; otherwise the `base` delta passes through.
+//! - `two_bone_ik`: passes the `base` delta through (IK changes the visual pose, not the root's travel).
 
 const std = @import("std");
 const graph = @import("graph.zig");
@@ -25,12 +42,25 @@ const PinDesc = node_registry.PinDesc;
 const ParamDesc = node_registry.ParamDesc;
 const PinValue = graph.PinValue;
 const BonePose = graph.BonePose;
+const RootMotionDelta = node_registry.RootMotionDelta;
 
 /// Type ID of the constant scalar source (`out: scalar`, parameter `value`).
 pub const CONSTANT_SCALAR_ID = "builtin.constant_scalar";
 /// Type ID of the constant pose source (`out: pose`, parameter `value`).
 pub const CONSTANT_POSE_ID = "builtin.constant_pose";
-/// Type ID of the clip sampler (`out: pose`, parameters `clip` and `target`). Samples at graph time, clamped to the clip duration.
+/// Type ID of the clip sampler (`out: pose`, parameters `clip`, `target`, `loop` and `speed`).
+///
+/// Clip time is `graph time * speed`. With `loop == 0` (the default) it is clamped to `[0, duration]`; with
+/// `loop == 1` it wraps into `[0, duration)` (a negative `speed` plays backwards and wraps from start to end). With
+/// the defaults (`loop = 0`, `speed = 1`) the node samples at graph time exactly as before these parameters existed.
+/// The compiler rejects a `loop` other than `0` or `1` and a non-finite `speed` (`InvalidParamValue`); a runtime
+/// override outside that range fails evaluation with `InvalidParamValue`.
+///
+/// Root motion: when `target` is the tracked root bone, the node reports the root's delta between the previous
+/// graph time (`time_s - delta_s`) and this one. A looping clip adds `prev -> end` and `start -> curr` for each
+/// forward wrap (`prev -> start` and `end -> curr` in reverse), so a wrap never jumps back by a cycle; a clamped
+/// clip reports `curr - prev`, which is zero once both times are past an end. `speed` is assumed constant over
+/// the frame.
 pub const CLIP_SAMPLE_ID = "builtin.clip_sample";
 /// Type ID of a no-output node that queues events crossed on its leased clip timeline.
 pub const CLIP_EVENTS_ID = "builtin.clip_events";
@@ -136,6 +166,8 @@ const constant_pose_params = [_]ParamDesc{
 const clip_sample_params = [_]ParamDesc{
     .{ .name = "clip", .kind = .clip },
     .{ .name = "target", .kind = .target },
+    .{ .name = "loop", .kind = .scalar, .default = .{ .scalar = 0 } },
+    .{ .name = "speed", .kind = .scalar, .default = .{ .scalar = 1 } },
 };
 const clip_events_params = [_]ParamDesc{
     .{ .name = "clip", .kind = .clip },
@@ -292,6 +324,7 @@ const clip_sample_desc: NodeDescriptor = .{
     .output = .{ .name = "out", .pin_type = .pose },
     .params = &clip_sample_params,
     .evaluate = evalClipSample,
+    .validate = validateClipSample,
 };
 const clip_events_desc: NodeDescriptor = .{
     .id = CLIP_EVENTS_ID,
@@ -514,6 +547,7 @@ fn evalTwoBoneIK(ctx: *const NodeContext) NodeError!?PinValue {
     const raw_weight = if (ctx.inputs[3]) |value| try requiredScalar(value) else try scalarParam(ctx, 3);
     const weight = if (std.math.isFinite(raw_weight)) std.math.clamp(raw_weight, 0.0, 1.0) else 0.0;
     @memcpy(output, base);
+    forwardRootMotion(ctx, 0);
     if (weight == 0) return PinValue{ .skeleton_pose = output };
 
     const root = base[root_idx];
@@ -551,6 +585,8 @@ const StateMachineNodeState = struct {
     initialized: bool = false,
     transitioning: bool = false,
     current_state: u8 = 0,
+    /// Input whose live root motion fades out during a crossfade (the state selected before it started).
+    outgoing_input: u8 = 0,
     elapsed_s: f32 = 0,
     duration_s: f32 = 0,
     outgoing_pose: BonePose = .{},
@@ -607,29 +643,34 @@ fn evalStateMachine(ctx: *const NodeContext) NodeError!?PinValue {
         state.initialized = true;
         state.current_state = selected;
         state.last_pose = requested_pose;
+        forwardRootMotion(ctx, selected);
         return PinValue{ .pose = requested_pose };
     }
 
     if (selected != state.current_state) {
         state.outgoing_pose = state.last_pose;
+        state.outgoing_input = state.current_state;
         state.current_state = selected;
         state.elapsed_s = 0;
         state.duration_s = duration;
         state.transitioning = duration > 0;
         if (!state.transitioning) {
             state.last_pose = requested_pose;
+            forwardRootMotion(ctx, selected);
             return PinValue{ .pose = requested_pose };
         }
     }
 
     if (!state.transitioning) {
         state.last_pose = requested_pose;
+        forwardRootMotion(ctx, selected);
         return PinValue{ .pose = requested_pose };
     }
 
     state.elapsed_s = @min(state.duration_s, state.elapsed_s + ctx.delta_s);
     const alpha = state.elapsed_s / state.duration_s;
     const result = pose_math.blendPose(state.outgoing_pose, requested_pose, alpha);
+    blendRootMotion(ctx, state.outgoing_input, selected, alpha);
     state.last_pose = result;
     if (alpha >= 1) state.transitioning = false;
     return PinValue{ .pose = result };
@@ -698,6 +739,7 @@ fn evalSkeletonSetBone(ctx: *const NodeContext) NodeError!?PinValue {
     const bone = source.findBoneByTargetId(target) orelse return error.UnknownPoseTarget;
     @memcpy(output, base);
     output[bone] = pose;
+    forwardRootMotion(ctx, if (isRootTarget(ctx, target)) 1 else 0);
     return PinValue{ .skeleton_pose = output };
 }
 
@@ -745,15 +787,138 @@ fn evalConstantPose(ctx: *const NodeContext) NodeError!?PinValue {
     return PinValue{ .pose = try poseParam(ctx, 0) };
 }
 
+fn validateClipSample(params: []const graph.ParamValue) node_registry.ValidateError!void {
+    if (params.len != 4) return error.InvalidParamValue;
+    const loop = switch (params[2]) {
+        .scalar => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    const speed = switch (params[3]) {
+        .scalar => |value| value,
+        else => return error.InvalidParamValue,
+    };
+    if ((loop != 0 and loop != 1) or !std.math.isFinite(speed)) return error.InvalidParamValue;
+}
+
+/// Playback settings of one `clip_sample` evaluation.
+const ClipPlayback = struct {
+    looping: bool,
+    speed: f32,
+
+    /// Clip time for graph time `time_s`: clamped by `sampleTarget` when not looping, wrapped otherwise.
+    /// With the default settings this is graph time unchanged, so the pose is bit-identical to the
+    /// original sampler.
+    fn localTime(self: ClipPlayback, clip: *const graph.AnimationClip, time_s: f64) f32 {
+        if (!self.looping and self.speed == 1) return @floatCast(time_s);
+        const t = time_s * @as(f64, self.speed);
+        if (!self.looping) return @floatCast(t);
+        return @floatCast(wrappedTime(clip.duration_s, t, loopIndex(clip.duration_s, t)));
+    }
+};
+
+fn clipPlayback(ctx: *const NodeContext) NodeError!ClipPlayback {
+    const loop = try scalarParam(ctx, 2);
+    const speed = try scalarParam(ctx, 3);
+    // `setParam` does not re-run `validateClipSample`, so check the range again.
+    if ((loop != 0 and loop != 1) or !std.math.isFinite(speed)) return error.InvalidParamValue;
+    return .{ .looping = loop == 1, .speed = speed };
+}
+
+/// Loop index `floor(t / duration)` of clip time `t`, clamped so the difference of two indices fits `i32`.
+/// Zero for an unusable duration or time.
+fn loopIndex(duration_s: f32, t: f64) i32 {
+    if (!std.math.isFinite(duration_s) or duration_s <= 0 or !std.math.isFinite(t)) return 0;
+    const limit: f64 = 1_073_741_824.0; // 2^30
+    return @intFromFloat(std.math.clamp(@floor(t / @as(f64, duration_s)), -limit, limit));
+}
+
+/// Clip time `t` wrapped by the loop index `index` (from `loopIndex`), clamped to `[0, duration]` so rounding never
+/// leaves the clip. Using the same index for the wrap and for the wrap count keeps the pose and the root delta in step.
+fn wrappedTime(duration_s: f32, t: f64, index: i32) f64 {
+    if (!std.math.isFinite(duration_s) or duration_s <= 0 or !std.math.isFinite(t)) return 0;
+    const d: f64 = duration_s;
+    return std.math.clamp(t - @as(f64, @floatFromInt(index)) * d, 0, d);
+}
+
+fn samplePose(clip: *const graph.AnimationClip, target: graph.TargetId, time_s: f32) BonePose {
+    const sample = clip.sampleTarget(target, time_s);
+    return .{ .translation = sample.translation, .rotation = sample.rotation, .scale = sample.scale };
+}
+
+/// Root delta of `target` in `clip` between graph times `prev_time_s` and `curr_time_s` (see `CLIP_SAMPLE_ID`).
+fn clipRootMotion(
+    clip: *const graph.AnimationClip,
+    target: graph.TargetId,
+    playback: ClipPlayback,
+    prev_time_s: f64,
+    curr_time_s: f64,
+) RootMotionDelta {
+    const curr = samplePose(clip, target, playback.localTime(clip, curr_time_s));
+    const prev = samplePose(clip, target, playback.localTime(clip, prev_time_s));
+    if (!playback.looping) return RootMotionDelta.between(prev, curr, 0, prev, prev);
+    const speed: f64 = playback.speed;
+    const loop_delta = loopIndex(clip.duration_s, curr_time_s * speed) - loopIndex(clip.duration_s, prev_time_s * speed);
+    if (loop_delta == 0) return RootMotionDelta.between(prev, curr, 0, prev, prev);
+    const start = samplePose(clip, target, 0);
+    const end = samplePose(clip, target, clip.duration_s);
+    return RootMotionDelta.between(prev, curr, loop_delta, start, end);
+}
+
 fn evalClipSample(ctx: *const NodeContext) NodeError!?PinValue {
     const clip = ctx.clip orelse return error.MissingClipPayload;
     const target = try targetParam(ctx, 1);
-    const sample = clip.sampleTarget(target, @floatCast(ctx.time_s));
-    return PinValue{ .pose = .{
-        .translation = sample.translation,
-        .rotation = sample.rotation,
-        .scale = sample.scale,
-    } };
+    const playback = try clipPlayback(ctx);
+    if (ctx.tracksRootMotion() and isRootTarget(ctx, target)) {
+        ctx.reportRootMotion(clipRootMotion(clip, target, playback, ctx.time_s - ctx.delta_s, ctx.time_s));
+    }
+    return PinValue{ .pose = samplePose(clip, target, playback.localTime(clip, ctx.time_s)) };
+}
+
+/// Whether `target` is the root bone tracked by this evaluation.
+fn isRootTarget(ctx: *const NodeContext, target: graph.TargetId) bool {
+    const root = ctx.root_motion_target orelse return false;
+    return root == target;
+}
+
+/// Reports input `pin`'s root-motion delta unchanged.
+fn forwardRootMotion(ctx: *const NodeContext, pin: usize) void {
+    if (ctx.tracksRootMotion()) ctx.reportRootMotion(ctx.inputRootMotion(pin));
+}
+
+/// Reports the deltas of inputs `a` and `b` blended by `w`, as `pose.blendPose` blends the poses.
+fn blendRootMotion(ctx: *const NodeContext, a: usize, b: usize, w: f32) void {
+    if (ctx.tracksRootMotion()) ctx.reportRootMotion(RootMotionDelta.blend(ctx.inputRootMotion(a), ctx.inputRootMotion(b), w));
+}
+
+/// Reports the root delta of `layers.composeBone(.additive, ...)`: the base delta followed by the layer delta,
+/// with the reference delta removed, weighted by `weight` (sanitized as in `composeBone`).
+fn layerAdditiveRootMotion(ctx: *const NodeContext, base: usize, layer: usize, reference: usize, weight: f32) void {
+    if (!ctx.tracksRootMotion()) return;
+    const w: f32 = if (std.math.isFinite(weight)) std.math.clamp(weight, 0.0, 1.0) else 0.0;
+    const base_delta = ctx.inputRootMotion(base);
+    if (w <= 0) return ctx.reportRootMotion(base_delta);
+    const layer_delta = ctx.inputRootMotion(layer);
+    const reference_delta = ctx.inputRootMotion(reference);
+    const relative: RootMotionDelta = .{
+        .translation = .{
+            layer_delta.translation[0] - reference_delta.translation[0],
+            layer_delta.translation[1] - reference_delta.translation[1],
+            layer_delta.translation[2] - reference_delta.translation[2],
+        },
+        .rotation = pose_math.normalizeQuat(pose_math.quatMul(
+            pose_math.normalizeQuat(layer_delta.rotation),
+            pose_math.quatInverse(reference_delta.rotation),
+        )),
+    };
+    ctx.reportRootMotion(base_delta.then(relative.weighted(w)));
+}
+
+/// Whether the tracked root bone is in the skeleton and the runtime mask of `layer_index` allows it.
+fn skeletonLayerAllowsRoot(ctx: *const NodeContext, layer_index: usize) bool {
+    const root = ctx.root_motion_target orelse return false;
+    const source = ctx.pose_source orelse return false;
+    const bone = source.findBoneByTargetId(root) orelse return false;
+    return skeletonLayerAllows(ctx, layer_index, bone);
 }
 
 fn evalClipEvents(_: *const NodeContext) NodeError!?PinValue {
@@ -773,6 +938,7 @@ fn evalBlend(ctx: *const NodeContext) NodeError!?PinValue {
     const a = try requiredPose(ctx, 0);
     const b = try requiredPose(ctx, 1);
     const weight: f32 = if (ctx.inputs[2]) |value| try requiredScalar(value) else try scalarParam(ctx, 0);
+    blendRootMotion(ctx, 0, 1, weight);
     return PinValue{ .pose = pose_math.blendPose(a, b, weight) };
 }
 
@@ -780,6 +946,7 @@ fn evalAdditive(ctx: *const NodeContext) NodeError!?PinValue {
     const base = try requiredPose(ctx, 0);
     const additive = try requiredPose(ctx, 1);
     const weight: f32 = if (ctx.inputs[2]) |value| try requiredScalar(value) else try scalarParam(ctx, 0);
+    if (ctx.tracksRootMotion()) ctx.reportRootMotion(additiveRootMotion(base, ctx.inputRootMotion(0), ctx.inputRootMotion(1), weight));
     return PinValue{ .pose = additivePose(base, additive, weight) };
 }
 
@@ -793,6 +960,7 @@ fn evalLayerOverride(ctx: *const NodeContext) NodeError!?PinValue {
     const base = try requiredPose(ctx, 0);
     const layer_pose = try requiredPose(ctx, 1);
     const weight = try layerWeight(ctx, 2);
+    blendRootMotion(ctx, 0, 1, weight);
     // The reference pose is not read in override mode, so the base stands in for it.
     return PinValue{ .pose = layers.composeBone(.override, base, layer_pose, base, weight) };
 }
@@ -802,6 +970,7 @@ fn evalLayerAdditive(ctx: *const NodeContext) NodeError!?PinValue {
     const layer_pose = try requiredPose(ctx, 1);
     const reference = try requiredPose(ctx, 2);
     const weight = try layerWeight(ctx, 3);
+    layerAdditiveRootMotion(ctx, 0, 1, 2, weight);
     return PinValue{ .pose = layers.composeBone(.additive, base, layer_pose, reference, weight) };
 }
 
@@ -857,6 +1026,7 @@ fn evalSkeletonLayerOverride(ctx: *const NodeContext) NodeError!?PinValue {
         else
             base_bone;
     }
+    if (skeletonLayerAllowsRoot(ctx, config.layer_index)) blendRootMotion(ctx, 0, 1, config.weight) else forwardRootMotion(ctx, 0);
     return PinValue{ .skeleton_pose = output };
 }
 
@@ -876,6 +1046,7 @@ fn evalSkeletonLayerAdditive(ctx: *const NodeContext) NodeError!?PinValue {
         else
             base_bone;
     }
+    if (skeletonLayerAllowsRoot(ctx, config.layer_index)) layerAdditiveRootMotion(ctx, 0, 1, 2, config.weight) else forwardRootMotion(ctx, 0);
     return PinValue{ .skeleton_pose = output };
 }
 
@@ -901,6 +1072,7 @@ fn evalSkeletonMaskOverride(ctx: *const NodeContext) NodeError!?PinValue {
     const layer_bone = layer_pose[bone];
     for (base, output) |base_value, *dst| dst.* = base_value;
     output[bone] = layers.composeBone(.override, base_bone, layer_bone, base_bone, weight);
+    if (isRootTarget(ctx, target)) blendRootMotion(ctx, 0, 1, weight) else forwardRootMotion(ctx, 0);
     return PinValue{ .skeleton_pose = output };
 }
 
@@ -910,7 +1082,9 @@ fn evalBlendSpace1D(ctx: *const NodeContext) NodeError!?PinValue {
     const p = try requiredScalar(ctx.inputs[2] orelse return error.MissingInput);
     const t0 = try scalarParam(ctx, 0);
     const t1 = try scalarParam(ctx, 1);
-    return PinValue{ .pose = blendSpacePose(a, b, blendSpaceWeight(p, t0, t1)) };
+    const w = blendSpaceWeight(p, t0, t1);
+    blendRootMotion(ctx, 0, 1, w);
+    return PinValue{ .pose = blendSpacePose(a, b, w) };
 }
 
 /// Compile-time check of the `BLEND_SPACE_1D_ID` thresholds. Ordering is checked first, so `t0 > t1` is reported
@@ -979,6 +1153,24 @@ fn evalBlendSpace2D(ctx: *const NodeContext) NodeError!?PinValue {
     var poses: [blend_space.BlendResult2D.MAX_CONTRIBUTORS]BonePose = undefined;
     for (0..result.count) |k| {
         poses[k] = try requiredPose(ctx, pin_of[@intCast(result.clips[k].clip_id)]);
+    }
+    if (ctx.tracksRootMotion()) {
+        // Mirrors `BlendResult2D.blendPoses` over the contributors' deltas.
+        var delta = RootMotionDelta.zero;
+        if (result.count > 0) {
+            delta = ctx.inputRootMotion(pin_of[@intCast(result.clips[0].clip_id)]);
+            var running: f32 = result.clips[0].weight;
+            for (1..result.count) |k| {
+                const w = result.clips[k].weight;
+                if (w <= 0.0) continue;
+                const next_total = running + w;
+                if (next_total > 0.0) {
+                    delta = RootMotionDelta.blend(delta, ctx.inputRootMotion(pin_of[@intCast(result.clips[k].clip_id)]), w / next_total);
+                }
+                running = next_total;
+            }
+        }
+        ctx.reportRootMotion(delta);
     }
     return PinValue{ .pose = result.blendPoses(poses[0..result.count]) };
 }
@@ -1051,6 +1243,23 @@ fn additivePose(base: BonePose, additive: BonePose, weight: f32) BonePose {
             base.scale[2] * ((1.0 - w) + w * additive.scale[2]),
         },
     };
+}
+
+/// Root delta of `additivePose(base, additive, weight)`: `base_delta` followed by `additive_delta` weighted by
+/// the sanitized weight, its translation rotated and scaled by the current `base` pose as the pose formula does.
+fn additiveRootMotion(base: BonePose, base_delta: RootMotionDelta, additive_delta: RootMotionDelta, weight: f32) RootMotionDelta {
+    const w: f32 = if (std.math.isFinite(weight)) std.math.clamp(weight, 0.0, 1.0) else 0.0;
+    if (w == 0.0) return base_delta;
+    const scaled_t = [3]f32{
+        base.scale[0] * (w * additive_delta.translation[0]),
+        base.scale[1] * (w * additive_delta.translation[1]),
+        base.scale[2] * (w * additive_delta.translation[2]),
+    };
+    const weighted: RootMotionDelta = .{
+        .translation = rotateVector(pose_math.normalizeQuat(base.rotation), scaled_t),
+        .rotation = pose_math.slerpShortestPath(.{ 0.0, 0.0, 0.0, 1.0 }, pose_math.normalizeQuat(additive_delta.rotation), w),
+    };
+    return base_delta.then(weighted);
 }
 
 /// Rotates `v` by the unit quaternion `q` in `(x, y, z, w)` layout, as `v + 2w(u x v) + 2u x (u x v)` with `u = q.xyz`.

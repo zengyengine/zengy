@@ -43,6 +43,8 @@ const Gpu = gpu_objects.Gpu;
 const hdr_format = gpu_objects.hdr_format;
 const ao_format = gpu_objects.ao_format;
 const shadow_mask_fs_wgsl = @embedFile("../shaders/shadow_mask_fs.wgsl");
+/// Largest morph weight set a submission carries (`animation.MorphWeights.MAX_WEIGHTS`).
+const max_morph_weights = render_3d.gltf.MAX_MORPH_TARGETS;
 
 /// Render target owned by the renderer, recreated when the frame size changes.
 const Target = struct {
@@ -140,6 +142,14 @@ pub const PbrRenderer = struct {
     joint_palette_capacity: usize = 0,
     joint_palette_scratch: std.ArrayList([16]f32) = .empty,
     joint_palette_offsets: std.ArrayList(u32) = .empty,
+    /// Frame storage buffer of morph target weights (`array<f32>`), grown geometrically.
+    morph_weight_buffer: ?gpu.BufferHandle = null,
+    /// Capacity of `morph_weight_buffer` in weights.
+    morph_weight_capacity: usize = 0,
+    /// Weights uploaded this frame: `morph_weight_data` followed by the previous-frame weights of moving draws.
+    morph_weight_scratch: std.ArrayList(f32) = .empty,
+    /// Per queued draw `{ offset, count }` of its previous-frame weights in `morph_weight_scratch` (count 0: none).
+    previous_morph_ranges: std.ArrayList([2]u32) = .empty,
     instance_buffer: ?gpu.BufferHandle = null,
     instance_buffer_capacity: u64 = 0,
     instance_scratch: std.ArrayList(layout.PbrInstanceData) = .empty,
@@ -271,6 +281,11 @@ pub const PbrRenderer = struct {
     shadow_casters: std.ArrayList(layout.QueuedShadowCaster) = .empty,
     pending_layers: u32 = pbr.DEFAULT_LAYER,
     pending_joint_matrices: ?[]const [16]f32 = null,
+    /// Morph weights set by `setMorphWeights` for the next submission (`pending_morph_count == 0`: none).
+    pending_morph_weights: [max_morph_weights]f32 = @splat(0),
+    pending_morph_count: u32 = 0,
+    /// Morph weights of the frame's submissions; queued draws and casters refer to them by `{ offset, count }`.
+    morph_weight_data: std.ArrayList(f32) = .empty,
     pending_material_handle: ?pbr.MaterialHandle = null,
     pending_material_type_id: u64 = 0,
     pending_spec_key_hash: u64 = 0,
@@ -344,6 +359,10 @@ pub const PbrRenderer = struct {
     joint_history_data: std.ArrayList([16]f32) = .empty,
     joint_history_data_pending: std.ArrayList([16]f32) = .empty,
     previous_joint_offsets: std.ArrayList([2]u32) = .empty,
+    morph_history: std.AutoHashMapUnmanaged(u64, [2]u32) = .empty,
+    morph_history_pending: std.AutoHashMapUnmanaged(u64, [2]u32) = .empty,
+    morph_history_data: std.ArrayList(f32) = .empty,
+    morph_history_data_pending: std.ArrayList(f32) = .empty,
     motion_history_valid: bool = false,
     previous_probe_texture: u64 = 0,
     warned_directional_limit: bool = false,
@@ -429,6 +448,8 @@ pub const PbrRenderer = struct {
         resources_start: u32 = 0,
         resources_len: u32 = 0,
         joint_matrices: ?[]const [16]f32 = null,
+        /// `{ offset, count }` into `morph_weight_data` (count 0: no morph weights).
+        morph_weights: [2]u32 = .{ 0, 0 },
         alpha_mode: pbr.AlphaMode = .opaque_,
     };
 
@@ -491,6 +512,13 @@ pub const PbrRenderer = struct {
         self.joint_history_data.deinit(a);
         self.joint_history_data_pending.deinit(a);
         self.previous_joint_offsets.deinit(a);
+        self.morph_history.deinit(a);
+        self.morph_history_pending.deinit(a);
+        self.morph_history_data.deinit(a);
+        self.morph_history_data_pending.deinit(a);
+        self.morph_weight_data.deinit(a);
+        self.morph_weight_scratch.deinit(a);
+        self.previous_morph_ranges.deinit(a);
         self.gpu_shader_buffers.deinit(a);
         self.clearQueuedComputeDispatches();
         self.queued_compute_dispatches.deinit(a);
@@ -945,6 +973,7 @@ pub const PbrRenderer = struct {
             .submitShadowCaster = submitShadowCaster,
             .setDrawLayers = setDrawLayers,
             .setJointMatrices = setJointMatrices,
+            .setMorphWeights = setMorphWeights,
             .setCustomMaterial = setCustomMaterial,
             .setCustomShaderEntries = setCustomShaderEntries,
             .endPbrFrame = endPbrFrame,
@@ -1033,6 +1062,7 @@ pub const PbrRenderer = struct {
         self.shadow_caster_custom_data.clearRetainingCapacity();
         self.draw_custom_bindings_pool.clearRetainingCapacity();
         self.draw_custom_resources_pool.clearRetainingCapacity();
+        self.morph_weight_data.clearRetainingCapacity();
         self.resetPendingCustomState();
         self.dir_lights_copy.clearRetainingCapacity();
         self.point_lights_copy.clearRetainingCapacity();
@@ -1056,6 +1086,7 @@ pub const PbrRenderer = struct {
     fn resetPendingCustomState(self: *PbrRenderer) void {
         self.pending_layers = pbr.DEFAULT_LAYER;
         self.pending_joint_matrices = null;
+        self.pending_morph_count = 0;
         self.pending_material_handle = null;
         self.pending_material_type_id = 0;
         self.pending_spec_key_hash = 0;
@@ -1110,6 +1141,7 @@ pub const PbrRenderer = struct {
             .prepass_fragment_entry = self.pending_prepass_fragment_entry,
         });
         errdefer _ = self.draw_custom_data.pop();
+        const morph_range = try self.takePendingMorphWeights();
         var qdraw: layout.QueuedPbrDraw = .{
             .entity_key = entity_key,
             .mesh_asset = mesh_asset,
@@ -1130,6 +1162,7 @@ pub const PbrRenderer = struct {
             .tint = tint,
             .layers = self.pending_layers,
             .joint_matrices = self.pending_joint_matrices,
+            .morph_weights = morph_range,
         };
         if (@hasField(layout.QueuedPbrDraw, "custom_shadow_vs_wgsl")) qdraw.custom_shadow_vs_wgsl = self.pending_custom_shadow_vs_wgsl;
         if (@hasField(layout.QueuedPbrDraw, "custom_shadow_fs_wgsl")) qdraw.custom_shadow_fs_wgsl = self.pending_custom_shadow_fs_wgsl;
@@ -1145,6 +1178,8 @@ pub const PbrRenderer = struct {
         self.model_history_pending.clearRetainingCapacity();
         std.mem.swap(@TypeOf(self.joint_history), &self.joint_history, &self.joint_history_pending);
         std.mem.swap(@TypeOf(self.joint_history_data), &self.joint_history_data, &self.joint_history_data_pending);
+        std.mem.swap(@TypeOf(self.morph_history), &self.morph_history, &self.morph_history_pending);
+        std.mem.swap(@TypeOf(self.morph_history_data), &self.morph_history_data, &self.morph_history_data_pending);
         self.previous_camera_key = self.frame_data.camera_key;
         self.previous_view_proj = self.frame_data.view_proj;
         self.motion_history_valid = true;
@@ -1154,8 +1189,16 @@ pub const PbrRenderer = struct {
         self.model_history_pending.clearRetainingCapacity();
         self.joint_history_pending.clearRetainingCapacity();
         self.joint_history_data_pending.clearRetainingCapacity();
+        self.morph_history_pending.clearRetainingCapacity();
+        self.morph_history_data_pending.clearRetainingCapacity();
         for (self.queued_draws.items) |draw| {
             try self.model_history_pending.put(self.allocator, draw.entity_key, draw.model_matrix);
+            if (draw.morph_weights[1] > 0) {
+                const weights = self.morph_weight_data.items[draw.morph_weights[0]..][0..draw.morph_weights[1]];
+                const range = [2]u32{ @intCast(self.morph_history_data_pending.items.len), draw.morph_weights[1] };
+                try self.morph_history_data_pending.appendSlice(self.allocator, weights);
+                try self.morph_history_pending.put(self.allocator, draw.entity_key, range);
+            }
             if (draw.joint_matrices) |joints| {
                 if (joints.len == 0) continue;
                 const range = [2]u32{ @intCast(self.joint_history_data_pending.items.len), @intCast(joints.len) };
@@ -1175,6 +1218,22 @@ pub const PbrRenderer = struct {
         const owner: *PbrRenderer = @ptrCast(@alignCast(raw));
         const self = owner.active_view_renderer orelse return;
         self.pending_joint_matrices = joint_matrices;
+    }
+
+    fn setMorphWeights(raw: *anyopaque, weights: []const f32) void {
+        const owner: *PbrRenderer = @ptrCast(@alignCast(raw));
+        const self = owner.active_view_renderer orelse return;
+        const count = @min(weights.len, max_morph_weights);
+        @memcpy(self.pending_morph_weights[0..count], weights[0..count]);
+        self.pending_morph_count = @intCast(count);
+    }
+
+    /// Moves the pending morph weights into the frame's weight list and returns their `{ offset, count }`.
+    fn takePendingMorphWeights(self: *PbrRenderer) ![2]u32 {
+        if (self.pending_morph_count == 0) return .{ 0, 0 };
+        const offset: u32 = @intCast(self.morph_weight_data.items.len);
+        try self.morph_weight_data.appendSlice(self.allocator, self.pending_morph_weights[0..self.pending_morph_count]);
+        return .{ offset, self.pending_morph_count };
     }
 
     fn setCustomMaterial(
@@ -1345,6 +1404,7 @@ pub const PbrRenderer = struct {
         if (r_len > 0) {
             try self.draw_custom_resources_pool.appendSlice(self.allocator, self.pending_custom_resources.items);
         }
+        const morph_range = try self.takePendingMorphWeights();
         try self.shadow_caster_custom_data.append(self.allocator, .{
             .material_handle = self.pending_material_handle,
             .material_type_id = self.pending_material_type_id,
@@ -1361,6 +1421,7 @@ pub const PbrRenderer = struct {
             .resources_start = r_start,
             .resources_len = r_len,
             .joint_matrices = self.pending_joint_matrices,
+            .morph_weights = morph_range,
             .alpha_mode = self.resolveMaterialAlphaMode(self.pending_material_handle),
         });
         errdefer _ = self.shadow_caster_custom_data.pop();
@@ -1425,6 +1486,11 @@ pub const PbrRenderer = struct {
             device.destroyBuffer(jbuf);
             self.joint_palette_buffer = null;
             self.joint_palette_capacity = 0;
+        }
+        if (self.morph_weight_buffer) |mbuf| {
+            device.destroyBuffer(mbuf);
+            self.morph_weight_buffer = null;
+            self.morph_weight_capacity = 0;
         }
         if (self.instance_buffer) |ibuf| {
             device.destroyBuffer(ibuf);
@@ -1968,6 +2034,86 @@ pub const PbrRenderer = struct {
         self.instance_buffer_capacity = capacity;
     }
 
+    /// Uploads this frame's morph weights, followed by the previous-frame weights of draws that have a matching
+    /// history entry, and records those previous ranges in `previous_morph_ranges`.
+    fn uploadMorphWeights(self: *PbrRenderer, device: gpu.GpuDevice) !void {
+        self.morph_weight_scratch.clearRetainingCapacity();
+        try self.morph_weight_scratch.appendSlice(self.allocator, self.morph_weight_data.items);
+        try self.previous_morph_ranges.resize(self.allocator, self.queued_draws.items.len);
+        @memset(self.previous_morph_ranges.items, .{ 0, 0 });
+        if (self.motion_history_valid and self.previous_camera_key == self.frame_data.camera_key) {
+            for (self.queued_draws.items, 0..) |draw, index| {
+                if (!draw.motion_history_valid or draw.morph_weights[1] == 0) continue;
+                const range = self.morph_history.get(draw.entity_key) orelse continue;
+                if (range[1] != draw.morph_weights[1]) continue;
+                const start: usize = range[0];
+                const end = start + range[1];
+                if (end > self.morph_history_data.items.len) continue;
+                self.previous_morph_ranges.items[index] = .{ @intCast(self.morph_weight_scratch.items.len), range[1] };
+                try self.morph_weight_scratch.appendSlice(self.allocator, self.morph_history_data.items[start..end]);
+            }
+        }
+        const need = self.morph_weight_scratch.items.len;
+        if (need == 0) return;
+        if (self.morph_weight_buffer == null or self.morph_weight_capacity < need) {
+            const new_cap = @max(need * 2, 256);
+            const new_buf = try device.createBuffer(.{
+                .label = "pbr morph weights",
+                .size = new_cap * @sizeOf(f32),
+                .usage = .{ .storage = true, .copy_dst = true },
+            });
+            if (self.morph_weight_buffer) |old_buf| device.destroyBuffer(old_buf);
+            self.morph_weight_buffer = new_buf;
+            self.morph_weight_capacity = new_cap;
+        }
+        try device.writeBuffer(self.morph_weight_buffer.?, 0, std.mem.sliceAsBytes(self.morph_weight_scratch.items));
+    }
+
+    /// Group 1 of the morph pipelines: the pass's vertex uniform ring, the joint palette (or a dummy buffer for a
+    /// mesh without a skin), the mesh's displacement buffer and the frame's weight buffer.
+    fn morphVertexGroup(
+        self: *PbrRenderer,
+        g: *Gpu,
+        groups: *frame_res.GroupCache,
+        comptime pass: enum { forward, depth },
+        morph_buffer: gpu.BufferHandle,
+        morph_buffer_size: u64,
+    ) !gpu.BindGroupHandle {
+        const m = try g.ensureMorph();
+        const ubo_buffer = switch (pass) {
+            .forward => self.draw_vs.buffer.?,
+            .depth => self.shadow_vs.buffer.?,
+        };
+        const ubo_size: u64 = switch (pass) {
+            .forward => @sizeOf(layout.PbrVertUniforms),
+            .depth => 80,
+        };
+        const jbuf = self.joint_palette_buffer orelse g.dummy_sbo;
+        const jsize: u64 = if (self.joint_palette_buffer != null) self.joint_palette_capacity * @sizeOf([16]f32) else 256;
+        const wbuf = self.morph_weight_buffer.?;
+        return groups.get(frame_res.key(&.{
+            if (pass == .forward) 0x6d0d else 0x6d6d,
+            frame_res.bits(ubo_buffer),
+            frame_res.bits(jbuf),
+            frame_res.bits(morph_buffer),
+            frame_res.bits(wbuf),
+        }), .{
+            .layout = if (pass == .forward) m.l_vs_pbr else m.l_vs_shadow,
+            .entries = &.{
+                .{ .binding = 0, .resource = .{ .buffer = .{ .buffer = ubo_buffer, .offset = 0, .size = ubo_size } } },
+                .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = jbuf, .offset = 0, .size = jsize } } },
+                .{ .binding = 2, .resource = .{ .buffer = .{ .buffer = morph_buffer, .offset = 0, .size = morph_buffer_size } } },
+                .{ .binding = 3, .resource = .{ .buffer = .{ .buffer = wbuf, .offset = 0, .size = self.morph_weight_capacity * @sizeOf(f32) } } },
+            },
+        });
+    }
+
+    /// True when a draw of `mesh` with `morph_weights` can use the morph pipelines this frame.
+    fn canMorph(self: *const PbrRenderer, mesh: anytype, morph_weights: [2]u32) bool {
+        return morph_weights[1] > 0 and mesh.morph_buffer != null and mesh.skin_buffer != null and
+            self.morph_weight_buffer != null;
+    }
+
     fn isBatchCandidate(qm: layout.QueuedPbrDraw, mesh_has_skin_buffer: bool, transport: bool) bool {
         const compatible_vertex = if (qm.custom_vs_wgsl) |src|
             @import("shader_source.zig").isHookOnlyVertexShader(src)
@@ -1976,7 +2122,7 @@ pub const PbrRenderer = struct {
         return !transport and !mesh_has_skin_buffer and
             qm.material.alpha_mode != .blend and qm.pipeline_state.phase != .transparent and
             qm.pipeline_state.blend == .none and compatible_vertex and
-            qm.joint_matrices == null and
+            qm.joint_matrices == null and qm.morph_weights[1] == 0 and
             (qm.material_type_id != 0 or std.meta.eql(qm.pipeline_state, .{}));
     }
 
@@ -2174,6 +2320,8 @@ pub const PbrRenderer = struct {
                 (if (mat.double_sided) g.shadow_double_sided else g.shadow_opaque);
 
             const is_custom_shadow = custom_shadow_vs != null or custom_shadow_fs != null or custom_bindings.len > 0;
+            // Custom depth shaders keep their own pipelines and draw the mesh undeformed.
+            const use_morph = !is_custom_shadow and self.canMorph(mesh, qm.morph_weights);
             const custom_pipe: ?gpu.RenderPipelineHandle = if (is_custom_shadow) blk: {
                 const qm_shadow_vs_entry: []const u8 = if (@hasField(layout.QueuedPbrDraw, "shadow_vertex_entry")) qm.shadow_vertex_entry else "main";
                 const qm_shadow_fs_entry: []const u8 = if (@hasField(layout.QueuedPbrDraw, "shadow_fragment_entry")) qm.shadow_fragment_entry else "main";
@@ -2208,7 +2356,10 @@ pub const PbrRenderer = struct {
                     .motion_vectors = false,
                 });
             } else null;
-            const pipe = custom_pipe orelse default_pipe;
+            const pipe = custom_pipe orelse if (use_morph)
+                try g.morphDepthPipeline(mat.alpha_mode == .mask, mat.double_sided)
+            else
+                default_pipe;
             if (active == null or !active.?.eql(pipe)) {
                 try rec.setRenderPipeline(pipe);
                 active = pipe;
@@ -2281,30 +2432,33 @@ pub const PbrRenderer = struct {
                 .light => math3d.Mat4.mul(light_vp, .{ .m = qm.model_matrix }).m,
                 .depth_prepass => math3d.Mat4.mul(.{ .m = self.frame_data.view_proj }, .{ .m = qm.model_matrix }).m,
             };
-            if (is_skinned) {
-                const jm = qm.joint_matrices.?;
-                const skin_off: u32 = self.joint_palette_offsets.items[qi];
-                const skin_cnt: u32 = @intCast(jm.len);
+            if (is_skinned or use_morph) {
+                const skin_off: u32 = if (is_skinned) self.joint_palette_offsets.items[qi] else 0;
+                const skin_cnt: u32 = if (is_skinned) @intCast(qm.joint_matrices.?.len) else 0;
                 const ShadowSkinnedUniforms = extern struct {
                     light_mvp: [16]f32,
                     skin_info: [4]u32,
                 };
+                // skin_info.zw: morph weight offset/count, read only by the morph depth shader.
                 const su = ShadowSkinnedUniforms{
                     .light_mvp = mvp,
-                    .skin_info = .{ skin_off, skin_cnt, 0, 0 },
+                    .skin_info = if (use_morph) .{ skin_off, skin_cnt, qm.morph_weights[0], qm.morph_weights[1] } else .{ skin_off, skin_cnt, 0, 0 },
                 };
                 const offset = try pushSlot(&self.shadow_scratch, self.allocator, sl, std.mem.asBytes(&su));
-                const jbuf = self.joint_palette_buffer.?;
-                const shadow_skinned_group = if (using_custom_layout)
-                    try self.resolveCustomGroup1Shadow(g, groups, store, custom_bindings_hash, custom_bindings, custom_resources, dcd.resources_start, true, jbuf)
-                else
+                const shadow_skinned_group = if (use_morph)
+                    try self.morphVertexGroup(g, groups, .depth, mesh.morph_buffer.?, mesh.morph_buffer_size)
+                else if (using_custom_layout)
+                    try self.resolveCustomGroup1Shadow(g, groups, store, custom_bindings_hash, custom_bindings, custom_resources, dcd.resources_start, true, self.joint_palette_buffer.?)
+                else if (self.joint_palette_buffer) |jbuf|
                     try groups.get(frame_res.key(&.{ 0x6d62, frame_res.bits(self.shadow_vs.buffer.?), frame_res.bits(jbuf) }), .{
                         .layout = g.l_vs_shadow_skinned,
                         .entries = &.{
                             .{ .binding = 0, .resource = .{ .buffer = .{ .buffer = self.shadow_vs.buffer.?, .offset = 0, .size = 80 } } },
                             .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = jbuf, .offset = 0, .size = self.joint_palette_capacity * @sizeOf([16]f32) } } },
                         },
-                    });
+                    })
+                else
+                    unreachable; // is_skinned requires the joint palette.
                 try rec.setBindGroup(1, shadow_skinned_group, &.{offset});
                 try rec.setVertexBuffer(0, mesh.vertex_buffer, 0, 0);
                 try rec.setVertexBuffer(1, mesh.skin_buffer.?, 0, 0);
@@ -2364,6 +2518,7 @@ pub const PbrRenderer = struct {
             const sc_is_skinned = (scd.joint_matrices != null or (if (@hasField(layout.QueuedShadowCaster, "is_skinned")) sc.is_skinned else false));
             const sc_can_skin = sc_is_skinned and scd.joint_matrices != null and mesh.skin_buffer != null and self.joint_palette_buffer != null;
             const is_custom_caster = sc_vs != null or sc_fs != null or sc_bindings.len > 0;
+            const sc_morph = !is_custom_caster and self.canMorph(mesh, scd.morph_weights);
             const sc_custom_pipe: ?gpu.RenderPipelineHandle = if (is_custom_caster) blk: {
                 const sc_tid: u64 = if (@hasField(layout.QueuedShadowCaster, "material_type_id")) sc.material_type_id else scd.material_type_id;
                 const sc_spec: u64 = if (@hasField(layout.QueuedShadowCaster, "spec_key_hash")) sc.spec_key_hash else scd.spec_key_hash;
@@ -2393,7 +2548,9 @@ pub const PbrRenderer = struct {
                     .motion_vectors = false,
                 });
             } else null;
-            const sc_default_pipe = if (sc_can_skin)
+            const sc_default_pipe = if (sc_morph)
+                try g.morphDepthPipeline(scd.alpha_mode == .mask, false)
+            else if (sc_can_skin)
                 (if (scd.alpha_mode == .mask) g.shadow_mask_skinned else g.shadow_skinned_opaque)
             else if (scd.alpha_mode == .mask)
                 g.shadow_mask
@@ -2466,31 +2623,34 @@ pub const PbrRenderer = struct {
                 try rec.setBindGroup(3, self.mask_group(), &.{mask_offset});
             }
             const lmvp = math3d.Mat4.mul(light_vp, .{ .m = sc.model_matrix });
-            if (sc_can_skin) {
-                const jm = scd.joint_matrices.?;
+            if (sc_can_skin or sc_morph) {
                 const sc_joint_idx = self.queued_draws.items.len + sci;
-                const skin_off: u32 = if (sc_joint_idx < self.joint_palette_offsets.items.len) self.joint_palette_offsets.items[sc_joint_idx] else 0;
-                const skin_cnt: u32 = @intCast(jm.len);
+                const skin_off: u32 = if (sc_can_skin and sc_joint_idx < self.joint_palette_offsets.items.len) self.joint_palette_offsets.items[sc_joint_idx] else 0;
+                const skin_cnt: u32 = if (sc_can_skin) @intCast(scd.joint_matrices.?.len) else 0;
                 const ShadowSkinnedUniforms = extern struct {
                     light_mvp: [16]f32,
                     skin_info: [4]u32,
                 };
+                // skin_info.zw: morph weight offset/count, read only by the morph depth shader.
                 const su = ShadowSkinnedUniforms{
                     .light_mvp = lmvp.m,
-                    .skin_info = .{ skin_off, skin_cnt, 0, 0 },
+                    .skin_info = if (sc_morph) .{ skin_off, skin_cnt, scd.morph_weights[0], scd.morph_weights[1] } else .{ skin_off, skin_cnt, 0, 0 },
                 };
                 const offset = try pushSlot(&self.shadow_scratch, self.allocator, sl, std.mem.asBytes(&su));
-                const jbuf = self.joint_palette_buffer.?;
-                const shadow_skinned_group = if (sc_custom_pipe != null)
-                    try self.resolveCustomGroup1Shadow(g, groups, store, sc_bindings_hash, sc_bindings, sc_resources, scd.resources_start, true, jbuf)
-                else
+                const shadow_skinned_group = if (sc_morph)
+                    try self.morphVertexGroup(g, groups, .depth, mesh.morph_buffer.?, mesh.morph_buffer_size)
+                else if (sc_custom_pipe != null)
+                    try self.resolveCustomGroup1Shadow(g, groups, store, sc_bindings_hash, sc_bindings, sc_resources, scd.resources_start, true, self.joint_palette_buffer.?)
+                else if (self.joint_palette_buffer) |jbuf|
                     try groups.get(frame_res.key(&.{ 0x6d62, frame_res.bits(self.shadow_vs.buffer.?), frame_res.bits(jbuf) }), .{
                         .layout = g.l_vs_shadow_skinned,
                         .entries = &.{
                             .{ .binding = 0, .resource = .{ .buffer = .{ .buffer = self.shadow_vs.buffer.?, .offset = 0, .size = 80 } } },
                             .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = jbuf, .offset = 0, .size = self.joint_palette_capacity * @sizeOf([16]f32) } } },
                         },
-                    });
+                    })
+                else
+                    unreachable; // sc_can_skin requires the joint palette.
                 try rec.setBindGroup(1, shadow_skinned_group, &.{offset});
                 try rec.setVertexBuffer(0, mesh.vertex_buffer, 0, 0);
                 try rec.setVertexBuffer(1, mesh.skin_buffer.?, 0, 0);
@@ -3810,6 +3970,7 @@ pub const PbrRenderer = struct {
                 try device.writeBuffer(self.joint_palette_buffer.?, 0, std.mem.sliceAsBytes(self.joint_palette_scratch.items));
             }
         }
+        try self.uploadMorphWeights(device);
         try self.ensureDrawBuffer(g, &self.mask_params, g.l_mask_params, @sizeOf(layout.ShadowMaskParams), (budget.mask + 16) * mask_slot, "shadow mask uniforms");
 
         if (prism_frame) |active| {
@@ -5545,6 +5706,8 @@ pub const PbrRenderer = struct {
                     (if (custom_desc_opt) |d| d.compiled_motion_vs_wgsl != null or d.compiled_motion_fs_wgsl != null else false);
                 const is_custom = qm.custom_vs_wgsl != null or qm.custom_fs_wgsl != null or
                     custom_bindings.len > 0 or has_motion_shader;
+                // Custom vertex/binding paths keep their own pipelines and draw the mesh undeformed.
+                const use_morph = !is_custom and !is_instanced and self.canMorph(mesh, qm.morph_weights);
                 const want: gpu.RenderPipelineHandle = if (is_custom) blk: {
                     // The motion variant is rendered with the color pass into the
                     // motion attachment. Its shaders must match that MRT layout.
@@ -5589,7 +5752,16 @@ pub const PbrRenderer = struct {
                         .motion_vectors = self.motion_vectors != null,
                         .instanced = is_instanced,
                     })).?;
-                } else if (is_instanced)
+                } else if (use_morph)
+                    // Same render state as the matching skinned pipeline below (blend is double sided, never reuses depth).
+                    try g.morphLitPipeline(
+                        mat.alpha_mode == .blend or mat.double_sided,
+                        mat.alpha_mode == .blend,
+                        mat.alpha_mode != .blend and reuse_depth,
+                        transport != null,
+                        transport != null or self.motion_vectors != null,
+                    )
+                else if (is_instanced)
                     (if (self.motion_vectors != null)
                         (if (mat.double_sided)
                             (if (reuse_depth) g.pbr_instanced_reuse_double_sided else g.pbr_instanced_double_sided)
@@ -5722,6 +5894,12 @@ pub const PbrRenderer = struct {
                     .cascade_texel = lp.cascade_texel_world,
                     .to_sun = .{ dl_dir[0], dl_dir[1], dl_dir[2], 0 },
                     .skin_info = .{ skin_offset, skin_count, self.previous_joint_offsets.items[entry.index][0], self.previous_joint_offsets.items[entry.index][1] },
+                    .morph_info = if (use_morph) .{
+                        qm.morph_weights[0],
+                        qm.morph_weights[1],
+                        self.previous_morph_ranges.items[entry.index][0],
+                        self.previous_morph_ranges.items[entry.index][1],
+                    } else .{ 0, 0, 0, 0 },
                 };
                 sh_arr[5][3] = if (mat.alpha_mode == .blend) 1.0 else 0.0;
                 const fu = layout.PbrFragUniforms{
@@ -5825,6 +6003,9 @@ pub const PbrRenderer = struct {
                         self.joint_palette_buffer,
                     );
                     try rec.setBindGroup(1, g1, &.{vs_off});
+                } else if (use_morph) {
+                    const morph_group = try self.morphVertexGroup(g, groups, .forward, mesh.morph_buffer.?, mesh.morph_buffer_size);
+                    try rec.setBindGroup(1, morph_group, &.{vs_off});
                 } else if (is_skinned and self.joint_palette_buffer != null) {
                     const jbuf = self.joint_palette_buffer.?;
                     const skinned_group = try groups.get(frame_res.key(&.{ 0x6d02, frame_res.bits(self.draw_vs.buffer.?), frame_res.bits(jbuf) }), .{
@@ -5844,7 +6025,7 @@ pub const PbrRenderer = struct {
                     self.draw_fs.group.?;
                 try rec.setBindGroup(3, g3, &.{fs_off});
                 try rec.setVertexBuffer(0, mesh.vertex_buffer, 0, 0);
-                if (is_skinned) {
+                if (is_skinned or use_morph) {
                     try rec.setVertexBuffer(1, mesh.skin_buffer.?, 0, 0);
                 }
                 try rec.setIndexBuffer(mesh.index_buffer, .uint32, 0, 0);

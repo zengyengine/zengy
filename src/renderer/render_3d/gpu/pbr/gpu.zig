@@ -29,6 +29,85 @@ test "shared PBR WGSL source is composed before both shader variants" {
     }
 }
 
+fn blockOf(source: []const u8, header: []const u8) ![]const u8 {
+    const start = std.mem.indexOf(u8, source, header) orelse return error.MissingBlock;
+    const end = std.mem.indexOfPos(u8, source, start, "\n}\n") orelse return error.MissingBlock;
+    return source[start .. end + 2];
+}
+
+fn expectBalanced(source: []const u8) !void {
+    var depth = [3]i32{ 0, 0, 0 };
+    var line_comment = false;
+    for (source, 0..) |c, i| {
+        if (line_comment) {
+            if (c == '\n') line_comment = false;
+            continue;
+        }
+        if (c == '/' and i + 1 < source.len and source[i + 1] == '/') {
+            line_comment = true;
+            continue;
+        }
+        switch (c) {
+            '(' => depth[0] += 1,
+            ')' => depth[0] -= 1,
+            '{' => depth[1] += 1,
+            '}' => depth[1] -= 1,
+            '[' => depth[2] += 1,
+            ']' => depth[2] -= 1,
+            else => {},
+        }
+        for (depth) |d| try std.testing.expect(d >= 0);
+    }
+    try std.testing.expectEqual([3]i32{ 0, 0, 0 }, depth);
+}
+
+test "morph vertex shaders keep the skinned interface and morph before skinning" {
+    // CPU-side checks only; the WGSL itself is compiled by the device when the first morph draw creates it.
+    try expectBalanced(sh.pbr_skinned_morph_vs);
+    try expectBalanced(sh.shadow_skinned_morph_vs);
+
+    // Same varyings as the skinned shader, so the morph pipelines pair with the unchanged PBR fragment shaders.
+    try std.testing.expectEqualStrings(
+        try blockOf(sh.pbr_skinned_vs, "struct VertexOutput {"),
+        try blockOf(sh.pbr_skinned_morph_vs, "struct VertexOutput {"),
+    );
+    try std.testing.expectEqualStrings(
+        try blockOf(sh.shadow_skinned_vs, "struct VertexOutput {"),
+        try blockOf(sh.shadow_skinned_morph_vs, "struct VertexOutput {"),
+    );
+    // The uniform block extends the skinned one by the trailing `morph_info` that `layout.PbrVertUniforms` ends with.
+    const base_uniforms = try blockOf(sh.pbr_skinned_vs, "struct PbrVertUniforms {");
+    const morph_uniforms = try blockOf(sh.pbr_skinned_morph_vs, "struct PbrVertUniforms {");
+    try std.testing.expect(std.mem.startsWith(u8, morph_uniforms, base_uniforms[0 .. base_uniforms.len - 2]));
+    try std.testing.expect(std.mem.indexOf(u8, morph_uniforms, "morph_info: vec4<u32>") != null);
+    try std.testing.expectEqual(@as(usize, 576), @offsetOf(layout.PbrVertUniforms, "morph_info"));
+    try std.testing.expectEqual(@as(usize, 592), @sizeOf(layout.PbrVertUniforms));
+    // The depth uniform block keeps the 80-byte skinned layout; skin_info.zw carry the morph weight range.
+    inline for (.{ sh.shadow_skinned_vs, sh.shadow_skinned_morph_vs }) |src| {
+        const block = try blockOf(src, "struct ShadowSkinnedUniforms {");
+        try std.testing.expect(std.mem.indexOf(u8, block, "light_mvp: mat4x4<f32>,\n    skin_info: vec4<u32>,") != null);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, block, ": "));
+    }
+
+    inline for (.{ sh.pbr_skinned_morph_vs, sh.shadow_skinned_morph_vs }) |src| {
+        try std.testing.expect(std.mem.indexOf(u8, src, "@group(1) @binding(2)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "@group(1) @binding(3)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "var<storage, read> morph_deltas: array<vec4<f32>>;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "var<storage, read> morph_weights: array<f32>;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "@builtin(vertex_index) vertex_index: u32") != null);
+    }
+    // Displacements are added to the bind-pose attributes, then skinned.
+    const lit_main = sh.pbr_skinned_morph_vs[std.mem.indexOf(u8, sh.pbr_skinned_morph_vs, "@vertex").?..];
+    try std.testing.expect(std.mem.indexOf(u8, lit_main, "applyMorphTargets(vertex_index").? <
+        std.mem.indexOf(u8, lit_main, "computeSkinMatrix(global.skin_info.x").?);
+    try std.testing.expect(std.mem.indexOf(u8, lit_main, "skin_mat * vec4<f32>(morphed.position, 1.0)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sh.shadow_skinned_morph_vs, "skinPosition(morphPosition(vertex_index, in_pos)") != null);
+    // The base shaders, used by every mesh without morph targets, do not reference the morph bindings.
+    inline for (.{ sh.pbr_vs, sh.pbr_skinned_vs, sh.shadow_vs, sh.shadow_skinned_vs, sh.pbr_instanced_vs }) |src| {
+        try std.testing.expect(std.mem.indexOf(u8, src, "morph") == null);
+    }
+}
+
 pub const hdr_format: gpu.TextureFormat = .rgba16_float;
 pub const ao_format: gpu.TextureFormat = .rgba8_unorm;
 pub const depth_format: gpu.TextureFormat = .depth32_float;
@@ -42,6 +121,8 @@ const sh = struct {
     const pbr_fs = @embedFile("../shaders/cascades.wgsl") ++ "\n" ++ @embedFile("../shaders/pbr_fs.wgsl");
     const shadow_vs = @embedFile("../shaders/shadow_vs.wgsl");
     const shadow_skinned_vs = @embedFile("../shaders/shadow_skinned_vs.wgsl");
+    const pbr_skinned_morph_vs = @embedFile("../shaders/pbr_skinned_morph_vs.wgsl");
+    const shadow_skinned_morph_vs = @embedFile("../shaders/shadow_skinned_morph_vs.wgsl");
     const shadow_fs = @embedFile("../shaders/shadow_fs.wgsl");
     const shadow_mask_fs = @embedFile("../shaders/shadow_mask_fs.wgsl");
     const ssao_fs = @embedFile("../shaders/ssao_fs.wgsl");
@@ -263,6 +344,9 @@ pub const Gpu = struct {
     /// Screen-space transport pipelines, created on first use.
     screen_gpu: ?Screen = null,
 
+    /// Morph target layouts and shaders, created on the first morph draw; pipelines are created per variant.
+    morph_gpu: ?Morph = null,
+
     /// Automatic exposure compute pipelines, created on first use.
     exposure_gpu: ?Exposure = null,
 
@@ -319,6 +403,25 @@ pub const Gpu = struct {
         g_u_resolve: gpu.BindGroupHandle,
         g_u_composite: gpu.BindGroupHandle,
         g_u_reduce: gpu.BindGroupHandle,
+    };
+
+    /// Skinned-pipeline variants that also apply morph targets before skinning (`*_skinned_morph_vs.wgsl`).
+    /// Group 1 adds binding 2 (the mesh's displacement buffer) and binding 3 (the frame's weight buffer) to the
+    /// skinned layouts. Only meshes uploaded with morph targets and drawn with weights use them, so every other
+    /// draw keeps its existing shaders and pipelines.
+    pub const Morph = struct {
+        l_vs_pbr: gpu.BindGroupLayoutHandle,
+        l_vs_shadow: gpu.BindGroupLayoutHandle,
+        m_pbr_vs: gpu.ShaderModuleHandle,
+        m_shadow_vs: gpu.ShaderModuleHandle,
+        pbr_pl: gpu.PipelineLayoutHandle,
+        shadow_pl: gpu.PipelineLayoutHandle,
+        mask_pl: gpu.PipelineLayoutHandle,
+        shadow_mask_fs: gpu.ShaderModuleHandle,
+        /// Lit variants indexed by `morphLitIndex`.
+        lit: [32]?gpu.RenderPipelineHandle = @splat(null),
+        /// Depth-only variants indexed by `alpha_mask * 2 + double_sided`.
+        depth: [4]?gpu.RenderPipelineHandle = @splat(null),
     };
 
     /// Ray-marched (or froxel) volumetric fog, temporal resolve and physically based composite.
@@ -812,6 +915,75 @@ pub const Gpu = struct {
     pub fn supportsScreenTransport(self: *const Gpu) bool {
         const limits = self.device.capabilities().limits;
         return screen_transport.supportsPbrColorAttachments(limits.max_color_attachments, limits.max_color_attachment_bytes_per_sample);
+    }
+
+    /// Creates the morph target layouts and shader modules on the first morph draw.
+    pub fn ensureMorph(self: *Gpu) !*Morph {
+        if (self.morph_gpu) |*m| return m;
+        const checkpoint = self.tracked.items.len;
+        errdefer self.rollbackTracked(checkpoint);
+        const l_vs_pbr = try self.newLayout(&.{
+            ubo(0, @sizeOf(layout.PbrVertUniforms), vert),
+            sbo(1, true, vert),
+            sbo(2, true, vert),
+            sbo(3, true, vert),
+        });
+        const l_vs_shadow = try self.newLayout(&.{ ubo(0, 80, vert), sbo(1, true, vert), sbo(2, true, vert), sbo(3, true, vert) });
+        const morph: Morph = .{
+            .l_vs_pbr = l_vs_pbr,
+            .l_vs_shadow = l_vs_shadow,
+            .m_pbr_vs = try self.newShader("pbr skinned morph vs", sh.pbr_skinned_morph_vs),
+            .m_shadow_vs = try self.newShader("shadow skinned morph vs", sh.shadow_skinned_morph_vs),
+            .pbr_pl = try self.newPipelineLayout(&.{ self.l_material, l_vs_pbr, self.l_frame, self.l_fs_pbr }),
+            .shadow_pl = try self.newPipelineLayout(&.{ self.l_empty, l_vs_shadow }),
+            .mask_pl = try self.newPipelineLayout(&.{ self.l_empty, l_vs_shadow, self.l_mask_tex, self.l_mask_params }),
+            .shadow_mask_fs = try self.newShader("shadow mask fs (morph)", sh.shadow_mask_fs),
+        };
+        self.morph_gpu = morph;
+        return &self.morph_gpu.?;
+    }
+
+    /// Index of a lit morph pipeline variant in `Morph.lit`.
+    pub fn morphLitIndex(double_sided: bool, alpha_blend: bool, depth_equal_ok: bool, transport: bool, motion: bool) usize {
+        return @as(usize, @intFromBool(double_sided)) |
+            (@as(usize, @intFromBool(alpha_blend)) << 1) |
+            (@as(usize, @intFromBool(depth_equal_ok)) << 2) |
+            (@as(usize, @intFromBool(transport)) << 3) |
+            (@as(usize, @intFromBool(motion)) << 4);
+    }
+
+    /// Lit pipeline of the morph path with the same render state as the matching skinned pipeline.
+    /// Transport variants require `ensureScreen` to have run.
+    pub fn morphLitPipeline(self: *Gpu, double_sided: bool, alpha_blend: bool, depth_equal_ok: bool, transport: bool, motion: bool) !gpu.RenderPipelineHandle {
+        const m = try self.ensureMorph();
+        const index = morphLitIndex(double_sided, alpha_blend, depth_equal_ok, transport, motion);
+        if (m.lit[index]) |p| return p;
+        const fs = if (transport) (self.m_pbr_screen_fs orelse return error.ScreenTransportNotReady) else self.m_pbr_fs;
+        const p = try self.pbrPipelineWithBuffers(m.pbr_pl, m.m_pbr_vs, fs, &skinned_mesh_vertex_buffers, double_sided, alpha_blend, depth_equal_ok, transport, motion);
+        m.lit[index] = p;
+        return p;
+    }
+
+    /// Depth-only pipeline of the morph path (shadow maps and depth prepass), with the same render state as
+    /// the matching skinned depth pipeline.
+    pub fn morphDepthPipeline(self: *Gpu, alpha_mask: bool, double_sided: bool) !gpu.RenderPipelineHandle {
+        const m = try self.ensureMorph();
+        const index = @as(usize, @intFromBool(alpha_mask)) * 2 + @intFromBool(double_sided);
+        if (m.depth[index]) |p| return p;
+        const p = try self.newRender(.{
+            .label = "shadow skinned morph",
+            .layout = if (alpha_mask) m.mask_pl else m.shadow_pl,
+            .shader = m.m_shadow_vs,
+            .fragment_shader = if (alpha_mask) m.shadow_mask_fs else self.m_shadow_fs,
+            .vertex_entry = "main",
+            .fragment_entry = "main",
+            .vertex_buffers = &skinned_mesh_vertex_buffers,
+            .color_targets = &.{},
+            .depth_stencil = .{ .format = depth_format, .depth_write = true, .depth_compare = .less },
+            .cull_mode = if (double_sided) .none else .back,
+        });
+        m.depth[index] = p;
+        return p;
     }
 
     /// Builds the screen-transport pipelines the first time a view enables SSR/SSGI.

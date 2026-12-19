@@ -214,11 +214,22 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, animation_tests_step, "src/animation/tests/animation_graph_layer_tests.zig", target, optimize, false, &.{
         .{ .name = "animation", .mod = animation_mod },
     }, null);
+    addModuleTest(b, animation_tests_step, "src/animation/tests/animation_graph_root_motion_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = mods.scene_mod },
+        .{ .name = "animation", .mod = animation_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
     addModuleTest(b, animation_tests_step, "src/animation/tests/animation_audit_tests.zig", target, optimize, false, &.{
         .{ .name = "animation", .mod = animation_mod },
         .{ .name = "assets", .mod = assets_mod },
     }, null);
     addModuleTest(b, animation_tests_step, "src/animation/tests/animation_playback_audit_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = mods.scene_mod },
+        .{ .name = "animation", .mod = animation_mod },
+    }, null);
+    addModuleTest(b, animation_tests_step, "src/animation/tests/animation_blend_from_rest_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "scene", .mod = mods.scene_mod },
         .{ .name = "animation", .mod = animation_mod },
@@ -608,6 +619,15 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/tests/gltf_morph_weights_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "assets", .mod = assets_mod },
+        .{ .name = "render_3d", .mod = render_3d_mod },
+    }, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/tests/gltf_morph_targets_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "window", .mod = window_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
+        .{ .name = "scene", .mod = scene_mod },
+        .{ .name = "camera", .mod = camera_mod },
         .{ .name = "assets", .mod = assets_mod },
         .{ .name = "render_3d", .mod = render_3d_mod },
     }, null);

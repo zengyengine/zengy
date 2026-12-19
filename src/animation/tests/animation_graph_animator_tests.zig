@@ -167,7 +167,9 @@ const time_pose_desc: animation.NodeDescriptor = .{
     .evaluate = evalTimePose,
 };
 
+/// Root pose at x = graph time. It opts in to root motion and reports the matching delta (1 unit per second).
 fn evalTimePose(ctx: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+    ctx.reportRootMotion(.{ .translation = .{ ctx.delta_s, 0, 0 } });
     return animation.graph.PinValue{ .pose = .{ .translation = .{ @floatCast(ctx.time_s), 0, 0 } } };
 }
 
@@ -1225,11 +1227,12 @@ test "graph root motion composes once with controller motion and clears visual r
     h.animator().graph_handle = handle;
 
     try h.tick();
-    try testing.expectApproxEqAbs(@as(f32, 0), h.animator().root_motion.translation[0], 0.0001);
+    // The controller extractor has no previous frame yet; the graph node reports its first +0.25.
+    try testing.expectApproxEqAbs(@as(f32, 0.25), h.animator().root_motion.translation[0], 0.0001);
     try testing.expectApproxEqAbs(@as(f32, 0), h.service().getAnimatorPose(h.rig).?.getPose(0).translation[0], 0.0001);
 
     try h.tick();
-    // Controller motion is +0.5 over the first two frames; graph time moves its root +0.25 on the second frame.
+    // Controller motion is +0.5 on the second frame; the graph node reports another +0.25.
     try testing.expectApproxEqAbs(@as(f32, 0.75), h.animator().root_motion.translation[0], 0.0001);
     try testing.expectApproxEqAbs(@as(f32, 0), h.service().getAnimatorPose(h.rig).?.getPose(0).translation[0], 0.0001);
     try testing.expectEqual(@as(f64, 2 * dt), h.service().graphTime(handle).?);

@@ -52,6 +52,7 @@ pub const GltfGpuAdapter = struct {
             .destroy_mesh = destroyMesh,
             .upload_texture = uploadTexture,
             .destroy_texture = destroyTexture,
+            .upload_morph_mesh = uploadMorphMesh,
         };
     }
 
@@ -88,6 +89,45 @@ pub const GltfGpuAdapter = struct {
             };
         }
         const handle = try self.r3d.createSkinnedMesh(device, vertex_bytes, std.mem.sliceAsBytes(skin_verts), mesh.indices);
+        return @as(u64, @bitCast(handle));
+    }
+
+    /// Uploads a primitive with morph targets. A primitive without a skin gets all-zero skin weights, which the
+    /// skinning shaders treat as the identity, so it can share the skinned morph pipelines.
+    fn uploadMorphMesh(
+        ctx: *anyopaque,
+        geometry: *const render_3d.gltf.MeshData,
+        asset: *const render_3d.GltfMeshAsset,
+    ) anyerror!u64 {
+        const self: *GltfGpuAdapter = @ptrCast(@alignCast(ctx));
+        const device = self.graphics_svc.gpu_device orelse return error.MissingGraphicsDevice;
+        const targets = &(asset.morph_targets orelse return error.MissingMorphTargets);
+        const vertex_count = geometry.vertices.len;
+        if (targets.vertex_count != vertex_count) return error.InvalidMorphData;
+        const allocator = self.graphics_svc.textures.allocator;
+
+        const skin_verts = try allocator.alloc(SkinVertex, vertex_count);
+        defer allocator.free(skin_verts);
+        @memset(skin_verts, .{ .joints = .{ 0, 0, 0, 0 }, .weights = .{ 0, 0, 0, 0 } });
+        if (asset.joint_indices) |ji| if (asset.joint_weights) |jw| {
+            for (0..@min(vertex_count, @min(ji.len, jw.len))) |i| {
+                skin_verts[i] = .{ .joints = .{ ji[i][0], ji[i][1], ji[i][2], ji[i][3] }, .weights = jw[i] };
+            }
+        };
+
+        const packed_targets = try allocator.alloc([4]f32, targets.gpuDisplacementLen());
+        defer allocator.free(packed_targets);
+        targets.packGpuDisplacements(packed_targets);
+
+        const handle = try self.r3d.createMorphMesh(
+            device,
+            std.mem.sliceAsBytes(geometry.vertices),
+            std.mem.sliceAsBytes(skin_verts),
+            geometry.indices,
+            std.mem.sliceAsBytes(packed_targets),
+            @intCast(targets.target_count),
+            targets.maxDisplacementSum(),
+        );
         return @as(u64, @bitCast(handle));
     }
 
