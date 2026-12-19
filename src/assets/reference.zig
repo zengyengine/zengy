@@ -264,7 +264,7 @@ pub const LeaseTable = struct {
     /// Highest revoked serial per owner. A token of that owner at or below it, which is no longer
     /// live, reports `LeaseRevoked` instead of `LeaseReleased`.
     revoked_through: std.AutoHashMapUnmanaged(u64, u64) = .empty,
-    /// Leases removed from `live` since the table was last empty (see `forgetLive`).
+    /// Leases removed from `live` since the table was last empty or rehashed (see `forgetLive`).
     removed_since_empty: usize = 0,
 
     const Live = struct {
@@ -339,7 +339,7 @@ pub const LeaseTable = struct {
 
         const serial = self.next_serial;
         self.next_serial += 1;
-        self.live.putAssumeCapacity(serial, .{ .owner = lease.token.owner, .handle = lease.handle.raw });
+        self.putLiveAssumeCapacity(serial, .{ .owner = lease.token.owner, .handle = lease.handle.raw });
         return .{
             .token = .{ .table = self.id, .serial = serial, .owner = lease.token.owner },
             .handle = lease.handle,
@@ -367,7 +367,7 @@ pub const LeaseTable = struct {
 
         const serial = self.next_serial;
         self.next_serial += 1;
-        self.live.putAssumeCapacity(serial, .{ .owner = owner, .handle = handle.raw });
+        self.putLiveAssumeCapacity(serial, .{ .owner = owner, .handle = handle.raw });
         return .{
             .token = .{ .table = self.id, .serial = serial, .owner = owner },
             .handle = handle,
@@ -438,6 +438,21 @@ pub const LeaseTable = struct {
             self.live.clearRetainingCapacity();
             self.removed_since_empty = 0;
         }
+    }
+
+    /// Inserts into `live`; the caller reserved the capacity. A table that never empties would otherwise keep every
+    /// tombstone `forgetLive` leaves, until no free slot remains and each acquire probes the whole table. Before an
+    /// insert, the map is rehashed in place (no allocation) once tombstones reach half of the slots without a live
+    /// entry. The rehash changes the order in which `revokeOwner` and `deinit` visit leases; that order was already
+    /// unspecified and changes whenever the map grows.
+    fn putLiveAssumeCapacity(self: *LeaseTable, serial: u64, entry: Live) void {
+        if (self.removed_since_empty != 0 and
+            self.removed_since_empty * 2 >= self.live.capacity() - self.live.count())
+        {
+            self.live.rehash(std.hash_map.AutoContext(u64){});
+            self.removed_since_empty = 0;
+        }
+        self.live.putAssumeCapacity(serial, entry);
     }
 
     fn staleError(self: *const LeaseTable, token: LeaseToken) ReferenceError {
