@@ -287,6 +287,28 @@ const SunSampler = struct {
     }
 };
 
+/// Sort context for `vplRankedBefore`: the point VPL proximity is measured from.
+pub const VplRankContext = struct { focus: [3]f32 };
+
+fn vplRankScore(v: VirtualPointLight, f: [3]f32) f32 {
+    const dx = v.position[0] - f[0];
+    const dy = v.position[1] - f[1];
+    const dz = v.position[2] - f[2];
+    const d2 = dx * dx + dy * dy + dz * dz;
+    const max_c = @max(v.color[0], @max(v.color[1], v.color[2]));
+    const min_c = @min(v.color[0], @min(v.color[1], v.color[2]));
+    const sat = max_c - min_c;
+    const score = (v.lumens * (1.0 + sat * 3.0)) / (1.0 + 0.04 * d2);
+    // A NaN score (non-finite VPL data) ranks last so the comparison stays a strict weak order.
+    return if (std.math.isNan(score)) -std.math.inf(f32) else score;
+}
+
+/// VPL ranking used by `solveInstantRadiosity`: bounced flux boosted by chromatic saturation and proximity to
+/// `ctx.focus`, highest first. Ties keep their order because the sort is stable.
+pub fn vplRankedBefore(ctx: VplRankContext, a: VirtualPointLight, b: VirtualPointLight) bool {
+    return vplRankScore(a, ctx.focus) > vplRankScore(b, ctx.focus);
+}
+
 /// Traces real multi-bounce indirect GI rays against `bvh` and outputs clustered `VirtualPointLight`s.
 pub fn solveInstantRadiosity(
     allocator: std.mem.Allocator,
@@ -535,22 +557,7 @@ pub fn solveInstantRadiosity(
     //    so vivid interior color-bleed bounces (e.g. a sunlit red floor inside a room) are never
     //    evicted by dull distant roof/ground bounces.
     const focus = if (sun) |s| s.scene_center else [3]f32{ 0, 1.5, 0 };
-    const SortCtx = struct { focus: [3]f32 };
-    std.mem.sort(VirtualPointLight, raw_vpls.items, SortCtx{ .focus = focus }, struct {
-        fn score(v: VirtualPointLight, f: [3]f32) f32 {
-            const dx = v.position[0] - f[0];
-            const dy = v.position[1] - f[1];
-            const dz = v.position[2] - f[2];
-            const d2 = dx * dx + dy * dy + dz * dz;
-            const max_c = @max(v.color[0], @max(v.color[1], v.color[2]));
-            const min_c = @min(v.color[0], @min(v.color[1], v.color[2]));
-            const sat = max_c - min_c;
-            return (v.lumens * (1.0 + sat * 3.0)) / (1.0 + 0.04 * d2);
-        }
-        fn lessThan(ctx: SortCtx, a: VirtualPointLight, b: VirtualPointLight) bool {
-            return score(a, ctx.focus) > score(b, ctx.focus);
-        }
-    }.lessThan);
+    std.mem.sort(VirtualPointLight, raw_vpls.items, VplRankContext{ .focus = focus }, vplRankedBefore);
 
     const keep = @min(raw_vpls.items.len, config.max_vpls);
     var kept: usize = 0;

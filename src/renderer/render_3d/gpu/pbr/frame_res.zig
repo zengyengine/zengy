@@ -92,6 +92,8 @@ pub const GroupCache = struct {
     stats_data: CacheStats = .{},
     hits_this_frame: u32 = 0,
     created_this_frame: u32 = 0,
+    /// Entries removed from `map` since its last tombstone purge (see `trim`).
+    tombstones: usize = 0,
 
     const Entry = struct { handle: gpu.BindGroupHandle, last_used: u64 };
 
@@ -120,6 +122,7 @@ pub const GroupCache = struct {
         var it = self.map.valueIterator();
         while (it.next()) |g| self.device.destroyBindGroup(g.handle);
         self.map.clearRetainingCapacity();
+        self.tombstones = 0;
     }
 
     /// Call at the start of a frame, before any command that references a cached group was recorded.
@@ -152,7 +155,17 @@ pub const GroupCache = struct {
             if (self.map.fetchRemove(k)) |entry| {
                 self.device.destroyBindGroup(entry.value.handle);
                 self.stats_data.evicted_total += 1;
+                self.tombstones += 1;
             }
+        }
+        // Keys hash generational handles, so a group evicted after its resource was recreated never comes back, and
+        // Zig's hash map keeps a tombstone per removal without regrowing. Churn would turn every free slot into a
+        // tombstone and every lookup of a new key would probe the whole table, so rehash in place (no allocation,
+        // same capacity) once tombstones reach half of the slots without a live entry; the amortized cost per
+        // removal stays O(1). Only which idle groups a later trim visits first can change, never a live group.
+        if (self.tombstones != 0 and self.tombstones * 2 >= self.map.capacity() - self.map.count()) {
+            self.map.rehash(std.hash_map.AutoContext(u64){});
+            self.tombstones = 0;
         }
         if (self.map.count() > hard_limit) self.stats_data.over_budget_frames += 1;
     }
@@ -198,4 +211,57 @@ test "cache keys differ when any handle differs" {
     try std.testing.expectEqual(a, key(&.{ 1, 2, 3 }));
     try std.testing.expect(a != key(&.{ 1, 2, 4 }));
     try std.testing.expect(a != key(&.{ 1, 2 }));
+}
+
+/// Counts live bind groups and hands out fresh handles; only the two calls `GroupCache` makes are implemented.
+const FakeBindGroupDevice = struct {
+    next: u32 = 1,
+    live: usize = 0,
+
+    fn create(ctx: *anyopaque, _: gpu.BindGroupDesc) anyerror!gpu.BindGroupHandle {
+        const self: *FakeBindGroupDevice = @ptrCast(@alignCast(ctx));
+        self.next += 1;
+        self.live += 1;
+        return .{ .index = self.next, .generation = 1 };
+    }
+
+    fn destroy(ctx: *anyopaque, _: gpu.BindGroupHandle) void {
+        const self: *FakeBindGroupDevice = @ptrCast(@alignCast(ctx));
+        self.live -= 1;
+    }
+
+    fn device(self: *FakeBindGroupDevice, vtable: *gpu.GpuDevice.VTable) gpu.GpuDevice {
+        vtable.create_bind_group = create;
+        vtable.destroy_bind_group = destroy;
+        return .{ .ctx = self, .vtable = vtable };
+    }
+};
+
+test "bind group churn keeps free slots in the cache map" {
+    var fake: FakeBindGroupDevice = .{};
+    var vtable: gpu.GpuDevice.VTable = undefined;
+    var cache = GroupCache.init(std.testing.allocator, fake.device(&vtable));
+    defer cache.deinit();
+    const desc: gpu.BindGroupDesc = .{ .layout = .none, .entries = &.{} };
+
+    // A steady set of groups is used every frame, while resources that are recreated (resized targets, regrown
+    // buffers, streamed textures) get new generational handles, so their keys never come back once evicted.
+    var fresh: u64 = 0;
+    for (0..3_000) |_| {
+        cache.trim();
+        for (0..400) |i| _ = try cache.get(key(&.{ 0x57ab1e, i }), desc);
+        for (0..24) |_| {
+            fresh += 1;
+            _ = try cache.get(key(&.{ 0xf7e5, fresh }), desc);
+        }
+    }
+    try std.testing.expectEqual(cache.map.count(), fake.live);
+    try std.testing.expect(cache.stats().evicted_total > 0);
+    // Tombstones must not take over the free slots, or every lookup of a new key probes the whole table.
+    const map = &cache.map;
+    var free: usize = 0;
+    for (map.metadata.?[0..map.capacity()]) |slot| {
+        if (slot.isFree()) free += 1;
+    }
+    try std.testing.expect(free * 4 >= map.capacity() - map.count());
 }

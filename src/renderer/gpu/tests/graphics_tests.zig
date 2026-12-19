@@ -136,3 +136,62 @@ test "skipped presents are reported and not counted as presented frames" {
     try testing.expectEqual(@as(?u64, 1), svc.presentedFrames(rt));
     try testing.expectEqual(@as(?u64, 2), svc.skippedFrames(rt));
 }
+
+test "TextureStore churn keeps free slots in its entry map" {
+    const gpu = graphics.gpu;
+    // Hands out generational texture handles like a real provider: a freed slot comes back with a new generation.
+    const FakeDevice = struct {
+        next: u32 = 0,
+        live: usize = 0,
+
+        fn self_(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn createTexture(ctx: *anyopaque, _: gpu.TextureDesc) anyerror!gpu.TextureHandle {
+            const s = self_(ctx);
+            s.next += 1;
+            s.live += 1;
+            return .{ .index = s.next % 64, .generation = s.next };
+        }
+        fn destroyTexture(ctx: *anyopaque, _: gpu.TextureHandle) void {
+            self_(ctx).live -= 1;
+        }
+        fn writeTexture(_: *anyopaque, _: gpu.TextureCopyLocation, _: []const u8, _: gpu.BufferLayout, _: gpu.Extent3D) anyerror!void {}
+        fn createView(ctx: *anyopaque, _: gpu.TextureViewDesc) anyerror!gpu.TextureViewHandle {
+            return .{ .index = 0, .generation = self_(ctx).next };
+        }
+        fn destroyView(_: *anyopaque, _: gpu.TextureViewHandle) void {}
+    };
+    var fake: FakeDevice = .{};
+    var vtable: gpu.GpuDevice.VTable = undefined;
+    vtable.create_texture = FakeDevice.createTexture;
+    vtable.destroy_texture = FakeDevice.destroyTexture;
+    vtable.write_texture = FakeDevice.writeTexture;
+    vtable.create_texture_view = FakeDevice.createView;
+    vtable.destroy_texture_view = FakeDevice.destroyView;
+    const device: gpu.GpuDevice = .{ .ctx = &fake, .vtable = &vtable };
+
+    var store = graphics.textures.TextureStore.init(testing.allocator);
+    defer store.deinit(device);
+    const pixel = [_]u8{ 255, 255, 255, 255 };
+    // A steady set of textures plus streamed ones that are loaded and unloaded; ids are never reused.
+    var steady: [40]graphics.TextureId = undefined;
+    for (&steady) |*id| id.* = try store.createRgba8(device, 1, 1, &pixel, true);
+    var streamed: [8]graphics.TextureId = undefined;
+    for (&streamed) |*id| id.* = try store.createRgba8(device, 1, 1, &pixel, true);
+    for (0..5_000) |i| {
+        const slot = i % streamed.len;
+        store.destroy(device, streamed[slot]);
+        streamed[slot] = try store.createRgba8(device, 1, 1, &pixel, true);
+    }
+    try testing.expectEqual(@as(usize, 48), store.entries.count());
+    try testing.expectEqual(@as(usize, 48), fake.live);
+    for (steady) |id| try testing.expect(store.get(id) != null);
+    // Tombstones must not take over the free slots, or every lookup of a missing id probes the whole table.
+    const map = &store.entries;
+    var free: usize = 0;
+    for (map.metadata.?[0..map.capacity()]) |slot| {
+        if (slot.isFree()) free += 1;
+    }
+    try testing.expect(free * 4 >= map.capacity() - map.count());
+}

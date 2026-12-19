@@ -567,6 +567,25 @@ test "Stage 04 shadows (PSSM cascades, texel snapping, PCSS, local atlas, cache)
     try testing.expect(prism.photometry.specularAaRoughness(0.1, 0.05, 0.18) > 0.1);
 }
 
+test "local shadow atlas ranking stays ordered when a light's importance is NaN" {
+    const nan = std.math.nan(f32);
+    // Same distance and range, so importance follows intensity; light 3 has a NaN intensity (bad input).
+    const cands = [_]prism.shadows.ShadowLightCandidate{
+        .{ .light_id = 1, .is_point = false, .distance_to_camera = 4.0, .intensity_lumens = 500.0, .range = 10.0 },
+        .{ .light_id = 2, .is_point = false, .distance_to_camera = 4.0, .intensity_lumens = 300.0, .range = 10.0 },
+        .{ .light_id = 3, .is_point = false, .distance_to_camera = 4.0, .intensity_lumens = nan, .range = 10.0 },
+        .{ .light_id = 4, .is_point = false, .distance_to_camera = 4.0, .intensity_lumens = 700.0, .range = 10.0 },
+    };
+    var allocs = std.ArrayList(prism.shadows.AtlasTileAllocation).empty;
+    defer allocs.deinit(testing.allocator);
+    // Two tiles: the two most important valid lights get them; the NaN light ranks last.
+    const stats = try prism.shadows.planLocalShadowAtlas(testing.allocator, &cands, 2, 512, &allocs);
+    try testing.expectEqual(@as(usize, 2), stats.allocated_lights);
+    try testing.expectEqual(@as(usize, 2), stats.evicted_lights);
+    try testing.expectEqual(@as(u64, 4), allocs.items[0].light_id);
+    try testing.expectEqual(@as(u64, 1), allocs.items[1].light_id);
+}
+
 test "Stage 06 reflections, Stage 07 atmosphere/froxels, and Stage 08 baked GI/SH9 probe volumes" {
     // Stage 06: box-projected reflection probe, SSR confidence blend, specular occlusion, dynamic res
     const probe = prism.reflections.ReflectionProbe{

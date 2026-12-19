@@ -3524,3 +3524,38 @@ test "skinned mesh whose joints move it into view is not frustum-culled by its b
     const r3d = app.resources.get(render_3d.Render3DService).?;
     try testing.expectEqual(@as(usize, 1), r3d.drawCount());
 }
+
+test "a LOD mesh with a non-finite transform does not stop the frame's extraction" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{});
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+    try app.initialize();
+    defer app.shutdown();
+
+    var lod = render_3d.MeshLod{ .level_count = 1 };
+    lod.levels[0] = .{ .mesh_asset = 2, .switch_distance = 50 };
+    // A LOD mesh whose transform went non-finite (e.g. a physics blow-up) next to an ordinary mesh.
+    const broken = try app.world.spawn();
+    try app.world.set(broken, render_3d.Transform3D, .{ .position = .{ std.math.nan(f32), 0, 0 } });
+    try app.world.set(broken, render_3d.MeshRef, .{ .mesh_asset = 1, .bounds_radius = 1.0 });
+    try app.world.set(broken, render_3d.MeshLod, lod);
+    const fine = try app.world.spawn();
+    try app.world.set(fine, render_3d.Transform3D, .{ .position = .{ 0, 0, 0 } });
+    try app.world.set(fine, render_3d.MeshRef, .{ .mesh_asset = 1, .bounds_radius = 1.0 });
+
+    try app.tick(1.0 / 60.0);
+    const r3d = app.resources.get(render_3d.Render3DService).?;
+    var found = false;
+    for (r3d.extracted_draws.items) |draw| {
+        if (draw.entity.index == fine.index and draw.entity.generation == fine.generation) found = true;
+    }
+    try testing.expect(found);
+}

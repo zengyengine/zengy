@@ -219,7 +219,10 @@ pub fn planLocalShadowAtlas(
 
     std.mem.sort(Ranked, ranked, {}, struct {
         fn lessThan(_: void, a: Ranked, b: Ranked) bool {
-            if (a.importance != b.importance) return a.importance > b.importance;
+            // A NaN importance (non-finite light data) ranks last so the comparison stays a strict total order.
+            const ia = if (std.math.isNan(a.importance)) -std.math.inf(f32) else a.importance;
+            const ib = if (std.math.isNan(b.importance)) -std.math.inf(f32) else b.importance;
+            if (ia != ib) return ia > ib;
             return a.cand.light_id < b.cand.light_id;
         }
     }.lessThan);
