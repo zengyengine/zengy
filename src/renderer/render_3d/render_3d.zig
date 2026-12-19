@@ -825,6 +825,11 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             var has_valid_bounds = false;
             var in_camera_frustum = true;
             if (bounds_radius > 0.0) {
+                if (joint_matrices) |jms| if (jms.len > 0) {
+                    const skinned = skinnedLocalBounds(bounds_offset, bounds_radius, jms);
+                    bounds_offset = skinned.center;
+                    bounds_radius = skinned.radius;
+                };
                 world_radius = bounds_radius * max_scale + @max(bounds_expansion, 0.0);
                 const ox = bounds_offset[0];
                 const oy = bounds_offset[1];
@@ -1473,6 +1478,56 @@ pub const SceneInstance = struct {
         self.* = undefined;
     }
 };
+
+const SkinnedLocalBounds = struct { center: [3]f32, radius: f32 };
+
+/// Conservative mesh-space sphere enclosing the bind-pose sphere moved by every joint matrix (and by identity,
+/// which the skinning shaders use for vertices without usable weights). A linearly blended vertex lies in the
+/// convex hull of its per-joint images, so it stays inside the union of the per-joint spheres.
+fn skinnedLocalBounds(center: [3]f32, radius: f32, joint_matrices: []const [16]f32) SkinnedLocalBounds {
+    var lo = [3]f32{ center[0] - radius, center[1] - radius, center[2] - radius };
+    var hi = [3]f32{ center[0] + radius, center[1] + radius, center[2] + radius };
+    for (joint_matrices) |m| {
+        const c = [3]f32{
+            m[0] * center[0] + m[4] * center[1] + m[8] * center[2] + m[12],
+            m[1] * center[0] + m[5] * center[1] + m[9] * center[2] + m[13],
+            m[2] * center[0] + m[6] * center[1] + m[10] * center[2] + m[14],
+        };
+        const r = radius * jointMaxScale(m);
+        for (0..3) |k| {
+            lo[k] = @min(lo[k], c[k] - r);
+            hi[k] = @max(hi[k], c[k] + r);
+        }
+    }
+    const out_c = [3]f32{ (lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5 };
+    var out_r: f32 = radius + vecDist(out_c, center);
+    for (joint_matrices) |m| {
+        const c = [3]f32{
+            m[0] * center[0] + m[4] * center[1] + m[8] * center[2] + m[12],
+            m[1] * center[0] + m[5] * center[1] + m[9] * center[2] + m[13],
+            m[2] * center[0] + m[6] * center[1] + m[10] * center[2] + m[14],
+        };
+        out_r = @max(out_r, radius * jointMaxScale(m) + vecDist(out_c, c));
+    }
+    if (!std.math.isFinite(out_r) or !std.math.isFinite(out_c[0]) or !std.math.isFinite(out_c[1]) or !std.math.isFinite(out_c[2])) {
+        return .{ .center = center, .radius = 0.0 };
+    }
+    return .{ .center = out_c, .radius = out_r };
+}
+
+fn jointMaxScale(m: [16]f32) f32 {
+    const sx = @sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    const sy = @sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+    const sz = @sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+    return @max(sx, @max(sy, sz));
+}
+
+fn vecDist(a: [3]f32, b: [3]f32) f32 {
+    const dx = a[0] - b[0];
+    const dy = a[1] - b[1];
+    const dz = a[2] - b[2];
+    return @sqrt(dx * dx + dy * dy + dz * dz);
+}
 
 /// Transactionally instantiates the selected glTF scene (defaulting to `gltf_scene.default_scene`)
 /// into `world`, spawning only nodes reachable from that scene's roots and retaining `scene_handle`.

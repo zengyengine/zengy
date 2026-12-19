@@ -3497,3 +3497,30 @@ test "extract3DSystem preserves and forwards ShadowCasterDraw material and skinn
     try std.testing.expectEqualStrings("shadow_fs_src", capture.pass_fs.?);
     try std.testing.expectEqual(@as(usize, 1), capture.binding_count);
 }
+
+test "skinned mesh whose joints move it into view is not frustum-culled by its bind-pose bounds" {
+    var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
+    defer app.deinit();
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{ .order = 0 });
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+
+    // Mesh node behind the camera; its single joint carries every vertex 50 units forward, to the origin.
+    const skinned = try app.world.spawn();
+    try app.world.set(skinned, render_3d.Transform3D, .{ .position = .{ 0, 0, 50 } });
+    try app.world.set(skinned, render_3d.MeshRef, .{ .mesh_asset = 42, .bounds_radius = 0.5, .bounds_override = true });
+    var jm = try scene.skin.JointMatrices.init(testing.allocator, 1);
+    jm.matrices[0][14] = -50.0;
+    try app.world.set(skinned, scene.skin.JointMatrices, jm);
+
+    try app.initialize();
+    try app.tick(1.0 / 60.0);
+    const r3d = app.resources.get(render_3d.Render3DService).?;
+    try testing.expectEqual(@as(usize, 1), r3d.drawCount());
+}
