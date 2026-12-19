@@ -66,10 +66,22 @@ pub const GlbChunks = struct {
     bin_bytes: ?[]const u8,
 };
 
+/// What a primitive's indices describe. Strips and fans are expanded to `.triangles` at import.
+pub const PrimitiveTopology = enum {
+    /// glTF mode 0 (POINTS). Not drawn by the 3D renderer.
+    points,
+    /// glTF modes 1-3 (LINES, LINE_LOOP, LINE_STRIP), indices kept as authored. Not drawn by the 3D renderer.
+    lines,
+    /// glTF modes 4-6, as a triangle list.
+    triangles,
+};
+
 /// A single renderable primitive within a `GltfMesh`.
 pub const GltfPrimitive = struct {
     name: ?[]u8 = null,
     mesh_data: MeshData,
+    /// Topology of `mesh_data.indices`; `spawnGltfScene` only draws `.triangles`.
+    topology: PrimitiveTopology = .triangles,
     material_index: ?usize = null,
     morph_target_count: usize = 0,
     joint_indices: ?[][4]u16 = null,
@@ -793,8 +805,13 @@ fn parsePrimitive(
     errdefer allocator.free(indices);
 
     // The renderer draws triangle lists; strips and fans are expanded here (glTF 2.0, 3.7.2.1).
-    // POINTS and LINES* (0-3) are kept as they are because they have no triangle equivalent.
+    // POINTS and LINES* (0-3) keep their indices and are tagged so they are not drawn as triangles.
     const mode: i64 = if (prim.get("mode")) |mv| try jsonInt(mv) else 4;
+    const topology: PrimitiveTopology = switch (mode) {
+        0 => .points,
+        1, 2, 3 => .lines,
+        else => .triangles,
+    };
     switch (mode) {
         0...4 => {},
         5, 6 => {
@@ -880,6 +897,7 @@ fn parsePrimitive(
             .bounds_center = bounds.center,
             .bounds_radius = bounds.radius,
         },
+        .topology = topology,
         .material_index = material_index,
         .morph_target_count = morph_target_count,
         .joint_indices = joint_indices,

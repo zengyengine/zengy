@@ -171,3 +171,28 @@ test "glTF sibling nodes with the same name get distinct AnimationTarget ids" {
     // Only node 1 is animated; node 2 must not follow its track.
     try testing.expect(!clip.sampleTarget(tid_b, 1.0).has_translation);
 }
+
+test "glTF LINES primitives are tagged and not drawn as triangles" {
+    var lines = try loadQuadWithMode("1");
+    defer lines.deinit();
+    try testing.expectEqual(gltf.PrimitiveTopology.lines, lines.meshes[0].primitives[0].topology);
+    var points = try loadQuadWithMode("0");
+    defer points.deinit();
+    try testing.expectEqual(gltf.PrimitiveTopology.points, points.meshes[0].primitives[0].topology);
+
+    var bin: [48]u8 = undefined;
+    writeF32s(&bin, &quad_positions);
+    const src = try gltfWithBuffer(&bin,
+        \\  "scene": 0,
+        \\  "scenes": [{ "nodes": [0] }],
+        \\  "nodes": [{ "name": "Wire", "mesh": 0 }],
+        \\  "bufferViews": [{ "buffer": 0, "byteLength": 48 }],
+        \\  "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" }],
+        \\  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "mode": 1 }] }]
+    );
+    defer testing.allocator.free(src);
+    var sp: Spawned = undefined;
+    try sp.spawn(src);
+    defer sp.deinit();
+    try testing.expect(sp.world.getConst(sp.inst.getNodeEntity(0).?, render_3d.MeshRef) == null);
+}

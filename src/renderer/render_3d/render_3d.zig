@@ -8,6 +8,7 @@
 //!   and precomputed `mvp_matrix` during `.render_extract`.
 
 const std = @import("std");
+const log = std.log.scoped(.render_3d);
 const engine = @import("engine");
 const camera = @import("camera");
 const scene = @import("scene");
@@ -1681,6 +1682,11 @@ pub fn spawnGltfScene(
                     try world.set(parent_ent, animation.MorphWeights, morph);
                 }
                 for (gmesh.primitives, 0..) |prim, pi| {
+                    // The renderer has no point or line pipeline; drawing these indices as triangles shows garbage.
+                    if (prim.topology != .triangles) {
+                        log.warn("glTF mesh {d} primitive {d} uses {s} topology, which is not rendered", .{ mi, pi, @tagName(prim.topology) });
+                        continue;
+                    }
                     const mesh_label = std.fmt.bufPrint(&label_buf, "Mesh{d}/Primitive{d}", .{ mi, pi }) catch continue;
                     const mesh_sub = svc.getSubAsset(scene_handle, mesh_label) orelse continue;
                     var skin_label_buf: [64]u8 = undefined;
