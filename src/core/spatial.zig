@@ -109,6 +109,9 @@ pub const SpatialHash2D = struct {
     max_cells_per_item: usize,
     cells: std.AutoHashMapUnmanaged(CellCoord, std.ArrayList(u64)) = .empty,
     items: std.AutoHashMapUnmanaged(u64, Aabb2) = .empty,
+    /// Entries removed from `cells` / `items` since their last tombstone purge (see `purgeTombstones`).
+    cell_tombstones: usize = 0,
+    item_tombstones: usize = 0,
 
     const CellCoord = struct { x: i32, y: i32 };
     const CellRange = struct { min_x: i32, max_x: i32, min_y: i32, max_y: i32 };
@@ -145,6 +148,9 @@ pub const SpatialHash2D = struct {
         if (is_new_item) try self.items.ensureUnusedCapacity(self.allocator, 1);
         const extra_cells = std.math.cast(u32, cell_count) orelse return error.CellCountOverflow;
         try self.cells.ensureUnusedCapacity(self.allocator, extra_cells);
+        // Purge before any lookup below takes a pointer; rehashing keeps the capacity reserved above.
+        purgeTombstones(CellCoord, std.ArrayList(u64), &self.cells, &self.cell_tombstones);
+        if (is_new_item) purgeTombstones(u64, Aabb2, &self.items, &self.item_tombstones);
         var created = try self.allocator.alloc(CellCoord, cell_count);
         defer self.allocator.free(created);
         var created_count: usize = 0;
@@ -172,6 +178,7 @@ pub const SpatialHash2D = struct {
     /// Removes an item and all of its cell memberships. Returns false for an unknown ID.
     pub fn remove(self: *SpatialHash2D, id: u64) bool {
         const bounds = self.items.fetchRemove(id) orelse return false;
+        self.item_tombstones += 1;
         self.removeOldCells(id, self.cellRange(bounds.value) catch return false, null);
         return true;
     }
@@ -251,6 +258,7 @@ pub const SpatialHash2D = struct {
                 };
                 if (bucket.items.len == 0) {
                     const removed = self.cells.fetchRemove(coord).?;
+                    self.cell_tombstones += 1;
                     var empty = removed.value;
                     empty.deinit(self.allocator);
                 }
@@ -261,12 +269,26 @@ pub const SpatialHash2D = struct {
     fn rollbackCreated(self: *SpatialHash2D, coords: []const CellCoord) void {
         for (coords) |coord| {
             if (self.cells.fetchRemove(coord)) |removed| {
+                self.cell_tombstones += 1;
                 var empty = removed.value;
                 empty.deinit(self.allocator);
             }
         }
     }
 };
+
+/// Zig's hash map leaves a tombstone for every removal and does not regrow for them. Cell coordinates of a moving
+/// item and caller IDs are often never reused, so churn would turn every free slot into a tombstone and each lookup
+/// of an absent key (an empty cell visited by `query`, a new ID) would probe the whole table. Before inserting, the
+/// map is rehashed in place (no allocation, same capacity) once tombstones reach half of the slots without a live
+/// entry, which keeps the amortized cost per removal O(1). Invalidates pointers into `map`.
+fn purgeTombstones(comptime K: type, comptime V: type, map: *std.AutoHashMapUnmanaged(K, V), tombstones: *usize) void {
+    if (tombstones.* == 0) return;
+    if (tombstones.* * 2 >= map.capacity() - map.count()) {
+        map.rehash(std.hash_map.AutoContext(K){});
+        tombstones.* = 0;
+    }
+}
 
 fn containsId(items: []const u64, id: u64) bool {
     for (items) |item| if (item == id) return true;
@@ -431,4 +453,43 @@ pub fn raySphere3(ray: Ray3, sphere: Sphere3, max_t: f32) ?f32 {
 
 fn dot3(a: [3]f32, b: [3]f32) f32 {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+/// Test helper: counts never-used slots in a hash map's metadata (neither live entries nor tombstones).
+fn freeSlotCount(map: anytype) usize {
+    const metadata = map.metadata orelse return 0;
+    var free: usize = 0;
+    for (metadata[0..map.capacity()]) |slot| {
+        if (slot.isFree()) free += 1;
+    }
+    return free;
+}
+
+test "spatial hash churn keeps free slots in its cell and item indexes" {
+    var index = try SpatialHash2D.init(std.testing.allocator, 1, 16);
+    defer index.deinit();
+    // A few items keep their places, so neither map ever becomes empty.
+    for (0..4) |i| {
+        const y: f32 = @floatFromInt(-10 - @as(i32, @intCast(i)) * 4);
+        try index.insert(1_000 + i, .{ .min = .{ 0.25, y }, .max = .{ 0.75, y + 0.5 } });
+    }
+    // A moving item enters a new cell on every update, and short-lived items get fresh IDs. Both keys are never
+    // reused, so each update removes a cell and an item for good.
+    for (0..4_000) |step| {
+        const x: f32 = @floatFromInt(step);
+        try index.insert(1, .{ .min = .{ x + 0.25, 0.25 }, .max = .{ x + 0.75, 0.75 } });
+        try index.insert(10_000 + step, .{ .min = .{ x + 0.25, 3.25 }, .max = .{ x + 0.75, 3.75 } });
+        try std.testing.expect(index.remove(10_000 + step));
+    }
+    try std.testing.expectEqual(@as(usize, 5), index.count());
+    var found: std.ArrayList(u64) = .empty;
+    defer found.deinit(std.testing.allocator);
+    try index.query(.{ .min = .{ 3_999.1, 0.1 }, .max = .{ 3_999.9, 0.9 } }, &found);
+    try std.testing.expectEqualSlices(u64, &.{1}, found.items);
+    // Tombstones must not take over the free slots, or every lookup of an empty cell (most cells a query visits)
+    // and of an unknown ID probes the whole table. Tombstones are purged before inserts once they reach half of the
+    // slots without a live entry, so at least about a quarter of those slots stays free.
+    inline for (.{ &index.cells, &index.items }) |map| {
+        try std.testing.expect(freeSlotCount(map) * 4 >= map.capacity() - map.count());
+    }
 }
