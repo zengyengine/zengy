@@ -79,3 +79,41 @@ test "AnimationPlayer plays a started once clip in reverse from its end" {
     try testing.expect(done.completed);
     try testing.expectApproxEqAbs(@as(f32, 0.0), done.seek_time, 1e-4);
 }
+
+test "JointMatrices palette follows a replaced SkinnedMesh joint count" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.initialize();
+
+    var joints: [3]engine.EntityHandle = undefined;
+    for (&joints, 0..) |*j, i| {
+        j.* = try app.world.spawn();
+        try app.world.set(j.*, LocalTransform3D, .{ .translation = .{ 0, @floatFromInt(i + 1), 0 } });
+        try app.world.set(j.*, scene.incremental.GlobalTransform3D, .{});
+    }
+    const mesh = try app.world.spawn();
+    try app.world.set(mesh, LocalTransform3D, .{});
+    try app.world.set(mesh, scene.incremental.GlobalTransform3D, .{});
+    const ibms: [3][16]f32 = @splat(scene.incremental.identity4);
+    try app.world.set(mesh, scene.skin.SkinnedMesh, try scene.skin.SkinnedMesh.init(testing.allocator, &joints, &ibms));
+    try app.world.set(mesh, scene.skin.JointMatrices, try scene.skin.JointMatrices.init(testing.allocator, 3));
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(usize, 3), app.world.getConst(mesh, scene.skin.JointMatrices).?.matrices.len);
+
+    // Fewer joints: the palette a renderer uploads must not keep the stale third matrix.
+    try app.world.set(mesh, scene.skin.SkinnedMesh, try scene.skin.SkinnedMesh.init(testing.allocator, joints[0..1], ibms[0..1]));
+    try app.tick(1.0 / 60.0);
+    const shrunk = app.world.getConst(mesh, scene.skin.JointMatrices).?;
+    try testing.expectEqual(@as(usize, 1), shrunk.matrices.len);
+    try testing.expectEqual(@as(usize, 1), shrunk.prev_matrices.len);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), shrunk.matrices[0][13], 1e-5);
+
+    // More joints than the palette: every joint gets a computed matrix.
+    try app.world.set(mesh, scene.skin.SkinnedMesh, try scene.skin.SkinnedMesh.init(testing.allocator, &joints, &ibms));
+    try app.tick(1.0 / 60.0);
+    const grown = app.world.getConst(mesh, scene.skin.JointMatrices).?;
+    try testing.expectEqual(@as(usize, 3), grown.matrices.len);
+    try testing.expectApproxEqAbs(@as(f32, 3.0), grown.matrices[2][13], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 3.0), grown.prev_matrices[2][13], 1e-5);
+}
