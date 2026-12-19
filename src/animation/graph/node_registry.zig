@@ -2,12 +2,26 @@
 //!
 //! A descriptor declares input pins, at most one output pin, parameters and one evaluate callback.
 //! The registry copies every string and slice it keeps, so callers may pass temporary data.
+//!
+//! Root motion. When the caller asks for root motion (`GraphInstance.root_motion_target`, set automatically for an
+//! Animator with `root_bone_target`), every value an edge carries also carries a `RootMotionDelta`: how far the
+//! root bone moved in this frame through that value. A node reads the deltas of its inputs with
+//! `NodeContext.inputRootMotion` and reports the delta of its output with `NodeContext.reportRootMotion`. Both are
+//! opt-in and backward compatible: a node that reports nothing, including every custom node written before this
+//! contract, keeps its pose behavior and contributes a zero delta (no translation, identity rotation), so it also
+//! stops the deltas of its inputs. A pass-through modifier forwards them with
+//! `ctx.reportRootMotion(ctx.inputRootMotion(i))`. The built-in nodes document how they combine deltas
+//! (`graph_builtins`). The graph's delta is the one carried by the value that reaches the output node.
 
 const std = @import("std");
 const engine = @import("engine");
 const graph = @import("graph.zig");
 const pose_mod = @import("../pose.zig");
 const player_mod = @import("../player.zig");
+const root_motion_mod = @import("../root_motion.zig");
+
+/// Root-motion delta carried by graph values: translation added and rotation composed per frame.
+pub const RootMotionDelta = root_motion_mod.RootMotionDelta;
 
 /// Errors a node evaluate callback may return.
 pub const NodeError = error{
@@ -70,6 +84,36 @@ pub const NodeContext = struct {
     event_sink: ?EventSink = null,
     /// Stable hash of the currently evaluated node name.
     node_hash: u64 = 0,
+    /// Target of the root bone whose motion the caller extracts this evaluation, or `null` when root motion is
+    /// not tracked. A clip sampler reports a delta only for this target.
+    root_motion_target: ?graph.TargetId = null,
+    /// Root-motion deltas carried by the inputs, aligned with `inputs` (zero for an unconnected pin), or empty
+    /// when root motion is not tracked. Owned by the evaluator and valid only during the call. Read it through
+    /// `inputRootMotion`.
+    input_root_motion: []const RootMotionDelta = &.{},
+    /// Destination of this node's root-motion delta, or `null` when root motion is not tracked. The evaluator
+    /// sets it to a zero delta before the call, so a node that never writes it reports zero. Write it through
+    /// `reportRootMotion`; never keep the pointer after the call.
+    root_motion_out: ?*RootMotionDelta = null,
+
+    /// Whether this evaluation tracks root motion. A node may skip computing a delta when it returns `false`.
+    pub fn tracksRootMotion(self: *const NodeContext) bool {
+        return self.root_motion_out != null;
+    }
+
+    /// Root-motion delta carried by input `index`, or `RootMotionDelta.zero` when root motion is not tracked,
+    /// the pin is unconnected or `index` is out of range. Does not allocate.
+    pub fn inputRootMotion(self: *const NodeContext, index: usize) RootMotionDelta {
+        if (index >= self.input_root_motion.len) return RootMotionDelta.zero;
+        return self.input_root_motion[index];
+    }
+
+    /// Reports `delta` as this node's root motion for the frame. Ignored when root motion is not tracked. The
+    /// evaluator sanitizes the value after the call (a non-finite translation becomes zero, the rotation is
+    /// normalized). Only meaningful for a node with an output pin. Does not allocate.
+    pub fn reportRootMotion(self: *const NodeContext, delta: RootMotionDelta) void {
+        if (self.root_motion_out) |out| out.* = delta;
+    }
 };
 
 /// Evaluate callback. Returns the output value, or `null` for a node without an output pin.
