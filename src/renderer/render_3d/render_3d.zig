@@ -1476,6 +1476,10 @@ pub const SceneInstance = struct {
 /// Transactionally instantiates the selected glTF scene (defaulting to `gltf_scene.default_scene`)
 /// into `world`, spawning only nodes reachable from that scene's roots and retaining `scene_handle`.
 /// Rolls back all spawned entities and releases `scene_handle` if any allocation or ECS step fails.
+/// A node whose mesh has morph targets (or default mesh `weights`) gets an `animation.MorphWeights`
+/// initialized from the mesh `weights`, and glTF `weights` animation channels become clip weights
+/// tracks that the `AnimationPlayer` writes into it. Meshes are not morph-deformed on the GPU; the
+/// weights are data for a renderer to consume.
 pub fn spawnGltfScene(
     allocator: std.mem.Allocator,
     world: *engine.World,
@@ -1664,6 +1668,18 @@ pub fn spawnGltfScene(
         if (node.mesh) |mi| {
             if (mi < gscene.meshes.len) {
                 const gmesh = gscene.meshes[mi];
+                // Morph weights live on the node entity (also for multi-primitive meshes, whose primitive
+                // entities are its children) so `weights` animation channels can drive them.
+                var morph_count: usize = if (gmesh.weights) |w| w.len else 0;
+                for (gmesh.primitives) |prim| morph_count = @max(morph_count, prim.morph_target_count);
+                if (morph_count > 0) {
+                    var morph = animation.MorphWeights{ .count = @min(morph_count, animation.MorphWeights.MAX_WEIGHTS) };
+                    if (gmesh.weights) |w| {
+                        const n = @min(w.len, morph.count);
+                        @memcpy(morph.weights[0..n], w[0..n]);
+                    }
+                    try world.set(parent_ent, animation.MorphWeights, morph);
+                }
                 for (gmesh.primitives, 0..) |prim, pi| {
                     const mesh_label = std.fmt.bufPrint(&label_buf, "Mesh{d}/Primitive{d}", .{ mi, pi }) catch continue;
                     const mesh_sub = svc.getSubAsset(scene_handle, mesh_label) orelse continue;
@@ -1850,7 +1866,15 @@ pub fn spawnGltfScene(
                                         try clip.addQuatTrack(tid, sampler.input_times, quats, interp);
                                     }
                                 },
-                                .weights => {},
+                                .weights => {
+                                    // glTF weights outputs hold one value per morph target per keyframe (three
+                                    // per morph for CUBICSPLINE: in-tangents, values, out-tangents).
+                                    const per_morph = if (interp == .cubic_spline) sampler.input_times.len * 3 else sampler.input_times.len;
+                                    const stride = sampler.output_values.len / per_morph;
+                                    if (stride > 0) {
+                                        try clip.addWeightsTrack(tid, sampler.input_times, sampler.output_values, stride, interp);
+                                    }
+                                },
                             }
                         }
 

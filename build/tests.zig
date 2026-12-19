@@ -606,6 +606,11 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "assets", .mod = assets_mod },
         .{ .name = "render_3d", .mod = render_3d_mod },
     }, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/tests/gltf_morph_weights_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "assets", .mod = assets_mod },
+        .{ .name = "render_3d", .mod = render_3d_mod },
+    }, null);
 
     // In-file glTF parser and asset-loader tests (accessors, sparse data, primitives, cooked meshes)
     // are not reached through the `render_3d` module import above either.

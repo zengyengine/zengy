@@ -1491,6 +1491,7 @@ fn evalGraphNodeImpl(
 
 fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !void {
     const svc = ctx.resources.get(AnimationService) orelse return;
+    try applyMorphWeights(ctx, svc, clock);
 
     var q = try ctx.query(.{
         .read = .{player_mod.AnimationTarget},
@@ -1565,12 +1566,49 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
     }
 }
 
+/// Writes blended morph target weights of the active clips of `clock` players into `MorphWeights`.
+fn applyMorphWeights(ctx: *engine.SystemContext, svc: *const AnimationService, clock: player_mod.AnimationClock) !void {
+    const max = player_mod.MorphWeights.MAX_WEIGHTS;
+    var q = try ctx.query(.{
+        .read = .{player_mod.AnimationTarget},
+        .write = .{player_mod.MorphWeights},
+    });
+    defer q.deinit();
+    while (q.next()) |row| {
+        const target = row.read(player_mod.AnimationTarget);
+        const player = ctx.world.getConst(target.player, player_mod.AnimationPlayer) orelse continue;
+        if (player.clock != clock or player.active_count == 0) continue;
+
+        var sums: [max]f32 = @splat(0.0);
+        var totals: [max]f32 = @splat(0.0);
+        var sample: [max]f32 = undefined;
+        var animated: usize = 0;
+        for (player.active[0..player.active_count]) |act| {
+            if (!std.math.isFinite(act.weight) or act.weight <= 0.0) continue;
+            const c = svc.getClip(act.clip_id) orelse continue;
+            const n = c.sampleWeights(target.id, act.seek_time, &sample);
+            for (0..n) |k| {
+                sums[k] += sample[k] * act.weight;
+                totals[k] += act.weight;
+            }
+            animated = @max(animated, n);
+        }
+        if (animated == 0) continue;
+
+        const mw = row.write(player_mod.MorphWeights);
+        for (0..animated) |k| {
+            if (totals[k] > 0.0) mw.weights[k] = sums[k] / totals[k];
+        }
+        mw.count = @max(mw.count, animated);
+    }
+}
+
 /// Advances `.frame`-clock animation players and state machines by `ctx.dt` seconds.
 pub fn animationAdvanceFrameSystem(ctx: *engine.SystemContext) !void {
     try advanceClock(ctx, .frame, ctx.dt);
 }
 
-/// Evaluates and applies `.frame`-clock animations onto target `LocalTransform3D` components.
+/// Evaluates and applies `.frame`-clock animations onto target `LocalTransform3D` and `MorphWeights` components.
 pub fn animationApplyFrameSystem(ctx: *engine.SystemContext) !void {
     try applyClock(ctx, .frame);
 }
@@ -1580,7 +1618,7 @@ pub fn animationAdvanceFixedSystem(ctx: *engine.SystemContext) !void {
     try advanceClock(ctx, .fixed, ctx.fixedDeltaSeconds());
 }
 
-/// Evaluates and applies `.fixed`-clock animations onto target `LocalTransform3D` components.
+/// Evaluates and applies `.fixed`-clock animations onto target `LocalTransform3D` and `MorphWeights` components.
 pub fn animationApplyFixedSystem(ctx: *engine.SystemContext) !void {
     try applyClock(ctx, .fixed);
 }

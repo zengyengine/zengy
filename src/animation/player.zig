@@ -262,3 +262,35 @@ pub const AnimationTarget = struct {
     id: clip.TargetId,
     player: engine.EntityHandle,
 };
+
+/// Morph target (blend shape) weights of a mesh node, written by the `AnimationPlayer` apply systems.
+///
+/// Place it next to an `AnimationTarget`. Each frame the player's active clips that have a weights track
+/// for that target (`AnimationClip.addWeightsTrack`) are sampled and blended by clip weight, normalized by
+/// the total weight of the clips that animate each morph, exactly like translations. Morphs no active clip
+/// animates keep their value, and `count` grows to cover every animated morph. `AnimationGraph` nodes and
+/// `Animator` controllers do not drive morph weights.
+///
+/// Fixed capacity: at most `MAX_WEIGHTS` weights are stored; weights of further morph targets are dropped.
+/// The engine does not deform meshes with these weights: they are data for a renderer or game code to consume.
+pub const MorphWeights = struct {
+    /// Maximum number of morph target weights stored per component.
+    pub const MAX_WEIGHTS: usize = 64;
+
+    weights: [MAX_WEIGHTS]f32 = @splat(0.0),
+    /// Number of valid entries at the start of `weights`.
+    count: usize = 0,
+
+    /// Builds a component holding the first `MAX_WEIGHTS` entries of `values`.
+    pub fn fromSlice(values: []const f32) MorphWeights {
+        var out = MorphWeights{};
+        out.count = @min(values.len, MAX_WEIGHTS);
+        @memcpy(out.weights[0..out.count], values[0..out.count]);
+        return out;
+    }
+
+    /// Returns the valid weights.
+    pub fn slice(self: *const MorphWeights) []const f32 {
+        return self.weights[0..self.count];
+    }
+};

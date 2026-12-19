@@ -87,9 +87,12 @@ pub const GltfPrimitive = struct {
 pub const GltfMesh = struct {
     name: ?[]u8 = null,
     primitives: []GltfPrimitive = &.{},
+    /// Default morph target weights from the mesh `weights` property, or `null` when absent. Owned.
+    weights: ?[]f32 = null,
 
     pub fn deinit(self: *GltfMesh, allocator: std.mem.Allocator) void {
         if (self.name) |n| allocator.free(n);
+        if (self.weights) |w| allocator.free(w);
         for (self.primitives) |*prim| prim.deinit(allocator);
         if (self.primitives.len > 0) allocator.free(self.primitives);
     }
@@ -985,6 +988,15 @@ fn loadGltfSceneInternal(
         for (mesh_items, 0..) |m_val, mi| {
             const m_obj = try jsonObject(m_val);
             meshes[mi].name = try optName(allocator, m_obj);
+            if (m_obj.get("weights")) |w_val| {
+                const w_items = try jsonArray(w_val);
+                const weights = try allocator.alloc(f32, w_items.len);
+                meshes[mi].weights = weights;
+                for (w_items, 0..) |item, wi| {
+                    weights[wi] = try jsonFloat(item);
+                    if (!std.math.isFinite(weights[wi])) return error.InvalidGltf;
+                }
+            }
             const prim_items = try jsonArray(m_obj.get("primitives") orelse return error.InvalidGltf);
             const prims = try allocator.alloc(GltfPrimitive, prim_items.len);
             var prim_count: usize = 0;
