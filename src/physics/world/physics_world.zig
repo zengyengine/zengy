@@ -65,6 +65,14 @@ pub const FailedEntityRecord = struct {
     reason: FailureReason,
 };
 
+/// Removes `key` from one of the `PhysicsService.pending_*` retry maps. Entity keys are never reused and Zig's hash
+/// map neither regrows nor reclaims the tombstone a removal leaves, so churn would end with no free slot and every
+/// missed lookup probing the whole table. These maps are empty whenever no backend operation is waiting for a
+/// retry, so the tombstones are dropped once the map becomes empty; an empty map has no order that could change.
+pub fn forgetPending(map: anytype, key: engine.EntityHandle) void {
+    if (map.remove(key) and map.count() == 0) map.clearRetainingCapacity();
+}
+
 /// Host-facing physics service (`engine.physics/1`).
 pub const PhysicsService = struct {
     allocator: std.mem.Allocator,
@@ -931,11 +939,11 @@ pub const PhysicsService = struct {
 
         if (self.live_bodies.fetchRemove(body_id)) |kv| {
             const entity = kv.value;
-            _ = self.pending_velocity.remove(entity);
+            forgetPending(&self.pending_velocity, entity);
             _ = self.last_solver_velocity.remove(entity);
             _ = self.entity_to_body.remove(entity);
-            _ = self.pending_collider_retries.remove(entity);
-            _ = self.pending_body_retries.remove(entity);
+            forgetPending(&self.pending_collider_retries, entity);
+            forgetPending(&self.pending_body_retries, entity);
 
             if (self.body_shape_assets.fetchRemove(body_id)) |skv| {
                 self.releaseShapeAsset(skv.value);
@@ -1037,7 +1045,7 @@ pub const PhysicsService = struct {
 
     /// Destroys the separate collider attached to `entity`, bumping its generation.
     pub fn destroyColliderForEntity(self: *PhysicsService, entity: engine.EntityHandle) void {
-        _ = self.pending_collider_retries.remove(entity);
+        forgetPending(&self.pending_collider_retries, entity);
         if (self.collider_to_body.fetchRemove(entity)) |bkv| {
             const bid = bkv.value;
             if (self.body_to_colliders.getPtr(bid)) |list| {
@@ -1121,7 +1129,7 @@ pub const PhysicsService = struct {
     /// Destroys the joint associated with `entity`, bumping its handle generation.
     pub fn destroyJointForEntity(self: *PhysicsService, entity: engine.EntityHandle) void {
         _ = self.failed_joints.remove(entity);
-        _ = self.pending_joint_retries.remove(entity);
+        forgetPending(&self.pending_joint_retries, entity);
         if (self.entity_to_joint.fetchRemove(entity)) |kv| {
             const jid = kv.value;
             _ = self.live_joints.remove(jid);

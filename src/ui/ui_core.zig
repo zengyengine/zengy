@@ -50,6 +50,13 @@ pub const runtime = @import("runtime.zig");
 /// Reusable UI component templates, scoped local IDs, slot injection, and lifecycle hooks.
 pub const template = @import("template.zig");
 
+/// Clamps a layout size between a style minimum and maximum. Unlike `std.math.clamp`, it accepts a lower
+/// bound above the upper one (a `min_width` wider than the space available or than `max_width`): the minimum
+/// wins, as in CSS. For ordered bounds the result is identical to `std.math.clamp`.
+fn clampSize(value: f32, lower: f32, upper: f32) f32 {
+    return @max(lower, @min(value, upper));
+}
+
 fn measureTextSimple(txt: []const u8, scale: f32) struct { width: f32, height: f32 } {
     const s = if (scale > 0.0) scale else 1.0;
     const adv = 4.4 * s;
@@ -1182,22 +1189,22 @@ pub const UiTree = struct {
         const node = &self.nodes.items[idx];
         const pad = node.style.resolvedPadding();
         switch (resolveWidthSpec(node.style)) {
-            .px => |px_w| return std.math.clamp(px_w, node.style.min_width, node.style.max_width),
-            .percent => |pct| return std.math.clamp(avail_w * (pct * 0.01), node.style.min_width, node.style.max_width),
+            .px => |px_w| return clampSize(px_w, node.style.min_width, node.style.max_width),
+            .percent => |pct| return clampSize(avail_w * (pct * 0.01), node.style.min_width, node.style.max_width),
             .grow => return avail_w,
             .auto => {
                 if (self.measure_hook) |mh| {
                     if (self.idOf(idx)) |nid| {
                         if (mh(self.hook_ctx, self, nid, avail_w, std.math.inf(f32))) |measured| {
-                            return std.math.clamp(@max(measured.width, node.style.min_width), node.style.min_width, @min(avail_w, node.style.max_width));
+                            return clampSize(@max(measured.width, node.style.min_width), node.style.min_width, @min(avail_w, node.style.max_width));
                         }
                     }
                 }
                 if (node.kind == .label or node.kind == .button) {
                     const txt_w = self.measureTextWidthForFont(self.resolveFontId(node.style), node.text, self.resolveUnscaledFontScale(node.style)) + pad.left + pad.right;
-                    return std.math.clamp(@max(txt_w, node.style.min_width), node.style.min_width, @min(avail_w, node.style.max_width));
+                    return clampSize(@max(txt_w, node.style.min_width), node.style.min_width, @min(avail_w, node.style.max_width));
                 }
-                return std.math.clamp(avail_w, node.style.min_width, node.style.max_width);
+                return clampSize(avail_w, node.style.min_width, node.style.max_width);
             },
         }
     }
@@ -1208,7 +1215,7 @@ pub const UiTree = struct {
         if (self.measure_hook) |mh| {
             if (self.idOf(c_idx)) |nid| {
                 if (mh(self.hook_ctx, self, nid, inner_w, std.math.inf(f32))) |measured| {
-                    return std.math.clamp(@max(measured.width, c_node.style.min_width), c_node.style.min_width, @min(inner_w, c_node.style.max_width));
+                    return clampSize(@max(measured.width, c_node.style.min_width), c_node.style.min_width, @min(inner_w, c_node.style.max_width));
                 }
             }
         }
@@ -1245,7 +1252,7 @@ pub const UiTree = struct {
             .grow => avail_w,
             .auto => if (hook_measured) |hm| hm.width else avail_w,
         };
-        const w = std.math.clamp(w_raw, style.min_width, style.max_width);
+        const w = clampSize(w_raw, style.min_width, style.max_width);
         const inner_w = @max(@as(f32, 0.0), w - pad.left - pad.right);
         const inner_h = @max(@as(f32, 0.0), avail_h - pad.top - pad.bottom);
 
@@ -1352,12 +1359,12 @@ pub const UiTree = struct {
 
                 const cell_x = (x + pad.left - scroll_x) + @as(f32, @floatFromInt(col_idx)) * (col_w + col_gap);
                 const span_w_raw = col_w * @as(f32, @floatFromInt(span)) + col_gap * @as(f32, @floatFromInt(span - 1));
-                const span_w = std.math.clamp(span_w_raw, c_node.style.min_width, c_node.style.max_width);
+                const span_w = clampSize(span_w_raw, c_node.style.min_width, c_node.style.max_width);
                 const span_h_raw = if (style.grid.cell_height) |ch|
                     ch * @as(f32, @floatFromInt(r_span)) + row_gap * @as(f32, @floatFromInt(r_span - 1))
                 else
                     inner_h;
-                const span_h = std.math.clamp(span_h_raw, c_node.style.min_height, c_node.style.max_height);
+                const span_h = clampSize(span_h_raw, c_node.style.min_height, c_node.style.max_height);
 
                 self.layoutNode(c_idx, cell_x, row_y, span_w, span_h);
                 const c_rect = self.nodes.items[c_idx].layout;
@@ -1393,8 +1400,8 @@ pub const UiTree = struct {
             }
         } else if (style.layout_mode == .radial) {
             const h_spec_resolved: f32 = switch (resolveHeightSpec(style)) {
-                .px => |px_h| std.math.clamp(px_h, style.min_height, style.max_height),
-                .percent => |pct| std.math.clamp(avail_h * (pct * 0.01), style.min_height, style.max_height),
+                .px => |px_h| clampSize(px_h, style.min_height, style.max_height),
+                .percent => |pct| clampSize(avail_h * (pct * 0.01), style.min_height, style.max_height),
                 .grow, .auto => avail_h,
             };
             const radial_inner_h = @max(@as(f32, 0.0), h_spec_resolved - pad.top - pad.bottom);
@@ -1550,7 +1557,7 @@ pub const UiTree = struct {
                 break :blk @max(style.min_height, content_h);
             },
         };
-        const computed_h = std.math.clamp(computed_h_raw, style.min_height, style.max_height);
+        const computed_h = clampSize(computed_h_raw, style.min_height, style.max_height);
 
         self.nodes.items[idx].layout = .{
             .x = x,

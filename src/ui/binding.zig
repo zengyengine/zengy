@@ -207,6 +207,17 @@ pub const BindingStore = struct {
         self.has_pending_unsubscribes = false;
     }
 
+    /// Liveness of a notification target recorded at `index`. While `notify_depth > 0` subscriptions are
+    /// only appended or marked dead, never moved, so the recorded index normally still names the target and
+    /// the check is O(1); otherwise it falls back to the token scan.
+    fn isTargetAlive(self: *const BindingStore, index: usize, token: SubscriptionToken) bool {
+        // Tokens are unique (the id/generation pair repeats only after 2^64 subscriptions).
+        if (index < self.subscriptions.items.len and self.subscriptions.items[index].token == token) {
+            return self.subscriptions.items[index].alive;
+        }
+        return self.isTokenAlive(token);
+    }
+
     fn isTokenAlive(self: *const BindingStore, token: SubscriptionToken) bool {
         for (self.subscriptions.items) |sub| {
             if (sub.token == token) return sub.alive;
@@ -248,15 +259,17 @@ pub const BindingStore = struct {
 
         var targets: std.ArrayList(struct {
             token: SubscriptionToken,
+            index: usize,
             cb: BindingListenerFn,
             ctx: ?*anyopaque,
         }) = .empty;
         defer targets.deinit(self.allocator);
-        for (self.subscriptions.items) |sub| {
+        for (self.subscriptions.items, 0..) |sub, index| {
             if (!sub.alive) continue;
             if (std.mem.eql(u8, sub.key, key)) {
                 try targets.append(self.allocator, .{
                     .token = sub.token,
+                    .index = index,
                     .cb = sub.cb,
                     .ctx = sub.ctx,
                 });
@@ -280,7 +293,7 @@ pub const BindingStore = struct {
 
             const val = entry.value;
             for (targets.items) |t| {
-                if (!self.isTokenAlive(t.token)) continue;
+                if (!self.isTargetAlive(t.index, t.token)) continue;
                 t.cb(t.ctx, key, val);
             }
         }

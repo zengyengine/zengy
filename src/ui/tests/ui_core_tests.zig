@@ -845,3 +845,12 @@ test "UiTree inline preedit respects alignment, multiline layout, and focus/comm
     try testing.expectEqualStrings("", tree.activePreedit());
     try testing.expectEqualStrings("line0\nabZcd\nline2", tree.nodes.items[multi].text);
 }
+
+test "auto-width row child with a min width wider than its container lays out without asserting" {
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+    const row = try tree.createNode(null, .{ .id = "row", .kind = .panel, .style = .{ .direction = .row, .width = 100 } });
+    const label = try tree.createNode(row, .{ .id = "wide", .kind = .label, .text = "Hi", .style = .{ .min_width = 150 } });
+    tree.layoutTree(800, 600);
+    try testing.expect(tree.nodes.items[label].layout.width >= 150);
+}

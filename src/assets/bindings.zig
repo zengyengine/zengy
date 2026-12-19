@@ -133,6 +133,8 @@ pub const EntityAssetBindings = struct {
     /// Entity bits mapped to the tokens that entity owns. Each slice is allocated by `allocator`, is never
     /// empty, and holds only tokens this scope adopted.
     entries: std.AutoHashMapUnmanaged(u64, []LeaseToken) = .empty,
+    /// Upper bound on the tombstones that removals from `entries` left behind (see `putEntryAssumeCapacity`).
+    entry_tombstones: usize = 0,
     observer: ?engine.World.DespawnObserverId = null,
     /// Incremented by every change to `entries`. A prepared write made under an older revision is rejected.
     revision: u64 = 0,
@@ -200,7 +202,7 @@ pub const EntityAssetBindings = struct {
     /// Releases the leases owned by `entity` now. Returns how many were released; tokens that
     /// were already released or revoked are skipped without error.
     pub fn releaseEntity(self: *EntityAssetBindings, entity: engine.EntityHandle) usize {
-        const removed = self.entries.fetchRemove(entity.toU64()) orelse return 0;
+        const removed = self.fetchRemoveEntry(entity.toU64()) orelse return 0;
         self.revision += 1;
         const released = releaseTokens(self.service, self.leases, removed.value);
         self.allocator.free(removed.value);
@@ -235,7 +237,7 @@ pub const EntityAssetBindings = struct {
     /// must be non-empty, must have been allocated with `allocator`, and `entity` must not be known yet.
     pub fn adopt(self: *EntityAssetBindings, entity: engine.EntityHandle, tokens: []LeaseToken) void {
         std.debug.assert(tokens.len > 0 and !self.entries.contains(entity.toU64()));
-        self.entries.putAssumeCapacity(entity.toU64(), tokens);
+        self.putEntryAssumeCapacity(entity.toU64(), tokens);
         self.revision += 1;
     }
 
@@ -513,6 +515,28 @@ pub const EntityAssetBindings = struct {
         return false;
     }
 
+    /// Removes `key` from `entries`, counting the tombstone the removal leaves.
+    fn fetchRemoveEntry(self: *EntityAssetBindings, key: u64) ?std.AutoHashMapUnmanaged(u64, []LeaseToken).KV {
+        const removed = self.entries.fetchRemove(key) orelse return null;
+        self.entry_tombstones += 1;
+        return removed;
+    }
+
+    /// Inserts into `entries`; the caller reserved the capacity. Entity keys carry a generation and are never reused,
+    /// so despawn churn would turn every free slot of the map into a tombstone (Zig's map does not regrow to drop
+    /// them), and each missed lookup, which every despawn in the World performs, would probe the whole table. The map
+    /// is rehashed in place (no allocation) once tombstones reach half of the slots without a live entry. Iteration
+    /// order is only used for whole-scope release and membership tests, so the rehash changes no result.
+    fn putEntryAssumeCapacity(self: *EntityAssetBindings, key: u64, tokens: []LeaseToken) void {
+        if (self.entry_tombstones != 0 and
+            self.entry_tombstones * 2 >= self.entries.capacity() - self.entries.count())
+        {
+            self.entries.rehash(std.hash_map.AutoContext(u64){});
+            self.entry_tombstones = 0;
+        }
+        self.entries.putAssumeCapacity(key, tokens);
+    }
+
     /// Installs `tokens` as the token list of `entity`; `null` removes the entry. Infallible because
     /// `planWrite` reserved the map capacity, and the revision check rules out an interleaved change.
     fn installTokens(self: *EntityAssetBindings, entity: engine.EntityHandle, tokens: ?[]LeaseToken) void {
@@ -522,9 +546,9 @@ pub const EntityAssetBindings = struct {
                 self.allocator.free(slot.*);
                 slot.* = fresh_tokens;
             } else {
-                self.entries.putAssumeCapacity(key, fresh_tokens);
+                self.putEntryAssumeCapacity(key, fresh_tokens);
             }
-        } else if (self.entries.fetchRemove(key)) |removed| {
+        } else if (self.fetchRemoveEntry(key)) |removed| {
             self.allocator.free(removed.value);
         }
         self.revision += 1;
@@ -556,7 +580,7 @@ pub const EntityAssetBindings = struct {
             if (count == 0) continue;
             const slots = try self.allocator.alloc(LeaseToken, count);
             @memset(slots, LeaseToken{});
-            self.entries.putAssumeCapacity(clone.toU64(), slots);
+            self.putEntryAssumeCapacity(clone.toU64(), slots);
         }
         self.revision += 1;
 
