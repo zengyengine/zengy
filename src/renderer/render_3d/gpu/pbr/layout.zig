@@ -244,16 +244,20 @@ pub const DrawOrderEntry = struct {
 
 /// Opaque draws first (front to back, double-sided last so single-sided batches stay together);
 /// transparent draws after them, back to front. Ties fall back to submission order, so the order is deterministic.
+/// A NaN depth sorts as infinitely far.
 pub fn drawOrderLess(_: void, a: DrawOrderEntry, b: DrawOrderEntry) bool {
+    // A NaN depth (non-finite transform) sorts as infinitely far so the comparison stays a strict total order.
+    const da = if (std.math.isNan(a.depth)) std.math.inf(f32) else a.depth;
+    const db = if (std.math.isNan(b.depth)) std.math.inf(f32) else b.depth;
     if (a.blend != b.blend) return !a.blend;
     if (a.blend) {
-        if (a.depth != b.depth) return a.depth > b.depth;
+        if (da != db) return da > db;
         return a.index < b.index;
     }
     if (a.batchable != b.batchable) return a.batchable;
     if (a.batchable and a.batch_key != b.batch_key) return a.batch_key < b.batch_key;
     if (a.double_sided != b.double_sided) return !a.double_sided;
-    if (a.depth != b.depth) return a.depth < b.depth;
+    if (da != db) return da < db;
     return a.index < b.index;
 }
 
@@ -328,3 +332,25 @@ pub const ShadowDrawKind = enum {
 
 /// Uniforms for `froxel_integrate.frag`.
 pub const FroxelIntegrateParams = extern struct { inv_view_proj: [16]f32, cam_max: [4]f32, dimensions: [4]f32 };
+
+test "drawOrderLess is a strict total order when a draw depth is NaN" {
+    const nan = std.math.nan(f32);
+    var entries = [_]DrawOrderEntry{
+        .{ .index = 0, .depth = 9.0, .blend = true, .double_sided = false },
+        .{ .index = 1, .depth = nan, .blend = true, .double_sided = false },
+        .{ .index = 2, .depth = 100.0, .blend = true, .double_sided = false },
+        .{ .index = 3, .depth = 25.0, .blend = true, .double_sided = false },
+        .{ .index = 4, .depth = 400.0, .blend = false, .double_sided = false },
+        .{ .index = 5, .depth = nan, .blend = false, .double_sided = false },
+        .{ .index = 6, .depth = 100.0, .blend = false, .double_sided = false },
+    };
+    // Distinct draws must compare in exactly one direction, or sorting is undefined.
+    for (entries) |a| for (entries) |b| {
+        if (a.index == b.index) continue;
+        try std.testing.expect(drawOrderLess({}, a, b) != drawOrderLess({}, b, a));
+    };
+    std.mem.sortUnstable(DrawOrderEntry, &entries, {}, drawOrderLess);
+    // NaN sorts as infinitely far: last among opaque (front to back), first among transparent (back to front).
+    const expected = [_]u32{ 6, 4, 5, 1, 2, 3, 0 };
+    for (expected, entries) |index, entry| try std.testing.expectEqual(index, entry.index);
+}

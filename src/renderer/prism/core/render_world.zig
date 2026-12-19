@@ -30,6 +30,7 @@ pub const QueueEntry = struct {
     pipeline_key: u64,
     material_handle: u32,
     mesh_asset: u64,
+    /// Squared distance from the camera to the bounds center; a NaN distance is stored as +inf.
     dist_sq: f32,
 };
 
@@ -200,7 +201,9 @@ pub const RenderWorld = struct {
                 .pipeline_key = inst.pipeline_key,
                 .material_handle = inst.material_handle,
                 .mesh_asset = inst.mesh_asset,
-                .dist_sq = dx * dx + dy * dy + dz * dz,
+                // A NaN distance (non-finite bounds) would compare unordered with everything and break the
+                // sorts' strict weak ordering, so it is queued as infinitely far.
+                .dist_sq = depthSortKey(dx * dx + dy * dy + dz * dz),
             };
             if (inst.is_transparent) {
                 try transparent_out.append(allocator, entry);
@@ -290,4 +293,8 @@ fn sphereInFrustum(planes: [6][4]f32, center: [3]f32, radius: f32) bool {
         if (dist < -radius) return false;
     }
     return true;
+}
+
+fn depthSortKey(distance_sq: f32) f32 {
+    return if (std.math.isNan(distance_sq)) std.math.inf(f32) else distance_sq;
 }
