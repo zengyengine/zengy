@@ -18,6 +18,37 @@ pub const AnimationClock = enum {
     fixed,
 };
 
+/// How an `AnimationPlayer` combines the weights of its active clips into a target's pose.
+pub const AnimationBlendMode = enum {
+    /// Clip weights are relative: each property is the weighted average of the active clips that animate it,
+    /// divided by their total weight, so a single clip at any positive weight is applied in full. Properties no
+    /// active clip animates keep their current value. This matches Bevy's blend nodes and Godot's default mixer.
+    normalized,
+    /// Clip weights are absolute and accumulate on top of the target's rest pose (`AnimationRestPose`, or
+    /// `MorphWeights.rest_weights` for morph weights), like Godot's deterministic `AnimationMixer`. With total
+    /// weight `w` of all active clips, each property is `blend(rest, average, min(w, 1))`, where `average` is the
+    /// weighted average over every active clip and a clip that does not animate the property contributes the
+    /// rest value at its weight. So `w < 1` stays partly at rest, `w == 0` yields the rest pose, and `w > 1`
+    /// is normalized exactly like `.normalized` (except for the rest contribution of clips missing the track).
+    /// Only properties animated by at least one active clip (of any weight) are written; a player with no
+    /// active clips writes nothing. Rotations blend with shortest-path slerp. `AnimationGraph` evaluation and
+    /// `Animator` controllers ignore this mode.
+    from_rest,
+};
+
+/// Rest (initial) local pose of an animated node, used by `AnimationBlendMode.from_rest` players.
+///
+/// `spawnGltfScene` sets it on every node that receives an `AnimationTarget`, copied from the node's initial
+/// `LocalTransform3D`. Place it next to an `AnimationTarget` for hand-built hierarchies. A target without this
+/// component uses the identity TRS (zero translation, identity rotation, unit scale) as its rest pose.
+/// `.normalized` players ignore it.
+pub const AnimationRestPose = struct {
+    translation: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    /// Unit quaternion in `(x, y, z, w)` layout.
+    rotation: [4]f32 = .{ 0.0, 0.0, 0.0, 1.0 },
+    scale: [3]f32 = .{ 1.0, 1.0, 1.0 },
+};
+
 /// Single active clip instance playing on an `AnimationPlayer`.
 pub const ActiveAnimation = struct {
     clip_id: u64 = 0,
@@ -40,6 +71,8 @@ pub const AnimationPlayer = struct {
     pub const MAX_ACTIVE: usize = 8;
 
     clock: AnimationClock = .frame,
+    /// How active clip weights combine; `.normalized` (relative weights) by default. See `AnimationBlendMode`.
+    blend_mode: AnimationBlendMode = .normalized,
     active: [MAX_ACTIVE]ActiveAnimation = @splat(.{}),
     active_count: usize = 0,
 
@@ -268,7 +301,9 @@ pub const AnimationTarget = struct {
 /// Place it next to an `AnimationTarget`. Each frame the player's active clips that have a weights track
 /// for that target (`AnimationClip.addWeightsTrack`) are sampled and blended by clip weight, normalized by
 /// the total weight of the clips that animate each morph, exactly like translations. Morphs no active clip
-/// animates keep their value, and `count` grows to cover every animated morph. `AnimationGraph` nodes and
+/// animates keep their value, and `count` grows to cover every animated morph. For a player in
+/// `AnimationBlendMode.from_rest` the blend accumulates on top of `rest_weights` instead, exactly like the
+/// TRS properties accumulate on top of `AnimationRestPose`. `AnimationGraph` nodes and
 /// `Animator` controllers do not drive morph weights.
 ///
 /// Fixed capacity: at most `MAX_WEIGHTS` weights are stored; weights of further morph targets are dropped.
@@ -280,12 +315,18 @@ pub const MorphWeights = struct {
     weights: [MAX_WEIGHTS]f32 = @splat(0.0),
     /// Number of valid entries at the start of `weights`.
     count: usize = 0,
+    /// Rest weight of each morph target, used only by `AnimationBlendMode.from_rest` players. `fromSlice`
+    /// and `spawnGltfScene` (from the glTF mesh default `weights`) seed it with the initial weights; entries
+    /// that were never seeded are `0.0`, the glTF default. The apply systems never write it.
+    rest_weights: [MAX_WEIGHTS]f32 = @splat(0.0),
 
-    /// Builds a component holding the first `MAX_WEIGHTS` entries of `values`.
+    /// Builds a component holding the first `MAX_WEIGHTS` entries of `values` as both the current weights and
+    /// the rest weights.
     pub fn fromSlice(values: []const f32) MorphWeights {
         var out = MorphWeights{};
         out.count = @min(values.len, MAX_WEIGHTS);
         @memcpy(out.weights[0..out.count], values[0..out.count]);
+        @memcpy(out.rest_weights[0..out.count], values[0..out.count]);
         return out;
     }
 

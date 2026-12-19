@@ -1532,8 +1532,10 @@ fn vecDist(a: [3]f32, b: [3]f32) f32 {
 /// Transactionally instantiates the selected glTF scene (defaulting to `gltf_scene.default_scene`)
 /// into `world`, spawning only nodes reachable from that scene's roots and retaining `scene_handle`.
 /// Rolls back all spawned entities and releases `scene_handle` if any allocation or ECS step fails.
+/// With animations, every node that gets an `animation.AnimationTarget` also gets an
+/// `animation.AnimationRestPose` copied from its initial `LocalTransform3D`.
 /// A node whose mesh has morph targets (or default mesh `weights`) gets an `animation.MorphWeights`
-/// initialized from the mesh `weights`, and glTF `weights` animation channels become clip weights
+/// whose current and rest weights are initialized from the mesh `weights`, and glTF `weights` animation channels become clip weights
 /// tracks that the `AnimationPlayer` writes into it. Meshes are not morph-deformed on the GPU; the
 /// weights are data for a renderer to consume.
 pub fn spawnGltfScene(
@@ -1733,6 +1735,7 @@ pub fn spawnGltfScene(
                     if (gmesh.weights) |w| {
                         const n = @min(w.len, morph.count);
                         @memcpy(morph.weights[0..n], w[0..n]);
+                        @memcpy(morph.rest_weights[0..n], w[0..n]);
                     }
                     try world.set(parent_ent, animation.MorphWeights, morph);
                 }
@@ -1851,6 +1854,13 @@ pub fn spawnGltfScene(
                 try used_target_ids.put(allocator, tid, {});
                 node_target_ids[ni] = tid;
                 try world.set(node_entities[ni].?, animation.AnimationTarget, .{ .id = node_target_ids[ni], .player = re });
+                // `AnimationBlendMode.from_rest` players blend on top of the node's initial transform.
+                const rest_lxf: scene.incremental.LocalTransform3D = if (world.getConst(node_entities[ni].?, scene.incremental.LocalTransform3D)) |l| l.* else .{};
+                try world.set(node_entities[ni].?, animation.AnimationRestPose, .{
+                    .translation = rest_lxf.translation,
+                    .rotation = rest_lxf.rotation,
+                    .scale = rest_lxf.scale,
+                });
             }
 
             if (opts.animation_service) |anim_svc| {

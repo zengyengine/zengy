@@ -1517,6 +1517,16 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
             }
         }
 
+        if (player.blend_mode == .from_rest) {
+            const rest = restPoseOf(ctx.world, row.entity);
+            const res = blendFromRest(svc, player, target.id, rest) orelse continue;
+            const lxf = row.write(LocalTransform3D);
+            if (res.has_translation) lxf.translation = res.pose.translation;
+            if (res.has_rotation) lxf.rotation = res.pose.rotation;
+            if (res.has_scale) lxf.scale = res.pose.scale;
+            continue;
+        }
+
         var sum_t = [3]f32{ 0, 0, 0 };
         var w_t: f32 = 0.0;
         var sum_s = [3]f32{ 0, 0, 0 };
@@ -1566,6 +1576,78 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
     }
 }
 
+/// Rest pose of `entity` from its `AnimationRestPose`, or the identity TRS when it has none.
+fn restPoseOf(world: *engine.World, entity: engine.EntityHandle) pose_mod.BonePose {
+    const rp = world.getConst(entity, player_mod.AnimationRestPose) orelse return pose_mod.BonePose.identity;
+    return .{ .translation = rp.translation, .rotation = rp.rotation, .scale = rp.scale };
+}
+
+/// Clip weight as used by `.from_rest` blending: non-finite and negative weights count as `0.0`.
+fn fromRestWeight(weight: f32) f32 {
+    return if (std.math.isFinite(weight) and weight > 0.0) weight else 0.0;
+}
+
+const FromRestResult = struct {
+    pose: pose_mod.BonePose,
+    has_translation: bool = false,
+    has_rotation: bool = false,
+    has_scale: bool = false,
+};
+
+/// Blends the active clips of a `.from_rest` player for `target_id` on top of `rest`.
+///
+/// Every registered active clip counts toward the total weight `w`; a clip without a track for a property
+/// contributes the rest value of that property. The weighted average is then blended from `rest` by
+/// `min(w, 1)`. Returns `null` when no active clip animates any TRS property of `target_id`.
+fn blendFromRest(
+    svc: *const AnimationService,
+    player: *const player_mod.AnimationPlayer,
+    target_id: clip_mod.TargetId,
+    rest: pose_mod.BonePose,
+) ?FromRestResult {
+    var out = FromRestResult{ .pose = rest };
+    var samples: [player_mod.AnimationPlayer.MAX_ACTIVE]clip_mod.TargetSample = undefined;
+    var weights: [player_mod.AnimationPlayer.MAX_ACTIVE]f32 = undefined;
+    var n: usize = 0;
+    var total_w: f32 = 0.0;
+    for (player.active[0..player.active_count]) |act| {
+        const c = svc.getClip(act.clip_id) orelse continue;
+        const sample = c.sampleTarget(target_id, act.seek_time);
+        out.has_translation = out.has_translation or sample.has_translation;
+        out.has_rotation = out.has_rotation or sample.has_rotation;
+        out.has_scale = out.has_scale or sample.has_scale;
+        samples[n] = sample;
+        weights[n] = fromRestWeight(act.weight);
+        total_w += weights[n];
+        n += 1;
+    }
+    if (!out.has_translation and !out.has_rotation and !out.has_scale) return null;
+    if (total_w <= 0.0) return out;
+
+    var avg = rest;
+    var sum_t = [3]f32{ 0, 0, 0 };
+    var sum_s = [3]f32{ 0, 0, 0 };
+    var w_r: f32 = 0.0;
+    for (samples[0..n], weights[0..n]) |sample, w| {
+        if (w <= 0.0) continue;
+        const t = if (sample.has_translation) sample.translation else rest.translation;
+        const sc = if (sample.has_scale) sample.scale else rest.scale;
+        const r = if (sample.has_rotation) sample.rotation else rest.rotation;
+        for (0..3) |k| {
+            sum_t[k] += t[k] * w;
+            sum_s[k] += sc[k] * w;
+        }
+        // Incremental weighted slerp: after each step `avg.rotation` is the weighted average so far.
+        avg.rotation = if (w_r == 0.0) pose_mod.normalizeQuat(r) else pose_mod.slerpShortestPath(avg.rotation, r, w / (w_r + w));
+        w_r += w;
+    }
+    avg.translation = .{ sum_t[0] / total_w, sum_t[1] / total_w, sum_t[2] / total_w };
+    avg.scale = .{ sum_s[0] / total_w, sum_s[1] / total_w, sum_s[2] / total_w };
+    // A total weight of at least 1 is normalized; below 1 the remainder stays at the rest pose.
+    out.pose = if (total_w >= 1.0) avg else pose_mod.blendPose(rest, avg, total_w);
+    return out;
+}
+
 /// Writes blended morph target weights of the active clips of `clock` players into `MorphWeights`.
 fn applyMorphWeights(ctx: *engine.SystemContext, svc: *const AnimationService, clock: player_mod.AnimationClock) !void {
     const max = player_mod.MorphWeights.MAX_WEIGHTS;
@@ -1583,6 +1665,35 @@ fn applyMorphWeights(ctx: *engine.SystemContext, svc: *const AnimationService, c
         var totals: [max]f32 = @splat(0.0);
         var sample: [max]f32 = undefined;
         var animated: usize = 0;
+        if (player.blend_mode == .from_rest) {
+            // Clips of any weight mark a morph as driven; clips missing a morph contribute its rest weight.
+            var total_w: f32 = 0.0;
+            for (player.active[0..player.active_count]) |act| {
+                const c = svc.getClip(act.clip_id) orelse continue;
+                const w = fromRestWeight(act.weight);
+                total_w += w;
+                const n = c.sampleWeights(target.id, act.seek_time, &sample);
+                for (0..n) |k| {
+                    sums[k] += sample[k] * w;
+                    totals[k] += w;
+                }
+                animated = @max(animated, n);
+            }
+            if (animated == 0) continue;
+
+            const mw = row.write(player_mod.MorphWeights);
+            for (0..animated) |k| {
+                const rest = mw.rest_weights[k];
+                if (total_w <= 0.0) {
+                    mw.weights[k] = rest;
+                    continue;
+                }
+                const avg = (sums[k] + (total_w - totals[k]) * rest) / total_w;
+                mw.weights[k] = if (total_w >= 1.0) avg else rest + (avg - rest) * total_w;
+            }
+            mw.count = @max(mw.count, animated);
+            continue;
+        }
         for (player.active[0..player.active_count]) |act| {
             if (!std.math.isFinite(act.weight) or act.weight <= 0.0) continue;
             const c = svc.getClip(act.clip_id) orelse continue;

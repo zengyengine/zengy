@@ -1,5 +1,6 @@
 //! Regression tests for glTF import bugs found in the 0.4 audit: primitive modes, quantized animation
-//! outputs, node matrices that mirror or collapse an axis, and animation targets of nodes sharing a name.
+//! outputs, node matrices that mirror or collapse an axis, and animation targets of nodes sharing a name;
+//! plus the `AnimationRestPose` every animation target receives at spawn.
 
 const std = @import("std");
 const testing = std.testing;
@@ -170,6 +171,48 @@ test "glTF sibling nodes with the same name get distinct AnimationTarget ids" {
     try testing.expect(clip.sampleTarget(tid_a, 1.0).has_translation);
     // Only node 1 is animated; node 2 must not follow its track.
     try testing.expect(!clip.sampleTarget(tid_b, 1.0).has_translation);
+}
+
+test "glTF animation targets get an AnimationRestPose copied from their initial transform" {
+    var bin: [32]u8 = @splat(0);
+    writeF32s(bin[0..8], &.{ 0.0, 1.0 });
+    writeF32s(bin[20..24], &.{5.0});
+    const src = try gltfWithBuffer(&bin,
+        \\  "scene": 0,
+        \\  "scenes": [{ "nodes": [0] }],
+        \\  "nodes": [
+        \\    { "name": "Root", "children": [1], "translation": [1, 2, 3], "rotation": [0, 0, 0.6, 0.8], "scale": [2, 2, 2] },
+        \\    { "name": "Arm", "translation": [0, 4, 0] }
+        \\  ],
+        \\  "bufferViews": [{ "buffer": 0, "byteLength": 8 }, { "buffer": 0, "byteOffset": 8, "byteLength": 24 }],
+        \\  "accessors": [
+        \\    { "bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR" },
+        \\    { "bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC3" }
+        \\  ],
+        \\  "animations": [{ "samplers": [{ "input": 0, "output": 1 }],
+        \\    "channels": [{ "sampler": 0, "target": { "node": 1, "path": "translation" } }] }]
+    );
+    defer testing.allocator.free(src);
+    var sp: Spawned = undefined;
+    try sp.spawn(src);
+    defer sp.deinit();
+
+    // Both the animated node and its un-animated parent are targets, so both carry a rest pose.
+    for ([_]usize{ 0, 1 }) |ni| {
+        const ent = sp.inst.getNodeEntity(ni).?;
+        try testing.expect(sp.world.getConst(ent, animation.AnimationTarget) != null);
+        const local = sp.world.getConst(ent, scene.incremental.LocalTransform3D).?;
+        const rest = sp.world.getConst(ent, animation.AnimationRestPose).?;
+        try testing.expectEqualSlices(f32, &local.translation, &rest.translation);
+        try testing.expectEqualSlices(f32, &local.rotation, &rest.rotation);
+        try testing.expectEqualSlices(f32, &local.scale, &rest.scale);
+    }
+    const root_rest = sp.world.getConst(sp.inst.getNodeEntity(0).?, animation.AnimationRestPose).?;
+    try testing.expectEqualSlices(f32, &.{ 1, 2, 3 }, &root_rest.translation);
+    try testing.expectEqualSlices(f32, &.{ 0, 0, 0.6, 0.8 }, &root_rest.rotation);
+    try testing.expectEqualSlices(f32, &.{ 2, 2, 2 }, &root_rest.scale);
+    const arm_rest = sp.world.getConst(sp.inst.getNodeEntity(1).?, animation.AnimationRestPose).?;
+    try testing.expectEqualSlices(f32, &.{ 0, 4, 0 }, &arm_rest.translation);
 }
 
 test "glTF LINES primitives are tagged and not drawn as triangles" {

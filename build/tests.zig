@@ -223,6 +223,11 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "scene", .mod = mods.scene_mod },
         .{ .name = "animation", .mod = animation_mod },
     }, null);
+    addModuleTest(b, animation_tests_step, "src/animation/tests/animation_blend_from_rest_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = mods.scene_mod },
+        .{ .name = "animation", .mod = animation_mod },
+    }, null);
     addModuleTest(b, animation_tests_step, "src/animation/tests/animation_correctness_audit_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "scene", .mod = mods.scene_mod },
