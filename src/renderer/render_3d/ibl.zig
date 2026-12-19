@@ -529,11 +529,13 @@ pub fn generateBrdfLutRgba8(allocator: std.mem.Allocator, size: u32) ![]u8 {
                     2.0 * v_dot_h * H[2] - V[2],
                 };
                 const n_dot_l = @max(L[2], 0.0);
-                const n_dot_h = @max(H[2], 0.0);
                 if (n_dot_l > 0.0) {
                     const alpha = roughness * roughness;
-                    const g = brdf_math.smithGgxCorrelated(n_dot_v, n_dot_l, alpha * alpha);
-                    const g_vis = (g * v_dot_h) / @max(n_dot_h * n_dot_v, 1e-4);
+                    const alpha2 = alpha * alpha;
+                    const g = brdf_math.smithGgxCorrelated(n_dot_v, n_dot_l, alpha2);
+                    // VNDF sampling: BRDF * cos / pdf = F * G2 / G1(V). The `G * VdotH / (NdotH * NdotV)` weight
+                    // belongs to plain NDF sampling and overestimates the split-sum terms with these samples.
+                    const g_vis = g / @max(brdf_math.smithGgxOne(n_dot_v, alpha2), 1e-8);
                     const fc = std.math.pow(f32, 1.0 - v_dot_h, 5.0);
                     a_sum += (1.0 - fc) * g_vis;
                     b_sum += fc * g_vis;
@@ -1079,4 +1081,21 @@ test "buildPrefilteredEnvMips returns an empty chain for zero levels" {
     const mips = try buildPrefilteredEnvMips(std.testing.allocator, &pixels, 4, 2, 0);
     defer std.testing.allocator.free(mips);
     try std.testing.expectEqual(@as(usize, 0), mips.len);
+}
+
+test "generateBrdfLutRgba8 matches the GGX white-furnace directional albedo" {
+    const size: u32 = 32;
+    const lut = try generateBrdfLutRgba8(std.testing.allocator, size);
+    defer std.testing.allocator.free(lut);
+    // With F0 = 1 the split-sum terms add up to the directional albedo of the specular lobe, which is at most 1.
+    for ([_]u32{ 4, 12, 20, 28, 31 }) |y| {
+        for ([_]u32{ 2, 8, 16, 30 }) |x| {
+            const roughness = (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(size));
+            const n_dot_v = (@as(f32, @floatFromInt(x)) + 0.5) / @as(f32, @floatFromInt(size));
+            const idx = (y * size + x) * 4;
+            const albedo = (@as(f32, @floatFromInt(lut[idx])) + @as(f32, @floatFromInt(lut[idx + 1]))) / 255.0;
+            const reference = brdf_math.whiteFurnaceReflectance(roughness, n_dot_v, 4096);
+            try std.testing.expectApproxEqAbs(reference, albedo, 0.03);
+        }
+    }
 }
