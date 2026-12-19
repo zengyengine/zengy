@@ -26,8 +26,15 @@ pub const Mesh = struct {
     skin_buffer: ?gpu.BufferHandle = null,
     index_buffer: gpu.BufferHandle,
     index_count: u32,
-    /// Bounding sphere in model space, used by shadow caster culling.
+    /// Bounding sphere in model space, used by shadow caster culling (grown by the morph displacements).
     bounds: shadow_cull.Sphere,
+    /// Storage buffer of morph target displacements in the `gltf.MorphTargets.packGpuDisplacements` layout,
+    /// or null for meshes without morph targets. Morph meshes always have a `skin_buffer`.
+    morph_buffer: ?gpu.BufferHandle = null,
+    /// Size of `morph_buffer` in bytes.
+    morph_buffer_size: u64 = 0,
+    /// Number of morph targets stored in `morph_buffer`.
+    morph_target_count: u32 = 0,
 };
 
 pub const QueuedMesh = struct {
@@ -162,6 +169,7 @@ pub const Renderer3D = struct {
         return self.createMeshInternal(device, vertex_bytes, null, indices);
     }
 
+    /// Uploads a skinned mesh: 32-byte vertices plus one 32-byte skin vertex (`u32x4` joints, `f32x4` weights) each.
     pub fn createSkinnedMesh(
         self: *Renderer3D,
         device: gpu.GpuDevice,
@@ -170,6 +178,33 @@ pub const Renderer3D = struct {
         indices: []const u32,
     ) !MeshHandle {
         return self.createMeshInternal(device, vertex_bytes, skin_bytes, indices);
+    }
+
+    /// Uploads a mesh with morph targets. `skin_bytes` holds one skin vertex per vertex (all-zero weights for a
+    /// mesh without a skin, which the skinning shaders treat as the identity). `morph_bytes` is the
+    /// `gltf.MorphTargets.packGpuDisplacements` buffer of `target_count` targets. `bounds_growth` (model units) is
+    /// added to the bind-pose bounding sphere so shadow culling stays conservative for weights in `[-1, 1]`.
+    pub fn createMorphMesh(
+        self: *Renderer3D,
+        device: gpu.GpuDevice,
+        vertex_bytes: []const u8,
+        skin_bytes: []const u8,
+        indices: []const u32,
+        morph_bytes: []const u8,
+        target_count: u32,
+        bounds_growth: f32,
+    ) !MeshHandle {
+        if (skin_bytes.len == 0 or morph_bytes.len < 16 or morph_bytes.len % 16 != 0 or target_count == 0) return error.InvalidMorphData;
+        const mb = try device.createBuffer(.{ .label = "mesh morph targets", .size = morph_bytes.len, .usage = .{ .storage = true, .copy_dst = true } });
+        errdefer device.destroyBuffer(mb);
+        try device.writeBuffer(mb, 0, morph_bytes);
+        const handle = try self.createMeshInternal(device, vertex_bytes, skin_bytes, indices);
+        const mesh = self.meshes.get(handle).?;
+        mesh.morph_buffer = mb;
+        mesh.morph_buffer_size = morph_bytes.len;
+        mesh.morph_target_count = target_count;
+        mesh.bounds.radius += @max(bounds_growth, 0);
+        return handle;
     }
 
     fn createMeshInternal(
@@ -211,6 +246,7 @@ pub const Renderer3D = struct {
     pub fn destroyMesh(self: *Renderer3D, device: gpu.GpuDevice, handle: MeshHandle) void {
         const mesh = self.meshes.release(handle) orelse return;
         device.destroyBuffer(mesh.index_buffer);
+        if (mesh.morph_buffer) |mb| device.destroyBuffer(mb);
         if (mesh.skin_buffer) |sb| device.destroyBuffer(sb);
         device.destroyBuffer(mesh.vertex_buffer);
     }
@@ -265,6 +301,8 @@ pub const Renderer3D = struct {
         }
         for (self.meshes.slots.items) |slot| if (slot.alive) {
             device.destroyBuffer(slot.value.index_buffer);
+            if (slot.value.morph_buffer) |mb| device.destroyBuffer(mb);
+            if (slot.value.skin_buffer) |sb| device.destroyBuffer(sb);
             device.destroyBuffer(slot.value.vertex_buffer);
         };
         self.meshes.deinit(self.allocator);

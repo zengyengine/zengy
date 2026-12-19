@@ -204,6 +204,53 @@ test "packGpuDisplacements writes a header and target-major position/normal pair
     try testing.expectEqual([4]f32{ 1, 0, 0, 0 }, buf[4]);
 }
 
+/// Line-for-line Zig mirror of `applyMorphTargets` in `pbr_skinned_morph_vs.wgsl`, reading the packed buffer.
+fn shaderMorph(deltas: []const [4]f32, weights: []const f32, weight_offset: u32, weight_count: u32, vertex_index: u32, pos: [3]f32, normal: [3]f32) [2][3]f32 {
+    var out = [2][3]f32{ pos, normal };
+    const header = [2]u32{ @bitCast(deltas[0][0]), @bitCast(deltas[0][1]) };
+    const vertex_count = header[1];
+    if (weight_count == 0 or vertex_index >= vertex_count) return out;
+    const target_count = @min(header[0], weight_count);
+    var t: u32 = 0;
+    while (t < target_count) : (t += 1) {
+        const w = weights[weight_offset + t];
+        if (w != 0.0) {
+            const base = 1 + (t * vertex_count + vertex_index) * 2;
+            for (0..3) |c| {
+                out[0][c] += w * deltas[base][c];
+                out[1][c] += w * deltas[base + 1][c];
+            }
+        }
+    }
+    return out;
+}
+
+test "the shader's packed-buffer indexing reproduces applyMorphTargetsCpu" {
+    const src = try morphTargetsGltf(0);
+    defer testing.allocator.free(src);
+    var sc = try gltf.loadGltfSceneFromMemory(testing.allocator, src, &.{});
+    defer sc.deinit();
+    const prim = sc.meshes[0].primitives[0];
+    const mt = &prim.morph_targets.?;
+    var packed_buf: [13][4]f32 = undefined;
+    mt.packGpuDisplacements(&packed_buf);
+
+    // Weights live at an offset inside a frame-wide weight buffer, as in the renderer.
+    const frame_weights = [_]f32{ 9, 9, 9, 0.5, 1.0, 9 };
+    var expected: [3]gltf.Vertex3D = undefined;
+    gltf.applyMorphTargetsCpu(prim.mesh_data.vertices, mt, frame_weights[3..5], &expected);
+    for (prim.mesh_data.vertices, 0..) |v, vi| {
+        const r = shaderMorph(&packed_buf, &frame_weights, 3, 2, @intCast(vi), .{ v.x, v.y, v.z }, .{ v.nx, v.ny, v.nz });
+        try expectVec3(.{ expected[vi].x, expected[vi].y, expected[vi].z }, r[0]);
+        const len = @sqrt(r[1][0] * r[1][0] + r[1][1] * r[1][1] + r[1][2] * r[1][2]);
+        try expectVec3(.{ expected[vi].nx, expected[vi].ny, expected[vi].nz }, .{ r[1][0] / len, r[1][1] / len, r[1][2] / len });
+    }
+    // A zero weight count (meshes drawn without weights) and out-of-range vertices are untouched.
+    const v0 = prim.mesh_data.vertices[2];
+    try testing.expectEqual([2][3]f32{ .{ v0.x, v0.y, v0.z }, .{ v0.nx, v0.ny, v0.nz } }, shaderMorph(&packed_buf, &frame_weights, 3, 0, 2, .{ v0.x, v0.y, v0.z }, .{ v0.nx, v0.ny, v0.nz }));
+    try testing.expectEqual([2][3]f32{ .{ 1, 2, 3 }, .{ 0, 0, 1 } }, shaderMorph(&packed_buf, &frame_weights, 3, 2, 3, .{ 1, 2, 3 }, .{ 0, 0, 1 }));
+}
+
 const UploadCapture = struct {
     morph_uploads: usize = 0,
     plain_uploads: usize = 0,

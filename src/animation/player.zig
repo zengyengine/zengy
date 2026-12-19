@@ -307,7 +307,9 @@ pub const AnimationTarget = struct {
 /// `Animator` controllers do not drive morph weights.
 ///
 /// Fixed capacity: at most `MAX_WEIGHTS` weights are stored; weights of further morph targets are dropped.
-/// The engine does not deform meshes with these weights: they are data for a renderer or game code to consume.
+/// The animation module only writes the weights. When the 3D renderer is present, its extraction forwards them
+/// with each draw of the mesh (also to the primitive entities bound by `render_3d.MorphWeightsBinding` or a skin
+/// binding) and the PBR backend deforms meshes uploaded with glTF morph targets in its vertex shaders.
 pub const MorphWeights = struct {
     /// Maximum number of morph target weights stored per component.
     pub const MAX_WEIGHTS: usize = 64;

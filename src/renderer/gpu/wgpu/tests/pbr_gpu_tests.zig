@@ -211,6 +211,80 @@ test "lit cube: sun-facing top is brighter than the side and the sky shows behin
     try std.testing.expect(luma(top) > luma(sky) * 0.5);
 }
 
+test "morph target weights move a mesh in the lit pass, depth prepass and shadow pass" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+
+    // One target that shifts every vertex 2.5 units to the right; normals unchanged.
+    const n = cube.vertices.len;
+    const positions = try std.testing.allocator.alloc([3]f32, n);
+    defer std.testing.allocator.free(positions);
+    const normals = try std.testing.allocator.alloc([3]f32, n);
+    defer std.testing.allocator.free(normals);
+    @memset(positions, .{ 2.5, 0, 0 });
+    @memset(normals, .{ 0, 0, 0 });
+    const targets = render_3d.gltf.MorphTargets{ .target_count = 1, .vertex_count = n, .positions = positions, .normals = normals };
+    const packed_targets = try std.testing.allocator.alloc([4]f32, targets.gpuDisplacementLen());
+    defer std.testing.allocator.free(packed_targets);
+    targets.packGpuDisplacements(packed_targets);
+    const skin = try std.testing.allocator.alloc([8]u32, n);
+    defer std.testing.allocator.free(skin);
+    @memset(skin, @splat(0));
+    const mesh = try f.r3d.createMorphMesh(
+        f.g,
+        std.mem.sliceAsBytes(cube.vertices),
+        std.mem.sliceAsBytes(skin),
+        cube.indices,
+        std.mem.sliceAsBytes(packed_targets),
+        1,
+        targets.maxDisplacementSum(),
+    );
+
+    var lights = sun;
+    lights[0].shadows_enabled = true;
+    var frames: [2][]u8 = undefined;
+    var rendered: usize = 0;
+    defer for (frames[0..rendered]) |pixels| std.testing.allocator.free(pixels);
+    for ([_]f32{ 0.0, 1.0 }, 0..) |weight, i| {
+        var data = sceneFrame(.{ 0, 0, 6.0 }, 1.0);
+        data.directional_lights = &lights;
+        data.post_process.bloom.enabled = false;
+        data.post_process.tonemap_mode = .neutral;
+        const backend = f.renderer.vtable();
+        try backend.beginPbrFrame(backend.ctx, &data);
+        const model = math3d.Mat4.identity();
+        const weights = [_]f32{weight};
+        backend.setMorphWeights.?(backend.ctx, &weights);
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+        backend.setMorphWeights.?(backend.ctx, &weights);
+        try backend.submitShadowCaster.?(backend.ctx, @bitCast(mesh), model.m);
+        try backend.endPbrFrame(backend.ctx);
+        frames[i] = try f.renderFrame(160, 160, .rgba8_unorm);
+        rendered += 1;
+    }
+
+    // Distance of a pixel from the sky at the left edge of the same row and frame (always uncovered).
+    const skyDistance = struct {
+        fn of(pixels: []const u8, x: u32) f32 {
+            const p = px(pixels, 160, x, 80);
+            const sky = px(pixels, 160, 4, 80);
+            var sum: f32 = 0;
+            for (0..3) |c| sum += @abs(@as(f32, @floatFromInt(p[c])) - @as(f32, @floatFromInt(sky[c])));
+            return sum;
+        }
+    }.of;
+    const centre_rest = skyDistance(frames[0], 80);
+    const centre_moved = skyDistance(frames[1], 80);
+    const right_rest = skyDistance(frames[0], 140);
+    const right_moved = skyDistance(frames[1], 140);
+    std.debug.print("\n[pbr morph] sky distance centre {d} -> {d}, right {d} -> {d}\n", .{ centre_rest, centre_moved, right_rest, right_moved });
+    // Weight 0 draws the undeformed cube at the centre; weight 1 moves it to the right (x in [1.5, 3.5]).
+    try std.testing.expect(centre_moved < centre_rest);
+    try std.testing.expect(right_moved > right_rest);
+}
+
 test "close-up SSAO preserves the floor gradient without a repeating pattern on a flat face" {
     var f = try Fixture.init(std.testing.allocator);
     defer f.deinit();
