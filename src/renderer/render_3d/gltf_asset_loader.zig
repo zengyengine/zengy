@@ -19,33 +19,41 @@ const gltf_loader_vtable = assets.AssetLoaderVTable{
     .load = loadGltfAsset,
 };
 
-/// Typed glTF primitive asset preserving mesh geometry alongside skinning and morph target metadata.
+/// Typed glTF primitive asset (`#Mesh{i}/Primitive{j}/Skin`) preserving mesh geometry alongside skinning
+/// data and morph target displacements. Every buffer is owned by `allocator`.
 pub const GltfMeshAsset = struct {
     allocator: std.mem.Allocator,
     mesh_data: gltf.MeshData,
     joint_indices: ?[][4]u16 = null,
     joint_weights: ?[][4]f32 = null,
+    /// Number of morph targets authored on the primitive (may exceed `gltf.MAX_MORPH_TARGETS`).
     morph_target_count: u32 = 0,
+    /// Imported morph target displacements (at most `gltf.MAX_MORPH_TARGETS` targets), or `null`.
+    morph_targets: ?gltf.MorphTargets = null,
 
     pub fn deinit(self: *GltfMeshAsset) void {
         self.mesh_data.deinit();
         if (self.joint_indices) |ji| self.allocator.free(ji);
         if (self.joint_weights) |jw| self.allocator.free(jw);
+        if (self.morph_targets) |*mt| mt.deinit(self.allocator);
     }
 
-    /// Deep-copies geometry and skinning buffers from a parsed `gltf.GltfPrimitive`.
+    /// Deep-copies geometry, skinning and morph target buffers from a parsed `gltf.GltfPrimitive`.
     pub fn fromPrimitive(allocator: std.mem.Allocator, prim: *const gltf.GltfPrimitive) !GltfMeshAsset {
         var mesh_copy = try prim.mesh_data.clone(allocator);
         errdefer mesh_copy.deinit();
         const ji_copy = if (prim.joint_indices) |ji| try allocator.dupe([4]u16, ji) else null;
         errdefer if (ji_copy) |ji| allocator.free(ji);
         const jw_copy = if (prim.joint_weights) |jw| try allocator.dupe([4]f32, jw) else null;
+        errdefer if (jw_copy) |jw| allocator.free(jw);
+        const mt_copy: ?gltf.MorphTargets = if (prim.morph_targets) |*mt| try mt.clone(allocator) else null;
         return .{
             .allocator = allocator,
             .mesh_data = mesh_copy,
             .joint_indices = ji_copy,
             .joint_weights = jw_copy,
             .morph_target_count = @intCast(prim.morph_target_count),
+            .morph_targets = mt_copy,
         };
     }
 };
@@ -463,6 +471,12 @@ pub const GpuResourceHooks = struct {
     destroy_mesh: *const fn (ctx: *anyopaque, mesh_id: u64) void,
     upload_texture: *const fn (ctx: *anyopaque, texture: *const gltf.GltfTexture, image: ?*const gltf.GltfImage, color_space: ColorSpace) anyerror!u64,
     destroy_texture: *const fn (ctx: *anyopaque, tex_id: u64) void,
+    /// Optional: uploads a primitive that has morph targets (`asset.morph_targets != null`), with its
+    /// skinning data when `joint_indices`/`joint_weights` are set. `geometry` is the `gltf.MeshData`
+    /// sub-asset to draw (the same data as `asset.mesh_data` unless the mesh sub-asset was reloaded).
+    /// The returned handle is destroyed through `destroy_mesh`. When null, morph primitives fall back to
+    /// `upload_skinned_mesh`/`upload_mesh` and are drawn undeformed.
+    upload_morph_mesh: ?*const fn (ctx: *anyopaque, geometry: *const gltf.MeshData, asset: *const GltfMeshAsset) anyerror!u64 = null,
 };
 
 /// Alias for `GpuResourceHooks`.
@@ -821,6 +835,13 @@ pub const GltfRuntimeBridge = struct {
         skin_asset_handle: ?assets.AssetHandle,
     ) !u64 {
         if (skin_asset_handle) |sh| {
+            if (hooks.upload_morph_mesh) |umm| {
+                if (asset_svc.getTyped(GltfMeshAsset, sh)) |sma| {
+                    if (sma.morph_targets != null and sma.mesh_data.vertices.len == gmesh.vertices.len) {
+                        return try umm(hooks.context, gmesh, sma);
+                    }
+                }
+            }
             if (hooks.upload_skinned_mesh) |usk| {
                 if (asset_svc.getTyped(GltfMeshAsset, sh)) |sma| {
                     if (sma.joint_indices != null and sma.joint_weights != null) {

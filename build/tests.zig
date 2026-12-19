@@ -622,6 +622,15 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "assets", .mod = assets_mod },
         .{ .name = "render_3d", .mod = render_3d_mod },
     }, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/tests/gltf_morph_targets_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "window", .mod = window_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
+        .{ .name = "scene", .mod = scene_mod },
+        .{ .name = "camera", .mod = camera_mod },
+        .{ .name = "assets", .mod = assets_mod },
+        .{ .name = "render_3d", .mod = render_3d_mod },
+    }, null);
 
     // In-file tests of render_3d.zig (extraction, shadow-caster routing, glTF spawn helpers).
     addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/render_3d.zig", target, optimize, false, &.{
