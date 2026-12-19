@@ -1086,6 +1086,11 @@ pub const PbrBackendVTable = struct {
     /// Optional: submits a compute dispatch recorded for the current frame.
     dispatchCompute: ?*const fn (ctx: *anyopaque, desc: materials.ComputeDispatchDesc) anyerror!void = null,
     endPbrFrame: *const fn (ctx: *anyopaque) anyerror!void,
+    /// Optional: sets the morph target weights of the next `submitLitMesh` / `submitShadowCaster` call; the backend
+    /// copies them (the slice is only valid during the call) and resets them afterwards. Weight `i` scales morph
+    /// target `i` of the submitted mesh; weights past the mesh's target count are ignored, missing ones count as 0.
+    /// Never called with an empty slice. Backends without morph support leave it null and draw meshes undeformed.
+    setMorphWeights: ?*const fn (ctx: *anyopaque, weights: []const f32) void = null,
 };
 
 test "MaterialRegistry: 10k updateTyped calls keep shader revision constant and remove frees typed slots" {

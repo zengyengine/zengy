@@ -87,6 +87,16 @@ pub const MeshRef = struct {
     vertex_layout_hash: u64 = 0,
 };
 
+/// Points a mesh entity at the entity whose `animation.MorphWeights` drive its morph targets.
+///
+/// `spawnGltfScene` adds it to the primitive entities of multi-primitive glTF meshes, whose node entity owns the
+/// weights. Extraction reads `MorphWeights` from the draw entity itself first, then from `source`, then from the
+/// `scene.skin.SkinBinding` skeleton.
+pub const MorphWeightsBinding = struct {
+    /// Entity carrying the `animation.MorphWeights` component.
+    source: engine.EntityHandle,
+};
+
 /// Maximum number of pre-authored lower-detail meshes attached to one `MeshRef`.
 pub const MAX_MESH_LOD_LEVELS: usize = 4;
 
@@ -178,6 +188,8 @@ pub const ExtractedMeshDraw = struct {
     bounds_radius: f32 = 0.0,
     layers: u32 = pbr.DEFAULT_LAYER,
     joint_matrices: ?[]const [16]f32 = null,
+    /// Copy of the morph target weights driving this draw (see `MorphWeightsBinding`), or null without weights.
+    morph_weights: ?animation.MorphWeights = null,
 };
 
 /// Lightweight shadow-caster draw item for meshes outside the main camera frustum.
@@ -205,6 +217,8 @@ pub const ShadowCasterDraw = struct {
     resolved_material: ?pbr.StandardMaterial = null,
     layers: u32 = pbr.DEFAULT_LAYER,
     joint_matrices: ?[]const [16]f32 = null,
+    /// Copy of the morph target weights driving this caster, or null without weights.
+    morph_weights: ?animation.MorphWeights = null,
 };
 
 /// Extracts visible 3D meshes, lights, environment, and post-processing state for GPU submission.
@@ -669,7 +683,9 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
 
             const has_skin = ctx.world.get(row.entity, scene.skin.JointMatrices) != null or
                 ctx.world.get(row.entity, scene.skin.SkinBinding) != null;
-            const lod = if (has_skin) null else row.optional(MeshLod);
+            const morph_weights = findMorphWeights(ctx.world, row.entity);
+            // Lower-detail meshes carry neither the skin nor the morph targets of the base mesh.
+            const lod = if (has_skin or morph_weights != null) null else row.optional(MeshLod);
             var selected_lod: u8 = 0;
             if (lod) |lod_set| {
                 const dx = pos[0] - primary.computed.world_from_view[12];
@@ -794,7 +810,8 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
 
             const alpha_mode: pbr.AlphaMode = if (resolved_material) |rm| rm.alpha_mode else .opaque_;
             const double_sided: bool = (if (resolved_material) |rm| rm.double_sided else false) or pipeline_state.cull == .none;
-            const skinning_mode: culling_contracts.SkinningMode = if (has_skin) .skinned_static_bounds else .none;
+            // Morph weights are per-entity vertex deformation like a skin: such draws cannot share an indirect bin.
+            const skinning_mode: culling_contracts.SkinningMode = if (has_skin or morph_weights != null) .skinned_static_bounds else .none;
             const is_custom_material = mat_type_id != 0 or spec_key_hash != 0 or
                 custom_vs_wgsl != null or custom_fs_wgsl != null or custom_uniforms != null;
             const stable_id = culling_contracts.StableDrawId{
@@ -909,6 +926,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                         .resolved_material = resolved_material,
                         .layers = layers,
                         .joint_matrices = joint_matrices,
+                        .morph_weights = morph_weights,
                     });
                 }
                 continue;
@@ -949,6 +967,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 .bounds_radius = bounds_radius,
                 .layers = layers,
                 .joint_matrices = joint_matrices,
+                .morph_weights = morph_weights,
             });
         }
         try cam_culling.buildPlan(svc.culling_config, svc.culling_capabilities);
@@ -1153,6 +1172,9 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 if (draw.joint_matrices) |jm| {
                     if (be.setJointMatrices) |set_joints| set_joints(be.ctx, jm);
                 }
+                if (draw.morph_weights) |*mw| {
+                    if (be.setMorphWeights) |set_morph| set_morph(be.ctx, mw.slice());
+                }
                 if (be.setCustomMaterial) |set_custom| {
                     set_custom(be.ctx, draw.material_handle, draw.material_type_id, draw.spec_key_hash, draw.pipeline_state, draw.custom_uniforms, draw.custom_vs_wgsl, draw.custom_fs_wgsl);
                     if (be.setCustomShaderEntries) |set_entries| set_entries(be.ctx, draw.vertex_entry, draw.fragment_entry);
@@ -1174,6 +1196,9 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                     if (sc.joint_matrices) |jm| {
                         if (be.setJointMatrices) |set_joints| set_joints(be.ctx, jm);
                     }
+                    if (sc.morph_weights) |*mw| {
+                        if (be.setMorphWeights) |set_morph| set_morph(be.ctx, mw.slice());
+                    }
                     if (be.setCustomMaterial) |set_custom| {
                         set_custom(be.ctx, sc.material_handle, sc.material_type_id, sc.spec_key_hash, sc.pipeline_state, sc.custom_uniforms, sc.custom_vs_wgsl, sc.custom_fs_wgsl);
                         if (be.setCustomShaderEntries) |set_entries| set_entries(be.ctx, sc.shadow_vertex_entry, sc.shadow_fragment_entry);
@@ -1193,6 +1218,17 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
 
     svc.clearComputeDispatches();
     if (prune_lod_history) try svc.pruneLodHistory();
+}
+
+/// Morph weights driving `entity`: its own `animation.MorphWeights`, else those of its `MorphWeightsBinding`
+/// source, else those of its `SkinBinding` skeleton. Empty weight sets count as none.
+fn findMorphWeights(world: *engine.World, entity: engine.EntityHandle) ?animation.MorphWeights {
+    const own = world.getConst(entity, animation.MorphWeights) orelse
+        (if (world.getConst(entity, MorphWeightsBinding)) |b| world.getConst(b.source, animation.MorphWeights) else null) orelse
+        (if (world.getConst(entity, scene.skin.SkinBinding)) |sb| world.getConst(sb.skeleton, animation.MorphWeights) else null) orelse
+        return null;
+    if (own.count == 0) return null;
+    return own.*;
 }
 
 fn buildModule(raw_app: *anyopaque) !void {
@@ -1265,6 +1301,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     _ = try app.registerComponent(Transform3D);
     _ = try app.registerComponent(MeshRef);
     _ = try app.registerComponent(MeshLod);
+    _ = try app.registerComponent(MorphWeightsBinding);
     _ = try app.registerComponent(pbr.DirectionalLight);
     _ = try app.registerComponent(pbr.PointLight);
     _ = try app.registerComponent(pbr.SpotLight);
@@ -1535,9 +1572,11 @@ fn vecDist(a: [3]f32, b: [3]f32) f32 {
 /// With animations, every node that gets an `animation.AnimationTarget` also gets an
 /// `animation.AnimationRestPose` copied from its initial `LocalTransform3D`.
 /// A node whose mesh has morph targets (or default mesh `weights`) gets an `animation.MorphWeights`
-/// whose current and rest weights are initialized from the mesh `weights`, and glTF `weights` animation channels become clip weights
-/// tracks that the `AnimationPlayer` writes into it. Meshes are not morph-deformed on the GPU; the
-/// weights are data for a renderer to consume.
+/// whose current and rest weights are initialized from the mesh `weights` (unanimated meshes keep these
+/// defaults), and glTF `weights` animation channels become clip weights tracks that the `AnimationPlayer`
+/// writes into it. Primitive entities of multi-primitive meshes get a `MorphWeightsBinding` to that node.
+/// Extraction forwards the weights to the PBR backend (`PbrBackendVTable.setMorphWeights`), which deforms
+/// the mesh in its vertex shaders when the mesh was uploaded with its morph targets.
 pub fn spawnGltfScene(
     allocator: std.mem.Allocator,
     world: *engine.World,
@@ -1781,6 +1820,9 @@ pub fn spawnGltfScene(
                         try scene.graph.reparent(world, prim_ent, parent_ent, .{});
                         if (node.skin != null) {
                             try world.set(prim_ent, scene.skin.SkinBinding, .{ .skeleton = parent_ent });
+                        }
+                        if (morph_count > 0) {
+                            try world.set(prim_ent, MorphWeightsBinding, .{ .source = parent_ent });
                         }
                         try world.set(prim_ent, MeshRef, mesh_ref);
                     }
