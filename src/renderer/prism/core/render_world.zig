@@ -57,6 +57,8 @@ pub const RenderWorld = struct {
     allocator: std.mem.Allocator,
     instances: std.ArrayList(RenderInstance),
     entity_to_slot: std.AutoHashMapUnmanaged(u64, usize),
+    /// Entries removed from `entity_to_slot` since its last tombstone purge (see `upsert`).
+    entity_tombstones: usize = 0,
     sync_epoch: u64 = 0,
 
     /// Initializes an empty `RenderWorld`.
@@ -102,6 +104,17 @@ pub const RenderWorld = struct {
             return;
         }
 
+        // Handles embed the generation, so a removed key never comes back, and Zig's hash map keeps a tombstone
+        // per removal without regrowing. Despawn churn would turn every free slot into a tombstone and every lookup
+        // of a new entity would probe the whole table, so rehash in place (no allocation, same capacity) once
+        // tombstones reach half of the slots without a live entry; the amortized cost per removal stays O(1).
+        try self.entity_to_slot.ensureUnusedCapacity(self.allocator, 1);
+        if (self.entity_tombstones != 0 and
+            self.entity_tombstones * 2 >= self.entity_to_slot.capacity() - self.entity_to_slot.count())
+        {
+            self.entity_to_slot.rehash(std.hash_map.AutoContext(u64){});
+            self.entity_tombstones = 0;
+        }
         const slot = self.instances.items.len;
         try self.instances.append(self.allocator, .{
             .entity = entity,
@@ -116,8 +129,7 @@ pub const RenderWorld = struct {
             .visible = true,
             .last_seen_epoch = self.sync_epoch,
         });
-        errdefer _ = self.instances.pop();
-        try self.entity_to_slot.put(self.allocator, key, slot);
+        self.entity_to_slot.putAssumeCapacity(key, slot);
     }
 
     /// Removes `entity` using O(1) swap-remove compaction. Returns `true` if found.
@@ -125,6 +137,7 @@ pub const RenderWorld = struct {
         const key: u64 = @bitCast(entity);
         const slot = self.entity_to_slot.get(key) orelse return false;
         _ = self.entity_to_slot.remove(key);
+        self.entity_tombstones += 1;
 
         const last_idx = self.instances.items.len - 1;
         if (slot != last_idx) {
