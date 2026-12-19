@@ -1236,7 +1236,11 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                             }
                         }
                         next_t = @mod(next_t, c.duration_s);
-                        try emitCrossedEvents(ctx, row.entity, act.clip_id, c, 0.0, next_t, act.weight);
+                        // Landing exactly on the loop start leaves the t=0 events to the next advance, whose
+                        // segment starts at 0 and includes them; emitting them here as well fires them twice.
+                        if (next_t > 0.0) {
+                            try emitCrossedEvents(ctx, row.entity, act.clip_id, c, 0.0, next_t, act.weight);
+                        }
                     } else if (act.speed < 0.0 and next_t < 0.0) {
                         try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, 0.0, act.weight);
                         const full_loops_f = @floor((-next_t) / c.duration_s);
@@ -1766,7 +1770,10 @@ fn emitStateClipEvents(
                 for (0..full) |_| {
                     try emitCrossedEvents(ctx, entity, cid, c, 0.0, c.duration_s, weight);
                 }
-                try emitCrossedEvents(ctx, entity, cid, c, 0.0, t1, weight);
+                // See advanceClock: a wrap landing exactly on t=0 leaves the t=0 events to the next step.
+                if (t1 > 0.0) {
+                    try emitCrossedEvents(ctx, entity, cid, c, 0.0, t1, weight);
+                }
             }
         } else {
             if (curr_loop == prev_loop) {

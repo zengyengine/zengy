@@ -538,8 +538,12 @@ fn evalTwoBoneIK(ctx: *const NodeContext) NodeError!?PinValue {
     const result = ik_solver.TwoBoneIK.solveTwoBone(root_pos, mid_pos, end_pos, target.translation, pole.translation);
     const root_delta = pose_math.slerpShortestPath(.{ 0, 0, 0, 1 }, result.root_rotation, weight);
     const mid_delta = pose_math.slerpShortestPath(.{ 0, 0, 0, 1 }, result.mid_rotation, weight);
-    output[root_idx].rotation = pose_math.normalizeQuat(pose_math.quatMul(root_delta, root.rotation));
-    output[mid_idx].rotation = pose_math.normalizeQuat(pose_math.quatMul(mid_delta, mid.rotation));
+    // The solver works in the root's local frame, so its root delta is post-multiplied onto the root's
+    // rotation. Its mid delta acts after the root delta in that frame; in the mid's parent (the root) frame
+    // that is `inverse(root_delta) * mid_delta * root_delta`.
+    output[root_idx].rotation = pose_math.normalizeQuat(pose_math.quatMul(pose_math.normalizeQuat(root.rotation), root_delta));
+    const mid_local_delta = pose_math.quatMul(pose_math.quatMul(pose_math.quatInverse(root_delta), mid_delta), root_delta);
+    output[mid_idx].rotation = pose_math.normalizeQuat(pose_math.quatMul(mid_local_delta, pose_math.normalizeQuat(mid.rotation)));
     return PinValue{ .skeleton_pose = output };
 }
 
@@ -571,6 +575,9 @@ fn evalEventSignal(ctx: *const NodeContext) NodeError!?PinValue {
     const high = std.math.isFinite(trigger) and trigger >= 0.5;
     if (high and !state.was_high) {
         const id_float = try scalarParam(ctx, 0);
+        // `setParam` does not re-run `validateEventSignal`, so check the range before converting.
+        if (!std.math.isFinite(id_float) or id_float < 0 or id_float >= 4_294_967_296.0 or @trunc(id_float) != id_float)
+            return error.InvalidParamValue;
         const event_id: u32 = @intFromFloat(id_float);
         if (ctx.event_sink) |sink| sink.emit(sink.userdata, event_id, ctx.time_s, ctx.node_hash);
     }

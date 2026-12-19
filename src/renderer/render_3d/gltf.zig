@@ -4,9 +4,10 @@
 //! - `Vertex3D`, `MeshData`, `createCubeMesh`, and `loadGltfFromMemory` (single-primitive fast path).
 //! - Full GLB 2.0 + glTF 2.0 scene importer (`loadGltfSceneFromMemory` -> `GltfScene`)
 //!   supporting multi-buffer (GLB BIN, base64 data URIs, external buffers), multi-mesh,
-//!   multi-primitive (with morph target count, `JOINTS_0`, `WEIGHTS_0`), PBR materials,
+//!   multi-primitive (with morph target count, `JOINTS_0`, `WEIGHTS_0`; `TRIANGLE_STRIP` and
+//!   `TRIANGLE_FAN` primitives are expanded to triangle lists), PBR materials,
 //!   textures/images, node hierarchy and extras metadata, scenes, skins
-//!   (`inverseBindMatrices`), and animations.
+//!   (`inverseBindMatrices`), and animations (float or normalized integer sampler outputs).
 
 const std = @import("std");
 const pbr = @import("pbr.zig");
@@ -696,6 +697,9 @@ fn resolveDenseAccessorView(
 fn readNormalizedComponentF32(bytes: []const u8, offset: usize, comp_type: i64) !f32 {
     return switch (comp_type) {
         5126 => readF32(bytes, offset),
+        // Signed normalized values map to [-1, 1]; the most negative code clamps to -1 (glTF 2.0, 3.11).
+        5120 => @max(@as(f32, @floatFromInt(@as(i8, @bitCast(bytes[offset])))) / 127.0, -1.0),
+        5122 => @max(@as(f32, @floatFromInt(std.mem.readInt(i16, bytes[offset..][0..2], .little))) / 32767.0, -1.0),
         5121 => @as(f32, @floatFromInt(bytes[offset])) / 255.0,
         5123 => @as(f32, @floatFromInt(std.mem.readInt(u16, bytes[offset..][0..2], .little))) / 65535.0,
         else => error.InvalidGltf,
@@ -784,6 +788,27 @@ fn parsePrimitive(
         for (0..vert_count) |ii| indices[ii] = @intCast(ii);
     }
     errdefer allocator.free(indices);
+
+    // The renderer draws triangle lists; strips and fans are expanded here (glTF 2.0, 3.7.2.1).
+    // POINTS and LINES* (0-3) are kept as they are because they have no triangle equivalent.
+    const mode: i64 = if (prim.get("mode")) |mv| try jsonInt(mv) else 4;
+    switch (mode) {
+        0...4 => {},
+        5, 6 => {
+            const tri_count = if (indices.len >= 3) indices.len - 2 else 0;
+            const list = try allocator.alloc(u32, tri_count * 3);
+            for (0..tri_count) |i| {
+                const tri: [3]u32 = if (mode == 5)
+                    (if (i % 2 == 0) .{ indices[i], indices[i + 1], indices[i + 2] } else .{ indices[i], indices[i + 2], indices[i + 1] })
+                else
+                    .{ indices[i + 1], indices[i + 2], indices[0] };
+                list[i * 3 ..][0..3].* = tri;
+            }
+            allocator.free(indices);
+            indices = list;
+        },
+        else => return error.InvalidGltf,
+    }
 
     var joint_indices: ?[][4]u16 = null;
     errdefer if (joint_indices) |ji| allocator.free(ji);
@@ -1288,8 +1313,10 @@ fn loadGltfSceneInternal(
                     if (!std.mem.eql(u8, out_view.type_str, "VEC3") and !std.mem.eql(u8, out_view.type_str, "VEC4") and !std.mem.eql(u8, out_view.type_str, "SCALAR")) {
                         return error.InvalidGltf;
                     }
-                    if (out_view.component_type != 5126 and out_view.component_type != 5121 and out_view.component_type != 5123) {
-                        return error.InvalidGltf;
+                    // Rotation and morph weight outputs may be quantized as (un)signed normalized bytes or shorts.
+                    switch (out_view.component_type) {
+                        5126, 5120, 5121, 5122, 5123 => {},
+                        else => return error.InvalidGltf,
                     }
                     const out_comps = try componentCountForType(out_view.type_str);
 

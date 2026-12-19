@@ -1267,22 +1267,55 @@ fn buildModule(raw_app: *anyopaque) !void {
 
 fn decomposeMatrixToTrs(m: [16]f32) scene.incremental.LocalTransform3D {
     const t = [3]f32{ m[12], m[13], m[14] };
-    var sx = @sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
-    var sy = @sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
-    var sz = @sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
-    if (sx < 1e-6) sx = 1.0;
-    if (sy < 1e-6) sy = 1.0;
-    if (sz < 1e-6) sz = 1.0;
+    // Basis columns of the upper 3x3; their lengths are the scale factors.
+    var cols = [3][3]f32{ .{ m[0], m[1], m[2] }, .{ m[4], m[5], m[6] }, .{ m[8], m[9], m[10] } };
+    var scale: [3]f32 = undefined;
+    var valid: [3]bool = undefined;
+    var valid_count: usize = 0;
+    for (0..3) |k| {
+        scale[k] = vec3Len(cols[k]);
+        valid[k] = scale[k] >= 1e-6 and std.math.isFinite(scale[k]);
+        if (valid[k]) {
+            // Divide (rather than multiply by the reciprocal) to keep results bit-identical to earlier releases.
+            cols[k] = .{ cols[k][0] / scale[k], cols[k][1] / scale[k], cols[k][2] / scale[k] };
+            valid_count += 1;
+        } else {
+            // A collapsed axis keeps its zero scale (exporters hide nodes this way); only its rotation column is rebuilt.
+            scale[k] = 0.0;
+        }
+    }
+    switch (valid_count) {
+        3 => {
+            // A mirroring matrix has a negative determinant: carry the reflection in the X scale.
+            if (vec3Dot(cols[0], vec3Cross(cols[1], cols[2])) < 0.0) {
+                scale[0] = -scale[0];
+                cols[0] = vec3Scale(cols[0], -1.0);
+            }
+        },
+        2 => {
+            const k: usize = if (!valid[0]) 0 else if (!valid[1]) 1 else 2;
+            const c = vec3Cross(cols[(k + 1) % 3], cols[(k + 2) % 3]);
+            const len = vec3Len(c);
+            cols[k] = if (len > 1e-6) vec3Scale(c, 1.0 / len) else anyPerpendicular(cols[(k + 1) % 3]);
+        },
+        1 => {
+            const k: usize = if (valid[0]) 0 else if (valid[1]) 1 else 2;
+            const b = anyPerpendicular(cols[k]);
+            cols[(k + 1) % 3] = b;
+            cols[(k + 2) % 3] = vec3Cross(cols[k], b);
+        },
+        else => cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
+    }
 
-    const r00 = m[0] / sx;
-    const r10 = m[1] / sx;
-    const r20 = m[2] / sx;
-    const r01 = m[4] / sy;
-    const r11 = m[5] / sy;
-    const r21 = m[6] / sy;
-    const r02 = m[8] / sz;
-    const r12 = m[9] / sz;
-    const r22 = m[10] / sz;
+    const r00 = cols[0][0];
+    const r10 = cols[0][1];
+    const r20 = cols[0][2];
+    const r01 = cols[1][0];
+    const r11 = cols[1][1];
+    const r21 = cols[1][2];
+    const r02 = cols[2][0];
+    const r12 = cols[2][1];
+    const r22 = cols[2][2];
 
     const trace = r00 + r11 + r22;
     var q: [4]f32 = undefined;
@@ -1299,7 +1332,30 @@ fn decomposeMatrixToTrs(m: [16]f32) scene.incremental.LocalTransform3D {
         const s = @sqrt(1.0 + r22 - r00 - r11) * 2.0;
         q = .{ (r02 + r20) / s, (r12 + r21) / s, 0.25 * s, (r10 - r01) / s };
     }
-    return .{ .translation = t, .rotation = q, .scale = .{ sx, sy, sz } };
+    return .{ .translation = t, .rotation = q, .scale = scale };
+}
+
+fn vec3Len(v: [3]f32) f32 {
+    return @sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+fn vec3Scale(v: [3]f32, k: f32) [3]f32 {
+    return .{ v[0] * k, v[1] * k, v[2] * k };
+}
+
+fn vec3Dot(a: [3]f32, b: [3]f32) f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+fn vec3Cross(a: [3]f32, b: [3]f32) [3]f32 {
+    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+}
+
+/// Unit vector perpendicular to the unit vector `v`.
+fn anyPerpendicular(v: [3]f32) [3]f32 {
+    const helper: [3]f32 = if (@abs(v[0]) < 0.9) .{ 1, 0, 0 } else .{ 0, 1, 0 };
+    const c = vec3Cross(v, helper);
+    return vec3Scale(c, 1.0 / vec3Len(c));
 }
 
 /// One glTF node passed to an application metadata importer.
@@ -1675,6 +1731,10 @@ pub fn spawnGltfScene(
             defer path_buf.deinit(allocator);
             var fallback_bufs = try allocator.alloc([24]u8, gscene.nodes.len);
             defer allocator.free(fallback_bufs);
+            // glTF node names are not unique; a name path shared by two nodes would make one clip track drive both.
+            var used_target_ids: std.AutoHashMapUnmanaged(animation.TargetId, void) = .empty;
+            defer used_target_ids.deinit(allocator);
+            var dup_buf: [32]u8 = undefined;
 
             for (gscene.nodes, 0..) |_, ni| {
                 if (node_entities[ni] == null) continue;
@@ -1686,7 +1746,13 @@ pub fn spawnGltfScene(
                     cur = parent_idx[idx];
                 }
                 std.mem.reverse([]const u8, path_buf.items);
-                node_target_ids[ni] = animation.targetIdFromPath(path_buf.items);
+                var tid = animation.targetIdFromPath(path_buf.items);
+                if (used_target_ids.contains(tid)) {
+                    try path_buf.append(allocator, std.fmt.bufPrint(&dup_buf, "#node{d}", .{ni}) catch unreachable);
+                    tid = animation.targetIdFromPath(path_buf.items);
+                }
+                try used_target_ids.put(allocator, tid, {});
+                node_target_ids[ni] = tid;
                 try world.set(node_entities[ni].?, animation.AnimationTarget, .{ .id = node_target_ids[ni], .player = re });
             }
 

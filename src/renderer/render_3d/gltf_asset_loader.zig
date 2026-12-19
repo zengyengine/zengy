@@ -135,6 +135,8 @@ const MeshDataCodec = struct {
         errdefer allocator.free(inds);
         for (inds) |*idx| {
             idx.* = readU32(bytes, off);
+            // A stale or corrupted cache entry must not hand out-of-range indices to the GPU or CPU users.
+            if (idx.* >= vert_count) return error.InvalidCookedAsset;
             off += 4;
         }
 
@@ -1481,4 +1483,19 @@ test "glTF material codec preserves normal scale and occlusion strength" {
     try std.testing.expectEqual(@as(f32, 1), legacy_mat.normal_scale);
     try std.testing.expectEqual(@as(f32, 1), legacy_mat.occlusion_strength);
     try std.testing.expectError(error.InvalidCookedAsset, GltfMaterialCodec.decode(allocator, bytes[0 .. bytes.len - 1]));
+}
+
+test "cooked mesh decoding rejects indices that point past the vertex array" {
+    const allocator = std.testing.allocator;
+    const vertex = gltf.Vertex3D{ .x = 0, .y = 0, .z = 0, .nx = 0, .ny = 1, .nz = 0, .u = 0, .v = 0 };
+    var vertices = [_]gltf.Vertex3D{ vertex, vertex, vertex };
+    var indices = [_]u32{ 0, 1, 2 };
+    const mesh = gltf.MeshData{ .allocator = allocator, .vertices = &vertices, .indices = &indices, .bounds_center = .{ 0, 0, 0 }, .bounds_radius = 1 };
+    const bytes = try MeshDataCodec.encode(allocator, &mesh);
+    defer allocator.free(bytes);
+    const good = try MeshDataCodec.decode(allocator, bytes);
+    MeshDataCodec.destroy(allocator, good);
+    // A stale or corrupted cache entry whose last index is out of range must not reach the GPU or CPU users.
+    std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], 3, .little);
+    try std.testing.expectError(error.InvalidCookedAsset, MeshDataCodec.decode(allocator, bytes));
 }
