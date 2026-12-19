@@ -132,11 +132,6 @@ pub const AnimationService = struct {
         binding: SkeletonBinding = .{},
         initialized_controller_id: u64 = 0,
         root_extractors: [assets_mod.Animator.MAX_LAYERS]root_motion_mod.RootMotionExtractor = @splat(.{}),
-        /// Separate frame-to-frame extractor for the final graph-produced root pose.
-        graph_root_extractor: root_motion_mod.RootMotionExtractor = .{},
-        graph_root_handle: ?GraphHandle = null,
-        graph_root_generation: u64 = 0,
-        graph_root_target: clip_mod.TargetId = 0,
 
         /// Initializes an empty `AnimatorRuntime` with pose buffers backed by `allocator`.
         pub fn init(allocator: std.mem.Allocator) AnimatorRuntime {
@@ -2193,7 +2188,6 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                 anim.layer_count = 0;
                 anim.params = .{};
                 rt.has_interrupted_pose = @splat(false);
-                rt.graph_root_extractor.reset();
                 rt.root_extractors = @splat(.{});
             }
             _ = svc.retainController(anim.controller_id);
@@ -2374,42 +2368,22 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                 _ = graph_instance.setRuntimeMask(index, if (index < anim.layer_count) layer.mask else null);
             }
             try updateAnimatorGraphState(graph_instance, anim, controller, &graph_transition_contexts);
-            if (rt.graph_root_handle != handle) {
-                rt.graph_root_extractor.reset();
-                rt.graph_root_handle = handle;
-            }
-            const graph_generation = svc.graphGeneration(handle) orelse return error.UnknownGraphHandle;
-            if (rt.graph_root_generation != graph_generation) {
-                rt.graph_root_extractor.reset();
-                rt.graph_root_generation = graph_generation;
-            }
-            if (rt.graph_root_target != anim.root_bone_target) {
-                rt.graph_root_extractor.reset();
-                rt.graph_root_target = anim.root_bone_target;
-            }
+            // The graph combines the loop-aware deltas of its clip samplers by its own weights, so its delta is
+            // used directly instead of differencing the final root pose (which would jump back at each wrap).
+            const root_index: ?usize = if (anim.root_bone_target != 0) rt.binding.target_map.get(anim.root_bone_target) else null;
+            graph_instance.root_motion_target = if (root_index != null) anim.root_bone_target else null;
             try evaluateRegisteredGraph(graph_instance, &rt.pose_buffer, &rt.blend_pose_a, eff_dt);
             try drainGraphEvents(ctx, graph_instance, row.entity);
-            if (anim.root_bone_target != 0) {
-                if (rt.binding.target_map.get(anim.root_bone_target)) |root_index| {
-                    rt.graph_root_extractor.notifyState(anim.layers[0].state_machine.current_state);
-                    const rest = rt.pose_buffer.rest_poses[root_index];
-                    const graph_delta = rt.graph_root_extractor.extract(
-                        rt.pose_buffer.getPose(root_index),
-                        false,
-                        rest,
-                        rest,
-                    );
-                    for (0..3) |axis| anim.root_motion.translation[axis] += graph_delta.translation[axis];
-                    anim.root_motion.rotation = pose_mod.normalizeQuat(pose_mod.quatMul(
-                        graph_delta.rotation,
-                        anim.root_motion.rotation,
-                    ));
-                    root_motion_mod.RootMotionExtractor.zeroVisualRoot(&rt.pose_buffer.poses[root_index], rest);
-                }
+            if (root_index) |root| {
+                const rest = rt.pose_buffer.rest_poses[root];
+                const graph_delta = graph_instance.root_motion;
+                for (0..3) |axis| anim.root_motion.translation[axis] += graph_delta.translation[axis];
+                anim.root_motion.rotation = pose_mod.normalizeQuat(pose_mod.quatMul(
+                    graph_delta.rotation,
+                    anim.root_motion.rotation,
+                ));
+                root_motion_mod.RootMotionExtractor.zeroVisualRoot(&rt.pose_buffer.poses[root], rest);
             }
-        } else if (rt.graph_root_handle != null) {
-            rt.graph_root_extractor.reset();
-            rt.graph_root_handle = null;
         }
     }
 }

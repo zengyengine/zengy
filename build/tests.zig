@@ -214,6 +214,12 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, animation_tests_step, "src/animation/tests/animation_graph_layer_tests.zig", target, optimize, false, &.{
         .{ .name = "animation", .mod = animation_mod },
     }, null);
+    addModuleTest(b, animation_tests_step, "src/animation/tests/animation_graph_root_motion_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = mods.scene_mod },
+        .{ .name = "animation", .mod = animation_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
     addModuleTest(b, animation_tests_step, "src/animation/tests/animation_audit_tests.zig", target, optimize, false, &.{
         .{ .name = "animation", .mod = animation_mod },
         .{ .name = "assets", .mod = assets_mod },
