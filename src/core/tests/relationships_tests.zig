@@ -212,3 +212,25 @@ test "detach marks name each source of an edge to a despawned target once, and a
     try testing.expectEqual(g.toU64(), last.toU64());
     try testing.expect(set.takeDetached() == null);
 }
+
+test "edge churn keeps free slots in the relationship bucket indexes" {
+    var owned_by = relationships.RelationshipSet(OwnedBy).init(testing.allocator);
+    defer owned_by.deinit();
+    const target = entity(0, 1);
+    for (1..21) |generation| {
+        for (1..1001) |index| {
+            const source = entity(@intCast(index), @intCast(generation));
+            try testing.expect(try owned_by.connect(source, target));
+            try testing.expectEqual(@as(usize, 1), owned_by.removeEntity(source));
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), owned_by.count());
+    // Bucket keys embed the generation, so churn never reuses one; tombstones must not take over the free slots
+    // (they are purged before inserts, so at least about half of the slots without a bucket stay free).
+    const map = &owned_by.outgoing.entries;
+    var free: usize = 0;
+    for (map.metadata.?[0..map.capacity()]) |slot| {
+        if (slot.isFree()) free += 1;
+    }
+    try testing.expect(free * 4 >= map.capacity() - map.count());
+}

@@ -585,6 +585,15 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "render_3d", .mod = render_3d_mod },
     }, null);
 
+    // Unit tests inside render_3d files are not reached through the `render_3d` module import above.
+    for ([_][]const u8{
+        "src/renderer/render_3d/brdf_math.zig",
+        "src/renderer/render_3d/ibl.zig",
+        "src/renderer/render_3d/cluster.zig",
+    }) |path| addModuleTest(b, rendering_tests_step, path, target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
+
     addModuleTest(b, rendering_tests_step, "src/renderer/gizmos/tests/gizmos_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "camera", .mod = camera_mod },

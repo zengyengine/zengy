@@ -519,7 +519,122 @@ fn componentByteSize(comp_type: i64) !usize {
     };
 }
 
+/// Owner for accessor data that has to be materialized (sparse accessors) while a document is parsed.
+const AccessorScratch = struct {
+    allocator: std.mem.Allocator,
+    buffers: *std.ArrayList([]u8),
+};
+
+/// Upper bound for one materialized sparse accessor, so a tiny document cannot request a huge zero buffer.
+const max_sparse_accessor_bytes: usize = 1 << 30;
+
+fn bufferViewSlice(
+    buffer_views: []const std.json.Value,
+    resolved_buffers: []const []const u8,
+    bv_idx: usize,
+) ![]const u8 {
+    if (bv_idx >= buffer_views.len) return error.InvalidGltf;
+    const bv = try jsonObject(buffer_views[bv_idx]);
+    const buf_idx: usize = if (bv.get("buffer")) |b| try jsonUsize(b) else 0;
+    if (buf_idx >= resolved_buffers.len) return error.InvalidGltf;
+    const off: usize = if (bv.get("byteOffset")) |o| try jsonUsize(o) else 0;
+    const len = try jsonUsize(bv.get("byteLength") orelse return error.InvalidGltf);
+    const end = std.math.add(usize, off, len) catch return error.InvalidGltf;
+    const buf = resolved_buffers[buf_idx];
+    if (end > buf.len) return error.InvalidGltf;
+    return buf[off..end];
+}
+
+/// Returns `byte_len` bytes of a sparse `indices`/`values` object (`bufferView` + optional `byteOffset`).
+fn sparseRegion(
+    buffer_views: []const std.json.Value,
+    resolved_buffers: []const []const u8,
+    region_val: std.json.Value,
+    byte_len: usize,
+) ![]const u8 {
+    const region = try jsonObject(region_val);
+    const view = try bufferViewSlice(buffer_views, resolved_buffers, try jsonUsize(region.get("bufferView") orelse return error.InvalidGltf));
+    const off: usize = if (region.get("byteOffset")) |o| try jsonUsize(o) else 0;
+    const end = std.math.add(usize, off, byte_len) catch return error.InvalidGltf;
+    if (end > view.len) return error.InvalidGltf;
+    return view[off..end];
+}
+
+/// Resolves an accessor to a readable view. Dense accessors view the source buffer directly;
+/// sparse accessors are materialized (base data or zeros, then sparse substitutions) into a
+/// tightly packed buffer owned by `scratch`.
 fn resolveAccessorView(
+    scratch: AccessorScratch,
+    accessors: []const std.json.Value,
+    buffer_views: []const std.json.Value,
+    resolved_buffers: []const []const u8,
+    acc_idx: usize,
+) !AccessorView {
+    if (acc_idx >= accessors.len) return error.InvalidGltf;
+    const acc = try jsonObject(accessors[acc_idx]);
+    const sparse_val = acc.get("sparse") orelse
+        return resolveDenseAccessorView(accessors, buffer_views, resolved_buffers, acc_idx);
+
+    const count = try jsonUsize(acc.get("count") orelse return error.InvalidGltf);
+    const comp_type = try jsonInt(acc.get("componentType") orelse return error.InvalidGltf);
+    const type_str = try jsonString(acc.get("type") orelse return error.InvalidGltf);
+    const comp_count = try componentCountForType(type_str);
+    const comp_size = try componentByteSize(comp_type);
+    const elem_size = std.math.mul(usize, comp_count, comp_size) catch return error.InvalidGltf;
+    const total = std.math.mul(usize, count, elem_size) catch return error.InvalidGltf;
+    if (total > max_sparse_accessor_bytes) return error.InvalidGltf;
+
+    const sparse = try jsonObject(sparse_val);
+    const sparse_count = try jsonUsize(sparse.get("count") orelse return error.InvalidGltf);
+    if (sparse_count == 0 or sparse_count > count) return error.InvalidGltf;
+    const indices_val = sparse.get("indices") orelse return error.InvalidGltf;
+    const index_type = try jsonInt((try jsonObject(indices_val)).get("componentType") orelse return error.InvalidGltf);
+    const index_size: usize = switch (index_type) {
+        5121 => 1,
+        5123 => 2,
+        5125 => 4,
+        else => return error.InvalidGltf,
+    };
+    const index_bytes = try sparseRegion(buffer_views, resolved_buffers, indices_val, sparse_count * index_size);
+    const value_len = std.math.mul(usize, sparse_count, elem_size) catch return error.InvalidGltf;
+    const value_bytes = try sparseRegion(buffer_views, resolved_buffers, sparse.get("values") orelse return error.InvalidGltf, value_len);
+
+    const data = try scratch.allocator.alloc(u8, total);
+    var data_owned = true;
+    errdefer if (data_owned) scratch.allocator.free(data);
+
+    if (acc.get("bufferView") != null) {
+        const base = try resolveDenseAccessorView(accessors, buffer_views, resolved_buffers, acc_idx);
+        for (0..count) |i| {
+            @memcpy(data[i * elem_size ..][0..elem_size], base.bytes[base.offset + i * base.stride ..][0..elem_size]);
+        }
+    } else {
+        @memset(data, 0);
+    }
+
+    for (0..sparse_count) |si| {
+        const target: usize = switch (index_size) {
+            1 => index_bytes[si],
+            2 => std.mem.readInt(u16, index_bytes[si * 2 ..][0..2], .little),
+            else => std.mem.readInt(u32, index_bytes[si * 4 ..][0..4], .little),
+        };
+        if (target >= count) return error.InvalidGltf;
+        @memcpy(data[target * elem_size ..][0..elem_size], value_bytes[si * elem_size ..][0..elem_size]);
+    }
+
+    try scratch.buffers.append(scratch.allocator, data);
+    data_owned = false;
+    return .{
+        .bytes = data,
+        .offset = 0,
+        .count = count,
+        .stride = elem_size,
+        .component_type = comp_type,
+        .type_str = type_str,
+    };
+}
+
+fn resolveDenseAccessorView(
     accessors: []const std.json.Value,
     buffer_views: []const std.json.Value,
     resolved_buffers: []const []const u8,
@@ -589,6 +704,7 @@ fn readNormalizedComponentF32(bytes: []const u8, offset: usize, comp_type: i64) 
 
 fn parsePrimitive(
     allocator: std.mem.Allocator,
+    scratch: AccessorScratch,
     prim: std.json.ObjectMap,
     accessors: []const std.json.Value,
     buffer_views: []const std.json.Value,
@@ -596,18 +712,18 @@ fn parsePrimitive(
 ) !GltfPrimitive {
     const attrs = try jsonObject(prim.get("attributes") orelse return error.InvalidGltf);
     const pos_acc_idx = try jsonUsize(attrs.get("POSITION") orelse return error.MissingPositionAttribute);
-    const pos_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers, pos_acc_idx);
+    const pos_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, pos_acc_idx);
     if (!std.mem.eql(u8, pos_view.type_str, "VEC3") or pos_view.component_type != 5126) return error.InvalidGltf;
     const vert_count = pos_view.count;
 
     const norm_view: ?AccessorView = if (attrs.get("NORMAL")) |nv| blk: {
-        const v = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(nv));
+        const v = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(nv));
         if (!std.mem.eql(u8, v.type_str, "VEC3") or v.component_type != 5126 or v.count != vert_count) return error.InvalidGltf;
         break :blk v;
     } else null;
 
     const uv_view: ?AccessorView = if (attrs.get("TEXCOORD_0")) |tv| blk: {
-        const v = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(tv));
+        const v = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(tv));
         if (!std.mem.eql(u8, v.type_str, "VEC2") or v.count != vert_count) return error.InvalidGltf;
         if (v.component_type != 5126 and v.component_type != 5121 and v.component_type != 5123) return error.InvalidGltf;
         break :blk v;
@@ -645,7 +761,7 @@ fn parsePrimitive(
 
     var indices: []u32 = undefined;
     if (prim.get("indices")) |idx_val| {
-        const idx_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(idx_val));
+        const idx_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(idx_val));
         if (!std.mem.eql(u8, idx_view.type_str, "SCALAR")) return error.InvalidGltf;
         if (idx_view.component_type != 5121 and idx_view.component_type != 5123 and idx_view.component_type != 5125) {
             return error.UnsupportedIndexType;
@@ -672,7 +788,7 @@ fn parsePrimitive(
     var joint_indices: ?[][4]u16 = null;
     errdefer if (joint_indices) |ji| allocator.free(ji);
     if (attrs.get("JOINTS_0")) |jv| {
-        const j_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(jv));
+        const j_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(jv));
         if (!std.mem.eql(u8, j_view.type_str, "VEC4") or j_view.count != vert_count) return error.InvalidGltf;
         if (j_view.component_type != 5121 and j_view.component_type != 5123) return error.InvalidGltf;
         const ji = try allocator.alloc([4]u16, j_view.count);
@@ -705,7 +821,7 @@ fn parsePrimitive(
     var joint_weights: ?[][4]f32 = null;
     errdefer if (joint_weights) |jw| allocator.free(jw);
     if (attrs.get("WEIGHTS_0")) |wv| {
-        const w_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(wv));
+        const w_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(wv));
         if (!std.mem.eql(u8, w_view.type_str, "VEC4") or w_view.count != vert_count) return error.InvalidGltf;
         if (w_view.component_type != 5126 and w_view.component_type != 5121 and w_view.component_type != 5123) return error.InvalidGltf;
         const csz = try componentByteSize(w_view.component_type);
@@ -828,6 +944,9 @@ fn loadGltfSceneInternal(
     const buffer_views = if (root.get("bufferViews")) |bv| try jsonArray(bv) else empty_vals;
     const accessors = if (root.get("accessors")) |ac| try jsonArray(ac) else empty_vals;
 
+    // Sparse accessors are materialized into `owned_buffers`, which outlive every accessor view below.
+    const scratch: AccessorScratch = .{ .allocator = allocator, .buffers = &owned_buffers };
+
     var scene = GltfScene{ .allocator = allocator };
     errdefer scene.deinit();
 
@@ -849,7 +968,7 @@ fn loadGltfSceneInternal(
                 allocator.free(prims);
             }
             for (prim_items, 0..) |p_val, pi| {
-                prims[pi] = try parsePrimitive(allocator, try jsonObject(p_val), accessors, buffer_views, resolved_buffers.items);
+                prims[pi] = try parsePrimitive(allocator, scratch, try jsonObject(p_val), accessors, buffer_views, resolved_buffers.items);
                 prim_count += 1;
             }
             meshes[mi].primitives = prims;
@@ -956,7 +1075,11 @@ fn loadGltfSceneInternal(
                 const end = std.math.add(usize, off, len) catch return error.InvalidGltf;
                 const buf = resolved_buffers.items[buf_idx];
                 if (end > buf.len) return error.InvalidGltf;
-                img.data = try allocator.dupe(u8, buf[off..end]);
+                const view_data = try allocator.dupe(u8, buf[off..end]);
+                // An image must not define both `uri` and `bufferView`; if a malformed file does,
+                // the bufferView payload wins and the data-URI payload decoded above is released.
+                if (img.data) |old_data| allocator.free(old_data);
+                img.data = view_data;
             }
             images[ii] = img;
         }
@@ -990,14 +1113,13 @@ fn loadGltfSceneInternal(
             const n_obj = try jsonObject(n_val);
             var node = GltfNode{
                 .name = try optName(allocator, n_obj),
-                .mesh = if (n_obj.get("mesh")) |m| try jsonUsize(m) else null,
-                .skin = if (n_obj.get("skin")) |s| try jsonUsize(s) else null,
-                .extras_json = if (n_obj.get("extras")) |extras|
-                    try std.json.Stringify.valueAlloc(allocator, extras, .{})
-                else
-                    null,
             };
             errdefer node.deinit(allocator);
+            if (n_obj.get("mesh")) |m| node.mesh = try jsonUsize(m);
+            if (n_obj.get("skin")) |s| node.skin = try jsonUsize(s);
+            if (n_obj.get("extras")) |extras| {
+                node.extras_json = try std.json.Stringify.valueAlloc(allocator, extras, .{});
+            }
             if (n_obj.get("children")) |ch_val| {
                 const ch_arr = try jsonArray(ch_val);
                 const ch = try allocator.alloc(usize, ch_arr.len);
@@ -1101,9 +1223,9 @@ fn loadGltfSceneInternal(
             const sk_obj = try jsonObject(sk_val);
             var skin = GltfSkin{
                 .name = try optName(allocator, sk_obj),
-                .skeleton_root = if (sk_obj.get("skeleton")) |s| try jsonUsize(s) else null,
             };
             errdefer skin.deinit(allocator);
+            if (sk_obj.get("skeleton")) |s| skin.skeleton_root = try jsonUsize(s);
             if (sk_obj.get("joints")) |j_val| {
                 const j_arr = try jsonArray(j_val);
                 const jts = try allocator.alloc(usize, j_arr.len);
@@ -1118,7 +1240,7 @@ fn loadGltfSceneInternal(
                 if (joint >= scene.nodes.len) return error.InvalidGltf;
             }
             if (sk_obj.get("inverseBindMatrices")) |ibm_val| {
-                const ibm_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers.items, try jsonUsize(ibm_val));
+                const ibm_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers.items, try jsonUsize(ibm_val));
                 if (!std.mem.eql(u8, ibm_view.type_str, "MAT4") or ibm_view.component_type != 5126) return error.InvalidGltf;
                 if (ibm_view.count != skin.joints.len) return error.InvalidGltf;
                 const mats = try allocator.alloc([16]f32, ibm_view.count);
@@ -1159,10 +1281,10 @@ fn loadGltfSceneInternal(
                 }
                 for (s_items, 0..) |sp_val, si| {
                     const sp_obj = try jsonObject(sp_val);
-                    const in_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers.items, try jsonUsize(sp_obj.get("input") orelse return error.InvalidGltf));
+                    const in_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers.items, try jsonUsize(sp_obj.get("input") orelse return error.InvalidGltf));
                     if (!std.mem.eql(u8, in_view.type_str, "SCALAR") or in_view.component_type != 5126) return error.InvalidGltf;
 
-                    const out_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers.items, try jsonUsize(sp_obj.get("output") orelse return error.InvalidGltf));
+                    const out_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers.items, try jsonUsize(sp_obj.get("output") orelse return error.InvalidGltf));
                     if (!std.mem.eql(u8, out_view.type_str, "VEC3") and !std.mem.eql(u8, out_view.type_str, "VEC4") and !std.mem.eql(u8, out_view.type_str, "SCALAR")) {
                         return error.InvalidGltf;
                     }
@@ -1363,3 +1485,107 @@ test "loadGltfSceneFromMemory parses normalTexture.scale, occlusionTexture.stren
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), defaults.occlusion_strength, 1e-6);
 }
 
+test "loadGltfSceneFromMemory frees node and skin names when a later field is invalid" {
+    // Each document allocates the object's `name` and then fails on a later field of the same object.
+    const docs = [_][]const u8{
+        \\{ "asset": { "version": "2.0" }, "textures": [{ "name": "tex", "source": -1 }] }
+        ,
+        \\{ "asset": { "version": "2.0" }, "nodes": [{ "name": "node", "mesh": "not-an-index" }] }
+        ,
+        \\{ "asset": { "version": "2.0" }, "nodes": [{}], "skins": [{ "name": "skin", "skeleton": -1 }] }
+        ,
+    };
+    for (docs) |doc| {
+        try std.testing.expectError(error.InvalidGltf, loadGltfSceneFromMemory(std.testing.allocator, doc, null));
+    }
+}
+
+test "loadGltfSceneFromMemory does not leak image data when an image has both a data uri and a bufferView" {
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "buffers": [{ "byteLength": 3, "uri": "data:application/octet-stream;base64,AQID" }],
+        \\  "bufferViews": [{ "buffer": 0, "byteLength": 3 }],
+        \\  "images": [{ "uri": "data:image/png;base64,BAUG", "bufferView": 0 }]
+        \\}
+    ;
+    var sc = try loadGltfSceneFromMemory(std.testing.allocator, json, null);
+    defer sc.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, sc.images[0].data.?);
+}
+
+test "loadGltfSceneFromMemory applies sparse accessor substitutions" {
+    // Buffer (little-endian f32 / u16):
+    //   [0..36)  base POSITION: (0,0,0) (1,1,1) (2,2,2)
+    //   [36..38) sparse index: 1 (u16)
+    //   [38..40) padding
+    //   [40..52) sparse value: (9,8,7)
+    const allocator = std.testing.allocator;
+    var bin: [52]u8 = @splat(0);
+    for (0..3) |vi| for (0..3) |c| {
+        std.mem.writeInt(u32, bin[(vi * 3 + c) * 4 ..][0..4], @bitCast(@as(f32, @floatFromInt(vi))), .little);
+    };
+    std.mem.writeInt(u16, bin[36..38], 1, .little);
+    std.mem.writeInt(u32, bin[40..44], @bitCast(@as(f32, 9)), .little);
+    std.mem.writeInt(u32, bin[44..48], @bitCast(@as(f32, 8)), .little);
+    std.mem.writeInt(u32, bin[48..52], @bitCast(@as(f32, 7)), .little);
+
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "buffers": [{ "byteLength": 52 }],
+        \\  "bufferViews": [
+        \\    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+        \\    { "buffer": 0, "byteOffset": 36, "byteLength": 2 },
+        \\    { "buffer": 0, "byteOffset": 40, "byteLength": 12 }
+        \\  ],
+        \\  "accessors": [{
+        \\    "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+        \\    "sparse": {
+        \\      "count": 1,
+        \\      "indices": { "bufferView": 1, "componentType": 5123 },
+        \\      "values": { "bufferView": 2 }
+        \\    }
+        \\  }],
+        \\  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        \\}
+    ;
+    var mesh = try loadGltfFromMemory(allocator, json, &bin);
+    defer mesh.deinit();
+    try std.testing.expectEqual(@as(usize, 3), mesh.vertices.len);
+    try std.testing.expectEqual(@as(f32, 0), mesh.vertices[0].x);
+    try std.testing.expectEqual(@as(f32, 9), mesh.vertices[1].x);
+    try std.testing.expectEqual(@as(f32, 8), mesh.vertices[1].y);
+    try std.testing.expectEqual(@as(f32, 7), mesh.vertices[1].z);
+    try std.testing.expectEqual(@as(f32, 2), mesh.vertices[2].x);
+}
+
+test "sparse accessor without bufferView starts from zeros and rejects out-of-range indices" {
+    const allocator = std.testing.allocator;
+    var bin: [16]u8 = @splat(0);
+    bin[0] = 2; // sparse index (u8) = 2
+    std.mem.writeInt(u32, bin[4..8], @bitCast(@as(f32, 5)), .little);
+    std.mem.writeInt(u32, bin[8..12], @bitCast(@as(f32, 6)), .little);
+    std.mem.writeInt(u32, bin[12..16], @bitCast(@as(f32, 7)), .little);
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "buffers": [{ "byteLength": 16 }],
+        \\  "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 1 }, { "buffer": 0, "byteOffset": 4, "byteLength": 12 }],
+        \\  "accessors": [{
+        \\    "componentType": 5126, "count": 3, "type": "VEC3",
+        \\    "sparse": { "count": 1, "indices": { "bufferView": 0, "componentType": 5121 }, "values": { "bufferView": 1 } }
+        \\  }],
+        \\  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        \\}
+    ;
+    var mesh = try loadGltfFromMemory(allocator, json, &bin);
+    defer mesh.deinit();
+    try std.testing.expectEqual(@as(f32, 0), mesh.vertices[0].x);
+    try std.testing.expectEqual(@as(f32, 0), mesh.vertices[1].z);
+    try std.testing.expectEqual(@as(f32, 5), mesh.vertices[2].x);
+    try std.testing.expectEqual(@as(f32, 7), mesh.vertices[2].z);
+
+    bin[0] = 3; // index == count
+    try std.testing.expectError(error.InvalidGltf, loadGltfFromMemory(allocator, json, &bin));
+}

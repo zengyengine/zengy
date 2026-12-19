@@ -1830,7 +1830,9 @@ pub const PbrRenderer = struct {
                 }
             },
             .mips => {
-                const sky_f32 = if (sky_cfg.kind == .hdri) job.sky_no_sun orelse job.sky.? else job.sky.?;
+                // Same source as level 0 (see `.sky`): an HDRI kind without loaded pixels falls back to the procedural sky.
+                const has_hdri = sky_cfg.kind == .hdri and sky_cfg.hdri_pixels != null and sky_cfg.hdri_width > 0 and sky_cfg.hdri_height > 0;
+                const sky_f32 = if (has_hdri) job.sky_no_sun orelse job.sky.? else job.sky.?;
                 // One level per step; for `.unlimited` the caller loops until the job finishes.
                 job.mips[job.next_level] = try ibl.buildPrefilteredEnvMipLevel(self.allocator, sky_f32, layout.ENV_W, layout.ENV_H, layout.ENV_MIPS, job.next_level);
                 job.next_level += 1;
@@ -5289,7 +5291,8 @@ pub const PbrRenderer = struct {
                 .batch_key = if (batchable) batchOrderKey(qm) else 0,
             });
         }
-        std.mem.sort(layout.DrawOrderEntry, self.draw_order.items, {}, layout.drawOrderLess);
+        // `drawOrderLess` ends on the unique draw index, so any correct sort yields this exact order; pdqsort is faster.
+        std.mem.sortUnstable(layout.DrawOrderEntry, self.draw_order.items, {}, layout.drawOrderLess);
 
         var order_index: usize = 0;
         while (order_index < self.draw_order.items.len) {
@@ -6002,4 +6005,31 @@ test "custom batches require identical material state and shader sources" {
     other.custom_vs_wgsl = "@vertex fn main() {}";
     try std.testing.expect(!PbrRenderer.isBatchCandidate(other, false, false));
     try std.testing.expect(!PbrRenderer.isBatchCandidate(draw, true, false));
+}
+
+test "IBL job builds every specular mip from the same sky when an HDRI sky has no pixels yet" {
+    const allocator = std.testing.allocator;
+    var r3d = base.Renderer3D.init(allocator);
+    defer r3d.deinit();
+    var renderer = try PbrRenderer.init(allocator, &r3d);
+    defer renderer.deinit();
+
+    // HDRI kind selected but the image is not loaded: the job falls back to the procedural sky with a sun disc.
+    renderer.frame_data.sky = .{ .kind = .hdri, .sun_disk = .high_quality, .sun_size = 0.2 };
+    const request = try renderer.makeIblRequest(.{ 0.3, 0.4, -0.85 }, .{ 1, 1, 1 }, 5.0, 0, 0, true);
+    try renderer.startIblJob(request);
+    defer renderer.cancelIblJob();
+
+    // The sky and mip stages are CPU-only; the GPU arguments are only used by the final upload stage.
+    var gpu_unused: Gpu = undefined;
+    try renderer.stepIblJob(undefined, &gpu_unused, .unlimited); // sky
+    try renderer.stepIblJob(undefined, &gpu_unused, .unlimited); // mip 1
+    const job = &renderer.ibl_job.?;
+    try std.testing.expect(job.sky_no_sun != null);
+
+    // Level 0 keeps the sun disc, so the rougher levels must be filtered from the same image.
+    try std.testing.expectEqualSlices([4]f32, job.sky.?, job.mips[0].?);
+    const expected = try ibl.buildPrefilteredEnvMipLevel(allocator, job.sky.?, layout.ENV_W, layout.ENV_H, layout.ENV_MIPS, 1);
+    defer allocator.free(expected);
+    try std.testing.expectEqualSlices([4]f32, expected, job.mips[1].?);
 }

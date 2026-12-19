@@ -531,6 +531,29 @@ pub const CameraCullingBuffer = struct {
     shadow_casters: std.ArrayList(ShadowCasterCandidate) = .empty,
     /// Number of candidates culled by the owning camera's frustum during `buildPlan`.
     culled_camera_count: usize = 0,
+    /// `buildPlan` scratch, retained across frames: bin index by exact `BatchKey`.
+    plan_bin_of: std.HashMapUnmanaged(BatchKey, u32, BatchKeyContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// `buildPlan` scratch: bins in first-seen order with their member counts.
+    plan_bins: std.ArrayList(PlanBin) = .empty,
+    /// `buildPlan` scratch: bin of each candidate, or `no_plan_bin` when it is not binned.
+    plan_candidate_bins: std.ArrayList(u32) = .empty,
+
+    const no_plan_bin = std.math.maxInt(u32);
+    const PlanBin = struct {
+        key: BatchKey,
+        mesh_range: MeshIndexRange,
+        count: u32 = 0,
+        start: u32 = 0,
+        filled: u32 = 0,
+    };
+    const BatchKeyContext = struct {
+        pub fn hash(_: @This(), key: BatchKey) u64 {
+            return key.hash();
+        }
+        pub fn eql(_: @This(), a: BatchKey, b: BatchKey) bool {
+            return BatchKey.eql(a, b);
+        }
+    };
 
     /// Initializes an empty camera-owned culling buffer.
     pub fn init(allocator: std.mem.Allocator, camera_key: u64) CameraCullingBuffer {
@@ -551,6 +574,9 @@ pub const CameraCullingBuffer = struct {
         self.transparent_draws.deinit(self.allocator);
         self.cpu_fallback_draws.deinit(self.allocator);
         self.shadow_casters.deinit(self.allocator);
+        self.plan_bin_of.deinit(self.allocator);
+        self.plan_bins.deinit(self.allocator);
+        self.plan_candidate_bins.deinit(self.allocator);
     }
 
     /// Resets per-frame queues while retaining backing allocations for frame-safe reuse.
@@ -613,28 +639,12 @@ pub const CameraCullingBuffer = struct {
         self.cpu_fallback_draws.clearRetainingCapacity();
         self.culled_camera_count = 0;
 
-        // Temporary grouping of gpu_indirect_bin candidates by exact BatchKey.
-        const BinBuilder = struct {
-            key: BatchKey,
-            mesh_range: MeshIndexRange,
-            members: std.ArrayList(u32) = .empty,
-        };
-        var builders: std.ArrayList(BinBuilder) = .empty;
-        // Bin index by exact key. Bins keep their first-seen order in `builders`.
-        const KeyContext = struct {
-            pub fn hash(_: @This(), key: BatchKey) u64 {
-                return key.hash();
-            }
-            pub fn eql(_: @This(), a: BatchKey, b: BatchKey) bool {
-                return BatchKey.eql(a, b);
-            }
-        };
-        var bin_of: std.HashMapUnmanaged(BatchKey, usize, KeyContext, std.hash_map.default_max_load_percentage) = .empty;
-        defer bin_of.deinit(self.allocator);
-        defer {
-            for (builders.items) |*b| b.members.deinit(self.allocator);
-            builders.deinit(self.allocator);
-        }
+        // Group gpu_indirect_bin candidates by exact BatchKey. Bins keep their first-seen order and list their
+        // members in candidate order; the scratch buffers are retained so a frame does not allocate per bin.
+        self.plan_bin_of.clearRetainingCapacity();
+        self.plan_bins.clearRetainingCapacity();
+        self.plan_candidate_bins.clearRetainingCapacity();
+        try self.plan_candidate_bins.ensureTotalCapacity(self.allocator, self.candidates.items.len);
 
         for (self.candidates.items, 0..) |cand, i| {
             const idx: u32 = @intCast(i);
@@ -643,6 +653,7 @@ pub const CameraCullingBuffer = struct {
             else
                 cand.routing;
 
+            var plan_bin: u32 = no_plan_bin;
             switch (effective_routing) {
                 .transparent_sorted => {
                     const visible = !cand.has_bounds or frustumContainsSphere(
@@ -674,42 +685,47 @@ pub const CameraCullingBuffer = struct {
                     }
                 },
                 .gpu_indirect_bin => {
-                    const found = bin_of.get(cand.batch_key);
-                    if (found) |bi| {
-                        try builders.items[bi].members.append(self.allocator, idx);
-                    } else {
-                        var members: std.ArrayList(u32) = .empty;
-                        errdefer members.deinit(self.allocator);
-                        try members.append(self.allocator, idx);
-                        try bin_of.ensureUnusedCapacity(self.allocator, 1);
-                        try builders.append(self.allocator, .{
-                            .key = cand.batch_key,
-                            .mesh_range = cand.mesh_range,
-                            .members = members,
-                        });
-                        bin_of.putAssumeCapacity(cand.batch_key, builders.items.len - 1);
+                    const found = try self.plan_bin_of.getOrPut(self.allocator, cand.batch_key);
+                    if (!found.found_existing) {
+                        errdefer _ = self.plan_bin_of.remove(cand.batch_key);
+                        found.value_ptr.* = @intCast(self.plan_bins.items.len);
+                        try self.plan_bins.append(self.allocator, .{ .key = cand.batch_key, .mesh_range = cand.mesh_range });
                     }
+                    plan_bin = found.value_ptr.*;
+                    self.plan_bins.items[plan_bin].count += 1;
                 },
             }
+            self.plan_candidate_bins.appendAssumeCapacity(plan_bin);
         }
 
         // Sort transparent draws strictly back-to-front.
         std.mem.sort(TransparentDrawRecord, self.transparent_draws.items, {}, transparentDrawLess);
 
         // Resolve GPU vs CPU execution mode now that bin count is known.
-        const resolution = resolveExecutionMode(config, caps, self.candidates.items.len, builders.items.len);
+        const resolution = resolveExecutionMode(config, caps, self.candidates.items.len, self.plan_bins.items.len);
         self.execution_mode = resolution.mode;
         self.fallback_reason = resolution.fallback_reason;
 
-        // Materialize contiguous bin ranges and run the deterministic CPU visibility oracle per bin.
+        // Lay the bins out contiguously in `bin_candidate_indices`, members in candidate order.
         var total_binned_candidates: u32 = 0;
-        for (builders.items, 0..) |b, bi| {
-            const candidate_start: u32 = @intCast(self.bin_candidate_indices.items.len);
+        for (self.plan_bins.items) |*b| {
+            b.start = total_binned_candidates;
+            total_binned_candidates += b.count;
+        }
+        try self.bin_candidate_indices.resize(self.allocator, total_binned_candidates);
+        for (self.plan_candidate_bins.items, 0..) |plan_bin, cand_idx| {
+            if (plan_bin == no_plan_bin) continue;
+            const b = &self.plan_bins.items[plan_bin];
+            self.bin_candidate_indices.items[b.start + b.filled] = @intCast(cand_idx);
+            b.filled += 1;
+        }
+
+        // Run the deterministic CPU visibility oracle per bin.
+        for (self.plan_bins.items, 0..) |b, bi| {
             const visible_offset: u32 = @intCast(self.visible_draw_ids.items.len);
             var visible_count: u32 = 0;
 
-            for (b.members.items) |cand_idx| {
-                try self.bin_candidate_indices.append(self.allocator, cand_idx);
+            for (self.bin_candidate_indices.items[b.start..][0..b.count]) |cand_idx| {
                 const cand = self.candidates.items[cand_idx];
                 const visible = !cand.has_bounds or frustumContainsSphere(
                     self.frustum_planes,
@@ -737,8 +753,8 @@ pub const CameraCullingBuffer = struct {
                 .bin_index = @intCast(bi),
                 .batch_key = b.key,
                 .batch_key_hash = b.key.hash(),
-                .candidate_start = candidate_start,
-                .candidate_count = @intCast(b.members.items.len),
+                .candidate_start = b.start,
+                .candidate_count = b.count,
                 .visible_id_offset = visible_offset,
                 .indirect_args = .{
                     .index_count = b.mesh_range.index_count,
@@ -748,7 +764,6 @@ pub const CameraCullingBuffer = struct {
                     .first_instance = first_instance,
                 },
             });
-            total_binned_candidates += @intCast(b.members.items.len);
         }
 
         self.barrier = .{

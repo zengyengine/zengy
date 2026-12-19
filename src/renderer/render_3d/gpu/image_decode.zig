@@ -138,20 +138,36 @@ pub fn decodePng(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage 
         const dst_row = unfilt[y * stride ..][0..stride];
         const prev_row: ?[]const u8 = if (y > 0) unfilt[(y - 1) * stride ..][0..stride] else null;
 
-        for (0..stride) |i| {
-            const x = filt_data[i];
-            const a: u8 = if (i >= bpp) dst_row[i - bpp] else 0;
-            const b: u8 = if (prev_row) |pr| pr[i] else 0;
-            const c: u8 = if (i >= bpp and prev_row != null) prev_row.?[i - bpp] else 0;
-
-            dst_row[i] = switch (filter_type) {
-                0 => x,
-                1 => x +% a,
-                2 => x +% b,
-                3 => x +% @as(u8, @intCast((@as(u16, a) + @as(u16, b)) >> 1)),
-                4 => x +% paethPredictor(a, b, c),
-                else => return error.InvalidPngFilter,
-            };
+        // The filter type is constant per scanline, so dispatch once per row; the first `bpp`
+        // bytes have no left neighbour (a = c = 0) and row 0 has no upper neighbour (b = c = 0).
+        switch (filter_type) {
+            0 => @memcpy(dst_row, filt_data),
+            1 => {
+                @memcpy(dst_row[0..bpp], filt_data[0..bpp]);
+                for (bpp..stride) |i| dst_row[i] = filt_data[i] +% dst_row[i - bpp];
+            },
+            2 => if (prev_row) |pr| {
+                for (0..stride) |i| dst_row[i] = filt_data[i] +% pr[i];
+            } else @memcpy(dst_row, filt_data),
+            3 => if (prev_row) |pr| {
+                for (0..bpp) |i| dst_row[i] = filt_data[i] +% (pr[i] >> 1);
+                for (bpp..stride) |i| {
+                    dst_row[i] = filt_data[i] +% @as(u8, @intCast((@as(u16, dst_row[i - bpp]) + @as(u16, pr[i])) >> 1));
+                }
+            } else {
+                @memcpy(dst_row[0..bpp], filt_data[0..bpp]);
+                for (bpp..stride) |i| dst_row[i] = filt_data[i] +% (dst_row[i - bpp] >> 1);
+            },
+            4 => if (prev_row) |pr| {
+                for (0..bpp) |i| dst_row[i] = filt_data[i] +% paethPredictor(0, pr[i], 0);
+                for (bpp..stride) |i| {
+                    dst_row[i] = filt_data[i] +% paethPredictor(dst_row[i - bpp], pr[i], pr[i - bpp]);
+                }
+            } else {
+                for (0..bpp) |i| dst_row[i] = filt_data[i] +% paethPredictor(0, 0, 0);
+                for (bpp..stride) |i| dst_row[i] = filt_data[i] +% paethPredictor(dst_row[i - bpp], 0, 0);
+            },
+            else => return error.InvalidPngFilter,
         }
     }
 
@@ -281,46 +297,84 @@ fn idct8x8(coeffs: *const [64]i32, has_ac: bool, out_pixels: *[64]u8) void {
 const JpegBitReader = struct {
     bytes: []const u8,
     pos: usize,
-    cur_byte: u8 = 0,
-    bits_left: u4 = 0,
+    /// Buffered entropy-coded bits; the next bit to consume is bit `nbits - 1`.
+    acc: u64 = 0,
+    nbits: u7 = 0,
+    /// Why buffering stopped before the data a caller needs (reported only once those bits are needed).
+    stop: Stop = .none,
 
-    fn nextByte(self: *JpegBitReader) !u8 {
-        if (self.pos >= self.bytes.len) return error.TruncatedJpeg;
-        const b = self.bytes[self.pos];
-        self.pos += 1;
-        if (b != 0xFF) return b;
+    const Stop = enum { none, truncated, marker };
 
-        // JPEG byte stuffing: 0xFF 0x00 encodes a literal 0xFF data byte.
-        if (self.pos >= self.bytes.len) return error.TruncatedJpeg;
-        const next_b = self.bytes[self.pos];
-        if (next_b == 0x00) {
-            self.pos += 1;
-            return 0xFF;
+    /// Buffers whole bytes (unstuffing `0xFF 0x00`) until 57+ bits are held or a marker/end is reached.
+    /// `pos` always points at the first byte not yet buffered.
+    fn refill(self: *JpegBitReader) void {
+        while (self.nbits <= 56 and self.stop == .none) {
+            if (self.pos >= self.bytes.len) {
+                self.stop = .truncated;
+                return;
+            }
+            const b = self.bytes[self.pos];
+            if (b == 0xFF) {
+                // JPEG byte stuffing: 0xFF 0x00 encodes a literal 0xFF data byte; anything else is a marker.
+                if (self.pos + 1 >= self.bytes.len) {
+                    self.stop = .truncated;
+                    return;
+                }
+                if (self.bytes[self.pos + 1] != 0x00) {
+                    self.stop = .marker;
+                    return;
+                }
+                self.pos += 2;
+            } else {
+                self.pos += 1;
+            }
+            self.acc = (self.acc << 8) | b;
+            self.nbits += 8;
         }
-        return error.InvalidJpegEntropyData;
     }
 
-    inline fn nextBit(self: *JpegBitReader) !u1 {
-        if (self.bits_left == 0) {
-            self.cur_byte = try self.nextByte();
-            self.bits_left = 8;
+    fn stopError(self: *const JpegBitReader) anyerror {
+        return switch (self.stop) {
+            .truncated => error.TruncatedJpeg,
+            .marker, .none => error.InvalidJpegEntropyData,
+        };
+    }
+
+    /// Returns the next 16 bits (zero-padded past a marker/end) and how many of them are real.
+    inline fn peek16(self: *JpegBitReader) struct { bits: u16, avail: u7 } {
+        if (self.nbits < 16) self.refill();
+        if (self.nbits >= 16) {
+            return .{ .bits = @truncate(self.acc >> @as(u6, @intCast(self.nbits - 16))), .avail = self.nbits };
         }
-        self.bits_left -= 1;
-        return @intCast((self.cur_byte >> @as(u3, @intCast(self.bits_left))) & 1);
+        return .{ .bits = @truncate(self.acc << @as(u6, @intCast(16 - self.nbits))), .avail = self.nbits };
+    }
+
+    inline fn consume(self: *JpegBitReader, count: u7) void {
+        self.nbits -= count;
     }
 
     fn readBits(self: *JpegBitReader, count: u4) !u16 {
-        var val: u16 = 0;
-        for (0..count) |_| {
-            val = (val << 1) | @as(u16, try self.nextBit());
+        if (count == 0) return 0;
+        if (self.nbits < count) {
+            self.refill();
+            if (self.nbits < count) return self.stopError();
         }
-        return val;
+        self.nbits -= count;
+        const mask: u64 = (@as(u64, 1) << count) - 1;
+        return @intCast((self.acc >> @as(u6, @intCast(self.nbits))) & mask);
+    }
+
+    /// Fails like a byte-at-a-time reader would if whole buffered bytes of entropy data were never consumed.
+    fn checkNoUnusedBytes(self: *const JpegBitReader) !void {
+        if (self.nbits >= 8) return error.InvalidJpegMarker;
     }
 
     fn consumeRestartMarker(self: *JpegBitReader, expected_rst_index: u3) !void {
         // Drop remaining padding bits in the current entropy byte before reading RSTn.
-        self.bits_left = 0;
-        self.cur_byte = 0;
+        try self.checkNoUnusedBytes();
+        self.acc = 0;
+        self.nbits = 0;
+        self.stop = .none;
 
         if (self.pos >= self.bytes.len) return error.TruncatedJpeg;
         if (self.bytes[self.pos] != 0xFF) return error.InvalidJpegMarker;
@@ -333,13 +387,22 @@ const JpegBitReader = struct {
     }
 };
 
+const huffman_lookup_bits = 9;
+
 const JpegHuffmanTable = struct {
     defined: bool = false,
+    /// Direct decode for codes up to `huffman_lookup_bits` long, indexed by the next bits (`len == 0`: use the slow path).
+    lookup: [1 << huffman_lookup_bits]Lookup = @splat(.{}),
     num_syms: usize = 0,
     vals: [256]u8 = @splat(0),
     mincode: [17]i32 = @splat(0),
     maxcode: [17]i32 = @splat(-1),
     valptr: [17]usize = @splat(0),
+
+    const Lookup = struct {
+        len: u7 = 0,
+        symbol: u8 = 0,
+    };
 
     fn build(counts: *const [16]u8, symbols: []const u8) !JpegHuffmanTable {
         var tbl = JpegHuffmanTable{
@@ -394,20 +457,46 @@ const JpegHuffmanTable = struct {
                 tbl.maxcode[len] = -1;
             }
         }
+
+        for (&tbl.lookup, 0..) |*entry, bits| {
+            for (1..huffman_lookup_bits + 1) |len| {
+                const prefix: i32 = @intCast(bits >> @as(u4, @intCast(huffman_lookup_bits - len)));
+                if (prefix > tbl.maxcode[len]) continue;
+                if (prefix >= tbl.mincode[len]) {
+                    const idx = tbl.valptr[len] + @as(usize, @intCast(prefix - tbl.mincode[len]));
+                    if (idx < tbl.num_syms) entry.* = .{ .len = @intCast(len), .symbol = tbl.vals[idx] };
+                }
+                break;
+            }
+        }
         return tbl;
     }
 
     fn decode(self: *const JpegHuffmanTable, reader: *JpegBitReader) !u8 {
-        var code: i32 = @intCast(try reader.nextBit());
-        var len: usize = 1;
-        while (code > self.maxcode[len]) {
-            len += 1;
-            if (len > 16) return error.InvalidHuffmanCode;
-            code = (code << 1) | @as(i32, try reader.nextBit());
+        const peeked = reader.peek16();
+        const fast = self.lookup[peeked.bits >> (16 - huffman_lookup_bits)];
+        if (fast.len != 0) {
+            if (fast.len > peeked.avail) return reader.stopError();
+            reader.consume(fast.len);
+            return fast.symbol;
         }
+
+        // Canonical search: the shortest length whose prefix does not exceed `maxcode`.
+        var len: u7 = 1;
+        while (len <= 16) : (len += 1) {
+            const code: i32 = @intCast(peeked.bits >> @as(u4, @intCast(16 - len)));
+            if (code <= self.maxcode[len]) break;
+        }
+        if (len > 16) {
+            if (peeked.avail < 16) return reader.stopError();
+            return error.InvalidHuffmanCode;
+        }
+        if (len > peeked.avail) return reader.stopError();
+        const code: i32 = @intCast(peeked.bits >> @as(u4, @intCast(16 - len)));
         if (code < self.mincode[len]) return error.InvalidHuffmanCode;
         const idx = self.valptr[len] + @as(usize, @intCast(code - self.mincode[len]));
         if (idx >= self.num_syms) return error.InvalidHuffmanCode;
+        reader.consume(len);
         return self.vals[idx];
     }
 };
@@ -795,6 +884,7 @@ pub fn decodeJpeg(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage
                     }
                 }
 
+                try reader.checkNoUnusedBytes();
                 pos = reader.pos;
                 sos_seen = true;
             },

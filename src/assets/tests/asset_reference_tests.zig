@@ -622,3 +622,27 @@ const PackLoader = struct {
 };
 
 const pack_vtable = assets.AssetLoaderVTable{ .load = PackLoader.load };
+
+test "lease acquire/release churn leaves free slots in the live lease index" {
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try configure(&svc);
+    const mesh = try loadMesh(&svc, mesh_uri);
+    var table = assets.LeaseTable.init(testing.allocator);
+    defer _ = table.deinit(&svc);
+    const ref = assets.AssetRef(Mesh).init(mesh_uri);
+    var leases: [100]assets.AssetLease(Mesh) = undefined;
+    for (0..50) |_| {
+        for (&leases) |*lease| lease.* = try table.acquire(&svc, owner, ref);
+        try testing.expectEqual(@as(u32, 100), svc.refCount(mesh.raw));
+        for (leases) |lease| try table.release(&svc, lease);
+    }
+    try testing.expectEqual(@as(u32, 0), svc.refCount(mesh.raw));
+    try testing.expectEqual(@as(usize, 0), table.liveCount());
+    // Serials are never reused: an emptied table must not keep its tombstones, or every acquire probes the whole table.
+    var free: usize = 0;
+    for (table.live.metadata.?[0..table.live.capacity()]) |slot| {
+        if (slot.isFree()) free += 1;
+    }
+    try testing.expect(free * 2 >= table.live.capacity());
+}
