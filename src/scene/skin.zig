@@ -66,6 +66,22 @@ pub const JointMatrices = struct {
         if (self.prev_matrices.len > 0) self.allocator.free(self.prev_matrices);
     }
 
+    /// Resizes both palettes to `count` entries, keeping existing matrices and filling new ones with
+    /// identity. On allocation failure the palettes are left unchanged.
+    pub fn resize(self: *JointMatrices, count: usize) !void {
+        if (self.matrices.len == count and self.prev_matrices.len == count) return;
+        const cur = try self.allocator.alloc([16]f32, count);
+        errdefer self.allocator.free(cur);
+        const prev = try self.allocator.alloc([16]f32, count);
+        for (cur, prev, 0..) |*c, *p, i| {
+            c.* = if (i < self.matrices.len) self.matrices[i] else incremental.identity4;
+            p.* = if (i < self.prev_matrices.len) self.prev_matrices[i] else incremental.identity4;
+        }
+        self.deinit();
+        self.matrices = cur;
+        self.prev_matrices = prev;
+    }
+
     pub fn onRemove(ctx: *engine.world.ComponentHookContext) void {
         if (ctx.value.len == @sizeOf(JointMatrices)) {
             var copy: JointMatrices = undefined;
@@ -139,6 +155,10 @@ pub fn invertMat4(m: [16]f32) [16]f32 {
 }
 
 /// Updates `JointMatrices` for every `SkinnedMesh` after `scene.propagate_local_3d`.
+/// The palette is resized to the skin's joint count first, so a replaced `SkinnedMesh` with fewer
+/// joints does not leave stale matrices in the slice a renderer uploads, and one with more joints
+/// gets every joint computed. Newly added joints start with a previous-frame matrix equal to the
+/// current one (no motion on their first frame).
 pub fn updateJointMatricesSystem(ctx: *engine.SystemContext) !void {
     var q = try ctx.query(.{
         .read = .{ SkinnedMesh, incremental.GlobalTransform3D },
@@ -149,7 +169,10 @@ pub fn updateJointMatricesSystem(ctx: *engine.SystemContext) !void {
         const sm = row.read(SkinnedMesh);
         const mesh_gt = row.read(incremental.GlobalTransform3D);
         const jm = row.write(JointMatrices);
-        const count = @min(sm.joints.len, @min(sm.inverse_bind_matrices.len, jm.matrices.len));
+        const joint_count = @min(sm.joints.len, sm.inverse_bind_matrices.len);
+        const old_count = @min(jm.matrices.len, jm.prev_matrices.len);
+        try jm.resize(joint_count);
+        const count = joint_count;
         @memcpy(jm.prev_matrices[0..count], jm.matrices[0..count]);
 
         const mesh_inv = invertMat4(mesh_gt.m);
@@ -158,6 +181,7 @@ pub fn updateJointMatricesSystem(ctx: *engine.SystemContext) !void {
             const j_gt = if (ctx.world.getConst(j_ent, incremental.GlobalTransform3D)) |g| g.m else incremental.identity4;
             const world_to_mesh_joint = incremental.mul4(mesh_inv, j_gt);
             jm.matrices[i] = incremental.mul4(world_to_mesh_joint, sm.inverse_bind_matrices[i]);
+            if (i >= old_count) jm.prev_matrices[i] = jm.matrices[i];
         }
     }
 }

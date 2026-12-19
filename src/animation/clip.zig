@@ -66,8 +66,11 @@ pub const Curve = union(enum) {
     },
     weights: struct {
         times: []f32,
-        /// Flattened `[time_idx * stride + morph_idx]` values (or 3x for cubic_spline).
+        /// Flattened `[time_idx * stride + morph_idx]` values. For `cubic_spline` each keyframe stores
+        /// `stride` in-tangents, then `stride` values, then `stride` out-tangents (the glTF layout), so the
+        /// element is `values[(time_idx * 3 + part) * stride + morph_idx]`.
         values: []f32,
+        /// Number of morph target weights per keyframe.
         stride: usize,
         interp: Interpolation = .linear,
     },
@@ -203,6 +206,37 @@ pub const AnimationClip = struct {
         });
     }
 
+    /// Adds a morph target weights track for `target`. `stride` is the number of morph targets; `values`
+    /// holds `stride` weights per keyframe (`3 * stride` per keyframe for `cubic_spline`: in-tangents,
+    /// values, out-tangents). Errors: `InvalidKeyframeTime` for unsorted, non-finite or out-of-clip times,
+    /// `EmptyTrack` for no keyframes, `InvalidKeyframeCount` for a zero stride or a value count that does
+    /// not match. The inputs are copied; the clip is unchanged on error.
+    pub fn addWeightsTrack(
+        self: *AnimationClip,
+        target: TargetId,
+        times: []const f32,
+        values: []const f32,
+        stride: usize,
+        interp: Interpolation,
+    ) !void {
+        try validateTimes(times, self.duration_s);
+        if (stride == 0) return error.InvalidKeyframeCount;
+        const per_key = if (interp == .cubic_spline) stride * 3 else stride;
+        const expected = std.math.mul(usize, times.len, per_key) catch return error.InvalidKeyframeCount;
+        if (values.len != expected) return error.InvalidKeyframeCount;
+
+        const t_copy = try self.allocator.dupe(f32, times);
+        errdefer self.allocator.free(t_copy);
+        const v_copy = try self.allocator.dupe(f32, values);
+        errdefer self.allocator.free(v_copy);
+
+        try self.appendTrack(.{
+            .target = target,
+            .path = .weights,
+            .curve = .{ .weights = .{ .times = t_copy, .values = v_copy, .stride = stride, .interp = interp } },
+        });
+    }
+
     pub fn addEvent(self: *AnimationClip, event: ClipEvent) !void {
         if (!std.math.isFinite(event.time_s) or event.time_s < 0 or event.time_s > self.duration_s) {
             return error.InvalidEventTime;
@@ -229,7 +263,8 @@ pub const AnimationClip = struct {
         gop.value_ptr.appendAssumeCapacity(track_idx);
     }
 
-    /// Samples all tracks targeting `target` at `time_s`.
+    /// Samples the translation, rotation and scale tracks targeting `target` at `time_s`. Morph target
+    /// weights tracks are read with `sampleWeights`.
     pub fn sampleTarget(self: *const AnimationClip, target: TargetId, time_s: f32) TargetSample {
         var out: TargetSample = .{};
         const list = self.target_index.get(target) orelse return out;
@@ -256,7 +291,52 @@ pub const AnimationClip = struct {
         }
         return out;
     }
+
+    /// Samples the morph target weights track of `target` at `time_s` (clamped to the clip) into `out`.
+    /// Writes `min(stride, out.len)` weights and returns that count; returns `0` and leaves `out`
+    /// untouched when `target` has no weights track. If several weights tracks target the same
+    /// `target`, the last one added wins.
+    pub fn sampleWeights(self: *const AnimationClip, target: TargetId, time_s: f32, out: []f32) usize {
+        const list = self.target_index.get(target) orelse return 0;
+        const t = std.math.clamp(time_s, 0.0, self.duration_s);
+        var written: usize = 0;
+        for (list.items) |ti| {
+            const tr = self.tracks.items[ti];
+            switch (tr.curve) {
+                .weights => |c| written = sampleWeightsCurve(c.times, c.values, c.stride, c.interp, t, out),
+                else => {},
+            }
+        }
+        return written;
+    }
 };
+
+/// Samples a flattened weights curve (see `Curve.weights`) at `t` into `out`; returns the count written.
+pub fn sampleWeightsCurve(times: []const f32, values: []const f32, stride: usize, interp: Interpolation, t: f32, out: []f32) usize {
+    const n = @min(stride, out.len);
+    const seg = findSegment(times, t);
+    for (0..n) |k| {
+        out[k] = if (seg.i0 == seg.i1)
+            (if (interp == .cubic_spline) values[(seg.i0 * 3 + 1) * stride + k] else values[seg.i0 * stride + k])
+        else switch (interp) {
+            .step => values[seg.i0 * stride + k],
+            .linear => blk: {
+                const a = values[seg.i0 * stride + k];
+                const b = values[seg.i1 * stride + k];
+                break :blk a + (b - a) * seg.alpha;
+            },
+            .cubic_spline => blk: {
+                const h = hermiteBasis(seg.alpha);
+                const v0 = values[(seg.i0 * 3 + 1) * stride + k];
+                const b0 = values[(seg.i0 * 3 + 2) * stride + k]; // out-tangent
+                const a1 = values[(seg.i1 * 3 + 0) * stride + k]; // in-tangent
+                const v1 = values[(seg.i1 * 3 + 1) * stride + k];
+                break :blk h.h00 * v0 + h.h10 * seg.dt * b0 + h.h01 * v1 + h.h11 * seg.dt * a1;
+            },
+        };
+    }
+    return n;
+}
 
 fn validateTimes(times: []const f32, duration_s: f32) !void {
     if (times.len == 0) return error.EmptyTrack;

@@ -214,6 +214,21 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, animation_tests_step, "src/animation/tests/animation_graph_layer_tests.zig", target, optimize, false, &.{
         .{ .name = "animation", .mod = animation_mod },
     }, null);
+    addModuleTest(b, animation_tests_step, "src/animation/tests/animation_audit_tests.zig", target, optimize, false, &.{
+        .{ .name = "animation", .mod = animation_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
+    addModuleTest(b, animation_tests_step, "src/animation/tests/animation_playback_audit_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = mods.scene_mod },
+        .{ .name = "animation", .mod = animation_mod },
+    }, null);
+    addModuleTest(b, animation_tests_step, "src/animation/tests/animation_correctness_audit_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = mods.scene_mod },
+        .{ .name = "animation", .mod = animation_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
     if (integrations) |ext| {
         addModuleTest(b, official_step, ext.character_dep.path("tests/character_tests.zig"), target, optimize, false, &.{
             .{ .name = "engine", .mod = engine_mod },
@@ -583,6 +598,38 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "camera", .mod = camera_mod },
         .{ .name = "assets", .mod = assets_mod },
         .{ .name = "render_3d", .mod = render_3d_mod },
+    }, null);
+
+    addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/tests/gltf_import_audit_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = scene_mod },
+        .{ .name = "assets", .mod = assets_mod },
+        .{ .name = "render_3d", .mod = render_3d_mod },
+    }, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/tests/gltf_morph_weights_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "assets", .mod = assets_mod },
+        .{ .name = "render_3d", .mod = render_3d_mod },
+    }, null);
+
+    // In-file tests of render_3d.zig (extraction, shadow-caster routing, glTF spawn helpers).
+    addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/render_3d.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "camera", .mod = camera_mod },
+        .{ .name = "scene", .mod = scene_mod },
+        .{ .name = "assets", .mod = assets_mod },
+        .{ .name = "animation", .mod = animation_mod },
+    }, null);
+
+    // In-file glTF parser and asset-loader tests (accessors, sparse data, primitives, cooked meshes)
+    // are not reached through the `render_3d` module import above either.
+    addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/gltf.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/gltf_asset_loader.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "assets", .mod = assets_mod },
+        .{ .name = "animation", .mod = animation_mod },
     }, null);
 
     // Unit tests inside render_3d files are not reached through the `render_3d` module import above.

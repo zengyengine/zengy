@@ -1206,7 +1206,11 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                 if (act.mode == .once) act.completed = true;
                 continue;
             }
-            const prev_t = std.math.clamp(act.seek_time, 0.0, c.duration_s);
+            // A reverse one-shot that was just started (`last_seek_time == null`) at `0.0` is already at its
+            // end; play it from the clip end instead so it runs backwards once and completes at `0.0`.
+            const fresh_reverse_once = act.mode == .once and act.speed < 0.0 and
+                act.last_seek_time == null and act.seek_time == 0.0;
+            const prev_t = if (fresh_reverse_once) c.duration_s else std.math.clamp(act.seek_time, 0.0, c.duration_s);
             act.last_seek_time = prev_t;
             var next_t = prev_t + dt * act.speed;
             if (!std.math.isFinite(next_t)) continue;
@@ -1216,7 +1220,8 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                     if (next_t >= c.duration_s) {
                         next_t = c.duration_s;
                         act.completed = true;
-                    } else if (next_t < 0.0) {
+                    } else if (act.speed < 0.0 and next_t <= 0.0) {
+                        // Reaching the start in reverse completes, mirroring `>= duration` going forward.
                         next_t = 0.0;
                         act.completed = true;
                     }
@@ -1236,7 +1241,11 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                             }
                         }
                         next_t = @mod(next_t, c.duration_s);
-                        try emitCrossedEvents(ctx, row.entity, act.clip_id, c, 0.0, next_t, act.weight);
+                        // Landing exactly on the loop start leaves the t=0 events to the next advance, whose
+                        // segment starts at 0 and includes them; emitting them here as well fires them twice.
+                        if (next_t > 0.0) {
+                            try emitCrossedEvents(ctx, row.entity, act.clip_id, c, 0.0, next_t, act.weight);
+                        }
                     } else if (act.speed < 0.0 and next_t < 0.0) {
                         try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, 0.0, act.weight);
                         const full_loops_f = @floor((-next_t) / c.duration_s);
@@ -1482,6 +1491,7 @@ fn evalGraphNodeImpl(
 
 fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !void {
     const svc = ctx.resources.get(AnimationService) orelse return;
+    try applyMorphWeights(ctx, svc, clock);
 
     var q = try ctx.query(.{
         .read = .{player_mod.AnimationTarget},
@@ -1556,12 +1566,49 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
     }
 }
 
+/// Writes blended morph target weights of the active clips of `clock` players into `MorphWeights`.
+fn applyMorphWeights(ctx: *engine.SystemContext, svc: *const AnimationService, clock: player_mod.AnimationClock) !void {
+    const max = player_mod.MorphWeights.MAX_WEIGHTS;
+    var q = try ctx.query(.{
+        .read = .{player_mod.AnimationTarget},
+        .write = .{player_mod.MorphWeights},
+    });
+    defer q.deinit();
+    while (q.next()) |row| {
+        const target = row.read(player_mod.AnimationTarget);
+        const player = ctx.world.getConst(target.player, player_mod.AnimationPlayer) orelse continue;
+        if (player.clock != clock or player.active_count == 0) continue;
+
+        var sums: [max]f32 = @splat(0.0);
+        var totals: [max]f32 = @splat(0.0);
+        var sample: [max]f32 = undefined;
+        var animated: usize = 0;
+        for (player.active[0..player.active_count]) |act| {
+            if (!std.math.isFinite(act.weight) or act.weight <= 0.0) continue;
+            const c = svc.getClip(act.clip_id) orelse continue;
+            const n = c.sampleWeights(target.id, act.seek_time, &sample);
+            for (0..n) |k| {
+                sums[k] += sample[k] * act.weight;
+                totals[k] += act.weight;
+            }
+            animated = @max(animated, n);
+        }
+        if (animated == 0) continue;
+
+        const mw = row.write(player_mod.MorphWeights);
+        for (0..animated) |k| {
+            if (totals[k] > 0.0) mw.weights[k] = sums[k] / totals[k];
+        }
+        mw.count = @max(mw.count, animated);
+    }
+}
+
 /// Advances `.frame`-clock animation players and state machines by `ctx.dt` seconds.
 pub fn animationAdvanceFrameSystem(ctx: *engine.SystemContext) !void {
     try advanceClock(ctx, .frame, ctx.dt);
 }
 
-/// Evaluates and applies `.frame`-clock animations onto target `LocalTransform3D` components.
+/// Evaluates and applies `.frame`-clock animations onto target `LocalTransform3D` and `MorphWeights` components.
 pub fn animationApplyFrameSystem(ctx: *engine.SystemContext) !void {
     try applyClock(ctx, .frame);
 }
@@ -1571,7 +1618,7 @@ pub fn animationAdvanceFixedSystem(ctx: *engine.SystemContext) !void {
     try advanceClock(ctx, .fixed, ctx.fixedDeltaSeconds());
 }
 
-/// Evaluates and applies `.fixed`-clock animations onto target `LocalTransform3D` components.
+/// Evaluates and applies `.fixed`-clock animations onto target `LocalTransform3D` and `MorphWeights` components.
 pub fn animationApplyFixedSystem(ctx: *engine.SystemContext) !void {
     try applyClock(ctx, .fixed);
 }
@@ -1589,21 +1636,32 @@ fn parentBoneIndex(binding: *const SkeletonBinding, bone_idx: usize) ?usize {
     return null;
 }
 
-fn wrapClipTime(c: *const clip_mod.AnimationClip, time_s: f32, looping: bool) f32 {
+/// Wraps or clamps a state time into the clip. Takes f64 so long-running state times keep sub-frame precision.
+fn wrapClipTime(c: *const clip_mod.AnimationClip, time_s: f64, looping: bool) f32 {
     if (!std.math.isFinite(c.duration_s) or c.duration_s <= 0.0) return 0.0;
     if (!std.math.isFinite(time_s)) return 0.0;
     if (looping) {
-        var t = @mod(@as(f64, time_s), @as(f64, c.duration_s));
+        var t = @mod(time_s, @as(f64, c.duration_s));
         if (t < 0.0) t += c.duration_s;
         return @floatCast(t);
     }
-    return std.math.clamp(time_s, 0.0, c.duration_s);
+    return @floatCast(std.math.clamp(time_s, 0.0, @as(f64, c.duration_s)));
+}
+
+/// Number of clip loops crossed between two state times, clamped so the result fits `i32`.
+fn rootLoopDelta(prev_time: f64, curr_time: f64, duration_s: f32) i32 {
+    if (!std.math.isFinite(duration_s) or duration_s <= 0.0) return 0;
+    if (!std.math.isFinite(prev_time) or !std.math.isFinite(curr_time)) return 0;
+    const limit: f64 = 1_073_741_824.0; // 2^30, so the difference of two clamped values fits i32.
+    const prev_loop: i32 = @intFromFloat(std.math.clamp(@floor(prev_time / duration_s), -limit, limit));
+    const curr_loop: i32 = @intFromFloat(std.math.clamp(@floor(curr_time / duration_s), -limit, limit));
+    return curr_loop - prev_loop;
 }
 
 fn sampleClipIntoPose(
     svc: *const AnimationService,
     clip_id: u64,
-    time_s: f32,
+    time_s: f64,
     looping: bool,
     out_pose: *pose_mod.PoseBuffer,
 ) void {
@@ -1642,7 +1700,7 @@ fn sampleStateIntoPose(
     sm: *const state_machine_mod.AnimationStateMachine,
     params: *const parameters_mod.ParameterSet,
     state_id: u32,
-    state_time: f32,
+    state_time: f64,
     out_pose: *pose_mod.PoseBuffer,
     scratch: *pose_mod.PoseBuffer,
 ) void {
@@ -1697,7 +1755,7 @@ fn evaluateRuntimePose(
     to_pose: *pose_mod.PoseBuffer,
     scratch: *pose_mod.PoseBuffer,
 ) !void {
-    sampleStateIntoPose(svc, controller, sm, params, sm_rt.current_state, sm_rt.state_time, to_pose, scratch);
+    sampleStateIntoPose(svc, controller, sm, params, sm_rt.current_state, sm_rt.exactStateTime(), to_pose, scratch);
     if (sm_rt.active_transition != null) {
         if (interrupted_pose) |ip| {
             try from_pose.copyFrom(ip);
@@ -1766,7 +1824,10 @@ fn emitStateClipEvents(
                 for (0..full) |_| {
                     try emitCrossedEvents(ctx, entity, cid, c, 0.0, c.duration_s, weight);
                 }
-                try emitCrossedEvents(ctx, entity, cid, c, 0.0, t1, weight);
+                // See advanceClock: a wrap landing exactly on t=0 leaves the t=0 events to the next step.
+                if (t1 > 0.0) {
+                    try emitCrossedEvents(ctx, entity, cid, c, 0.0, t1, weight);
+                }
             }
         } else {
             if (curr_loop == prev_loop) {
@@ -2051,7 +2112,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
 
             const was_in_transition = (sm_rt.active_transition != null);
             const prev_state_id = sm_rt.current_state;
-            const prev_state_time = sm_rt.state_time;
+            const prev_state_time = sm_rt.exactStateTime();
 
             if (was_in_transition) {
                 const ip_ptr: ?*const pose_mod.PoseBuffer = if (rt.has_interrupted_pose[li])
@@ -2153,11 +2214,9 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                         }
                     }
                     anim.root_motion = if (looping)
-                        rt.root_extractors[0].extractWithTime(
-                            prev_state_time,
-                            sm_rt.state_time,
-                            dur,
+                        rt.root_extractors[0].extractLoops(
                             curr_root,
+                            rootLoopDelta(prev_state_time, sm_rt.exactStateTime(), dur),
                             clip_start,
                             clip_end,
                         )

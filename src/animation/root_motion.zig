@@ -62,8 +62,11 @@ pub const RootMotionExtractor = struct {
         if (std.math.isFinite(duration_s) and duration_s > 0.0 and
             std.math.isFinite(prev_time) and std.math.isFinite(curr_time))
         {
-            const prev_loop: i32 = @intFromFloat(@floor(prev_time / duration_s));
-            const curr_loop: i32 = @intFromFloat(@floor(curr_time / duration_s));
+            // A long-running state time (or a tiny clip) can push the loop index past `i32`; clamp it
+            // before converting. In range this is the same f32 arithmetic as before.
+            const limit: f32 = 1_073_741_824.0; // 2^30, so the difference of two clamped values fits i32.
+            const prev_loop: i32 = @intFromFloat(std.math.clamp(@floor(prev_time / duration_s), -limit, limit));
+            const curr_loop: i32 = @intFromFloat(std.math.clamp(@floor(curr_time / duration_s), -limit, limit));
             loop_delta = curr_loop - prev_loop;
         }
         return self.extractLoops(current_pose, loop_delta, clip_start, clip_end);

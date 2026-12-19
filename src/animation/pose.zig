@@ -92,8 +92,9 @@ pub fn blendPose(a: BonePose, b: BonePose, t_in: f32) BonePose {
 
 /// Applies an additive pose relative to `ref_pose` onto `base` with `weight` in `[0, 1]`.
 ///
-/// Rotation delta is computed as `additive * inverse(ref_pose)`, slerped from identity by `weight`,
-/// and composed onto `base.rotation` via quaternion multiplication (never raw quaternion summation).
+/// Rotation delta is the local-space difference `inverse(ref_pose) * additive`, slerped from identity by
+/// `weight`, and composed onto `base.rotation` as `base * delta` (never raw quaternion summation), so applying
+/// the layer to `ref_pose` itself reproduces `additive`.
 pub fn addPose(base: BonePose, additive: BonePose, ref_pose: BonePose, weight_in: f32) BonePose {
     const w = if (std.math.isFinite(weight_in)) std.math.clamp(weight_in, 0.0, 1.0) else 0.0;
     if (w <= 0.0) return base;
@@ -108,7 +109,8 @@ pub fn addPose(base: BonePose, additive: BonePose, ref_pose: BonePose, weight_in
         additive.scale[1] - ref_pose.scale[1],
         additive.scale[2] - ref_pose.scale[2],
     };
-    const delta_r = normalizeQuat(quatMul(normalizeQuat(additive.rotation), quatInverse(ref_pose.rotation)));
+    // `base * delta` post-multiplies, so the delta has to be taken on the same (local) side.
+    const delta_r = normalizeQuat(quatMul(quatInverse(ref_pose.rotation), normalizeQuat(additive.rotation)));
     const weighted_r = slerpShortestPath(.{ 0.0, 0.0, 0.0, 1.0 }, delta_r, w);
 
     return .{

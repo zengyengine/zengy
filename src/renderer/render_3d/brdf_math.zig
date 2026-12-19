@@ -87,7 +87,8 @@ pub fn importanceSampleGgxVndf(view_in: [3]f32, perceptual_roughness_in: f32, xi
     return .{ h.x, h.y, h.z };
 }
 
-fn smithGgxOne(ndotv_in: f32, alpha2: f32) f32 {
+/// Evaluates the Smith GGX masking term `G1` for one direction; `alpha2` is `perceptual_roughness^4`.
+pub fn smithGgxOne(ndotv_in: f32, alpha2: f32) f32 {
     const ndotv = std.math.clamp(ndotv_in, 0.0, 1.0);
     const root = @sqrt(@max(ndotv * ndotv * (1.0 - alpha2) + alpha2, 0.0));
     return (2.0 * ndotv) / @max(ndotv + root, 1e-8);

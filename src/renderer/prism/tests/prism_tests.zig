@@ -364,6 +364,77 @@ test "RenderWorld dense upsert, prev_model tracking, culling, opaque batching, a
     try testing.expect(rw.get(e4) != null);
 }
 
+test "RenderWorld queues keep finite depth order around a NaN bounds center" {
+    var rw = prism.RenderWorld.init(testing.allocator);
+    defer rw.deinit();
+    const id_mat = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const nan = std.math.nan(f32);
+    const handle = struct {
+        fn of(index: u32) engine.EntityHandle {
+            return .{ .index = index, .generation = 1 };
+        }
+    }.of;
+
+    // A NaN bounds center passes the frustum test (no plane comparison is true) and yields a NaN distance.
+    rw.beginSync();
+    try rw.upsert(handle(1), 20, 2, 100, id_mat, .{ 0, 0, -5 }, 1.0, true); // dist_sq 100
+    try rw.upsert(handle(2), 20, 2, 100, id_mat, .{ 0, 0, nan }, 1.0, true); // NaN
+    try rw.upsert(handle(3), 20, 2, 100, id_mat, .{ 0, 0, -15 }, 1.0, true); // dist_sq 400
+    try rw.upsert(handle(4), 20, 2, 100, id_mat, .{ 0, 0, -1 }, 1.0, true); // dist_sq 36
+    try rw.upsert(handle(5), 10, 1, 100, id_mat, .{ 0, 0, -15 }, 1.0, false); // dist_sq 400
+    try rw.upsert(handle(6), 10, 1, 100, id_mat, .{ 0, 0, nan }, 1.0, false); // NaN
+    try rw.upsert(handle(7), 10, 1, 100, id_mat, .{ 0, 0, -5 }, 1.0, false); // dist_sq 100
+
+    const wide_planes = [6][4]f32{
+        .{ 1, 0, 0, 100 }, .{ -1, 0, 0, 100 },
+        .{ 0, 1, 0, 100 }, .{ 0, -1, 0, 100 },
+        .{ 0, 0, 1, 100 }, .{ 0, 0, -1, 100 },
+    };
+    var opq = std.ArrayList(prism.QueueEntry).empty;
+    defer opq.deinit(testing.allocator);
+    var trn = std.ArrayList(prism.QueueEntry).empty;
+    defer trn.deinit(testing.allocator);
+    var batches = std.ArrayList(prism.DrawBatch).empty;
+    defer batches.deinit(testing.allocator);
+    _ = try rw.cullAndQueue(wide_planes, .{ 0, 0, 5 }, &opq, &trn, &batches, testing.allocator);
+
+    // NaN sorts as infinitely far: first back-to-front, last front-to-back.
+    const expected_transparent = [_]u32{ 2, 3, 1, 4 };
+    try testing.expectEqual(expected_transparent.len, trn.items.len);
+    for (expected_transparent, trn.items) |index, entry| {
+        try testing.expectEqual(@as(u64, @bitCast(handle(index))), entry.entity_bits);
+    }
+    const expected_opaque = [_]u32{ 7, 5, 6 };
+    try testing.expectEqual(expected_opaque.len, opq.items.len);
+    for (expected_opaque, opq.items) |index, entry| {
+        try testing.expectEqual(@as(u64, @bitCast(handle(index))), entry.entity_bits);
+    }
+}
+
+test "RenderWorld entity churn keeps free slots in the entity index" {
+    var rw = prism.RenderWorld.init(testing.allocator);
+    defer rw.deinit();
+    const id_mat = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const kept = [_]engine.EntityHandle{ .{ .index = 1, .generation = 1 }, .{ .index = 2, .generation = 1 } };
+    // Each frame syncs the long-lived entities plus one spawned in a reused index with a new generation; the
+    // previous one is pruned. Handles embed the generation, so the index never sees a removed key again.
+    for (1..2_001) |generation| {
+        rw.beginSync();
+        for (kept) |entity| try rw.upsert(entity, 10, 1, 100, id_mat, .{ 0, 0, 0 }, 1.0, false);
+        try rw.upsert(.{ .index = 3, .generation = @intCast(generation) }, 10, 1, 100, id_mat, .{ 0, 0, 0 }, 1.0, false);
+        _ = rw.pruneUnseen();
+    }
+    try testing.expectEqual(@as(usize, 3), rw.count());
+    try testing.expect(rw.get(.{ .index = 3, .generation = 2_000 }) != null);
+    // Tombstones must not take over the free slots, or every lookup of a new entity probes the whole table.
+    const map = &rw.entity_to_slot;
+    var free: usize = 0;
+    for (map.metadata.?[0..map.capacity()]) |slot| {
+        if (slot.isFree()) free += 1;
+    }
+    try testing.expect(free * 4 >= map.capacity() - map.count());
+}
+
 test "Stage 03 coordinates, Halton jitter, motion vectors, odd-dim Hi-Z pyramid, and TemporalHistoryManager" {
     // Halton jitter within [-0.5, +0.5] pixels
     for (0..16) |f| {

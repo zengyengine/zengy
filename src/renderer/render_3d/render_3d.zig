@@ -8,6 +8,7 @@
 //!   and precomputed `mvp_matrix` during `.render_extract`.
 
 const std = @import("std");
+const log = std.log.scoped(.render_3d);
 const engine = @import("engine");
 const camera = @import("camera");
 const scene = @import("scene");
@@ -239,6 +240,8 @@ pub const Render3DService = struct {
     sample_count: u8 = 1,
     lod_frame_index: u64 = 0,
     lod_history: std.AutoHashMapUnmanaged(u128, LodHistory) = .empty,
+    /// Entries removed from `lod_history` since its last tombstone purge (see `putLodHistory`).
+    lod_history_tombstones: usize = 0,
     stale_lod_keys: std.ArrayList(u128) = .empty,
     /// Feature-gate and capacity configuration for production per-camera GPU culling contracts.
     culling_config: culling_contracts.CullingConfig = .{},
@@ -473,8 +476,26 @@ pub const Render3DService = struct {
                 self.stale_lod_keys.appendAssumeCapacity(entry.key_ptr.*);
             }
         }
-        for (self.stale_lod_keys.items) |key| _ = self.lod_history.remove(key);
+        for (self.stale_lod_keys.items) |key| {
+            if (self.lod_history.remove(key)) self.lod_history_tombstones += 1;
+        }
         try self.camera_culling_pool.pruneStale(self.lod_frame_index, 120);
+    }
+
+    /// Records the LOD level selected for a camera/entity pair. Keys embed the entity generation, so a pruned key
+    /// never comes back, and Zig's hash map keeps a tombstone per removal without regrowing. LOD entity churn would
+    /// turn every free slot into a tombstone and every lookup of a new entity would probe the whole table, so the
+    /// map is rehashed in place (no allocation, same capacity) once tombstones reach half of the slots without a
+    /// live entry; the amortized cost per removal stays O(1).
+    fn putLodHistory(self: *Render3DService, key: u128, entry: LodHistory) !void {
+        try self.lod_history.ensureUnusedCapacity(self.allocator, 1);
+        if (self.lod_history_tombstones != 0 and
+            self.lod_history_tombstones * 2 >= self.lod_history.capacity() - self.lod_history.count())
+        {
+            self.lod_history.rehash(std.hash_map.AutoContext(u128){});
+            self.lod_history_tombstones = 0;
+        }
+        self.lod_history.putAssumeCapacity(key, entry);
     }
 };
 
@@ -679,7 +700,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             if (!mesh_available) continue;
             if (lod != null) {
                 const history_key = (@as(u128, primary.entity.toU64()) << 64) | @as(u128, row.entity.toU64());
-                try svc.lod_history.put(svc.allocator, history_key, .{ .level = selected_lod, .last_seen_frame = svc.lod_frame_index });
+                try svc.putLodHistory(history_key, .{ .level = selected_lod, .last_seen_frame = svc.lod_frame_index });
             }
             const resolved_mesh_asset = if (bridge) |b| (b.getGpuMeshHandle(logical_mesh_asset) orelse logical_mesh_asset) else logical_mesh_asset;
             var bounds_radius = if (selected_lod == 0) m.bounds_radius else lod.?.levels[selected_lod - 1].bounds_radius;
@@ -804,6 +825,11 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             var has_valid_bounds = false;
             var in_camera_frustum = true;
             if (bounds_radius > 0.0) {
+                if (joint_matrices) |jms| if (jms.len > 0) {
+                    const skinned = skinnedLocalBounds(bounds_offset, bounds_radius, jms);
+                    bounds_offset = skinned.center;
+                    bounds_radius = skinned.radius;
+                };
                 world_radius = bounds_radius * max_scale + @max(bounds_expansion, 0.0);
                 const ox = bounds_offset[0];
                 const oy = bounds_offset[1];
@@ -1267,22 +1293,55 @@ fn buildModule(raw_app: *anyopaque) !void {
 
 fn decomposeMatrixToTrs(m: [16]f32) scene.incremental.LocalTransform3D {
     const t = [3]f32{ m[12], m[13], m[14] };
-    var sx = @sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
-    var sy = @sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
-    var sz = @sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
-    if (sx < 1e-6) sx = 1.0;
-    if (sy < 1e-6) sy = 1.0;
-    if (sz < 1e-6) sz = 1.0;
+    // Basis columns of the upper 3x3; their lengths are the scale factors.
+    var cols = [3][3]f32{ .{ m[0], m[1], m[2] }, .{ m[4], m[5], m[6] }, .{ m[8], m[9], m[10] } };
+    var scale: [3]f32 = undefined;
+    var valid: [3]bool = undefined;
+    var valid_count: usize = 0;
+    for (0..3) |k| {
+        scale[k] = vec3Len(cols[k]);
+        valid[k] = scale[k] >= 1e-6 and std.math.isFinite(scale[k]);
+        if (valid[k]) {
+            // Divide (rather than multiply by the reciprocal) to keep results bit-identical to earlier releases.
+            cols[k] = .{ cols[k][0] / scale[k], cols[k][1] / scale[k], cols[k][2] / scale[k] };
+            valid_count += 1;
+        } else {
+            // A collapsed axis keeps its zero scale (exporters hide nodes this way); only its rotation column is rebuilt.
+            scale[k] = 0.0;
+        }
+    }
+    switch (valid_count) {
+        3 => {
+            // A mirroring matrix has a negative determinant: carry the reflection in the X scale.
+            if (vec3Dot(cols[0], vec3Cross(cols[1], cols[2])) < 0.0) {
+                scale[0] = -scale[0];
+                cols[0] = vec3Scale(cols[0], -1.0);
+            }
+        },
+        2 => {
+            const k: usize = if (!valid[0]) 0 else if (!valid[1]) 1 else 2;
+            const c = vec3Cross(cols[(k + 1) % 3], cols[(k + 2) % 3]);
+            const len = vec3Len(c);
+            cols[k] = if (len > 1e-6) vec3Scale(c, 1.0 / len) else anyPerpendicular(cols[(k + 1) % 3]);
+        },
+        1 => {
+            const k: usize = if (valid[0]) 0 else if (valid[1]) 1 else 2;
+            const b = anyPerpendicular(cols[k]);
+            cols[(k + 1) % 3] = b;
+            cols[(k + 2) % 3] = vec3Cross(cols[k], b);
+        },
+        else => cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
+    }
 
-    const r00 = m[0] / sx;
-    const r10 = m[1] / sx;
-    const r20 = m[2] / sx;
-    const r01 = m[4] / sy;
-    const r11 = m[5] / sy;
-    const r21 = m[6] / sy;
-    const r02 = m[8] / sz;
-    const r12 = m[9] / sz;
-    const r22 = m[10] / sz;
+    const r00 = cols[0][0];
+    const r10 = cols[0][1];
+    const r20 = cols[0][2];
+    const r01 = cols[1][0];
+    const r11 = cols[1][1];
+    const r21 = cols[1][2];
+    const r02 = cols[2][0];
+    const r12 = cols[2][1];
+    const r22 = cols[2][2];
 
     const trace = r00 + r11 + r22;
     var q: [4]f32 = undefined;
@@ -1299,7 +1358,30 @@ fn decomposeMatrixToTrs(m: [16]f32) scene.incremental.LocalTransform3D {
         const s = @sqrt(1.0 + r22 - r00 - r11) * 2.0;
         q = .{ (r02 + r20) / s, (r12 + r21) / s, 0.25 * s, (r10 - r01) / s };
     }
-    return .{ .translation = t, .rotation = q, .scale = .{ sx, sy, sz } };
+    return .{ .translation = t, .rotation = q, .scale = scale };
+}
+
+fn vec3Len(v: [3]f32) f32 {
+    return @sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+fn vec3Scale(v: [3]f32, k: f32) [3]f32 {
+    return .{ v[0] * k, v[1] * k, v[2] * k };
+}
+
+fn vec3Dot(a: [3]f32, b: [3]f32) f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+fn vec3Cross(a: [3]f32, b: [3]f32) [3]f32 {
+    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+}
+
+/// Unit vector perpendicular to the unit vector `v`.
+fn anyPerpendicular(v: [3]f32) [3]f32 {
+    const helper: [3]f32 = if (@abs(v[0]) < 0.9) .{ 1, 0, 0 } else .{ 0, 1, 0 };
+    const c = vec3Cross(v, helper);
+    return vec3Scale(c, 1.0 / vec3Len(c));
 }
 
 /// One glTF node passed to an application metadata importer.
@@ -1397,9 +1479,63 @@ pub const SceneInstance = struct {
     }
 };
 
+const SkinnedLocalBounds = struct { center: [3]f32, radius: f32 };
+
+/// Conservative mesh-space sphere enclosing the bind-pose sphere moved by every joint matrix (and by identity,
+/// which the skinning shaders use for vertices without usable weights). A linearly blended vertex lies in the
+/// convex hull of its per-joint images, so it stays inside the union of the per-joint spheres.
+fn skinnedLocalBounds(center: [3]f32, radius: f32, joint_matrices: []const [16]f32) SkinnedLocalBounds {
+    var lo = [3]f32{ center[0] - radius, center[1] - radius, center[2] - radius };
+    var hi = [3]f32{ center[0] + radius, center[1] + radius, center[2] + radius };
+    for (joint_matrices) |m| {
+        const c = [3]f32{
+            m[0] * center[0] + m[4] * center[1] + m[8] * center[2] + m[12],
+            m[1] * center[0] + m[5] * center[1] + m[9] * center[2] + m[13],
+            m[2] * center[0] + m[6] * center[1] + m[10] * center[2] + m[14],
+        };
+        const r = radius * jointMaxScale(m);
+        for (0..3) |k| {
+            lo[k] = @min(lo[k], c[k] - r);
+            hi[k] = @max(hi[k], c[k] + r);
+        }
+    }
+    const out_c = [3]f32{ (lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5 };
+    var out_r: f32 = radius + vecDist(out_c, center);
+    for (joint_matrices) |m| {
+        const c = [3]f32{
+            m[0] * center[0] + m[4] * center[1] + m[8] * center[2] + m[12],
+            m[1] * center[0] + m[5] * center[1] + m[9] * center[2] + m[13],
+            m[2] * center[0] + m[6] * center[1] + m[10] * center[2] + m[14],
+        };
+        out_r = @max(out_r, radius * jointMaxScale(m) + vecDist(out_c, c));
+    }
+    if (!std.math.isFinite(out_r) or !std.math.isFinite(out_c[0]) or !std.math.isFinite(out_c[1]) or !std.math.isFinite(out_c[2])) {
+        return .{ .center = center, .radius = 0.0 };
+    }
+    return .{ .center = out_c, .radius = out_r };
+}
+
+fn jointMaxScale(m: [16]f32) f32 {
+    const sx = @sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    const sy = @sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+    const sz = @sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+    return @max(sx, @max(sy, sz));
+}
+
+fn vecDist(a: [3]f32, b: [3]f32) f32 {
+    const dx = a[0] - b[0];
+    const dy = a[1] - b[1];
+    const dz = a[2] - b[2];
+    return @sqrt(dx * dx + dy * dy + dz * dz);
+}
+
 /// Transactionally instantiates the selected glTF scene (defaulting to `gltf_scene.default_scene`)
 /// into `world`, spawning only nodes reachable from that scene's roots and retaining `scene_handle`.
 /// Rolls back all spawned entities and releases `scene_handle` if any allocation or ECS step fails.
+/// A node whose mesh has morph targets (or default mesh `weights`) gets an `animation.MorphWeights`
+/// initialized from the mesh `weights`, and glTF `weights` animation channels become clip weights
+/// tracks that the `AnimationPlayer` writes into it. Meshes are not morph-deformed on the GPU; the
+/// weights are data for a renderer to consume.
 pub fn spawnGltfScene(
     allocator: std.mem.Allocator,
     world: *engine.World,
@@ -1588,7 +1724,24 @@ pub fn spawnGltfScene(
         if (node.mesh) |mi| {
             if (mi < gscene.meshes.len) {
                 const gmesh = gscene.meshes[mi];
+                // Morph weights live on the node entity (also for multi-primitive meshes, whose primitive
+                // entities are its children) so `weights` animation channels can drive them.
+                var morph_count: usize = if (gmesh.weights) |w| w.len else 0;
+                for (gmesh.primitives) |prim| morph_count = @max(morph_count, prim.morph_target_count);
+                if (morph_count > 0) {
+                    var morph = animation.MorphWeights{ .count = @min(morph_count, animation.MorphWeights.MAX_WEIGHTS) };
+                    if (gmesh.weights) |w| {
+                        const n = @min(w.len, morph.count);
+                        @memcpy(morph.weights[0..n], w[0..n]);
+                    }
+                    try world.set(parent_ent, animation.MorphWeights, morph);
+                }
                 for (gmesh.primitives, 0..) |prim, pi| {
+                    // The renderer has no point or line pipeline; drawing these indices as triangles shows garbage.
+                    if (prim.topology != .triangles) {
+                        log.warn("glTF mesh {d} primitive {d} uses {s} topology, which is not rendered", .{ mi, pi, @tagName(prim.topology) });
+                        continue;
+                    }
                     const mesh_label = std.fmt.bufPrint(&label_buf, "Mesh{d}/Primitive{d}", .{ mi, pi }) catch continue;
                     const mesh_sub = svc.getSubAsset(scene_handle, mesh_label) orelse continue;
                     var skin_label_buf: [64]u8 = undefined;
@@ -1675,6 +1828,10 @@ pub fn spawnGltfScene(
             defer path_buf.deinit(allocator);
             var fallback_bufs = try allocator.alloc([24]u8, gscene.nodes.len);
             defer allocator.free(fallback_bufs);
+            // glTF node names are not unique; a name path shared by two nodes would make one clip track drive both.
+            var used_target_ids: std.AutoHashMapUnmanaged(animation.TargetId, void) = .empty;
+            defer used_target_ids.deinit(allocator);
+            var dup_buf: [32]u8 = undefined;
 
             for (gscene.nodes, 0..) |_, ni| {
                 if (node_entities[ni] == null) continue;
@@ -1686,7 +1843,13 @@ pub fn spawnGltfScene(
                     cur = parent_idx[idx];
                 }
                 std.mem.reverse([]const u8, path_buf.items);
-                node_target_ids[ni] = animation.targetIdFromPath(path_buf.items);
+                var tid = animation.targetIdFromPath(path_buf.items);
+                if (used_target_ids.contains(tid)) {
+                    try path_buf.append(allocator, std.fmt.bufPrint(&dup_buf, "#node{d}", .{ni}) catch unreachable);
+                    tid = animation.targetIdFromPath(path_buf.items);
+                }
+                try used_target_ids.put(allocator, tid, {});
+                node_target_ids[ni] = tid;
                 try world.set(node_entities[ni].?, animation.AnimationTarget, .{ .id = node_target_ids[ni], .player = re });
             }
 
@@ -1764,7 +1927,15 @@ pub fn spawnGltfScene(
                                         try clip.addQuatTrack(tid, sampler.input_times, quats, interp);
                                     }
                                 },
-                                .weights => {},
+                                .weights => {
+                                    // glTF weights outputs hold one value per morph target per keyframe (three
+                                    // per morph for CUBICSPLINE: in-tangents, values, out-tangents).
+                                    const per_morph = if (interp == .cubic_spline) sampler.input_times.len * 3 else sampler.input_times.len;
+                                    const stride = sampler.output_values.len / per_morph;
+                                    if (stride > 0) {
+                                        try clip.addWeightsTrack(tid, sampler.input_times, sampler.output_values, stride, interp);
+                                    }
+                                },
                             }
                         }
 
@@ -1988,179 +2159,4 @@ test "Render3DService.dispatchCompute clones pipeline and resource uniform_bytes
     try std.testing.expectEqual(@as(usize, 1), stored.pipeline.?.bindings.len);
     try std.testing.expectEqual(@as(usize, 1), stored.resources.len);
     try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 40 }, stored.resources[0].uniform_bytes);
-}
-
-test "extract3DSystem preserves and forwards ShadowCasterDraw material and skinning state" {
-    const ShadowTestMat = struct {
-        tint: [4]f32 = .{ 1, 0.5, 0.25, 1 },
-    };
-
-    const MockCapture = struct {
-        shadow_calls: usize = 0,
-        layers: u32 = 0,
-        joint_count: usize = 0,
-        mat_type_id: u64 = 0,
-        spec_key_hash: u64 = 0,
-        has_uniforms: bool = false,
-        vs_wgsl: ?[]const u8 = null,
-        fs_wgsl: ?[]const u8 = null,
-        entry_vs: []const u8 = "",
-        entry_fs: []const u8 = "",
-        pass_kind: ?materials.PassKind = null,
-        pass_vs: ?[]const u8 = null,
-        pass_fs: ?[]const u8 = null,
-        binding_count: usize = 0,
-
-        fn beginPbrFrame(_: *anyopaque, _: *const pbr.ExtractedPbrFrame) anyerror!void {}
-        fn submitLitMesh(_: *anyopaque, _: u64, _: u64, _: [16]f32, _: [16]f32, _: pbr.StandardMaterial, _: [4]f32) anyerror!void {}
-        fn endPbrFrame(_: *anyopaque) anyerror!void {}
-
-        fn setDrawLayers(ctx: *anyopaque, layers: u32) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.layers = layers;
-        }
-        fn setJointMatrices(ctx: *anyopaque, jm: []const [16]f32) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.joint_count = jm.len;
-        }
-        fn setCustomMaterial(
-            ctx: *anyopaque,
-            _: ?pbr.MaterialHandle,
-            type_id: u64,
-            spec_key_hash: u64,
-            _: materials.MaterialPipelineState,
-            uniforms: ?[]const u8,
-            vs_wgsl: ?[]const u8,
-            fs_wgsl: ?[]const u8,
-        ) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.mat_type_id = type_id;
-            self.spec_key_hash = spec_key_hash;
-            self.has_uniforms = uniforms != null;
-            self.vs_wgsl = vs_wgsl;
-            self.fs_wgsl = fs_wgsl;
-        }
-        fn setCustomShaderEntries(ctx: *anyopaque, vs_entry: []const u8, fs_entry: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.entry_vs = vs_entry;
-            self.entry_fs = fs_entry;
-        }
-        fn setCustomPassShaders(
-            ctx: *anyopaque,
-            pass: materials.PassKind,
-            _: []const u8,
-            _: []const u8,
-            vs_wgsl: ?[]const u8,
-            fs_wgsl: ?[]const u8,
-        ) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.pass_kind = pass;
-            self.pass_vs = vs_wgsl;
-            self.pass_fs = fs_wgsl;
-        }
-        fn setCustomBindings(ctx: *anyopaque, bindings: []const materials.BindingDesc, _: []const materials.CustomResourceBinding) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.binding_count = bindings.len;
-        }
-        fn submitShadowCaster(ctx: *anyopaque, _: u64, _: [16]f32) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.shadow_calls += 1;
-        }
-    };
-
-    var app = engine.App.init(std.testing.allocator, .{ .max_frames = 1 });
-    defer app.deinit();
-
-    try app.registerModule(camera.module());
-    try buildModule(&app);
-    defer stopModule(&app);
-
-    const svc = app.resources.get(Render3DService).?;
-    const mat_reg = app.resources.get(pbr.MaterialRegistry).?;
-
-    try mat_reg.registerType(ShadowTestMat, .{
-        .name = "shadow_test_mat",
-        .shaders = .{
-            .vertex = .{ .id = 101 },
-            .fragment = .{ .id = 102 },
-            .shadow_vertex = .{ .id = 103 },
-            .shadow_fragment = .{ .id = 104 },
-            .shadow_vertex_entry = "shadow_vs",
-            .shadow_fragment_entry = "shadow_fs",
-        },
-        .compiled_vs_wgsl = "fwd_vs_src",
-        .compiled_fs_wgsl = "fwd_fs_src",
-        .compiled_shadow_vs_wgsl = "shadow_vs_src",
-        .compiled_shadow_fs_wgsl = "shadow_fs_src",
-        .bindings = &.{.{ .group = 3, .binding = 1, .kind = .uniform_buffer, .min_size = 16 }},
-        .uniform_layout = .{
-            .total_size = 16,
-            .fields = &.{.{ .field_name = "tint", .offset = 0, .kind = .vec4f }},
-        },
-    });
-    const mh = try mat_reg.addTyped(ShadowTestMat, .{});
-
-    var capture = MockCapture{};
-    svc.setPbrBackend(.{
-        .ctx = &capture,
-        .beginPbrFrame = MockCapture.beginPbrFrame,
-        .submitLitMesh = MockCapture.submitLitMesh,
-        .submitShadowCaster = MockCapture.submitShadowCaster,
-        .setDrawLayers = MockCapture.setDrawLayers,
-        .setJointMatrices = MockCapture.setJointMatrices,
-        .setCustomMaterial = MockCapture.setCustomMaterial,
-        .setCustomShaderEntries = MockCapture.setCustomShaderEntries,
-        .setCustomPassShaders = MockCapture.setCustomPassShaders,
-        .setCustomBindings = MockCapture.setCustomBindings,
-        .endPbrFrame = MockCapture.endPbrFrame,
-    });
-
-    const cam = try app.world.spawn();
-    try app.world.set(cam, camera.Camera, .{ .order = 0 });
-    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
-    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
-
-    // Place mesh behind camera so it is frustum-culled and routed into shadow_casters.
-    const caster = try app.world.spawn();
-    try app.world.set(caster, Transform3D, .{ .position = .{ 0, 0, 50 } });
-    try app.world.set(caster, MeshRef, .{
-        .mesh_asset = 42,
-        .material_handle = mh,
-        .bounds_radius = 0.5,
-        .bounds_override = true,
-    });
-    try app.world.set(caster, pbr.RenderLayers, .{ .mask = 0b101 });
-    var jm = try scene.skin.JointMatrices.init(std.testing.allocator, 2);
-    var jm_owned = true;
-    errdefer if (jm_owned) jm.deinit();
-    try app.world.set(caster, scene.skin.JointMatrices, jm);
-    jm_owned = false;
-
-    try app.initialize();
-    try app.tick(1.0 / 60.0);
-
-    try std.testing.expectEqual(@as(usize, 0), svc.extracted_draws.items.len);
-    try std.testing.expectEqual(@as(usize, 1), svc.shadow_casters.items.len);
-    const sc = svc.shadow_casters.items[0];
-    try std.testing.expectEqualStrings("fwd_vs_src", sc.custom_vs_wgsl.?);
-    try std.testing.expectEqualStrings("fwd_fs_src", sc.custom_fs_wgsl.?);
-    try std.testing.expectEqualStrings("shadow_vs_src", sc.custom_shadow_vs_wgsl.?);
-    try std.testing.expectEqualStrings("shadow_fs_src", sc.custom_shadow_fs_wgsl.?);
-    try std.testing.expectEqual(@as(usize, 2), sc.joint_matrices.?.len);
-    try std.testing.expectEqual(@as(u32, 0b101), sc.layers);
-
-    try std.testing.expectEqual(@as(usize, 1), capture.shadow_calls);
-    try std.testing.expectEqual(@as(u32, 0b101), capture.layers);
-    try std.testing.expectEqual(@as(usize, 2), capture.joint_count);
-    try std.testing.expect(capture.mat_type_id != 0);
-    try std.testing.expect(capture.spec_key_hash != 0);
-    try std.testing.expect(capture.has_uniforms);
-    try std.testing.expectEqualStrings("fwd_vs_src", capture.vs_wgsl.?);
-    try std.testing.expectEqualStrings("fwd_fs_src", capture.fs_wgsl.?);
-    try std.testing.expectEqualStrings("shadow_vs", capture.entry_vs);
-    try std.testing.expectEqualStrings("shadow_fs", capture.entry_fs);
-    try std.testing.expectEqual(materials.PassKind.shadow_pass, capture.pass_kind.?);
-    try std.testing.expectEqualStrings("shadow_vs_src", capture.pass_vs.?);
-    try std.testing.expectEqualStrings("shadow_fs_src", capture.pass_fs.?);
-    try std.testing.expectEqual(@as(usize, 1), capture.binding_count);
 }

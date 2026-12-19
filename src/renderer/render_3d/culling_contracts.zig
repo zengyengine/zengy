@@ -241,11 +241,11 @@ pub const BatchKey = struct {
         hasher.update(std.mem.asBytes(&self.material_id));
         hasher.update(std.mem.asBytes(&self.material_type_id));
         hasher.update(std.mem.asBytes(&self.spec_key_hash));
-        const alpha_byte: u8 = @intFromEnum(self.alpha_mode);
+        const alpha_byte: u8 = @backingInt(self.alpha_mode);
         hasher.update(&.{alpha_byte});
-        const phase_byte: u8 = @intFromEnum(self.pipeline_state.phase);
-        const blend_byte: u8 = @intFromEnum(self.pipeline_state.blend);
-        const cull_byte: u8 = @intFromEnum(self.pipeline_state.cull);
+        const phase_byte: u8 = @backingInt(self.pipeline_state.phase);
+        const blend_byte: u8 = @backingInt(self.pipeline_state.blend);
+        const cull_byte: u8 = @backingInt(self.pipeline_state.cull);
         const flags: u8 = (@as(u8, @intFromBool(self.pipeline_state.depth_write)) << 0) |
             (@as(u8, @intFromBool(self.pipeline_state.casts_shadows)) << 1) |
             (@as(u8, @intFromBool(self.pipeline_state.needs_scene_color)) << 2) |
@@ -253,7 +253,7 @@ pub const BatchKey = struct {
             (@as(u8, @intFromBool(self.double_sided)) << 4);
         hasher.update(&.{ phase_byte, blend_byte, cull_byte, flags });
         hasher.update(std.mem.asBytes(&self.pipeline_state.bounds_expansion));
-        const skin_byte: u8 = @intFromEnum(self.skinning_mode);
+        const skin_byte: u8 = @backingInt(self.skinning_mode);
         hasher.update(&.{skin_byte});
         hasher.update(std.mem.asBytes(&self.layers));
         hasher.update(std.mem.asBytes(&self.material_params_hash));
@@ -483,11 +483,17 @@ pub fn isValidBound(center: [3]f32, radius: f32) bool {
         radius >= 0.0;
 }
 
+/// Maps a squared camera distance to a sort key that is never NaN. NaN (from a non-finite transform) sorts as
+/// infinitely far; otherwise it compares unordered with every value and breaks the sort's strict weak ordering.
+fn depthSortKey(distance_sq: f32) f32 {
+    return if (std.math.isNan(distance_sq)) std.math.inf(f32) else distance_sq;
+}
+
 fn transparentDrawLess(_: void, a: TransparentDrawRecord, b: TransparentDrawRecord) bool {
     // Back-to-front: larger squared distance from camera draws first.
-    if (a.camera_distance_sq != b.camera_distance_sq) {
-        return a.camera_distance_sq > b.camera_distance_sq;
-    }
+    const da = depthSortKey(a.camera_distance_sq);
+    const db = depthSortKey(b.camera_distance_sq);
+    if (da != db) return da > db;
     // Deterministic tie-break on stable draw ID hash.
     const ha = a.stable_id.hash();
     const hb = b.stable_id.hash();
@@ -1272,4 +1278,39 @@ test "Feature-gated fallback and compute-to-render barrier validation" {
         .has_bounds = true,
         .batch_key = .{ .mesh_asset = 1 },
     }));
+}
+
+test "Transparent depth sort keeps finite draws back-to-front around a NaN camera distance" {
+    var buf = CameraCullingBuffer.init(std.testing.allocator, 7);
+    defer buf.deinit();
+    buf.resetForFrame(1, unitBoxFrustum());
+
+    // A non-finite transform yields no valid bounds and a NaN distance; it must not break the ordering.
+    const specs = [_]struct { entity: u64, dist_sq: f32 }{
+        .{ .entity = 20, .dist_sq = 9.0 },
+        .{ .entity = 30, .dist_sq = std.math.nan(f32) },
+        .{ .entity = 21, .dist_sq = 100.0 },
+        .{ .entity = 22, .dist_sq = 25.0 },
+    };
+    for (specs) |spec| {
+        const finite = !std.math.isNan(spec.dist_sq);
+        _ = try buf.addCandidate(.{
+            .stable_id = .{ .camera_key = 7, .entity_key = spec.entity },
+            .world_bound_center = .{ 0, 0, 0 },
+            .world_bound_radius = 0.2,
+            .has_bounds = finite,
+            .batch_key = .{ .mesh_asset = 1, .alpha_mode = .blend },
+            .routing = .cpu_fallback,
+            .alpha_mode = .blend,
+            .camera_distance_sq = spec.dist_sq,
+        });
+    }
+    try buf.buildPlan(.{ .enabled = true }, .{});
+
+    // NaN sorts as infinitely far (drawn first); finite draws stay strictly back-to-front.
+    const expected = [_]u64{ 30, 21, 22, 20 };
+    try std.testing.expectEqual(expected.len, buf.transparent_draws.items.len);
+    for (expected, buf.transparent_draws.items) |entity, draw| {
+        try std.testing.expectEqual(entity, draw.stable_id.entity_key);
+    }
 }

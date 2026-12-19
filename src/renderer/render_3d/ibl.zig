@@ -504,6 +504,42 @@ fn importanceSampleGGX(xi: [2]f32, roughness: f32) [3]f32 {
 
 /// Generates an RGBA8 `size x size` 2D GGX BRDF integration LUT (`R = scale`, `G = bias`).
 /// LUT integration uses the same GGX VNDF and correlated Smith masking as the live PBR shaders.
+/// Split-sum scale and bias (`F0 * scale + bias`) for one BRDF LUT texel, before 8-bit quantization.
+pub fn brdfLutTexel(roughness: f32, n_dot_v: f32, sample_count: u32) [2]f32 {
+    const V = [3]f32{ @sqrt(@max(0.0, 1.0 - n_dot_v * n_dot_v)), 0.0, n_dot_v };
+
+    var a_sum: f32 = 0.0;
+    var b_sum: f32 = 0.0;
+    for (0..sample_count) |i| {
+        const xi = [2]f32{
+            (@as(f32, @floatFromInt(i)) + 0.5) / @as(f32, @floatFromInt(sample_count)),
+            radicalInverseVdC(@intCast(i)),
+        };
+        const H = brdf_math.importanceSampleGgxVndf(V, roughness, xi);
+        const v_dot_h = @max(dot3(V, H), 0.0);
+        const L = [3]f32{
+            2.0 * v_dot_h * H[0] - V[0],
+            2.0 * v_dot_h * H[1] - V[1],
+            2.0 * v_dot_h * H[2] - V[2],
+        };
+        const n_dot_l = @max(L[2], 0.0);
+        if (n_dot_l > 0.0) {
+            const alpha = roughness * roughness;
+            const alpha2 = alpha * alpha;
+            const g = brdf_math.smithGgxCorrelated(n_dot_v, n_dot_l, alpha2);
+            // VNDF sampling: BRDF * cos / pdf = F * G2 / G1(V). The `G * VdotH / (NdotH * NdotV)` weight
+            // belongs to plain NDF sampling and overestimates the split-sum terms with these samples.
+            const g_vis = g / @max(brdf_math.smithGgxOne(n_dot_v, alpha2), 1e-8);
+            const fc = std.math.pow(f32, 1.0 - v_dot_h, 5.0);
+            a_sum += (1.0 - fc) * g_vis;
+            b_sum += fc * g_vis;
+        }
+    }
+    const scale = std.math.clamp(a_sum / @as(f32, @floatFromInt(sample_count)), 0.0, 1.0);
+    const bias = std.math.clamp(b_sum / @as(f32, @floatFromInt(sample_count)), 0.0, 1.0);
+    return .{ scale, bias };
+}
+
 pub fn generateBrdfLutRgba8(allocator: std.mem.Allocator, size: u32) ![]u8 {
     const out = try allocator.alloc(u8, @as(usize, size) * @as(usize, size) * 4);
     const sample_count: u32 = 64;
@@ -512,38 +548,11 @@ pub fn generateBrdfLutRgba8(allocator: std.mem.Allocator, size: u32) ![]u8 {
         const roughness = (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(size));
         for (0..size) |x| {
             const n_dot_v = @max((@as(f32, @floatFromInt(x)) + 0.5) / @as(f32, @floatFromInt(size)), 0.01);
-            const V = [3]f32{ @sqrt(@max(0.0, 1.0 - n_dot_v * n_dot_v)), 0.0, n_dot_v };
-
-            var a_sum: f32 = 0.0;
-            var b_sum: f32 = 0.0;
-            for (0..sample_count) |i| {
-                const xi = [2]f32{
-                    (@as(f32, @floatFromInt(i)) + 0.5) / @as(f32, @floatFromInt(sample_count)),
-                    radicalInverseVdC(@intCast(i)),
-                };
-                const H = brdf_math.importanceSampleGgxVndf(V, roughness, xi);
-                const v_dot_h = @max(dot3(V, H), 0.0);
-                const L = [3]f32{
-                    2.0 * v_dot_h * H[0] - V[0],
-                    2.0 * v_dot_h * H[1] - V[1],
-                    2.0 * v_dot_h * H[2] - V[2],
-                };
-                const n_dot_l = @max(L[2], 0.0);
-                const n_dot_h = @max(H[2], 0.0);
-                if (n_dot_l > 0.0) {
-                    const alpha = roughness * roughness;
-                    const g = brdf_math.smithGgxCorrelated(n_dot_v, n_dot_l, alpha * alpha);
-                    const g_vis = (g * v_dot_h) / @max(n_dot_h * n_dot_v, 1e-4);
-                    const fc = std.math.pow(f32, 1.0 - v_dot_h, 5.0);
-                    a_sum += (1.0 - fc) * g_vis;
-                    b_sum += fc * g_vis;
-                }
-            }
-            const scale = std.math.clamp(a_sum / @as(f32, @floatFromInt(sample_count)), 0.0, 1.0);
-            const bias = std.math.clamp(b_sum / @as(f32, @floatFromInt(sample_count)), 0.0, 1.0);
+            const texel = brdfLutTexel(roughness, n_dot_v, sample_count);
             const idx = (y * size + x) * 4;
-            out[idx + 0] = @intFromFloat(scale * 255.0);
-            out[idx + 1] = @intFromFloat(bias * 255.0);
+            // Round to nearest: truncation biased every texel low by half a step on average.
+            out[idx + 0] = @intFromFloat(@round(texel[0] * 255.0));
+            out[idx + 1] = @intFromFloat(@round(texel[1] * 255.0));
             out[idx + 2] = 0;
             out[idx + 3] = 255;
         }
@@ -1079,4 +1088,40 @@ test "buildPrefilteredEnvMips returns an empty chain for zero levels" {
     const mips = try buildPrefilteredEnvMips(std.testing.allocator, &pixels, 4, 2, 0);
     defer std.testing.allocator.free(mips);
     try std.testing.expectEqual(@as(usize, 0), mips.len);
+}
+
+test "generateBrdfLutRgba8 matches the GGX white-furnace directional albedo" {
+    const size: u32 = 32;
+    const lut = try generateBrdfLutRgba8(std.testing.allocator, size);
+    defer std.testing.allocator.free(lut);
+    // With F0 = 1 the split-sum terms add up to the directional albedo of the specular lobe, which is at most 1.
+    for ([_]u32{ 4, 12, 20, 28, 31 }) |y| {
+        for ([_]u32{ 2, 8, 16, 30 }) |x| {
+            const roughness = (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(size));
+            const n_dot_v = (@as(f32, @floatFromInt(x)) + 0.5) / @as(f32, @floatFromInt(size));
+            const idx = (y * size + x) * 4;
+            const albedo = (@as(f32, @floatFromInt(lut[idx])) + @as(f32, @floatFromInt(lut[idx + 1]))) / 255.0;
+            const reference = brdf_math.whiteFurnaceReflectance(roughness, n_dot_v, 4096);
+            try std.testing.expectApproxEqAbs(reference, albedo, 0.03);
+        }
+    }
+}
+
+test "generateBrdfLutRgba8 rounds split-sum terms to the nearest 8-bit step" {
+    const size: u32 = 16;
+    const lut = try generateBrdfLutRgba8(std.testing.allocator, size);
+    defer std.testing.allocator.free(lut);
+    for (0..size) |y| {
+        const roughness = (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(size));
+        for (0..size) |x| {
+            const n_dot_v = @max((@as(f32, @floatFromInt(x)) + 0.5) / @as(f32, @floatFromInt(size)), 0.01);
+            const texel = brdfLutTexel(roughness, n_dot_v, 64);
+            const idx = (y * size + x) * 4;
+            for (0..2) |c| {
+                const exact = texel[c] * 255.0;
+                const stored: f32 = @floatFromInt(lut[idx + c]);
+                try std.testing.expect(@abs(stored - exact) <= 0.5 + 1e-3);
+            }
+        }
+    }
 }

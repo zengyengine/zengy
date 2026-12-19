@@ -78,7 +78,7 @@ fn buildModule(raw_app: *anyopaque) !void {
         .sets = &.{systems.SetApply.name},
         .stage = .update,
         .reads = accessPair(.{ player.AnimationTarget, player.AnimationPlayer, player.AnimationGraph }, .{systems.AnimationService}),
-        .writes = engine.access.components(.{LocalTransform3D}),
+        .writes = engine.access.components(.{ LocalTransform3D, player.MorphWeights }),
         .run = systems.animationApplyFrameSystem,
     });
     try app.addSystem(.{
@@ -93,7 +93,7 @@ fn buildModule(raw_app: *anyopaque) !void {
         .stage = .fixed_update,
         .after = &.{"animation.advance_fixed"},
         .reads = accessPair(.{ player.AnimationTarget, player.AnimationPlayer, player.AnimationGraph }, .{systems.AnimationService}),
-        .writes = engine.access.components(.{LocalTransform3D}),
+        .writes = engine.access.components(.{ LocalTransform3D, player.MorphWeights }),
         .run = systems.animationApplyFixedSystem,
     });
     try app.addSystem(.{

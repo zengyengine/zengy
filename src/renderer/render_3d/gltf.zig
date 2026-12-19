@@ -4,9 +4,10 @@
 //! - `Vertex3D`, `MeshData`, `createCubeMesh`, and `loadGltfFromMemory` (single-primitive fast path).
 //! - Full GLB 2.0 + glTF 2.0 scene importer (`loadGltfSceneFromMemory` -> `GltfScene`)
 //!   supporting multi-buffer (GLB BIN, base64 data URIs, external buffers), multi-mesh,
-//!   multi-primitive (with morph target count, `JOINTS_0`, `WEIGHTS_0`), PBR materials,
+//!   multi-primitive (with morph target count, `JOINTS_0`, `WEIGHTS_0`; `TRIANGLE_STRIP` and
+//!   `TRIANGLE_FAN` primitives are expanded to triangle lists), PBR materials,
 //!   textures/images, node hierarchy and extras metadata, scenes, skins
-//!   (`inverseBindMatrices`), and animations.
+//!   (`inverseBindMatrices`), and animations (float or normalized integer sampler outputs).
 
 const std = @import("std");
 const pbr = @import("pbr.zig");
@@ -65,10 +66,22 @@ pub const GlbChunks = struct {
     bin_bytes: ?[]const u8,
 };
 
+/// What a primitive's indices describe. Strips and fans are expanded to `.triangles` at import.
+pub const PrimitiveTopology = enum {
+    /// glTF mode 0 (POINTS). Not drawn by the 3D renderer.
+    points,
+    /// glTF modes 1-3 (LINES, LINE_LOOP, LINE_STRIP), indices kept as authored. Not drawn by the 3D renderer.
+    lines,
+    /// glTF modes 4-6, as a triangle list.
+    triangles,
+};
+
 /// A single renderable primitive within a `GltfMesh`.
 pub const GltfPrimitive = struct {
     name: ?[]u8 = null,
     mesh_data: MeshData,
+    /// Topology of `mesh_data.indices`; `spawnGltfScene` only draws `.triangles`.
+    topology: PrimitiveTopology = .triangles,
     material_index: ?usize = null,
     morph_target_count: usize = 0,
     joint_indices: ?[][4]u16 = null,
@@ -86,9 +99,12 @@ pub const GltfPrimitive = struct {
 pub const GltfMesh = struct {
     name: ?[]u8 = null,
     primitives: []GltfPrimitive = &.{},
+    /// Default morph target weights from the mesh `weights` property, or `null` when absent. Owned.
+    weights: ?[]f32 = null,
 
     pub fn deinit(self: *GltfMesh, allocator: std.mem.Allocator) void {
         if (self.name) |n| allocator.free(n);
+        if (self.weights) |w| allocator.free(w);
         for (self.primitives) |*prim| prim.deinit(allocator);
         if (self.primitives.len > 0) allocator.free(self.primitives);
     }
@@ -696,6 +712,9 @@ fn resolveDenseAccessorView(
 fn readNormalizedComponentF32(bytes: []const u8, offset: usize, comp_type: i64) !f32 {
     return switch (comp_type) {
         5126 => readF32(bytes, offset),
+        // Signed normalized values map to [-1, 1]; the most negative code clamps to -1 (glTF 2.0, 3.11).
+        5120 => @max(@as(f32, @floatFromInt(@as(i8, @bitCast(bytes[offset])))) / 127.0, -1.0),
+        5122 => @max(@as(f32, @floatFromInt(std.mem.readInt(i16, bytes[offset..][0..2], .little))) / 32767.0, -1.0),
         5121 => @as(f32, @floatFromInt(bytes[offset])) / 255.0,
         5123 => @as(f32, @floatFromInt(std.mem.readInt(u16, bytes[offset..][0..2], .little))) / 65535.0,
         else => error.InvalidGltf,
@@ -785,6 +804,32 @@ fn parsePrimitive(
     }
     errdefer allocator.free(indices);
 
+    // The renderer draws triangle lists; strips and fans are expanded here (glTF 2.0, 3.7.2.1).
+    // POINTS and LINES* (0-3) keep their indices and are tagged so they are not drawn as triangles.
+    const mode: i64 = if (prim.get("mode")) |mv| try jsonInt(mv) else 4;
+    const topology: PrimitiveTopology = switch (mode) {
+        0 => .points,
+        1, 2, 3 => .lines,
+        else => .triangles,
+    };
+    switch (mode) {
+        0...4 => {},
+        5, 6 => {
+            const tri_count = if (indices.len >= 3) indices.len - 2 else 0;
+            const list = try allocator.alloc(u32, tri_count * 3);
+            for (0..tri_count) |i| {
+                const tri: [3]u32 = if (mode == 5)
+                    (if (i % 2 == 0) .{ indices[i], indices[i + 1], indices[i + 2] } else .{ indices[i], indices[i + 2], indices[i + 1] })
+                else
+                    .{ indices[i + 1], indices[i + 2], indices[0] };
+                list[i * 3 ..][0..3].* = tri;
+            }
+            allocator.free(indices);
+            indices = list;
+        },
+        else => return error.InvalidGltf,
+    }
+
     var joint_indices: ?[][4]u16 = null;
     errdefer if (joint_indices) |ji| allocator.free(ji);
     if (attrs.get("JOINTS_0")) |jv| {
@@ -852,6 +897,7 @@ fn parsePrimitive(
             .bounds_center = bounds.center,
             .bounds_radius = bounds.radius,
         },
+        .topology = topology,
         .material_index = material_index,
         .morph_target_count = morph_target_count,
         .joint_indices = joint_indices,
@@ -960,6 +1006,15 @@ fn loadGltfSceneInternal(
         for (mesh_items, 0..) |m_val, mi| {
             const m_obj = try jsonObject(m_val);
             meshes[mi].name = try optName(allocator, m_obj);
+            if (m_obj.get("weights")) |w_val| {
+                const w_items = try jsonArray(w_val);
+                const weights = try allocator.alloc(f32, w_items.len);
+                meshes[mi].weights = weights;
+                for (w_items, 0..) |item, wi| {
+                    weights[wi] = try jsonFloat(item);
+                    if (!std.math.isFinite(weights[wi])) return error.InvalidGltf;
+                }
+            }
             const prim_items = try jsonArray(m_obj.get("primitives") orelse return error.InvalidGltf);
             const prims = try allocator.alloc(GltfPrimitive, prim_items.len);
             var prim_count: usize = 0;
@@ -1288,8 +1343,10 @@ fn loadGltfSceneInternal(
                     if (!std.mem.eql(u8, out_view.type_str, "VEC3") and !std.mem.eql(u8, out_view.type_str, "VEC4") and !std.mem.eql(u8, out_view.type_str, "SCALAR")) {
                         return error.InvalidGltf;
                     }
-                    if (out_view.component_type != 5126 and out_view.component_type != 5121 and out_view.component_type != 5123) {
-                        return error.InvalidGltf;
+                    // Rotation and morph weight outputs may be quantized as (un)signed normalized bytes or shorts.
+                    switch (out_view.component_type) {
+                        5126, 5120, 5121, 5122, 5123 => {},
+                        else => return error.InvalidGltf,
                     }
                     const out_comps = try componentCountForType(out_view.type_str);
 

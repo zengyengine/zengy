@@ -209,7 +209,15 @@ pub const ChosenTransition = struct {
 /// Mutable runtime execution state for an `AnimationStateMachine` (pure value type, zero heap allocations).
 pub const StateMachineRuntime = struct {
     current_state: u32 = 0,
+    /// Seconds played in `current_state`, scaled by the state's speed. Not wrapped by clip loops, so
+    /// `StateTransition.exit_time` keeps comparing against the total time spent in the state.
+    /// `step` accumulates in `state_time_exact` and stores the rounded value here; a value written
+    /// directly to this field is picked up by the next `step`.
     state_time: f32 = 0.0,
+    /// Double precision accumulator behind `state_time`. An f32 sum loses whole frames once the
+    /// state has run for hours (at 2^18 s each 1/60 s step rounds to 1/32 s). Read it through
+    /// `exactStateTime`, which ignores it when `state_time` was overwritten.
+    state_time_exact: f64 = 0.0,
     prev_state: ?u32 = null,
     transition_elapsed: f32 = 0.0,
     transition_duration: f32 = 0.0,
@@ -228,6 +236,13 @@ pub const StateMachineRuntime = struct {
     /// Initializes a runtime at `sm.initial_state_id`.
     pub fn init(sm: *const AnimationStateMachine) StateMachineRuntime {
         return .{ .current_state = sm.initial_state_id };
+    }
+
+    /// Returns the current state time in double precision. Falls back to `state_time` when that
+    /// field was written directly since the last `step`.
+    pub fn exactStateTime(self: *const StateMachineRuntime) f64 {
+        const rounded: f32 = @floatCast(self.state_time_exact);
+        return if (rounded == self.state_time) self.state_time_exact else self.state_time;
     }
 
     /// Returns the normalized transition blend factor in `[0, 1]` (`1.0` when no transition is active).
@@ -269,7 +284,8 @@ pub const StateMachineRuntime = struct {
             (if (std.math.isFinite(st.speed)) st.speed else 1.0)
         else
             1.0;
-        self.state_time += dt * speed;
+        self.state_time_exact = self.exactStateTime() + @as(f64, dt) * @as(f64, speed);
+        self.state_time = @floatCast(self.state_time_exact);
         const stepped_active_time = self.state_time;
 
         if (self.active_transition != null) {
@@ -351,6 +367,7 @@ pub const StateMachineRuntime = struct {
 
             self.current_state = tr.to_state;
             self.state_time = 0.0;
+            self.state_time_exact = 0.0;
 
             if (dt > 0.0) {
                 result.outgoing_interval = .{

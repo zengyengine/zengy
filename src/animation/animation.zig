@@ -37,6 +37,7 @@ pub const AnimationClock = player.AnimationClock;
 pub const ActiveAnimation = player.ActiveAnimation;
 pub const AnimationPlayer = player.AnimationPlayer;
 pub const AnimationTarget = player.AnimationTarget;
+pub const MorphWeights = player.MorphWeights;
 pub const AnimationTransitions = player.AnimationTransitions;
 pub const AnimationMask = player.AnimationMask;
 pub const AnimationGraphNode = player.AnimationGraphNode;

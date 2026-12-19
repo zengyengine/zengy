@@ -3279,3 +3279,248 @@ test "glTF material conversion preserves normal and occlusion factors" {
     try testing.expectApproxEqAbs(@as(f32, 0.35), converted.normal_scale, 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 0.65), converted.ao_strength, 1e-6);
 }
+
+test "mesh LOD history keeps free slots under LOD entity churn" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{});
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+    try app.initialize();
+    defer app.shutdown();
+
+    var lod = render_3d.MeshLod{ .level_count = 1 };
+    lod.levels[0] = .{ .mesh_asset = 2, .switch_distance = 50 };
+    // Short-lived LOD meshes (e.g. streamed props) are replaced every frame; recycled entity indices get a new
+    // generation, so the history never sees a removed key again.
+    var live: [16]engine.EntityHandle = undefined;
+    for (&live) |*entity| entity.* = try app.world.spawn();
+    for (0..3_000) |_| {
+        for (&live) |*entity| {
+            _ = try app.world.despawn(entity.*);
+            entity.* = try app.world.spawn();
+            try app.world.set(entity.*, render_3d.Transform3D, .{ .position = .{ 0, 0, 0 } });
+            try app.world.set(entity.*, render_3d.MeshRef, .{ .mesh_asset = 1, .bounds_radius = 1.0 });
+            try app.world.set(entity.*, render_3d.MeshLod, lod);
+        }
+        try app.tick(1.0 / 60.0);
+    }
+    const r3d = app.resources.get(render_3d.Render3DService).?;
+    // Tombstones must not take over the free slots, or every lookup of a new LOD entity probes the whole table.
+    const map = &r3d.lod_history;
+    var free: usize = 0;
+    for (map.metadata.?[0..map.capacity()]) |slot| {
+        if (slot.isFree()) free += 1;
+    }
+    try testing.expect(free * 4 >= map.capacity() - map.count());
+}
+
+// Moved from render_3d.zig, where it was never compiled: extraction needs the window and graphics modules.
+test "extract3DSystem preserves and forwards ShadowCasterDraw material and skinning state" {
+    const ShadowTestMat = struct {
+        tint: [4]f32 = .{ 1, 0.5, 0.25, 1 },
+    };
+
+    const MockCapture = struct {
+        shadow_calls: usize = 0,
+        layers: u32 = 0,
+        joint_count: usize = 0,
+        mat_type_id: u64 = 0,
+        spec_key_hash: u64 = 0,
+        has_uniforms: bool = false,
+        vs_wgsl: ?[]const u8 = null,
+        fs_wgsl: ?[]const u8 = null,
+        entry_vs: []const u8 = "",
+        entry_fs: []const u8 = "",
+        pass_kind: ?render_3d.materials.PassKind = null,
+        pass_vs: ?[]const u8 = null,
+        pass_fs: ?[]const u8 = null,
+        binding_count: usize = 0,
+
+        fn beginPbrFrame(_: *anyopaque, _: *const render_3d.pbr.ExtractedPbrFrame) anyerror!void {}
+        fn submitLitMesh(_: *anyopaque, _: u64, _: u64, _: [16]f32, _: [16]f32, _: render_3d.pbr.StandardMaterial, _: [4]f32) anyerror!void {}
+        fn endPbrFrame(_: *anyopaque) anyerror!void {}
+
+        fn setDrawLayers(ctx: *anyopaque, layers: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.layers = layers;
+        }
+        fn setJointMatrices(ctx: *anyopaque, jm: []const [16]f32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.joint_count = jm.len;
+        }
+        fn setCustomMaterial(
+            ctx: *anyopaque,
+            _: ?render_3d.pbr.MaterialHandle,
+            type_id: u64,
+            spec_key_hash: u64,
+            _: render_3d.materials.MaterialPipelineState,
+            uniforms: ?[]const u8,
+            vs_wgsl: ?[]const u8,
+            fs_wgsl: ?[]const u8,
+        ) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mat_type_id = type_id;
+            self.spec_key_hash = spec_key_hash;
+            self.has_uniforms = uniforms != null;
+            self.vs_wgsl = vs_wgsl;
+            self.fs_wgsl = fs_wgsl;
+        }
+        fn setCustomShaderEntries(ctx: *anyopaque, vs_entry: []const u8, fs_entry: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.entry_vs = vs_entry;
+            self.entry_fs = fs_entry;
+        }
+        fn setCustomPassShaders(
+            ctx: *anyopaque,
+            pass: render_3d.materials.PassKind,
+            _: []const u8,
+            _: []const u8,
+            vs_wgsl: ?[]const u8,
+            fs_wgsl: ?[]const u8,
+        ) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.pass_kind = pass;
+            self.pass_vs = vs_wgsl;
+            self.pass_fs = fs_wgsl;
+        }
+        fn setCustomBindings(ctx: *anyopaque, bindings: []const render_3d.materials.BindingDesc, _: []const render_3d.materials.CustomResourceBinding) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.binding_count = bindings.len;
+        }
+        fn submitShadowCaster(ctx: *anyopaque, _: u64, _: [16]f32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.shadow_calls += 1;
+        }
+    };
+
+    var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
+    defer app.deinit();
+
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+    try app.initialize();
+
+    const svc = app.resources.get(render_3d.Render3DService).?;
+    const mat_reg = app.resources.get(render_3d.pbr.MaterialRegistry).?;
+
+    try mat_reg.registerType(ShadowTestMat, .{
+        .name = "shadow_test_mat",
+        .shaders = .{
+            .vertex = .{ .id = 101 },
+            .fragment = .{ .id = 102 },
+            .shadow_vertex = .{ .id = 103 },
+            .shadow_fragment = .{ .id = 104 },
+            .shadow_vertex_entry = "shadow_vs",
+            .shadow_fragment_entry = "shadow_fs",
+        },
+        .compiled_vs_wgsl = "fwd_vs_src",
+        .compiled_fs_wgsl = "fwd_fs_src",
+        .compiled_shadow_vs_wgsl = "shadow_vs_src",
+        .compiled_shadow_fs_wgsl = "shadow_fs_src",
+        .bindings = &.{.{ .group = 3, .binding = 1, .kind = .uniform_buffer, .min_size = 16 }},
+        .uniform_layout = .{
+            .total_size = 16,
+            .fields = &.{.{ .field_name = "tint", .offset = 0, .kind = .vec4f }},
+        },
+    });
+    const mh = try mat_reg.addTyped(ShadowTestMat, .{});
+
+    var capture = MockCapture{};
+    svc.setPbrBackend(.{
+        .ctx = &capture,
+        .beginPbrFrame = MockCapture.beginPbrFrame,
+        .submitLitMesh = MockCapture.submitLitMesh,
+        .submitShadowCaster = MockCapture.submitShadowCaster,
+        .setDrawLayers = MockCapture.setDrawLayers,
+        .setJointMatrices = MockCapture.setJointMatrices,
+        .setCustomMaterial = MockCapture.setCustomMaterial,
+        .setCustomShaderEntries = MockCapture.setCustomShaderEntries,
+        .setCustomPassShaders = MockCapture.setCustomPassShaders,
+        .setCustomBindings = MockCapture.setCustomBindings,
+        .endPbrFrame = MockCapture.endPbrFrame,
+    });
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{ .order = 0 });
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+
+    // Place mesh behind camera so it is frustum-culled and routed into shadow_casters.
+    const caster = try app.world.spawn();
+    try app.world.set(caster, render_3d.Transform3D, .{ .position = .{ 0, 0, 50 } });
+    try app.world.set(caster, render_3d.MeshRef, .{
+        .mesh_asset = 42,
+        .material_handle = mh,
+        .bounds_radius = 0.5,
+        .bounds_override = true,
+    });
+    try app.world.set(caster, render_3d.pbr.RenderLayers, .{ .mask = 0b101 });
+    var jm = try scene.skin.JointMatrices.init(testing.allocator, 2);
+    var jm_owned = true;
+    errdefer if (jm_owned) jm.deinit();
+    try app.world.set(caster, scene.skin.JointMatrices, jm);
+    jm_owned = false;
+
+    try app.tick(1.0 / 60.0);
+
+    try std.testing.expectEqual(@as(usize, 0), svc.extracted_draws.items.len);
+    try std.testing.expectEqual(@as(usize, 1), svc.shadow_casters.items.len);
+    const sc = svc.shadow_casters.items[0];
+    try std.testing.expectEqualStrings("fwd_vs_src", sc.custom_vs_wgsl.?);
+    try std.testing.expectEqualStrings("fwd_fs_src", sc.custom_fs_wgsl.?);
+    try std.testing.expectEqualStrings("shadow_vs_src", sc.custom_shadow_vs_wgsl.?);
+    try std.testing.expectEqualStrings("shadow_fs_src", sc.custom_shadow_fs_wgsl.?);
+    try std.testing.expectEqual(@as(usize, 2), sc.joint_matrices.?.len);
+    try std.testing.expectEqual(@as(u32, 0b101), sc.layers);
+
+    try std.testing.expectEqual(@as(usize, 1), capture.shadow_calls);
+    try std.testing.expectEqual(@as(u32, 0b101), capture.layers);
+    try std.testing.expectEqual(@as(usize, 2), capture.joint_count);
+    try std.testing.expect(capture.mat_type_id != 0);
+    try std.testing.expect(capture.spec_key_hash != 0);
+    try std.testing.expect(capture.has_uniforms);
+    try std.testing.expectEqualStrings("fwd_vs_src", capture.vs_wgsl.?);
+    try std.testing.expectEqualStrings("fwd_fs_src", capture.fs_wgsl.?);
+    try std.testing.expectEqualStrings("shadow_vs", capture.entry_vs);
+    try std.testing.expectEqualStrings("shadow_fs", capture.entry_fs);
+    try std.testing.expectEqual(render_3d.materials.PassKind.shadow_pass, capture.pass_kind.?);
+    try std.testing.expectEqualStrings("shadow_vs_src", capture.pass_vs.?);
+    try std.testing.expectEqualStrings("shadow_fs_src", capture.pass_fs.?);
+    try std.testing.expectEqual(@as(usize, 1), capture.binding_count);
+}
+
+test "skinned mesh whose joints move it into view is not frustum-culled by its bind-pose bounds" {
+    var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
+    defer app.deinit();
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{ .order = 0 });
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+
+    // Mesh node behind the camera; its single joint carries every vertex 50 units forward, to the origin.
+    const skinned = try app.world.spawn();
+    try app.world.set(skinned, render_3d.Transform3D, .{ .position = .{ 0, 0, 50 } });
+    try app.world.set(skinned, render_3d.MeshRef, .{ .mesh_asset = 42, .bounds_radius = 0.5, .bounds_override = true });
+    var jm = try scene.skin.JointMatrices.init(testing.allocator, 1);
+    jm.matrices[0][14] = -50.0;
+    try app.world.set(skinned, scene.skin.JointMatrices, jm);
+
+    try app.initialize();
+    try app.tick(1.0 / 60.0);
+    const r3d = app.resources.get(render_3d.Render3DService).?;
+    try testing.expectEqual(@as(usize, 1), r3d.drawCount());
+}
