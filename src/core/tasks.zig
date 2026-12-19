@@ -270,10 +270,11 @@ pub const TaskPool = struct {
     pub fn createGroup(self: *TaskPool) !TaskGroup {
         self.lock();
         defer self.unlock();
-        if (self.free_group_slots.items.len != 0) {
-            const index = self.free_group_slots.pop().?;
+        while (self.free_group_slots.pop()) |index| {
             const slot = &self.group_slots.items[index];
-            if (slot.generation == std.math.maxInt(u32)) return error.TaskGroupIdExhausted;
+            // A slot whose generation is exhausted is retired for good (reusing it would alias old
+            // group ids); fall through to the next free slot or a fresh one instead of failing.
+            if (slot.generation == std.math.maxInt(u32)) continue;
             slot.generation += 1;
             slot.phase = .open;
             return .{ .id = packGroupId(index, slot.generation), .pool_id = self.pool_id };

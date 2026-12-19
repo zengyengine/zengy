@@ -235,6 +235,21 @@ test "Stage 13.2 one-bounce RT indirect diffuse/specular, cache population, and 
     try testing.expect(high_b.cache_update_budget > low_b.cache_update_budget);
 }
 
+test "Helios VPL ranking stays ordered when a VPL's flux is NaN" {
+    const gi = helios.gi_solver;
+    const nan = std.math.nan(f32);
+    const focus = [3]f32{ 0, 1.5, 0 };
+    // Grey VPLs at the focus point, so the rank score equals the flux; one VPL carries a NaN flux (bad input).
+    var vpls: [4]gi.VirtualPointLight = undefined;
+    for (&vpls, [_]f32{ 500, 300, nan, 700 }) |*v, lumens| {
+        v.* = .{ .position = focus, .normal = .{ 0, 1, 0 }, .color = .{ 1, 1, 1 }, .lumens = lumens, .range = 4 };
+    }
+    std.mem.sort(gi.VirtualPointLight, &vpls, gi.VplRankContext{ .focus = focus }, gi.vplRankedBefore);
+    // The kept budget takes VPLs from the front, so the brightest must lead and the NaN VPL must come last.
+    for ([_]f32{ 700, 500, 300 }, vpls[0..3]) |lumens, v| try testing.expectEqual(lumens, v.lumens);
+    try testing.expect(std.math.isNan(vpls[3].lumens));
+}
+
 test "Helios Instant-Radiosity BVH GI solver produces colored bounce VPLs in a Cornell room" {
     var tris = std.ArrayList(helios.ray_query.BvhTriangle).empty;
     defer tris.deinit(testing.allocator);

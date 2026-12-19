@@ -479,3 +479,19 @@ test "parallel query joins submitted chunks when a later chunk allocation fails"
     try pool.shutdown(.drain);
     pool.deinit();
 }
+
+test "task group slot with exhausted generation is retired instead of failing createGroup" {
+    var pool = try tasks.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+
+    const first = try pool.createGroup();
+    _ = pool.cancelAndWaitGroup(first);
+    pool.group_slots.items[0].generation = std.math.maxInt(u32);
+
+    const second = try pool.createGroup();
+    try testing.expect(second.id != first.id);
+    try testing.expectEqual(@as(usize, 2), pool.group_slots.items.len);
+    try testing.expectEqual(@as(usize, 0), pool.free_group_slots.items.len);
+    _ = pool.cancelAndWaitGroup(second);
+    try testing.expectEqual(@as(usize, 1), pool.free_group_slots.items.len);
+}

@@ -89,7 +89,7 @@ fn setBodyRetry(svc: *physics_world.PhysicsService, entity: engine.EntityHandle,
     const current = svc.pending_body_retries.get(entity) orelse 0;
     const next = if (pending) current | flag else current & ~flag;
     if (next == 0) {
-        _ = svc.pending_body_retries.remove(entity);
+        physics_world.forgetPending(&svc.pending_body_retries, entity);
     } else {
         try svc.pending_body_retries.put(svc.allocator, entity, next);
     }
@@ -100,12 +100,12 @@ fn pushVelocity(ctx: *engine.SystemContext, svc: *physics_world.PhysicsService, 
         if (isTransientRetryError(err)) {
             try svc.pending_velocity.put(svc.allocator, entity, velocity);
         } else {
-            _ = svc.pending_velocity.remove(entity);
+            physics_world.forgetPending(&svc.pending_velocity, entity);
         }
         ctx.diagnostics.log(.warn, "physics", "backend rejected body velocity") catch {};
         return;
     };
-    _ = svc.pending_velocity.remove(entity);
+    physics_world.forgetPending(&svc.pending_velocity, entity);
     try svc.last_solver_velocity.put(svc.allocator, entity, velocity);
 }
 
@@ -429,7 +429,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
 
                     if (svc.replaceBodyInternal(body_id, new_desc)) |new_handle| {
                         body_id = new_handle.id;
-                        _ = svc.pending_collider_retries.remove(e);
+                        physics_world.forgetPending(&svc.pending_collider_retries, e);
                         try ctx.commands.set(e, components.PhysicsBodyHandle, new_handle);
                         if (velocity_to_push == null) velocity_to_push = saved_vel;
                     } else |err| {
@@ -437,7 +437,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                             try svc.pending_collider_retries.put(svc.allocator, e, {});
                             ctx.diagnostics.log(.warn, "physics", "transactional collider rebuild failed; preserving existing body and queuing retry") catch {};
                         } else {
-                            _ = svc.pending_collider_retries.remove(e);
+                            physics_world.forgetPending(&svc.pending_collider_retries, e);
                             ctx.diagnostics.log(.warn, "physics", "transactional collider rebuild failed with permanent error; skipping retry") catch {};
                         }
                     }
@@ -457,13 +457,13 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                     if (collider_dirty.contains(e)) {
                         if (ctx.world.getConst(e, components.Collider)) |col| {
                             if (svc.updateColliderInternal(cid, buildColliderUpdate(ctx.world, e, col.*))) |_| {
-                                _ = svc.pending_collider_retries.remove(e);
+                                physics_world.forgetPending(&svc.pending_collider_retries, e);
                             } else |err| {
                                 if (isTransientRetryError(err)) {
                                     try svc.pending_collider_retries.put(svc.allocator, e, {});
                                     ctx.diagnostics.log(.warn, "physics", "updateCollider failed; queuing retry") catch {};
                                 } else {
-                                    _ = svc.pending_collider_retries.remove(e);
+                                    physics_world.forgetPending(&svc.pending_collider_retries, e);
                                     ctx.diagnostics.log(.warn, "physics", "updateCollider failed with permanent error; skipping retry") catch {};
                                 }
                             }
@@ -633,13 +633,13 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 } else {
                     if (collider_dirty.contains(ce)) {
                         if (svc.updateColliderInternal(cid, buildColliderUpdate(ctx.world, ce, col.*))) |_| {
-                            _ = svc.pending_collider_retries.remove(ce);
+                            physics_world.forgetPending(&svc.pending_collider_retries, ce);
                         } else |err| {
                             if (isTransientRetryError(err)) {
                                 try svc.pending_collider_retries.put(svc.allocator, ce, {});
                                 ctx.diagnostics.log(.warn, "physics", "updateCollider failed on child collider; queuing retry") catch {};
                             } else {
-                                _ = svc.pending_collider_retries.remove(ce);
+                                physics_world.forgetPending(&svc.pending_collider_retries, ce);
                                 ctx.diagnostics.log(.warn, "physics", "updateCollider failed on child collider with permanent error; skipping retry") catch {};
                             }
                         }
@@ -676,7 +676,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             if (svc.jointIdFor(je)) |jid| {
                 if (joint_dirty.contains(je)) {
                     if (svc.updateJointInternal(jid, joint.*)) {
-                        _ = svc.pending_joint_retries.remove(je);
+                        physics_world.forgetPending(&svc.pending_joint_retries, je);
                         if (svc.jointHandleFor(je)) |new_jh| {
                             if (new_jh.id != jid) {
                                 try ctx.commands.set(je, components.PhysicsJointHandle, new_jh);
@@ -687,7 +687,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                             try svc.pending_joint_retries.put(svc.allocator, je, {});
                             ctx.diagnostics.log(.warn, "physics", "updateJoint failed; queuing retry") catch {};
                         } else {
-                            _ = svc.pending_joint_retries.remove(je);
+                            physics_world.forgetPending(&svc.pending_joint_retries, je);
                             ctx.diagnostics.log(.warn, "physics", "updateJoint failed with permanent error; skipping retry") catch {};
                         }
                     }

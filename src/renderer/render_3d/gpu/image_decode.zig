@@ -43,6 +43,31 @@ fn paethPredictor(a: u8, b: u8, c: u8) u8 {
     return c;
 }
 
+/// Paeth-unfilters one scanline that has an upper neighbour, one pixel (`n` channels) at a time; used for
+/// `n >= 2`, as one channel is not faster than the scalar loop. Channels are independent, so each step evaluates
+/// `paethPredictor` for all of them at once; `p - a`, `p - b` and `p - c` are written as `b - c`, `a - c` and
+/// `a + b - 2c`, which are the same values.
+fn unfilterPaethRow(comptime n: usize, dst_row: []u8, filt_data: []const u8, prev_row: []const u8) void {
+    const V = @Vector(n, i16);
+    const Mask = @Vector(n, bool);
+    var a: V = @splat(0); // left
+    var c: V = @splat(0); // upper left
+    var i: usize = 0;
+    while (i < dst_row.len) : (i += n) {
+        const b: V = @as(@Vector(n, u8), prev_row[i..][0..n].*);
+        const pa = @abs(b - c);
+        const pb = @abs(a - c);
+        const pc = @abs(a + b - c - c);
+        const pick_a: Mask = @select(bool, pa <= pb, pa <= pc, @as(Mask, @splat(false)));
+        const pred = @select(i16, pick_a, a, @select(i16, pb <= pc, b, c));
+        const x: V = @as(@Vector(n, u8), filt_data[i..][0..n].*);
+        const out: @Vector(n, u8) = @truncate(@as(@Vector(n, u16), @bitCast(x + pred)));
+        dst_row[i..][0..n].* = out;
+        a = out;
+        c = b;
+    }
+}
+
 /// Reads one 16-bit big-endian `tRNS` color-key sample for an 8-bit image.
 /// Returns null when the value exceeds the 8-bit range and therefore matches no pixel.
 fn trnsSample8(sample: *const [2]u8) ?u8 {
@@ -168,11 +193,14 @@ pub fn decodePng(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage 
                 @memcpy(dst_row[0..bpp], filt_data[0..bpp]);
                 for (bpp..stride) |i| dst_row[i] = filt_data[i] +% (dst_row[i - bpp] >> 1);
             },
-            4 => if (prev_row) |pr| {
-                for (0..bpp) |i| dst_row[i] = filt_data[i] +% paethPredictor(0, pr[i], 0);
-                for (bpp..stride) |i| {
-                    dst_row[i] = filt_data[i] +% paethPredictor(dst_row[i - bpp], pr[i], pr[i - bpp]);
-                }
+            4 => if (prev_row) |pr| switch (bpp) {
+                inline 2...4 => |n| unfilterPaethRow(n, dst_row, filt_data, pr),
+                else => {
+                    for (0..bpp) |i| dst_row[i] = filt_data[i] +% paethPredictor(0, pr[i], 0);
+                    for (bpp..stride) |i| {
+                        dst_row[i] = filt_data[i] +% paethPredictor(dst_row[i - bpp], pr[i], pr[i - bpp]);
+                    }
+                },
             } else {
                 for (0..bpp) |i| dst_row[i] = filt_data[i] +% paethPredictor(0, 0, 0);
                 for (bpp..stride) |i| dst_row[i] = filt_data[i] +% paethPredictor(dst_row[i - bpp], 0, 0);
@@ -785,6 +813,26 @@ pub fn decodeJpeg(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage
                 // Up to 4x4 blocks per component per MCU, capped at 10 total across components.
                 var comp_blocks: [3][10][64]u8 = undefined;
 
+                // Offset of the sample that covers MCU pixel (px, py) in a component's flattened blocks:
+                // `sample_row_off[c][py] + sample_col_off[c][px]` = (block row * h_samp + block col) * 64 + in-block offset.
+                // The sampling factors are fixed for the frame, so this replaces per-pixel divisions.
+                var sample_row_off: [3][32]u16 = undefined;
+                var sample_col_off: [3][32]u16 = undefined;
+                if (num_components == 3) {
+                    for (0..3) |c| {
+                        const sx = max_h / components[c].h_samp;
+                        const sy = max_v / components[c].v_samp;
+                        for (0..mcu_h) |py| {
+                            const cy = py / sy;
+                            sample_row_off[c][py] = @intCast((cy >> 3) * @as(usize, components[c].h_samp) * 64 + (cy & 7) * 8);
+                        }
+                        for (0..mcu_w) |px| {
+                            const cx = px / sx;
+                            sample_col_off[c][px] = @intCast((cx >> 3) * 64 + (cx & 7));
+                        }
+                    }
+                }
+
                 for (0..mcus_y) |my| {
                     for (0..mcus_x) |mx| {
                         for (0..ns) |si| {
@@ -851,33 +899,20 @@ pub fn decodeJpeg(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage
                                 }
                             }
                         } else {
-                            const sx0 = max_h / components[0].h_samp;
-                            const sy0 = max_v / components[0].v_samp;
-                            const sx1 = max_h / components[1].h_samp;
-                            const sy1 = max_v / components[1].v_samp;
-                            const sx2 = max_h / components[2].h_samp;
-                            const sy2 = max_v / components[2].v_samp;
+                            const y_blocks: *const [10 * 64]u8 = @ptrCast(&comp_blocks[0]);
+                            const cb_blocks: *const [10 * 64]u8 = @ptrCast(&comp_blocks[1]);
+                            const cr_blocks: *const [10 * 64]u8 = @ptrCast(&comp_blocks[2]);
 
                             for (0..valid_h) |py| {
                                 const row_off = (base_y + py) * @as(usize, width) + base_x;
-                                const cy0 = py / sy0;
-                                const cy1 = py / sy1;
-                                const cy2 = py / sy2;
-                                const by0 = cy0 >> 3;
-                                const by1 = cy1 >> 3;
-                                const by2 = cy2 >> 3;
-                                const ly0 = cy0 & 7;
-                                const ly1 = cy1 & 7;
-                                const ly2 = cy2 & 7;
+                                const ry: usize = sample_row_off[0][py];
+                                const rcb: usize = sample_row_off[1][py];
+                                const rcr: usize = sample_row_off[2][py];
 
                                 for (0..valid_w) |px| {
-                                    const cx0 = px / sx0;
-                                    const cx1 = px / sx1;
-                                    const cx2 = px / sx2;
-
-                                    const y_s = comp_blocks[0][by0 * components[0].h_samp + (cx0 >> 3)][ly0 * 8 + (cx0 & 7)];
-                                    const cb_s = comp_blocks[1][by1 * components[1].h_samp + (cx1 >> 3)][ly1 * 8 + (cx1 & 7)];
-                                    const cr_s = comp_blocks[2][by2 * components[2].h_samp + (cx2 >> 3)][ly2 * 8 + (cx2 & 7)];
+                                    const y_s = y_blocks[ry + sample_col_off[0][px]];
+                                    const cb_s = cb_blocks[rcb + sample_col_off[1][px]];
+                                    const cr_s = cr_blocks[rcr + sample_col_off[2][px]];
 
                                     const yf: f32 = @floatFromInt(y_s);
                                     const cbf: f32 = @as(f32, @floatFromInt(cb_s)) - 128.0;
@@ -1765,4 +1800,26 @@ test "decodePng ignores out-of-range and malformed tRNS for grayscale and trueco
     const rgb_decoded = try decodePng(gpa, rgb.items);
     defer rgb_decoded.deinit(gpa);
     try std.testing.expectEqualSlices(u8, &.{ 4, 5, 6, 255 }, rgb_decoded.pixels);
+}
+
+test "unfilterPaethRow matches the scalar Paeth predictor" {
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    inline for (1..5) |n| {
+        for (0..64) |_| {
+            var prev: [n * 97]u8 = undefined;
+            var filt: [n * 97]u8 = undefined;
+            random.bytes(&prev);
+            random.bytes(&filt);
+            var expected: [n * 97]u8 = undefined;
+            for (0..prev.len) |i| {
+                const left: u8 = if (i >= n) expected[i - n] else 0;
+                const upper_left: u8 = if (i >= n) prev[i - n] else 0;
+                expected[i] = filt[i] +% paethPredictor(left, prev[i], upper_left);
+            }
+            var actual: [n * 97]u8 = undefined;
+            unfilterPaethRow(n, &actual, &filt, &prev);
+            try std.testing.expectEqualSlices(u8, &expected, &actual);
+        }
+    }
 }

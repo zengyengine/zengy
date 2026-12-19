@@ -54,6 +54,11 @@ pub fn toJsonValue(arena: std.mem.Allocator, value: toml.Value) JsonBridgeError!
     }
 }
 
+fn manifestSize(value: toml.Value, default: u32) u32 {
+    if (value != .integer or value.integer.value <= 0) return default;
+    return std.math.cast(u32, value.integer.value) orelse default;
+}
+
 /// Engine adapter service over `z-toml`.
 pub const TomlService = struct {
     /// Parses a TOML string into a dynamic `*toml.Table` owned by `allocator`.
@@ -156,8 +161,9 @@ pub const TomlService = struct {
         const language_s = if (tbl.get("script_language")) |v| (if (v == .string) v.string else "") else "";
         const format_s = if (tbl.get("ui_format")) |v| (if (v == .string) v.string else "") else "";
         const ui_s = if (tbl.get("ui")) |v| (if (v == .string) v.string else "") else "";
-        const w: u32 = if (tbl.get("width")) |v| (if (v == .integer and v.integer.value > 0) @intCast(v.integer.value) else 1280) else 1280;
-        const h: u32 = if (tbl.get("height")) |v| (if (v == .integer and v.integer.value > 0) @intCast(v.integer.value) else 720) else 720;
+        // A size that is not a positive integer, or does not fit in `u32`, falls back to the default.
+        const w: u32 = if (tbl.get("width")) |v| manifestSize(v, 1280) else 1280;
+        const h: u32 = if (tbl.get("height")) |v| manifestSize(v, 720) else 720;
 
         var plugins_list: std.ArrayList([]const u8) = .empty;
         errdefer {

@@ -469,3 +469,38 @@ test "a cloned asset field keeps its URI and holds its own lease" {
     try testing.expectEqual(@as(u32, 0), svc.refCount(mesh.raw));
     try testing.expectEqual(@as(usize, 0), table.liveCount());
 }
+
+test "binding scope lookups stay correct across despawn churn that purges map tombstones" {
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try configure(&svc);
+    _ = try loadMesh(&svc, mesh_uri);
+
+    var table = assets.LeaseTable.init(testing.allocator);
+    defer _ = table.deinit(&svc);
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var scope = assets.EntityAssetBindings.init(testing.allocator, &world, &svc, &table, owner);
+    defer scope.deinit();
+    try scope.attach();
+
+    var live: [16]engine.EntityHandle = undefined;
+    for (&live) |*entity| {
+        entity.* = try world.spawn();
+        try scope.setComponent(entity.*, Prop, .{ .mesh = try scope.bind(Mesh, mesh_uri) });
+    }
+    const capacity = scope.entries.capacity();
+    for (0..2_000) |i| {
+        const slot = i % live.len;
+        const stale = live[slot];
+        _ = try world.despawn(stale);
+        try testing.expectEqual(@as(usize, 0), scope.leaseCount(stale));
+        live[slot] = try world.spawn();
+        try scope.setComponent(live[slot], Prop, .{ .mesh = try scope.bind(Mesh, mesh_uri), .hp = @intCast(i) });
+    }
+    // Churn reuses the table in place instead of growing it.
+    try testing.expectEqual(capacity, scope.entries.capacity());
+    try testing.expectEqual(live.len, scope.boundEntityCount());
+    for (live) |entity| try testing.expectEqual(@as(usize, 1), scope.leaseCount(entity));
+    try testing.expectEqual(live.len, table.liveCount());
+}

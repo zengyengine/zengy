@@ -694,7 +694,9 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 const distance = @sqrt(dx * dx + dy * dy + dz * dz);
                 const history_key = (@as(u128, primary.entity.toU64()) << 64) | @as(u128, row.entity.toU64());
                 const previous = if (svc.lod_history.get(history_key)) |entry| entry.level else 0;
-                selected_lod = try lod_set.selectLevel(distance, previous);
+                // A non-finite transform or an invalid `MeshLod` must not fail the whole frame's extraction (and the
+                // app's tick); such a mesh keeps its base level, as if it had no LOD set.
+                selected_lod = lod_set.selectLevel(distance, previous) catch 0;
             }
 
             var logical_mesh_asset = m.mesh_asset;

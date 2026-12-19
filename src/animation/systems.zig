@@ -132,6 +132,10 @@ pub const AnimationService = struct {
         binding: SkeletonBinding = .{},
         initialized_controller_id: u64 = 0,
         root_extractors: [assets_mod.Animator.MAX_LAYERS]root_motion_mod.RootMotionExtractor = @splat(.{}),
+        /// Root bone that `root_extractors[0]` tracked on the last advance (`0` when root motion was not
+        /// extracted). A different value resets the extractor so it never differences two bones, or a pose
+        /// from before a pause in extraction.
+        root_extractor_target: clip_mod.TargetId = 0,
 
         /// Initializes an empty `AnimatorRuntime` with pose buffers backed by `allocator`.
         pub fn init(allocator: std.mem.Allocator) AnimatorRuntime {
@@ -1206,6 +1210,7 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
             const fresh_reverse_once = act.mode == .once and act.speed < 0.0 and
                 act.last_seek_time == null and act.seek_time == 0.0;
             const prev_t = if (fresh_reverse_once) c.duration_s else std.math.clamp(act.seek_time, 0.0, c.duration_s);
+            const advanced_before = act.last_seek_time != null;
             act.last_seek_time = prev_t;
             var next_t = prev_t + dt * act.speed;
             if (!std.math.isFinite(next_t)) continue;
@@ -1242,7 +1247,11 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                             try emitCrossedEvents(ctx, row.entity, act.clip_id, c, 0.0, next_t, act.weight);
                         }
                     } else if (act.speed < 0.0 and next_t < 0.0) {
-                        try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, 0.0, act.weight);
+                        // A previous reverse step that landed exactly on 0 already emitted the t=0 events (its
+                        // segment ends at 0 and includes them); the empty segment from 0 would fire them again.
+                        if (!(advanced_before and prev_t == 0.0)) {
+                            try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, 0.0, act.weight);
+                        }
                         const full_loops_f = @floor((-next_t) / c.duration_s);
                         const full_loops: usize = if (std.math.isFinite(full_loops_f))
                             @intFromFloat(@min(@max(full_loops_f, 0.0), 16.0))
@@ -1493,14 +1502,24 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
         .write = .{LocalTransform3D},
     });
     defer q.deinit();
+    // Targets of one player are usually adjacent, so the player lookups of the previous row are reused. The
+    // query writes only `LocalTransform3D`, so the component pointers stay valid for the whole iteration.
+    var cached_owner: ?engine.EntityHandle = null;
+    var cached_player: ?*const player_mod.AnimationPlayer = null;
+    var cached_graph: ?*const player_mod.AnimationGraph = null;
     while (q.next()) |row| {
         const target = row.read(player_mod.AnimationTarget);
-        const player = ctx.world.getConst(target.player, player_mod.AnimationPlayer) orelse continue;
+        if (cached_owner == null or !std.meta.eql(cached_owner.?, target.player)) {
+            cached_owner = target.player;
+            cached_player = ctx.world.getConst(target.player, player_mod.AnimationPlayer);
+            cached_graph = if (cached_player != null) ctx.world.getConst(target.player, player_mod.AnimationGraph) else null;
+        }
+        const player = cached_player orelse continue;
         if (player.clock != clock) continue;
 
         if (player.active_count == 0) continue;
 
-        if (ctx.world.getConst(target.player, player_mod.AnimationGraph)) |graph| {
+        if (cached_graph) |graph| {
             if (graph.node_count > 0) {
                 const root_node = graph.output_node orelse (graph.node_count - 1);
                 const s = evaluateGraphNode(graph, svc, player, root_node, target.id, 0);
@@ -1530,7 +1549,9 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
         var w_r: f32 = 0.0;
 
         for (player.active[0..player.active_count]) |act| {
-            if (act.weight <= 0.0) continue;
+            // `advanceClock` sanitizes weights only on frames that advance, so a zero-length frame can still
+            // see a non-finite weight here; an infinite one would turn the blend into inf / inf = NaN.
+            if (!std.math.isFinite(act.weight) or act.weight <= 0.0) continue;
             const c = svc.getClip(act.clip_id) orelse continue;
             const sample = c.sampleTarget(target.id, act.seek_time);
 
@@ -2139,13 +2160,24 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
             .optional = .{LocalTransform3D},
         });
         defer tq.deinit();
+        // Targets of one rig are usually adjacent: reuse the previous row's Animator check and gather list.
+        // `cached_list` is only reused for the owner that inserted it, before any other insertion.
+        var cached_owner: ?engine.EntityHandle = null;
+        var cached_list: ?*std.ArrayList(TargetGatherEntry) = null;
         while (tq.next()) |trow| {
             const target = trow.read(player_mod.AnimationTarget);
-            if (ctx.world.getConst(target.player, assets_mod.Animator) == null) continue;
-            const owner_key: u64 = @bitCast(target.player);
-            const gop = try svc.scratch_gather.getOrPut(svc.allocator, owner_key);
-            if (!gop.found_existing) gop.value_ptr.* = .empty;
-            const rest: pose_mod.BonePose = if (ctx.world.getConst(trow.entity, LocalTransform3D)) |lxf|
+            if (cached_owner == null or !std.meta.eql(cached_owner.?, target.player)) {
+                cached_owner = target.player;
+                cached_list = null;
+                if (ctx.world.getConst(target.player, assets_mod.Animator) != null) {
+                    const owner_key: u64 = @bitCast(target.player);
+                    const gop = try svc.scratch_gather.getOrPut(svc.allocator, owner_key);
+                    if (!gop.found_existing) gop.value_ptr.* = .empty;
+                    cached_list = gop.value_ptr;
+                }
+            }
+            const list = cached_list orelse continue;
+            const rest: pose_mod.BonePose = if (trow.optional(LocalTransform3D)) |lxf|
                 .{
                     .translation = lxf.translation,
                     .rotation = lxf.rotation,
@@ -2153,7 +2185,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                 }
             else
                 pose_mod.BonePose.identity;
-            try gop.value_ptr.append(svc.allocator, .{
+            try list.append(svc.allocator, .{
                 .entity = trow.entity,
                 .target_id = target.id,
                 .rest_pose = rest,
@@ -2293,6 +2325,14 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
             );
 
             // Root motion extraction on layer 0.
+            if (li == 0) {
+                const bound_root: clip_mod.TargetId = if (anim.root_bone_target != 0 and
+                    rt.binding.target_map.get(anim.root_bone_target) != null) anim.root_bone_target else 0;
+                if (bound_root != rt.root_extractor_target) {
+                    rt.root_extractors[0].reset();
+                    rt.root_extractor_target = bound_root;
+                }
+            }
             if (li == 0 and anim.root_bone_target != 0) {
                 if (rt.binding.target_map.get(anim.root_bone_target)) |root_idx| {
                     const curr_root = rt.layer_pose.getPose(root_idx);
@@ -2581,12 +2621,22 @@ pub fn animatorApplySystem(ctx: *engine.SystemContext) !void {
     });
     defer q.deinit();
 
+    // Bones of one rig are usually adjacent, so the previous row's Animator and runtime lookups are reused.
+    // Nothing is inserted or removed while the query runs, so the cached runtime pointer stays valid.
+    var cached_owner: ?engine.EntityHandle = null;
+    var cached_rt: ?*const AnimationService.AnimatorRuntime = null;
     while (q.next()) |row| {
         const target = row.read(player_mod.AnimationTarget);
-        const anim = ctx.world.getConst(target.player, assets_mod.Animator) orelse continue;
-        if (!anim.enabled) continue;
-        if (svc.getController(anim.controller_id) == null) continue;
-        const rt = svc.getAnimatorRuntime(target.player) orelse continue;
+        if (cached_owner == null or !std.meta.eql(cached_owner.?, target.player)) {
+            cached_owner = target.player;
+            cached_rt = blk: {
+                const anim = ctx.world.getConst(target.player, assets_mod.Animator) orelse break :blk null;
+                if (!anim.enabled) break :blk null;
+                if (svc.getController(anim.controller_id) == null) break :blk null;
+                break :blk svc.getAnimatorRuntime(target.player);
+            };
+        }
+        const rt = cached_rt orelse continue;
         const bone_idx = rt.binding.findBone(target.id) orelse continue;
         const bp = rt.pose_buffer.getPose(bone_idx);
         const lxf = row.write(LocalTransform3D);

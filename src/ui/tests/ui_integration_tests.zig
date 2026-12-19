@@ -1618,3 +1618,45 @@ test "P1-09: UiRuntime.components unmounts and cleans up on destroySubtree and d
     try std.testing.expectEqual(@as(usize, 2), unmounts);
     try std.testing.expect(rt.components.getInstance(scope2) == null);
 }
+
+test "BindingStore: setAndNotify skips listeners unsubscribed mid-notify and ignores listeners added mid-notify" {
+    var store = ui_core.binding.BindingStore.init(std.testing.allocator);
+    defer store.deinit();
+
+    const Ctx = struct {
+        store: *ui_core.binding.BindingStore,
+        tok_b: ui_core.binding.SubscriptionToken = undefined,
+        calls: [4]usize = .{ 0, 0, 0, 0 },
+
+        fn onA(raw: ?*anyopaque, _: []const u8, _: ui_core.binding.BindingValue) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls[0] += 1;
+            _ = self.store.unsubscribe(self.tok_b);
+            _ = self.store.subscribeWithToken("k", @bitCast(@as(u64, 4)), onD, self) catch {};
+        }
+        fn onB(raw: ?*anyopaque, _: []const u8, _: ui_core.binding.BindingValue) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls[1] += 1;
+        }
+        fn onC(raw: ?*anyopaque, _: []const u8, _: ui_core.binding.BindingValue) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls[2] += 1;
+        }
+        fn onD(raw: ?*anyopaque, _: []const u8, _: ui_core.binding.BindingValue) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls[3] += 1;
+        }
+    };
+
+    var ctx = Ctx{ .store = &store };
+    _ = try store.subscribeWithToken("k", @bitCast(@as(u64, 1)), Ctx.onA, &ctx);
+    ctx.tok_b = try store.subscribeWithToken("k", @bitCast(@as(u64, 2)), Ctx.onB, &ctx);
+    _ = try store.subscribeWithToken("k", @bitCast(@as(u64, 3)), Ctx.onC, &ctx);
+
+    try store.setAndNotify("k", .{ .int_ = 1 });
+    try std.testing.expectEqual([4]usize{ 1, 0, 1, 0 }, ctx.calls);
+    try std.testing.expectEqual(@as(usize, 3), store.subscriptions.items.len);
+
+    try store.setAndNotify("k", .{ .int_ = 2 });
+    try std.testing.expectEqual([4]usize{ 2, 0, 2, 1 }, ctx.calls);
+}
