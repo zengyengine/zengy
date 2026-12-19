@@ -5,6 +5,7 @@ const engine = @import("engine");
 const scene = @import("scene");
 const animation = @import("animation");
 const LocalTransform3D = scene.incremental.LocalTransform3D;
+const GlobalTransform3D = scene.incremental.GlobalTransform3D;
 
 const StartCounter = struct {
     var count: usize = 0;
@@ -66,4 +67,39 @@ test "Animator looping state event at t=0 fires once per loop when wrap lands ex
 
     for (0..5) |_| try app.tick(0.25);
     try std.testing.expectEqual(@as(usize, 2), StartCounter.count);
+}
+
+test "ECS two-bone IK places the end bone on a reachable target from a bent pose" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(animation.module());
+    try app.initialize();
+    try scene.graph.registerHierarchy(&app.world);
+
+    const root = try app.world.spawn();
+    const mid = try app.world.spawn();
+    const end = try app.world.spawn();
+    const rig = try app.world.spawn();
+    try app.world.set(root, LocalTransform3D, .{});
+    try app.world.set(mid, LocalTransform3D, .{ .translation = .{ 0, 1, 0 } });
+    try app.world.set(end, LocalTransform3D, .{ .translation = .{ 1, 0, 0 } }); // elbow bent 90 degrees
+    for ([_]engine.EntityHandle{ root, mid, end }) |e| try app.world.set(e, GlobalTransform3D, .{});
+    try scene.graph.reparent(&app.world, mid, root, .{});
+    try scene.graph.reparent(&app.world, end, mid, .{});
+    try app.world.set(rig, animation.TwoBoneIKConstraint, .{
+        .root_entity = root,
+        .mid_entity = mid,
+        .end_entity = end,
+        .target_position = .{ 0, 1.2, 0 },
+        .pole_position = .{ 1, 0.5, 0 },
+    });
+
+    // The first tick only brings GlobalTransform3D up to date (no transform propagation module is registered).
+    try app.tick(0.016);
+    try app.tick(0.016);
+    const g = app.world.getConst(end, GlobalTransform3D).?.m;
+    const p = [3]f32{ g[12], g[13], g[14] };
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), p[0], 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.2), p[1], 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), p[2], 1e-3);
 }

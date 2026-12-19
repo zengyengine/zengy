@@ -151,3 +151,53 @@ test "root motion loop counting does not overflow on very long state times" {
     const delta = extractor.extractWithTime(3.0e9, 3.0e9, 1.0, start, start, end);
     for (delta.translation) |c| try testing.expect(std.math.isFinite(c));
 }
+
+fn sub3(a: [3]f32, b: [3]f32) [3]f32 {
+    return .{ a[0] - b[0], a[1] - b[1], a[2] - b[2] };
+}
+
+/// End effector after applying the solver deltas in world space, as `ik.applyIKSystem` does:
+/// the root delta rotates the whole chain about the root, then the mid delta (a world-space
+/// rotation) rotates the already-moved lower segment about the mid joint.
+fn worldEnd(root: [3]f32, mid: [3]f32, end: [3]f32, r: animation.TwoBoneIKResult) [3]f32 {
+    const upper = rot(r.root_rotation, sub3(mid, root));
+    const lower = rot(r.mid_rotation, rot(r.root_rotation, sub3(end, mid)));
+    return add3(add3(root, upper), lower);
+}
+
+test "two-bone solver reaches a reachable target from a straight chain (sanity)" {
+    const root = [3]f32{ 0, 0, 0 };
+    const mid = [3]f32{ 0, 1, 0 };
+    const end = [3]f32{ 0, 2, 0 };
+    const target = [3]f32{ 1.5, 0, 0 };
+    const r = animation.solveTwoBone(root, mid, end, target, .{ 0, 0, 1 });
+    try testing.expect(r.reached);
+    try testing.expect(dist3(worldEnd(root, mid, end, r), target) < 1e-3);
+}
+
+test "two-bone solver reaches a reachable target from an already bent chain" {
+    // Upper arm along +y, forearm along +x (elbow bent 90 degrees). Target is reachable (dist 1.2 < 2).
+    const root = [3]f32{ 0, 0, 0 };
+    const mid = [3]f32{ 0, 1, 0 };
+    const end = [3]f32{ 1, 1, 0 };
+    const target = [3]f32{ 0, 1.2, 0 };
+    const r = animation.solveTwoBone(root, mid, end, target, .{ 1, 0, 0 });
+    try testing.expect(r.reached);
+    const reached_at = worldEnd(root, mid, end, r);
+    try testing.expect(dist3(reached_at, target) < 1e-3);
+}
+
+test "two-bone solver bends the mid joint toward the pole" {
+    const root = [3]f32{ 0, 0, 0 };
+    const mid = [3]f32{ 0, 1, 0 };
+    const end = [3]f32{ 1, 1, 0 }; // bent toward +x
+    const target = [3]f32{ 0, 1.5, 0 };
+    for ([_][3]f32{ .{ 1, 0.5, 0 }, .{ -1, 0.5, 0 }, .{ 0, 0.5, 1 } }) |pole| {
+        const r = animation.solveTwoBone(root, mid, end, target, pole);
+        const new_mid = rot(r.root_rotation, mid);
+        try testing.expect(dist3(worldEnd(root, mid, end, r), target) < 1e-3);
+        // The mid joint lies on the pole's side of the root-target axis.
+        const side = new_mid[0] * pole[0] + new_mid[2] * pole[2];
+        try testing.expect(side > 0.1);
+    }
+}

@@ -93,17 +93,38 @@ pub fn solveLookAt(
 }
 
 /// Output joint rotations from `TwoBoneIK.solveTwoBone`.
+///
+/// Both rotations are deltas expressed in the frame of the input positions. Apply `root_rotation` to the
+/// root joint first; `mid_rotation` then rotates the (already moved) lower segment about the mid joint in
+/// that same frame. In world terms: `root_world' = root_rotation * root_world` and
+/// `mid_world' = mid_rotation * root_rotation * mid_world`.
 pub const TwoBoneIKResult = struct {
     root_rotation: [4]f32 = .{ 0.0, 0.0, 0.0, 1.0 },
     mid_rotation: [4]f32 = .{ 0.0, 0.0, 0.0, 1.0 },
     reached: bool = false,
 };
 
+fn rotateVec(q: [4]f32, v: [3]f32) [3]f32 {
+    const u = [3]f32{ q[0], q[1], q[2] };
+    const t_raw = vecCross(u, v);
+    const t = [3]f32{ t_raw[0] * 2.0, t_raw[1] * 2.0, t_raw[2] * 2.0 };
+    const c = vecCross(u, t);
+    return .{ v[0] + q[3] * t[0] + c[0], v[1] + q[3] * t[1] + c[1], v[2] + q[3] * t[2] + c[2] };
+}
+
+fn vecAdd(a: [3]f32, b: [3]f32) [3]f32 {
+    return .{ a[0] + b[0], a[1] + b[1], a[2] + b[2] };
+}
+
+fn vecScale(v: [3]f32, s: f32) [3]f32 {
+    return .{ v[0] * s, v[1] * s, v[2] * s };
+}
+
 /// Analytical 2-bone inverse kinematics solver.
 pub const TwoBoneIK = struct {
     /// Solves clamped root and mid joint delta rotations to place `end` toward `target`
     /// with the bend plane oriented by `pole`. Safely handles unreachable targets and
-    /// degenerate/collinear joint poses.
+    /// degenerate/collinear joint poses. Works for chains that are already bent.
     pub fn solveTwoBone(
         root: [3]f32,
         mid: [3]f32,
@@ -119,7 +140,7 @@ pub const TwoBoneIK = struct {
 
         const to_target = vecSub(target, root);
         const raw_dist = vecLen(to_target);
-        const target_dir = vecNormalize(to_target) orelse (vecNormalize(upper) orelse return .{});
+        const target_dir = vecNormalize(to_target) orelse (vecNormalize(vecSub(end, root)) orelse (vecNormalize(upper) orelse return .{}));
 
         const eps: f32 = 1e-4;
         const min_reach = @abs(l1 - l2) + eps;
@@ -127,23 +148,37 @@ pub const TwoBoneIK = struct {
         const reached = raw_dist >= min_reach and raw_dist <= max_reach;
         const dist = std.math.clamp(raw_dist, min_reach, max_reach);
 
-        // Law of cosines for interior angles at root and mid joints.
-        const cos_root = std.math.clamp((l1 * l1 + dist * dist - l2 * l2) / (2.0 * l1 * dist), -1.0, 1.0);
-        const cos_mid = std.math.clamp((l1 * l1 + l2 * l2 - dist * dist) / (2.0 * l1 * l2), -1.0, 1.0);
-        const root_bend = std.math.acos(cos_root);
-        const mid_bend = std.math.pi - std.math.acos(cos_mid);
-
-        // Determine bend plane normal from pole vector, falling back safely if collinear.
+        // 1. Mid joint: change the current interior angle to the one the law of cosines asks for.
         const to_pole = vecSub(pole, root);
-        const bend_axis = vecNormalize(vecCross(target_dir, to_pole)) orelse
-            (vecNormalize(vecCross(target_dir, .{ 0.0, 1.0, 0.0 })) orelse
-                (vecNormalize(vecCross(target_dir, .{ 1.0, 0.0, 0.0 })) orelse [3]f32{ 0.0, 0.0, 1.0 }));
+        const upper_dir = vecScale(upper, 1.0 / l1);
+        const lower_dir = vecScale(lower, 1.0 / l2);
+        const cur_interior = std.math.acos(std.math.clamp(-vecDot(upper_dir, lower_dir), -1.0, 1.0));
+        const want_interior = std.math.acos(std.math.clamp((l1 * l1 + l2 * l2 - dist * dist) / (2.0 * l1 * l2), -1.0, 1.0));
+        const elbow_axis = vecNormalize(vecCross(upper, lower)) orelse
+            (vecNormalize(vecCross(upper, to_pole)) orelse
+                (vecNormalize(vecCross(upper, .{ 0.0, 1.0, 0.0 })) orelse
+                    (vecNormalize(vecCross(upper, .{ 1.0, 0.0, 0.0 })) orelse [3]f32{ 0.0, 0.0, 1.0 })));
+        const elbow = quatFromAxisAngle(elbow_axis, cur_interior - want_interior);
+        const bent_end = vecAdd(mid, rotateVec(elbow, lower));
 
-        const align_root = quatFromTo(upper, target_dir, bend_axis);
-        const lift_root = quatFromAxisAngle(bend_axis, root_bend);
-        const root_rot = pose.normalizeQuat(pose.quatMul(lift_root, align_root));
-        const mid_rot = quatFromAxisAngle(bend_axis, -mid_bend);
+        // 2. Root joint: swing the new root-to-end direction onto the target direction.
+        const swing_axis = vecNormalize(vecCross(vecSub(bent_end, root), target_dir)) orelse elbow_axis;
+        const swing = quatFromTo(vecSub(bent_end, root), target_dir, swing_axis);
 
+        // 3. Twist about the root-target axis so the mid joint points toward the pole.
+        var root_rot = swing;
+        const swung_mid = rotateVec(swing, upper);
+        const mid_perp = vecSub(swung_mid, vecScale(target_dir, vecDot(swung_mid, target_dir)));
+        const pole_perp = vecSub(to_pole, vecScale(target_dir, vecDot(to_pole, target_dir)));
+        if (vecNormalize(mid_perp)) |m| {
+            if (vecNormalize(pole_perp)) |p| {
+                const angle = std.math.atan2(vecDot(vecCross(m, p), target_dir), std.math.clamp(vecDot(m, p), -1.0, 1.0));
+                root_rot = pose.normalizeQuat(pose.quatMul(quatFromAxisAngle(target_dir, angle), swing));
+            }
+        }
+
+        // The elbow rotation was built before the root moved; re-express it after the root rotation.
+        const mid_rot = pose.normalizeQuat(pose.quatMul(pose.quatMul(root_rot, elbow), pose.quatInverse(root_rot)));
         return .{
             .root_rotation = root_rot,
             .mid_rotation = mid_rot,
