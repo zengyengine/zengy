@@ -53,6 +53,8 @@ pub fn RelationshipSet(comptime Relation: type) type {
 
         const Index = struct {
             entries: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(u32)) = .empty,
+            /// Buckets removed from `entries` since its last tombstone purge (see `putAssumeCapacity`).
+            tombstones: usize = 0,
 
             const PreparedBucket = union(enum) {
                 existing: *std.ArrayListUnmanaged(u32),
@@ -84,7 +86,7 @@ pub fn RelationshipSet(comptime Relation: type) type {
                 switch (prepared.*) {
                     .existing => |indices| return indices,
                     .fresh => |*indices| {
-                        self.entries.putAssumeCapacity(key, indices.*);
+                        self.putAssumeCapacity(key, indices.*);
                         indices.* = .empty;
                     },
                 }
@@ -110,6 +112,20 @@ pub fn RelationshipSet(comptime Relation: type) type {
                 if (indices.items.len != 0) return;
                 indices.deinit(allocator);
                 _ = self.entries.remove(key);
+                self.tombstones += 1;
+            }
+
+            /// Inserts a new bucket; the caller reserved the capacity. Keys embed the entity generation, so despawn
+            /// churn never reuses one. Zig's hash map keeps a tombstone per removal without regrowing, which would end
+            /// with every free slot a tombstone and every insert or lookup of an absent bucket probing the whole table.
+            /// Before an insert, rehash in place (no allocation, same capacity) once tombstones reach half of the slots
+            /// without a live bucket; the amortized cost per removal stays O(1). Invalidates pointers into `entries`.
+            fn putAssumeCapacity(self: *Index, key: u64, indices: std.ArrayListUnmanaged(u32)) void {
+                if (self.tombstones != 0 and self.tombstones * 2 >= self.entries.capacity() - self.entries.count()) {
+                    self.entries.rehash(std.hash_map.AutoContext(u64){});
+                    self.tombstones = 0;
+                }
+                self.entries.putAssumeCapacity(key, indices);
             }
 
             /// Frees the bucket of `entity` when it exists and is empty. Never allocates.
@@ -127,7 +143,7 @@ pub fn RelationshipSet(comptime Relation: type) type {
                 try self.entries.ensureUnusedCapacity(allocator, 1);
                 var indices: std.ArrayListUnmanaged(u32) = .empty;
                 try indices.ensureTotalCapacity(allocator, extra);
-                self.entries.putAssumeCapacity(entity.toU64(), indices);
+                self.putAssumeCapacity(entity.toU64(), indices);
             }
 
             fn deinit(self: *Index, allocator: std.mem.Allocator) void {

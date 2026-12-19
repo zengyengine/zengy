@@ -421,6 +421,8 @@ pub const World = struct {
     free_list_rebuild_needed: bool = false,
     guids: std.ArrayList(EntityGuid),
     guid_to_entity: std.AutoHashMapUnmanaged(EntityGuid, EntityHandle) = .empty,
+    /// Entries removed from `guid_to_entity` since its last tombstone purge (see `putGuidEntryAssumeCapacity`).
+    guid_tombstones: usize = 0,
     next_guid: u128,
     pending_entity_references: std.ArrayList(PendingEntityReference) = .empty,
     pools: std.AutoHashMapUnmanaged(ComponentTypeId, *ComponentPool),
@@ -564,7 +566,7 @@ pub const World = struct {
                 word.* = 0;
             }
             self.alive_flags.items[index] = false;
-            _ = self.guid_to_entity.remove(self.guids.items[index]);
+            self.removeGuidEntry(self.guids.items[index]);
             self.visibility_gates.items[index] = null;
             var low = (self.generations.items[index] +% 1) & 0x00FF_FFFF;
             if (low == 0) low = 1;
@@ -652,7 +654,12 @@ pub const World = struct {
 
     /// Computes the deterministic `ComponentTypeId` hash from `@typeName(T)`.
     pub fn comptimeTypeId(comptime T: type) ComponentTypeId {
-        return dynamicTypeId(@typeName(T));
+        // Forced to compile time: typed lookups (`get`, `has`, `set`, queries) would otherwise hash the type
+        // name on every call when the optimizer does not fold the hash.
+        return comptime blk: {
+            @setEvalBranchQuota(100_000);
+            break :blk dynamicTypeId(@typeName(T));
+        };
     }
 
     /// Returns the stable runtime descriptor for a Zig component, including its lifecycle hooks.
@@ -680,13 +687,17 @@ pub const World = struct {
 
     /// Registers Zig component type `T` and returns its `ComponentTypeId` (idempotent if layout matches).
     pub fn registerComponent(self: *World, comptime T: type) !ComponentTypeId {
-        return self.registerComponentDesc(componentDescriptor(T));
+        return self.registerComponentDescWithId(componentDescriptor(T), comptimeTypeId(T));
     }
 
     /// Registers or validates a component pool from `desc`, rejecting invalid alignments,
     /// layout/hook mismatches, or new pool allocation during queries/parallel phases.
     pub fn registerComponentDesc(self: *World, desc: ComponentDescriptor) !ComponentTypeId {
-        const tid = dynamicTypeId(desc.name);
+        return self.registerComponentDescWithId(desc, dynamicTypeId(desc.name));
+    }
+
+    /// `registerComponentDesc` with `tid == dynamicTypeId(desc.name)` already computed.
+    fn registerComponentDescWithId(self: *World, desc: ComponentDescriptor, tid: ComponentTypeId) !ComponentTypeId {
         const safe_align = if (desc.alignment == 0) 1 else desc.alignment;
         if (!std.math.isPowerOfTwo(safe_align)) return error.InvalidComponentAlignment;
         if (safe_align > max_component_alignment) return error.UnsupportedComponentAlignment;
@@ -943,7 +954,7 @@ pub const World = struct {
             self.alive_flags.items[idx] = true;
             self.visibility_gates.items[idx] = gate;
             self.guids.items[idx] = guid;
-            self.guid_to_entity.putAssumeCapacity(guid, .{ .index = idx, .generation = gen });
+            self.putGuidEntryAssumeCapacity(guid, .{ .index = idx, .generation = gen });
             self.entity_count += 1;
             return .{ .index = idx, .generation = gen };
         }
@@ -963,7 +974,7 @@ pub const World = struct {
         self.alive_flags.appendAssumeCapacity(true);
         self.visibility_gates.appendAssumeCapacity(gate);
         self.guids.appendAssumeCapacity(guid);
-        self.guid_to_entity.putAssumeCapacity(guid, .{ .index = idx, .generation = self.generations.items[idx] });
+        self.putGuidEntryAssumeCapacity(guid, .{ .index = idx, .generation = self.generations.items[idx] });
         self.entity_count += 1;
         return .{ .index = idx, .generation = self.gen_tag | 1 };
     }
@@ -1047,7 +1058,7 @@ pub const World = struct {
             word.* = 0;
         }
 
-        _ = self.guid_to_entity.remove(self.guids.items[entity.index]);
+        self.removeGuidEntry(self.guids.items[entity.index]);
         self.alive_flags.items[entity.index] = false;
         self.visibility_gates.items[entity.index] = null;
         // Only the low 24 bits count; the world tag stays put.
@@ -1101,8 +1112,31 @@ pub const World = struct {
         return if (self.isAlive(entity) and self.guids.items[entity.index] == guid) entity else null;
     }
 
+    /// Removes `guid` from the GUID index without allocating. The removal leaves a tombstone that
+    /// `putGuidEntryAssumeCapacity` purges later.
+    fn removeGuidEntry(self: *World, guid: EntityGuid) void {
+        if (self.guid_to_entity.remove(guid)) self.guid_tombstones += 1;
+    }
+
+    /// Inserts into the GUID index; the caller reserved the capacity. Zig's hash map leaves a tombstone for every
+    /// removal and does not count it against the free capacity, so it never regrows to drop them. GUIDs are never
+    /// reused, so spawn/despawn churn would otherwise turn every free slot into a tombstone, and each spawn and each
+    /// missed lookup would probe the whole table. Before an insert, the map is rehashed in place (no allocation, same
+    /// capacity) once tombstones reach half of the slots without a live entry, which keeps the amortized cost per
+    /// removal O(1). Purging here rather than on removal keeps mass despawns free of rehashes.
+    fn putGuidEntryAssumeCapacity(self: *World, guid: EntityGuid, entity: EntityHandle) void {
+        if (self.guid_tombstones != 0 and
+            self.guid_tombstones * 2 >= self.guid_to_entity.capacity() - self.guid_to_entity.count())
+        {
+            self.guid_to_entity.rehash(std.hash_map.AutoContext(EntityGuid){});
+            self.guid_tombstones = 0;
+        }
+        self.guid_to_entity.putAssumeCapacity(guid, entity);
+    }
+
     fn rebuildGuidIndexAssumeCapacity(self: *World) void {
         self.guid_to_entity.clearRetainingCapacity();
+        self.guid_tombstones = 0;
         for (self.alive_flags.items, 0..) |alive, index| {
             if (!alive) continue;
             const entity = EntityHandle{ .index = @intCast(index), .generation = self.generations.items[index] };
@@ -1165,10 +1199,10 @@ pub const World = struct {
         }
 
         try self.guid_to_entity.ensureUnusedCapacity(self.allocator, @intCast(records.len));
-        for (records) |record| _ = self.guid_to_entity.remove(self.guids.items[record.entity.index]);
+        for (records) |record| self.removeGuidEntry(self.guids.items[record.entity.index]);
         for (records) |record| {
             self.guids.items[record.entity.index] = record.guid;
-            self.guid_to_entity.putAssumeCapacity(record.guid, record.entity);
+            self.putGuidEntryAssumeCapacity(record.guid, record.entity);
         }
         self.next_guid = next_guid;
     }
@@ -1412,12 +1446,12 @@ pub const World = struct {
             i -= 1;
             const entity = handles[i];
             self.entity_count -= 1;
-            _ = self.guid_to_entity.remove(self.guids.items[entity.index]);
+            self.removeGuidEntry(self.guids.items[entity.index]);
             if (i < reused) {
                 self.alive_flags.items[entity.index] = false;
                 self.visibility_gates.items[entity.index] = null;
                 self.guids.items[entity.index] = prior_guids[i];
-                self.guid_to_entity.putAssumeCapacity(prior_guids[i], entity);
+                self.putGuidEntryAssumeCapacity(prior_guids[i], entity);
                 self.free_indices.appendAssumeCapacity(entity.index);
             } else {
                 std.debug.assert(entity.index == self.generations.items.len - 1);

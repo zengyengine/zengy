@@ -264,6 +264,8 @@ pub const LeaseTable = struct {
     /// Highest revoked serial per owner. A token of that owner at or below it, which is no longer
     /// live, reports `LeaseRevoked` instead of `LeaseReleased`.
     revoked_through: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// Leases removed from `live` since the table was last empty (see `forgetLive`).
+    removed_since_empty: usize = 0,
 
     const Live = struct {
         owner: u64,
@@ -386,7 +388,7 @@ pub const LeaseTable = struct {
         if (token.serial == 0 or token.table != self.id) return error.InvalidLease;
         const entry = self.live.get(token.serial) orelse return self.staleError(token);
         if (entry.owner != token.owner) return error.InvalidLease;
-        _ = self.live.remove(token.serial);
+        self.forgetLive(token.serial);
 
         if (service.getLoadState(entry.handle) == null) return error.ReleasedAsset;
         service.release(entry.handle);
@@ -415,7 +417,7 @@ pub const LeaseTable = struct {
             }
             if (found_serial == 0) break;
 
-            _ = self.live.remove(found_serial);
+            self.forgetLive(found_serial);
             service.release(found_handle);
             released += 1;
             if (unload_unreferenced and service.refCount(found_handle) == 0) {
@@ -423,6 +425,19 @@ pub const LeaseTable = struct {
             }
         }
         return released;
+    }
+
+    /// Removes `serial` from `live`. Serials are never reused, and Zig's hash map leaves a tombstone per removal
+    /// without regrowing, so acquire/release churn would end with no free slot left and every acquire probing the
+    /// whole table. Once the table is empty and tombstones fill half of it, its metadata is reset; an empty map has
+    /// no entry whose position or iteration order could change, and later inserts land in the same slots.
+    fn forgetLive(self: *LeaseTable, serial: u64) void {
+        if (!self.live.remove(serial)) return;
+        self.removed_since_empty += 1;
+        if (self.live.count() == 0 and self.removed_since_empty * 2 >= self.live.capacity()) {
+            self.live.clearRetainingCapacity();
+            self.removed_since_empty = 0;
+        }
     }
 
     fn staleError(self: *const LeaseTable, token: LeaseToken) ReferenceError {

@@ -2644,30 +2644,41 @@ fn burstEventsB(ctx: *engine.SystemContext) !void {
 fn parallelNoop(_: *engine.SystemContext) !void {}
 
 test "parallel event view allocation failure cleans initialized worker buffers" {
-    var failing = testing.FailingAllocator.init(testing.allocator, .{});
-    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
-    defer threaded.deinit();
-    var app = engine.App.init(failing.allocator(), .{});
-    defer app.deinit();
-    try app.addSystem(.{
-        .name = "parallel.oom.a",
-        .stage = .fixed_update,
-        .run = parallelNoop,
-        .thread_affinity = .worker,
-        .reads = &.{"oom.a"},
-    });
-    try app.addSystem(.{
-        .name = "parallel.oom.b",
-        .stage = .fixed_update,
-        .run = parallelNoop,
-        .thread_affinity = .worker,
-        .reads = &.{"oom.b"},
-    });
-    app.scheduler.setParallel(threaded.io());
-    try app.initialize();
-    try app.tick(1.0 / 60.0); // Compile and cache the stage plan before fault injection.
-    failing.fail_index = failing.alloc_index + 7; // event_views follows six scratch arrays and event_buffers.
-    try testing.expectError(error.OutOfMemory, app.tick(1.0 / 60.0));
+    // The parallel-run buffers are retained by the scheduler and grow on the first parallel run, so fail each
+    // allocation of that run in turn (the plan is compiled by a serial warm-up). Every failure must surface as
+    // `OutOfMemory` without leaking worker buffers, and the sweep ends with a run that needs no failing allocation.
+    // The systems do not allocate: `FailingAllocator` is not thread-safe, so worker allocations through it race.
+    var fail_offset: usize = 0;
+    while (fail_offset < 256) : (fail_offset += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
+        defer threaded.deinit();
+        var app = engine.App.init(failing.allocator(), .{});
+        defer app.deinit();
+        try app.addSystem(.{
+            .name = "parallel.oom.a",
+            .stage = .fixed_update,
+            .run = parallelNoop,
+            .thread_affinity = .worker,
+            .reads = &.{"oom.a"},
+        });
+        try app.addSystem(.{
+            .name = "parallel.oom.b",
+            .stage = .fixed_update,
+            .run = parallelNoop,
+            .thread_affinity = .worker,
+            .reads = &.{"oom.b"},
+        });
+        try app.initialize();
+        try app.tick(1.0 / 60.0); // Serial warm-up: compiles and caches the stage plan.
+        app.scheduler.setParallel(threaded.io());
+        failing.fail_index = failing.alloc_index + fail_offset;
+        if (app.tick(1.0 / 60.0)) |_| {
+            // A run may absorb an allocation failure (a dropped worker event); only a clean run ends the sweep.
+            if (!failing.has_induced_failure) break;
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+    } else return error.TestUnexpectedResult;
+    try testing.expect(fail_offset > 0);
 }
 
 test "parallel event buffers preserve serial overflow semantics per policy" {
@@ -3523,4 +3534,32 @@ test "zero duration one-shot completes once until reset" {
     timer.reset();
     timer.tick(1);
     try testing.expect(timer.justFinished());
+}
+
+/// Counts the free (never used, not tombstoned) slots of a std hash map.
+fn freeHashMapSlots(map: anytype) usize {
+    if (map.capacity() == 0) return 0;
+    var free: usize = 0;
+    for (map.metadata.?[0..map.capacity()]) |slot| {
+        if (slot.isFree()) free += 1;
+    }
+    return free;
+}
+
+test "spawn/despawn churn keeps free slots in the GUID index" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var handles: [1000]engine.EntityHandle = undefined;
+    for (&handles) |*handle| handle.* = try world.spawn();
+    for (0..20) |_| {
+        for (&handles) |*handle| {
+            try testing.expect(try world.despawn(handle.*));
+            handle.* = try world.spawn();
+        }
+    }
+    for (handles) |handle| try testing.expectEqual(handle, world.findByGuid(world.getGuid(handle).?).?);
+    // GUIDs are never reused: without purging, every slot without a live entry ends as a tombstone and each spawn
+    // and each missed lookup probes the whole table.
+    const map = &world.guid_to_entity;
+    try testing.expect(freeHashMapSlots(map) * 2 >= map.capacity() - map.count());
 }

@@ -386,6 +386,7 @@ pub fn buildPrefilteredEnvMips(
     levels: u32,
 ) ![][][4]f32 {
     const mips = try allocator.alloc([][4]f32, levels);
+    if (levels == 0) return mips;
     var initialized: usize = 0;
     errdefer {
         for (mips[0..initialized]) |m| allocator.free(m);
@@ -419,6 +420,15 @@ pub fn buildPrefilteredEnvMipLevel(
         const dst = try allocator.alloc([4]f32, @as(usize, cur_w) * @as(usize, cur_h));
         errdefer allocator.free(dst);
         const roughness = @as(f32, @floatFromInt(lvl)) / @as(f32, @floatFromInt(@max(levels - 1, 1)));
+        // The tangent-space GGX samples depend only on the sample index and roughness, not on the texel.
+        var tangent_samples: [sample_count][3]f32 = undefined;
+        for (&tangent_samples, 0..) |*sample, s_i| {
+            const xi = [2]f32{
+                @as(f32, @floatFromInt(s_i)) / @as(f32, @floatFromInt(sample_count)),
+                radicalInverseVdC(@intCast(s_i)),
+            };
+            sample.* = importanceSampleGGX(xi, @max(roughness, 0.08));
+        }
 
         for (0..cur_h) |y| {
             const v = (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(cur_h));
@@ -441,12 +451,7 @@ pub fn buildPrefilteredEnvMipLevel(
 
                 var sum = [3]f32{ 0, 0, 0 };
                 var weight_total: f32 = 0.0;
-                for (0..sample_count) |s_i| {
-                    const xi = [2]f32{
-                        @as(f32, @floatFromInt(s_i)) / @as(f32, @floatFromInt(sample_count)),
-                        radicalInverseVdC(@intCast(s_i)),
-                    };
-                    const H_t = importanceSampleGGX(xi, @max(roughness, 0.08));
+                for (tangent_samples) |H_t| {
                     const H = normalize3(.{
                         T[0] * H_t[0] + B[0] * H_t[1] + N[0] * H_t[2],
                         T[1] * H_t[0] + B[1] * H_t[1] + N[1] * H_t[2],
@@ -1067,4 +1072,11 @@ test "sphericalMeanLuminance, findBrightestDirection, and suppressSunDiskCopy ha
     const untouched_tiny = try suppressSunDiskCopy(alloc, pixels, w, h, peak.direction, 1e-4);
     defer alloc.free(untouched_tiny);
     try std.testing.expectEqual(@as(f32, 100.0), untouched_tiny[sun_px_y * w + sun_px_x][0]);
+}
+
+test "buildPrefilteredEnvMips returns an empty chain for zero levels" {
+    const pixels: [8][4]f32 = @splat(.{ 1, 1, 1, 1 });
+    const mips = try buildPrefilteredEnvMips(std.testing.allocator, &pixels, 4, 2, 0);
+    defer std.testing.allocator.free(mips);
+    try std.testing.expectEqual(@as(usize, 0), mips.len);
 }

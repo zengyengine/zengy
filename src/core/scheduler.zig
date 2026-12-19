@@ -393,6 +393,44 @@ pub const Scheduler = struct {
     /// True from the first fixed block of a parent step until its hook returns (see `stepFrameHooked`).
     /// `App` reads it to refuse removing a `.fixed_with_parent` child in the middle of that loop.
     in_fixed_loop: bool = false,
+    /// Per-run arrays and command buffers of `runParallelRun`, kept between runs so a parallel run
+    /// allocates only while they grow. Lanes never run concurrently (`executing`), so one set suffices.
+    parallel_scratch: ParallelScratch = .{},
+
+    const ParallelScratch = struct {
+        ctxs: std.ArrayList(SystemContext) = .empty,
+        errs: std.ArrayList(?anyerror) = .empty,
+        ticks: std.ArrayList(u64) = .empty,
+        active: std.ArrayList(bool) = .empty,
+        /// Initialized buffers, empty between runs (cleared with their capacity kept).
+        commands: std.ArrayList(commands_mod.CommandBuffer) = .empty,
+        /// Re-initialized every run; their event storage never outlives the run.
+        event_buffers: std.ArrayList(events_mod.EventPostBuffer) = .empty,
+        event_views: std.ArrayList(events_mod.EventBus) = .empty,
+
+        fn deinit(self: *ParallelScratch, allocator: std.mem.Allocator) void {
+            for (self.commands.items) |*buffer| buffer.deinit();
+            self.ctxs.deinit(allocator);
+            self.errs.deinit(allocator);
+            self.ticks.deinit(allocator);
+            self.active.deinit(allocator);
+            self.commands.deinit(allocator);
+            self.event_buffers.deinit(allocator);
+            self.event_views.deinit(allocator);
+        }
+
+        /// Makes every array hold `n` entries and `commands` hold `n` initialized, empty buffers.
+        fn prepare(self: *ParallelScratch, allocator: std.mem.Allocator, n: usize) !void {
+            try self.ctxs.resize(allocator, n);
+            try self.errs.resize(allocator, n);
+            try self.ticks.resize(allocator, n);
+            try self.active.resize(allocator, n);
+            try self.event_buffers.resize(allocator, n);
+            try self.event_views.resize(allocator, n);
+            try self.commands.ensureTotalCapacity(allocator, n);
+            while (self.commands.items.len < n) self.commands.appendAssumeCapacity(commands_mod.CommandBuffer.init(allocator));
+        }
+    };
 
     /// Initializes a `Scheduler` with `fixed_dt = 1/60` s, `max_fixed_steps = 8`, and serial execution.
     pub fn init(allocator: std.mem.Allocator) Scheduler {
@@ -452,6 +490,7 @@ pub const Scheduler = struct {
         self.custom.deinit(self.allocator);
         self.dropFramePlan();
         self.schedules.deinit();
+        self.parallel_scratch.deinit(self.allocator);
     }
 
     /// Registers a system in `desc.stage` (copying all slices) and marks that stage dirty.
@@ -1229,20 +1268,15 @@ pub const Scheduler = struct {
         self.stats.parallel_runs += 1;
         self.stats.parallel_systems += idxs.len;
         const n = idxs.len;
-        const ctxs = try self.allocator.alloc(SystemContext, n);
-        defer self.allocator.free(ctxs);
-        const bufs = try self.allocator.alloc(commands_mod.CommandBuffer, n);
-        defer self.allocator.free(bufs);
-        const errs = try self.allocator.alloc(?anyerror, n);
-        defer self.allocator.free(errs);
-        const ticks = try self.allocator.alloc(u64, n);
-        defer self.allocator.free(ticks);
-        const active = try self.allocator.alloc(bool, n);
-        defer self.allocator.free(active);
-        const buffer_initialized = try self.allocator.alloc(bool, n);
-        defer self.allocator.free(buffer_initialized);
-        @memset(buffer_initialized, false);
-        const event_buffers = try self.allocator.alloc(events_mod.EventPostBuffer, n);
+        const scratch = &self.parallel_scratch;
+        try scratch.prepare(self.allocator, n);
+        const ctxs = scratch.ctxs.items[0..n];
+        const bufs = scratch.commands.items[0..n];
+        const errs = scratch.errs.items[0..n];
+        const ticks = scratch.ticks.items[0..n];
+        const active = scratch.active.items[0..n];
+        // Event storage is still allocated on first post and freed after the run; only the array is retained.
+        const event_buffers = scratch.event_buffers.items[0..n];
         for (0..n) |k| {
             event_buffers[k] = events_mod.EventPostBuffer.init(
                 ctx.events.allocator,
@@ -1250,19 +1284,14 @@ pub const Scheduler = struct {
                 ctx.events.overflow_policy,
             );
         }
-        defer {
-            for (event_buffers) |*buffer| buffer.deinit();
-            self.allocator.free(event_buffers);
-        }
-        const event_views = try self.allocator.alloc(events_mod.EventBus, n);
-        defer self.allocator.free(event_views);
+        defer for (event_buffers) |*buffer| buffer.deinit();
+        const event_views = scratch.event_views.items[0..n];
         for (0..n) |k| {
             event_views[k] = events_mod.EventBus.initPostBuffer(ctx.events.allocator, &event_buffers[k]);
         }
 
-        defer for (bufs, buffer_initialized) |*buffer, initialized| {
-            if (initialized) buffer.deinit();
-        };
+        // Buffers of skipped systems stay empty; clearing keeps their capacity for the next run.
+        defer for (bufs) |*buffer| buffer.clear();
         const condition_tick = ctx.world.tick;
         for (idxs, 0..) |sys_idx, k| {
             ctxs[k] = ctx.*;
@@ -1278,8 +1307,6 @@ pub const Scheduler = struct {
             if (!active[k]) continue;
             ctx.world.advanceTick();
             ticks[k] = ctx.world.tick;
-            bufs[k] = commands_mod.CommandBuffer.init(self.allocator);
-            buffer_initialized[k] = true;
             errs[k] = null;
             ctxs[k].commands = &bufs[k];
             ctxs[k].events = &event_views[k];
