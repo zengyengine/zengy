@@ -2647,6 +2647,7 @@ test "parallel event view allocation failure cleans initialized worker buffers" 
     // The parallel-run buffers are retained by the scheduler and grow on the first parallel run, so fail each
     // allocation of that run in turn (the plan is compiled by a serial warm-up). Every failure must surface as
     // `OutOfMemory` without leaking worker buffers, and the sweep ends with a run that needs no failing allocation.
+    // The systems do not allocate: `FailingAllocator` is not thread-safe, so worker allocations through it race.
     var fail_offset: usize = 0;
     while (fail_offset < 256) : (fail_offset += 1) {
         var failing = testing.FailingAllocator.init(testing.allocator, .{});
@@ -2657,14 +2658,14 @@ test "parallel event view allocation failure cleans initialized worker buffers" 
         try app.addSystem(.{
             .name = "parallel.oom.a",
             .stage = .fixed_update,
-            .run = burstEventsA,
+            .run = parallelNoop,
             .thread_affinity = .worker,
             .reads = &.{"oom.a"},
         });
         try app.addSystem(.{
             .name = "parallel.oom.b",
             .stage = .fixed_update,
-            .run = burstEventsB,
+            .run = parallelNoop,
             .thread_affinity = .worker,
             .reads = &.{"oom.b"},
         });
