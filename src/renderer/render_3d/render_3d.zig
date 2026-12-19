@@ -239,6 +239,8 @@ pub const Render3DService = struct {
     sample_count: u8 = 1,
     lod_frame_index: u64 = 0,
     lod_history: std.AutoHashMapUnmanaged(u128, LodHistory) = .empty,
+    /// Entries removed from `lod_history` since its last tombstone purge (see `putLodHistory`).
+    lod_history_tombstones: usize = 0,
     stale_lod_keys: std.ArrayList(u128) = .empty,
     /// Feature-gate and capacity configuration for production per-camera GPU culling contracts.
     culling_config: culling_contracts.CullingConfig = .{},
@@ -473,8 +475,26 @@ pub const Render3DService = struct {
                 self.stale_lod_keys.appendAssumeCapacity(entry.key_ptr.*);
             }
         }
-        for (self.stale_lod_keys.items) |key| _ = self.lod_history.remove(key);
+        for (self.stale_lod_keys.items) |key| {
+            if (self.lod_history.remove(key)) self.lod_history_tombstones += 1;
+        }
         try self.camera_culling_pool.pruneStale(self.lod_frame_index, 120);
+    }
+
+    /// Records the LOD level selected for a camera/entity pair. Keys embed the entity generation, so a pruned key
+    /// never comes back, and Zig's hash map keeps a tombstone per removal without regrowing. LOD entity churn would
+    /// turn every free slot into a tombstone and every lookup of a new entity would probe the whole table, so the
+    /// map is rehashed in place (no allocation, same capacity) once tombstones reach half of the slots without a
+    /// live entry; the amortized cost per removal stays O(1).
+    fn putLodHistory(self: *Render3DService, key: u128, entry: LodHistory) !void {
+        try self.lod_history.ensureUnusedCapacity(self.allocator, 1);
+        if (self.lod_history_tombstones != 0 and
+            self.lod_history_tombstones * 2 >= self.lod_history.capacity() - self.lod_history.count())
+        {
+            self.lod_history.rehash(std.hash_map.AutoContext(u128){});
+            self.lod_history_tombstones = 0;
+        }
+        self.lod_history.putAssumeCapacity(key, entry);
     }
 };
 
@@ -679,7 +699,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             if (!mesh_available) continue;
             if (lod != null) {
                 const history_key = (@as(u128, primary.entity.toU64()) << 64) | @as(u128, row.entity.toU64());
-                try svc.lod_history.put(svc.allocator, history_key, .{ .level = selected_lod, .last_seen_frame = svc.lod_frame_index });
+                try svc.putLodHistory(history_key, .{ .level = selected_lod, .last_seen_frame = svc.lod_frame_index });
             }
             const resolved_mesh_asset = if (bridge) |b| (b.getGpuMeshHandle(logical_mesh_asset) orelse logical_mesh_asset) else logical_mesh_asset;
             var bounds_radius = if (selected_lod == 0) m.bounds_radius else lod.?.levels[selected_lod - 1].bounds_radius;

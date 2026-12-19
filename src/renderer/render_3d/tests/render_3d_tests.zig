@@ -3279,3 +3279,44 @@ test "glTF material conversion preserves normal and occlusion factors" {
     try testing.expectApproxEqAbs(@as(f32, 0.35), converted.normal_scale, 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 0.65), converted.ao_strength, 1e-6);
 }
+
+test "mesh LOD history keeps free slots under LOD entity churn" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{});
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+    try app.initialize();
+    defer app.shutdown();
+
+    var lod = render_3d.MeshLod{ .level_count = 1 };
+    lod.levels[0] = .{ .mesh_asset = 2, .switch_distance = 50 };
+    // Short-lived LOD meshes (e.g. streamed props) are replaced every frame; recycled entity indices get a new
+    // generation, so the history never sees a removed key again.
+    var live: [16]engine.EntityHandle = undefined;
+    for (&live) |*entity| entity.* = try app.world.spawn();
+    for (0..3_000) |_| {
+        for (&live) |*entity| {
+            _ = try app.world.despawn(entity.*);
+            entity.* = try app.world.spawn();
+            try app.world.set(entity.*, render_3d.Transform3D, .{ .position = .{ 0, 0, 0 } });
+            try app.world.set(entity.*, render_3d.MeshRef, .{ .mesh_asset = 1, .bounds_radius = 1.0 });
+            try app.world.set(entity.*, render_3d.MeshLod, lod);
+        }
+        try app.tick(1.0 / 60.0);
+    }
+    const r3d = app.resources.get(render_3d.Render3DService).?;
+    // Tombstones must not take over the free slots, or every lookup of a new LOD entity probes the whole table.
+    const map = &r3d.lod_history;
+    var free: usize = 0;
+    for (map.metadata.?[0..map.capacity()]) |slot| {
+        if (slot.isFree()) free += 1;
+    }
+    try testing.expect(free * 4 >= map.capacity() - map.count());
+}
