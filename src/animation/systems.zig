@@ -1206,7 +1206,11 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                 if (act.mode == .once) act.completed = true;
                 continue;
             }
-            const prev_t = std.math.clamp(act.seek_time, 0.0, c.duration_s);
+            // A reverse one-shot that was just started (`last_seek_time == null`) at `0.0` is already at its
+            // end; play it from the clip end instead so it runs backwards once and completes at `0.0`.
+            const fresh_reverse_once = act.mode == .once and act.speed < 0.0 and
+                act.last_seek_time == null and act.seek_time == 0.0;
+            const prev_t = if (fresh_reverse_once) c.duration_s else std.math.clamp(act.seek_time, 0.0, c.duration_s);
             act.last_seek_time = prev_t;
             var next_t = prev_t + dt * act.speed;
             if (!std.math.isFinite(next_t)) continue;
@@ -1216,7 +1220,8 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                     if (next_t >= c.duration_s) {
                         next_t = c.duration_s;
                         act.completed = true;
-                    } else if (next_t < 0.0) {
+                    } else if (act.speed < 0.0 and next_t <= 0.0) {
+                        // Reaching the start in reverse completes, mirroring `>= duration` going forward.
                         next_t = 0.0;
                         act.completed = true;
                     }

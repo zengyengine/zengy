@@ -22,8 +22,13 @@ pub const AnimationClock = enum {
 pub const ActiveAnimation = struct {
     clip_id: u64 = 0,
     weight: f32 = 1.0,
+    /// Playback rate; negative values play the clip backwards.
     speed: f32 = 1.0,
+    /// Current clip time in seconds.
     seek_time: f32 = 0.0,
+    /// Clip time before the most recent advance; `null` until the clip has advanced once after `start`.
+    /// A `.once` clip with negative `speed` that is still at `seek_time == 0.0` with no previous
+    /// advance starts from the clip end, so a reverse one-shot plays fully instead of completing at once.
     last_seek_time: ?f32 = null,
     mode: PlaybackMode = .looping,
     paused: bool = false,
@@ -51,7 +56,8 @@ pub const AnimationPlayer = struct {
         self.start(clip_id, mode);
     }
 
-    /// Starts or restarts playback of `clip_id` from `0.0` with weight `1.0`.
+    /// Starts or restarts playback of `clip_id` from `0.0` with weight `1.0`. A `.once` clip given a
+    /// negative `speed` before its first advance plays backwards from the clip end instead.
     pub fn start(self: *AnimationPlayer, clip_id: u64, mode: PlaybackMode) void {
         for (self.active[0..self.active_count]) |*a| {
             if (a.clip_id == clip_id) {

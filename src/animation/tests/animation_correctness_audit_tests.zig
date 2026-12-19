@@ -46,3 +46,36 @@ test "Animator samples a long-running looping state at its exact time" {
     const x = app.world.get(bone, LocalTransform3D).?.translation[0];
     try testing.expectApproxEqAbs(@as(f32, 0.1), x, 0.01);
 }
+
+test "AnimationPlayer plays a started once clip in reverse from its end" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(animation.module());
+    try app.initialize();
+
+    const svc = app.resources.get(animation.AnimationService).?;
+    const tid = animation.targetIdFromName("Door");
+    var clip = try animation.AnimationClip.init(testing.allocator, 1.0, "open");
+    try clip.addVec3Track(tid, .translation, &.{ 0.0, 1.0 }, &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 } }, .linear);
+    const cid = try svc.registerClip(clip);
+
+    const pe = try app.world.spawn();
+    var p = animation.AnimationPlayer{};
+    p.start(cid, .once);
+    p.get(cid).?.speed = -1.0;
+    try app.world.set(pe, animation.AnimationPlayer, p);
+    const bone = try app.world.spawn();
+    try app.world.set(bone, LocalTransform3D, .{});
+    try app.world.set(bone, animation.AnimationTarget, .{ .id = tid, .player = pe });
+
+    try app.tick(0.25);
+    const act = app.world.get(pe, animation.AnimationPlayer).?.get(cid).?;
+    try testing.expect(!act.completed);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), act.seek_time, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), app.world.get(bone, LocalTransform3D).?.translation[0], 1e-4);
+
+    for (0..3) |_| try app.tick(0.25);
+    const done = app.world.get(pe, animation.AnimationPlayer).?.get(cid).?;
+    try testing.expect(done.completed);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), done.seek_time, 1e-4);
+}
