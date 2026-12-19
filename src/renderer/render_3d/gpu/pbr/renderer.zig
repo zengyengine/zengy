@@ -52,6 +52,29 @@ const Target = struct {
     height: u32,
 };
 
+/// Renderer-owned copy of a caller HDRI. Requests keep the pixels alive while a (possibly sliced) job reads
+/// them, so the caller may free its buffer at any time. One snapshot is shared by every request that sees the
+/// same source (pointer, length and sampled hash), so a moving sun does not copy the whole image each frame.
+const HdriSnapshot = struct {
+    pixels: [][4]f32,
+    source_ptr: usize,
+    source_len: usize,
+    source_hash: u64,
+    refs: usize,
+
+    fn retain(self: *HdriSnapshot) *HdriSnapshot {
+        self.refs += 1;
+        return self;
+    }
+
+    fn release(self: *HdriSnapshot, allocator: std.mem.Allocator) void {
+        self.refs -= 1;
+        if (self.refs != 0) return;
+        allocator.free(self.pixels);
+        allocator.destroy(self);
+    }
+};
+
 /// In-flight environment rebuild. Stages: convert a new HDRI to half floats (only when its content changed),
 /// build the equirectangular sky, prefilter one mip per step, then upload and swap everything at once.
 const IblRequest = struct {
@@ -62,10 +85,11 @@ const IblRequest = struct {
     analytic_sun: bool,
     hdri_ptr: usize,
     hdri_hash: u64,
-    owned_hdri_pixels: ?[][4]f32 = null,
+    /// Reference to the snapshot `sky.hdri_pixels` points into, when the sky has HDRI pixels.
+    hdri_snapshot: ?*HdriSnapshot = null,
 
     fn deinit(self: *IblRequest, allocator: std.mem.Allocator) void {
-        if (self.owned_hdri_pixels) |pixels| allocator.free(pixels);
+        if (self.hdri_snapshot) |snapshot| snapshot.release(allocator);
         self.* = undefined;
     }
 };
@@ -160,6 +184,9 @@ pub const PbrRenderer = struct {
     ibl_initialized: bool = false,
     ibl_job: ?IblJob = null,
     pending_ibl_request: ?IblRequest = null,
+    /// The renderer's reference to the latest HDRI snapshot, reused by later requests for the same source.
+    /// Dropped when the sky stops referencing HDRI pixels or the source changes.
+    hdri_snapshot: ?*HdriSnapshot = null,
     hdri_texture: ?Target = null,
     hdri_tex_ptr: usize = 0,
     hdri_tex_hash: u64 = 0,
@@ -444,6 +471,7 @@ pub const PbrRenderer = struct {
         self.cancelIblJob();
         if (self.pending_ibl_request) |*request| request.deinit(a);
         self.pending_ibl_request = null;
+        self.releaseHdriSnapshot();
         self.queued_draws.deinit(a);
         self.shadow_casters.deinit(a);
         self.pending_custom_resources.deinit(a);
@@ -1697,10 +1725,41 @@ pub const PbrRenderer = struct {
             .hdri_hash = hdri_hash,
         };
         if (request.sky.hdri_pixels) |pixels| {
-            request.owned_hdri_pixels = try self.allocator.dupe([4]f32, pixels);
-            request.sky.hdri_pixels = request.owned_hdri_pixels.?;
+            const snapshot = try self.acquireHdriSnapshot(pixels, hdri_hash);
+            request.hdri_snapshot = snapshot;
+            request.sky.hdri_pixels = snapshot.pixels;
+        } else {
+            self.releaseHdriSnapshot();
         }
         return request;
+    }
+
+    /// Returns a new reference to a snapshot of `pixels`, copying them only when the source changed.
+    /// Like the HDRI texture residency check, a change is detected by pointer, length and sampled hash.
+    fn acquireHdriSnapshot(self: *PbrRenderer, pixels: []const [4]f32, hash: u64) !*HdriSnapshot {
+        if (self.hdri_snapshot) |snapshot| {
+            if (snapshot.source_ptr == @intFromPtr(pixels.ptr) and snapshot.source_len == pixels.len and snapshot.source_hash == hash) {
+                return snapshot.retain();
+            }
+        }
+        const copy = try self.allocator.dupe([4]f32, pixels);
+        errdefer self.allocator.free(copy);
+        const snapshot = try self.allocator.create(HdriSnapshot);
+        snapshot.* = .{
+            .pixels = copy,
+            .source_ptr = @intFromPtr(pixels.ptr),
+            .source_len = pixels.len,
+            .source_hash = hash,
+            .refs = 1, // The renderer's own reference.
+        };
+        self.releaseHdriSnapshot();
+        self.hdri_snapshot = snapshot;
+        return snapshot.retain();
+    }
+
+    fn releaseHdriSnapshot(self: *PbrRenderer) void {
+        if (self.hdri_snapshot) |snapshot| snapshot.release(self.allocator);
+        self.hdri_snapshot = null;
     }
 
     fn startIblJob(self: *PbrRenderer, request: IblRequest) !void {
@@ -6032,4 +6091,83 @@ test "IBL job builds every specular mip from the same sky when an HDRI sky has n
     const expected = try ibl.buildPrefilteredEnvMipLevel(allocator, job.sky.?, layout.ENV_W, layout.ENV_H, layout.ENV_MIPS, 1);
     defer allocator.free(expected);
     try std.testing.expectEqualSlices([4]f32, expected, job.mips[1].?);
+}
+
+test "IBL requests reuse one HDRI snapshot while only the sun moves" {
+    // Counts allocations that are exactly one HDRI copy in size.
+    const CopyCounter = struct {
+        child: std.mem.Allocator,
+        copy_bytes: usize,
+        copies: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (len == self.copy_bytes) self.copies += 1;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    const w: u32 = 37;
+    const h: u32 = 19;
+    var hdri_a: [w * h][4]f32 = undefined;
+    var hdri_b: [w * h][4]f32 = undefined;
+    for (&hdri_a, &hdri_b, 0..) |*a, *b, i| {
+        const v: f32 = @floatFromInt(i);
+        a.* = .{ v, 0.5, 0.25, 1 };
+        b.* = .{ 0.5, v, 0.25, 1 };
+    }
+    var counter = CopyCounter{ .child = std.testing.allocator, .copy_bytes = @sizeOf(@TypeOf(hdri_a)) };
+    const allocator = counter.allocator();
+
+    var r3d = base.Renderer3D.init(std.testing.allocator);
+    defer r3d.deinit();
+    var renderer = try PbrRenderer.init(allocator, &r3d);
+    defer renderer.deinit();
+
+    // An HDRI sun aligned with the light: every sun move asks for a new environment (see `sky_changed`).
+    renderer.frame_data.sky = .{ .kind = .hdri, .hdri_pixels = &hdri_a, .hdri_width = w, .hdri_height = h, .hdri_sun_radius_rad = 0.02 };
+    const hash_a = util.hdriSampleHash(&hdri_a);
+    const ptr_a = @intFromPtr(&hdri_a);
+
+    // Frame 1 starts a sliced job; frames 2 and 3 replace the pending request, as `render` does.
+    try renderer.startIblJob(try renderer.makeIblRequest(.{ 0.30, 0.40, -0.85 }, .{ 1, 1, 1 }, 5.0, ptr_a, hash_a, true));
+    for ([_]f32{ 0.31, 0.32 }) |x| {
+        const request = try renderer.makeIblRequest(.{ x, 0.40, -0.85 }, .{ 1, 1, 1 }, 5.0, ptr_a, hash_a, true);
+        if (renderer.pending_ibl_request) |*old| old.deinit(allocator);
+        renderer.pending_ibl_request = request;
+        try std.testing.expectEqualSlices([4]f32, &hdri_a, request.sky.hdri_pixels.?);
+    }
+    // With an unlimited budget each job finishes in its frame, so no request outlives it.
+    renderer.cancelIblJob();
+    renderer.pending_ibl_request.?.deinit(allocator);
+    renderer.pending_ibl_request = null;
+    var unlimited = try renderer.makeIblRequest(.{ 0.33, 0.40, -0.85 }, .{ 1, 1, 1 }, 5.0, ptr_a, hash_a, true);
+    try std.testing.expectEqualSlices([4]f32, &hdri_a, unlimited.sky.hdri_pixels.?);
+    unlimited.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), counter.copies);
+
+    // A different HDRI still gets its own snapshot, while a request that holds the old one keeps it alive.
+    var holder = try renderer.makeIblRequest(.{ 0.34, 0.40, -0.85 }, .{ 1, 1, 1 }, 5.0, ptr_a, hash_a, true);
+    defer holder.deinit(allocator);
+    renderer.frame_data.sky.hdri_pixels = &hdri_b;
+    var other = try renderer.makeIblRequest(.{ 0.34, 0.40, -0.85 }, .{ 1, 1, 1 }, 5.0, @intFromPtr(&hdri_b), util.hdriSampleHash(&hdri_b), true);
+    defer other.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), counter.copies);
+    try std.testing.expectEqualSlices([4]f32, &hdri_b, other.sky.hdri_pixels.?);
+    try std.testing.expectEqualSlices([4]f32, &hdri_a, holder.sky.hdri_pixels.?);
 }
