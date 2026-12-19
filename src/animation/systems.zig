@@ -1593,21 +1593,32 @@ fn parentBoneIndex(binding: *const SkeletonBinding, bone_idx: usize) ?usize {
     return null;
 }
 
-fn wrapClipTime(c: *const clip_mod.AnimationClip, time_s: f32, looping: bool) f32 {
+/// Wraps or clamps a state time into the clip. Takes f64 so long-running state times keep sub-frame precision.
+fn wrapClipTime(c: *const clip_mod.AnimationClip, time_s: f64, looping: bool) f32 {
     if (!std.math.isFinite(c.duration_s) or c.duration_s <= 0.0) return 0.0;
     if (!std.math.isFinite(time_s)) return 0.0;
     if (looping) {
-        var t = @mod(@as(f64, time_s), @as(f64, c.duration_s));
+        var t = @mod(time_s, @as(f64, c.duration_s));
         if (t < 0.0) t += c.duration_s;
         return @floatCast(t);
     }
-    return std.math.clamp(time_s, 0.0, c.duration_s);
+    return @floatCast(std.math.clamp(time_s, 0.0, @as(f64, c.duration_s)));
+}
+
+/// Number of clip loops crossed between two state times, clamped so the result fits `i32`.
+fn rootLoopDelta(prev_time: f64, curr_time: f64, duration_s: f32) i32 {
+    if (!std.math.isFinite(duration_s) or duration_s <= 0.0) return 0;
+    if (!std.math.isFinite(prev_time) or !std.math.isFinite(curr_time)) return 0;
+    const limit: f64 = 1_073_741_824.0; // 2^30, so the difference of two clamped values fits i32.
+    const prev_loop: i32 = @intFromFloat(std.math.clamp(@floor(prev_time / duration_s), -limit, limit));
+    const curr_loop: i32 = @intFromFloat(std.math.clamp(@floor(curr_time / duration_s), -limit, limit));
+    return curr_loop - prev_loop;
 }
 
 fn sampleClipIntoPose(
     svc: *const AnimationService,
     clip_id: u64,
-    time_s: f32,
+    time_s: f64,
     looping: bool,
     out_pose: *pose_mod.PoseBuffer,
 ) void {
@@ -1646,7 +1657,7 @@ fn sampleStateIntoPose(
     sm: *const state_machine_mod.AnimationStateMachine,
     params: *const parameters_mod.ParameterSet,
     state_id: u32,
-    state_time: f32,
+    state_time: f64,
     out_pose: *pose_mod.PoseBuffer,
     scratch: *pose_mod.PoseBuffer,
 ) void {
@@ -1701,7 +1712,7 @@ fn evaluateRuntimePose(
     to_pose: *pose_mod.PoseBuffer,
     scratch: *pose_mod.PoseBuffer,
 ) !void {
-    sampleStateIntoPose(svc, controller, sm, params, sm_rt.current_state, sm_rt.state_time, to_pose, scratch);
+    sampleStateIntoPose(svc, controller, sm, params, sm_rt.current_state, sm_rt.exactStateTime(), to_pose, scratch);
     if (sm_rt.active_transition != null) {
         if (interrupted_pose) |ip| {
             try from_pose.copyFrom(ip);
@@ -2058,7 +2069,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
 
             const was_in_transition = (sm_rt.active_transition != null);
             const prev_state_id = sm_rt.current_state;
-            const prev_state_time = sm_rt.state_time;
+            const prev_state_time = sm_rt.exactStateTime();
 
             if (was_in_transition) {
                 const ip_ptr: ?*const pose_mod.PoseBuffer = if (rt.has_interrupted_pose[li])
@@ -2160,11 +2171,9 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                         }
                     }
                     anim.root_motion = if (looping)
-                        rt.root_extractors[0].extractWithTime(
-                            prev_state_time,
-                            sm_rt.state_time,
-                            dur,
+                        rt.root_extractors[0].extractLoops(
                             curr_root,
+                            rootLoopDelta(prev_state_time, sm_rt.exactStateTime(), dur),
                             clip_start,
                             clip_end,
                         )
