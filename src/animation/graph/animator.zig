@@ -24,6 +24,10 @@
 //! If an automatic graph Animator has `root_bone_target` set, its graph root delta is accumulated once into
 //! `Animator.root_motion` alongside the controller delta, and the sampled root displacement is cleared from the
 //! final pose before `animatorApplySystem` writes transforms. Manual graph helpers do not extract root motion.
+//! The graph root delta is the plain frame-to-frame difference of the graph's root output: the graph reports no
+//! loop wraps. Built-in clip sampling in a graph is clamped and never wraps, but a custom node that wraps its own
+//! time makes the root jump back by one cycle of root motion at each wrap; such a node should output a root that
+//! keeps advancing (or leave root motion to the Animator controller, whose clip states handle wraps).
 //!
 //! Thread safety: not thread-safe. Every function here reads or writes the animation service and the
 //! world, so call them from the thread that runs the Animator systems.
