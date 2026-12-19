@@ -1,8 +1,8 @@
 //! Self-contained PNG and baseline JPEG decoder for `gpu_3d` texture uploads.
 //!
 //! - PNG (`decodePng`): supports 8-bit non-interlaced PNGs (Grayscale, RGB,
-//!   Palette/PLTE + tRNS, Grayscale+Alpha, RGBA) using `std.compress.flate`
-//!   zlib decompression and scanline filters 0..4.
+//!   Palette/PLTE, Grayscale+Alpha, RGBA; `tRNS` for Grayscale, RGB and Palette)
+//!   using `std.compress.flate` zlib decompression and scanline filters 0..4.
 //! - JPEG (`decodeJpeg`): supports 8-bit baseline DCT (`SOF0`) in 1-channel
 //!   Grayscale and 3-channel YCbCr (`4:4:4`, `4:2:2`, `4:4:0`, `4:2:0`) with
 //!   8-bit/16-bit `DQT`, `DHT`, `DRI`/`RSTn`, `APPn`/`COM` skipping, and
@@ -43,7 +43,17 @@ fn paethPredictor(a: u8, b: u8, c: u8) u8 {
     return c;
 }
 
+/// Reads one 16-bit big-endian `tRNS` color-key sample for an 8-bit image.
+/// Returns null when the value exceeds the 8-bit range and therefore matches no pixel.
+fn trnsSample8(sample: *const [2]u8) ?u8 {
+    const v = std.mem.readInt(u16, sample, .big);
+    return if (v <= 255) @intCast(v) else null;
+}
+
 /// Decodes a PNG byte stream into tightly packed RGBA8 pixels.
+///
+/// `tRNS` is honored for palette images (per-entry alpha) and as a single color key for
+/// grayscale and truecolor images (matching pixels get alpha 0, all others 255).
 pub fn decodePng(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage {
     if (bytes.len < 8 or !std.mem.eql(u8, bytes[0..8], &png_signature)) {
         return error.InvalidPngSignature;
@@ -175,20 +185,31 @@ pub fn decodePng(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage 
     errdefer allocator.free(rgba);
     switch (color_type) {
         0 => {
+            // tRNS for grayscale is one 16-bit color key; pixels equal to it become fully transparent.
+            // A key above 255 cannot match an 8-bit sample, and a malformed chunk is ignored.
+            const key: ?u8 = if (trns.len == 2) trnsSample8(trns[0..2]) else null;
             for (0..pixel_count) |i| {
                 const g = unfilt[i];
                 rgba[i * 4 + 0] = g;
                 rgba[i * 4 + 1] = g;
                 rgba[i * 4 + 2] = g;
-                rgba[i * 4 + 3] = 255;
+                rgba[i * 4 + 3] = if (key != null and g == key.?) 0 else 255;
             }
         },
         2 => {
+            // tRNS for truecolor is one 16-bit-per-channel RGB color key (6 bytes).
+            const key: ?[3]u8 = if (trns.len == 6) blk: {
+                const r = trnsSample8(trns[0..2]) orelse break :blk null;
+                const g = trnsSample8(trns[2..4]) orelse break :blk null;
+                const b = trnsSample8(trns[4..6]) orelse break :blk null;
+                break :blk .{ r, g, b };
+            } else null;
             for (0..pixel_count) |i| {
-                rgba[i * 4 + 0] = unfilt[i * 3 + 0];
-                rgba[i * 4 + 1] = unfilt[i * 3 + 1];
-                rgba[i * 4 + 2] = unfilt[i * 3 + 2];
-                rgba[i * 4 + 3] = 255;
+                const px = unfilt[i * 3 ..][0..3];
+                rgba[i * 4 + 0] = px[0];
+                rgba[i * 4 + 1] = px[1];
+                rgba[i * 4 + 2] = px[2];
+                rgba[i * 4 + 3] = if (key != null and std.mem.eql(u8, px, &key.?)) 0 else 255;
             }
         },
         3 => {
@@ -917,8 +938,8 @@ pub fn decodeImage(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImag
 
 test "decodePng decodes 2x2 RGBA PNG" {
     const raw_scanlines = [_]u8{
-        0, 255, 0, 0, 255, 0, 255, 0, 255,
-        0, 0, 0, 255, 255, 255, 255, 255, 255,
+        0, 255, 0, 0,   255, 0,   255, 0,   255,
+        0, 0,   0, 255, 255, 255, 255, 255, 255,
     };
     const adler = std.hash.Adler32.hash(&raw_scanlines);
     const zlib_payload = [_]u8{
@@ -972,8 +993,8 @@ test "decodePng decodes 2x2 RGBA PNG" {
     try std.testing.expectEqual(@as(u32, 2), decoded.width);
     try std.testing.expectEqual(@as(u32, 2), decoded.height);
     try std.testing.expectEqualSlices(u8, &[_]u8{
-        255, 0, 0, 255, 0, 255, 0, 255,
-        0, 0, 255, 255, 255, 255, 255, 255,
+        255, 0, 0,   255, 0,   255, 0,   255,
+        0,   0, 255, 255, 255, 255, 255, 255,
     }, decoded.pixels);
 }
 
@@ -1358,8 +1379,8 @@ test "decodeJpeg decodes YCbCr 4:4:4 baseline JPEG with BT.601 color conversion"
     const h: usize = 2;
     // Red, Green, Blue, White on row 0; Black, Gray, Yellow, Cyan on row 1.
     const rgb_expected = [_][3]u8{
-        .{ 255, 0, 0 },   .{ 0, 255, 0 },   .{ 0, 0, 255 },   .{ 255, 255, 255 },
-        .{ 0, 0, 0 },     .{ 128, 128, 128 }, .{ 255, 255, 0 }, .{ 0, 255, 255 },
+        .{ 255, 0, 0 }, .{ 0, 255, 0 },     .{ 0, 0, 255 },   .{ 255, 255, 255 },
+        .{ 0, 0, 0 },   .{ 128, 128, 128 }, .{ 255, 255, 0 }, .{ 0, 255, 255 },
     };
     var y_plane: [w * h]u8 = undefined;
     var cb_plane: [w * h]u8 = undefined;
@@ -1515,8 +1536,14 @@ test "decodeJpeg rejects progressive SOF2, invalid markers, truncated streams, a
     // 1. Progressive SOF2
     const sof2 = [_]u8{
         0xFF, 0xD8,
-        0xFF, 0xC2, 0x00, 0x0B, 8, 0x00, 0x08, 0x00, 0x08, 1, 1, 0x11, 0,
-        0xFF, 0xD9,
+        0xFF, 0xC2,
+        0x00, 0x0B,
+        8,    0x00,
+        0x08, 0x00,
+        0x08, 1,
+        1,    0x11,
+        0,    0xFF,
+        0xD9,
     };
     try std.testing.expectError(error.UnsupportedProgressiveJpeg, decodeJpeg(std.testing.allocator, &sof2));
 
@@ -1531,24 +1558,42 @@ test "decodeJpeg rejects progressive SOF2, invalid markers, truncated streams, a
     // 4. Zero dimensions
     const zero_dim = [_]u8{
         0xFF, 0xD8,
-        0xFF, 0xC0, 0x00, 0x0B, 8, 0x00, 0x00, 0x00, 0x08, 1, 1, 0x11, 0,
-        0xFF, 0xD9,
+        0xFF, 0xC0,
+        0x00, 0x0B,
+        8,    0x00,
+        0x00, 0x00,
+        0x08, 1,
+        1,    0x11,
+        0,    0xFF,
+        0xD9,
     };
     try std.testing.expectError(error.InvalidJpegDimensions, decodeJpeg(std.testing.allocator, &zero_dim));
 
     // 5. Dimensions exceeding MAX_IMAGE_DIM (16385 x 8)
     const too_wide = [_]u8{
         0xFF, 0xD8,
-        0xFF, 0xC0, 0x00, 0x0B, 8, 0x00, 0x08, 0x40, 0x01, 1, 1, 0x11, 0,
-        0xFF, 0xD9,
+        0xFF, 0xC0,
+        0x00, 0x0B,
+        8,    0x00,
+        0x08, 0x40,
+        0x01, 1,
+        1,    0x11,
+        0,    0xFF,
+        0xD9,
     };
     try std.testing.expectError(error.ImageTooLarge, decodeJpeg(std.testing.allocator, &too_wide));
 
     // 6. Dimensions within MAX_IMAGE_DIM (16384 x 16384) but exceeding MAX_DECODED_BYTES (256 MiB)
     const too_many_bytes = [_]u8{
         0xFF, 0xD8,
-        0xFF, 0xC0, 0x00, 0x0B, 8, 0x40, 0x00, 0x40, 0x00, 1, 1, 0x11, 0,
-        0xFF, 0xD9,
+        0xFF, 0xC0,
+        0x00, 0x0B,
+        8,    0x40,
+        0x00, 0x40,
+        0x00, 1,
+        1,    0x11,
+        0,    0xFF,
+        0xD9,
     };
     try std.testing.expectError(error.ImageTooLarge, decodeJpeg(std.testing.allocator, &too_many_bytes));
 
@@ -1628,3 +1673,96 @@ test "decodeImage dispatches PNG and JPEG and rejects unknown formats" {
     try std.testing.expectEqualSlices(u8, &.{ 12, 34, 56, 255 }, decoded_png.pixels);
 }
 
+/// Test helper: builds an 8-bit, single-IDAT (stored zlib block) PNG with an optional `tRNS` chunk.
+/// CRC fields are zero because `decodePng` does not validate them.
+fn buildTestPng(
+    allocator: std.mem.Allocator,
+    width: u32,
+    height: u32,
+    color_type: u8,
+    raw_scanlines: []const u8,
+    trns: ?[]const u8,
+) !std.ArrayList(u8) {
+    var png: std.ArrayList(u8) = .empty;
+    errdefer png.deinit(allocator);
+    try png.appendSlice(allocator, &png_signature);
+
+    var be: [4]u8 = undefined;
+    try png.appendSlice(allocator, &.{ 0, 0, 0, 13 });
+    try png.appendSlice(allocator, "IHDR");
+    std.mem.writeInt(u32, &be, width, .big);
+    try png.appendSlice(allocator, &be);
+    std.mem.writeInt(u32, &be, height, .big);
+    try png.appendSlice(allocator, &be);
+    try png.appendSlice(allocator, &.{ 8, color_type, 0, 0, 0 });
+    try png.appendSlice(allocator, &.{ 0, 0, 0, 0 });
+
+    if (trns) |t| {
+        std.mem.writeInt(u32, &be, @intCast(t.len), .big);
+        try png.appendSlice(allocator, &be);
+        try png.appendSlice(allocator, "tRNS");
+        try png.appendSlice(allocator, t);
+        try png.appendSlice(allocator, &.{ 0, 0, 0, 0 });
+    }
+
+    const len: u16 = @intCast(raw_scanlines.len);
+    const adler = std.hash.Adler32.hash(raw_scanlines);
+    std.mem.writeInt(u32, &be, @intCast(2 + 5 + raw_scanlines.len + 4), .big);
+    try png.appendSlice(allocator, &be);
+    try png.appendSlice(allocator, "IDAT");
+    try png.appendSlice(allocator, &.{ 0x78, 0x01, 0x01, @truncate(len), @truncate(len >> 8), @truncate(~len), @truncate(~len >> 8) });
+    try png.appendSlice(allocator, raw_scanlines);
+    std.mem.writeInt(u32, &be, adler, .big);
+    try png.appendSlice(allocator, &be);
+    try png.appendSlice(allocator, &.{ 0, 0, 0, 0 });
+
+    try png.appendSlice(allocator, &.{ 0, 0, 0, 0 });
+    try png.appendSlice(allocator, "IEND");
+    try png.appendSlice(allocator, &.{ 0, 0, 0, 0 });
+    return png;
+}
+
+test "decodePng applies grayscale tRNS color key" {
+    const gpa = std.testing.allocator;
+    // 3x1 grayscale: 10, 20, 30; tRNS keys gray sample 20 (16-bit big-endian).
+    var png = try buildTestPng(gpa, 3, 1, 0, &.{ 0, 10, 20, 30 }, &.{ 0, 20 });
+    defer png.deinit(gpa);
+    const decoded = try decodePng(gpa, png.items);
+    defer decoded.deinit(gpa);
+    try std.testing.expectEqualSlices(u8, &.{
+        10, 10, 10, 255,
+        20, 20, 20, 0,
+        30, 30, 30, 255,
+    }, decoded.pixels);
+}
+
+test "decodePng applies truecolor tRNS color key" {
+    const gpa = std.testing.allocator;
+    // 3x1 RGB; tRNS keys (4, 5, 6) as three 16-bit big-endian samples. (4, 5, 7) differs in blue only.
+    var png = try buildTestPng(gpa, 3, 1, 2, &.{ 0, 1, 2, 3, 4, 5, 6, 4, 5, 7 }, &.{ 0, 4, 0, 5, 0, 6 });
+    defer png.deinit(gpa);
+    const decoded = try decodePng(gpa, png.items);
+    defer decoded.deinit(gpa);
+    try std.testing.expectEqualSlices(u8, &.{
+        1, 2, 3, 255,
+        4, 5, 6, 0,
+        4, 5, 7, 255,
+    }, decoded.pixels);
+}
+
+test "decodePng ignores out-of-range and malformed tRNS for grayscale and truecolor" {
+    const gpa = std.testing.allocator;
+    // A key above 255 cannot match an 8-bit sample (0x0114 must not be truncated to 20).
+    var gray = try buildTestPng(gpa, 2, 1, 0, &.{ 0, 20, 21 }, &.{ 0x01, 20 });
+    defer gray.deinit(gpa);
+    const gray_decoded = try decodePng(gpa, gray.items);
+    defer gray_decoded.deinit(gpa);
+    try std.testing.expectEqualSlices(u8, &.{ 20, 20, 20, 255, 21, 21, 21, 255 }, gray_decoded.pixels);
+
+    // A truecolor tRNS with the wrong length is ignored rather than misread.
+    var rgb = try buildTestPng(gpa, 1, 1, 2, &.{ 0, 4, 5, 6 }, &.{ 0, 4, 0, 5 });
+    defer rgb.deinit(gpa);
+    const rgb_decoded = try decodePng(gpa, rgb.items);
+    defer rgb_decoded.deinit(gpa);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 5, 6, 255 }, rgb_decoded.pixels);
+}
