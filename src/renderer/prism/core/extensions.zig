@@ -178,7 +178,7 @@ pub const ExtensionRegistry = struct {
             self.allocator.free(h.id);
             if (h.accesses.len > 0) self.allocator.free(h.accesses);
             for (h.after) |name| self.allocator.free(name);
-            if (h.after.len > 0) self.allocator.free(h.after);
+            self.allocator.free(h.after);
         }
         self.hooks.deinit(self.allocator);
     }
@@ -208,14 +208,11 @@ pub const ExtensionRegistry = struct {
         const accesses_copy = try self.allocator.dupe(ExtensionResourceAccess, hook.accesses);
         errdefer self.allocator.free(accesses_copy);
 
-        const dependencies = if (hook.after.len > 0)
-            try self.allocator.alloc([]const u8, hook.after.len)
-        else
-            &.{};
+        const dependencies = try self.allocator.alloc([]const u8, hook.after.len);
         var copied: usize = 0;
         errdefer {
             for (dependencies[0..copied]) |name| self.allocator.free(name);
-            if (dependencies.len > 0) self.allocator.free(dependencies);
+            self.allocator.free(dependencies);
         }
         for (hook.after) |dependency| {
             dependencies[copied] = try self.allocator.dupe(u8, dependency);
@@ -284,7 +281,7 @@ pub const ExtensionRegistry = struct {
                 self.allocator.free(h.id);
                 if (h.accesses.len > 0) self.allocator.free(h.accesses);
                 for (h.after) |name| self.allocator.free(name);
-                if (h.after.len > 0) self.allocator.free(h.after);
+                self.allocator.free(h.after);
                 removed += 1;
             } else {
                 i += 1;
