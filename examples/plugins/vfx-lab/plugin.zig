@@ -212,7 +212,7 @@ fn simulate(raw: ?*anyopaque, hook: *prism.RenderExtensionContext) anyerror!void
     // never owns the simulation clock; the ECS runtime does.
     const time = app.resources.get(engine.Time);
     const tick: u64 = if (time) |t| t.frame_count else hook.frame_epoch;
-    if (state.last_simulated_tick == tick and state.drawing_pipeline != null) {
+    if (state.last_simulated_tick != null and state.last_simulated_tick.? == tick and state.drawing_pipeline != null) {
         // Another camera of the same game frame still gets its own HDR draw.
         state.last_simulated_epoch = hook.frame_epoch;
         return;

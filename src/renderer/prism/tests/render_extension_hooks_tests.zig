@@ -197,3 +197,25 @@ test "0.5: a failed prerequisite prevents a dependent draw in the same frame" {
     try testing.expectEqual(@as(usize, 0), recorder.slice().len);
     try recorder.finish();
 }
+
+
+test "0.5: unregisterHook removes only the rejected composite hook" {
+    var registry = prism.extensions.ExtensionRegistry.init(testing.allocator);
+    defer registry.deinit();
+    try registry.registerHook(.{
+        .id = "existing",
+        .owner_id = 7,
+        .point = .before_bloom,
+        .execute = broken,
+    });
+    try registry.registerHook(.{
+        .id = "rejected.composite",
+        .owner_id = 7,
+        .point = .before_bloom,
+        .execute = broken,
+    });
+    try testing.expect(registry.unregisterHook("rejected.composite"));
+    try testing.expectEqual(@as(usize, 1), registry.count());
+    try testing.expect(!registry.unregisterHook("rejected.composite"));
+    try testing.expectEqual(@as(usize, 1), registry.unregisterByOwner(7));
+}

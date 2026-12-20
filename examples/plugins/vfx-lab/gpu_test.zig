@@ -1,4 +1,4 @@
-//! Real-adapter integration test for the example Fog of War plugin.
+//! Real-adapter integration test for the compute-driven HDR energy VFX plugin.
 extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
 fn requireGpu() bool {
@@ -132,7 +132,8 @@ fn sceneFrame() pbr.ExtractedPbrFrame {
     result.view_proj = math3d.Mat4.mul(proj, view).m;
     result.sky.kind = .solid_color;
     result.sky.solid_color = .{ 0.8, 0.8, 0.8 };
-    result.post_process.bloom.enabled = false;
+    // Exercise the emission/bloom composition path rather than only shader compilation.
+    result.post_process.bloom.enabled = true;
     return result;
 }
 
@@ -146,6 +147,14 @@ fn luma(pixels: []const u8, width: u32, x: u32, y: u32) f32 {
 test "0.5: third-party GPU effect records compute and instancing into live HDR" {
     var fixture = try Fixture.init(std.testing.allocator);
     defer fixture.deinit();
+
+    // Capture the identical static PBR scene before installing the plugin.
+    // A correctly created pipeline that draws zero pixels must now FAIL.
+    const baseline_backend = fixture.renderer.vtable();
+    var baseline_scene = sceneFrame();
+    try baseline_backend.beginPbrFrame(baseline_backend.ctx, &baseline_scene);
+    const baseline = try fixture.renderFrame(96, 96);
+    defer std.testing.allocator.free(baseline);
 
     var app = engine.App.init(std.testing.allocator, .{});
     defer app.deinit();
@@ -174,6 +183,21 @@ test "0.5: third-party GPU effect records compute and instancing into live HDR" 
     try std.testing.expect(state.drawing_pipeline != null);
     try std.testing.expectEqual(@as(usize, 2), service.extensions.count());
     try std.testing.expectEqual(@as(usize, 96 * 96 * 4), pixels.len);
+
+    // The animated purple energy occupies the middle-right portion of the
+    // image. Compare actual resolved RGBA8 pixels, not just draw counters.
+    var changed_blue_pixels: usize = 0;
+    for (25..62) |y| {
+        for (24..74) |x| {
+            const idx: usize = (y * 96 + x) * 4;
+            if (@as(u16, pixels[idx + 2]) > @as(u16, baseline[idx + 2]) + 8 and
+                pixels[idx + 2] > pixels[idx])
+            {
+                changed_blue_pixels += 1;
+            }
+        }
+    }
+    try std.testing.expect(changed_blue_pixels >= 8);
 
     fixture.renderer.clearPrismService(service);
     renderer_attached = false;
