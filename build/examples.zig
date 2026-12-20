@@ -587,6 +587,38 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         fog_gpu_test_step.dependOn(&b.addRunArtifact(fog_gpu_tests).step);
     }
     gpu_test_step.dependOn(fog_gpu_test_step);
+    // Real-adapter integration test for external compute + HDR instancing.
+    const vfx_gpu_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/vfx-lab/gpu_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    vfx_gpu_test_mod.addImport("engine", engine_mod);
+    vfx_gpu_test_mod.addImport("graphics", graphics_mod);
+    vfx_gpu_test_mod.addImport("prism", prism_mod);
+    vfx_gpu_test_mod.addImport("wgpu_gpu", wgpu_gpu_mod);
+    vfx_gpu_test_mod.addImport("gpu_3d", gpu_3d_mod);
+    vfx_gpu_test_mod.addImport("render_3d", render_3d_mod);
+    vfx_gpu_test_mod.addImport("vfx_lab", vfx_lab_mod);
+    const vfx_gpu_tests = b.addTest(.{ .root_module = vfx_gpu_test_mod });
+    const vfx_gpu_test_step = b.step("test-vfx-lab-gpu", "Validate external compute-to-HDR instancing on a real GPU");
+    if (target.result.os.tag == .windows) {
+        const install_vfx_gpu_tests = b.addInstallArtifact(vfx_gpu_tests, .{ .dest_sub_path = "vfx-lab-gpu-tests.exe" });
+        const run_vfx_gpu_tests = b.addSystemCommand(&.{"zig-out/bin/vfx-lab-gpu-tests.exe"});
+        run_vfx_gpu_tests.setCwd(b.path("."));
+        run_vfx_gpu_tests.step.dependOn(&install_vfx_gpu_tests.step);
+        run_vfx_gpu_tests.step.dependOn(&wgpu_dll.step);
+        if (b.lazyDependency("sdl3_win64", .{})) |sdl3_win64| {
+            const install_sdl = b.addInstallBinFile(sdl3_win64.path("SDL3.dll"), "SDL3.dll");
+            run_vfx_gpu_tests.step.dependOn(&install_sdl.step);
+        }
+        vfx_gpu_test_step.dependOn(&run_vfx_gpu_tests.step);
+    } else {
+        vfx_gpu_test_step.dependOn(&b.addRunArtifact(vfx_gpu_tests).step);
+    }
+    gpu_test_step.dependOn(vfx_gpu_test_step);
+
 
     const visual_wgpu_mod = b.createModule(.{
         .root_source_file = b.path("examples/visual-wgpu/main.zig"),
