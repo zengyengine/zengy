@@ -335,6 +335,102 @@ pub fn registerPluginHook(app: *engine.App, hook: RenderExtensionHook) !void {
     try app.registerPluginCleanup(app, cleanupPluginHooks);
 }
 
+/// One plugin-controlled GPU pass with both a *logical* RenderGraph descriptor
+/// and a real command-recording callback. The stage supplies a built-in ordering
+/// boundary and the registered hook handles live GPU execution.
+///
+/// The logical graph currently validates resources/order and owns the pass;
+/// the GPU backend executes via the Prism hook at \`point\`. This adapter does
+/// not claim arbitrary insertion inside a built-in PBR pass.
+pub const PluginGpuPassDescriptor = struct {
+    name: []const u8,
+    point: RenderHookPoint,
+    priority: i32 = 0,
+    /// Earlier extension passes, registered through \`registerPluginGpuPass\`.
+    after: []const []const u8 = &.{},
+    /// Named render graph resource dependencies, including imported resources.
+    inputs: []const []const u8 = &.{},
+    outputs: []const []const u8 = &.{},
+    accesses: []const ExtensionResourceAccess = &.{},
+    failure: extensions.RenderHookFailurePolicy = .abort_frame,
+    ctx: ?*anyopaque = null,
+    execute: extensions.RenderHookFn,
+};
+
+const GpuPassAnchors = struct {
+    after: []const u8,
+    before: ?[]const u8,
+};
+
+fn anchorsForGpuPass(point: RenderHookPoint) GpuPassAnchors {
+    return switch (point) {
+        .before_opaque => .{ .after = "Sky", .before = "Forward+" },
+        .after_opaque => .{ .after = "Volumetric", .before = "Temporal Resolve" },
+        .before_bloom => .{ .after = "Auto Exposure", .before = "Bloom" },
+        .before_tonemap => .{ .after = "Bloom", .before = "PostFX" },
+        .after_tonemap => .{ .after = "PostFX", .before = null },
+    };
+}
+
+fn noGpuGraphCallback(_: ?*anyopaque, _: *const extract.ExtractRegistry) anyerror!void {}
+
+/// Adds a GPU pass to the owner-scoped logical graph and the real PBR hook
+/// recorder. Hook registration is performed first so plugin rollback removes
+/// both registrations if graph validation fails. This API must be invoked
+/// during a Zig plugin's build hook (not outside the App plugin lifecycle).
+pub fn registerPluginGpuPass(app: *engine.App, desc: PluginGpuPassDescriptor) !void {
+    const owner_id = try app.requirePluginRegistrationOwner();
+    const service = app.resources.get(PrismService) orelse return error.PrismNotRegistered;
+    if (service.extensions.passes == null) return error.PassGraphNotAttached;
+
+    const anchors = anchorsForGpuPass(desc.point);
+    const after = try app.allocator.alloc([]const u8, desc.after.len + 1);
+    defer app.allocator.free(after);
+    after[0] = anchors.after;
+    @memcpy(after[1..], desc.after);
+    const before_entry = [_][]const u8{anchors.before orelse ""};
+    const before: []const []const u8 = if (anchors.before != null) &before_entry else &.{};
+
+    // Register the real GPU callback and its cleanup before modifying the
+    // logical graph. Failed plugin builds are rolled back by App.
+    try registerPluginHook(app, .{
+        .id = desc.name,
+        .owner_id = owner_id,
+        .point = desc.point,
+        .priority = desc.priority,
+        .after = desc.after,
+        .accesses = desc.accesses,
+        .failure = desc.failure,
+        .ctx = desc.ctx,
+        .execute = desc.execute,
+    });
+    try service.extensions.registerPass(.{
+        .name = desc.name,
+        .owner_id = owner_id,
+        .scope = .view,
+        .after = after,
+        .before = before,
+        .inputs = desc.inputs,
+        .outputs = desc.outputs,
+        .failure = if (desc.failure == .skip_pass) .skip_pass else .abort_frame,
+        .execute = noGpuGraphCallback,
+    });
+}
+
+/// Declares a named, owner-scoped logical render resource for external GPU
+/// passes. Device buffers/textures are allocated separately through \`GpuDevice\`
+/// or an extension resource scope; this declares only dependency ownership.
+pub fn registerPluginRenderResource(app: *engine.App, descriptor: render_resources.ResourceDesc) !void {
+    const owner_id = try app.requirePluginRegistrationOwner();
+    if (descriptor.kind != .transient) return error.InvalidPluginResourceKind;
+    const service = app.resources.get(PrismService) orelse return error.PrismNotRegistered;
+    const graph = service.extensions.passes orelse return error.PassGraphNotAttached;
+    var owned = descriptor;
+    owned.owner_id = owner_id;
+    try graph.declareResource(owned);
+    try app.registerPluginCleanup(app, cleanupPluginHooks);
+}
+
 /// Plugin cleanup: removes the hooks of `owner_id`, then runs the graph teardown of the owner through
 /// `extensions.teardownGraph`. It never refuses. Nodes that other passes still read stay as orphans, and the cleanup logs
 /// them as a warning. The built-in passes (owner 0) are never removed. `context` is the App that owns the `PrismService`.
