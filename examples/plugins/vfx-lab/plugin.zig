@@ -20,6 +20,8 @@ const Parameters = extern struct {
 
 /// Persisted by the App; all GPU handles are private to the demo plugin.
 pub const EnergyVfxState = struct {
+    /// Borrowed only while the App and the plugin registration are alive.
+    app: ?*engine.App = null,
     device: ?gpu.GpuDevice = null,
     format: ?gpu.TextureFormat = null,
     particles: ?gpu.BufferHandle = null,
@@ -37,6 +39,8 @@ pub const EnergyVfxState = struct {
     elapsed: f32 = 0,
     frame_number: u32 = 0,
     last_simulated_epoch: u64 = 0,
+    /// Simulation advances once per App.tick, not once per camera/view render.
+    last_simulated_tick: ?u64 = null,
 
     pub fn deinit(self: *EnergyVfxState) void {
         self.release();
@@ -77,13 +81,18 @@ pub const EnergyVfxState = struct {
         self.simulation_pipeline = null;
         self.drawing_pipeline = null;
         self.last_simulated_epoch = 0;
+        self.last_simulated_tick = null;
         self.frame_number = 0;
     }
 
     fn prepare(self: *EnergyVfxState, device: gpu.GpuDevice, format: gpu.TextureFormat) !void {
         if (self.device) |prior| {
-            if (prior.ctx == device.ctx and self.format == format and self.drawing_pipeline != null) return;
-            if (prior.ctx == device.ctx) self.release() else self.forget();
+            const same_device = prior.ctx == device.ctx and prior.vtable == device.vtable;
+            if (same_device and self.format == format and self.drawing_pipeline != null) return;
+            // The old provider may already have been destroyed; never call its
+            // vtable after a device switch. Device-lost resources are owned by
+            // the provider and will be reclaimed with the old device.
+            if (same_device) self.release() else self.forget();
         }
         if (!device.capabilities().supportsCompute()) return error.ComputeNotSupported;
 
@@ -167,6 +176,7 @@ pub const EnergyVfxPlugin = struct {
 
     pub fn build(app: *engine.App) !void {
         const state = app.resources.get(EnergyVfxState) orelse return error.MissingEnergyVfxState;
+        state.app = app;
         // Logical graph dependency matches the GPU storage buffer written by
         // the compute pass and read by the instanced draw.
         try prism.registerPluginRenderResource(app, .{
@@ -175,6 +185,7 @@ pub const EnergyVfxPlugin = struct {
         try prism.registerPluginGpuPass(app, .{
             .name = "zengy.example.energy_vfx.simulate",
             .point = .before_bloom,
+            .failure = .skip_pass,
             .outputs = &.{"zengy.example.energy_vfx.particle_state"},
             .ctx = state,
             .execute = simulate,
@@ -196,11 +207,26 @@ pub const EnergyVfxPlugin = struct {
 
 fn simulate(raw: ?*anyopaque, hook: *prism.RenderExtensionContext) anyerror!void {
     const state: *EnergyVfxState = @ptrCast(@alignCast(raw.?));
+    const app = state.app orelse return error.MissingEnergyVfxApp;
+    // Time is installed by App.initialize after plugin build. The renderer
+    // never owns the simulation clock; the ECS runtime does.
+    const time = app.resources.get(engine.Time);
+    const tick: u64 = if (time) |t| t.frame_count else hook.frame_epoch;
+    if (state.last_simulated_tick == tick and state.drawing_pipeline != null) {
+        // Another camera of the same game frame still gets its own HDR draw.
+        state.last_simulated_epoch = hook.frame_epoch;
+        return;
+    }
     const device = hook.frame.device;
+    if (!device.capabilities().supportsCompute()) return error.ComputeNotSupported;
     try state.prepare(device, hook.scene_color_format orelse return error.MissingExtensionResource);
+    const delta: f32 = if (time) |t|
+        @min(@max(t.delta_s, 0), 0.05)
+    else
+        1.0 / 60.0;
     const parameters = Parameters{
         .elapsed = state.elapsed,
-        .delta = 1.0 / 60.0,
+        .delta = delta,
         .frame = state.frame_number,
         .count = particle_count,
     };
@@ -211,9 +237,10 @@ fn simulate(raw: ?*anyopaque, hook: *prism.RenderExtensionContext) anyerror!void
     try rec.setBindGroup(0, state.simulation_bind.?, &.{});
     try rec.dispatch((particle_count + 63) / 64, 1, 1);
     try rec.endComputePass();
+    state.last_simulated_tick = tick;
     state.last_simulated_epoch = hook.frame_epoch;
     state.frame_number +%= 1;
-    state.elapsed += parameters.delta;
+    state.elapsed += delta;
 }
 
 fn render(raw: ?*anyopaque, hook: *prism.RenderExtensionContext) anyerror!void {
@@ -230,5 +257,10 @@ fn render(raw: ?*anyopaque, hook: *prism.RenderExtensionContext) anyerror!void {
 
 fn releaseOwnedResources(raw: *anyopaque, _: u64) void {
     const state: *EnergyVfxState = @ptrCast(@alignCast(raw));
+    // Plugin cleanup occurs after the App has stopped scheduling frames. Wait
+    // for work already submitted before destroying provider-owned handles.
+    // Unload must not occur inside a frame whose commands are unsubmitted.
+    if (state.device) |device| device.poll(true);
     state.release();
+    state.app = null;
 }
