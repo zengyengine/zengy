@@ -14,6 +14,8 @@ const engine = @import("engine");
 
 /// Backend-neutral GPU resource, pipeline and command contract implemented by providers.
 pub const gpu = @import("gpu.zig");
+/// Per-plugin GPU resource scope with reverse-order destruction and explicit device loss.
+pub const extension_resources = @import("extension_resources.zig");
 
 /// Stable module owner identifier used when registering graphics services.
 pub const MODULE_OWNER_ID: u64 = 2002;

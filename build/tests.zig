@@ -406,6 +406,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // Backend-neutral GPU contract: handle pools, command recorder and format helpers.
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/gpu.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/frame.zig", target, optimize, false, &.{}, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/gpu/extension_resources.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/tests/graphics_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "window", .mod = window_mod },
