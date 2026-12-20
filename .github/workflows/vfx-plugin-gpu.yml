@@ -1,0 +1,63 @@
+name: Zengy 0.5 VFX GPU acceptance
+
+on:
+  pull_request:
+    branches: ['release/0.5']
+    paths:
+      - 'src/renderer/**'
+      - 'build/**'
+      - 'examples/plugins/vfx-lab/**'
+      - 'examples/visual-prism/**'
+      - '.github/workflows/vfx-plugin-gpu.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vfx-lavapipe:
+    name: External VFX compute to HDR (Lavapipe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-environment
+      - name: Install SDL3 prerequisites and CPU Vulkan driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake pkg-config mesa-vulkan-drivers libvulkan-dev xvfb \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
+            libxtst-dev libxrender-dev libxinerama-dev libxkbcommon-dev libwayland-dev libdrm-dev \
+            libgbm-dev libgl1-mesa-dev libegl1-mesa-dev libasound2-dev libpulse-dev libudev-dev \
+            libdbus-1-dev libdecor-0-dev
+      - name: Reuse SDL3 native binaries
+        id: sdl
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /opt/sdl3
+          key: sdl3-3.4.20-ubuntu-24.04
+      - name: Compile SDL3 if not cached
+        if: steps.sdl.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch release-3.4.20 https://github.com/libsdl-org/SDL /tmp/SDL
+          cmake -S /tmp/SDL -B /tmp/SDL/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=/opt/sdl3
+          cmake --build /tmp/SDL/build -j4
+          cmake --install /tmp/SDL/build
+      - name: Cache pinned wgpu-native archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .deps/wgpu-downloads
+          key: wgpu-archives-vfx-0.5-linux-amd64
+      - name: Install pinned wgpu-native SDK
+        run: python3 tools/wgpu/install_wgpu.py --output .deps/wgpu-native --cache-dir .deps/wgpu-downloads
+      - name: Exercise compute to HDR on a real GPU adapter with pixel assertions
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="/opt/sdl3/lib:$PWD/.deps/wgpu-native/lib"
+          export VK_ICD_FILENAMES="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
+          export SDL_VIDEODRIVER=x11 ZENGY_REQUIRE_GPU=1 ZENGY_WGPU_BACKEND=vulkan
+          xvfb-run -a zig build test-vfx-lab-gpu --search-prefix /opt/sdl3 \
+            -Dwgpu-root="$PWD/.deps/wgpu-native" -Doptimize=ReleaseSafe \
+            -Dzengy-profile=desktop --summary all

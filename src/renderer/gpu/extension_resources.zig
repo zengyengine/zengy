@@ -176,8 +176,10 @@ pub const GpuResourceScope = struct {
         self.device = null;
     }
 
+    /// Shutdown teardown waits for previously submitted GPU work to finish.
+    /// Call abandonLostDevice() first if the provider has already been lost.
     pub fn deinit(self: *GpuResourceScope) void {
-        self.release();
+        self.releaseWhenIdle();
         self.entries.deinit(self.allocator);
     }
 };
