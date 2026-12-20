@@ -391,8 +391,9 @@ pub fn registerPluginGpuPass(app: *engine.App, desc: PluginGpuPassDescriptor) !v
     const before_entry = [_][]const u8{anchors.before orelse ""};
     const before: []const []const u8 = if (anchors.before != null) &before_entry else &.{};
 
-    // Register the real GPU callback and its cleanup before modifying the
-    // logical graph. Failed plugin builds are rolled back by App.
+    // Register the hook first, then validate the graph. An error on either
+    // path must leave this individual compound operation unchanged, even
+    // when a caller catches the error and continues building their plugin.
     try registerPluginHook(app, .{
         .id = desc.name,
         .owner_id = owner_id,
@@ -404,6 +405,7 @@ pub fn registerPluginGpuPass(app: *engine.App, desc: PluginGpuPassDescriptor) !v
         .ctx = desc.ctx,
         .execute = desc.execute,
     });
+    errdefer _ = service.extensions.unregisterHook(desc.name);
     try service.extensions.registerPass(.{
         .name = desc.name,
         .owner_id = owner_id,
@@ -428,6 +430,7 @@ pub fn registerPluginRenderResource(app: *engine.App, descriptor: render_resourc
     var owned = descriptor;
     owned.owner_id = owner_id;
     try graph.declareResource(owned);
+    errdefer _ = graph.resources.removeName(owned.name);
     try app.registerPluginCleanup(app, cleanupPluginHooks);
 }
 

@@ -291,6 +291,22 @@ pub const ExtensionRegistry = struct {
         }
     }
 
+    /// Removes exactly one registered hook by ID. Used to roll back a failed
+    /// compound registration without touching unrelated hooks of the same owner.
+    /// The caller must ensure that no successfully registered dependent requires it.
+    pub fn unregisterHook(self: *ExtensionRegistry, id: []const u8) bool {
+        for (self.hooks.items, 0..) |hook, index| {
+            if (!std.mem.eql(u8, hook.id, id)) continue;
+            const removed = self.hooks.orderedRemove(index);
+            self.allocator.free(removed.id);
+            self.allocator.free(removed.accesses);
+            for (removed.after) |dependency| self.allocator.free(dependency);
+            self.allocator.free(removed.after);
+            return true;
+        }
+        return false;
+    }
+
     /// Removes all hooks owned by `owner_id` (used on plugin unload / module stop).
     pub fn unregisterByOwner(self: *ExtensionRegistry, owner_id: u64) usize {
         var removed: usize = 0;

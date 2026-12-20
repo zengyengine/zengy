@@ -38,6 +38,20 @@ pub const ExternalRenderPlugin = struct {
             .ctx = state,
             .execute = recordDraw,
         });
+
+        // A failed graph validation must not leave a ghost hook behind.
+        const rejected: prism.PluginGpuPassDescriptor = .{
+            .name = "community.invalid.pass",
+            .point = .before_bloom,
+            .outputs = &.{"community.unknown_resource"},
+            .ctx = state,
+            .execute = recordCompute,
+        };
+        if (prism.registerPluginGpuPass(app, rejected)) |_| {
+            return error.ExpectedGraphValidationFailure;
+        } else |err| {
+            if (err != error.UnknownResource) return err;
+        }
     }
 };
 
