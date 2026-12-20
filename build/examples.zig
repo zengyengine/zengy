@@ -618,6 +618,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         vfx_gpu_test_step.dependOn(&b.addRunArtifact(vfx_gpu_tests).step);
     }
     gpu_test_step.dependOn(vfx_gpu_test_step);
+    // Compile the full GPU integration test in the normal WGPU example build.
+    // Hosted Windows runners may not have a working native GPU adapter, but
+    // compiler/type errors in the test fixture must still fail CI.
+    wgpu_examples_step.dependOn(&vfx_gpu_tests.step);
 
 
     const visual_wgpu_mod = b.createModule(.{

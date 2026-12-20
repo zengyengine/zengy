@@ -92,7 +92,14 @@ pub const EnergyVfxState = struct {
             // The old provider may already have been destroyed; never call its
             // vtable after a device switch. Device-lost resources are owned by
             // the provider and will be reclaimed with the old device.
-            if (same_device) self.release() else self.forget();
+            if (same_device) {
+                // Changing target formats requires rebuilding pipelines. Do not
+                // release resources still referenced by prior submitted frames.
+                prior.poll(true);
+                self.release();
+            } else {
+                self.forget();
+            }
         }
         if (!device.capabilities().supportsCompute()) return error.ComputeNotSupported;
 
@@ -212,14 +219,21 @@ fn simulate(raw: ?*anyopaque, hook: *prism.RenderExtensionContext) anyerror!void
     // never owns the simulation clock; the ECS runtime does.
     const time = app.resources.get(engine.Time);
     const tick: u64 = if (time) |t| t.frame_count else hook.frame_epoch;
-    if (state.last_simulated_tick != null and state.last_simulated_tick.? == tick and state.drawing_pipeline != null) {
+    const device = hook.frame.device;
+    const format = hook.scene_color_format orelse return error.MissingExtensionResource;
+    const same_device = if (state.device) |prior|
+        prior.ctx == device.ctx and prior.vtable == device.vtable
+    else
+        false;
+    if (same_device and state.format == format and state.last_simulated_tick != null and
+        state.last_simulated_tick.? == tick and state.drawing_pipeline != null)
+    {
         // Another camera of the same game frame still gets its own HDR draw.
         state.last_simulated_epoch = hook.frame_epoch;
         return;
     }
-    const device = hook.frame.device;
     if (!device.capabilities().supportsCompute()) return error.ComputeNotSupported;
-    try state.prepare(device, hook.scene_color_format orelse return error.MissingExtensionResource);
+    try state.prepare(device, format);
     const delta: f32 = if (time) |t|
         @min(@max(t.delta_s, 0), 0.05)
     else

@@ -330,7 +330,7 @@ pub fn registerPluginHook(app: *engine.App, hook: RenderExtensionHook) !void {
     var owned = hook;
     owned.owner_id = owner_id;
     try service.extensions.registerHook(owned);
-    errdefer _ = service.extensions.unregisterByOwner(owner_id);
+    errdefer _ = service.extensions.unregisterHook(hook.id);
     // The App is the context, so the cleanup can find the service and log through the app diagnostics.
     try app.registerPluginCleanup(app, cleanupPluginHooks);
 }

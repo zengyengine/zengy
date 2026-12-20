@@ -199,6 +199,25 @@ test "0.5: third-party GPU effect records compute and instancing into live HDR" 
     }
     try std.testing.expect(changed_blue_pixels >= 8);
 
+    // Two camera renders in one App tick must not advance the GPU simulation
+    // twice, even though the Prism per-view epoch changes.
+    var another_view = sceneFrame();
+    try backend.beginPbrFrame(backend.ctx, &another_view);
+    const second_view_pixels = try fixture.renderFrame(96, 96);
+    defer std.testing.allocator.free(second_view_pixels);
+    try std.testing.expectEqual(@as(u32, 1), state.frame_number);
+
+    // Advancing the game clock, rather than drawing again, permits a new step.
+    if (app.resources.get(engine.Time)) |time| {
+        time.frame_count += 1;
+        time.delta_s = 1.0 / 30.0;
+    }
+    var following_tick = sceneFrame();
+    try backend.beginPbrFrame(backend.ctx, &following_tick);
+    const advanced_pixels = try fixture.renderFrame(96, 96);
+    defer std.testing.allocator.free(advanced_pixels);
+    try std.testing.expectEqual(@as(u32, 2), state.frame_number);
+
     fixture.renderer.clearPrismService(service);
     renderer_attached = false;
     app.shutdown();
