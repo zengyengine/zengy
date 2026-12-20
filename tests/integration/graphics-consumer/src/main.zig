@@ -34,6 +34,7 @@ test "external Zig consumer composes two ordered GPU render hooks without privat
 
     const service = app.resources.get(prism.PrismService).?;
     try std.testing.expectEqual(@as(usize, 2), service.extensions.count());
+    try std.testing.expectEqual(prism.pass_kinds.table.len + 2, service.extensions.passes.?.passCount());
 
     var recorder = gpu.CommandRecorder.init(std.testing.allocator);
     defer recorder.deinit();
@@ -61,5 +62,6 @@ test "external Zig consumer composes two ordered GPU render hooks without privat
     try std.testing.expectEqual(@as(usize, 6), recorder.slice().len);
 
     app.shutdown();
-    try std.testing.expectEqual(@as(usize, 0), service.extensions.count());
+    // Do not dereference `service` after shutdown: Prism releases it.
+    try std.testing.expect(!app.resources.contains(prism.PrismService));
 }

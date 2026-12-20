@@ -67,3 +67,7 @@ GPU resource retirement after in-flight commands, cross-view histories, multivie
 **M6:** clean external Zig consumer compiles without private imports, physical GPU tests and visual captures on Linux, Windows and macOS.
 
 Do not mark milestones complete from source existence alone; require test results from the exact PR candidate SHA.
+
+## Graph-linked GPU passes
+
+The public `prism.registerPluginGpuPass` adapter now registers one plugin-owned logical `RenderGraph` descriptor **and** a live GPU hook under the same name. `registerPluginRenderResource` lets a plugin declare named transient dependencies while allocating its actual storage through `graphics.gpu.GpuDevice`. Passes receive ordering boundaries from the selected stage and can declare `after` dependencies and read/write resource names. The logical graph validates these constraints; the hook records the GPU commands. A complete arbitrary-pass GPU graph replacing builtin-only `pass_kinds.buildPassGraph` remains an open milestone.

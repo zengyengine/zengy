@@ -17,19 +17,23 @@ pub const ExternalRenderPlugin = struct {
     pub const required_capabilities = &.{ "engine.render.prism/1", "engine.graphics.device/1" };
     pub fn build(app: *engine.App) !void {
         const state = app.resources.get(Probe) orelse return error.MissingProbe;
-        try prism.registerPluginHook(app, .{
-            .id = "community.compute",
-            .owner_id = 0,
+        try prism.registerPluginRenderResource(app, .{
+            .name = "community.simulation_data",
+        });
+        try prism.registerPluginGpuPass(app, .{
+            .name = "community.compute",
             .point = .before_bloom,
+            .outputs = &.{"community.simulation_data"},
             .ctx = state,
             .execute = recordCompute,
         });
-        try prism.registerPluginHook(app, .{
-            .id = "community.render",
-            .owner_id = 0,
+        try prism.registerPluginGpuPass(app, .{
+            .name = "community.render",
             .point = .before_bloom,
             .priority = -20,
             .after = &.{"community.compute"},
+            .inputs = &.{ "community.simulation_data", "hdr_color" },
+            .outputs = &.{"hdr_color"},
             .accesses = &.{.{ .resource = .scene_color, .mode = .write }},
             .ctx = state,
             .execute = recordDraw,

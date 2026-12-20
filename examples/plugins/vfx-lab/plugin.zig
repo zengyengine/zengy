@@ -167,19 +167,25 @@ pub const EnergyVfxPlugin = struct {
 
     pub fn build(app: *engine.App) !void {
         const state = app.resources.get(EnergyVfxState) orelse return error.MissingEnergyVfxState;
-        try prism.registerPluginHook(app, .{
-            .id = "zengy.example.energy_vfx.simulate",
-            .owner_id = 0,
+        // Logical graph dependency matches the GPU storage buffer written by
+        // the compute pass and read by the instanced draw.
+        try prism.registerPluginRenderResource(app, .{
+            .name = "zengy.example.energy_vfx.particle_state",
+        });
+        try prism.registerPluginGpuPass(app, .{
+            .name = "zengy.example.energy_vfx.simulate",
             .point = .before_bloom,
+            .outputs = &.{"zengy.example.energy_vfx.particle_state"},
             .ctx = state,
             .execute = simulate,
         });
-        try prism.registerPluginHook(app, .{
-            .id = "zengy.example.energy_vfx.draw",
-            .owner_id = 0,
+        try prism.registerPluginGpuPass(app, .{
+            .name = "zengy.example.energy_vfx.draw",
             .point = .before_bloom,
             .priority = -10,
             .after = &.{"zengy.example.energy_vfx.simulate"},
+            .inputs = &.{ "zengy.example.energy_vfx.particle_state", "hdr_color" },
+            .outputs = &.{"hdr_color"},
             .accesses = &.{.{ .resource = .scene_color, .mode = .write }},
             .ctx = state,
             .execute = render,
