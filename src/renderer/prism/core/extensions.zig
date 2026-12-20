@@ -46,7 +46,24 @@ pub const RenderExtensionContext = struct {
     scene_color: ?gpu.TextureViewHandle = null,
     /// Current depth attachment where PBR has made it available.
     depth: ?gpu.TextureViewHandle = null,
+
+    /// Attach a plugin draw directly to the live HDR scene, without clearing it.
+    /// Use only at scene hook points; late overlays must use frame.colorAttachment().
+    pub fn hdrColorAttachment(self: *const @This()) !gpu.ColorAttachment {
+        const view = self.scene_color orelse return error.MissingExtensionResource;
+        return .{ .target = .{ .view = view }, .load = .load };
+    }
+
+    /// Preserve the scene depth buffer while depth-testing custom geometry.
+    pub fn readOnlyDepthAttachment(self: *const @This()) !gpu.DepthAttachment {
+        const view = self.depth orelse return error.MissingExtensionResource;
+        return .{ .view = view, .depth_load = .load, .read_only = true };
+    }
 };
+
+/// The host can discard commands from a failed optional extension without discarding
+/// the rest of the frame. `abort_frame` retains the existing strict behavior.
+pub const RenderHookFailurePolicy = enum(u8) { abort_frame, skip_pass };
 
 /// Callback invoked at a real PBR command-recording hook point.
 pub const RenderHookFn = *const fn (ctx: ?*anyopaque, frame: *RenderExtensionContext) anyerror!void;
@@ -60,6 +77,11 @@ pub const RenderExtensionHook = struct {
     accesses: []const ExtensionResourceAccess = &.{},
     ctx: ?*anyopaque = null,
     execute: RenderHookFn,
+    /// IDs that must have recorded before this hook. The dependency must already be
+    /// registered and target the same or an earlier hook point. All names are owned
+    /// by the registry after registration, not borrowed from the caller.
+    after: []const []const u8 = &.{},
+    failure: RenderHookFailurePolicy = .abort_frame,
 };
 
 /// Errors returned by `ExtensionRegistry.registerPass`.
@@ -155,26 +177,101 @@ pub const ExtensionRegistry = struct {
         for (self.hooks.items) |h| {
             self.allocator.free(h.id);
             if (h.accesses.len > 0) self.allocator.free(h.accesses);
+            for (h.after) |name| self.allocator.free(name);
+            if (h.after.len > 0) self.allocator.free(h.after);
         }
         self.hooks.deinit(self.allocator);
     }
 
-    /// Registers a render extension hook. Rejects duplicate `id` with `error.DuplicateRenderHook`.
+    /// Registers a hook with deterministic, validated dependencies. Forward and
+    /// cross-stage reverse dependencies are rejected before allocating or mutating
+    /// the registry. Hooks are ordered topologically within each point.
     pub fn registerHook(self: *ExtensionRegistry, hook: RenderExtensionHook) !void {
         if (hook.id.len == 0) return error.InvalidRenderHookId;
         try validateHook(hook);
         for (self.hooks.items) |existing| {
             if (std.mem.eql(u8, existing.id, hook.id)) return error.DuplicateRenderHook;
         }
+        for (hook.after, 0..) |dependency, i| {
+            if (dependency.len == 0 or std.mem.eql(u8, dependency, hook.id))
+                return error.InvalidRenderHookDependency;
+            for (hook.after[0..i]) |previous| {
+                if (std.mem.eql(u8, previous, dependency)) return error.DuplicateRenderHookDependency;
+            }
+            const earlier = self.findHook(dependency) orelse return error.UnknownRenderHookDependency;
+            if (@intFromEnum(earlier.point) > @intFromEnum(hook.point))
+                return error.InvalidRenderHookDependencyOrder;
+        }
+
         const id_copy = try self.allocator.dupe(u8, hook.id);
         errdefer self.allocator.free(id_copy);
         const accesses_copy = try self.allocator.dupe(ExtensionResourceAccess, hook.accesses);
         errdefer self.allocator.free(accesses_copy);
-        var copy = hook;
-        copy.id = id_copy;
-        copy.accesses = accesses_copy;
-        try self.hooks.append(self.allocator, copy);
+
+        const dependencies = if (hook.after.len > 0)
+            try self.allocator.alloc([]const u8, hook.after.len)
+        else
+            &.{};
+        var copied: usize = 0;
+        errdefer {
+            for (dependencies[0..copied]) |name| self.allocator.free(name);
+            if (dependencies.len > 0) self.allocator.free(dependencies);
+        }
+        for (hook.after) |dependency| {
+            dependencies[copied] = try self.allocator.dupe(u8, dependency);
+            copied += 1;
+        }
+
+        var owned = hook;
+        owned.id = id_copy;
+        owned.accesses = accesses_copy;
+        owned.after = dependencies;
+        try self.hooks.append(self.allocator, owned);
+        self.sortHooks();
+    }
+
+    fn findHook(self: *const ExtensionRegistry, name: []const u8) ?RenderExtensionHook {
+        for (self.hooks.items) |hook| {
+            if (std.mem.eql(u8, hook.id, name)) return hook;
+        }
+        return null;
+    }
+
+    /// Stable topological ordering: priority and ID break ties among ready hooks.
+    /// Cycles cannot be registered because dependencies must exist before their
+    /// dependents, but this also preserves order after a different plugin unloads.
+    fn sortHooks(self: *ExtensionRegistry) void {
         std.mem.sort(RenderExtensionHook, self.hooks.items, {}, lessThan);
+        var next: usize = 0;
+        while (next < self.hooks.items.len) : (next += 1) {
+            var selected: ?usize = null;
+            for (self.hooks.items[next..], next..) |candidate, i| {
+                var ready = true;
+                for (candidate.after) |dependency| {
+                    var found = false;
+                    for (self.hooks.items[0..next]) |earlier| {
+                        if (std.mem.eql(u8, earlier.id, dependency)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        // After unloading an owner, a dependent may remain in the
+                        // registry. Missing dependencies are skipped on execution.
+                        if (self.findHook(dependency) != null) ready = false;
+                    }
+                }
+                if (ready) {
+                    selected = i;
+                    break;
+                }
+            }
+            const index = selected orelse unreachable;
+            const entry = self.hooks.items[index];
+            var i = index;
+            while (i > next) : (i -= 1) self.hooks.items[i] = self.hooks.items[i - 1];
+            self.hooks.items[next] = entry;
+        }
     }
 
     /// Removes all hooks owned by `owner_id` (used on plugin unload / module stop).
@@ -186,6 +283,8 @@ pub const ExtensionRegistry = struct {
                 const h = self.hooks.orderedRemove(i);
                 self.allocator.free(h.id);
                 if (h.accesses.len > 0) self.allocator.free(h.accesses);
+                for (h.after) |name| self.allocator.free(name);
+                if (h.after.len > 0) self.allocator.free(h.after);
                 removed += 1;
             } else {
                 i += 1;
@@ -194,13 +293,37 @@ pub const ExtensionRegistry = struct {
         return removed;
     }
 
-    /// Executes hooks registered at `context.point` in deterministic `(priority, id)` order.
+    /// Executes real GPU command hooks in dependency order. A failed optional hook
+    /// rolls back only its recorded commands and presentation-target bookkeeping.
+    /// An incomplete render/compute pass is never allowed to leak into the next hook.
     pub fn executePoint(self: *const ExtensionRegistry, context: *RenderExtensionContext) !usize {
         var ran: usize = 0;
         for (self.hooks.items) |h| {
             if (h.point != context.point) continue;
+            var missing_dependency = false;
+            for (h.after) |dependency| {
+                if (self.findHook(dependency) == null) {
+                    missing_dependency = true;
+                    break;
+                }
+            }
+            if (missing_dependency) continue;
             try validateContext(h, context.*);
-            try h.execute(h.ctx, context);
+            const recorder = context.frame.recorder;
+            const mark = recorder.mark();
+            const was_color_used = context.frame.color_target_used;
+            h.execute(h.ctx, context) catch |err| {
+                recorder.rollbackTo(mark);
+                context.frame.color_target_used = was_color_used;
+                if (h.failure == .abort_frame) return err;
+                continue;
+            };
+            if (recorder.open_render_pass or recorder.open_compute_pass) {
+                recorder.rollbackTo(mark);
+                context.frame.color_target_used = was_color_used;
+                if (h.failure == .abort_frame) return error.RenderHookPassLeftOpen;
+                continue;
+            }
             ran += 1;
         }
         return ran;
