@@ -1,0 +1,58 @@
+//! This file lives in an ordinary Zig consumer package, not in renderer internals.
+const engine = @import("engine");
+const prism = @import("prism");
+const graphics = @import("graphics");
+
+pub const Probe = struct {
+    events: [4]u8 = @splat(0),
+    count: usize = 0,
+    pub fn add(self: *Probe, value: u8) void {
+        self.events[self.count] = value;
+        self.count += 1;
+    }
+};
+
+pub const ExternalRenderPlugin = struct {
+    pub const id = "community.standalone_gpu_example";
+    pub const required_capabilities = &.{ "engine.render.prism/1", "engine.graphics.device/1" };
+    pub fn build(app: *engine.App) !void {
+        const state = app.resources.get(Probe) orelse return error.MissingProbe;
+        try prism.registerPluginHook(app, .{
+            .id = "community.compute",
+            .owner_id = 0,
+            .point = .before_bloom,
+            .ctx = state,
+            .execute = recordCompute,
+        });
+        try prism.registerPluginHook(app, .{
+            .id = "community.render",
+            .owner_id = 0,
+            .point = .before_bloom,
+            .priority = -20,
+            .after = &.{"community.compute"},
+            .accesses = &.{.{ .resource = .scene_color, .mode = .write }},
+            .ctx = state,
+            .execute = recordDraw,
+        });
+    }
+};
+
+fn recordCompute(raw: ?*anyopaque, ctx: *prism.RenderExtensionContext) anyerror!void {
+    const state: *Probe = @ptrCast(@alignCast(raw.?));
+    state.add('c');
+    try ctx.frame.recorder.beginComputePass(.{ .label = "external consumer compute" });
+    try ctx.frame.recorder.dispatch(1, 1, 1);
+    try ctx.frame.recorder.endComputePass();
+}
+
+fn recordDraw(raw: ?*anyopaque, ctx: *prism.RenderExtensionContext) anyerror!void {
+    const state: *Probe = @ptrCast(@alignCast(raw.?));
+    state.add('r');
+    const color = [_]graphics.gpu.ColorAttachment{try ctx.hdrColorAttachment()};
+    try ctx.frame.recorder.beginRenderPass(.{
+        .label = "external consumer HDR render",
+        .color_attachments = &color,
+    });
+    try ctx.frame.recorder.draw(6, 8, 0, 0);
+    try ctx.frame.recorder.endRenderPass();
+}
