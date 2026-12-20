@@ -98,6 +98,9 @@ pub const RenderExtensionHook = struct {
     /// by the registry after registration, not borrowed from the caller.
     after: []const []const u8 = &.{},
     failure: RenderHookFailurePolicy = .abort_frame,
+    /// Last frame epoch this hook completed successfully. Owned by the registry,
+    /// not accepted as state supplied by plugins during registration.
+    last_success_epoch: u64 = 0,
 };
 
 /// Errors returned by `ExtensionRegistry.registerPass`.
@@ -192,7 +195,7 @@ pub const ExtensionRegistry = struct {
     pub fn deinit(self: *ExtensionRegistry) void {
         for (self.hooks.items) |h| {
             self.allocator.free(h.id);
-            if (h.accesses.len > 0) self.allocator.free(h.accesses);
+            self.allocator.free(h.accesses);
             for (h.after) |name| self.allocator.free(name);
             self.allocator.free(h.after);
         }
@@ -239,6 +242,7 @@ pub const ExtensionRegistry = struct {
         owned.id = id_copy;
         owned.accesses = accesses_copy;
         owned.after = dependencies;
+        owned.last_success_epoch = 0;
         try self.hooks.append(self.allocator, owned);
         self.sortHooks();
     }
@@ -295,7 +299,7 @@ pub const ExtensionRegistry = struct {
             if (self.hooks.items[i].owner_id == owner_id) {
                 const h = self.hooks.orderedRemove(i);
                 self.allocator.free(h.id);
-                if (h.accesses.len > 0) self.allocator.free(h.accesses);
+                self.allocator.free(h.accesses);
                 for (h.after) |name| self.allocator.free(name);
                 self.allocator.free(h.after);
                 removed += 1;
@@ -309,19 +313,26 @@ pub const ExtensionRegistry = struct {
     /// Executes real GPU command hooks in dependency order. A failed optional hook
     /// rolls back only its recorded commands and presentation-target bookkeeping.
     /// An incomplete render/compute pass is never allowed to leak into the next hook.
-    pub fn executePoint(self: *const ExtensionRegistry, context: *RenderExtensionContext) !usize {
+    pub fn executePoint(self: *ExtensionRegistry, context: *RenderExtensionContext) !usize {
         var ran: usize = 0;
-        for (self.hooks.items) |h| {
+        for (self.hooks.items) |*h| {
             if (h.point != context.point) continue;
-            var missing_dependency = false;
+            var failed_dependency = false;
             for (h.after) |dependency| {
-                if (self.findHook(dependency) == null) {
-                    missing_dependency = true;
+                const prerequisite = self.findHook(dependency) orelse {
+                    failed_dependency = true;
+                    break;
+                };
+                // A named dependency must have succeeded in this *same* frame.
+                // Merely being registered is not enough: a skipped compute pass
+                // must not allow a later draw to consume stale GPU state.
+                if (context.frame_epoch == 0 or prerequisite.last_success_epoch != context.frame_epoch) {
+                    failed_dependency = true;
                     break;
                 }
             }
-            if (missing_dependency) continue;
-            try validateContext(h, context.*);
+            if (failed_dependency) continue;
+            try validateContext(h.*, context.*);
             const recorder = context.frame.recorder;
             const mark = recorder.mark();
             const was_color_used = context.frame.color_target_used;
@@ -337,6 +348,7 @@ pub const ExtensionRegistry = struct {
                 if (h.failure == .abort_frame) return error.RenderHookPassLeftOpen;
                 continue;
             }
+            h.last_success_epoch = context.frame_epoch;
             ran += 1;
         }
         return ran;

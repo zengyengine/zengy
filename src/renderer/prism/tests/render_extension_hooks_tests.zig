@@ -161,3 +161,39 @@ test "0.5: resource access and hook ordering are validated before insertion" {
     }));
     try testing.expectEqual(@as(usize, 1), registry.count());
 }
+
+test "0.5: a failed prerequisite prevents a dependent draw in the same frame" {
+    var registry = prism.extensions.ExtensionRegistry.init(testing.allocator);
+    defer registry.deinit();
+    var probe = Probe{};
+    try registry.registerHook(.{
+        .id = "simulation",
+        .owner_id = 1,
+        .point = .before_bloom,
+        .failure = .skip_pass,
+        .execute = broken,
+    });
+    try registry.registerHook(.{
+        .id = "dependent.render",
+        .owner_id = 1,
+        .point = .before_bloom,
+        .after = &.{"simulation"},
+        .ctx = &probe,
+        .accesses = &.{.{ .resource = .scene_color, .mode = .write }},
+        .execute = render,
+    });
+    var recorder = gpu.CommandRecorder.init(testing.allocator);
+    defer recorder.deinit();
+    var input = headlessInput(&recorder);
+    var context = prism.RenderExtensionContext{
+        .point = .before_bloom,
+        .view_id = prism.RenderViewId.invalid,
+        .frame_epoch = 3,
+        .frame = &input,
+        .scene_color = .{ .index = 1, .generation = 1 },
+    };
+    try testing.expectEqual(@as(usize, 0), try registry.executePoint(&context));
+    try testing.expectEqual(@as(usize, 0), probe.count);
+    try testing.expectEqual(@as(usize, 0), recorder.slice().len);
+    try recorder.finish();
+}
