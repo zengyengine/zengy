@@ -44,7 +44,7 @@ pub const EnergyVfxState = struct {
     /// Call while the creating GpuDevice is alive and all submitted work has retired.
     pub fn release(self: *EnergyVfxState) void {
         if (self.device) |device| {
-            if (self.drawing) |handle| device.destroyRenderPipeline(handle);
+            if (self.drawing_pipeline) |handle| device.destroyRenderPipeline(handle);
             if (self.simulation_pipeline) |handle| device.destroyComputePipeline(handle);
             if (self.drawing_pipeline_layout) |handle| device.destroyPipelineLayout(handle);
             if (self.simulation_pipeline_layout) |handle| device.destroyPipelineLayout(handle);

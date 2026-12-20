@@ -112,6 +112,16 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     fog_of_war_mod.addImport("graphics", graphics_mod);
     fog_of_war_mod.addImport("prism", prism_mod);
 
+    // GPU-first, standalone visual plugin: compute simulation + HDR instanced render.
+    const vfx_lab_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/vfx-lab/plugin.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    vfx_lab_mod.addImport("engine", engine_mod);
+    vfx_lab_mod.addImport("graphics", graphics_mod);
+    vfx_lab_mod.addImport("prism", prism_mod);
+
     const advanced_navigation_tests = addHeadlessPluginExample(
         b,
         target,
@@ -1250,6 +1260,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     visual_prism_mod.addImport("dev_tools", dev_tools_mod);
     visual_prism_mod.addImport("prism", prism_mod);
     visual_prism_mod.addImport("fog_of_war", fog_of_war_mod);
+    visual_prism_mod.addImport("vfx_lab", vfx_lab_mod);
     visual_prism_mod.addImport("helios", helios_mod);
 
     const visual_prism_exe = b.addExecutable(.{
@@ -1261,6 +1272,12 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_visual_prism = addVisualRun(b, target, visual_prism_exe, wgpu_missing);
     const run_visual_prism_step = b.step("run-visual-prism", "Open the Visual Prism Stage 01+02 Showcase");
     run_visual_prism_step.dependOn(&run_visual_prism.step);
+
+    // Same existing world, optional GPU VFX plugin enabled for physical GPU visual review.
+    const run_visual_vfx = addVisualRun(b, target, visual_prism_exe, wgpu_missing);
+    run_visual_vfx.setEnvironmentVariable("ZENGY_VISUAL_VFX", "1");
+    const run_visual_vfx_step = b.step("run-visual-vfx", "View the GPU compute and instanced HDR energy trail plugin");
+    run_visual_vfx_step.dependOn(&run_visual_vfx.step);
 
     // Builds and installs only the examples already running on wgpu (plus runtime DLLs), without the SDL GPU ones.
     for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_pbr_exe, visual_city_exe, visual_prism_exe, visual_custom_mat_exe }) |exe| {
