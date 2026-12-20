@@ -790,7 +790,9 @@ pub const PbrRenderer = struct {
             .frame_epoch = current.epoch,
             .frame = input,
             .scene_color = scene_color,
+            .scene_color_format = if (scene_color != null) hdr_format else null,
             .depth = depth,
+            .depth_format = if (depth != null) gpu_objects.depth_format else null,
         };
         _ = try service.executeExtensions(&context);
     }
@@ -4628,6 +4630,10 @@ pub const PbrRenderer = struct {
         } else {
             try self.autoExposure(input, g, scene, pre_log2);
         }
+
+        // Allow third-party HDR VFX after temporal effects but before the bloom threshold.
+        // This is the preferred point for emissive particles/ribbons that must glow.
+        try self.executePrismPoint(input, prism_frame, .before_bloom, scene.view, depth_view);
 
         // 5. Bloom: downsample chain, then additive upsample back to the first level.
         if (pp.bloom.enabled) {}

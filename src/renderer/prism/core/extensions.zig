@@ -1,7 +1,7 @@
 //! Stage 10 Render Extension Hooks & Quality Presets (`src/renderer/prism/core/extensions.zig`).
 //!
 //! Provides versioned third-party render pass extension points (`before_opaque`,
-//! `after_opaque`, `before_tonemap`, `after_tonemap`) with scoped owner revocation,
+//! `after_opaque`, `before_bloom`, `before_tonemap`, `after_tonemap`) with scoped owner revocation,
 //! plus the canonical Prism quality preset matrix (`low`, `medium`, `high`, `ultra`).
 
 const std = @import("std");
@@ -18,7 +18,20 @@ pub const RenderHookPoint = enum(u8) {
     after_opaque = 1,
     before_tonemap = 2,
     after_tonemap = 3,
+    /// HDR effects after temporal resolve, before bloom. Appended to preserve old enum values.
+    before_bloom = 4,
 };
+
+/// Semantic order of hook points (the enum's numeric values remain ABI-stable).
+pub fn hookPointOrder(point: RenderHookPoint) u8 {
+    return switch (point) {
+        .before_opaque => 0,
+        .after_opaque => 1,
+        .before_bloom => 2,
+        .before_tonemap => 3,
+        .after_tonemap => 4,
+    };
+}
 
 /// A resource the renderer exposes at a plugin hook point.
 pub const ExtensionResource = enum(u8) { scene_color, depth, frame_color };
@@ -44,8 +57,11 @@ pub const RenderExtensionContext = struct {
     frame: *graphics.frame.FrameInput,
     /// Current HDR scene attachment at scene hook points; absent after tonemapping.
     scene_color: ?gpu.TextureViewHandle = null,
+    /// Actual HDR format supplied by the renderer; no need to hardcode it in plugins.
+    scene_color_format: ?gpu.TextureFormat = null,
     /// Current depth attachment where PBR has made it available.
     depth: ?gpu.TextureViewHandle = null,
+    depth_format: ?gpu.TextureFormat = null,
 
     /// Attach a plugin draw directly to the live HDR scene, without clearing it.
     /// Use only at scene hook points; late overlays must use frame.colorAttachment().
@@ -199,7 +215,7 @@ pub const ExtensionRegistry = struct {
                 if (std.mem.eql(u8, previous, dependency)) return error.DuplicateRenderHookDependency;
             }
             const earlier = self.findHook(dependency) orelse return error.UnknownRenderHookDependency;
-            if (@intFromEnum(earlier.point) > @intFromEnum(hook.point))
+            if (hookPointOrder(earlier.point) > hookPointOrder(hook.point))
                 return error.InvalidRenderHookDependencyOrder;
         }
 
@@ -327,7 +343,7 @@ pub const ExtensionRegistry = struct {
     }
 
     fn lessThan(_: void, a: RenderExtensionHook, b: RenderExtensionHook) bool {
-        if (a.point != b.point) return @backingInt(a.point) < @backingInt(b.point);
+        if (a.point != b.point) return hookPointOrder(a.point) < hookPointOrder(b.point);
         if (a.priority != b.priority) return a.priority < b.priority;
         return std.mem.lessThan(u8, a.id, b.id);
     }
@@ -339,7 +355,7 @@ pub const ExtensionRegistry = struct {
             }
             const valid = switch (access.resource) {
                 .scene_color => hook.point != .after_tonemap,
-                .depth => (hook.point == .after_opaque or hook.point == .before_tonemap) and access.mode == .read,
+                .depth => (hook.point == .after_opaque or hook.point == .before_bloom or hook.point == .before_tonemap) and access.mode == .read,
                 .frame_color => hook.point == .after_tonemap and access.mode != .read,
             };
             if (!valid) return error.InvalidExtensionResourceAccess;

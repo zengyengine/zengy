@@ -21,6 +21,7 @@ const Parameters = extern struct {
 /// Persisted by the App; all GPU handles are private to the demo plugin.
 pub const EnergyVfxState = struct {
     device: ?gpu.GpuDevice = null,
+    format: ?gpu.TextureFormat = null,
     particles: ?gpu.BufferHandle = null,
     params: ?gpu.BufferHandle = null,
     simulation_shader: ?gpu.ShaderModuleHandle = null,
@@ -62,6 +63,7 @@ pub const EnergyVfxState = struct {
 
     fn forget(self: *EnergyVfxState) void {
         self.device = null;
+        self.format = null;
         self.particles = null;
         self.params = null;
         self.simulation_shader = null;
@@ -78,14 +80,15 @@ pub const EnergyVfxState = struct {
         self.frame_number = 0;
     }
 
-    fn prepare(self: *EnergyVfxState, device: gpu.GpuDevice) !void {
+    fn prepare(self: *EnergyVfxState, device: gpu.GpuDevice, format: gpu.TextureFormat) !void {
         if (self.device) |prior| {
-            if (prior.ctx == device.ctx and self.drawing_pipeline != null) return;
+            if (prior.ctx == device.ctx and self.format == format and self.drawing_pipeline != null) return;
             if (prior.ctx == device.ctx) self.release() else self.forget();
         }
         if (!device.capabilities().supportsCompute()) return error.ComputeNotSupported;
 
         self.device = device;
+        self.format = format;
         errdefer self.release();
         self.particles = try device.createBuffer(.{
             .label = "vfx particle state",
@@ -152,7 +155,7 @@ pub const EnergyVfxState = struct {
             .label = "vfx glowing particles",
             .layout = self.drawing_pipeline_layout.?,
             .shader = self.drawing_shader.?,
-            .color_targets = &.{.{ .format = .rgba16_float, .blend = gpu.BlendState.additive }},
+            .color_targets = &.{.{ .format = format, .blend = gpu.BlendState.additive }},
             .cull_mode = .none,
         });
     }
@@ -167,14 +170,14 @@ pub const EnergyVfxPlugin = struct {
         try prism.registerPluginHook(app, .{
             .id = "zengy.example.energy_vfx.simulate",
             .owner_id = 0,
-            .point = .after_opaque,
+            .point = .before_bloom,
             .ctx = state,
             .execute = simulate,
         });
         try prism.registerPluginHook(app, .{
             .id = "zengy.example.energy_vfx.draw",
             .owner_id = 0,
-            .point = .after_opaque,
+            .point = .before_bloom,
             .priority = -10,
             .after = &.{"zengy.example.energy_vfx.simulate"},
             .accesses = &.{.{ .resource = .scene_color, .mode = .write }},
@@ -188,7 +191,7 @@ pub const EnergyVfxPlugin = struct {
 fn simulate(raw: ?*anyopaque, hook: *prism.RenderExtensionContext) anyerror!void {
     const state: *EnergyVfxState = @ptrCast(@alignCast(raw.?));
     const device = hook.frame.device;
-    try state.prepare(device);
+    try state.prepare(device, hook.scene_color_format orelse return error.MissingExtensionResource);
     const parameters = Parameters{
         .elapsed = state.elapsed,
         .delta = 1.0 / 60.0,
