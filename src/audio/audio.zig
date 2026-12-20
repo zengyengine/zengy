@@ -58,6 +58,8 @@ pub const AudioPlayer = struct {
     position: [3]f32 = .{ 0, 0, 0 },
     auto_play: bool = true,
     /// Consecutive failed start attempts; `auto_play` is cleared once retries are exhausted.
+    attempted_source: AudioSourceHandle = .invalid,
+    applied_loop: bool = false,
     failed_starts: u8 = 0,
     active_playback: ?AudioPlaybackHandle = null,
     applied_source: AudioSourceHandle = .invalid,
@@ -65,6 +67,14 @@ pub const AudioPlayer = struct {
     applied_paused: bool = false,
     applied_speed: f32 = -1.0,
     applied_pan: f32 = -2.0,
+    /// Terminal structural cleanup intent retained until the World accepts the queued operation.
+    cleanup_pending: bool = false,
+    /// True while a relationship currently rejects despawn cleanup. The intent is retained and
+    /// retried after relation state changes without failing every subsequent frame.
+    cleanup_blocked: bool = false,
+    /// Source and mode recorded when terminal cleanup began; changing either cancels the old intent.
+    cleanup_source: AudioSourceHandle = .invalid,
+    cleanup_mode: PlaybackMode = .once,
 };
 
 /// ECS component marking the active listener position and right vector for spatial audio.
@@ -260,6 +270,9 @@ pub const AudioService = struct {
             return .{ .index = idx, .generation = slot.generation };
         }
 
+        // Every playback slot can be retired once. Reserve matching free-list capacity before
+        // publishing the slot so retirement never loses a reusable index to allocator failure.
+        try self.free_playbacks.ensureTotalCapacity(self.allocator, self.playbacks.items.len + 1);
         const idx: u32 = @intCast(self.playbacks.items.len);
         try self.playbacks.append(self.allocator, .{
             .generation = 1,
@@ -318,9 +331,9 @@ pub const AudioService = struct {
         self.pushFreePlayback(handle.index);
     }
 
-    /// Records a released playback slot for reuse. If the append fails, the slot is simply not reused.
+    /// Records a released playback slot for reuse. Capacity is reserved with each playback slot.
     fn pushFreePlayback(self: *AudioService, index: usize) void {
-        self.free_playbacks.append(self.allocator, @intCast(index)) catch {};
+        self.free_playbacks.appendAssumeCapacity(@intCast(index));
     }
 
     /// Updates playback volume (clamped >= 0). The master volume is applied on top of `volume`.
@@ -380,6 +393,23 @@ fn computeSpatialParams(listener_pos: [3]f32, listener_right: [3]f32, source_pos
     return .{ .gain = gain, .pan = pan };
 }
 
+fn queueAudioDespawn(ctx: *engine.SystemContext, entity: engine.EntityHandle, p: *AudioPlayer) !void {
+    var plan: std.ArrayList(engine.EntityHandle) = .empty;
+    defer plan.deinit(ctx.world.allocator);
+    if (ctx.world.relations.planTargetDespawn(ctx.world.allocator, entity, &plan)) |_| {
+        p.cleanup_blocked = false;
+        try ctx.commands.despawn(entity);
+    } else |err| switch (err) {
+        error.RelationshipTargetInUse => {
+            if (!p.cleanup_blocked) {
+                ctx.diagnostics.log(.warn, "audio", "finished AudioPlayer despawn is blocked by a relationship") catch {};
+            }
+            p.cleanup_blocked = true;
+        },
+        else => return err,
+    }
+}
+
 fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(AudioService) orelse return;
     if (svc.backend == null) return;
@@ -421,6 +451,24 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
     defer pq.deinit();
     while (pq.next()) |row| {
         const p = row.write(AudioPlayer);
+        if (p.cleanup_pending) {
+            if (p.auto_play or p.source != p.cleanup_source or p.settings.mode != p.cleanup_mode) {
+                p.cleanup_pending = false;
+                p.cleanup_blocked = false;
+            } else {
+                switch (p.cleanup_mode) {
+                    .despawn => {
+                        try queueAudioDespawn(ctx, row.entity, p);
+                    },
+                    .remove_component => try ctx.commands.remove(row.entity, AudioPlayer),
+                    else => {
+                        p.cleanup_pending = false;
+                        p.cleanup_blocked = false;
+                    },
+                }
+                if (p.cleanup_pending) continue;
+            }
+        }
         const spatial: SpatialParams = if (p.settings.spatial and listener_pos != null)
             computeSpatialParams(listener_pos.?, listener_right, p.position, p.settings.max_distance)
         else
@@ -430,7 +478,7 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
         const target_pan: f32 = if (p.settings.spatial) spatial.pan else 0.0;
 
         if (p.active_playback) |pb| {
-            if (p.source != p.applied_source) {
+            if (p.source != p.applied_source or p.applied_loop != (p.settings.mode == .loop)) {
                 svc.stop(pb);
                 p.active_playback = null;
             }
@@ -438,6 +486,10 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
 
         const eff_vol = p.settings.volume * spatial_scale;
         if (p.active_playback == null and p.auto_play) {
+            if (p.attempted_source != p.source) {
+                p.failed_starts = 0;
+                p.attempted_source = p.source;
+            }
             var eff = p.settings;
             eff.volume = eff_vol;
             if (svc.playInternal(p.source, eff, true)) |pb| {
@@ -447,6 +499,7 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
                     return err;
                 };
                 p.active_playback = pb;
+                p.applied_loop = p.settings.mode == .loop;
                 p.applied_source = p.source;
                 p.applied_volume = eff_vol;
                 p.applied_paused = p.settings.paused;
@@ -477,8 +530,21 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
                 switch (p.settings.mode) {
                     .once => p.auto_play = false,
                     .loop => {},
-                    .despawn => try ctx.commands.despawn(row.entity),
-                    .remove_component => try ctx.commands.remove(row.entity, AudioPlayer),
+                    .despawn => {
+                        p.auto_play = false;
+                        p.cleanup_pending = true;
+                        p.cleanup_source = p.source;
+                        p.cleanup_mode = .despawn;
+                        try queueAudioDespawn(ctx, row.entity, p);
+                    },
+                    .remove_component => {
+                        p.auto_play = false;
+                        p.cleanup_pending = true;
+                        p.cleanup_blocked = false;
+                        p.cleanup_source = p.source;
+                        p.cleanup_mode = .remove_component;
+                        try ctx.commands.remove(row.entity, AudioPlayer);
+                    },
                 }
             } else {
                 if (@abs(eff_vol - p.applied_volume) > 1e-4) {

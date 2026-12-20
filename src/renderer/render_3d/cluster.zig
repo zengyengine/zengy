@@ -204,8 +204,10 @@ fn sphereScreenBounds(
 /// Grows `buf` to at least `n` elements, keeping existing capacity when it is already large enough.
 fn ensureLen(comptime T: type, allocator: std.mem.Allocator, buf: *[]T, n: usize) !void {
     if (buf.len >= n) return;
+    // Allocate before freeing: on failure `buf` must still own a live buffer, or `deinit` frees it twice.
+    const grown = try allocator.alloc(T, n);
     if (buf.len > 0) allocator.free(buf.*);
-    buf.* = try allocator.alloc(T, n);
+    buf.* = grown;
 }
 
 /// Largest per-cluster level `L` such that `sum(min(total_c, L)) <= budget`, found by binary search.
@@ -424,4 +426,28 @@ pub fn buildClusters(
         .indices = indices,
         .dropped_refs = view.dropped_refs,
     };
+}
+
+test "buildClustersInto keeps the scratch owning live buffers when growing fails" {
+    const identity = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const near: f32 = 0.1;
+    const far: f32 = 100.0;
+    const proj = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, far / (near - far), -1, 0, 0, near * far / (near - far), 0 };
+    const light = pbr.ExtractedPointLight{ .position = .{ 0, 0, -5 }, .color = .{ 1, 1, 1 }, .intensity_lumens = 100, .range = 2, .radius = 0.1, .shadows_enabled = false };
+    const lights: [4]pbr.ExtractedPointLight = @splat(light);
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = failing.allocator();
+    var scratch: ClusterScratch = .{};
+    defer scratch.deinit(allocator);
+
+    _ = try buildClustersInto(&scratch, allocator, identity, proj, near, far, lights[0..1], &.{}, &.{});
+    // Growing the point-bounds buffer from 1 to 4 fails; `deinit` must not free the old buffer a second time.
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, buildClustersInto(&scratch, allocator, identity, proj, near, far, &lights, &.{}, &.{}));
+
+    // The scratch stays usable once memory is available again.
+    failing.fail_index = std.math.maxInt(usize);
+    const view = try buildClustersInto(&scratch, allocator, identity, proj, near, far, &lights, &.{}, &.{});
+    try std.testing.expectEqual(@as(u32, 0), view.dropped_refs);
 }

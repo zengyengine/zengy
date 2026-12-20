@@ -60,6 +60,12 @@ pub const MockBackend = struct {
     step_calls: u32 = 0,
     fail_next_update_collider: bool = false,
     fail_next_update_joint: bool = false,
+    fail_next_update_body: bool = false,
+    fail_next_set_pose: bool = false,
+    fail_next_velocity: bool = false,
+    fail_next_sleep: bool = false,
+    fail_next_wake_up: bool = false,
+    fail_next_set_body_enabled: bool = false,
     last_dt: f32 = 0,
     last_gravity: [3]f32 = .{ 0, 0, 0 },
     caps: physics.BackendCapabilities = .{
@@ -320,6 +326,15 @@ pub const MockBackend = struct {
         }
     }
 
+    fn cbUpdateBodyChecked(ctx: *anyopaque, body_id: u64, update: physics.BodyUpdate) physics.capabilities.PhysicsError!void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.fail_next_update_body) {
+            self.fail_next_update_body = false;
+            return error.BackendFailed;
+        }
+        cbUpdateBody(ctx, body_id, update);
+    }
+
     fn cbCreateCollider(ctx: *anyopaque, body_id: u64, desc: physics.ColliderDesc) anyerror!u64 {
         const self: *MockBackend = @ptrCast(@alignCast(ctx));
         self.create_collider_calls += 1;
@@ -361,9 +376,27 @@ pub const MockBackend = struct {
         if (self.bodies.getPtr(body_id)) |b| b.pose = pose;
     }
 
+    fn cbSetPoseChecked(ctx: *anyopaque, body_id: u64, pose: physics.BodyPose) physics.capabilities.PhysicsError!void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.fail_next_set_pose) {
+            self.fail_next_set_pose = false;
+            return error.BackendFailed;
+        }
+        cbSetPose(ctx, body_id, pose);
+    }
+
     fn cbGetPose(ctx: *anyopaque, body_id: u64) ?physics.BodyPose {
         const self: *const MockBackend = @ptrCast(@alignCast(ctx));
         return if (self.bodies.get(body_id)) |b| b.pose else null;
+    }
+
+    fn cbSetVelocityChecked(ctx: *anyopaque, body_id: u64, vel: physics.Velocity) physics.capabilities.PhysicsError!void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.fail_next_velocity) {
+            self.fail_next_velocity = false;
+            return error.BackendFailed;
+        }
+        cbSetVelocity(ctx, body_id, vel);
     }
 
     fn cbSetVelocity(ctx: *anyopaque, body_id: u64, vel: physics.Velocity) void {
@@ -763,9 +796,27 @@ pub const MockBackend = struct {
         if (self.bodies.getPtr(body_id)) |b| b.is_sleeping = true;
     }
 
+    fn cbSleepChecked(ctx: *anyopaque, body_id: u64) physics.capabilities.PhysicsError!void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.fail_next_sleep) {
+            self.fail_next_sleep = false;
+            return error.BackendFailed;
+        }
+        cbSleep(ctx, body_id);
+    }
+
     fn cbWakeUp(ctx: *anyopaque, body_id: u64) void {
         const self: *MockBackend = @ptrCast(@alignCast(ctx));
         if (self.bodies.getPtr(body_id)) |b| b.is_sleeping = false;
+    }
+
+    fn cbWakeUpChecked(ctx: *anyopaque, body_id: u64) physics.capabilities.PhysicsError!void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.fail_next_wake_up) {
+            self.fail_next_wake_up = false;
+            return error.BackendFailed;
+        }
+        cbWakeUp(ctx, body_id);
     }
 
     fn cbIsSleeping(ctx: *anyopaque, body_id: u64) ?bool {
@@ -798,6 +849,15 @@ pub const MockBackend = struct {
     fn cbSetBodyEnabled(ctx: *anyopaque, body_id: u64, enabled: bool) void {
         const self: *MockBackend = @ptrCast(@alignCast(ctx));
         if (self.bodies.getPtr(body_id)) |b| b.is_enabled = enabled;
+    }
+
+    fn cbSetBodyEnabledChecked(ctx: *anyopaque, body_id: u64, enabled: bool) physics.capabilities.PhysicsError!void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.fail_next_set_body_enabled) {
+            self.fail_next_set_body_enabled = false;
+            return error.BackendFailed;
+        }
+        cbSetBodyEnabled(ctx, body_id, enabled);
     }
 
     fn cbGetBodyState(ctx: *anyopaque, body_id: u64) ?physics.BodyState {
@@ -858,22 +918,28 @@ pub const MockBackend = struct {
         .create_body = cbCreateBody,
         .destroy_body = cbDestroyBody,
         .update_body = cbUpdateBody,
+        .update_body_checked = cbUpdateBodyChecked,
         .create_collider = cbCreateCollider,
         .destroy_collider = cbDestroyCollider,
         .update_collider = cbUpdateCollider,
         .create_shape = cbCreateShape,
         .destroy_shape = cbDestroyShape,
         .set_pose = cbSetPose,
+        .set_pose_checked = cbSetPoseChecked,
         .get_pose = cbGetPose,
         .set_velocity = cbSetVelocity,
+        .set_velocity_checked = cbSetVelocityChecked,
         .get_velocity = cbGetVelocity,
         .apply_force = cbApplyForce,
         .apply_impulse = cbApplyImpulse,
         .sleep = cbSleep,
         .wake_up = cbWakeUp,
+        .sleep_checked = cbSleepChecked,
+        .wake_up_checked = cbWakeUpChecked,
         .is_sleeping = cbIsSleeping,
         .get_body_bounds = cbGetBodyBounds,
         .set_body_enabled = cbSetBodyEnabled,
+        .set_body_enabled_checked = cbSetBodyEnabledChecked,
         .get_body_state = cbGetBodyState,
         .step = cbStep,
         .raycast = cbRaycast,

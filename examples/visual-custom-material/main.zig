@@ -19,6 +19,11 @@ const graphics = zengy.renderer.gpu;
 const window = zengy.platform.window;
 const scene = zengy.scene.graph;
 
+// Separate types give each effect its own material registration.
+const LavaMaterial = struct { tint: [4]f32 = .{ 2.8, 0.32, 0.025, 1 }, time: f32 = 0, scale: f32 = 7, _pad0: f32 = 0, _pad1: f32 = 0 };
+const RadarMaterial = struct { tint: [4]f32 = .{ 0.08, 1.5, 0.45, 1 }, time: f32 = 0, scale: f32 = 5, _pad0: f32 = 0, _pad1: f32 = 0 };
+const CeramicMaterial = struct { tint: [4]f32 = .{ 0.08, 0.55, 0.85, 1 }, time: f32 = 0, scale: f32 = 12, _pad0: f32 = 0, _pad1: f32 = 0 };
+
 const PulseExt = struct {
     tint: [4]f32 = .{ 0.15, 0.9, 1.0, 1.0 },
     speed: f32 = 2.5,
@@ -86,6 +91,8 @@ const DemoState = struct {
     rt: graphics.RenderTargetHandle,
     cam_ent: engine.EntityHandle,
     mat_reg: *render_3d.pbr.MaterialRegistry,
+    lava_h: render_3d.pbr.MaterialHandle,
+    radar_h: render_3d.pbr.MaterialHandle,
     pulse_h: render_3d.pbr.MaterialHandle,
     dissolve_h: render_3d.pbr.MaterialHandle,
     wind_h: render_3d.pbr.MaterialHandle,
@@ -95,9 +102,12 @@ const DemoState = struct {
     water_h: render_3d.pbr.MaterialHandle,
     stylized_water_h: render_3d.pbr.MaterialHandle,
     wind_ent: engine.EntityHandle,
-    cam_pos: [3]f32 = .{ 0.0, 2.8, 8.5 },
-    cam_yaw: f32 = 0.0,
-    cam_pitch: f32 = -0.22,
+    cam_pos: [3]f32 = .{ 2.2, 4.6, 12.8 },
+    cam_yaw: f32 = 0.158,
+    cam_pitch: f32 = -0.256,
+    effect_speed: f32 = 1.0,
+    slower_was_down: bool = false,
+    faster_was_down: bool = false,
     elapsed: f32 = 0.0,
     paused: bool = false,
     p_was_down: bool = false,
@@ -216,7 +226,13 @@ fn demoUpdateSystem(ctx: *engine.SystemContext) !void {
     }
     st.r_was_down = r_down;
 
-    if (!st.paused) st.elapsed += dt;
+    const slower = st.input.isKeyDown(47); // [
+    const faster = st.input.isKeyDown(48); // ]
+    if (slower and !st.slower_was_down) st.effect_speed = @max(0.25, st.effect_speed * 0.5);
+    if (faster and !st.faster_was_down) st.effect_speed = @min(4.0, st.effect_speed * 2.0);
+    st.slower_was_down = slower;
+    st.faster_was_down = faster;
+    if (!st.paused) st.elapsed += dt * st.effect_speed;
 
     // 1. Update Hologram / Pulse ExtendedMaterial
     const pulse = 0.5 + 0.5 * @sin(st.elapsed * 2.5);
@@ -265,6 +281,9 @@ fn demoUpdateSystem(ctx: *engine.SystemContext) !void {
         },
     });
 
+    _ = try st.mat_reg.updateTyped(LavaMaterial, st.lava_h, .{ .time = st.elapsed });
+    _ = try st.mat_reg.updateTyped(RadarMaterial, st.radar_h, .{ .time = st.elapsed });
+
     // 4. Update Iridescent, Plasma & Water materials
     _ = try st.mat_reg.updateTyped(IridescentMaterial, st.iridescent_h, .{ .shift = st.elapsed * 0.8, .intensity = 1.6 });
     _ = try st.mat_reg.updateTyped(PlasmaMaterial, st.plasma_h, .{ .time = st.elapsed, .scale = 4.5 });
@@ -275,8 +294,8 @@ fn demoUpdateSystem(ctx: *engine.SystemContext) !void {
 fn demoRenderSystem(ctx: *engine.SystemContext) !void {
     const st = ctx.resources.get(DemoState) orelse return;
     var hud_buf: [256]u8 = undefined;
-    const hud = std.fmt.bufPrint(&hud_buf, "WESL Showcase ({d} lines) | WASD Move | Q/E Up/Down | Arrows Look | P Pause | R Reload ({d}): {s}", .{
-        st.wesl_line_count,
+    const hud = std.fmt.bufPrint(&hud_buf, "Shader lab | WASD move | Q/E height | Arrows look | P pause | [/] speed {d:.2}x | R reload ({d}): {s}", .{
+        st.effect_speed,
         st.reload_count,
         st.last_diag_msg,
     }) catch "visual-custom-material";
@@ -284,6 +303,7 @@ fn demoRenderSystem(ctx: *engine.SystemContext) !void {
     try st.gfx.submitDrawCommands(st.rt, &.{
         .{ .clear = .{ .r = 0.06, .g = 0.08, .b = 0.12, .a = 1.0 } },
         .{ .text = .{ .x = 20.0, .y = 20.0, .content = hud, .color = .{ .r = 0.92, .g = 0.95, .b = 1.0, .a = 1.0 } } },
+        .{ .text = .{ .x = 20.0, .y = 44.0, .content = "Back row: cellular lava | radar sweep | glazed tiles", .color = .{ .r = 0.65, .g = 0.85, .b = 0.95, .a = 1.0 } } },
     });
     _ = try st.gfx.present(st.rt);
 }
@@ -838,6 +858,42 @@ pub fn main(init: std.process.Init) !void {
         .pipeline = .{ .phase = .transparent, .cull = .none, .casts_shadows = false, .needs_scene_color = true, .needs_scene_depth = true },
     });
 
+    try mat_reg.registerType(LavaMaterial, .{
+        .name = "lava_showcase",
+        .shaders = .{ .vertex = .{ .id = 21 }, .fragment = .{ .id = 22 } },
+        .compiled_fs_wgsl = @embedFile("lava.wgsl"),
+        .bindings = &.{.{ .group = 0, .binding = 3, .kind = .uniform_buffer, .min_size = 32 }},
+        .uniform_layout = .{ .total_size = 32, .fields = &.{
+            .{ .field_name = "tint", .offset = 0, .kind = .vec4f },
+            .{ .field_name = "time", .offset = 16, .kind = .f32 },
+            .{ .field_name = "scale", .offset = 20, .kind = .f32 },
+        } },
+    });
+    try mat_reg.registerType(RadarMaterial, .{
+        .name = "radar_showcase",
+        .shaders = .{ .vertex = .{ .id = 23 }, .fragment = .{ .id = 24 } },
+        .compiled_fs_wgsl = @embedFile("radar.wgsl"),
+        .bindings = &.{.{ .group = 0, .binding = 3, .kind = .uniform_buffer, .min_size = 32 }},
+        .uniform_layout = .{ .total_size = 32, .fields = &.{
+            .{ .field_name = "tint", .offset = 0, .kind = .vec4f },
+            .{ .field_name = "time", .offset = 16, .kind = .f32 },
+            .{ .field_name = "scale", .offset = 20, .kind = .f32 },
+        } },
+    });
+    try mat_reg.registerType(CeramicMaterial, .{
+        .name = "ceramic_showcase",
+        .shaders = .{ .vertex = .{ .id = 25 }, .fragment = .{ .id = 26 } },
+        .compiled_fs_wgsl = @embedFile("ceramic.wgsl"),
+        .bindings = &.{.{ .group = 0, .binding = 3, .kind = .uniform_buffer, .min_size = 32 }},
+        .uniform_layout = .{ .total_size = 32, .fields = &.{
+            .{ .field_name = "tint", .offset = 0, .kind = .vec4f },
+            .{ .field_name = "time", .offset = 16, .kind = .f32 },
+            .{ .field_name = "scale", .offset = 20, .kind = .f32 },
+        } },
+    });
+    const lava_h = try mat_reg.addTyped(LavaMaterial, .{});
+    const radar_h = try mat_reg.addTyped(RadarMaterial, .{});
+    const ceramic_h = try mat_reg.addTyped(CeramicMaterial, .{});
     const pulse_h = try mat_reg.addTyped(PulseMaterial, .{});
     const dissolve_h = try mat_reg.addTyped(DissolveMaterial, .{});
     const wind_h = try mat_reg.addTyped(WindMaterial, .{});
@@ -897,12 +953,24 @@ pub fn main(init: std.process.Init) !void {
     try app.world.set(e4, scene.incremental.GlobalTransform3D, .{});
     try app.world.set(e4, render_3d.MeshRef, .{ .mesh_asset = @bitCast(torus_mesh), .material_handle = toon_h });
 
+    // Back row compares cellular emission, animated radar and tiled ceramic.
+    for ([_]struct { x: f32, mesh: u64, material: render_3d.pbr.MaterialHandle }{
+        .{ .x = -2.5, .mesh = @bitCast(sphere_mesh), .material = lava_h },
+        .{ .x = 0.0, .mesh = @bitCast(cyl_mesh), .material = radar_h },
+        .{ .x = 2.5, .mesh = @bitCast(cube_mesh), .material = ceramic_h },
+    }) |sample| {
+        const entity = try app.world.spawn();
+        try app.world.set(entity, scene.incremental.LocalTransform3D, .{ .translation = .{ sample.x, 0.9, -3.0 } });
+        try app.world.set(entity, scene.incremental.GlobalTransform3D, .{});
+        try app.world.set(entity, render_3d.MeshRef, .{ .mesh_asset = sample.mesh, .material_handle = sample.material });
+    }
+
     const light_ent = try app.world.spawn();
     try app.world.set(light_ent, render_3d.pbr.DirectionalLight, .{ .direction = .{ -0.45, -1.0, -0.35 } });
 
     const cam_ent = try app.world.spawn();
     try app.world.set(cam_ent, camera.Camera, .{});
-    try app.world.set(cam_ent, camera.CameraPose, camera.CameraPose.lookAt(.{ 2.2, 2.6, 6.8 }, .{ 0.0, 0.9, 0.0 }, .{ 0.0, 1.0, 0.0 }));
+    try app.world.set(cam_ent, camera.CameraPose, camera.CameraPose.lookAt(.{ 2.2, 4.6, 12.8 }, .{ 0.0, 0.9, -1.0 }, .{ 0.0, 1.0, 0.0 }));
     try app.world.set(cam_ent, camera.PerspectiveProjection, .{});
 
     const i_entry = try app.services.getService("engine.input", 1);
@@ -955,6 +1023,8 @@ pub fn main(init: std.process.Init) !void {
         .rt = rt,
         .cam_ent = cam_ent,
         .mat_reg = mat_reg,
+        .lava_h = lava_h,
+        .radar_h = radar_h,
         .pulse_h = pulse_h,
         .dissolve_h = dissolve_h,
         .wind_h = wind_h,

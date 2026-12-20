@@ -9,6 +9,15 @@ pub const ShaderStage = enum(u8) {
     compute = 2,
 };
 
+/// Expected host field layout from the shader interface.
+pub const UniformField = struct {
+    name: []const u8,
+    offset: usize,
+    size: usize,
+    alignment: usize,
+    array_stride: ?usize = null,
+};
+
 /// Interface contract for a compiled shader binary, used to catch CPU/GPU struct drift.
 pub const ShaderInterfaceDesc = struct {
     name: []const u8,
@@ -18,11 +27,35 @@ pub const ShaderInterfaceDesc = struct {
     sampler_count: u8 = 0,
     storage_buffer_count: u8 = 0,
     vertex_stride: usize = 0,
+    uniform_fields: []const UniformField = &.{},
 };
 
-/// Validates at comptime that a Zig extern uniform struct matches a shader manifest byte size.
+/// Validates size and any explicitly described field offsets, sizes and alignments.
 pub fn validateUniformLayout(comptime T: type, desc: ShaderInterfaceDesc) bool {
-    return @sizeOf(T) == desc.uniform_bytes;
+    if (@sizeOf(T) != desc.uniform_bytes) return false;
+    for (desc.uniform_fields, 0..) |field, index| {
+        if (field.alignment == 0 or field.offset % field.alignment != 0) return false;
+        if (field.offset > desc.uniform_bytes or field.size > desc.uniform_bytes - field.offset) return false;
+        for (desc.uniform_fields[0..index]) |previous| {
+            if (std.mem.eql(u8, previous.name, field.name)) return false;
+        }
+        var found = false;
+        inline for (@typeInfo(T).@"struct".field_names) |field_name| {
+            const Field = @FieldType(T, field_name);
+            if (std.mem.eql(u8, field_name, field.name)) {
+                found = true;
+                if (@offsetOf(T, field_name) != field.offset or @sizeOf(Field) != field.size) return false;
+                if (field.array_stride) |stride| {
+                    switch (@typeInfo(Field)) {
+                        .array => |array| if (@sizeOf(array.child) != stride) return false,
+                        else => return false,
+                    }
+                }
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
 }
 
 /// Deterministic pipeline cache key covering shader, format, raster, blend, and feature state.
@@ -122,3 +155,20 @@ pub const RetirementQueue = struct {
         return self.entries.items.len;
     }
 };
+
+test "uniform layout checks field offsets and array strides" {
+    const Uniform = extern struct { color: [4]f32, values: [4]f32 };
+    const fields = [_]UniformField{
+        .{ .name = "color", .offset = 0, .size = 16, .alignment = 16, .array_stride = 4 },
+        .{ .name = "values", .offset = 16, .size = 16, .alignment = 16 },
+    };
+    var desc = ShaderInterfaceDesc{ .name = "test", .stage = .vertex, .uniform_bytes = 32, .uniform_fields = &fields };
+    try std.testing.expect(validateUniformLayout(Uniform, desc));
+    var invalid = fields;
+    invalid[0].offset = 16;
+    desc.uniform_fields = &invalid;
+    try std.testing.expect(!validateUniformLayout(Uniform, desc));
+    invalid = fields;
+    invalid[0].array_stride = 16;
+    try std.testing.expect(!validateUniformLayout(Uniform, desc));
+}

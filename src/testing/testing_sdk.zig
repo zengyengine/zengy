@@ -14,7 +14,7 @@ pub const TestDriver = driver.TestDriver;
 pub const Scenario = driver.Scenario;
 pub const CaptureService = capture.CaptureService;
 
-pub const MODULE_OWNER_ID: u64 = 2013;
+pub const MODULE_OWNER_ID: u64 = 2024;
 
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));

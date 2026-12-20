@@ -133,6 +133,11 @@ pub const TextureFormat = enum {
         };
     }
 
+    /// Returns true if the texture format uses sRGB color encoding/decoding.
+    pub fn isSrgb(self: TextureFormat) bool {
+        return self == .rgba8_unorm_srgb or self == .bgra8_unorm_srgb;
+    }
+
     /// Bytes per texel for uncompressed color formats; 0 for depth formats (not directly copyable).
     pub fn bytesPerTexel(self: TextureFormat) u32 {
         return switch (self) {
@@ -299,6 +304,19 @@ pub const PrimitiveTopology = enum { point_list, line_list, line_strip, triangle
 pub const CullMode = enum { none, front, back };
 pub const FrontFace = enum { ccw, cw };
 pub const IndexFormat = enum { uint16, uint32 };
+/// ABI layout consumed by `drawIndexedIndirect`: five 32-bit index-draw arguments.
+pub const DrawIndexedIndirectArgs = extern struct {
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+};
+comptime {
+    if (@sizeOf(DrawIndexedIndirectArgs) != 20) @compileError("indexed indirect draw argument ABI must be 20 bytes");
+}
+
+pub const draw_indexed_indirect_args_size: u64 = @sizeOf(DrawIndexedIndirectArgs);
 pub const BlendFactor = enum { zero, one, src, one_minus_src, src_alpha, one_minus_src_alpha, dst, one_minus_dst, dst_alpha, one_minus_dst_alpha, constant, one_minus_constant };
 pub const BlendOperation = enum { add, subtract, reverse_subtract, min, max };
 
@@ -543,6 +561,7 @@ pub const Command = union(enum) {
     draw: struct { vertex_count: u32, instance_count: u32 = 1, first_vertex: u32 = 0, first_instance: u32 = 0 },
     draw_indexed: struct { index_count: u32, instance_count: u32 = 1, first_index: u32 = 0, base_vertex: i32 = 0, first_instance: u32 = 0 },
     draw_indirect: struct { buffer: BufferHandle, offset: u64 },
+    draw_indexed_indirect: struct { buffer: BufferHandle, offset: u64 },
     dispatch: struct { x: u32, y: u32 = 1, z: u32 = 1 },
     dispatch_indirect: struct { buffer: BufferHandle, offset: u64 },
     copy_buffer_to_buffer: struct { src: BufferHandle, src_offset: u64, dst: BufferHandle, dst_offset: u64, size: u64 },
@@ -682,9 +701,31 @@ pub const CommandRecorder = struct {
         try self.push(.{ .draw_indexed = .{ .index_count = index_count, .instance_count = instance_count, .first_index = first_index, .base_vertex = base_vertex, .first_instance = first_instance } });
     }
 
+    /// Records a non-indexed indirect draw. `buffer` must have `.indirect` usage and contain a 16-byte draw record.
+    pub fn drawIndirect(self: *CommandRecorder, buffer: BufferHandle, offset: u64) !void {
+        if (!self.open_render_pass) return error.NoOpenRenderPass;
+        try self.push(.{ .draw_indirect = .{ .buffer = buffer, .offset = offset } });
+    }
+
+    /// Records an indexed draw whose five 32-bit arguments are read from an indirect buffer.
+    /// `buffer` must have `.indirect` usage and contain a full `DrawIndexedIndirectArgs` at `offset`;
+    /// providers validate those properties when replaying the command. The offset must be 4-byte aligned.
+    pub fn drawIndexedIndirect(self: *CommandRecorder, buffer: BufferHandle, offset: u64) !void {
+        if (!self.open_render_pass) return error.NoOpenRenderPass;
+        if (offset % 4 != 0) return error.Unaligned;
+        if (offset > std.math.maxInt(u64) - draw_indexed_indirect_args_size) return error.OutOfBounds;
+        try self.push(.{ .draw_indexed_indirect = .{ .buffer = buffer, .offset = offset } });
+    }
+
     pub fn dispatch(self: *CommandRecorder, x: u32, y: u32, z: u32) !void {
         if (!self.open_compute_pass) return error.NoOpenComputePass;
         try self.push(.{ .dispatch = .{ .x = x, .y = y, .z = z } });
+    }
+
+    /// Records an indirect compute dispatch. `buffer` must have `.indirect` usage and contain a 12-byte dispatch record.
+    pub fn dispatchIndirect(self: *CommandRecorder, buffer: BufferHandle, offset: u64) !void {
+        if (!self.open_compute_pass) return error.NoOpenComputePass;
+        try self.push(.{ .dispatch_indirect = .{ .buffer = buffer, .offset = offset } });
     }
 
     pub fn copyBufferToBuffer(self: *CommandRecorder, src: BufferHandle, src_offset: u64, dst: BufferHandle, dst_offset: u64, size: u64) !void {
@@ -919,7 +960,9 @@ test "recorder enforces pass structure and copies borrowed slices" {
     defer rec.deinit();
 
     try std.testing.expectError(error.NoOpenRenderPass, rec.draw(3, 1, 0, 0));
+    try std.testing.expectError(error.NoOpenRenderPass, rec.drawIndirect(.{ .index = 0, .generation = 1 }, 0));
     try std.testing.expectError(error.NoOpenComputePass, rec.dispatch(1, 1, 1));
+    try std.testing.expectError(error.NoOpenComputePass, rec.dispatchIndirect(.{ .index = 0, .generation = 1 }, 0));
 
     {
         var attachments = [_]ColorAttachment{.{ .target = .swapchain }};
@@ -928,15 +971,39 @@ test "recorder enforces pass structure and copies borrowed slices" {
     }
     try std.testing.expectError(error.PassAlreadyOpen, rec.beginComputePass(.{}));
     try rec.draw(3, 1, 0, 0);
+    try rec.drawIndirect(.{ .index = 4, .generation = 2 }, 16);
     try std.testing.expectError(error.PassStillOpen, rec.finish());
     try rec.endRenderPass();
     try rec.finish();
 
-    try std.testing.expectEqual(@as(usize, 3), rec.slice().len);
+    try std.testing.expectEqual(@as(usize, 4), rec.slice().len);
     try std.testing.expectEqual(LoadOp.clear, rec.slice()[0].begin_render_pass.color_attachments[0].load);
 
     rec.reset();
     try std.testing.expectEqual(@as(usize, 0), rec.slice().len);
+
+    try rec.beginComputePass(.{});
+    try rec.dispatchIndirect(.{ .index = 5, .generation = 1 }, 8);
+    try rec.endComputePass();
+    try rec.finish();
+    try std.testing.expectEqual(@as(u64, 8), rec.slice()[1].dispatch_indirect.offset);
+}
+
+test "recorder validates indexed indirect draw state, alignment and ABI size" {
+    var rec = CommandRecorder.init(std.testing.allocator);
+    defer rec.deinit();
+
+    const args_buffer: BufferHandle = .{ .index = 3, .generation = 2 };
+    try std.testing.expectEqual(@as(u64, 20), draw_indexed_indirect_args_size);
+    try std.testing.expectError(error.NoOpenRenderPass, rec.drawIndexedIndirect(args_buffer, 0));
+    try rec.beginRenderPass(.{ .color_attachments = &.{.{ .target = .swapchain }} });
+    try std.testing.expectError(error.Unaligned, rec.drawIndexedIndirect(args_buffer, 2));
+    try rec.drawIndexedIndirect(args_buffer, 4);
+    try rec.endRenderPass();
+    try rec.finish();
+
+    try std.testing.expectEqual(args_buffer, rec.slice()[1].draw_indexed_indirect.buffer);
+    try std.testing.expectEqual(@as(u64, 4), rec.slice()[1].draw_indexed_indirect.offset);
 }
 
 test "aligned row pitch and format sizes" {
@@ -945,4 +1012,9 @@ test "aligned row pitch and format sizes" {
     try std.testing.expectEqual(@as(u32, 512), alignedBytesPerRow(257));
     try std.testing.expectEqual(@as(u32, 8), TextureFormat.rgba16_float.bytesPerTexel());
     try std.testing.expect(TextureFormat.depth32_float.isDepth());
+    try std.testing.expect(TextureFormat.rgba8_unorm_srgb.isSrgb());
+    try std.testing.expect(TextureFormat.bgra8_unorm_srgb.isSrgb());
+    try std.testing.expect(!TextureFormat.rgba8_unorm.isSrgb());
+    try std.testing.expect(!TextureFormat.bgra8_unorm.isSrgb());
+    try std.testing.expect(!TextureFormat.rgba16_float.isSrgb());
 }

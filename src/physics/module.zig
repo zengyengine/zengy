@@ -8,9 +8,10 @@ const config_mod = @import("config.zig");
 const cabi = @import("backend/cabi.zig");
 const physics_world = @import("world/physics_world.zig");
 const sync = @import("systems/sync.zig");
+const owner = @import("owner.zig");
 
-/// Owner ID used when registering physics services, components, and systems.
-pub const MODULE_OWNER_ID: u64 = 2012;
+/// Owner ID used when registering physics services, components, and systems. See `owner.zig`.
+pub const MODULE_OWNER_ID: u64 = owner.MODULE_OWNER_ID;
 
 fn accessPair(comptime comps: anytype, comptime ress: anytype) []const []const u8 {
     return comptime blk: {
@@ -29,7 +30,6 @@ fn buildModule(raw_app: *anyopaque) !void {
 
     _ = try app.registerComponent(LocalTransform3D);
     _ = try app.registerComponent(scene.incremental.PresentationTransform3D);
-    _ = try app.registerComponent(scene.Parent);
     _ = try app.registerComponent(components.RigidBody);
     _ = try app.registerComponent(components.Collider);
     _ = try app.registerComponent(components.ColliderOf);
@@ -58,7 +58,6 @@ fn buildModule(raw_app: *anyopaque) !void {
     try app.world.enableChangeTracking(components.RigidBody);
     try app.world.enableChangeTracking(components.Collider);
     try app.world.enableChangeTracking(components.ColliderOf);
-    try app.world.enableChangeTracking(scene.Parent);
     try app.world.enableChangeTracking(components.Velocity);
     try app.world.enableChangeTracking(components.GravityScale);
     try app.world.enableChangeTracking(components.MassProperties);
@@ -135,7 +134,6 @@ fn buildModule(raw_app: *anyopaque) !void {
         .reads = engine.access.components(.{
             components.RigidBody,
             LocalTransform3D,
-            scene.Parent,
             components.PhysicsBodyHandle,
             components.PhysicsJointHandle,
             components.Collider,
@@ -162,14 +160,13 @@ fn buildModule(raw_app: *anyopaque) !void {
         .stage = .fixed_update,
         .run = sync.physicsHookAnchorSystem,
     });
-    try app.addSystem(.{
+    // Typed: the signature derives the step's access (writes PhysicsService, reads Time).
+    try app.addTypedSystem(.{
         .name = "physics.step",
         .sets = &.{sync.SetStep.name},
         .before_sets = &.{sync.SetSyncOut.name},
         .stage = .fixed_update,
-        .writes = engine.access.resources(.{physics_world.PhysicsService}),
-        .run = sync.physicsStepSystem,
-    });
+    }, sync.physicsStepTypedSystem);
     try app.addSystem(.{
         .name = "physics.sync_out",
         .sets = &.{sync.SetSyncOut.name},

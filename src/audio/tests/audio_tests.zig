@@ -5,6 +5,10 @@ const testing = std.testing;
 const engine = @import("engine");
 const audio = @import("audio");
 
+const AudioCleanupGuard = struct {
+    pub const relationship = .{ .on_target_despawn = .reject };
+};
+
 const MockAudioBackend = struct {
     next_src: u64 = 1,
     next_pb: u64 = 100,
@@ -122,6 +126,44 @@ test "AudioService plays AudioPlayer, applies spatial gain, and despawns on fini
     try testing.expectEqual(@as(usize, 0), mock.active_sources);
 }
 
+test "finished despawn retries a blocked cleanup without failing every frame" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(audio.module());
+    try app.registerRelationship(AudioCleanupGuard);
+    try app.initialize();
+
+    var mock = MockAudioBackend{};
+    const svc = app.resources.get(audio.AudioService).?;
+    svc.setBackend(mock.vtable());
+    const source = try svc.loadFromBytes("RIFFmock", .wav);
+    const guard = try app.world.spawn();
+    const emitter = try app.world.spawn();
+    try app.world.set(emitter, audio.AudioPlayer, .{ .source = source, .settings = .{ .mode = .despawn } });
+    _ = try app.world.relations.connect(AudioCleanupGuard, guard, emitter);
+
+    try app.tick(1.0 / 60.0);
+    mock.finished = true;
+    try app.tick(1.0 / 60.0);
+    try testing.expect(app.world.isAlive(emitter));
+    try testing.expectEqual(@as(usize, 0), mock.active_playbacks);
+    try testing.expectEqual(@as(usize, 1), mock.play_calls);
+    const first_cleanup = app.world.getConst(emitter, audio.AudioPlayer).?;
+    try testing.expect(first_cleanup.cleanup_pending);
+    try testing.expect(first_cleanup.cleanup_blocked);
+
+    for (0..200) |_| try app.tick(1.0 / 60.0);
+    const player = app.world.getConst(emitter, audio.AudioPlayer).?;
+    try testing.expect(player.cleanup_pending);
+    try testing.expect(player.cleanup_blocked);
+    try testing.expectEqual(@as(usize, 1), mock.play_calls);
+
+    try testing.expect(try app.world.relations.disconnect(AudioCleanupGuard, guard, emitter));
+    try app.tick(1.0 / 60.0);
+    try testing.expect(!app.world.isAlive(emitter));
+    try testing.expectEqual(@as(usize, 1), mock.play_calls);
+}
+
 test "setMasterVolume re-applies the master gain to live manual and component voices" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
@@ -214,6 +256,31 @@ test "collectFinished reclaims finished manual playbacks and leaves live ones" {
     try testing.expectEqual(@as(usize, 1), mock.active_playbacks);
 }
 
+test "audio playback slots follow peak concurrency across repeated voice churn" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(audio.module());
+    try app.initialize();
+    var mock = MockAudioBackend{};
+    const service = app.resources.get(audio.AudioService).?;
+    service.setBackend(mock.vtable());
+    const source = try service.loadFromBytes("RIFFmock", .wav);
+
+    var stale: ?audio.AudioPlaybackHandle = null;
+    for (0..10_000) |_| {
+        const playback = try service.play(source, .{});
+        if (stale) |old| {
+            service.stop(old);
+            try testing.expectEqual(@as(usize, 1), mock.active_playbacks);
+        }
+        service.stop(playback);
+        stale = playback;
+    }
+    try testing.expectEqual(@as(usize, 1), service.playbacks.items.len);
+    try testing.expectEqual(@as(usize, 1), service.free_playbacks.items.len);
+    try testing.expectEqual(@as(usize, 0), mock.active_playbacks);
+}
+
 test "non-spatial AudioPlayer re-centers the pan left by a spatial voice" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
@@ -288,4 +355,32 @@ test "a released playback slot is reused and its old handle stays invalid" {
     try testing.expect(svc.isFinished(first));
     try testing.expect(!svc.isFinished(second));
     try testing.expectEqual(@as(usize, 1), mock.active_playbacks);
+}
+
+test "watering two beds shares one source with independent spatial voices" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(audio.module());
+    try app.initialize();
+    var backend = MockAudioBackend{};
+    const service = app.resources.get(audio.AudioService).?;
+    service.setBackend(backend.vtable());
+    defer service.setBackend(null);
+    const source = try service.loadFromBytes("RIFFmock", .wav);
+    for (0..2) |index| {
+        const bed = try app.world.spawn();
+        try app.world.set(bed, audio.AudioPlayer, .{
+            .source = source,
+            .position = .{ @floatFromInt(index * 5), 0, 0 },
+            .settings = .{ .volume = 0.5, .spatial = true, .mode = .despawn },
+        });
+    }
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(usize, 1), backend.active_sources);
+    try testing.expectEqual(@as(usize, 2), backend.active_playbacks);
+    backend.finished = true;
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(usize, 0), backend.active_playbacks);
+    try testing.expect(service.unloadSource(source));
+    try testing.expectEqual(@as(usize, 0), backend.active_sources);
 }

@@ -48,27 +48,41 @@ test "plugin reflection registrations are rejected during cleanup" {
 
 var module_stop_seen = false;
 var abi_unload_seen = false;
-var abi_unloaded_before_module_stop = false;
-var rollback_saw_abi_unloaded = false;
+var rollback_saw_provider_active = false;
 var abi_stop_seen = false;
+var module_stop_saw_provider_service = false;
+var provider_stopped_after_module_stop = false;
+var audit_host_api: ?*const engine.abi.AEHostApi = null;
+var audit_service_value: u32 = 42;
 
 const AuditAbiPlugin = struct {
-    fn load(_: *const engine.abi.AEHostApi, out_state: *?*anyopaque) callconv(.c) i32 {
+    fn load(host_api: *const engine.abi.AEHostApi, out_state: *?*anyopaque) callconv(.c) i32 {
+        audit_host_api = host_api;
         out_state.* = null;
         return @backingInt(engine.abi.AEStatus.ok);
     }
 
     fn start(_: ?*anyopaque) callconv(.c) i32 {
-        return @backingInt(engine.abi.AEStatus.ok);
+        const host_api = audit_host_api orelse return @backingInt(engine.abi.AEStatus.err);
+        return host_api.register_service.?(
+            host_api.host_context,
+            engine.abi.AEStringView.fromSlice("tests.audit.native_provider"),
+            1,
+            0,
+            &audit_service_value,
+            @sizeOf(u32),
+            1,
+        );
     }
 
     fn stop(_: ?*anyopaque) callconv(.c) void {
         abi_stop_seen = true;
+        provider_stopped_after_module_stop = module_stop_seen;
     }
 
     fn unload(_: ?*anyopaque) callconv(.c) void {
         abi_unload_seen = true;
-        abi_unloaded_before_module_stop = !module_stop_seen;
+        audit_host_api = null;
     }
 };
 
@@ -86,9 +100,11 @@ const audit_abi_api = engine.abi.AEPluginApi{
 fn resetAbiLifecycleProbe() void {
     module_stop_seen = false;
     abi_unload_seen = false;
-    abi_unloaded_before_module_stop = false;
-    rollback_saw_abi_unloaded = false;
+    rollback_saw_provider_active = false;
     abi_stop_seen = false;
+    module_stop_saw_provider_service = false;
+    provider_stopped_after_module_stop = false;
+    audit_host_api = null;
 }
 
 fn loadAuditAbiPlugin(app: *engine.App) !void {
@@ -102,9 +118,9 @@ fn buildAndFailAfterLoadingAbi(raw: *anyopaque) anyerror!void {
     return error.AuditBuildFailure;
 }
 
-fn rollbackChecksAbiWasUnloaded(raw: *anyopaque) void {
-    _ = appFromRaw(raw);
-    rollback_saw_abi_unloaded = abi_unload_seen;
+fn rollbackChecksProviderIsAvailable(raw: *anyopaque) void {
+    const app = appFromRaw(raw);
+    rollback_saw_provider_active = providerServiceAvailable(app);
 }
 
 fn buildWithAbi(raw: *anyopaque) anyerror!void {
@@ -115,17 +131,95 @@ fn failStart(_: *anyopaque) anyerror!void {
     return error.AuditStartFailure;
 }
 
-fn stopChecksAbiWasUnloaded(raw: *anyopaque) void {
+fn stopChecksProviderIsAvailable(raw: *anyopaque) void {
     const app = appFromRaw(raw);
     module_stop_seen = true;
-    if (app.plugin_host != null or !abi_stop_seen or !abi_unload_seen or !abi_unloaded_before_module_stop) {
-        module_stop_seen = false;
-    }
+    module_stop_saw_provider_service = providerServiceAvailable(app);
+}
+
+fn providerServiceAvailable(app: *engine.App) bool {
+    if (app.plugin_host == null) return false;
+    _ = app.services.getService("tests.audit.native_provider", 1) catch return false;
+    return true;
 }
 
 fn noopBuild(_: *anyopaque) anyerror!void {}
 
-test "dynamic plugins unload before rollback when a module build fails" {
+var static_module_started = false;
+var pre_start_hook_seen = false;
+
+fn markStaticModuleStarted(_: *anyopaque) anyerror!void {
+    static_module_started = true;
+}
+
+fn loadAbiBeforeStaticStart(app: *engine.App, _: *anyopaque) anyerror!void {
+    pre_start_hook_seen = !static_module_started;
+    try loadAuditAbiPlugin(app);
+}
+
+fn loadAbiAndFailBeforeStaticStart(app: *engine.App, _: *anyopaque) anyerror!void {
+    try loadAuditAbiPlugin(app);
+    return error.AuditPreStartFailure;
+}
+
+test "pre-start hook loads native providers before static module start" {
+    resetAbiLifecycleProbe();
+    static_module_started = false;
+    pre_start_hook_seen = false;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(.{
+        .descriptor = .{ .id = "tests.audit.pre_start_order", .version = "1" },
+        .build = noopBuild,
+        .start = markStaticModuleStarted,
+    });
+    try app.initializeWithPreStart(loadAbiBeforeStaticStart, @ptrCast(&app));
+    try testing.expect(pre_start_hook_seen);
+    try testing.expect(static_module_started);
+    try testing.expect(abi_stop_seen == false);
+    app.shutdown();
+    try testing.expect(abi_stop_seen);
+}
+
+test "static consumer stops while its native provider service is still active" {
+    resetAbiLifecycleProbe();
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(.{
+        .descriptor = .{ .id = "tests.audit.native_consumer_shutdown", .version = "1" },
+        .build = noopBuild,
+        .stop = stopChecksProviderIsAvailable,
+    });
+    try app.initializeWithPreStart(loadAbiBeforeStaticStart, @ptrCast(&app));
+    try testing.expect(app.services.hasService("tests.audit.native_provider", 1));
+
+    app.shutdown();
+
+    try testing.expect(module_stop_seen);
+    try testing.expect(module_stop_saw_provider_service);
+    try testing.expect(provider_stopped_after_module_stop);
+    try testing.expect(abi_unload_seen);
+    try testing.expect(!app.services.hasService("tests.audit.native_provider", 1));
+    try testing.expect(app.plugin_host == null);
+}
+
+test "pre-start hook failure rolls back modules before unloading providers" {
+    resetAbiLifecycleProbe();
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(.{
+        .descriptor = .{ .id = "tests.audit.pre_start_rollback", .version = "1" },
+        .build = noopBuild,
+        .stop = stopChecksProviderIsAvailable,
+    });
+    try testing.expectError(error.AuditPreStartFailure, app.initializeWithPreStart(loadAbiAndFailBeforeStaticStart, @ptrCast(&app)));
+    try testing.expect(abi_unload_seen);
+    try testing.expect(module_stop_seen);
+    try testing.expect(module_stop_saw_provider_service);
+    try testing.expect(provider_stopped_after_module_stop);
+}
+
+test "dynamic plugins unload after rollback when a module build fails" {
     resetAbiLifecycleProbe();
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
@@ -136,7 +230,7 @@ test "dynamic plugins unload before rollback when a module build fails" {
             .provides_capabilities = &.{"tests.audit.build_provider/1"},
         },
         .build = noopBuild,
-        .stop = stopChecksAbiWasUnloaded,
+        .stop = stopChecksProviderIsAvailable,
     });
     try app.registerModule(.{
         .descriptor = .{
@@ -145,18 +239,17 @@ test "dynamic plugins unload before rollback when a module build fails" {
             .required_capabilities = &.{"tests.audit.build_provider/1"},
         },
         .build = buildAndFailAfterLoadingAbi,
-        .rollback = rollbackChecksAbiWasUnloaded,
+        .rollback = rollbackChecksProviderIsAvailable,
     });
     try testing.expectError(error.AuditBuildFailure, app.initialize());
     try testing.expect(abi_unload_seen);
-    try testing.expect(rollback_saw_abi_unloaded);
+    try testing.expect(rollback_saw_provider_active);
     try testing.expect(abi_stop_seen);
-    try testing.expect(module_stop_seen);
-    try testing.expect(abi_unloaded_before_module_stop);
+    try testing.expect(provider_stopped_after_module_stop);
     try testing.expect(app.plugin_host == null);
 }
 
-test "dynamic plugins unload before module stops when a module start fails" {
+test "dynamic plugins unload after module stops when a module start fails" {
     resetAbiLifecycleProbe();
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
@@ -164,31 +257,33 @@ test "dynamic plugins unload before module stops when a module start fails" {
         .descriptor = .{ .id = "tests.audit.start_failure", .version = "1" },
         .build = buildWithAbi,
         .start = failStart,
-        .stop = stopChecksAbiWasUnloaded,
+        .stop = stopChecksProviderIsAvailable,
     });
     try testing.expectError(error.AuditStartFailure, app.initialize());
     try testing.expect(abi_unload_seen);
-    try testing.expect(abi_unloaded_before_module_stop);
     try testing.expect(module_stop_seen);
+    try testing.expect(module_stop_saw_provider_service);
+    try testing.expect(provider_stopped_after_module_stop);
     try testing.expect(app.plugin_host == null);
 }
 
-test "dynamic plugins unload before module stops when a pending override fails" {
+test "dynamic plugins unload after module stops when a pending override fails" {
     resetAbiLifecycleProbe();
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
     try app.registerModule(.{
         .descriptor = .{ .id = "tests.audit.override_failure", .version = "1" },
         .build = buildWithAbi,
-        .stop = stopChecksAbiWasUnloaded,
+        .stop = stopChecksProviderIsAvailable,
     });
     try app.replaceSystemCallback("tests.missing.system", struct {
         fn run(_: *engine.SystemContext) !void {}
     }.run);
     try testing.expectError(error.UnknownSystem, app.initialize());
     try testing.expect(abi_unload_seen);
-    try testing.expect(abi_unloaded_before_module_stop);
     try testing.expect(module_stop_seen);
+    try testing.expect(module_stop_saw_provider_service);
+    try testing.expect(provider_stopped_after_module_stop);
     try testing.expect(app.plugin_host == null);
 }
 

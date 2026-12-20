@@ -7,7 +7,8 @@
 //! 4. `UiTree.layoutTree` + `UiTree.paint` (1,000 nodes)
 //! 5. `Scene` 2D transform propagation (1,000 entities)
 //!
-//! Run with: `zig build run-bench -Doptimize=ReleaseFast`
+//! Run with: `zig build run-bench -Doptimize=ReleaseFast`. Add `-Dbench-quick=true` for smaller sizes in sections 21-27
+//! (the binary takes `--quick`; see `workload.zig`).
 
 const std = @import("std");
 const engine = @import("engine");
@@ -16,6 +17,25 @@ const ui_core = @import("ui_core");
 const scene = @import("scene");
 const json_format = @import("json_format");
 const task_pool_bench = @import("task_pool.zig");
+const typed_systems_bench = @import("typed_systems.zig");
+const relationships_bench = @import("relationships.zig");
+const entity_clone_bench = @import("entity_clone.zig");
+const schedules_bench = @import("schedules.zig");
+const scene_ir_bench = @import("scene_ir.zig");
+const render_extract_bench = @import("render_extract.zig");
+const asset_refs_bench = @import("asset_refs.zig");
+const animation_graph_bench = @import("animation_graph.zig");
+const ecs_scale_bench = @import("ecs_scale.zig");
+const ecs_churn_bench = @import("ecs_churn.zig");
+const reflection_bench = @import("reflection.zig");
+const prefab_instance_bench = @import("prefab_instance.zig");
+const hot_reload_bench = @import("hot_reload.zig");
+const ui_bindings_bench = @import("ui_bindings.zig");
+const ecs_filtered_query_bench = @import("ecs_filtered_query.zig");
+const component_hook_churn_bench = @import("component_hook_churn.zig");
+const cell_streaming_bench = @import("cell_streaming.zig");
+const prism_pass_graph_bench = @import("prism_pass_graph.zig");
+const workload = @import("workload.zig");
 
 const Position = struct { x: f32 = 0, y: f32 = 0 };
 const Velocity = struct { x: f32 = 1, y: f32 = 2 };
@@ -49,6 +69,7 @@ const PluginBenchTimes = struct {
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
+    const options = try workload.parseOptions(init.minimal.args, allocator);
 
     std.debug.print("=== Zengy Benchmark Suite ===\n", .{});
 
@@ -147,7 +168,7 @@ pub fn main(init: std.process.Init) !void {
     for (0..999) |_| {
         const c = try app.world.spawn();
         try app.world.set(c, scene.Transform2D, .{ .x = 1, .y = 1 });
-        try app.world.set(c, scene.Parent, .{ .entity = parent });
+        try scene.graph.reparent(&app.world, c, parent, .{});
     }
     const t_sc0 = std.Io.Clock.now(.awake, io);
     try app.run();
@@ -191,7 +212,7 @@ pub fn main(init: std.process.Init) !void {
         for (1..8000) |_| {
             const e = try deep_app.world.spawn();
             try deep_app.world.set(e, scene.Transform2D, .{ .x = 1 });
-            try deep_app.world.set(e, scene.Parent, .{ .entity = prev });
+            try scene.graph.reparent(&deep_app.world, e, prev, .{});
             prev = e;
         }
         const t0 = std.Io.Clock.now(.awake, io);
@@ -265,6 +286,44 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(
             "10. Incremental propagate (10101 nodes): first {d:.3} ms, idle {d:.3} ms, 1 dirty subtree (101 nodes) {d:.3} ms\n",
             .{ @as(f64, @floatFromInt(full_ns)) / 1e6, @as(f64, @floatFromInt(idle_ns)) / 1e6, @as(f64, @floatFromInt(dirty_ns)) / 1e6 },
+        );
+    }
+
+    // 10b. Deep 3D hierarchy propagation: initial bootstrap, idle tick, and one dirty root.
+    {
+        const depth: usize = 8_000;
+        var deep3d_app = engine.App.init(allocator, .{});
+        defer deep3d_app.deinit();
+        try deep3d_app.registerModule(scene.module());
+        const deep3d_world = &deep3d_app.world;
+        const deep3d_root = try deep3d_world.spawn();
+        try deep3d_world.set(deep3d_root, scene.incremental.LocalTransform3D, .{ .translation = .{ 0, 0, 1 } });
+        var previous = deep3d_root;
+        var leaf = deep3d_root;
+        for (0..depth) |_| {
+            const child = try deep3d_world.spawn();
+            try deep3d_world.set(child, scene.incremental.LocalTransform3D, .{ .translation = .{ 0, 0, 1 } });
+            try scene.graph.reparent(deep3d_world, child, previous, .{});
+            previous = child;
+            leaf = child;
+        }
+
+        const t_first = std.Io.Clock.now(.awake, io);
+        try deep3d_app.tick(1.0 / 60.0);
+        const first_ns = elapsedNs(io, t_first);
+        const t_idle = std.Io.Clock.now(.awake, io);
+        try deep3d_app.tick(1.0 / 60.0);
+        const idle_ns = elapsedNs(io, t_idle);
+        deep3d_world.get(deep3d_root, scene.incremental.LocalTransform3D).?.translation[2] = 2;
+        const t_dirty = std.Io.Clock.now(.awake, io);
+        try deep3d_app.tick(1.0 / 60.0);
+        const dirty_ns = elapsedNs(io, t_dirty);
+        const expected_z: f32 = @floatFromInt(depth + 2);
+        const actual_z = deep3d_world.getConst(leaf, scene.incremental.GlobalTransform3D).?.m[14];
+        if (actual_z != expected_z) return error.Deep3DPropagationChecksumMismatch;
+        std.debug.print(
+            "10b. Incremental 3D propagate (depth {d}, {d} nodes): first {d:.3} ms, idle {d:.3} ms, dirty root {d:.3} ms; leaf z={d:.1}\n",
+            .{ depth, depth + 1, @as(f64, @floatFromInt(first_ns)) / 1e6, @as(f64, @floatFromInt(idle_ns)) / 1e6, @as(f64, @floatFromInt(dirty_ns)) / 1e6, actual_z },
         );
     }
 
@@ -351,8 +410,70 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
-    try task_pool_bench.run(allocator, io);
-    try runPluginCompositionBenchmarks(allocator, io);
+    var allocation_counts = workload.CountingAllocator.init(allocator);
+    defer allocation_counts.deinit();
+    const measured_allocator = allocation_counts.allocator();
+
+    allocation_counts.reset();
+    try task_pool_bench.run(measured_allocator, io);
+    workload.printAllocationStats("task pool", &allocation_counts);
+    allocation_counts.reset();
+    try typed_systems_bench.run(measured_allocator, io);
+    workload.printAllocationStats("typed systems", &allocation_counts);
+    allocation_counts.reset();
+    try runPluginCompositionBenchmarks(measured_allocator, io);
+    workload.printAllocationStats("plugin composition", &allocation_counts);
+    allocation_counts.reset();
+    try relationships_bench.run(measured_allocator, io);
+    workload.printAllocationStats("relationships", &allocation_counts);
+    allocation_counts.reset();
+    try entity_clone_bench.run(measured_allocator, io);
+    workload.printAllocationStats("entity clone", &allocation_counts);
+    allocation_counts.reset();
+    try schedules_bench.run(measured_allocator, io);
+    workload.printAllocationStats("schedules", &allocation_counts);
+    allocation_counts.reset();
+    try scene_ir_bench.run(measured_allocator, io);
+    workload.printAllocationStats("scene IR", &allocation_counts);
+    allocation_counts.reset();
+    try render_extract_bench.run(measured_allocator, io);
+    workload.printAllocationStats("render extraction", &allocation_counts);
+    allocation_counts.reset();
+    try asset_refs_bench.run(measured_allocator, io);
+    workload.printAllocationStats("asset references", &allocation_counts);
+    allocation_counts.reset();
+    try animation_graph_bench.run(measured_allocator, io);
+    workload.printAllocationStats("animation graph", &allocation_counts);
+    allocation_counts.reset();
+    try ecs_scale_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("ECS scale", &allocation_counts);
+    allocation_counts.reset();
+    try ecs_churn_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("ECS churn", &allocation_counts);
+    allocation_counts.reset();
+    try reflection_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("reflection", &allocation_counts);
+    allocation_counts.reset();
+    try prefab_instance_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("prefab instance", &allocation_counts);
+    allocation_counts.reset();
+    try hot_reload_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("hot reload", &allocation_counts);
+    allocation_counts.reset();
+    try ui_bindings_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("UI bindings", &allocation_counts);
+    allocation_counts.reset();
+    try ecs_filtered_query_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("filtered ECS query", &allocation_counts);
+    allocation_counts.reset();
+    try component_hook_churn_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("component hook churn", &allocation_counts);
+    allocation_counts.reset();
+    try cell_streaming_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("CellStreamer streaming", &allocation_counts);
+    allocation_counts.reset();
+    try prism_pass_graph_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("Prism pass graph", &allocation_counts);
 }
 
 fn runPluginCompositionBenchmarks(allocator: std.mem.Allocator, io: std.Io) !void {

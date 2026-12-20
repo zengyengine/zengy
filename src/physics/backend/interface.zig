@@ -250,6 +250,16 @@ pub const PhysicsBackendVTable = struct {
 
     /// Optional debug wireframe line extraction.
     debug_draw: ?*const fn (ctx: *anyopaque, out_lines: []DebugLine) usize = null,
+
+    /// Optional fallible body synchronization callbacks. When present, the host prefers these over the legacy
+    /// void callbacks above so transient failures can be retried without changing existing backend implementations.
+    set_velocity_checked: ?*const fn (ctx: *anyopaque, body_id: u64, vel: components.Velocity) capabilities.PhysicsError!void = null,
+    set_pose_checked: ?*const fn (ctx: *anyopaque, body_id: u64, pose: BodyPose) capabilities.PhysicsError!void = null,
+    update_body_checked: ?*const fn (ctx: *anyopaque, body_id: u64, update: BodyUpdate) capabilities.PhysicsError!void = null,
+    set_kinematic_target_checked: ?*const fn (ctx: *anyopaque, body_id: u64, pose: BodyPose, dt: f32) capabilities.PhysicsError!void = null,
+    sleep_checked: ?*const fn (ctx: *anyopaque, body_id: u64) capabilities.PhysicsError!void = null,
+    wake_up_checked: ?*const fn (ctx: *anyopaque, body_id: u64) capabilities.PhysicsError!void = null,
+    set_body_enabled_checked: ?*const fn (ctx: *anyopaque, body_id: u64, enabled: bool) capabilities.PhysicsError!void = null,
 };
 
 /// Paired vtable, opaque context, and exclusive owner ID.

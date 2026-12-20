@@ -1,0 +1,39 @@
+services:
+  headless:
+    build:
+      context: ../..
+      dockerfile: docker/ci/Dockerfile
+    working_dir: /workspace
+    volumes:
+      - ../..:/workspace
+      - zig-global-cache:/cache/zig
+      - zig-local-cache:/workspace/.zig-cache
+    command: ["python3", "tools/ci/ci.py", "quick"]
+  desktop:
+    build:
+      context: ../..
+      dockerfile: docker/ci/Dockerfile
+      target: desktop
+    working_dir: /workspace
+    volumes:
+      - ../..:/workspace
+      - zig-global-cache:/cache/zig
+      - zig-local-cache:/workspace/.zig-cache
+    environment:
+      SDL_VIDEODRIVER: x11
+      ZENGY_WGPU_BACKEND: vulkan
+    profiles: [desktop]
+  distribution:
+    build:
+      context: ../..
+      dockerfile: docker/ci/Dockerfile
+      target: distribution
+    working_dir: /workspace
+    volumes:
+      - ../..:/workspace
+      - zig-global-cache:/cache/zig
+      - zig-local-cache:/workspace/.zig-cache
+    profiles: [distribution]
+volumes:
+  zig-global-cache:
+  zig-local-cache:

@@ -14,11 +14,100 @@ const engine = @import("engine");
 const Position = struct { x: f32 = 0, y: f32 = 0 };
 const Velocity = struct { x: f32 = 0, y: f32 = 0 };
 var shutdown_hook_count: std.atomic.Value(u32) = .init(0);
+var app_callback_target: ?*engine.App = null;
+var callback_shutdown_result: anyerror!void = {};
+var callback_tick_result: anyerror!void = {};
 const ShutdownHookComponent = struct {
     pub fn onDespawn(_: *engine.world.ComponentHookContext) void {
         _ = shutdown_hook_count.fetchAdd(1, .acq_rel);
     }
 };
+
+fn attemptAppTeardownFromSystem(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    callback_shutdown_result = app_callback_target.?.tryShutdown();
+    app_callback_target.?.shutdown();
+    app_callback_target.?.deinit();
+}
+
+fn attemptNestedTickFromSystem(ctx: *engine.SystemContext) !void {
+    _ = ctx;
+    callback_tick_result = app_callback_target.?.tick(0.0);
+}
+
+test "App refuses shutdown and deinit while a callback is executing" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    app_callback_target = &app;
+    defer app_callback_target = null;
+    const entity = try app.world.spawn();
+    try app.addSystem(.{ .name = "test.teardown_during_update", .stage = .update, .run = attemptAppTeardownFromSystem });
+    callback_shutdown_result = {};
+
+    try app.tick(1.0 / 60.0);
+
+    try testing.expectError(error.AppExecutionInProgress, callback_shutdown_result);
+    try testing.expectEqual(engine.AppState.running, app.state);
+    try testing.expect(app.world.isAlive(entity));
+    try app.tryShutdown();
+    try testing.expectEqual(engine.AppState.stopped, app.state);
+}
+
+fn attemptTeardownFromFrameEvent(_: ?*anyopaque, _: engine.EventEnvelope) void {
+    callback_tick_result = app_callback_target.?.tick(0.0);
+    callback_shutdown_result = app_callback_target.?.tryShutdown();
+}
+
+test "App execution boundary covers event dispatch after scheduler lanes finish" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    app_callback_target = &app;
+    defer app_callback_target = null;
+    try app.initialize();
+    try app.tick(1.0 / 60.0);
+    _ = try app.events.subscribe(1, "frame.end", attemptTeardownFromFrameEvent, null);
+    try app.events.post(.{ .name = "frame.end", .payload = "" });
+    try app.tick(1.0 / 60.0);
+    try testing.expectError(error.AppExecutionInProgress, callback_tick_result);
+    try testing.expectError(error.AppExecutionInProgress, callback_shutdown_result);
+    try testing.expectEqual(engine.AppState.running, app.state);
+    try app.tryShutdown();
+}
+
+test "App initialization boundary covers event dispatch after startup systems finish" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    app_callback_target = &app;
+    defer app_callback_target = null;
+    _ = try app.events.subscribe(1, "startup.end", attemptTeardownFromFrameEvent, null);
+    try app.events.post(.{ .name = "startup.end", .payload = "" });
+    try app.initialize();
+    try testing.expectError(error.InvalidAppState, callback_tick_result);
+    try testing.expectError(error.AppExecutionInProgress, callback_shutdown_result);
+    try testing.expectEqual(engine.AppState.initialized, app.state);
+    try app.tryShutdown();
+}
+
+test "App rejects invalid, unrepresentable, and nested ticks before changing clocks" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(engine.Time, .{});
+    const time = app.resources.get(engine.Time).?;
+    try testing.expectError(error.InvalidDeltaTime, app.tick(-1.0));
+    try testing.expectError(error.InvalidDeltaTime, app.tick(std.math.nan(f64)));
+    try testing.expectError(error.InvalidDeltaTime, app.tick(std.math.inf(f64)));
+    try testing.expectError(error.InvalidDeltaTime, app.tick(18_446_744_073.0));
+    try testing.expectEqual(engine.AppState.created, app.state);
+    try testing.expectEqual(@as(u64, 0), time.frame_count);
+
+    app_callback_target = &app;
+    defer app_callback_target = null;
+    try app.addSystem(.{ .name = "test.nested_tick", .stage = .update, .run = attemptNestedTickFromSystem });
+    callback_tick_result = {};
+    try app.tick(1.0 / 60.0);
+    try testing.expectError(error.ReentrantScheduleRun, callback_tick_result);
+    try testing.expectEqual(@as(u64, 1), time.frame_count);
+}
 
 test "destroyEntities removes pool rows and invalidates old handles" {
     var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
@@ -2323,6 +2412,58 @@ test "World.setGuidNamespace partitions GUIDs and is rejected once entities exis
     try testing.expectError(error.WorldNotEmpty, a.setGuidNamespace(0xC));
 }
 
+test "World.findByGuid is indexed, world-local, and tracks restore, rollback, despawn and teardown" {
+    var a = engine.World.init(testing.allocator, .{ .index = 10, .generation = 1 });
+    defer a.deinit();
+    var b = engine.World.init(testing.allocator, .{ .index = 11, .generation = 1 });
+    defer b.deinit();
+    try a.setGuidNamespace(0xA);
+    try b.setGuidNamespace(0xB);
+
+    const first = try a.spawn();
+    const second = try a.spawn();
+    const first_guid = a.getGuid(first).?;
+    const second_guid = a.getGuid(second).?;
+    try testing.expectEqual(first, a.findByGuid(first_guid).?);
+    try testing.expect(a.findByGuid(second_guid).? == second);
+    try testing.expect(b.findByGuid(first_guid) == null);
+    try testing.expect(a.findByGuid(b.getGuid(try b.spawn()).?) == null);
+
+    // Reject a GUID that duplicates an unchanged live entity without modifying the index.
+    const duplicate_restore = [_]engine.World.GuidRestoreRecord{.{ .entity = first, .guid = second_guid }};
+    try testing.expectError(error.DuplicateEntityGuid, a.restoreGuids(&duplicate_restore, null));
+    try testing.expectEqual(first, a.findByGuid(first_guid).?);
+    try testing.expectEqual(second, a.findByGuid(second_guid).?);
+
+    const restored_guid: engine.EntityGuid = (@as(u128, 0xC) << 64) | 77;
+    try a.restoreGuids(&.{.{ .entity = first, .guid = restored_guid }}, null);
+    try testing.expect(a.findByGuid(first_guid) == null);
+    try testing.expectEqual(first, a.findByGuid(restored_guid).?);
+
+    var snapshot = engine.World.Snapshot.init(testing.allocator);
+    defer snapshot.deinit();
+    try snapshot.capture(&a);
+    try testing.expect(try a.despawn(first));
+    try testing.expect(a.findByGuid(restored_guid) == null);
+    snapshot.restore(&a);
+    try testing.expectEqual(first, a.findByGuid(restored_guid).?);
+
+    a.destroyEntities();
+    try testing.expect(a.findByGuid(restored_guid) == null);
+    try testing.expect(a.findByGuid(second_guid) == null);
+}
+
+test "World GUID-index allocation failure leaves spawn unchanged" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var world = engine.World.init(failing.allocator(), .{ .index = 12, .generation = 1 });
+    defer world.deinit();
+
+    try testing.expectError(error.OutOfMemory, world.spawn());
+    try testing.expectEqual(@as(usize, 0), world.entity_count);
+    try testing.expectEqual(@as(usize, 0), world.guid_to_entity.count());
+    try testing.expect(world.findByGuid(1) == null);
+}
+
 test "handles from another World are rejected and generations keep the world tag" {
     var a = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
     defer a.deinit();
@@ -2503,30 +2644,41 @@ fn burstEventsB(ctx: *engine.SystemContext) !void {
 fn parallelNoop(_: *engine.SystemContext) !void {}
 
 test "parallel event view allocation failure cleans initialized worker buffers" {
-    var failing = testing.FailingAllocator.init(testing.allocator, .{});
-    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
-    defer threaded.deinit();
-    var app = engine.App.init(failing.allocator(), .{});
-    defer app.deinit();
-    try app.addSystem(.{
-        .name = "parallel.oom.a",
-        .stage = .fixed_update,
-        .run = parallelNoop,
-        .thread_affinity = .worker,
-        .reads = &.{"oom.a"},
-    });
-    try app.addSystem(.{
-        .name = "parallel.oom.b",
-        .stage = .fixed_update,
-        .run = parallelNoop,
-        .thread_affinity = .worker,
-        .reads = &.{"oom.b"},
-    });
-    app.scheduler.setParallel(threaded.io());
-    try app.initialize();
-    try app.tick(1.0 / 60.0); // Compile and cache the stage plan before fault injection.
-    failing.fail_index = failing.alloc_index + 7; // event_views follows six scratch arrays and event_buffers.
-    try testing.expectError(error.OutOfMemory, app.tick(1.0 / 60.0));
+    // The parallel-run buffers are retained by the scheduler and grow on the first parallel run, so fail each
+    // allocation of that run in turn (the plan is compiled by a serial warm-up). Every failure must surface as
+    // `OutOfMemory` without leaking worker buffers, and the sweep ends with a run that needs no failing allocation.
+    // The systems do not allocate: `FailingAllocator` is not thread-safe, so worker allocations through it race.
+    var fail_offset: usize = 0;
+    while (fail_offset < 256) : (fail_offset += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
+        defer threaded.deinit();
+        var app = engine.App.init(failing.allocator(), .{});
+        defer app.deinit();
+        try app.addSystem(.{
+            .name = "parallel.oom.a",
+            .stage = .fixed_update,
+            .run = parallelNoop,
+            .thread_affinity = .worker,
+            .reads = &.{"oom.a"},
+        });
+        try app.addSystem(.{
+            .name = "parallel.oom.b",
+            .stage = .fixed_update,
+            .run = parallelNoop,
+            .thread_affinity = .worker,
+            .reads = &.{"oom.b"},
+        });
+        try app.initialize();
+        try app.tick(1.0 / 60.0); // Serial warm-up: compiles and caches the stage plan.
+        app.scheduler.setParallel(threaded.io());
+        failing.fail_index = failing.alloc_index + fail_offset;
+        if (app.tick(1.0 / 60.0)) |_| {
+            // A run may absorb an allocation failure (a dropped worker event); only a clean run ends the sweep.
+            if (!failing.has_induced_failure) break;
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+    } else return error.TestUnexpectedResult;
+    try testing.expect(fail_offset > 0);
 }
 
 test "parallel event buffers preserve serial overflow semantics per policy" {
@@ -3317,6 +3469,30 @@ test "Time, Stopwatch, Timer, and Scheduler run_if conditions" {
     try testing.expectApproxEqAbs(@as(f64, 0.5), app.resources.getConst(engine.Time).?.elapsed_s, 1e-5);
 }
 
+test "time helpers keep extreme finite inputs and counters representable" {
+    var clock = engine.Time{ .time_scale = std.math.floatMax(f32) };
+    clock.advance(std.math.floatMax(f32), std.math.floatMax(f32));
+    try testing.expect(std.math.isFinite(clock.delta_s));
+    try testing.expectEqual(std.math.floatMax(f32), clock.delta_s);
+    try testing.expect(std.math.isFinite(clock.elapsed_s));
+    try testing.expect(std.math.isFinite(clock.real_elapsed_s));
+
+    var stopwatch = engine.Stopwatch{ .elapsed_s = std.math.floatMax(f32) };
+    stopwatch.tick(std.math.floatMax(f32));
+    try testing.expectEqual(std.math.floatMax(f32), stopwatch.elapsed_s);
+
+    var timer = engine.Timer.init(std.math.floatMin(f32), .repeating);
+    timer.tick(std.math.floatMax(f32));
+    try testing.expectEqual(std.math.maxInt(u32), timer.timesFinishedThisTick());
+    try testing.expect(std.math.isFinite(timer.elapsed_s));
+    try testing.expect(timer.elapsed_s < timer.duration_s);
+
+    var scaled = engine.Clock{ .time_scale = std.math.floatMax(f32) };
+    scaled.advance(std.math.floatMax(f32));
+    try testing.expect(std.math.isFinite(scaled.delta_s));
+    try testing.expect(std.math.isFinite(scaled.elapsed_s));
+}
+
 test "custom clock domains scale and pause independently" {
     var clocks = engine.ClockRegistry.init(testing.allocator);
     defer clocks.deinit();
@@ -3347,4 +3523,43 @@ test "App advances registered clocks from frame and fixed deltas" {
     try app.tickFixed();
     try testing.expectApproxEqAbs(@as(f64, 0.08), clock.elapsed_s, 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 0.02), clock.fixed_delta_s, 1e-6);
+}
+
+test "zero duration one-shot completes once until reset" {
+    var timer = engine.Timer.init(0, .once);
+    timer.tick(1);
+    try testing.expect(timer.justFinished());
+    timer.tick(1);
+    try testing.expect(!timer.justFinished());
+    timer.reset();
+    timer.tick(1);
+    try testing.expect(timer.justFinished());
+}
+
+/// Counts the free (never used, not tombstoned) slots of a std hash map.
+fn freeHashMapSlots(map: anytype) usize {
+    if (map.capacity() == 0) return 0;
+    var free: usize = 0;
+    for (map.metadata.?[0..map.capacity()]) |slot| {
+        if (slot.isFree()) free += 1;
+    }
+    return free;
+}
+
+test "spawn/despawn churn keeps free slots in the GUID index" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var handles: [1000]engine.EntityHandle = undefined;
+    for (&handles) |*handle| handle.* = try world.spawn();
+    for (0..20) |_| {
+        for (&handles) |*handle| {
+            try testing.expect(try world.despawn(handle.*));
+            handle.* = try world.spawn();
+        }
+    }
+    for (handles) |handle| try testing.expectEqual(handle, world.findByGuid(world.getGuid(handle).?).?);
+    // GUIDs are never reused: without purging, every slot without a live entry ends as a tombstone and each spawn
+    // and each missed lookup probes the whole table.
+    const map = &world.guid_to_entity;
+    try testing.expect(freeHashMapSlots(map) * 2 >= map.capacity() - map.count());
 }

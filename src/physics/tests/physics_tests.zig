@@ -581,7 +581,7 @@ test "Physics optional component removal, ColliderOf reassignment, multi-collide
     try std.testing.expectEqual(b2, hit2.?.entity);
 
     // Runtime Parent addition destroys backend body and marks failed_entities.
-    try app.world.set(e, scene.Parent, .{ .entity = b1 });
+    try scene.graph.reparent(&app.world, e, b1, .{});
     try app.tickFixed();
     try std.testing.expect(svc.bodyHandleFor(e) == null);
     try std.testing.expect(svc.failed_entities.contains(e));
@@ -1871,6 +1871,87 @@ test "P1-02 & P1-03: pending_collider_retries and pending_joint_retries recover 
     try std.testing.expect(mock.joints.get(jid).?.joint.collide_connected);
 }
 
+test "dynamic sync-out preserves pending sleep and initial velocity" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.multiple_colliders = true;
+    mock.caps.sleeping = true;
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(717, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(717) catch {};
+
+    const entity = try app.world.spawn();
+    try app.world.set(entity, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(entity, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(entity, physics.Sleeping, .{ .sleeping = true });
+    try app.world.set(entity, physics.Velocity, .{ .linear = .{ 5, 0, 0 } });
+    mock.fail_next_velocity = true;
+    mock.fail_next_sleep = true;
+    try app.tickFixed();
+    try std.testing.expect(app.world.getConst(entity, physics.Sleeping).?.sleeping);
+    try std.testing.expectEqual(@as(f32, 5), app.world.getConst(entity, physics.Velocity).?.linear[0]);
+    try std.testing.expect(svc.pending_velocity.contains(entity));
+    try app.tickFixed();
+    const body = mock.bodies.get(svc.bodyHandleFor(entity).?.id).?;
+    try std.testing.expect(body.is_sleeping);
+    try std.testing.expect(body.velocity.linear[0] > 0);
+    try std.testing.expect(!svc.pending_velocity.contains(entity));
+    try std.testing.expect(!svc.pending_body_retries.contains(entity));
+}
+
+test "transient body synchronization failures retry persistent ECS edits" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.multiple_colliders = true;
+    mock.caps.sleeping = true;
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(716, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(716) catch {};
+
+    const entity = try app.world.spawn();
+    try app.world.set(entity, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(entity, physics.RigidBody, .{ .body_type = .static });
+    try app.world.set(entity, physics.Sleeping, .{ .sleeping = false });
+    try app.world.set(entity, physics.BodyEnabled, .{ .enabled = true });
+    try app.tickFixed();
+    const body_id = svc.bodyHandleFor(entity).?.id;
+
+    mock.fail_next_update_body = true;
+    mock.fail_next_set_pose = true;
+    mock.fail_next_sleep = true;
+    mock.fail_next_set_body_enabled = true;
+    try app.world.set(entity, physics.RigidBody, .{ .body_type = .static, .linear_damping = 0.25 });
+    try app.world.set(entity, LocalTransform3D, .{ .translation = .{ 5, 0, 0 } });
+    try app.world.set(entity, physics.Sleeping, .{ .sleeping = true });
+    try app.world.set(entity, physics.BodyEnabled, .{ .enabled = false });
+    try app.tickFixed();
+
+    const before_retry = mock.bodies.get(body_id).?;
+    try std.testing.expectEqual(@as(f32, 0), before_retry.linear_damping);
+    try std.testing.expectEqual(@as(f32, 0), before_retry.pose.pos[0]);
+    try std.testing.expect(!before_retry.is_sleeping);
+    try std.testing.expect(before_retry.is_enabled);
+    try std.testing.expect(svc.pending_body_retries.contains(entity));
+
+    try app.tickFixed();
+    const after_retry = mock.bodies.get(body_id).?;
+    try std.testing.expectEqual(@as(f32, 0.25), after_retry.linear_damping);
+    try std.testing.expectEqual(@as(f32, 5), after_retry.pose.pos[0]);
+    try std.testing.expect(after_retry.is_sleeping);
+    try std.testing.expect(!after_retry.is_enabled);
+    try std.testing.expect(!svc.pending_body_retries.contains(entity));
+}
+
 test "P1-01 & P1-06: updateJoint propagates errors and returns updated PhysicsJointHandle" {
     var mock = MockBackend.init(std.testing.allocator);
     defer mock.deinit();
@@ -2051,4 +2132,60 @@ test "P2: permanent InvalidDescriptor errors do not queue pending_collider_retri
 
     try std.testing.expect(!svc.pending_collider_retries.contains(e1));
     try std.testing.expect(!svc.pending_joint_retries.contains(je));
+}
+
+/// What the backend observed during one physics step, and the body pose after it.
+const StepOutcome = struct { calls: u32, last_dt: f32, pos_x: f32 };
+
+/// Runs one fixed step on a fresh app through the raw or the typed step system and reports the backend's view.
+/// The first tick creates the body and steps it once, identically in both runs; the measured step follows it.
+fn stepOnce(allocator: std.mem.Allocator, typed: bool) !StepOutcome {
+    var mock = MockBackend.init(allocator);
+    defer mock.deinit();
+
+    var app = engine.App.init(allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(42, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(42) catch {};
+
+    const e = try app.world.spawn();
+    try app.world.set(e, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(e, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(e, physics.GravityScale, .{ .scale = 0.0 });
+    try app.world.set(e, physics.Velocity, .{ .linear = .{ 60.0, 0.0, 0.0 } });
+
+    try app.tickFixed();
+
+    const calls_before = mock.step_calls;
+    var ctx = app.makeSystemContext(0);
+    if (typed) {
+        try engine.system_params.runner(physics.physicsStepTypedSystem)(&ctx);
+    } else {
+        try physics.physicsStepSystem(&ctx);
+    }
+
+    var keys = mock.bodies.keyIterator();
+    const body_id = keys.next().?.*;
+    return .{
+        .calls = mock.step_calls - calls_before,
+        .last_dt = mock.last_dt,
+        .pos_x = mock.getPose(body_id).?.pos[0],
+    };
+}
+
+test "A02: the typed physics step drives the backend exactly as the raw step does" {
+    const raw = try stepOnce(std.testing.allocator, false);
+    const typed = try stepOnce(std.testing.allocator, true);
+
+    try std.testing.expectEqual(raw.calls, typed.calls);
+    try std.testing.expectEqual(@as(u32, 1), typed.calls);
+    try std.testing.expectEqual(raw.last_dt, typed.last_dt);
+    try std.testing.expectEqual(raw.pos_x, typed.pos_x);
+    // Known output: velocity 60 for one step of 1/60 s, after the first tick already moved the body to x = 1.
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 60.0), typed.last_dt, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), typed.pos_x, 0.01);
 }

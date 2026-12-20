@@ -65,6 +65,14 @@ pub const FailedEntityRecord = struct {
     reason: FailureReason,
 };
 
+/// Removes `key` from one of the `PhysicsService.pending_*` retry maps. Entity keys are never reused and Zig's hash
+/// map neither regrows nor reclaims the tombstone a removal leaves, so churn would end with no free slot and every
+/// missed lookup probing the whole table. These maps are empty whenever no backend operation is waiting for a
+/// retry, so the tombstones are dropped once the map becomes empty; an empty map has no order that could change.
+pub fn forgetPending(map: anytype, key: engine.EntityHandle) void {
+    if (map.remove(key) and map.count() == 0) map.clearRetainingCapacity();
+}
+
 /// Host-facing physics service (`engine.physics/1`).
 pub const PhysicsService = struct {
     allocator: std.mem.Allocator,
@@ -119,6 +127,11 @@ pub const PhysicsService = struct {
     pending_collider_retries: std.AutoHashMapUnmanaged(engine.EntityHandle, void) = .empty,
     /// Entities whose joint update failed and should be retried on subsequent ticks.
     pending_joint_retries: std.AutoHashMapUnmanaged(engine.EntityHandle, void) = .empty,
+    /// Entities whose fallible body synchronization operations failed transiently. Bits are owned by
+    /// `physics.systems.sync` and cleared on success, body destruction, or backend replacement.
+    pending_body_retries: std.AutoHashMapUnmanaged(engine.EntityHandle, u8) = .empty,
+    /// Absolute velocity awaiting backend acknowledgement, including collider rebuilds.
+    pending_velocity: std.AutoHashMapUnmanaged(engine.EntityHandle, components.Velocity) = .empty,
     /// Last velocity pulled from the solver so gameplay `Velocity` edits can be detected.
     last_solver_velocity: std.AutoHashMapUnmanaged(engine.EntityHandle, components.Velocity) = .empty,
     /// Continuous per-tick forces applied across every substep in `step(dt)`.
@@ -254,6 +267,8 @@ pub const PhysicsService = struct {
         self.failed_joints.deinit(self.allocator);
         self.pending_collider_retries.deinit(self.allocator);
         self.pending_joint_retries.deinit(self.allocator);
+        self.pending_body_retries.deinit(self.allocator);
+        self.pending_velocity.deinit(self.allocator);
         self.last_solver_velocity.deinit(self.allocator);
         self.pending_forces.deinit(self.allocator);
         self.pending_torques.deinit(self.allocator);
@@ -306,6 +321,8 @@ pub const PhysicsService = struct {
         self.failed_entities.clearRetainingCapacity();
         self.pending_collider_retries.clearRetainingCapacity();
         self.pending_joint_retries.clearRetainingCapacity();
+        self.pending_body_retries.clearRetainingCapacity();
+        self.pending_velocity.clearRetainingCapacity();
         self.last_solver_velocity.clearRetainingCapacity();
         self.pending_forces.clearRetainingCapacity();
         self.pending_torques.clearRetainingCapacity();
@@ -907,7 +924,11 @@ pub const PhysicsService = struct {
         var jbit = self.joint_bodies.iterator();
         while (jbit.next()) |entry| {
             if (entry.value_ptr.body_a == body_id or entry.value_ptr.body_b == body_id) {
-                self.scratch_joint_ids.append(self.allocator, entry.key_ptr.*) catch {};
+                self.scratch_joint_ids.append(self.allocator, entry.key_ptr.*) catch {
+                    if (self.live_joints.get(entry.key_ptr.*)) |entity| self.destroyJointForEntity(entity);
+                    jbit = self.joint_bodies.iterator();
+                    self.scratch_joint_ids.clearRetainingCapacity();
+                };
             }
         }
         for (self.scratch_joint_ids.items) |jid| {
@@ -918,9 +939,11 @@ pub const PhysicsService = struct {
 
         if (self.live_bodies.fetchRemove(body_id)) |kv| {
             const entity = kv.value;
+            forgetPending(&self.pending_velocity, entity);
             _ = self.last_solver_velocity.remove(entity);
             _ = self.entity_to_body.remove(entity);
-            _ = self.pending_collider_retries.remove(entity);
+            forgetPending(&self.pending_collider_retries, entity);
+            forgetPending(&self.pending_body_retries, entity);
 
             if (self.body_shape_assets.fetchRemove(body_id)) |skv| {
                 self.releaseShapeAsset(skv.value);
@@ -1022,7 +1045,7 @@ pub const PhysicsService = struct {
 
     /// Destroys the separate collider attached to `entity`, bumping its generation.
     pub fn destroyColliderForEntity(self: *PhysicsService, entity: engine.EntityHandle) void {
-        _ = self.pending_collider_retries.remove(entity);
+        forgetPending(&self.pending_collider_retries, entity);
         if (self.collider_to_body.fetchRemove(entity)) |bkv| {
             const bid = bkv.value;
             if (self.body_to_colliders.getPtr(bid)) |list| {
@@ -1106,7 +1129,7 @@ pub const PhysicsService = struct {
     /// Destroys the joint associated with `entity`, bumping its handle generation.
     pub fn destroyJointForEntity(self: *PhysicsService, entity: engine.EntityHandle) void {
         _ = self.failed_joints.remove(entity);
-        _ = self.pending_joint_retries.remove(entity);
+        forgetPending(&self.pending_joint_retries, entity);
         if (self.entity_to_joint.fetchRemove(entity)) |kv| {
             const jid = kv.value;
             _ = self.live_joints.remove(jid);
@@ -1229,6 +1252,7 @@ pub const PhysicsService = struct {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (self.hasPluginBackend()) return cabi.hostUpdateBody(&self.slot, body_id, update);
         if (self.backend) |b| {
+            if (b.vtable.update_body_checked) |checked| return checked(b.context, body_id, update);
             const f = b.vtable.update_body orelse return error.UnsupportedPhysicsCapability;
             f(b.context, body_id, update);
             return;
@@ -1300,6 +1324,7 @@ pub const PhysicsService = struct {
             return;
         }
         if (self.backend) |b| {
+            if (b.vtable.set_pose_checked) |checked| return checked(b.context, body_id, pose);
             b.vtable.set_pose(b.context, body_id, pose);
             return;
         }
@@ -1316,9 +1341,11 @@ pub const PhysicsService = struct {
             return;
         }
         if (self.backend) |b| {
+            if (b.vtable.set_kinematic_target_checked) |checked| return checked(b.context, body_id, pose, dt);
             if (b.vtable.set_kinematic_target) |f| {
                 f(b.context, body_id, pose, dt);
             } else {
+                if (b.vtable.set_pose_checked) |checked| return checked(b.context, body_id, pose);
                 b.vtable.set_pose(b.context, body_id, pose);
             }
             return;
@@ -1351,6 +1378,7 @@ pub const PhysicsService = struct {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (self.hasPluginBackend()) return cabi.hostSetVelocity(&self.slot, body_id, vel);
         if (self.backend) |b| {
+            if (b.vtable.set_velocity_checked) |checked| return checked(b.context, body_id, vel);
             const f = b.vtable.set_velocity orelse return error.UnsupportedPhysicsCapability;
             f(b.context, body_id, vel);
             return;
@@ -1637,6 +1665,7 @@ pub const PhysicsService = struct {
         if (!self.live_bodies.contains(body_id)) return error.InvalidBodyHandle;
         if (self.hasPluginBackend()) return cabi.hostSleep(&self.slot, body_id);
         if (self.backend) |b| {
+            if (b.vtable.sleep_checked) |checked| return checked(b.context, body_id);
             const f = b.vtable.sleep orelse return error.UnsupportedPhysicsCapability;
             f(b.context, body_id);
             return;
@@ -1663,6 +1692,7 @@ pub const PhysicsService = struct {
         if (!self.live_bodies.contains(body_id)) return error.InvalidBodyHandle;
         if (self.hasPluginBackend()) return cabi.hostWakeUp(&self.slot, body_id);
         if (self.backend) |b| {
+            if (b.vtable.wake_up_checked) |checked| return checked(b.context, body_id);
             const f = b.vtable.wake_up orelse return error.UnsupportedPhysicsCapability;
             f(b.context, body_id);
             return;
@@ -1739,6 +1769,7 @@ pub const PhysicsService = struct {
         if (!self.live_bodies.contains(body_id)) return error.InvalidBodyHandle;
         if (self.hasPluginBackend()) return cabi.hostSetBodyEnabled(&self.slot, body_id, enabled);
         if (self.backend) |b| {
+            if (b.vtable.set_body_enabled_checked) |checked| return checked(b.context, body_id, enabled);
             const f = b.vtable.set_body_enabled orelse return error.UnsupportedPhysicsCapability;
             f(b.context, body_id, enabled);
             return;

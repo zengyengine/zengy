@@ -75,6 +75,7 @@ test "TtfAtlas bakes Latin, Greek, and Cyrillic glyphs and falls back to '?' for
     // Not baked (CJK, emoji) -> the visible '?' glyph, never a blank or garbage.
     try testing.expect(atlas.glyph(0x4E2D) == atlas.glyph('?'));
     try testing.expect(atlas.glyph(0x1F600) == atlas.glyph('?'));
+    try testing.expect(atlas.glyph(0x0627) == atlas.glyph('?')); // Arabic is not shaped or present in this atlas.
     try testing.expect(atlas.glyph(0x7F) == atlas.glyph('?'));
 
     // Extended cells never overlap ASCII cells and lie inside the texture.

@@ -1,0 +1,9 @@
+name = "arch-gameplay"
+version = "0.1.0"
+engine = "0.3.0"
+entry = "src/root.zig"
+
+[integration]
+registration = "static"
+module = "arch_gameplay"
+entry = "module"

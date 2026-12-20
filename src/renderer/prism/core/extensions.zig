@@ -5,7 +5,9 @@
 //! plus the canonical Prism quality preset matrix (`low`, `medium`, `high`, `ultra`).
 
 const std = @import("std");
+const engine = @import("engine");
 const types = @import("types.zig");
+const render_graph = @import("render_graph.zig");
 const graphics = @import("graphics");
 
 const gpu = graphics.gpu;
@@ -60,17 +62,92 @@ pub const RenderExtensionHook = struct {
     execute: RenderHookFn,
 };
 
-/// Registry managing versioned third-party render hooks with deterministic ordering and owner revocation.
+/// Errors returned by `ExtensionRegistry.registerPass`.
+pub const ExtensionPassError = render_graph.RenderGraphError || error{PassGraphNotAttached};
+
+/// Counts returned by `ExtensionRegistry.unloadOwner`.
+pub const ExtensionUnloadReport = struct {
+    /// Render hooks removed for the owner.
+    hooks: usize = 0,
+    /// Passes, extractors and resources removed from the attached pass graph.
+    passes: render_graph.UnloadReport = .{},
+};
+
+/// Counts returned by `ExtensionRegistry.teardownOwner`.
+pub const ExtensionTeardownReport = struct {
+    /// Render hooks removed for the owner.
+    hooks: usize = 0,
+    /// Removals and orphans of the attached pass graph. Empty when no graph is attached.
+    passes: render_graph.TeardownReport = .{},
+};
+
+/// Registry of versioned third-party render hooks with deterministic ordering and owner revocation, and the owner of the
+/// extension passes. `registerPass`, `unloadOwner` and `teardownOwner` route to the pass graph attached with
+/// `attachPasses`, so one registry revokes everything an owner contributed to the hooks and the graph.
+///
+/// Owner rule. Owner 0 is the renderer. Its passes and resources are the built-in table of `pass_kinds`. They are
+/// registered on the graph once, when `prism` starts, and they stay for the life of the App. No operation removes or
+/// orphans owner 0: `registerPass`, `unloadOwner` and `teardownOwner` refuse it with `InvalidOwner`, and a plugin
+/// teardown only receives the plugin's own nonzero owner id. A plugin pass is validated against the built-in graph like
+/// any other pass. It may read or write a built-in resource by name and be ordered by `after` / `before` against a
+/// built-in pass name. An unknown name fails with `UnknownResource` or `UnknownPass`, a write to a host resource fails
+/// with `ProtectedResourceWrite`, and a read without a producer fails with `ReadBeforeWrite`.
 pub const ExtensionRegistry = struct {
     allocator: std.mem.Allocator,
     hooks: std.ArrayList(RenderExtensionHook),
+    /// Pass graph that receives the extension passes. Borrowed: the attaching owner keeps it alive until `attachPasses`
+    /// is called again with another graph or the registry is destroyed. Null until attached.
+    passes: ?*render_graph.RenderGraph = null,
 
-    /// Initializes an empty `ExtensionRegistry`.
+    /// Initializes an empty `ExtensionRegistry` with no pass graph attached.
     pub fn init(allocator: std.mem.Allocator) ExtensionRegistry {
         return .{
             .allocator = allocator,
             .hooks = .empty,
         };
+    }
+
+    /// Routes `registerPass` and `unloadOwner` to `graph`. The graph must outlive this registry. Never fails.
+    pub fn attachPasses(self: *ExtensionRegistry, graph: *render_graph.RenderGraph) void {
+        self.passes = graph;
+    }
+
+    /// Registers a pass of an extension in the attached graph, with the owner in `desc.owner_id`. The graph validates the
+    /// pass exactly as `RenderGraph.registerPass` does. Errors: `InvalidOwner` for owner 0 (the host registers its passes
+    /// on the graph directly), `PassGraphNotAttached`, and every error of `RenderGraph.registerPass`. On error the graph
+    /// is unchanged.
+    pub fn registerPass(self: *ExtensionRegistry, desc: render_graph.PassDescriptor) ExtensionPassError!void {
+        if (desc.owner_id == 0) return error.InvalidOwner;
+        const graph = self.passes orelse return error.PassGraphNotAttached;
+        try graph.registerPass(desc);
+    }
+
+    /// Removes every pass, extractor and resource of `owner_id` from the attached graph, then every render hook of that
+    /// owner. Refused with `OwnerInUse` when another pass depends on them; then nothing is removed. Errors: `InvalidOwner`
+    /// for owner 0, `OwnerInUse`, `OutOfMemory`.
+    pub fn unloadOwner(self: *ExtensionRegistry, owner_id: u64) ExtensionPassError!ExtensionUnloadReport {
+        if (owner_id == 0) return error.InvalidOwner;
+        var report = ExtensionUnloadReport{};
+        if (self.passes) |graph| report.passes = try graph.unloadOwner(owner_id);
+        report.hooks = self.unregisterByOwner(owner_id);
+        return report;
+    }
+
+    /// Tears down everything `owner_id` contributed: its render hooks, and its passes and extractors in the attached graph.
+    /// It never refuses. A pass or extractor that another node still needs is kept as an orphan and reported in the
+    /// result; see `RenderGraph.teardownOwner`. Hooks are removed first. If the graph teardown fails, the owner's graph
+    /// nodes are marked orphaned, so that no callback of the owner runs again, and the error is returned. Errors:
+    /// `InvalidOwner` for owner 0, `OutOfMemory`. Calling it again for the same owner changes nothing.
+    pub fn teardownOwner(self: *ExtensionRegistry, owner_id: u64) ExtensionPassError!ExtensionTeardownReport {
+        if (owner_id == 0) return error.InvalidOwner;
+        var report = ExtensionTeardownReport{};
+        report.hooks = self.unregisterByOwner(owner_id);
+        const graph = self.passes orelse return report;
+        report.passes = graph.teardownOwner(owner_id) catch |err| {
+            graph.orphanOwner(owner_id);
+            return err;
+        };
+        return report;
     }
 
     /// Releases owned hook ID copies and storage.
@@ -162,6 +239,37 @@ pub const ExtensionRegistry = struct {
         return self.hooks.items.len;
     }
 };
+
+/// Diagnostics subsystem of the messages that a plugin teardown writes.
+pub const teardown_subsystem = "render.extension";
+
+/// Plugin teardown of `owner_id` in `graph`, the one cleanup path that removes an owner's passes and extractors. The
+/// `prism` hook cleanup and the `render.extract` lane cleanup both call it, so their messages match. It never refuses:
+/// nodes that a remaining node still reads are kept and marked orphaned, and a warning reports them. A failure is logged
+/// as an error, and then the owner's nodes are orphaned, so that no callback of the owner runs again. Owner 0 is never
+/// passed here, because plugin owners are nonzero. `diagnostics` is the App diagnostics.
+pub fn teardownGraph(graph: *render_graph.RenderGraph, owner_id: u64, diagnostics: *engine.Diagnostics) void {
+    const report = graph.teardownOwner(owner_id) catch |err| {
+        graph.orphanOwner(owner_id);
+        var buffer: [160]u8 = undefined;
+        const message: []const u8 = std.fmt.bufPrint(
+            &buffer,
+            "render extension teardown failed: {s}; the owner's nodes are orphaned",
+            .{@errorName(err)},
+        ) catch "render extension teardown failed";
+        diagnostics.log(.err, teardown_subsystem, message) catch {};
+        return;
+    };
+    const kept = report.orphaned_passes + report.orphaned_extractors;
+    if (kept == 0) return;
+    var buffer: [160]u8 = undefined;
+    const message: []const u8 = std.fmt.bufPrint(
+        &buffer,
+        "kept {d} orphaned pass or extractor(s) that other owners still read (OwnerInUse)",
+        .{kept},
+    ) catch "kept orphaned passes that other owners still read (OwnerInUse)";
+    diagnostics.log(.warn, teardown_subsystem, message) catch {};
+}
 
 /// High-level Prism quality preset tier.
 pub const QualityPreset = enum(u8) {

@@ -52,6 +52,7 @@ pub const GltfGpuAdapter = struct {
             .destroy_mesh = destroyMesh,
             .upload_texture = uploadTexture,
             .destroy_texture = destroyTexture,
+            .upload_morph_mesh = uploadMorphMesh,
         };
     }
 
@@ -91,6 +92,45 @@ pub const GltfGpuAdapter = struct {
         return @as(u64, @bitCast(handle));
     }
 
+    /// Uploads a primitive with morph targets. A primitive without a skin gets all-zero skin weights, which the
+    /// skinning shaders treat as the identity, so it can share the skinned morph pipelines.
+    fn uploadMorphMesh(
+        ctx: *anyopaque,
+        geometry: *const render_3d.gltf.MeshData,
+        asset: *const render_3d.GltfMeshAsset,
+    ) anyerror!u64 {
+        const self: *GltfGpuAdapter = @ptrCast(@alignCast(ctx));
+        const device = self.graphics_svc.gpu_device orelse return error.MissingGraphicsDevice;
+        const targets = &(asset.morph_targets orelse return error.MissingMorphTargets);
+        const vertex_count = geometry.vertices.len;
+        if (targets.vertex_count != vertex_count) return error.InvalidMorphData;
+        const allocator = self.graphics_svc.textures.allocator;
+
+        const skin_verts = try allocator.alloc(SkinVertex, vertex_count);
+        defer allocator.free(skin_verts);
+        @memset(skin_verts, .{ .joints = .{ 0, 0, 0, 0 }, .weights = .{ 0, 0, 0, 0 } });
+        if (asset.joint_indices) |ji| if (asset.joint_weights) |jw| {
+            for (0..@min(vertex_count, @min(ji.len, jw.len))) |i| {
+                skin_verts[i] = .{ .joints = .{ ji[i][0], ji[i][1], ji[i][2], ji[i][3] }, .weights = jw[i] };
+            }
+        };
+
+        const packed_targets = try allocator.alloc([4]f32, targets.gpuDisplacementLen());
+        defer allocator.free(packed_targets);
+        targets.packGpuDisplacements(packed_targets);
+
+        const handle = try self.r3d.createMorphMesh(
+            device,
+            std.mem.sliceAsBytes(geometry.vertices),
+            std.mem.sliceAsBytes(skin_verts),
+            geometry.indices,
+            std.mem.sliceAsBytes(packed_targets),
+            @intCast(targets.target_count),
+            targets.maxDisplacementSum(),
+        );
+        return @as(u64, @bitCast(handle));
+    }
+
     fn destroyMesh(ctx: *anyopaque, mesh_id: u64) void {
         const self: *GltfGpuAdapter = @ptrCast(@alignCast(ctx));
         const device = self.graphics_svc.gpu_device orelse return;
@@ -103,34 +143,58 @@ pub const GltfGpuAdapter = struct {
         image: ?*const render_3d.gltf.GltfImage,
         color_space: render_3d.ColorSpace,
     ) anyerror!u64 {
-        _ = texture;
         const self: *GltfGpuAdapter = @ptrCast(@alignCast(ctx));
         const device = self.graphics_svc.gpu_device orelse return error.MissingGraphicsDevice;
         const is_srgb = color_space == .srgb;
 
-        if (image) |img| {
-            if (img.data) |bytes| {
-                if (image_decode.decodePng(self.graphics_svc.textures.allocator, bytes)) |decoded| {
-                    defer decoded.deinit(self.graphics_svc.textures.allocator);
-                    return try self.graphics_svc.textures.createRgba8(
-                        device,
-                        decoded.width,
-                        decoded.height,
-                        decoded.pixels,
-                        is_srgb,
-                    );
-                } else |_| {}
-            }
-        }
+        const img = image orelse {
+            std.log.warn(
+                "Missing glTF image for texture (name={s}, mime=<none>, uri=<none>, color_space={s}): {s}",
+                .{ texture.name orelse "<unnamed>", @tagName(color_space), @errorName(error.MissingImage) },
+            );
+            return 0;
+        };
+        const bytes = img.data orelse {
+            std.log.warn(
+                "Missing glTF image byte payload (name={s}, mime={s}, uri={s}, color_space={s}): {s}",
+                .{
+                    img.name orelse "<unnamed>",
+                    img.mime_type orelse "<unknown>",
+                    img.uri orelse "<embedded>",
+                    @tagName(color_space),
+                    @errorName(error.MissingImageData),
+                },
+            );
+            return 0;
+        };
 
-        const fallback = if (is_srgb)
-            &[_]u8{ 255, 255, 255, 255 }
-        else
-            &[_]u8{ 128, 128, 255, 255 };
-        return try self.graphics_svc.textures.createRgba8(device, 1, 1, fallback, is_srgb);
+        const decoded = image_decode.decodeImage(self.graphics_svc.textures.allocator, bytes) catch |err| {
+            std.log.warn(
+                "Failed to decode glTF image (name={s}, mime={s}, uri={s}, color_space={s}): {s}",
+                .{
+                    img.name orelse "<unnamed>",
+                    img.mime_type orelse "<unknown>",
+                    img.uri orelse "<embedded>",
+                    @tagName(color_space),
+                    @errorName(err),
+                },
+            );
+            // Returning 0 leaves the slot unset so resolveMaterialTextures keeps 0 and
+            // PbrRenderer.litPass selects the role-appropriate fallback (flat_normal vs white).
+            return 0;
+        };
+        defer decoded.deinit(self.graphics_svc.textures.allocator);
+        return try self.graphics_svc.textures.createRgba8(
+            device,
+            decoded.width,
+            decoded.height,
+            decoded.pixels,
+            is_srgb,
+        );
     }
 
     fn destroyTexture(ctx: *anyopaque, tex_id: u64) void {
+        if (tex_id == 0) return;
         const self: *GltfGpuAdapter = @ptrCast(@alignCast(ctx));
         const device = self.graphics_svc.gpu_device orelse return;
         self.r3d.forgetTexture(device, tex_id);
@@ -207,9 +271,15 @@ fn startModule(raw_app: *anyopaque) !void {
     }
     // The frontend extracts lights, materials and cameras; this renderer is its PBR backend.
     if (app.resources.get(render_3d.Render3DService)) |frontend| {
-        if (app.resources.get(PbrRenderer)) |pbr| frontend.setPbrBackend(pbr.vtable());
+        if (app.resources.get(PbrRenderer)) |pbr| {
+            frontend.setPbrBackend(pbr.vtable());
+            if (@hasField(render_3d.Render3DService, "shader_buffers")) {
+                pbr.setShaderBufferRegistry(&frontend.shader_buffers);
+            }
+        }
     }
     if (app.resources.get(PbrRenderer)) |pbr| {
+        pbr.setMaterialRegistry(app.resources.get(render_3d.pbr.MaterialRegistry));
         if (app.resources.get(dev_tools.FrameProfilerService)) |prof| {
             pbr.setTimingSink(.{
                 .ctx = prof,
@@ -253,7 +323,11 @@ fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     if (app.resources.get(gizmos.GizmoService)) |giz| giz.setBackend(null);
     if (app.resources.get(render_3d.Render3DService)) |frontend| frontend.setPbrBackend(null);
-    if (app.resources.get(PbrRenderer)) |pbr| pbr.setTimingSink(null);
+    if (app.resources.get(PbrRenderer)) |pbr| {
+        pbr.setTimingSink(null);
+        pbr.setShaderBufferRegistry(null);
+        pbr.setMaterialRegistry(null);
+    }
     if (app.resources.get(prism.PrismService)) |psvc| {
         if (app.resources.get(PbrRenderer)) |pbr| pbr.clearPrismService(psvc);
         psvc.setBackend(null);

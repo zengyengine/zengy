@@ -235,6 +235,21 @@ test "Stage 13.2 one-bounce RT indirect diffuse/specular, cache population, and 
     try testing.expect(high_b.cache_update_budget > low_b.cache_update_budget);
 }
 
+test "Helios VPL ranking stays ordered when a VPL's flux is NaN" {
+    const gi = helios.gi_solver;
+    const nan = std.math.nan(f32);
+    const focus = [3]f32{ 0, 1.5, 0 };
+    // Grey VPLs at the focus point, so the rank score equals the flux; one VPL carries a NaN flux (bad input).
+    var vpls: [4]gi.VirtualPointLight = undefined;
+    for (&vpls, [_]f32{ 500, 300, nan, 700 }) |*v, lumens| {
+        v.* = .{ .position = focus, .normal = .{ 0, 1, 0 }, .color = .{ 1, 1, 1 }, .lumens = lumens, .range = 4 };
+    }
+    std.mem.sort(gi.VirtualPointLight, &vpls, gi.VplRankContext{ .focus = focus }, gi.vplRankedBefore);
+    // The kept budget takes VPLs from the front, so the brightest must lead and the NaN VPL must come last.
+    for ([_]f32{ 700, 500, 300 }, vpls[0..3]) |lumens, v| try testing.expectEqual(lumens, v.lumens);
+    try testing.expect(std.math.isNan(vpls[3].lumens));
+}
+
 test "Helios Instant-Radiosity BVH GI solver produces colored bounce VPLs in a Cornell room" {
     var tris = std.ArrayList(helios.ray_query.BvhTriangle).empty;
     defer tris.deinit(testing.allocator);
@@ -337,7 +352,9 @@ test "GI solver: adaptive sun sampling finds a thin gap that the uniform grid mi
 
 test "lighting hardening: BVH parallel slab and coincident centroids" {
     const triangle = helios.ray_query.BvhTriangle{
-        .v0 = .{ 0, 0, -2 }, .v1 = .{ 1, 0, -2 }, .v2 = .{ 0, 1, -2 },
+        .v0 = .{ 0, 0, -2 },
+        .v1 = .{ 1, 0, -2 },
+        .v2 = .{ 0, 1, -2 },
     };
     const triangles: [32]helios.ray_query.BvhTriangle = @splat(triangle);
     var bvh = helios.ray_query.Bvh.init(testing.allocator);
@@ -366,7 +383,6 @@ test "lighting hardening: directional cache does not revive stale samples" {
     try testing.expectEqual(@as(f32, 1), cell.rgb[1]);
 }
 
-
 test "radiance cache evicts the actual least recently used entry" {
     var cache = helios.WorldRadianceCache.init(testing.allocator, 1, 16);
     defer cache.deinit();
@@ -386,14 +402,15 @@ test "radiance cache evicts the actual least recently used entry" {
     try testing.expect(cache.oldest_key == null and cache.newest_key == null);
 }
 
-
 test "Helios runtime retains scene after invalid geometry replacement" {
     var runtime = helios.LightingRuntime.init(testing.allocator);
     defer runtime.deinit();
     const tri = helios.ray_query.BvhTriangle{
-        .v0 = .{ 0, 0, -2 }, .v1 = .{ 1, 0, -2 }, .v2 = .{ 0, 1, -2 },
+        .v0 = .{ 0, 0, -2 },
+        .v1 = .{ 1, 0, -2 },
+        .v2 = .{ 0, 1, -2 },
     };
-    const mats = [_]helios.indirect_rt.SurfaceMaterial{.{} };
+    const mats = [_]helios.indirect_rt.SurfaceMaterial{.{}};
     try runtime.replaceGeometry(&.{tri}, &mats);
     const revision = runtime.geometry_revision;
     try testing.expectError(error.InvalidMaterialIndex, runtime.replaceGeometry(&.{tri}, &.{}));
@@ -404,7 +421,6 @@ test "Helios runtime retains scene after invalid geometry replacement" {
     try testing.expectEqual(@as(usize, 0), runtime.result().len);
     try testing.expect(!runtime.dirty);
 }
-
 
 test "Dynamic GI: empty scene converges to sky with bounded probe updates" {
     var bvh = helios.ray_query.Bvh.init(testing.allocator);
@@ -437,7 +453,6 @@ test "Dynamic GI: unmeasured visibility and invalid normal fall back" {
     try testing.expectEqual(@as(usize, 0), cursor);
 }
 
-
 test "SSGI trace and resolve use the same texel addressing" {
     var hiz = prism.HiZPyramid.init(testing.allocator);
     defer hiz.deinit();
@@ -445,11 +460,10 @@ test "SSGI trace and resolve use the same texel addressing" {
     try hiz.buildFromDepth(&depth, 4, 1);
     const trace = helios.ssgi.traceHiZScreenSpace(&hiz, .{ 0.49, 0.5 }, 0.40, .{ 0.11, 0, 0.06 }, 1, 0.05);
     try testing.expect(trace.hit);
-    const rgb = [_][3]f32{ .{0,0,0}, .{1,0,0}, .{0,1,0}, .{0,0,1} };
+    const rgb = [_][3]f32{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
     const resolved = helios.ssgi.resolveRadiance(&hiz, &rgb, trace, .{ 0, 0, 0 });
     try testing.expect(resolved[1] > 0 and resolved[0] == 0);
 }
-
 
 test "MIS and light sampling remain finite at extreme intensities" {
     const a = helios.light_sampling.misPowerHeuristic(1e30, 1e30);
@@ -470,33 +484,67 @@ test "reservoir rejects invalid updates and retains valid zero samples" {
     try testing.expectEqual(@as(f32, 1), reservoir.unbiased_weight);
 }
 
-
 test "dynamic GI invalidation preserves distant probe history" {
-    var grid=helios.dynamic_gi.Grid{};
-    grid.origin_enabled[3]=1;
-    for(&grid.probes) |*probe| probe.offset_validity[3]=1;
-    const nearest=helios.dynamic_gi.invalidateNear(&grid,.{0,0,0},0.5);
-    try testing.expectEqual(@as(usize,0),nearest);
-    try testing.expectEqual(@as(f32,0),grid.probes[0].offset_validity[3]);
-    try testing.expectEqual(@as(f32,1),grid.probes[63].offset_validity[3]);
+    var grid = helios.dynamic_gi.Grid{};
+    grid.origin_enabled[3] = 1;
+    for (&grid.probes) |*probe| probe.offset_validity[3] = 1;
+    const nearest = helios.dynamic_gi.invalidateNear(&grid, .{ 0, 0, 0 }, 0.5);
+    try testing.expectEqual(@as(usize, 0), nearest);
+    try testing.expectEqual(@as(f32, 0), grid.probes[0].offset_validity[3]);
+    try testing.expectEqual(@as(f32, 1), grid.probes[63].offset_validity[3]);
 }
 
 test "BVH rejects non-finite public rays" {
-    var bvh=helios.ray_query.Bvh.init(testing.allocator);
+    var bvh = helios.ray_query.Bvh.init(testing.allocator);
     defer bvh.deinit();
-    const t=helios.ray_query.BvhTriangle{.v0=.{0,0,-1},.v1=.{1,0,-1},.v2=.{0,1,-1}};
+    const t = helios.ray_query.BvhTriangle{ .v0 = .{ 0, 0, -1 }, .v1 = .{ 1, 0, -1 }, .v2 = .{ 0, 1, -1 } };
     try bvh.build(&.{t});
-    const ray=helios.ray_query.Ray{.origin=.{std.math.nan(f32),0,0},.direction=.{0,0,-1}};
-    try testing.expect(!bvh.traceClosest(ray,null).hit);
-    try testing.expect(!bvh.traceAnyHit(ray,null));
+    const ray = helios.ray_query.Ray{ .origin = .{ std.math.nan(f32), 0, 0 }, .direction = .{ 0, 0, -1 } };
+    try testing.expect(!bvh.traceClosest(ray, null).hit);
+    try testing.expect(!bvh.traceAnyHit(ray, null));
 }
 
-
 test "dynamic GI hard ray budget includes relocation and visibility" {
-    var bvh=helios.ray_query.Bvh.init(testing.allocator);defer bvh.deinit();
-    var grid=helios.dynamic_gi.Grid{};grid.origin_enabled[3]=1;
-    var cursor:usize=0;
-    const stats=helios.dynamic_gi.update(&grid,&bvh,&.{},&.{},null,.{.probes_per_frame=64,.rays_per_probe=64,.max_ray_queries=100},&cursor,0);
-    try testing.expect(stats.rays_cast<=100);
-    try testing.expect(cursor>0);
+    var bvh = helios.ray_query.Bvh.init(testing.allocator);
+    defer bvh.deinit();
+    var grid = helios.dynamic_gi.Grid{};
+    grid.origin_enabled[3] = 1;
+    var cursor: usize = 0;
+    const stats = helios.dynamic_gi.update(&grid, &bvh, &.{}, &.{}, null, .{ .probes_per_frame = 64, .rays_per_probe = 64, .max_ray_queries = 100 }, &cursor, 0);
+    try testing.expect(stats.rays_cast <= 100);
+    try testing.expect(cursor > 0);
+}
+
+test "SSGI interpolates across a surface without leaking sky or distant radiance" {
+    var hiz = prism.HiZPyramid.init(testing.allocator);
+    defer hiz.deinit();
+    try hiz.buildFromDepth(&.{ 0.5, 0.5, 1.0, 0.9 }, 2, 2);
+    const scene = [_][3]f32{ .{ 2, 0, 0 }, .{ 0, 2, 0 }, .{ 0, 0, 100 }, .{ 0, 0, 100 } };
+    const probe = [3]f32{ 0, 0, 1 };
+    const trace = helios.ssgi.SsgiTraceResult{ .hit = true, .hit_uv = .{ 0.5, 0.375 }, .hit_depth = 0.5, .confidence = 0.5 };
+    try testing.expectEqual([3]f32{ 0.5, 0.5, 0.5 }, helios.ssgi.resolveRadiance(&hiz, &scene, trace, probe));
+    var border = trace;
+    border.hit_uv = .{ 0, 0 };
+    try testing.expectEqual([3]f32{ 1, 0, 0.5 }, helios.ssgi.resolveRadiance(&hiz, &scene, border, probe));
+}
+
+test "radiance cache roaming keeps free slots in its cell map" {
+    var cache = helios.WorldRadianceCache.init(testing.allocator, 1, 16);
+    defer cache.deinit();
+    // A camera moving through the world samples ever-new cells; once the cache is full, each new cell evicts the
+    // least recently used one, whose key may never be sampled again.
+    for (0..4_000) |i| {
+        const x: f32 = @floatFromInt(i);
+        try cache.accumulate(.{ x, 0, 0 }, 0, .{ 1, 1, 1 }, i);
+        try testing.expect(cache.query(.{ x + 1, 0, 0 }, 0, i) == null); // A miss, as for unexplored space.
+    }
+    try testing.expectEqual(@as(usize, 16), cache.cells.count());
+    try testing.expect(cache.query(.{ 3_999, 0, 0 }, 0, 3_999) != null);
+    // Tombstones must not take over the free slots, or every miss and new cell probes the whole table.
+    const map = &cache.cells;
+    var free: usize = 0;
+    for (map.metadata.?[0..map.capacity()]) |slot| {
+        if (slot.isFree()) free += 1;
+    }
+    try testing.expect(free * 4 >= map.capacity() - map.count());
 }

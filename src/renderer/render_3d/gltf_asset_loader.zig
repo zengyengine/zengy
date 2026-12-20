@@ -19,46 +19,51 @@ const gltf_loader_vtable = assets.AssetLoaderVTable{
     .load = loadGltfAsset,
 };
 
-/// Typed glTF primitive asset preserving mesh geometry alongside skinning and morph target metadata.
+/// Typed glTF primitive asset (`#Mesh{i}/Primitive{j}/Skin`) preserving mesh geometry alongside skinning
+/// data and morph target displacements. Every buffer is owned by `allocator`.
 pub const GltfMeshAsset = struct {
     allocator: std.mem.Allocator,
     mesh_data: gltf.MeshData,
     joint_indices: ?[][4]u16 = null,
     joint_weights: ?[][4]f32 = null,
+    /// Number of morph targets authored on the primitive (may exceed `gltf.MAX_MORPH_TARGETS`).
     morph_target_count: u32 = 0,
+    /// Imported morph target displacements (at most `gltf.MAX_MORPH_TARGETS` targets), or `null`.
+    morph_targets: ?gltf.MorphTargets = null,
 
     pub fn deinit(self: *GltfMeshAsset) void {
         self.mesh_data.deinit();
         if (self.joint_indices) |ji| self.allocator.free(ji);
         if (self.joint_weights) |jw| self.allocator.free(jw);
+        if (self.morph_targets) |*mt| mt.deinit(self.allocator);
     }
 
-    /// Deep-copies geometry and skinning buffers from a parsed `gltf.GltfPrimitive`.
+    /// Deep-copies geometry, skinning and morph target buffers from a parsed `gltf.GltfPrimitive`.
     pub fn fromPrimitive(allocator: std.mem.Allocator, prim: *const gltf.GltfPrimitive) !GltfMeshAsset {
         var mesh_copy = try prim.mesh_data.clone(allocator);
         errdefer mesh_copy.deinit();
         const ji_copy = if (prim.joint_indices) |ji| try allocator.dupe([4]u16, ji) else null;
         errdefer if (ji_copy) |ji| allocator.free(ji);
         const jw_copy = if (prim.joint_weights) |jw| try allocator.dupe([4]f32, jw) else null;
+        errdefer if (jw_copy) |jw| allocator.free(jw);
+        const mt_copy: ?gltf.MorphTargets = if (prim.morph_targets) |*mt| try mt.clone(allocator) else null;
         return .{
             .allocator = allocator,
             .mesh_data = mesh_copy,
             .joint_indices = ji_copy,
             .joint_weights = jw_copy,
             .morph_target_count = @intCast(prim.morph_target_count),
+            .morph_targets = mt_copy,
         };
     }
 };
 
 const MeshDataCodec = struct {
-    fn writeU32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: u32) !void {
-        var buf: [4]u8 = undefined;
-        std.mem.writeInt(u32, &buf, v, .little);
-        try list.appendSlice(allocator, &buf);
-    }
+    const header_size: usize = 24;
+    const native_endian = @import("builtin").cpu.arch.endian();
 
-    fn writeF32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: f32) !void {
-        try writeU32(list, allocator, @bitCast(v));
+    fn writeU32At(bytes: []u8, off: usize, v: u32) void {
+        std.mem.writeInt(u32, bytes[off..][0..4], v, .little);
     }
 
     fn readU32(bytes: []const u8, off: usize) u32 {
@@ -71,32 +76,33 @@ const MeshDataCodec = struct {
 
     fn encode(allocator: std.mem.Allocator, raw_ptr: *const anyopaque) ![]u8 {
         const mesh: *const gltf.MeshData = @ptrCast(@alignCast(raw_ptr));
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
+        const vert_count: u32 = @intCast(mesh.vertices.len);
+        const idx_count: u32 = @intCast(mesh.indices.len);
+        const out = try allocator.alloc(u8, header_size + @as(usize, vert_count) * 32 + @as(usize, idx_count) * 4);
 
-        for (mesh.bounds_center) |c| try writeF32(&out, allocator, c);
-        try writeF32(&out, allocator, mesh.bounds_radius);
-        try writeU32(&out, allocator, @intCast(mesh.vertices.len));
-        try writeU32(&out, allocator, @intCast(mesh.indices.len));
+        for (mesh.bounds_center, 0..) |c, i| writeU32At(out, i * 4, @bitCast(c));
+        writeU32At(out, 12, @bitCast(mesh.bounds_radius));
+        writeU32At(out, 16, vert_count);
+        writeU32At(out, 20, idx_count);
 
-        for (mesh.vertices) |v| {
-            try writeF32(&out, allocator, v.x);
-            try writeF32(&out, allocator, v.y);
-            try writeF32(&out, allocator, v.z);
-            try writeF32(&out, allocator, v.nx);
-            try writeF32(&out, allocator, v.ny);
-            try writeF32(&out, allocator, v.nz);
-            try writeF32(&out, allocator, v.u);
-            try writeF32(&out, allocator, v.v);
+        // The payload is little-endian `f32`/`u32` words in field order: on a little-endian target that is
+        // exactly the in-memory layout of the `extern struct` vertices and of the indices.
+        const verts_out = out[header_size..][0 .. mesh.vertices.len * 32];
+        const inds_out = out[header_size + verts_out.len ..];
+        if (native_endian == .little) {
+            @memcpy(verts_out, std.mem.sliceAsBytes(mesh.vertices));
+            @memcpy(inds_out, std.mem.sliceAsBytes(mesh.indices));
+        } else {
+            for (mesh.vertices, 0..) |v, vi| {
+                const fields = [8]f32{ v.x, v.y, v.z, v.nx, v.ny, v.nz, v.u, v.v };
+                for (fields, 0..) |f, fi| writeU32At(verts_out, vi * 32 + fi * 4, @bitCast(f));
+            }
+            for (mesh.indices, 0..) |idx, ii| writeU32At(inds_out, ii * 4, idx);
         }
-        for (mesh.indices) |idx| {
-            try writeU32(&out, allocator, idx);
-        }
-        return try out.toOwnedSlice(allocator);
+        return out;
     }
 
     fn decode(allocator: std.mem.Allocator, bytes: []const u8) !*anyopaque {
-        const header_size: usize = 24;
         if (bytes.len < header_size) return error.InvalidCookedAsset;
 
         const bounds_center = [3]f32{
@@ -113,29 +119,35 @@ const MeshDataCodec = struct {
         const payload_bytes = std.math.add(usize, verts_bytes, inds_bytes) catch return error.InvalidCookedAsset;
         const expected_len = std.math.add(usize, header_size, payload_bytes) catch return error.InvalidCookedAsset;
         if (bytes.len != expected_len) return error.InvalidCookedAsset;
+        const verts_in = bytes[header_size..][0..verts_bytes];
+        const inds_in = bytes[header_size + verts_bytes ..];
 
         const verts = try allocator.alloc(gltf.Vertex3D, vert_count);
         errdefer allocator.free(verts);
-        var off: usize = header_size;
-        for (verts) |*v| {
-            v.* = .{
-                .x = readF32(bytes, off + 0),
-                .y = readF32(bytes, off + 4),
-                .z = readF32(bytes, off + 8),
-                .nx = readF32(bytes, off + 12),
-                .ny = readF32(bytes, off + 16),
-                .nz = readF32(bytes, off + 20),
-                .u = readF32(bytes, off + 24),
-                .v = readF32(bytes, off + 28),
-            };
-            off += 32;
-        }
-
         const inds = try allocator.alloc(u32, idx_count);
         errdefer allocator.free(inds);
-        for (inds) |*idx| {
-            idx.* = readU32(bytes, off);
-            off += 4;
+        if (native_endian == .little) {
+            @memcpy(std.mem.sliceAsBytes(verts), verts_in);
+            @memcpy(std.mem.sliceAsBytes(inds), inds_in);
+        } else {
+            for (verts, 0..) |*v, vi| {
+                const off = vi * 32;
+                v.* = .{
+                    .x = readF32(verts_in, off + 0),
+                    .y = readF32(verts_in, off + 4),
+                    .z = readF32(verts_in, off + 8),
+                    .nx = readF32(verts_in, off + 12),
+                    .ny = readF32(verts_in, off + 16),
+                    .nz = readF32(verts_in, off + 20),
+                    .u = readF32(verts_in, off + 24),
+                    .v = readF32(verts_in, off + 28),
+                };
+            }
+            for (inds, 0..) |*idx, ii| idx.* = readU32(inds_in, ii * 4);
+        }
+        // A stale or corrupted cache entry must not hand out-of-range indices to the GPU or CPU users.
+        for (inds) |idx| {
+            if (idx >= vert_count) return error.InvalidCookedAsset;
         }
 
         const ptr = try allocator.create(gltf.MeshData);
@@ -170,7 +182,10 @@ const GltfMaterialCodec = struct {
     }
 
     fn writeOptIndex(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: ?usize) !void {
-        try writeU32(list, allocator, if (v) |idx| @intCast(idx) else NONE_U32);
+        // The importer accepts any non-negative index; one that does not fit below the "none" marker cannot be cooked.
+        const encoded: u32 = if (v) |idx| (std.math.cast(u32, idx) orelse return error.InvalidTextureIndex) else NONE_U32;
+        if (v != null and encoded == NONE_U32) return error.InvalidTextureIndex;
+        try writeU32(list, allocator, encoded);
     }
 
     fn readU32(bytes: []const u8, off: *usize) !u32 {
@@ -205,7 +220,7 @@ const GltfMaterialCodec = struct {
         try writeF32(&out, allocator, mat.metallic_factor);
         try writeF32(&out, allocator, mat.roughness_factor);
         for (mat.emissive_factor) |e| try writeF32(&out, allocator, e);
-        try out.append(allocator, @intFromEnum(mat.alpha_mode));
+        try out.append(allocator, @backingInt(mat.alpha_mode));
         try writeF32(&out, allocator, mat.alpha_cutoff);
         try out.append(allocator, @intFromBool(mat.double_sided));
         try writeOptIndex(&out, allocator, mat.base_color_tex);
@@ -213,6 +228,8 @@ const GltfMaterialCodec = struct {
         try writeOptIndex(&out, allocator, mat.normal_tex);
         try writeOptIndex(&out, allocator, mat.occlusion_tex);
         try writeOptIndex(&out, allocator, mat.emissive_tex);
+        try writeF32(&out, allocator, mat.normal_scale);
+        try writeF32(&out, allocator, mat.occlusion_strength);
         return try out.toOwnedSlice(allocator);
     }
 
@@ -252,6 +269,11 @@ const GltfMaterialCodec = struct {
         mat.normal_tex = try readOptIndex(bytes, &off);
         mat.occlusion_tex = try readOptIndex(bytes, &off);
         mat.emissive_tex = try readOptIndex(bytes, &off);
+        if (off != bytes.len) {
+            if (bytes.len - off != 8) return error.InvalidCookedAsset;
+            mat.normal_scale = try readF32(bytes, &off);
+            mat.occlusion_strength = try readF32(bytes, &off);
+        }
         if (off != bytes.len) return error.InvalidCookedAsset;
 
         const ptr = try allocator.create(gltf.GltfMaterial);
@@ -454,6 +476,12 @@ pub const GpuResourceHooks = struct {
     destroy_mesh: *const fn (ctx: *anyopaque, mesh_id: u64) void,
     upload_texture: *const fn (ctx: *anyopaque, texture: *const gltf.GltfTexture, image: ?*const gltf.GltfImage, color_space: ColorSpace) anyerror!u64,
     destroy_texture: *const fn (ctx: *anyopaque, tex_id: u64) void,
+    /// Optional: uploads a primitive that has morph targets (`asset.morph_targets != null`), with its
+    /// skinning data when `joint_indices`/`joint_weights` are set. `geometry` is the `gltf.MeshData`
+    /// sub-asset to draw (the same data as `asset.mesh_data` unless the mesh sub-asset was reloaded).
+    /// The returned handle is destroyed through `destroy_mesh`. When null, morph primitives fall back to
+    /// `upload_skinned_mesh`/`upload_mesh` and are drawn undeformed.
+    upload_morph_mesh: ?*const fn (ctx: *anyopaque, geometry: *const gltf.MeshData, asset: *const GltfMeshAsset) anyerror!u64 = null,
 };
 
 /// Alias for `GpuResourceHooks`.
@@ -510,6 +538,7 @@ pub const GltfRuntimeBridge = struct {
     uploaded_scenes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     next_mesh_id: u64 = 1,
     next_texture_id: u64 = 1,
+    reload_failure_count: usize = 0,
     reloaded_count: usize = 0,
     removed_count: usize = 0,
 
@@ -604,6 +633,8 @@ pub const GltfRuntimeBridge = struct {
         return .{
             .base_color = gmat.base_color_factor,
             .emissive = .{ gmat.emissive_factor[0], gmat.emissive_factor[1], gmat.emissive_factor[2], 1.0 },
+            .normal_scale = gmat.normal_scale,
+            .ao_strength = gmat.occlusion_strength,
             .metallic = gmat.metallic_factor,
             .roughness = gmat.roughness_factor,
             .alpha_mode = gmat.alpha_mode,
@@ -809,6 +840,13 @@ pub const GltfRuntimeBridge = struct {
         skin_asset_handle: ?assets.AssetHandle,
     ) !u64 {
         if (skin_asset_handle) |sh| {
+            if (hooks.upload_morph_mesh) |umm| {
+                if (asset_svc.getTyped(GltfMeshAsset, sh)) |sma| {
+                    if (sma.morph_targets != null and sma.mesh_data.vertices.len == gmesh.vertices.len) {
+                        return try umm(hooks.context, gmesh, sma);
+                    }
+                }
+            }
             if (hooks.upload_skinned_mesh) |usk| {
                 if (asset_svc.getTyped(GltfMeshAsset, sh)) |sma| {
                     if (sma.joint_indices != null and sma.joint_weights != null) {
@@ -1256,7 +1294,11 @@ pub const GltfRuntimeBridge = struct {
                         } else {
                             _ = asset_svc.setGpuState(ev.handle, .cpu_only);
                         }
-                        self.reloaded_count += 1;
+                        if (asset_svc.getGpuState(ev.handle) == .gpu_failed) {
+                            self.reload_failure_count += 1;
+                        } else {
+                            self.reloaded_count += 1;
+                        }
                     } else if (self.mesh_by_asset.get(key)) |logical_mesh_id| {
                         if (self.gpu_hooks) |hooks| {
                             const cur_ver = asset_svc.getVersion(ev.handle) orelse 0;
@@ -1311,7 +1353,11 @@ pub const GltfRuntimeBridge = struct {
                                 self.asset_versions.put(self.allocator, key, ver) catch {};
                             }
                         }
-                        self.reloaded_count += 1;
+                        if (asset_svc.getGpuState(ev.handle) == .gpu_failed) {
+                            self.reload_failure_count += 1;
+                        } else {
+                            self.reloaded_count += 1;
+                        }
                     } else if (self.texture_by_asset.contains(.{ .asset = ev.handle, .color_space = .srgb }) or
                         self.texture_by_asset.contains(.{ .asset = ev.handle, .color_space = .linear }))
                     {
@@ -1375,10 +1421,21 @@ pub const GltfRuntimeBridge = struct {
                                 }
                             }
                         }
-                        self.reloaded_count += 1;
+                        if (asset_svc.getGpuState(ev.handle) == .gpu_failed) {
+                            self.reload_failure_count += 1;
+                        } else {
+                            self.reloaded_count += 1;
+                        }
                     } else if (self.uploaded_scenes.contains(key)) {
-                        self.registerSceneResources(asset_svc, mat_reg, ev.handle, self.gpu_hooks != null) catch {};
-                        self.reloaded_count += 1;
+                        self.registerSceneResources(asset_svc, mat_reg, ev.handle, self.gpu_hooks != null) catch {
+                            self.reload_failure_count += 1;
+                            continue;
+                        };
+                        if (asset_svc.getGpuState(ev.handle) == .gpu_failed) {
+                            self.reload_failure_count += 1;
+                        } else {
+                            self.reloaded_count += 1;
+                        }
                     }
                 },
                 .removed => {
@@ -1435,3 +1492,50 @@ pub const GltfRuntimeBridge = struct {
         return drained.items.len;
     }
 };
+
+test "glTF material codec preserves normal scale and occlusion strength" {
+    const allocator = std.testing.allocator;
+    const material = gltf.GltfMaterial{ .normal_scale = 0.35, .occlusion_strength = 0.65 };
+    const bytes = try GltfMaterialCodec.encode(allocator, &material);
+    defer allocator.free(bytes);
+    const decoded = try GltfMaterialCodec.decode(allocator, bytes);
+    defer GltfMaterialCodec.destroy(allocator, decoded);
+    const result: *const gltf.GltfMaterial = @ptrCast(@alignCast(decoded));
+    try std.testing.expectApproxEqAbs(material.normal_scale, result.normal_scale, 1e-6);
+    try std.testing.expectApproxEqAbs(material.occlusion_strength, result.occlusion_strength, 1e-6);
+    const legacy = try GltfMaterialCodec.decode(allocator, bytes[0 .. bytes.len - 8]);
+    defer GltfMaterialCodec.destroy(allocator, legacy);
+    const legacy_mat: *const gltf.GltfMaterial = @ptrCast(@alignCast(legacy));
+    try std.testing.expectEqual(@as(f32, 1), legacy_mat.normal_scale);
+    try std.testing.expectEqual(@as(f32, 1), legacy_mat.occlusion_strength);
+    try std.testing.expectError(error.InvalidCookedAsset, GltfMaterialCodec.decode(allocator, bytes[0 .. bytes.len - 1]));
+}
+
+test "cooked mesh decoding rejects indices that point past the vertex array" {
+    const allocator = std.testing.allocator;
+    const vertex = gltf.Vertex3D{ .x = 0, .y = 0, .z = 0, .nx = 0, .ny = 1, .nz = 0, .u = 0, .v = 0 };
+    var vertices = [_]gltf.Vertex3D{ vertex, vertex, vertex };
+    var indices = [_]u32{ 0, 1, 2 };
+    const mesh = gltf.MeshData{ .allocator = allocator, .vertices = &vertices, .indices = &indices, .bounds_center = .{ 0, 0, 0 }, .bounds_radius = 1 };
+    const bytes = try MeshDataCodec.encode(allocator, &mesh);
+    defer allocator.free(bytes);
+    const good = try MeshDataCodec.decode(allocator, bytes);
+    MeshDataCodec.destroy(allocator, good);
+    // A stale or corrupted cache entry whose last index is out of range must not reach the GPU or CPU users.
+    std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], 3, .little);
+    try std.testing.expectError(error.InvalidCookedAsset, MeshDataCodec.decode(allocator, bytes));
+}
+
+test "glTF material codec refuses texture indices that a u32 cannot hold" {
+    const allocator = std.testing.allocator;
+    // The importer keeps any non-negative texture index (an unknown one just resolves to no texture).
+    var scene = try gltf.loadGltfSceneFromMemory(allocator,
+        \\{ "asset": { "version": "2.0" }, "materials": [{ "emissiveTexture": { "index": 4294967296 } }] }
+    , null);
+    defer scene.deinit();
+    try std.testing.expectEqual(@as(?usize, 4294967296), scene.materials[0].emissive_tex);
+    try std.testing.expectError(error.InvalidTextureIndex, GltfMaterialCodec.encode(allocator, &scene.materials[0]));
+    // The largest u32 is the "no texture" marker, so it cannot round-trip either.
+    const marker = gltf.GltfMaterial{ .normal_tex = std.math.maxInt(u32) };
+    try std.testing.expectError(error.InvalidTextureIndex, GltfMaterialCodec.encode(allocator, &marker));
+}

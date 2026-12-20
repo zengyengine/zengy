@@ -11,7 +11,7 @@ const graphics = @import("graphics");
 const scene = @import("scene");
 const camera = @import("camera");
 
-pub const MODULE_OWNER_ID: u64 = 2013;
+pub const MODULE_OWNER_ID: u64 = 2028;
 pub const PROVIDER_ID = "official.render.2d";
 
 pub const Sprite = struct {

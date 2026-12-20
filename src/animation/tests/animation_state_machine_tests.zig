@@ -38,6 +38,38 @@ test "ParameterSet set/get/findByName/reset and trigger consumption" {
     try std.testing.expectEqual(@as(?i32, 0), params.getInt(3));
 }
 
+test "state transition any-condition mode selects on one match and consumes matching trigger" {
+    const defs = [_]animation.ParameterDef{
+        .{ .id = 1, .name = "grounded", .default_value = .{ .bool_ = false } },
+        .{ .id = 2, .name = "jump", .default_value = .{ .trigger = false } },
+    };
+    var params = try animation.ParameterSet.initFromDefs(&defs);
+    try std.testing.expect(params.setTrigger(2));
+    const conditions = [_]animation.TransitionCondition{
+        .{ .param_id = 1, .op = .is_true },
+        .{ .param_id = 2, .op = .triggered },
+    };
+    const states = [_]animation.AnimationState{
+        .{ .id = 1, .name = "idle", .kind = .{ .clip = 1 } },
+        .{ .id = 2, .name = "jump", .kind = .{ .clip = 2 } },
+    };
+    const transitions = [_]animation.StateTransition{.{
+        .from_state = 1,
+        .to_state = 2,
+        .condition_mode = .any,
+        .conditions = &conditions,
+    }};
+    const machine = animation.AnimationStateMachine{
+        .states = &states,
+        .transitions = &transitions,
+        .initial_state_id = 1,
+    };
+    var runtime = animation.StateMachineRuntime.init(&machine);
+    _ = runtime.step(&machine, &params, 0);
+    try std.testing.expectEqual(@as(u32, 2), runtime.current_state);
+    try std.testing.expect(!params.isTriggered(2));
+}
+
 test "PoseBuffer, slerpShortestPath, blendPose, and relative addPose" {
     // Opposite-hemisphere equivalent quaternions should take shortest path (near identity, not 180 deg).
     const q_a = [4]f32{ 0.0, 0.0, 0.0, 1.0 };
@@ -704,7 +736,7 @@ test "BoneAttachment converts to parent-local space when Parent is present" {
     holder_gxf.m[12] = 4.0;
     try app.world.set(holder, scene.incremental.GlobalTransform3D, holder_gxf);
 
-    try app.world.set(sword, scene.Parent, .{ .entity = holder });
+    try scene.graph.reparent(&app.world, sword, holder, .{});
     try app.world.set(sword, scene.incremental.LocalTransform3D, .{});
     try app.world.set(sword, scene.incremental.GlobalTransform3D, .{});
     try app.world.set(sword, animation.BoneAttachment, .{
@@ -1046,7 +1078,7 @@ test "Parented rotated IK (90 deg and 180 deg) converts to parent-local space wi
     try app.world.set(rig, animation.Animator, .{ .controller_id = ctrl_id });
 
     const head = try app.world.spawn();
-    try app.world.set(head, scene.Parent, .{ .entity = parent });
+    try scene.graph.reparent(&app.world, head, parent, .{});
     try app.world.set(head, scene.incremental.LocalTransform3D, .{ .translation = .{ 0, 1, 0 } });
     try app.world.set(head, scene.incremental.GlobalTransform3D, .{});
     try app.world.set(head, animation.AnimationTarget, .{ .id = head_tid, .player = rig });
@@ -1158,6 +1190,7 @@ test "AssetService loads .animctrl JSON and registers AnimationControllerAsset" 
         \\          "to_state": 2,
         \\          "duration_s": 0.25,
         \\          "mode": "crossfade",
+        \\          "condition_mode": "any",
         \\          "conditions": [
         \\            { "param_id": 1, "op": "gt", "threshold": 1 }
         \\          ]
@@ -1186,6 +1219,7 @@ test "AssetService loads .animctrl JSON and registers AnimationControllerAsset" 
     try std.testing.expectEqual(@as(usize, 2), ctrl.parameters.len);
     try std.testing.expectEqual(@as(usize, 1), ctrl.state_machines.len);
     try std.testing.expectEqual(@as(usize, 2), ctrl.state_machines[0].states.len);
+    try std.testing.expectEqual(animation.ConditionMode.any, ctrl.state_machines[0].transitions[0].condition_mode);
 }
 
 test "Steady-state Animator evaluation performs zero AnimationService allocations" {
@@ -1556,7 +1590,7 @@ test "P1-08 & P2-01: Arbitrary bone spawn order (Child before Parent) computes e
     const parent = try app.world.spawn();
     const sword = try app.world.spawn();
 
-    try app.world.set(child, scene.Parent, .{ .entity = parent });
+    try scene.graph.reparent(&app.world, child, parent, .{});
     try app.world.set(child, scene.incremental.LocalTransform3D, .{});
     try app.world.set(child, scene.incremental.GlobalTransform3D, .{});
     try app.world.set(child, animation.AnimationTarget, .{ .id = child_tid, .player = rig });

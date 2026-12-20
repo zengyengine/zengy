@@ -59,6 +59,17 @@ pub const CursorShape = enum {
     crosshair,
 };
 
+/// Window-relative geometry used to place the platform IME candidate window.
+/// Coordinates use SDL window units; `cursor_x` is the caret's horizontal offset
+/// from `x`, also in window units.
+pub const TextInputArea = struct {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    cursor_x: i32 = 0,
+};
+
 /// Keyboard modifier flags active during the current frame.
 pub const KeyModifiers = packed struct(u8) {
     shift: bool = false,
@@ -120,6 +131,18 @@ pub const InputService = struct {
     keys_released: [256]bool = @splat(false),
     transitions: [520]InputTransition = undefined,
     transition_count: usize = 0,
+    /// UTF-8 preedit text for the current IME composition; this is not committed input.
+    text_editing: [64]u8 = @splat(0),
+    text_editing_len: usize = 0,
+    /// SDL-compatible composition cursor start and selection length; -1 means unspecified.
+    text_editing_start: i32 = -1,
+    text_editing_selection_len: i32 = -1,
+    /// Current focused text editor geometry for platform IME placement, if known.
+    text_input_area: ?TextInputArea = null,
+    /// True when an IME editing event was received this frame, including an
+    /// empty event that ends composition. False means no preedit update;
+    /// retained editors must not interpret frame reset alone as cancellation.
+    text_editing_updated: bool = false,
 
     pub fn beginFrame(self: *InputService) void {
         self.mouse_clicked = .{ false, false, false };
@@ -132,6 +155,10 @@ pub const InputService = struct {
         @memset(&self.keys_released, false);
         self.transition_count = 0;
         self.last_text_len = 0;
+        self.text_editing_len = 0;
+        self.text_editing_start = -1;
+        self.text_editing_selection_len = -1;
+        self.text_editing_updated = false;
         self.requested_cursor = .default;
     }
 
@@ -196,12 +223,41 @@ pub const InputService = struct {
         self.modifiers = mods;
     }
 
+    /// Appends committed UTF-8 text, retaining only complete code points when
+    /// the per-frame buffer fills. Separate events are not split byte streams.
     pub fn injectText(self: *InputService, text: []const u8) void {
         // Append: several text events can arrive in one frame (fast typing, IME commits).
         const room = self.last_text.len - self.last_text_len;
-        const copy_len = @min(text.len, room);
+        var copy_len = @min(text.len, room);
+        if (copy_len < text.len) {
+            // A continuation byte at the first omitted position means the
+            // prefix ends inside a code point; omit its leading byte too.
+            while (copy_len > 0 and (text[copy_len] & 0xc0) == 0x80) : (copy_len -= 1) {}
+        }
         @memcpy(self.last_text[self.last_text_len..][0..copy_len], text[0..copy_len]);
         self.last_text_len += copy_len;
+    }
+
+    /// Replaces the current UTF-8 IME preedit state without committing it to `last_text`.
+    /// Text is truncated only at a code point boundary; `start` and `selection_len` are preserved as supplied.
+    pub fn injectTextEditing(self: *InputService, text: []const u8, start: i32, selection_len: i32) void {
+        self.text_editing_updated = true;
+        var copy_len = @min(text.len, self.text_editing.len);
+        if (copy_len > 0 and copy_len < text.len) {
+            var start_byte = copy_len - 1;
+            while (start_byte > 0 and (text[start_byte] & 0xc0) == 0x80) : (start_byte -= 1) {}
+            const seq_len = std.unicode.utf8ByteSequenceLength(text[start_byte]) catch 1;
+            if (start_byte + seq_len > copy_len) copy_len = start_byte;
+        }
+        @memcpy(self.text_editing[0..copy_len], text[0..copy_len]);
+        self.text_editing_len = copy_len;
+        self.text_editing_start = start;
+        self.text_editing_selection_len = selection_len;
+    }
+
+    /// Sets or clears the window-relative area used to position native IME UI.
+    pub fn setTextInputArea(self: *InputService, area: ?TextInputArea) void {
+        self.text_input_area = area;
     }
 
     pub fn isMouseDown(self: *const InputService, button: MouseButton) bool {

@@ -18,6 +18,9 @@ pub const ConditionOp = enum {
     triggered,
 };
 
+/// How transition conditions are combined. `.all` preserves the legacy AND semantics.
+pub const ConditionMode = enum { all, any };
+
 /// Single parameter condition gating a `StateTransition`.
 pub const TransitionCondition = struct {
     param_id: u32,
@@ -100,6 +103,9 @@ pub const StateTransition = struct {
     can_interrupt: bool = true,
     /// How the outgoing state's pose and events behave during the transition.
     mode: TransitionMode = .crossfade,
+    /// `.all` requires every listed condition; `.any` requires at least one.
+    /// Empty condition lists retain legacy unconditional behavior in `.all` mode.
+    condition_mode: ConditionMode = .all,
     conditions: []const TransitionCondition = &.{},
 };
 
@@ -189,12 +195,29 @@ pub const EventInterval = struct {
 pub const StepResult = struct {
     outgoing_interval: ?EventInterval = null,
     active_interval: ?EventInterval = null,
+    /// Exact transition chosen this step, including zero-duration changes.
+    chosen_transition: ?ChosenTransition = null,
+};
+
+/// Details of the selected transition, captured before runtime state can clear it.
+pub const ChosenTransition = struct {
+    index: usize,
+    duration_s: f32,
+    mode: TransitionMode,
 };
 
 /// Mutable runtime execution state for an `AnimationStateMachine` (pure value type, zero heap allocations).
 pub const StateMachineRuntime = struct {
     current_state: u32 = 0,
+    /// Seconds played in `current_state`, scaled by the state's speed. Not wrapped by clip loops, so
+    /// `StateTransition.exit_time` keeps comparing against the total time spent in the state.
+    /// `step` accumulates in `state_time_exact` and stores the rounded value here; a value written
+    /// directly to this field is picked up by the next `step`.
     state_time: f32 = 0.0,
+    /// Double precision accumulator behind `state_time`. An f32 sum loses whole frames once the
+    /// state has run for hours (at 2^18 s each 1/60 s step rounds to 1/32 s). Read it through
+    /// `exactStateTime`, which ignores it when `state_time` was overwritten.
+    state_time_exact: f64 = 0.0,
     prev_state: ?u32 = null,
     transition_elapsed: f32 = 0.0,
     transition_duration: f32 = 0.0,
@@ -213,6 +236,13 @@ pub const StateMachineRuntime = struct {
     /// Initializes a runtime at `sm.initial_state_id`.
     pub fn init(sm: *const AnimationStateMachine) StateMachineRuntime {
         return .{ .current_state = sm.initial_state_id };
+    }
+
+    /// Returns the current state time in double precision. Falls back to `state_time` when that
+    /// field was written directly since the last `step`.
+    pub fn exactStateTime(self: *const StateMachineRuntime) f64 {
+        const rounded: f32 = @floatCast(self.state_time_exact);
+        return if (rounded == self.state_time) self.state_time_exact else self.state_time;
     }
 
     /// Returns the normalized transition blend factor in `[0, 1]` (`1.0` when no transition is active).
@@ -254,7 +284,8 @@ pub const StateMachineRuntime = struct {
             (if (std.math.isFinite(st.speed)) st.speed else 1.0)
         else
             1.0;
-        self.state_time += dt * speed;
+        self.state_time_exact = self.exactStateTime() + @as(f64, dt) * @as(f64, speed);
+        self.state_time = @floatCast(self.state_time_exact);
         const stepped_active_time = self.state_time;
 
         if (self.active_transition != null) {
@@ -292,14 +323,7 @@ pub const StateMachineRuntime = struct {
                 if (self.state_time < et) continue;
             }
 
-            var all_met = true;
-            for (tr.conditions) |cond| {
-                if (!cond.evaluate(params)) {
-                    all_met = false;
-                    break;
-                }
-            }
-            if (!all_met) continue;
+            if (!conditionsMet(tr, params)) continue;
 
             if (best_idx == null or tr.priority > best_priority) {
                 best_idx = idx;
@@ -309,6 +333,11 @@ pub const StateMachineRuntime = struct {
 
         if (best_idx) |chosen_idx| {
             const tr = sm.transitions[chosen_idx];
+            result.chosen_transition = .{
+                .index = chosen_idx,
+                .duration_s = if (std.math.isFinite(tr.duration_s) and tr.duration_s > 0.0) tr.duration_s else 0.0,
+                .mode = tr.mode,
+            };
             // Consume triggers ONLY for the chosen transition.
             for (tr.conditions) |cond| {
                 if (cond.op == .triggered) {
@@ -338,6 +367,7 @@ pub const StateMachineRuntime = struct {
 
             self.current_state = tr.to_state;
             self.state_time = 0.0;
+            self.state_time_exact = 0.0;
 
             if (dt > 0.0) {
                 result.outgoing_interval = .{
@@ -359,3 +389,52 @@ pub const StateMachineRuntime = struct {
         return result;
     }
 };
+
+fn conditionsMet(tr: StateTransition, params: *const ParameterSet) bool {
+    switch (tr.condition_mode) {
+        .all => {
+            for (tr.conditions) |condition| {
+                if (!condition.evaluate(params)) return false;
+            }
+            return true;
+        },
+        .any => {
+            for (tr.conditions) |condition| {
+                if (condition.evaluate(params)) return true;
+            }
+            return false;
+        },
+    }
+}
+
+test "any condition mode transitions on a match and consumes a matching trigger" {
+    const defs = [_]parameters.ParameterDef{
+        .{ .id = 1, .name = "grounded", .default_value = .{ .bool_ = false } },
+        .{ .id = 2, .name = "jump", .default_value = .{ .trigger = false } },
+    };
+    var params = try ParameterSet.initFromDefs(&defs);
+    try std.testing.expect(params.setTrigger(2));
+    const conditions = [_]TransitionCondition{
+        .{ .param_id = 1, .op = .is_true },
+        .{ .param_id = 2, .op = .triggered },
+    };
+    const states = [_]AnimationState{
+        .{ .id = 1, .name = "idle", .kind = .{ .clip = 1 } },
+        .{ .id = 2, .name = "jump", .kind = .{ .clip = 2 } },
+    };
+    const transitions = [_]StateTransition{.{
+        .from_state = 1,
+        .to_state = 2,
+        .condition_mode = .any,
+        .conditions = &conditions,
+    }};
+    const machine = AnimationStateMachine{
+        .states = &states,
+        .transitions = &transitions,
+        .initial_state_id = 1,
+    };
+    var runtime = StateMachineRuntime.init(&machine);
+    _ = runtime.step(&machine, &params, 0);
+    try std.testing.expectEqual(@as(u32, 2), runtime.current_state);
+    try std.testing.expect(!params.isTriggered(2));
+}

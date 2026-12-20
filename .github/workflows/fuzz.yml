@@ -1,8 +1,16 @@
 name: Nightly fuzz
 
 on:
-  schedule:
-    - cron: "17 3 * * *"
+  workflow_call:
+    inputs:
+      steps:
+        required: false
+        type: string
+        default: "5000000"
+      iterations:
+        required: false
+        type: string
+        default: "300000"
   workflow_dispatch:
     inputs:
       steps:
@@ -18,14 +26,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
       - name: Run property and fuzz tests (ReleaseSafe)
         env:
-          ZENGY_FUZZ_STEPS: ${{ github.event.inputs.steps || '5000000' }}
-          ZENGY_FUZZ_ITER: ${{ github.event.inputs.iterations || '300000' }}
+          ZENGY_FUZZ_STEPS: ${{ inputs.steps || github.event.inputs.steps || '5000000' }}
+          ZENGY_FUZZ_ITER: ${{ inputs.iterations || github.event.inputs.iterations || '300000' }}
           ZENGY_FUZZ_SEED: ${{ github.run_id }}
         run: |
           echo "seed=$ZENGY_FUZZ_SEED steps=$ZENGY_FUZZ_STEPS iter=$ZENGY_FUZZ_ITER"

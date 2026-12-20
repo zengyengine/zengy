@@ -34,6 +34,10 @@ pub const PbrVertUniforms = extern struct {
     to_sun: [4]f32 = .{ 0, 1, 0, 0 },
     /// x = joint_offset into joint_matrices storage buffer, y = joint_count (0 = unskinned).
     skin_info: [4]u32 = .{ 0, 0, 0, 0 },
+    /// Read only by `pbr_skinned_morph_vs.wgsl`: x = weight offset into the frame's morph weight buffer,
+    /// y = weight count (0 = no morph), z/w = offset/count of the previous frame's weights (w = 0: none).
+    /// The other vertex shaders declare the block without this trailing field.
+    morph_info: [4]u32 = .{ 0, 0, 0, 0 },
 };
 
 /// Per-instance transform data consumed by the opaque instanced PBR vertex shader.
@@ -73,6 +77,7 @@ pub const PbrFragUniforms = extern struct {
     camera_fwd_overlap: [4]f32,
     cascade_splits: [4]f32,
     cascade_depth_ranges: [4]f32,
+    cascade_texel_world: [4]f32,
     cluster_factors: [4]f32,
     probe_volumetric: [4]f32,
     /// x = receiver layer mask, y = sun layer mask.
@@ -116,6 +121,7 @@ pub const VolFogParams = extern struct {
     local_rect: [16][4]f32,
     cascade_info: [4]f32,
     froxel_params: [4]f32,
+    fog_extra: [4]f32,
 };
 
 /// Uniforms for `volumetric_composite.frag`; layout must match its std140 block.
@@ -124,6 +130,7 @@ pub const VolCompositeParams = extern struct {
     cam_pos: [4]f32,
     vol_size_dist: [4]f32,
     fog_color_density: [4]f32,
+    fog_extra: [4]f32,
 };
 
 pub const GpuPointLight = extern struct {
@@ -241,16 +248,20 @@ pub const DrawOrderEntry = struct {
 
 /// Opaque draws first (front to back, double-sided last so single-sided batches stay together);
 /// transparent draws after them, back to front. Ties fall back to submission order, so the order is deterministic.
+/// A NaN depth sorts as infinitely far.
 pub fn drawOrderLess(_: void, a: DrawOrderEntry, b: DrawOrderEntry) bool {
+    // A NaN depth (non-finite transform) sorts as infinitely far so the comparison stays a strict total order.
+    const da = if (std.math.isNan(a.depth)) std.math.inf(f32) else a.depth;
+    const db = if (std.math.isNan(b.depth)) std.math.inf(f32) else b.depth;
     if (a.blend != b.blend) return !a.blend;
     if (a.blend) {
-        if (a.depth != b.depth) return a.depth > b.depth;
+        if (da != db) return da > db;
         return a.index < b.index;
     }
     if (a.batchable != b.batchable) return a.batchable;
     if (a.batchable and a.batch_key != b.batch_key) return a.batch_key < b.batch_key;
     if (a.double_sided != b.double_sided) return !a.double_sided;
-    if (a.depth != b.depth) return a.depth < b.depth;
+    if (da != db) return da < db;
     return a.index < b.index;
 }
 
@@ -270,15 +281,45 @@ pub const QueuedPbrDraw = struct {
     custom_uniforms: ?[]const u8 = null,
     custom_vs_wgsl: ?[]const u8 = null,
     custom_fs_wgsl: ?[]const u8 = null,
+    vertex_entry: []const u8 = "main",
+    fragment_entry: []const u8 = "main",
+    custom_bindings: []const materials.BindingDesc = &.{},
+    custom_resources: []const materials.CustomResourceBinding = &.{},
+    custom_prepass_vs_wgsl: ?[]const u8 = null,
+    custom_prepass_fs_wgsl: ?[]const u8 = null,
+    prepass_vertex_entry: []const u8 = "main",
+    prepass_fragment_entry: []const u8 = "main",
+    custom_shadow_vs_wgsl: ?[]const u8 = null,
+    custom_shadow_fs_wgsl: ?[]const u8 = null,
+    shadow_vertex_entry: []const u8 = "main",
+    shadow_fragment_entry: []const u8 = "main",
+    is_skinned: bool = false,
+    sample_count: u8 = 1,
+    vertex_layout_hash: u64 = 0,
     tint: [4]f32,
     layers: u32 = pbr.DEFAULT_LAYER,
     joint_matrices: ?[]const [16]f32 = null,
+    /// Morph weights of this draw as `{ offset, count }` into the renderer's frame weight list (count 0 = none).
+    morph_weights: [2]u32 = .{ 0, 0 },
 };
 
 pub const QueuedShadowCaster = struct {
     mesh_asset: u64,
     model_matrix: [16]f32,
     layers: u32 = pbr.DEFAULT_LAYER,
+    material_type_id: u64 = 0,
+    spec_key_hash: u64 = 0,
+    pipeline_state: materials.MaterialPipelineState = .{},
+    bounds_expansion: f32 = 0.0,
+    custom_uniforms: ?[]const u8 = null,
+    custom_shadow_vs_wgsl: ?[]const u8 = null,
+    custom_shadow_fs_wgsl: ?[]const u8 = null,
+    shadow_vertex_entry: []const u8 = "main",
+    shadow_fragment_entry: []const u8 = "main",
+    custom_bindings: []const materials.BindingDesc = &.{},
+    custom_resources: []const materials.CustomResourceBinding = &.{},
+    is_skinned: bool = false,
+    joint_matrices: ?[]const [16]f32 = null,
 };
 
 /// Fragment uniforms for `shadow_mask.frag`; layout must match its std140 block.
@@ -297,3 +338,25 @@ pub const ShadowDrawKind = enum {
 
 /// Uniforms for `froxel_integrate.frag`.
 pub const FroxelIntegrateParams = extern struct { inv_view_proj: [16]f32, cam_max: [4]f32, dimensions: [4]f32 };
+
+test "drawOrderLess is a strict total order when a draw depth is NaN" {
+    const nan = std.math.nan(f32);
+    var entries = [_]DrawOrderEntry{
+        .{ .index = 0, .depth = 9.0, .blend = true, .double_sided = false },
+        .{ .index = 1, .depth = nan, .blend = true, .double_sided = false },
+        .{ .index = 2, .depth = 100.0, .blend = true, .double_sided = false },
+        .{ .index = 3, .depth = 25.0, .blend = true, .double_sided = false },
+        .{ .index = 4, .depth = 400.0, .blend = false, .double_sided = false },
+        .{ .index = 5, .depth = nan, .blend = false, .double_sided = false },
+        .{ .index = 6, .depth = 100.0, .blend = false, .double_sided = false },
+    };
+    // Distinct draws must compare in exactly one direction, or sorting is undefined.
+    for (entries) |a| for (entries) |b| {
+        if (a.index == b.index) continue;
+        try std.testing.expect(drawOrderLess({}, a, b) != drawOrderLess({}, b, a));
+    };
+    std.mem.sortUnstable(DrawOrderEntry, &entries, {}, drawOrderLess);
+    // NaN sorts as infinitely far: last among opaque (front to back), first among transparent (back to front).
+    const expected = [_]u32{ 6, 4, 5, 1, 2, 3, 0 };
+    for (expected, entries) |index, entry| try std.testing.expectEqual(index, entry.index);
+}

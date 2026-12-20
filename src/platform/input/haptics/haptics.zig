@@ -8,7 +8,7 @@ const std = @import("std");
 const engine = @import("engine");
 
 /// Module owner identifier for `official.input.haptics`.
-pub const MODULE_OWNER_ID: u64 = 2018;
+pub const MODULE_OWNER_ID: u64 = 2027;
 
 /// Capability identifier provided by `official.input.haptics`.
 pub const CAPABILITY_ID = "engine.input.haptics";

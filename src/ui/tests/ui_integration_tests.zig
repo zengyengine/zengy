@@ -148,6 +148,34 @@ test "EventRouter.dispatch handles listener mutation during dispatch and stop_pr
     try std.testing.expectEqual(@as(usize, 1), ctx.root_bubble_calls);
 }
 
+test "EventRouter skips later listeners after their node is destroyed during dispatch" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    const target = try tree.createNode(null, .{ .id = "target", .kind = .button });
+    const target_id = tree.idOf(target).?;
+    var router = ui_core.event_router.EventRouter.init(std.testing.allocator);
+    defer router.deinit();
+    const Context = struct {
+        tree: *ui_core.UiTree,
+        target: usize,
+        later_calls: usize = 0,
+        fn destroy(raw: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.tree.removeSubtree(self.target);
+        }
+        fn later(raw: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.later_calls += 1;
+        }
+    };
+    var context = Context{ .tree = &tree, .target = target };
+    try router.on(target_id, .click, false, Context.destroy, &context);
+    try router.on(target_id, .click, false, Context.later, &context);
+    var event = ui_core.event_router.UiEvent{ .kind = .click, .target = target_id, .current_target = target_id };
+    try router.dispatch(&tree, target, &event);
+    try std.testing.expectEqual(@as(usize, 0), context.later_calls);
+}
+
 test "BindingStore.setAndNotify guards against same-key and cross-key reentrant loops" {
     var store = ui_core.binding.BindingStore.init(std.testing.allocator);
     defer store.deinit();
@@ -1589,4 +1617,46 @@ test "P1-09: UiRuntime.components unmounts and cleans up on destroySubtree and d
     rt.components.unmountAll(&rt.tree);
     try std.testing.expectEqual(@as(usize, 2), unmounts);
     try std.testing.expect(rt.components.getInstance(scope2) == null);
+}
+
+test "BindingStore: setAndNotify skips listeners unsubscribed mid-notify and ignores listeners added mid-notify" {
+    var store = ui_core.binding.BindingStore.init(std.testing.allocator);
+    defer store.deinit();
+
+    const Ctx = struct {
+        store: *ui_core.binding.BindingStore,
+        tok_b: ui_core.binding.SubscriptionToken = undefined,
+        calls: [4]usize = .{ 0, 0, 0, 0 },
+
+        fn onA(raw: ?*anyopaque, _: []const u8, _: ui_core.binding.BindingValue) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls[0] += 1;
+            _ = self.store.unsubscribe(self.tok_b);
+            _ = self.store.subscribeWithToken("k", @bitCast(@as(u64, 4)), onD, self) catch {};
+        }
+        fn onB(raw: ?*anyopaque, _: []const u8, _: ui_core.binding.BindingValue) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls[1] += 1;
+        }
+        fn onC(raw: ?*anyopaque, _: []const u8, _: ui_core.binding.BindingValue) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls[2] += 1;
+        }
+        fn onD(raw: ?*anyopaque, _: []const u8, _: ui_core.binding.BindingValue) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls[3] += 1;
+        }
+    };
+
+    var ctx = Ctx{ .store = &store };
+    _ = try store.subscribeWithToken("k", @bitCast(@as(u64, 1)), Ctx.onA, &ctx);
+    ctx.tok_b = try store.subscribeWithToken("k", @bitCast(@as(u64, 2)), Ctx.onB, &ctx);
+    _ = try store.subscribeWithToken("k", @bitCast(@as(u64, 3)), Ctx.onC, &ctx);
+
+    try store.setAndNotify("k", .{ .int_ = 1 });
+    try std.testing.expectEqual([4]usize{ 1, 0, 1, 0 }, ctx.calls);
+    try std.testing.expectEqual(@as(usize, 3), store.subscriptions.items.len);
+
+    try store.setAndNotify("k", .{ .int_ = 2 });
+    try std.testing.expectEqual([4]usize{ 2, 0, 2, 1 }, ctx.calls);
 }

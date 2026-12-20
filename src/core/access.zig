@@ -16,6 +16,14 @@ pub fn resources(comptime types: anytype) []const []const u8 {
     return &AccessNames("resource", types).values;
 }
 
+/// Returns scheduler access keys for relationship types.
+///
+/// Use these in `SystemDescriptor.reads` or `.writes` when a system accesses
+/// `World.relations`. The scheduler does not infer relationship access from raw `SystemContext` calls.
+pub fn relationships(comptime types: anytype) []const []const u8 {
+    return &AccessNames("relationship", types).values;
+}
+
 fn AccessNames(comptime kind: []const u8, comptime types: anytype) type {
     return struct {
         pub const values: [types.len][]const u8 = blk: {

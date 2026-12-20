@@ -13,9 +13,25 @@ const assets_mod = @import("assets.zig");
 const root_motion_mod = @import("root_motion.zig");
 const parameters_mod = @import("parameters.zig");
 const blend_space_mod = @import("blend_space.zig");
+const layers_mod = @import("layers.zig");
+const graph_instance_mod = @import("graph/instance.zig");
+const graph_builtins = @import("graph/builtins.zig");
+const graph_asset_mod = @import("graph/asset.zig");
+const graph_format = @import("graph/format.zig");
+const graph_compiler = @import("graph/compiler.zig");
+const graph_node_registry = @import("graph/node_registry.zig");
 
 pub const SetAdvance = engine.scheduler.SystemSet("animation.advance");
 pub const SetApply = engine.scheduler.SystemSet("animation.apply");
+
+/// Stable key assigned to a registered graph instance. A graph instance is bound to one Animator entity on first use.
+pub const GraphHandle = u64;
+
+const GraphEntry = struct {
+    instance: *graph_instance_mod.GraphInstance,
+    owner_entity: ?u64 = null,
+    generation: u64 = 1,
+};
 
 /// Event payload posted to `EventBus` under `"animation.event"` when a clip event is crossed.
 pub const AnimationEventPayload = struct {
@@ -23,6 +39,38 @@ pub const AnimationEventPayload = struct {
     clip_id: u64,
     time_s: f32,
     weight: f32,
+};
+
+/// Payload posted as `animation.graph_state_transition` after automatic graph evaluation. The optional transition
+/// details identify the exact controller transition selected on that tick; they remain empty for externally
+/// changed Animator states that did not come from a controller transition.
+pub const GraphStateTransitionEventPayload = struct {
+    animator: engine.EntityHandle,
+    layer: u8,
+    from_state: u32,
+    to_state: u32,
+    has_transition: bool = false,
+    /// Controller transition index, or `maxInt(u32)` if the selected index does not fit.
+    transition_index: u32 = std.math.maxInt(u32),
+    /// Configured duration in seconds; zero means an immediate switch.
+    transition_duration_s: f32 = 0,
+    transition_mode: state_machine_mod.TransitionMode = .crossfade,
+};
+
+/// Fallback payload posted for graph clip markers without a user payload.
+pub const GraphClipMarkerEventPayload = struct {
+    animator: engine.EntityHandle,
+    node_hash: u64,
+    clip_hash: u64,
+    time_s: f32,
+};
+
+/// Payload posted as `animation.graph_signal` when a graph event node sees a rising edge.
+pub const GraphSignalEventPayload = struct {
+    animator: engine.EntityHandle,
+    event_id: u32,
+    time_s: f64,
+    node_hash: u64,
 };
 
 const TargetGatherEntry = struct {
@@ -84,6 +132,10 @@ pub const AnimationService = struct {
         binding: SkeletonBinding = .{},
         initialized_controller_id: u64 = 0,
         root_extractors: [assets_mod.Animator.MAX_LAYERS]root_motion_mod.RootMotionExtractor = @splat(.{}),
+        /// Root bone that `root_extractors[0]` tracked on the last advance (`0` when root motion was not
+        /// extracted). A different value resets the extractor so it never differences two bones, or a pose
+        /// from before a pause in extraction.
+        root_extractor_target: clip_mod.TargetId = 0,
 
         /// Initializes an empty `AnimatorRuntime` with pose buffers backed by `allocator`.
         pub fn init(allocator: std.mem.Allocator) AnimatorRuntime {
@@ -151,14 +203,114 @@ pub const AnimationService = struct {
     next_controller_id: u64 = 1,
     animator_runtimes: std.AutoHashMapUnmanaged(u64, AnimatorRuntime) = .empty,
     scratch_gather: std.AutoHashMapUnmanaged(u64, std.ArrayList(TargetGatherEntry)) = .empty,
+    graph_instances: std.AutoHashMapUnmanaged(GraphHandle, GraphEntry) = .empty,
+    next_graph_handle: GraphHandle = 1,
+    /// Extensible node descriptors used to validate and compile loaded graph assets.
+    graph_nodes: graph_node_registry.NodeRegistry,
+    plugin_node_lifetimes: std.AutoHashMapUnmanaged(u64, *graph_node_registry.NodeLifetime) = .empty,
 
     /// Initializes an empty `AnimationService` backed by `allocator`.
     pub fn init(allocator: std.mem.Allocator) AnimationService {
-        return .{ .allocator = allocator };
+        return .{ .allocator = allocator, .graph_nodes = graph_node_registry.NodeRegistry.init(allocator) };
+    }
+
+    /// Registers one immutable graph node descriptor for graphs loaded through this service.
+    /// Register nodes before loading graph assets. Errors: `graph_node_registry.RegisterError`.
+    pub fn registerGraphNode(self: *AnimationService, descriptor: graph_node_registry.NodeDescriptor) graph_node_registry.RegisterError!u32 {
+        return self.graph_nodes.register(descriptor);
+    }
+
+    /// Registers one immutable graph node descriptor owned by the plugin currently building or
+    /// starting in `app`, binding automatic `NodeLifetime` revocation to that plugin's unload.
+    ///
+    /// When `descriptor.lifetime` is `null`, this service creates or reuses a per-owner
+    /// `NodeLifetime` bound to `app`'s plugin cleanup hook so every node registered by that plugin
+    /// is revoked automatically on plugin rollback or stop without invoking provider code.
+    /// When `descriptor.lifetime` is non-null, that token is validated as active and bound to `app`.
+    ///
+    /// Errors: `NotBuildingPlugin`, `PluginRegistrationClosed`, and every `graph_node_registry.RegisterError`.
+    /// On validation or registration failure no node is stored.
+    pub fn registerPluginGraphNode(
+        self: *AnimationService,
+        app: *engine.App,
+        descriptor: graph_node_registry.NodeDescriptor,
+    ) !u32 {
+        const owner_id = try app.requirePluginRegistrationOwner();
+        try self.graph_nodes.validateDescriptor(descriptor);
+
+        var owned = descriptor;
+        if (owned.lifetime) |lifetime| {
+            try lifetime.bindToPlugin(app);
+        } else {
+            owned.lifetime = try self.ensurePluginNodeLifetime(app, owner_id);
+        }
+        return self.graph_nodes.register(owned);
+    }
+
+    fn ensurePluginNodeLifetime(
+        self: *AnimationService,
+        app: *engine.App,
+        owner_id: u64,
+    ) !*graph_node_registry.NodeLifetime {
+        if (self.plugin_node_lifetimes.get(owner_id)) |existing| {
+            if (existing.isActive()) return existing;
+        }
+        try self.plugin_node_lifetimes.ensureUnusedCapacity(self.allocator, 1);
+        const lifetime = try graph_node_registry.NodeLifetime.createForPlugin(self.allocator, app);
+        if (self.plugin_node_lifetimes.fetchPutAssumeCapacity(owner_id, lifetime)) |old| {
+            old.value.release();
+        }
+        return lifetime;
+    }
+
+    /// Loads a `.zanim` graph asset, compiles it, and returns a caller-owned graph instance.
+    /// The asset service retains the decoded graph asset; the compiled plan owns its required data.
+    /// The asset service must outlive the returned instance. Errors include asset source/loader errors,
+    /// graph format/compile errors, `AssetTypeMismatch`, and `OutOfMemory`.
+    pub fn loadGraphInstance(
+        self: *AnimationService,
+        comptime AssetsMod: type,
+        asset_svc: *AssetsMod.AssetService,
+        allocator: std.mem.Allocator,
+        uri: []const u8,
+        owner: u64,
+    ) !graph_instance_mod.GraphInstance {
+        const handle = try asset_svc.load(graph_asset_mod.AnimationGraphAsset, uri);
+        const asset = asset_svc.getTyped(graph_asset_mod.AnimationGraphAsset, handle.raw) orelse return error.AssetTypeMismatch;
+        const plan = try graph_compiler.compileGraph(allocator, &self.graph_nodes, asset, null);
+        return graph_instance_mod.GraphInstance.init(allocator, asset_svc, owner, plan);
+    }
+
+    /// Loads and assigns a `.zanim` graph to an Animator in one operation.
+    /// The entity must already have an Animator with no graph handle. The asset service must outlive
+    /// the assigned graph instance and this AnimationService. Errors include `NoAnimator`,
+    /// `AnimatorAlreadyHasGraph`, asset source/loader errors, graph format/compile errors and `OutOfMemory`.
+    pub fn loadAndAssignGraph(
+        self: *AnimationService,
+        comptime AssetsMod: type,
+        world: *engine.World,
+        entity: engine.EntityHandle,
+        asset_svc: *AssetsMod.AssetService,
+        allocator: std.mem.Allocator,
+        uri: []const u8,
+        owner: u64,
+    ) !GraphHandle {
+        const animator = world.get(entity, assets_mod.Animator) orelse return error.NoAnimator;
+        if (animator.graph_handle != null) return error.AnimatorAlreadyHasGraph;
+        var instance = try self.loadGraphInstance(AssetsMod, asset_svc, allocator, uri, owner);
+        errdefer _ = instance.deinit();
+        return self.assignGraphInstance(world, entity, &instance);
     }
 
     /// Releases all animator runtimes, controller arenas, registered clips, and scratch gather buffers.
     pub fn deinit(self: *AnimationService) void {
+        var git = self.graph_instances.valueIterator();
+        while (git.next()) |entry| {
+            _ = entry.instance.deinit();
+            self.allocator.destroy(entry.instance);
+        }
+        self.graph_instances.deinit(self.allocator);
+
         var rit = self.animator_runtimes.valueIterator();
         while (rit.next()) |rt| rt.deinit(self.allocator);
         self.animator_runtimes.deinit(self.allocator);
@@ -178,6 +330,102 @@ pub const AnimationService = struct {
         var sit = self.scratch_gather.valueIterator();
         while (sit.next()) |list| list.deinit(self.allocator);
         self.scratch_gather.deinit(self.allocator);
+        var lit = self.plugin_node_lifetimes.valueIterator();
+        while (lit.next()) |lifetime| lifetime.*.release();
+        self.plugin_node_lifetimes.deinit(self.allocator);
+        self.graph_nodes.deinit();
+    }
+
+    /// Registers and takes ownership of one graph `instance`, returning its stable handle.
+    /// Each handle may be bound to at most one Animator entity. On allocation failure `instance` stays caller-owned;
+    /// on success it is invalidated and released with this service or `unregisterGraphInstance`.
+    /// The graph instance's AssetService must outlive this service. Errors: `OutOfMemory`, `GraphHandleCapacityExceeded`.
+    pub fn registerGraphInstance(self: *AnimationService, instance: *graph_instance_mod.GraphInstance) !GraphHandle {
+        if (self.next_graph_handle == 0 or self.next_graph_handle == std.math.maxInt(GraphHandle)) return error.GraphHandleCapacityExceeded;
+        const holder = try self.allocator.create(graph_instance_mod.GraphInstance);
+        errdefer self.allocator.destroy(holder);
+        holder.* = instance.*;
+        try self.graph_instances.put(self.allocator, self.next_graph_handle, .{ .instance = holder });
+        const handle = self.next_graph_handle;
+        self.next_graph_handle += 1;
+        instance.* = undefined;
+        return handle;
+    }
+
+    /// Registers `instance` and assigns it to an Animator in one operation. The instance remains caller-owned if
+    /// `entity` has no Animator or already has a graph. This convenience installs a compiled instance; it does not
+    /// resolve an asset reference or compile a graph asset. Errors: `NoAnimator`, `AnimatorAlreadyHasGraph`, and
+    /// the errors of `registerGraphInstance`.
+    pub fn assignGraphInstance(
+        self: *AnimationService,
+        world: *engine.World,
+        entity: engine.EntityHandle,
+        instance: *graph_instance_mod.GraphInstance,
+    ) !GraphHandle {
+        const animator = world.get(entity, assets_mod.Animator) orelse return error.NoAnimator;
+        if (animator.graph_handle != null) return error.AnimatorAlreadyHasGraph;
+        const handle = try self.registerGraphInstance(instance);
+        animator.graph_handle = handle;
+        return handle;
+    }
+
+    /// Releases a registered graph instance. Clear the Animator's `graph_handle` before calling this.
+    /// Errors: `UnknownGraphHandle`.
+    pub fn unregisterGraphInstance(self: *AnimationService, handle: GraphHandle) error{UnknownGraphHandle}!void {
+        const entry = self.graph_instances.fetchRemove(handle) orelse return error.UnknownGraphHandle;
+        _ = entry.value.instance.deinit();
+        self.allocator.destroy(entry.value.instance);
+    }
+
+    /// Atomically replaces a registered graph plan while retaining its stable handle and Animator binding.
+    /// Compatible node state and runtime parameter overrides migrate. On allocation failure both instances and
+    /// the registry remain unchanged. Success consumes `replacement` and releases the old instance.
+    pub fn replaceGraphInstance(self: *AnimationService, handle: GraphHandle, replacement: *graph_instance_mod.GraphInstance) error{
+        UnknownGraphHandle,
+        GraphGenerationCapacityExceeded,
+        OutOfMemory,
+    }!void {
+        const entry = self.graph_instances.getPtr(handle) orelse return error.UnknownGraphHandle;
+        if (entry.generation == std.math.maxInt(u64)) return error.GraphGenerationCapacityExceeded;
+        const fresh = try self.allocator.create(graph_instance_mod.GraphInstance);
+        errdefer self.allocator.destroy(fresh);
+        fresh.* = replacement.*;
+        fresh.migrateCompatibleFrom(entry.instance);
+
+        const old = entry.instance;
+        entry.instance = fresh;
+        entry.generation += 1;
+        replacement.* = undefined;
+        _ = old.deinit();
+        self.allocator.destroy(old);
+    }
+
+    /// Returns the accumulated evaluation time of a registered graph, or null for an unknown handle.
+    /// Returns the accumulated evaluation time of a registered graph, or null for an unknown handle.
+    pub fn graphTime(self: *const AnimationService, handle: GraphHandle) ?f64 {
+        const entry = self.graph_instances.get(handle) orelse return null;
+        return entry.instance.time_s;
+    }
+
+    /// Returns the generation for a registered graph handle, incremented by every successful hot replacement.
+    pub fn graphGeneration(self: *const AnimationService, handle: GraphHandle) ?u64 {
+        const entry = self.graph_instances.get(handle) orelse return null;
+        return entry.generation;
+    }
+
+    /// Binds a graph instance to its first Animator and returns its mutable runtime.
+    fn graphForAnimator(self: *AnimationService, handle: GraphHandle, entity: engine.EntityHandle) error{
+        UnknownGraphHandle,
+        GraphHandleAlreadyBound,
+    }!*graph_instance_mod.GraphInstance {
+        const entry = self.graph_instances.getPtr(handle) orelse return error.UnknownGraphHandle;
+        const key: u64 = @bitCast(entity);
+        if (entry.owner_entity) |owner_entity| {
+            if (owner_entity != key) return error.GraphHandleAlreadyBound;
+        } else {
+            entry.owner_entity = key;
+        }
+        return entry.instance;
     }
 
     /// Transfers ownership of `clip` into the registry with ref_count = 1 and returns its `clip_id`.
@@ -191,6 +439,28 @@ pub const AnimationService = struct {
     /// Returns a borrowed pointer to the registered clip for `clip_id`, or `null` if not found.
     pub fn getClip(self: *const AnimationService, clip_id: u64) ?*const clip_mod.AnimationClip {
         if (self.clips.getPtr(clip_id)) |e| return &e.clip;
+        return null;
+    }
+
+    /// Borrowed metadata for a clip supplied by the model importer. The name lives as long as the clip.
+    pub const ClipInfo = struct { id: u64, name: ?[]const u8, duration_s: f32 };
+
+    /// Inspect one entry of the imported model's clip ID slice.
+    pub fn clipInfo(self: *const AnimationService, id: u64) ?ClipInfo {
+        const clip = self.getClip(id) orelse return null;
+        return .{ .id = id, .name = clip.name, .duration_s = clip.duration_s };
+    }
+
+    /// Resolve a game-defined role within one model. Earlier aliases take precedence.
+    pub fn resolveModelClip(self: *const AnimationService, ids: []const u64, aliases: []const []const u8) ?u64 {
+        for (aliases) |alias| {
+            for (ids) |id| {
+                const clip = self.clipInfo(id) orelse continue;
+                if (clip.name) |name| {
+                    if (std.ascii.eqlIgnoreCase(alias, name)) return id;
+                }
+            }
+        }
         return null;
     }
 
@@ -320,6 +590,7 @@ pub const AnimationService = struct {
                     .duration_s = tr.duration_s,
                     .can_interrupt = tr.can_interrupt,
                     .mode = tr.mode,
+                    .condition_mode = tr.condition_mode,
                     .conditions = try a.dupe(state_machine_mod.TransitionCondition, tr.conditions),
                 };
             }
@@ -448,6 +719,13 @@ pub const AnimationService = struct {
         return self.animator_runtimes.getPtr(key);
     }
 
+    /// Returns a mutable `AnimatorRuntime` for `entity`, or `null` when it has not been advanced yet.
+    /// The runtime is owned by the service and remains valid until the service removes that entity's runtime.
+    pub fn getAnimatorRuntimeMut(self: *AnimationService, entity: engine.EntityHandle) ?*AnimatorRuntime {
+        const key: u64 = @bitCast(entity);
+        return self.animator_runtimes.getPtr(key);
+    }
+
     /// Returns `true` if `entity` currently holds a snapshotted interrupted pose for `layer_idx`.
     pub fn hasInterruptedPose(self: *const AnimationService, entity: engine.EntityHandle, layer_idx: usize) bool {
         if (layer_idx >= assets_mod.Animator.MAX_LAYERS) return false;
@@ -520,6 +798,12 @@ fn jsonAsString(val: std.json.Value) ![]const u8 {
         .string => |s| s,
         else => error.InvalidAnimCtrlJson,
     };
+}
+
+fn parseConditionMode(s: []const u8) !state_machine_mod.ConditionMode {
+    if (std.mem.eql(u8, s, "all")) return .all;
+    if (std.mem.eql(u8, s, "any")) return .any;
+    return error.InvalidAnimCtrlJson;
 }
 
 fn parseConditionOp(s: []const u8) !state_machine_mod.ConditionOp {
@@ -704,6 +988,10 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
                     const exit_time: ?f32 = if (tobj.get("exit_time")) |etv| (if (etv == .null) null else try jsonAsF32(etv)) else null;
                     const duration_s = if (tobj.get("duration_s")) |dv| try jsonAsF32(dv) else 0.0;
                     const can_interrupt = if (tobj.get("can_interrupt")) |civ| try jsonAsBool(civ) else true;
+                    const condition_mode: state_machine_mod.ConditionMode = if (tobj.get("condition_mode")) |cmv|
+                        try parseConditionMode(try jsonAsString(cmv))
+                    else
+                        .all;
                     const mode: state_machine_mod.TransitionMode = if (tobj.get("mode")) |mv| blk: {
                         const ms = try jsonAsString(mv);
                         if (std.mem.eql(u8, ms, "crossfade")) break :blk .crossfade;
@@ -759,6 +1047,7 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
                         .duration_s = duration_s,
                         .can_interrupt = can_interrupt,
                         .mode = mode,
+                        .condition_mode = condition_mode,
                         .conditions = conds,
                     };
                 }
@@ -801,7 +1090,7 @@ pub const LoadedControllerAsset = struct {
     }
 };
 
-/// Registers an `AssetLoaderVTable` for `.animctrl` JSON controller assets with `AssetsMod.AssetService`
+/// Registers asset loaders for `.animctrl` controllers and `.zanim` graph assets with `AssetsMod.AssetService`
 /// without introducing a compile-time dependency from `animation` on `assets`.
 pub fn registerWithAssetService(
     comptime AssetsMod: type,
@@ -812,6 +1101,9 @@ pub fn registerWithAssetService(
     const Helper = struct {
         const vtable: AssetsMod.AssetLoaderVTable = .{
             .load = loadFn,
+        };
+        const graph_vtable: AssetsMod.AssetLoaderVTable = .{
+            .load = loadGraphFn,
         };
 
         fn loadFn(load_ctx: *AssetsMod.AssetLoadContext, source: []const u8) anyerror!void {
@@ -828,6 +1120,15 @@ pub fn registerWithAssetService(
                 .anim_svc = svc,
             });
             load_ctx.setOnCommitRemap(onCommitRemapFn, svc);
+        }
+
+        fn loadGraphFn(load_ctx: *AssetsMod.AssetLoadContext, source: []const u8) anyerror!void {
+            const svc: *AnimationService = @ptrCast(@alignCast(load_ctx.loader_context orelse return error.MissingLoaderContext));
+            var parsed = try graph_format.read(load_ctx.allocator, &svc.graph_nodes, source, null);
+            var transferred = false;
+            errdefer if (!transferred) parsed.deinit();
+            try load_ctx.setPrimaryTyped(graph_asset_mod.AnimationGraphAsset, "animation.graph", parsed);
+            transferred = true;
         }
 
         fn onCommitRemapFn(
@@ -850,6 +1151,33 @@ pub fn registerWithAssetService(
         .vtable = &Helper.vtable,
         .context = anim_svc,
     });
+    errdefer _ = asset_svc.unregisterLoadersByOwner(owner_id);
+    try asset_svc.registerLoader(.{
+        .id = "official.animation.graph",
+        .extension = ".zanim",
+        .priority = 100,
+        .owner_id = owner_id,
+        .vtable = &Helper.graph_vtable,
+        .context = anim_svc,
+    });
+}
+
+/// Registers the built-in node types used by `.zanim` assets. Call once during module setup,
+/// before loading graph assets or registering external node types.
+pub fn registerBuiltinGraphNodes(anim_svc: *AnimationService) graph_node_registry.RegisterError!void {
+    try graph_builtins.registerBuiltins(&anim_svc.graph_nodes);
+}
+
+/// Registers a custom animation graph node owned by the plugin currently building or starting
+/// in `app`, looking up `AnimationService` from `app.resources`.
+///
+/// The node's `NodeLifetime` is automatically revoked when that plugin rolls back or stops,
+/// without invoking provider callbacks.
+/// Errors: `AnimationServiceUnavailable`, `NotBuildingPlugin`, `PluginRegistrationClosed`,
+/// and every `graph_node_registry.RegisterError`.
+pub fn registerPluginGraphNode(app: *engine.App, descriptor: graph_node_registry.NodeDescriptor) !u32 {
+    const service = app.resources.get(AnimationService) orelse return error.AnimationServiceUnavailable;
+    return service.registerPluginGraphNode(app, descriptor);
 }
 
 fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt: f32) !void {
@@ -877,7 +1205,12 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                 if (act.mode == .once) act.completed = true;
                 continue;
             }
-            const prev_t = std.math.clamp(act.seek_time, 0.0, c.duration_s);
+            // A reverse one-shot that was just started (`last_seek_time == null`) at `0.0` is already at its
+            // end; play it from the clip end instead so it runs backwards once and completes at `0.0`.
+            const fresh_reverse_once = act.mode == .once and act.speed < 0.0 and
+                act.last_seek_time == null and act.seek_time == 0.0;
+            const prev_t = if (fresh_reverse_once) c.duration_s else std.math.clamp(act.seek_time, 0.0, c.duration_s);
+            const advanced_before = act.last_seek_time != null;
             act.last_seek_time = prev_t;
             var next_t = prev_t + dt * act.speed;
             if (!std.math.isFinite(next_t)) continue;
@@ -887,7 +1220,8 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                     if (next_t >= c.duration_s) {
                         next_t = c.duration_s;
                         act.completed = true;
-                    } else if (next_t < 0.0) {
+                    } else if (act.speed < 0.0 and next_t <= 0.0) {
+                        // Reaching the start in reverse completes, mirroring `>= duration` going forward.
                         next_t = 0.0;
                         act.completed = true;
                     }
@@ -907,9 +1241,17 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                             }
                         }
                         next_t = @mod(next_t, c.duration_s);
-                        try emitCrossedEvents(ctx, row.entity, act.clip_id, c, 0.0, next_t, act.weight);
+                        // Landing exactly on the loop start leaves the t=0 events to the next advance, whose
+                        // segment starts at 0 and includes them; emitting them here as well fires them twice.
+                        if (next_t > 0.0) {
+                            try emitCrossedEvents(ctx, row.entity, act.clip_id, c, 0.0, next_t, act.weight);
+                        }
                     } else if (act.speed < 0.0 and next_t < 0.0) {
-                        try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, 0.0, act.weight);
+                        // A previous reverse step that landed exactly on 0 already emitted the t=0 events (its
+                        // segment ends at 0 and includes them); the empty segment from 0 would fire them again.
+                        if (!(advanced_before and prev_t == 0.0)) {
+                            try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, 0.0, act.weight);
+                        }
                         const full_loops_f = @floor((-next_t) / c.duration_s);
                         const full_loops: usize = if (std.math.isFinite(full_loops_f))
                             @intFromFloat(@min(@max(full_loops_f, 0.0), 16.0))
@@ -1153,20 +1495,31 @@ fn evalGraphNodeImpl(
 
 fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !void {
     const svc = ctx.resources.get(AnimationService) orelse return;
+    try applyMorphWeights(ctx, svc, clock);
 
     var q = try ctx.query(.{
         .read = .{player_mod.AnimationTarget},
         .write = .{LocalTransform3D},
     });
     defer q.deinit();
+    // Targets of one player are usually adjacent, so the player lookups of the previous row are reused. The
+    // query writes only `LocalTransform3D`, so the component pointers stay valid for the whole iteration.
+    var cached_owner: ?engine.EntityHandle = null;
+    var cached_player: ?*const player_mod.AnimationPlayer = null;
+    var cached_graph: ?*const player_mod.AnimationGraph = null;
     while (q.next()) |row| {
         const target = row.read(player_mod.AnimationTarget);
-        const player = ctx.world.getConst(target.player, player_mod.AnimationPlayer) orelse continue;
+        if (cached_owner == null or !std.meta.eql(cached_owner.?, target.player)) {
+            cached_owner = target.player;
+            cached_player = ctx.world.getConst(target.player, player_mod.AnimationPlayer);
+            cached_graph = if (cached_player != null) ctx.world.getConst(target.player, player_mod.AnimationGraph) else null;
+        }
+        const player = cached_player orelse continue;
         if (player.clock != clock) continue;
 
         if (player.active_count == 0) continue;
 
-        if (ctx.world.getConst(target.player, player_mod.AnimationGraph)) |graph| {
+        if (cached_graph) |graph| {
             if (graph.node_count > 0) {
                 const root_node = graph.output_node orelse (graph.node_count - 1);
                 const s = evaluateGraphNode(graph, svc, player, root_node, target.id, 0);
@@ -1178,6 +1531,16 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
             }
         }
 
+        if (player.blend_mode == .from_rest) {
+            const rest = restPoseOf(ctx.world, row.entity);
+            const res = blendFromRest(svc, player, target.id, rest) orelse continue;
+            const lxf = row.write(LocalTransform3D);
+            if (res.has_translation) lxf.translation = res.pose.translation;
+            if (res.has_rotation) lxf.rotation = res.pose.rotation;
+            if (res.has_scale) lxf.scale = res.pose.scale;
+            continue;
+        }
+
         var sum_t = [3]f32{ 0, 0, 0 };
         var w_t: f32 = 0.0;
         var sum_s = [3]f32{ 0, 0, 0 };
@@ -1186,7 +1549,9 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
         var w_r: f32 = 0.0;
 
         for (player.active[0..player.active_count]) |act| {
-            if (act.weight <= 0.0) continue;
+            // `advanceClock` sanitizes weights only on frames that advance, so a zero-length frame can still
+            // see a non-finite weight here; an infinite one would turn the blend into inf / inf = NaN.
+            if (!std.math.isFinite(act.weight) or act.weight <= 0.0) continue;
             const c = svc.getClip(act.clip_id) orelse continue;
             const sample = c.sampleTarget(target.id, act.seek_time);
 
@@ -1227,12 +1592,150 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
     }
 }
 
+/// Rest pose of `entity` from its `AnimationRestPose`, or the identity TRS when it has none.
+fn restPoseOf(world: *engine.World, entity: engine.EntityHandle) pose_mod.BonePose {
+    const rp = world.getConst(entity, player_mod.AnimationRestPose) orelse return pose_mod.BonePose.identity;
+    return .{ .translation = rp.translation, .rotation = rp.rotation, .scale = rp.scale };
+}
+
+/// Clip weight as used by `.from_rest` blending: non-finite and negative weights count as `0.0`.
+fn fromRestWeight(weight: f32) f32 {
+    return if (std.math.isFinite(weight) and weight > 0.0) weight else 0.0;
+}
+
+const FromRestResult = struct {
+    pose: pose_mod.BonePose,
+    has_translation: bool = false,
+    has_rotation: bool = false,
+    has_scale: bool = false,
+};
+
+/// Blends the active clips of a `.from_rest` player for `target_id` on top of `rest`.
+///
+/// Every registered active clip counts toward the total weight `w`; a clip without a track for a property
+/// contributes the rest value of that property. The weighted average is then blended from `rest` by
+/// `min(w, 1)`. Returns `null` when no active clip animates any TRS property of `target_id`.
+fn blendFromRest(
+    svc: *const AnimationService,
+    player: *const player_mod.AnimationPlayer,
+    target_id: clip_mod.TargetId,
+    rest: pose_mod.BonePose,
+) ?FromRestResult {
+    var out = FromRestResult{ .pose = rest };
+    var samples: [player_mod.AnimationPlayer.MAX_ACTIVE]clip_mod.TargetSample = undefined;
+    var weights: [player_mod.AnimationPlayer.MAX_ACTIVE]f32 = undefined;
+    var n: usize = 0;
+    var total_w: f32 = 0.0;
+    for (player.active[0..player.active_count]) |act| {
+        const c = svc.getClip(act.clip_id) orelse continue;
+        const sample = c.sampleTarget(target_id, act.seek_time);
+        out.has_translation = out.has_translation or sample.has_translation;
+        out.has_rotation = out.has_rotation or sample.has_rotation;
+        out.has_scale = out.has_scale or sample.has_scale;
+        samples[n] = sample;
+        weights[n] = fromRestWeight(act.weight);
+        total_w += weights[n];
+        n += 1;
+    }
+    if (!out.has_translation and !out.has_rotation and !out.has_scale) return null;
+    if (total_w <= 0.0) return out;
+
+    var avg = rest;
+    var sum_t = [3]f32{ 0, 0, 0 };
+    var sum_s = [3]f32{ 0, 0, 0 };
+    var w_r: f32 = 0.0;
+    for (samples[0..n], weights[0..n]) |sample, w| {
+        if (w <= 0.0) continue;
+        const t = if (sample.has_translation) sample.translation else rest.translation;
+        const sc = if (sample.has_scale) sample.scale else rest.scale;
+        const r = if (sample.has_rotation) sample.rotation else rest.rotation;
+        for (0..3) |k| {
+            sum_t[k] += t[k] * w;
+            sum_s[k] += sc[k] * w;
+        }
+        // Incremental weighted slerp: after each step `avg.rotation` is the weighted average so far.
+        avg.rotation = if (w_r == 0.0) pose_mod.normalizeQuat(r) else pose_mod.slerpShortestPath(avg.rotation, r, w / (w_r + w));
+        w_r += w;
+    }
+    avg.translation = .{ sum_t[0] / total_w, sum_t[1] / total_w, sum_t[2] / total_w };
+    avg.scale = .{ sum_s[0] / total_w, sum_s[1] / total_w, sum_s[2] / total_w };
+    // A total weight of at least 1 is normalized; below 1 the remainder stays at the rest pose.
+    out.pose = if (total_w >= 1.0) avg else pose_mod.blendPose(rest, avg, total_w);
+    return out;
+}
+
+/// Writes blended morph target weights of the active clips of `clock` players into `MorphWeights`.
+fn applyMorphWeights(ctx: *engine.SystemContext, svc: *const AnimationService, clock: player_mod.AnimationClock) !void {
+    const max = player_mod.MorphWeights.MAX_WEIGHTS;
+    var q = try ctx.query(.{
+        .read = .{player_mod.AnimationTarget},
+        .write = .{player_mod.MorphWeights},
+    });
+    defer q.deinit();
+    while (q.next()) |row| {
+        const target = row.read(player_mod.AnimationTarget);
+        const player = ctx.world.getConst(target.player, player_mod.AnimationPlayer) orelse continue;
+        if (player.clock != clock or player.active_count == 0) continue;
+
+        var sums: [max]f32 = @splat(0.0);
+        var totals: [max]f32 = @splat(0.0);
+        var sample: [max]f32 = undefined;
+        var animated: usize = 0;
+        if (player.blend_mode == .from_rest) {
+            // Clips of any weight mark a morph as driven; clips missing a morph contribute its rest weight.
+            var total_w: f32 = 0.0;
+            for (player.active[0..player.active_count]) |act| {
+                const c = svc.getClip(act.clip_id) orelse continue;
+                const w = fromRestWeight(act.weight);
+                total_w += w;
+                const n = c.sampleWeights(target.id, act.seek_time, &sample);
+                for (0..n) |k| {
+                    sums[k] += sample[k] * w;
+                    totals[k] += w;
+                }
+                animated = @max(animated, n);
+            }
+            if (animated == 0) continue;
+
+            const mw = row.write(player_mod.MorphWeights);
+            for (0..animated) |k| {
+                const rest = mw.rest_weights[k];
+                if (total_w <= 0.0) {
+                    mw.weights[k] = rest;
+                    continue;
+                }
+                const avg = (sums[k] + (total_w - totals[k]) * rest) / total_w;
+                mw.weights[k] = if (total_w >= 1.0) avg else rest + (avg - rest) * total_w;
+            }
+            mw.count = @max(mw.count, animated);
+            continue;
+        }
+        for (player.active[0..player.active_count]) |act| {
+            if (!std.math.isFinite(act.weight) or act.weight <= 0.0) continue;
+            const c = svc.getClip(act.clip_id) orelse continue;
+            const n = c.sampleWeights(target.id, act.seek_time, &sample);
+            for (0..n) |k| {
+                sums[k] += sample[k] * act.weight;
+                totals[k] += act.weight;
+            }
+            animated = @max(animated, n);
+        }
+        if (animated == 0) continue;
+
+        const mw = row.write(player_mod.MorphWeights);
+        for (0..animated) |k| {
+            if (totals[k] > 0.0) mw.weights[k] = sums[k] / totals[k];
+        }
+        mw.count = @max(mw.count, animated);
+    }
+}
+
 /// Advances `.frame`-clock animation players and state machines by `ctx.dt` seconds.
 pub fn animationAdvanceFrameSystem(ctx: *engine.SystemContext) !void {
     try advanceClock(ctx, .frame, ctx.dt);
 }
 
-/// Evaluates and applies `.frame`-clock animations onto target `LocalTransform3D` components.
+/// Evaluates and applies `.frame`-clock animations onto target `LocalTransform3D` and `MorphWeights` components.
 pub fn animationApplyFrameSystem(ctx: *engine.SystemContext) !void {
     try applyClock(ctx, .frame);
 }
@@ -1242,7 +1745,7 @@ pub fn animationAdvanceFixedSystem(ctx: *engine.SystemContext) !void {
     try advanceClock(ctx, .fixed, ctx.fixedDeltaSeconds());
 }
 
-/// Evaluates and applies `.fixed`-clock animations onto target `LocalTransform3D` components.
+/// Evaluates and applies `.fixed`-clock animations onto target `LocalTransform3D` and `MorphWeights` components.
 pub fn animationApplyFixedSystem(ctx: *engine.SystemContext) !void {
     try applyClock(ctx, .fixed);
 }
@@ -1252,21 +1755,40 @@ const TargetRestEntry = struct {
     rest_pose: pose_mod.BonePose,
 };
 
-fn wrapClipTime(c: *const clip_mod.AnimationClip, time_s: f32, looping: bool) f32 {
+fn parentBoneIndex(binding: *const SkeletonBinding, bone_idx: usize) ?usize {
+    const parent = binding.parent_entities.items[bone_idx] orelse return null;
+    for (binding.entities.items, 0..) |entity, index| {
+        if (std.meta.eql(entity, parent)) return index;
+    }
+    return null;
+}
+
+/// Wraps or clamps a state time into the clip. Takes f64 so long-running state times keep sub-frame precision.
+fn wrapClipTime(c: *const clip_mod.AnimationClip, time_s: f64, looping: bool) f32 {
     if (!std.math.isFinite(c.duration_s) or c.duration_s <= 0.0) return 0.0;
     if (!std.math.isFinite(time_s)) return 0.0;
     if (looping) {
-        var t = @mod(time_s, c.duration_s);
+        var t = @mod(time_s, @as(f64, c.duration_s));
         if (t < 0.0) t += c.duration_s;
-        return t;
+        return @floatCast(t);
     }
-    return std.math.clamp(time_s, 0.0, c.duration_s);
+    return @floatCast(std.math.clamp(time_s, 0.0, @as(f64, c.duration_s)));
+}
+
+/// Number of clip loops crossed between two state times, clamped so the result fits `i32`.
+fn rootLoopDelta(prev_time: f64, curr_time: f64, duration_s: f32) i32 {
+    if (!std.math.isFinite(duration_s) or duration_s <= 0.0) return 0;
+    if (!std.math.isFinite(prev_time) or !std.math.isFinite(curr_time)) return 0;
+    const limit: f64 = 1_073_741_824.0; // 2^30, so the difference of two clamped values fits i32.
+    const prev_loop: i32 = @intFromFloat(std.math.clamp(@floor(prev_time / duration_s), -limit, limit));
+    const curr_loop: i32 = @intFromFloat(std.math.clamp(@floor(curr_time / duration_s), -limit, limit));
+    return curr_loop - prev_loop;
 }
 
 fn sampleClipIntoPose(
     svc: *const AnimationService,
     clip_id: u64,
-    time_s: f32,
+    time_s: f64,
     looping: bool,
     out_pose: *pose_mod.PoseBuffer,
 ) void {
@@ -1305,7 +1827,7 @@ fn sampleStateIntoPose(
     sm: *const state_machine_mod.AnimationStateMachine,
     params: *const parameters_mod.ParameterSet,
     state_id: u32,
-    state_time: f32,
+    state_time: f64,
     out_pose: *pose_mod.PoseBuffer,
     scratch: *pose_mod.PoseBuffer,
 ) void {
@@ -1360,7 +1882,7 @@ fn evaluateRuntimePose(
     to_pose: *pose_mod.PoseBuffer,
     scratch: *pose_mod.PoseBuffer,
 ) !void {
-    sampleStateIntoPose(svc, controller, sm, params, sm_rt.current_state, sm_rt.state_time, to_pose, scratch);
+    sampleStateIntoPose(svc, controller, sm, params, sm_rt.current_state, sm_rt.exactStateTime(), to_pose, scratch);
     if (sm_rt.active_transition != null) {
         if (interrupted_pose) |ip| {
             try from_pose.copyFrom(ip);
@@ -1415,8 +1937,9 @@ fn emitStateClipEvents(
     if (!std.math.isFinite(c.duration_s) or c.duration_s <= 0.0 or c.events.items.len == 0) return;
 
     if (st.looping) {
-        const prev_loop: i64 = @intFromFloat(@floor(t_prev_raw / c.duration_s));
-        const curr_loop: i64 = @intFromFloat(@floor(t_curr_raw / c.duration_s));
+        const duration: f64 = c.duration_s;
+        const prev_loop = @floor(@as(f64, t_prev_raw) / duration);
+        const curr_loop = @floor(@as(f64, t_curr_raw) / duration);
         const t0 = wrapClipTime(c, t_prev_raw, true);
         const t1 = wrapClipTime(c, t_curr_raw, true);
         if (t_curr_raw > t_prev_raw) {
@@ -1424,11 +1947,14 @@ fn emitStateClipEvents(
                 try emitCrossedEvents(ctx, entity, cid, c, t0, t1, weight);
             } else {
                 try emitCrossedEvents(ctx, entity, cid, c, t0, c.duration_s, weight);
-                const full: usize = @intCast(@min(@max(curr_loop - prev_loop - 1, 0), 16));
+                const full = boundedFullLoops(curr_loop - prev_loop);
                 for (0..full) |_| {
                     try emitCrossedEvents(ctx, entity, cid, c, 0.0, c.duration_s, weight);
                 }
-                try emitCrossedEvents(ctx, entity, cid, c, 0.0, t1, weight);
+                // See advanceClock: a wrap landing exactly on t=0 leaves the t=0 events to the next step.
+                if (t1 > 0.0) {
+                    try emitCrossedEvents(ctx, entity, cid, c, 0.0, t1, weight);
+                }
             }
         } else {
             if (curr_loop == prev_loop) {
@@ -1437,7 +1963,7 @@ fn emitStateClipEvents(
                 if (t0 > 0.0) {
                     try emitCrossedEvents(ctx, entity, cid, c, t0, 0.0, weight);
                 }
-                const full: usize = @intCast(@min(@max(prev_loop - curr_loop - 1, 0), 16));
+                const full = boundedFullLoops(prev_loop - curr_loop);
                 for (0..full) |_| {
                     try emitCrossedEvents(ctx, entity, cid, c, c.duration_s, 0.0, weight);
                 }
@@ -1453,6 +1979,11 @@ fn emitStateClipEvents(
             try emitCrossedEvents(ctx, entity, cid, c, t0, t1, weight);
         }
     }
+}
+
+fn boundedFullLoops(loop_delta: f64) usize {
+    if (!std.math.isFinite(loop_delta) or loop_delta <= 1.0) return 0;
+    return @intFromFloat(@min(loop_delta - 1.0, 16.0));
 }
 
 fn buildTopoOrder(
@@ -1502,7 +2033,7 @@ fn buildTopoOrder(
             stack.items[stack.items.len - 1].expanded = true;
 
             const ent = binding.entities.items[top.idx];
-            if (world.getConst(ent, scene.Parent)) |p| {
+            if (scene.graph.parentView(world, ent)) |p| {
                 const p_key: u64 = @bitCast(p.entity);
                 if (entity_to_idx.get(p_key)) |p_idx| {
                     if (state[p_idx] == 0) {
@@ -1524,7 +2055,7 @@ fn syncRuntimeBones(
         targets.len != rt.binding.parent_entities.items.len);
     if (!changed) {
         for (targets, rt.binding.entities.items, rt.binding.target_ids.items, rt.binding.parent_entities.items) |entry, ent, tid, prev_parent| {
-            const cur_parent: ?engine.EntityHandle = if (world.getConst(ent, scene.Parent)) |p| p.entity else null;
+            const cur_parent: ?engine.EntityHandle = if (scene.graph.parentView(world, ent)) |p| p.entity else null;
             if (!std.meta.eql(entry.entity, ent) or entry.target_id != tid or !std.meta.eql(cur_parent, prev_parent)) {
                 changed = true;
                 break;
@@ -1569,7 +2100,7 @@ fn syncRuntimeBones(
     for (targets) |entry| {
         rt.binding.entities.appendAssumeCapacity(entry.entity);
         rt.binding.target_ids.appendAssumeCapacity(entry.target_id);
-        const cur_parent: ?engine.EntityHandle = if (world.getConst(entry.entity, scene.Parent)) |p| p.entity else null;
+        const cur_parent: ?engine.EntityHandle = if (scene.graph.parentView(world, entry.entity)) |p| p.entity else null;
         rt.binding.parent_entities.appendAssumeCapacity(cur_parent);
     }
 
@@ -1586,18 +2117,25 @@ fn syncRuntimeBones(
     try rt.ensureBoneCount(targets.len);
     for (targets, 0..) |entry, idx| {
         const rest = rt.binding.rest_poses.items[idx];
+        const parent_idx = parentBoneIndex(&rt.binding, idx);
         rt.pose_buffer.setTargetId(idx, entry.target_id);
         rt.pose_buffer.setRestPose(idx, rest);
+        rt.pose_buffer.setParentIndex(idx, parent_idx);
         rt.layer_pose.setTargetId(idx, entry.target_id);
         rt.layer_pose.setRestPose(idx, rest);
+        rt.layer_pose.setParentIndex(idx, parent_idx);
         rt.from_pose.setTargetId(idx, entry.target_id);
         rt.from_pose.setRestPose(idx, rest);
+        rt.from_pose.setParentIndex(idx, parent_idx);
         rt.to_pose.setTargetId(idx, entry.target_id);
         rt.to_pose.setRestPose(idx, rest);
+        rt.to_pose.setParentIndex(idx, parent_idx);
         rt.blend_pose_a.setTargetId(idx, entry.target_id);
         rt.blend_pose_a.setRestPose(idx, rest);
+        rt.blend_pose_a.setParentIndex(idx, parent_idx);
         rt.blend_pose_b.setTargetId(idx, entry.target_id);
         rt.blend_pose_b.setRestPose(idx, rest);
+        rt.blend_pose_b.setParentIndex(idx, parent_idx);
     }
 }
 
@@ -1622,13 +2160,24 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
             .optional = .{LocalTransform3D},
         });
         defer tq.deinit();
+        // Targets of one rig are usually adjacent: reuse the previous row's Animator check and gather list.
+        // `cached_list` is only reused for the owner that inserted it, before any other insertion.
+        var cached_owner: ?engine.EntityHandle = null;
+        var cached_list: ?*std.ArrayList(TargetGatherEntry) = null;
         while (tq.next()) |trow| {
             const target = trow.read(player_mod.AnimationTarget);
-            if (ctx.world.getConst(target.player, assets_mod.Animator) == null) continue;
-            const owner_key: u64 = @bitCast(target.player);
-            const gop = try svc.scratch_gather.getOrPut(svc.allocator, owner_key);
-            if (!gop.found_existing) gop.value_ptr.* = .empty;
-            const rest: pose_mod.BonePose = if (ctx.world.getConst(trow.entity, LocalTransform3D)) |lxf|
+            if (cached_owner == null or !std.meta.eql(cached_owner.?, target.player)) {
+                cached_owner = target.player;
+                cached_list = null;
+                if (ctx.world.getConst(target.player, assets_mod.Animator) != null) {
+                    const owner_key: u64 = @bitCast(target.player);
+                    const gop = try svc.scratch_gather.getOrPut(svc.allocator, owner_key);
+                    if (!gop.found_existing) gop.value_ptr.* = .empty;
+                    cached_list = gop.value_ptr;
+                }
+            }
+            const list = cached_list orelse continue;
+            const rest: pose_mod.BonePose = if (trow.optional(LocalTransform3D)) |lxf|
                 .{
                     .translation = lxf.translation,
                     .rotation = lxf.rotation,
@@ -1636,7 +2185,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                 }
             else
                 pose_mod.BonePose.identity;
-            try gop.value_ptr.append(svc.allocator, .{
+            try list.append(svc.allocator, .{
                 .entity = trow.entity,
                 .target_id = target.id,
                 .rest_pose = rest,
@@ -1653,6 +2202,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
 
     while (q.next()) |row| {
         const anim = row.write(assets_mod.Animator);
+        anim.root_motion = root_motion_mod.RootMotionDelta.zero;
         if (!anim.enabled) continue;
         const controller = svc.getController(anim.controller_id) orelse continue;
         const rt = try svc.getOrCreateAnimatorRuntime(row.entity);
@@ -1689,9 +2239,9 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
 
         const eff_dt = if (anim.paused) 0.0 else dt;
         rt.pose_buffer.resetToRest();
-        anim.root_motion = root_motion_mod.RootMotionDelta.zero;
 
         const layer_count = @min(anim.layer_count, controller.state_machines.len);
+        var graph_transition_contexts: [assets_mod.Animator.MAX_LAYERS]?graph_instance_mod.GraphInstance.TransitionContext = @splat(null);
         for (0..layer_count) |li| {
             const layer = &anim.layers[li];
             const sm = &controller.state_machines[li];
@@ -1699,7 +2249,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
 
             const was_in_transition = (sm_rt.active_transition != null);
             const prev_state_id = sm_rt.current_state;
-            const prev_state_time = sm_rt.state_time;
+            const prev_state_time = sm_rt.exactStateTime();
 
             if (was_in_transition) {
                 const ip_ptr: ?*const pose_mod.PoseBuffer = if (rt.has_interrupted_pose[li])
@@ -1736,6 +2286,13 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
 
             if (sm_rt.current_state != prev_state_id) {
                 rt.root_extractors[li].reset();
+                if (step_res.chosen_transition) |chosen| {
+                    graph_transition_contexts[li] = .{
+                        .index = std.math.cast(u32, chosen.index) orelse std.math.maxInt(u32),
+                        .duration_s = chosen.duration_s,
+                        .mode = chosen.mode,
+                    };
+                }
             }
 
             // Emit clip events for the active state and any outgoing state interval.
@@ -1768,8 +2325,16 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
             );
 
             // Root motion extraction on layer 0.
+            if (li == 0) {
+                const bound_root: clip_mod.TargetId = if (anim.root_bone_target != 0 and
+                    rt.binding.target_map.get(anim.root_bone_target) != null) anim.root_bone_target else 0;
+                if (bound_root != rt.root_extractor_target) {
+                    rt.root_extractors[0].reset();
+                    rt.root_extractor_target = bound_root;
+                }
+            }
             if (li == 0 and anim.root_bone_target != 0) {
-                if (rt.layer_pose.findBoneByTargetId(anim.root_bone_target)) |root_idx| {
+                if (rt.binding.target_map.get(anim.root_bone_target)) |root_idx| {
                     const curr_root = rt.layer_pose.getPose(root_idx);
                     var clip_start = rt.layer_pose.rest_poses[root_idx];
                     var clip_end = rt.layer_pose.rest_poses[root_idx];
@@ -1794,11 +2359,9 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                         }
                     }
                     anim.root_motion = if (looping)
-                        rt.root_extractors[0].extractWithTime(
-                            prev_state_time,
-                            sm_rt.state_time,
-                            dur,
+                        rt.root_extractors[0].extractLoops(
                             curr_root,
+                            rootLoopDelta(prev_state_time, sm_rt.exactStateTime(), dur),
                             clip_start,
                             clip_end,
                         )
@@ -1832,18 +2395,156 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                     }
                 } else {
                     const base_p = rt.pose_buffer.getPose(b);
-                    switch (layer.blend_mode) {
-                        .override => {
-                            rt.pose_buffer.setPose(b, pose_mod.blendPose(base_p, lp, lw));
-                        },
-                        .additive => {
-                            rt.pose_buffer.setPose(b, pose_mod.addPose(base_p, lp, rt.pose_buffer.rest_poses[b], lw));
-                        },
-                    }
+                    rt.pose_buffer.setPose(b, layers_mod.composeBone(layer.blend_mode, base_p, lp, rt.pose_buffer.rest_poses[b], lw));
                 }
             }
         }
+
+        // An optional graph is the final pose producer for this Animator. It runs in this same advance system,
+        // exactly once, so the ordinary apply system observes the final pose without a second graph schedule.
+        if (anim.graph_handle) |handle| {
+            const graph_instance = try svc.graphForAnimator(handle, row.entity);
+            for (anim.layers, 0..) |layer, index| {
+                _ = graph_instance.setRuntimeMask(index, if (index < anim.layer_count) layer.mask else null);
+            }
+            try updateAnimatorGraphState(graph_instance, anim, controller, &graph_transition_contexts);
+            // The graph combines the loop-aware deltas of its clip samplers by its own weights, so its delta is
+            // used directly instead of differencing the final root pose (which would jump back at each wrap).
+            const root_index: ?usize = if (anim.root_bone_target != 0) rt.binding.target_map.get(anim.root_bone_target) else null;
+            graph_instance.root_motion_target = if (root_index != null) anim.root_bone_target else null;
+            try evaluateRegisteredGraph(graph_instance, &rt.pose_buffer, &rt.blend_pose_a, eff_dt);
+            try drainGraphEvents(ctx, graph_instance, row.entity);
+            if (root_index) |root| {
+                const rest = rt.pose_buffer.rest_poses[root];
+                const graph_delta = graph_instance.root_motion;
+                for (0..3) |axis| anim.root_motion.translation[axis] += graph_delta.translation[axis];
+                anim.root_motion.rotation = pose_mod.normalizeQuat(pose_mod.quatMul(
+                    graph_delta.rotation,
+                    anim.root_motion.rotation,
+                ));
+                root_motion_mod.RootMotionExtractor.zeroVisualRoot(&rt.pose_buffer.poses[root], rest);
+            }
+        }
     }
+}
+
+/// Supplies the existing controller state selected by its conditions to any graph Animator-state adapter nodes.
+fn updateAnimatorGraphState(
+    instance: *graph_instance_mod.GraphInstance,
+    animator: *const assets_mod.Animator,
+    controller: *const assets_mod.AnimationControllerAsset,
+    transition_contexts: *const [assets_mod.Animator.MAX_LAYERS]?graph_instance_mod.GraphInstance.TransitionContext,
+) !void {
+    for (instance.plan.steps) |step| {
+        if (!std.mem.eql(u8, step.type_id, graph_builtins.ANIMATOR_STATE_ID)) continue;
+        const layer_param = paramValue(step.param_names, step.params, "layer") orelse return error.InvalidAnimatorGraphState;
+        const layer_value = switch (layer_param) {
+            .scalar => |value| value,
+            else => return error.InvalidAnimatorGraphState,
+        };
+        if (!std.math.isFinite(layer_value) or layer_value < 0 or layer_value > 3 or @trunc(layer_value) != layer_value) {
+            return error.InvalidAnimatorGraphState;
+        }
+        const layer_index: usize = @intFromFloat(layer_value);
+        if (layer_index >= animator.layer_count or layer_index >= controller.state_machines.len) return error.InvalidAnimatorGraphState;
+
+        const sm = &controller.state_machines[layer_index];
+        const current_state = animator.layers[layer_index].state_machine.current_state;
+        var state_index: ?usize = null;
+        for (sm.states, 0..) |state, index| {
+            if (state.id == current_state) {
+                state_index = index;
+                break;
+            }
+        }
+        const selected = state_index orelse return error.InvalidAnimatorGraphState;
+        if (selected >= 7) return error.GraphStateCapacityExceeded;
+        _ = instance.observeAnimatorStateWithContext(@intCast(layer_index), current_state, transition_contexts[layer_index]);
+        try instance.setParam(step.node_name, "state_index", .{ .scalar = @floatFromInt(selected) });
+    }
+}
+
+fn drainGraphEvents(
+    ctx: *engine.SystemContext,
+    instance: *graph_instance_mod.GraphInstance,
+    entity: engine.EntityHandle,
+) !void {
+    while (instance.popEvent()) |event| switch (event) {
+        .state_transition => |transition| {
+            const payload = GraphStateTransitionEventPayload{
+                .animator = entity,
+                .layer = transition.layer,
+                .from_state = transition.from_state,
+                .to_state = transition.to_state,
+                .has_transition = transition.transition != null,
+                .transition_index = if (transition.transition) |details| details.index else std.math.maxInt(u32),
+                .transition_duration_s = if (transition.transition) |details| details.duration_s else 0,
+                .transition_mode = if (transition.transition) |details| details.mode else .crossfade,
+            };
+            try ctx.events.post(.{
+                .name = "animation.graph_state_transition",
+                .payload = std.mem.asBytes(&payload),
+                .entity_handle = @bitCast(entity),
+            });
+        },
+        .clip_marker => |marker| {
+            const fallback = GraphClipMarkerEventPayload{
+                .animator = entity,
+                .node_hash = marker.node_hash,
+                .clip_hash = marker.clip_hash,
+                .time_s = marker.time_s,
+            };
+            try ctx.events.post(.{
+                .name = if (marker.name_len > 0) marker.name[0..marker.name_len] else "animation.graph_event",
+                .payload = if (marker.payload_len > 0)
+                    marker.payload[0..marker.payload_len]
+                else
+                    std.mem.asBytes(&fallback),
+                .entity_handle = @bitCast(entity),
+            });
+        },
+        .graph_signal => |signal| {
+            const payload = GraphSignalEventPayload{
+                .animator = entity,
+                .event_id = signal.event_id,
+                .time_s = signal.time_s,
+                .node_hash = signal.node_hash,
+            };
+            try ctx.events.post(.{
+                .name = "animation.graph_signal",
+                .payload = std.mem.asBytes(&payload),
+                .entity_handle = @bitCast(entity),
+            });
+        },
+    };
+}
+
+fn paramValue(names: []const []const u8, values: []const @import("graph/graph.zig").ParamValue, wanted: []const u8) ?@import("graph/graph.zig").ParamValue {
+    for (names, values) |name, value| {
+        if (std.mem.eql(u8, name, wanted)) return value;
+    }
+    return null;
+}
+
+/// Evaluates a registered skeleton graph over the just-composed controller pose and replaces the pose atomically.
+fn evaluateRegisteredGraph(
+    instance: *graph_instance_mod.GraphInstance,
+    pose: *pose_mod.PoseBuffer,
+    scratch: *pose_mod.PoseBuffer,
+    dt: f32,
+) !void {
+    if (instance.plan.output_type != .skeleton_pose) return error.GraphOutputTypeMismatch;
+    if (scratch.bone_count != pose.bone_count) return error.GraphPoseSizeMismatch;
+    const value = try instance.evaluateWithPose(dt, pose);
+    const graph_pose = switch (value) {
+        .skeleton_pose => |poses| poses,
+        else => return error.GraphOutputTypeMismatch,
+    };
+    if (graph_pose.len != pose.bone_count) return error.GraphPoseSizeMismatch;
+
+    scratch.copyFrom(pose) catch unreachable;
+    for (graph_pose, 0..) |bone_pose, index| scratch.setPose(index, bone_pose);
+    pose.copyFrom(scratch) catch unreachable;
 }
 
 fn computeAndUpdateGlobal(world: *engine.World, entity: engine.EntityHandle, depth: usize) ?[16]f32 {
@@ -1853,7 +2554,7 @@ fn computeAndUpdateGlobal(world: *engine.World, entity: engine.EntityHandle, dep
         return null;
     };
     const lm = scene.incremental.trs4(local.*);
-    if (world.getConst(entity, scene.Parent)) |p| {
+    if (scene.graph.parentView(world, entity)) |p| {
         if (computeAndUpdateGlobal(world, p.entity, depth + 1)) |pm| {
             const m = scene.incremental.mul4(pm, lm);
             if (world.get(entity, GlobalTransform3D)) |g| g.m = m;
@@ -1884,7 +2585,7 @@ pub fn propagateSkeletonGlobals(ctx: *engine.SystemContext) !void {
             if (!ctx.world.isAlive(bone_ent)) continue;
             const lxf = ctx.world.getConst(bone_ent, LocalTransform3D) orelse continue;
             const lm = scene.incremental.trs4(lxf.*);
-            const global_m = if (ctx.world.getConst(bone_ent, scene.Parent)) |p| blk: {
+            const global_m = if (scene.graph.parentView(ctx.world, bone_ent)) |p| blk: {
                 if (ctx.world.isAlive(p.entity)) {
                     const parent_is_same_rig = if (ctx.world.getConst(p.entity, player_mod.AnimationTarget)) |pt|
                         std.meta.eql(pt.player, arow.entity)
@@ -1920,12 +2621,22 @@ pub fn animatorApplySystem(ctx: *engine.SystemContext) !void {
     });
     defer q.deinit();
 
+    // Bones of one rig are usually adjacent, so the previous row's Animator and runtime lookups are reused.
+    // Nothing is inserted or removed while the query runs, so the cached runtime pointer stays valid.
+    var cached_owner: ?engine.EntityHandle = null;
+    var cached_rt: ?*const AnimationService.AnimatorRuntime = null;
     while (q.next()) |row| {
         const target = row.read(player_mod.AnimationTarget);
-        const anim = ctx.world.getConst(target.player, assets_mod.Animator) orelse continue;
-        if (!anim.enabled) continue;
-        if (svc.getController(anim.controller_id) == null) continue;
-        const rt = svc.getAnimatorRuntime(target.player) orelse continue;
+        if (cached_owner == null or !std.meta.eql(cached_owner.?, target.player)) {
+            cached_owner = target.player;
+            cached_rt = blk: {
+                const anim = ctx.world.getConst(target.player, assets_mod.Animator) orelse break :blk null;
+                if (!anim.enabled) break :blk null;
+                if (svc.getController(anim.controller_id) == null) break :blk null;
+                break :blk svc.getAnimatorRuntime(target.player);
+            };
+        }
+        const rt = cached_rt orelse continue;
         const bone_idx = rt.binding.findBone(target.id) orelse continue;
         const bp = rt.pose_buffer.getPose(bone_idx);
         const lxf = row.write(LocalTransform3D);
@@ -1945,7 +2656,7 @@ test "syncRuntimeBones detects parent hierarchy changes" {
 
     const bone_a = try world.spawn();
     const bone_b = try world.spawn();
-    try world.insert(bone_b, scene.Parent{ .entity = bone_a });
+    try scene.graph.reparent(&world, bone_b, bone_a, .{});
 
     var rt = AnimationService.AnimatorRuntime.init(alloc);
     defer rt.deinit();
@@ -1962,8 +2673,8 @@ test "syncRuntimeBones detects parent hierarchy changes" {
     try std.testing.expectEqual(@as(usize, 1), rt.binding.topo_order.items[1]);
 
     // Reparent: bone_a is now child of bone_b
-    try world.remove(bone_b, scene.Parent);
-    try world.insert(bone_a, scene.Parent{ .entity = bone_b });
+    try scene.graph.reparent(&world, bone_b, null, .{});
+    try scene.graph.reparent(&world, bone_a, bone_b, .{});
 
     try syncRuntimeBones(&world, alloc, &rt, &targets);
     // bone_b (idx 1) must now precede bone_a (idx 0)
@@ -2012,4 +2723,14 @@ test "parseAnimCtrlJson resolves clip_uri and string clip_id via AnimationServic
     try std.testing.expectEqual(run_id, asset.blend_spaces_1d[0].samples[1].clip_id);
     try std.testing.expectEqual(walk_id, asset.state_machines[0].states[0].kind.clip);
     try std.testing.expectEqual(run_id, asset.state_machines[0].states[1].kind.clip);
+}
+
+test "model clip roles honor model scope and preferred aliases" {
+    var service = AnimationService.init(std.testing.allocator);
+    defer service.deinit();
+    const walk = try service.registerClip(try clip_mod.AnimationClip.init(std.testing.allocator, 2, "Walk"));
+    const jog = try service.registerClip(try clip_mod.AnimationClip.init(std.testing.allocator, 1, "Jog"));
+    try std.testing.expectEqual(jog, service.resolveModelClip(&.{ walk, jog }, &.{ "jog", "walk" }).?);
+    try std.testing.expect(service.resolveModelClip(&.{walk}, &.{"Jog"}) == null);
+    try std.testing.expectEqual(@as(f32, 2), service.clipInfo(walk).?.duration_s);
 }

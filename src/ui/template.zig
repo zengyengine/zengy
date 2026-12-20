@@ -317,7 +317,7 @@ pub const ComponentRegistry = struct {
         _ = self.root_index.remove(@bitCast(inst.root_id));
 
         if (inst.stable_key) |key| {
-            _ = self.key_index.remove(key);
+            if (self.key_index.get(key) == scope_id) _ = self.key_index.remove(key);
         }
 
         if (inst.mounted) {
@@ -334,6 +334,58 @@ pub const ComponentRegistry = struct {
         inst.deinit(self.allocator);
         self.allocator.destroy(inst);
         return true;
+    }
+
+    /// Transfers or changes a live instance's stable key without invalidating the old instance first.
+    /// `old_scope_id` keeps owning its key until all allocations and duplicate checks for the new key succeed.
+    /// Pass `null` to clear the old key. Used by transactional UI remounts after the replacement is mounted.
+    pub fn transferStableKey(
+        self: *ComponentRegistry,
+        old_scope_id: u64,
+        new_scope_id: u64,
+        requested_key: ?[]const u8,
+    ) !void {
+        const old = self.instances.get(old_scope_id) orelse return error.UnknownInstance;
+        const new = self.instances.get(new_scope_id) orelse return error.UnknownInstance;
+        if (old_scope_id == new_scope_id) return error.InvalidReplacement;
+        if (new.stable_key != null) return error.StableKeyAlreadyAssigned;
+
+        const old_key = old.stable_key;
+        if (requested_key) |key| {
+            if (key.len == 0) return error.InvalidStableKey;
+            if (old_key != null and std.mem.eql(u8, old_key.?, key)) {
+                const owner = self.key_index.getPtr(key) orelse return error.InvalidStableKeyIndex;
+                if (owner.* != old_scope_id) return TemplateError.DuplicateStableKey;
+                new.stable_key = old_key;
+                old.stable_key = null;
+                owner.* = new_scope_id;
+                return;
+            }
+            if (self.key_index.get(key)) |owner| {
+                if (owner != old_scope_id) return TemplateError.DuplicateStableKey;
+            } else try self.key_index.ensureUnusedCapacity(self.allocator, 1);
+            const key_copy = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(key_copy);
+
+            if (old_key) |owned| {
+                if (self.key_index.get(owned) == old_scope_id) _ = self.key_index.remove(owned);
+                self.allocator.free(owned);
+            }
+            old.stable_key = null;
+            new.stable_key = key_copy;
+            if (self.key_index.getPtr(key)) |owner| {
+                owner.* = new_scope_id;
+            } else {
+                self.key_index.putAssumeCapacity(key_copy, new_scope_id);
+            }
+            return;
+        }
+
+        if (old_key) |owned| {
+            if (self.key_index.get(owned) == old_scope_id) _ = self.key_index.remove(owned);
+            self.allocator.free(owned);
+        }
+        old.stable_key = null;
     }
 
     /// Cleans up a mounted `ComponentInstance` when its root node is destroyed via `UiTree.removeSubtree`.

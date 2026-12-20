@@ -1,81 +1,42 @@
 # Zengy
 
-An open-source game engine written in Zig for building games and reusable gameplay packages. Start with a small game, then add the capabilities you need.
+Zengy is a modular, headless-first game engine and SDK for Zig. Games are ordinary Zig projects: they select dependencies in `build.zig.zon`, compose modules in their own source, and use Zig Build for compilation, tests, and distribution.
 
 ## Get started
 
-Install Zig 0.17.1 and a matching [Zengy CLI/runtime bundle](https://github.com/zengyengine/zengy/releases). Follow the [installation guide](https://github.com/zengyengine/website/blob/main/content/docs/getting-started/installation.md).
+Install Zig 0.17.1, then create a Zig project with `zig init`. Add Zengy as a Zig dependency from an immutable release archive or a local checkout while developing. The repository includes a working independent consumer at [`tests/integration/architecture-consumer`](tests/integration/architecture-consumer).
 
-```sh
-zengy doctor
-zengy new my-game -T edge
-cd my-game
-zengy run
-```
+A minimal `build.zig` should fetch the SDK dependency, import its `zengy` module into the game module, and define normal `run`, `test`, and install steps. The exact supported imports and headless example are documented in [`tests/integration/architecture-consumer/README.md`](tests/integration/architecture-consumer/README.md).
 
-The default `zeng` template is headless; `edge` is desktop. Both start without optional providers or a scripting language. Desktop bundles include the pinned SDL3 and wgpu-native development and runtime libraries. For a source checkout, set `ZENGY_SDK_SOURCE` to the checkout or an immutable SDK archive, and provision native libraries as needed.
+## Packages and composition
 
-## Managed projects
+Projects declare package dependencies in `build.zig.zon` and wire them explicitly in their build script. Each package documents its public module factory and runtime registration contract. Static providers share the SDK dependency selected by the game project; the runtime `ModuleRegistry` validates capabilities and lifecycle ordering. No catalog, generated composition, lockfile, or provider download is required by the SDK.
 
-Once the corresponding releases are available in the public registry:
+Use package-owned Zig modules for integrations and Zig's native C ABI support for native plugins. Optional scripting providers own their language-specific tooling. The core SDK and default runtime do not fetch or require official packages.
 
-```sh
-zengy add navigation
-zengy add physics-jolt
-zengy add scripting-python
-zengy install
-zengy run
-```
+## Distribution
 
-The CLI resolves exact dependencies, records immutable sources and hashes in `zengy.lock.json`, and regenerates project-owned composition automatically. Navigation selects Character transitively. Native providers are activated by the generated composition. Keep the project marker, build files, manifest and lockfile under version control; generated composition and caches can be restored with `zengy install`.
+Use Zig Build's install steps to stage the game executable, assets, runtime libraries, and license notices. See [`template-zig`](template-zig) for a project-owned example. Run `zig build dist`; the resulting `zig-out/` install tree is independent of the source checkout and Zig toolchain.
 
-Use `zengy remove <package>` to prune unused dependencies and `zengy update <package>@<version>` to update an official root while retaining unrelated pins. Updating a root required by another root is currently refused. Restoration may require network downloads. Community upgrades require explicit remove/add.
-
-## Community packages
-
-```sh
-zengy add developer/weather-system@v1.0.0
-zengy add ../my-local-package
-```
-
-GitHub sources resolve to immutable commits and Zig archive hashes. Editable local paths are relative to the project; changes to the integration manifest require remove/add. Local native libraries rebuild before launch. Install only trusted repositories: package builds execute code.
-
-Package authors provide `zengy.toml`, an integration entrypoint and the appropriate static or native build contract. Static packages provide `createZengyModule` and support the consumer's SDK instance. The existing `zengy plugin new` scaffold does not yet generate all managed package metadata. See [the composer fixture](tests/integration/composer/provider/) for a minimal example.
-
-Package dependencies use exact versions:
-
-```toml
-[[requires]]
-name = "character"
-version = "0.1.0"
-
-[[requires]]
-name = "wind"
-version = "1.2.0"
-source = "developer/wind@v1.2.0"
-```
-
-Omitting the source selects the official registry. Local requirements are relative to the declaring editable package; remote packages cannot declare local requirements.
-
-Managed operations are serialized. If a process is interrupted, remove a stale `.zengy/operation.lock` only after confirming that no operation is running; the next managed operation can restore metadata from `.zengy/transaction.json`. Recovery does not undo arbitrary build-script side effects or guarantee power-loss durability.
-
-## SDK and contributions
-
-The core SDK does not import official package implementations. Zig applications can use the integrated SDK directly and manage their own build and runtime composition. Arbitrary user-owned Zig executables are not yet scaffolded by the managed CLI. Embedded Python exposes a smaller API; a general-purpose editor and game export are not yet CLI features.
+## Build and contribute
 
 ```sh
 zig build test --summary all
-zig build cli
 zig build runtime
 zig build test -Dofficial-integrations=true -Doptimize=ReleaseSafe --summary all
 ```
 
+- [Zig game template](template-zig/README.md)
+- [2D Platformer game example](examples/platformer-2d/README.md)
+- [3D Top-Down Survival game example](examples/topdown-3d/README.md)
+- [Optional generic runtime](examples/runtimes/README.md)
 - [Contributing](CONTRIBUTING.md)
+- [Release process for maintainers](RELEASING.md)
 - [Learn Zengy](https://github.com/zengyengine/website/blob/main/content/docs/learn/README.md)
-- [CLI reference](https://github.com/zengyengine/website/blob/main/content/docs/cli/README.md)
 - [Packages](https://github.com/zengyengine/website/blob/main/content/docs/packages/README.md)
+- [Migration from 0.3](MIGRATING-0.3-TO-0.4.md)
 
-The current SDK version is 0.3.0. A version in the manifest is not proof of a published release; consult GitHub Releases and the registry. Hosted graphics tests are distinct from physical GPU validation.
+The manifest SDK version on this branch is 0.4.0 (development candidate; latest published release is 0.3.0). A version in the manifest is not proof of a published release; consult GitHub release tags. Hosted graphics tests are distinct from physical GPU validation.
 
 ## License
 

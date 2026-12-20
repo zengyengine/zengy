@@ -8,6 +8,9 @@ pub const Integrations = struct {
     markup_dep: *std.Build.Dependency,
     remote_dep: *std.Build.Dependency,
     navigation_dep: *std.Build.Dependency,
+    navigation_mod: *std.Build.Module,
+    navigation_test_mod: *std.Build.Module,
+    zrecast_mod: *std.Build.Module,
     ui_markup_mod: *std.Build.Module,
     character_mod: *std.Build.Module,
     scripting_python_mod: *std.Build.Module,
@@ -45,6 +48,36 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     character_mod.addImport("engine", engine_mod);
     character_mod.addImport("scene", scene_mod);
     character_mod.addImport("animation", animation_mod);
+
+    // The Navigation source-only snapshot keeps zrecast as a local path dependency. Build its
+    // actual provider module here so the SDK's official matrix can run the provider's own tests
+    // against the SDK-owned module graph on every supported host.
+    const zrecast_dep = navigation_dep.builder.dependency("zrecast", .{ .target = target, .optimize = optimize });
+    const zrecast_mod = zrecast_dep.module("zrecast");
+    const navigation_mod = b.createModule(.{
+        .root_source_file = navigation_dep.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    navigation_mod.addImport("engine", engine_mod);
+    navigation_mod.addImport("zengy", mods.zengy_mod);
+    navigation_mod.addImport("character", character_mod);
+    navigation_mod.addImport("zrecast", zrecast_mod);
+
+    const navigation_test_mod = b.createModule(.{
+        .root_source_file = navigation_dep.path("tests/navigation_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    navigation_test_mod.addImport("engine", engine_mod);
+    navigation_test_mod.addImport("zengy", mods.zengy_mod);
+    navigation_test_mod.addImport("character", character_mod);
+    navigation_test_mod.addImport("navigation_recast", navigation_mod);
+    navigation_test_mod.addImport("zrecast", zrecast_mod);
 
     // PocketPy v2.2.0 (MIT) vendored in the official scripting-python package.
     const pocketpy_c_mod = blk: {
@@ -91,6 +124,9 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .markup_dep = markup_dep,
         .remote_dep = remote_dep,
         .navigation_dep = navigation_dep,
+        .navigation_mod = navigation_mod,
+        .navigation_test_mod = navigation_test_mod,
+        .zrecast_mod = zrecast_mod,
         .ui_markup_mod = ui_markup_mod,
         .character_mod = character_mod,
         .scripting_python_mod = scripting_python_mod,

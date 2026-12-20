@@ -92,8 +92,9 @@ pub fn blendPose(a: BonePose, b: BonePose, t_in: f32) BonePose {
 
 /// Applies an additive pose relative to `ref_pose` onto `base` with `weight` in `[0, 1]`.
 ///
-/// Rotation delta is computed as `additive * inverse(ref_pose)`, slerped from identity by `weight`,
-/// and composed onto `base.rotation` via quaternion multiplication (never raw quaternion summation).
+/// Rotation delta is the local-space difference `inverse(ref_pose) * additive`, slerped from identity by
+/// `weight`, and composed onto `base.rotation` as `base * delta` (never raw quaternion summation), so applying
+/// the layer to `ref_pose` itself reproduces `additive`.
 pub fn addPose(base: BonePose, additive: BonePose, ref_pose: BonePose, weight_in: f32) BonePose {
     const w = if (std.math.isFinite(weight_in)) std.math.clamp(weight_in, 0.0, 1.0) else 0.0;
     if (w <= 0.0) return base;
@@ -108,7 +109,8 @@ pub fn addPose(base: BonePose, additive: BonePose, ref_pose: BonePose, weight_in
         additive.scale[1] - ref_pose.scale[1],
         additive.scale[2] - ref_pose.scale[2],
     };
-    const delta_r = normalizeQuat(quatMul(normalizeQuat(additive.rotation), quatInverse(ref_pose.rotation)));
+    // `base * delta` post-multiplies, so the delta has to be taken on the same (local) side.
+    const delta_r = normalizeQuat(quatMul(quatInverse(ref_pose.rotation), normalizeQuat(additive.rotation)));
     const weighted_r = slerpShortestPath(.{ 0.0, 0.0, 0.0, 1.0 }, delta_r, w);
 
     return .{
@@ -131,6 +133,8 @@ pub const PoseBuffer = struct {
     poses: []BonePose = &.{},
     rest_poses: []BonePose = &.{},
     target_ids: []u64 = &.{},
+    parent_indices: []?usize = &.{},
+    parent_info_known: []bool = &.{},
     written: []bool = &.{},
     bone_count: usize = 0,
     allocator: ?std.mem.Allocator = null,
@@ -159,11 +163,15 @@ pub const PoseBuffer = struct {
             if (self.poses.len > 0) alloc.free(self.poses);
             if (self.rest_poses.len > 0) alloc.free(self.rest_poses);
             if (self.target_ids.len > 0) alloc.free(self.target_ids);
+            if (self.parent_indices.len > 0) alloc.free(self.parent_indices);
+            if (self.parent_info_known.len > 0) alloc.free(self.parent_info_known);
             if (self.written.len > 0) alloc.free(self.written);
         }
         self.poses = &.{};
         self.rest_poses = &.{};
         self.target_ids = &.{};
+        self.parent_indices = &.{};
+        self.parent_info_known = &.{};
         self.written = &.{};
         self.bone_count = 0;
     }
@@ -186,6 +194,10 @@ pub const PoseBuffer = struct {
         errdefer alloc.free(new_rest);
         const new_targets = try alloc.alloc(u64, count);
         errdefer alloc.free(new_targets);
+        const new_parents = try alloc.alloc(?usize, count);
+        errdefer alloc.free(new_parents);
+        const new_parent_info = try alloc.alloc(bool, count);
+        errdefer alloc.free(new_parent_info);
         const new_written = try alloc.alloc(bool, count);
         errdefer alloc.free(new_written);
 
@@ -194,23 +206,31 @@ pub const PoseBuffer = struct {
             @memcpy(new_poses[0..keep], self.poses[0..keep]);
             @memcpy(new_rest[0..keep], self.rest_poses[0..keep]);
             @memcpy(new_targets[0..keep], self.target_ids[0..keep]);
+            @memcpy(new_parents[0..keep], self.parent_indices[0..keep]);
+            @memcpy(new_parent_info[0..keep], self.parent_info_known[0..keep]);
             @memcpy(new_written[0..keep], self.written[0..keep]);
         }
         for (keep..count) |i| {
             new_poses[i] = BonePose.identity;
             new_rest[i] = BonePose.identity;
             new_targets[i] = 0;
+            new_parents[i] = null;
+            new_parent_info[i] = false;
             new_written[i] = false;
         }
 
         if (self.poses.len > 0) alloc.free(self.poses);
         if (self.rest_poses.len > 0) alloc.free(self.rest_poses);
         if (self.target_ids.len > 0) alloc.free(self.target_ids);
+        if (self.parent_indices.len > 0) alloc.free(self.parent_indices);
+        if (self.parent_info_known.len > 0) alloc.free(self.parent_info_known);
         if (self.written.len > 0) alloc.free(self.written);
 
         self.poses = new_poses;
         self.rest_poses = new_rest;
         self.target_ids = new_targets;
+        self.parent_indices = new_parents;
+        self.parent_info_known = new_parent_info;
         self.written = new_written;
         self.bone_count = count;
     }
@@ -225,6 +245,8 @@ pub const PoseBuffer = struct {
             @memcpy(self.poses[0..other.bone_count], other.poses[0..other.bone_count]);
             @memcpy(self.rest_poses[0..other.bone_count], other.rest_poses[0..other.bone_count]);
             @memcpy(self.target_ids[0..other.bone_count], other.target_ids[0..other.bone_count]);
+            @memcpy(self.parent_indices[0..other.bone_count], other.parent_indices[0..other.bone_count]);
+            @memcpy(self.parent_info_known[0..other.bone_count], other.parent_info_known[0..other.bone_count]);
             @memcpy(self.written[0..other.bone_count], other.written[0..other.bone_count]);
         }
     }
@@ -241,6 +263,25 @@ pub const PoseBuffer = struct {
             if (tid == target_id) return i;
         }
         return null;
+    }
+
+    /// Records the direct parent bone slot, or null for a root/out-of-pose parent.
+    /// Call for every slot before using hierarchy-dependent graph modifiers.
+    pub fn setParentIndex(self: *PoseBuffer, bone_idx: usize, parent_idx: ?usize) void {
+        if (bone_idx >= self.bone_count or (parent_idx != null and parent_idx.? >= self.bone_count)) return;
+        self.parent_indices[bone_idx] = parent_idx;
+        self.parent_info_known[bone_idx] = true;
+    }
+
+    /// Returns whether direct parent metadata was recorded for this bone.
+    pub fn hasParentInfo(self: *const PoseBuffer, bone_idx: usize) bool {
+        return bone_idx < self.bone_count and self.parent_info_known[bone_idx];
+    }
+
+    /// Returns the direct parent bone slot, or null for a root/out-of-pose parent.
+    pub fn parentIndex(self: *const PoseBuffer, bone_idx: usize) ?usize {
+        if (!self.hasParentInfo(bone_idx)) return null;
+        return self.parent_indices[bone_idx];
     }
 
     /// Sets the rest pose for `bone_idx` and initializes its current pose if unwritten.

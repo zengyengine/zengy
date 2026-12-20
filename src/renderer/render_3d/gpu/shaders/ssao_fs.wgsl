@@ -68,6 +68,19 @@ fn hash12_(p: vec2<f32>) -> f32 {
     return fract((52.982918f * fract(dot(_e19, vec2<f32>(0.06711056f, 0.00583715f)))));
 }
 
+// The bilateral resolve integrates one complete 4x4 tile, even for
+// fractional tap centers. Spread nearby phases across the hemisphere.
+fn ambientRotation(pixel: vec2<u32>, horizon: bool) -> f32 {
+    let phase = array<u32, 16>(
+         0,  8,  2, 10,
+        12,  4, 14,  6,
+         3, 11,  1,  9,
+        15,  7, 13,  5);
+    let index = (pixel.y & 3u) * 4u + (pixel.x & 3u);
+    // Four orthogonal horizon directions repeat after a quarter turn.
+    return (f32(phase[index]) + 0.5) * select(6.2831853, 1.5707963, horizon) / 16.0;
+}
+
 fn main_1() {
     var uv_2: vec2<f32>;
     var d: f32;
@@ -154,9 +167,12 @@ fn main_1() {
             return;
         }
     }
-    let _e27 = v_ndc_1;
-    let _e34 = v_ndc_1;
-    uv_2 = vec2<f32>(((_e27.x * 0.5f) + 0.5f), (0.5f - (_e34.y * 0.5f)));
+    // Snap once so opposite neighbors are exactly one full-resolution
+    // depth pixel away, including when a half-res center falls on a boundary.
+    let depth_size = vec2<i32>(textureDimensions(zengy_u_depth_image));
+    let ao_size = max(depth_size / 2, vec2<i32>(1));
+    let source = vec2<i32>(gl_FragCoord_1.xy * vec2<f32>(depth_size) / vec2<f32>(ao_size));
+    uv_2 = (vec2<f32>(source) + 0.5) / vec2<f32>(depth_size);
     let _e41 = uv_2;
     let _e42 = sampleDepth(_e41);
     d = _e42;
@@ -309,9 +325,7 @@ fn main_1() {
             let _e314 = global.params;
             let _e319 = pos;
             bias = (max(_e314.y, 0f) + (0.004f * abs(_e319.z)));
-            let _e328 = gl_FragCoord_1;
-            let _e330 = hash12_(_e328.xy);
-            rot = (_e330 * 6.2831855f);
+            rot = ambientRotation(vec2<u32>(gl_FragCoord_1.xy), global.ao_fade_range.z > 0.5);
             let _e334 = global.ao_fade_range;
             if (_e334.z > 0.5f) {
                 {
@@ -471,11 +485,10 @@ fn main_1() {
                         let _e613 = sample_vp;
                         let _e615 = sp;
                         let _e617 = bias;
-                        if (_e613.z >= (_e615.z + _e617)) {
-                            local_5 = 1f;
-                        } else {
-                            local_5 = 0f;
-                        }
+                        // Fade the depth test so a ray crossing the floor does not
+                        // switch a full twelfth of the visibility in one pixel.
+                        let transition = max(0.001, 0.06 * radius);
+                        local_5 = smoothstep(0.0, transition, _e613.z - _e615.z - _e617);
                         let _e623 = local_5;
                         let _e624 = range_check;
                         occ = (_e612 + (_e623 * _e624));

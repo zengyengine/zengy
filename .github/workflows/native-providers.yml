@@ -1,0 +1,75 @@
+name: Native provider consumer validation
+on:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: native-providers-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  navigation-jolt:
+    name: Navigation + Character + Jolt (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - name: Validate unchanged native consumer pins
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          fixture = Path('tests/projects/navigation-jolt')
+          report = Path('artifacts/native-providers')
+          report.mkdir(parents=True, exist_ok=True)
+          # No shell pipeline or retry: preserve the exact failing exit code,
+          # including dependency hash errors before native compilation starts.
+          # Each failure is classified so a pin/hash problem is never confused with a native build or test failure.
+          hash_pattern = re.compile(r'hash mismatch', re.IGNORECASE)
+          fetch_pattern = re.compile(r'FetchFailed|unable to fetch|ConnectionRefused|ProtocolError|HttpConnectionClosing|HTTP 5\d\d', re.IGNORECASE)
+          for optimize in ('Debug', 'ReleaseSafe'):
+              command = ['zig', 'build', 'test', '-j4',
+                         f'-Doptimize={optimize}', '--summary', 'all']
+              log = report / f'navigation-jolt-{optimize}.log'
+              with log.open('wb') as output:
+                  result = subprocess.run(command, cwd=fixture,
+                                          stdout=output, stderr=subprocess.STDOUT)
+              text = log.read_text(encoding='utf-8', errors='replace')
+              print(text, flush=True)
+              if result.returncode == 0:
+                  failure_class = 'pass'
+              elif hash_pattern.search(text):
+                  failure_class = 'dependency-hash-mismatch'
+              elif fetch_pattern.search(text):
+                  failure_class = 'dependency-fetch'
+              else:
+                  failure_class = 'native-build-or-test'
+              with (report / 'results.txt').open('a', encoding='utf-8') as output:
+                  output.write(f'{os.environ["GITHUB_SHA"]} {optimize} exit={result.returncode} class={failure_class}\n')
+              print(f'navigation-jolt {optimize}: exit={result.returncode} class={failure_class}', flush=True)
+              if result.returncode:
+                  sys.exit(result.returncode)
+      - name: Retain native provider logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-providers-${{ matrix.os }}
+          path: artifacts/native-providers/
+          if-no-files-found: warn
+          retention-days: 14

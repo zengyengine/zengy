@@ -499,6 +499,141 @@ test "MemoryAssetSource, FilesystemAssetSource path traversal rejection, and sou
     try testing.expect(svc.resolveSource("memory") == null);
 }
 
+test "relative asset path normalization survives a deterministic hostile-input corpus" {
+    const allocator = testing.allocator;
+    const alphabet = "abcXYZ09._-/\\:\x00";
+    var state: u32 = 0x9e3779b9;
+    var input: [96]u8 = undefined;
+    for (0..512) |_| {
+        state = state *% 1664525 +% 1013904223;
+        const len: usize = @intCast(state % input.len + 1);
+        for (input[0..len]) |*byte| {
+            state = state *% 1664525 +% 1013904223;
+            byte.* = alphabet[state % alphabet.len];
+        }
+
+        const normalized = assets.FilesystemAssetSource.normalizeRelativePath(allocator, input[0..len]) catch |err| {
+            switch (err) {
+                error.OutOfMemory => return err,
+                error.InvalidAssetPath, error.PathTraversalRejected => continue,
+            }
+        };
+        defer allocator.free(normalized);
+        try testing.expect(normalized.len > 0);
+        try testing.expect(normalized[0] != '/' and normalized[0] != '\\');
+        try testing.expect(std.mem.indexOfScalar(u8, normalized, 0) == null);
+        try testing.expect(std.mem.indexOfScalar(u8, normalized, '\\') == null);
+        var segments = std.mem.splitScalar(u8, normalized, '/');
+        while (segments.next()) |segment| try testing.expect(!std.mem.eql(u8, segment, ".."));
+
+        const normalized_again = try assets.FilesystemAssetSource.normalizeRelativePath(allocator, normalized);
+        defer allocator.free(normalized_again);
+        try testing.expectEqualStrings(normalized, normalized_again);
+    }
+}
+
+test "relative asset path normalization reports allocation failures without partial output" {
+    const allocator = testing.allocator;
+    const path = "models/characters/hero/mesh.bin";
+    var saw_oom = false;
+    var saw_success = false;
+    for (0..48) |offset| {
+        var failing = testing.FailingAllocator.init(allocator, .{ .fail_index = std.math.maxInt(usize) });
+        failing.fail_index = failing.alloc_index + offset;
+        const normalized = assets.FilesystemAssetSource.normalizeRelativePath(failing.allocator(), path) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+            continue;
+        };
+        try testing.expectEqualStrings(path, normalized);
+        failing.allocator().free(normalized);
+        saw_success = true;
+        break;
+    }
+    try testing.expect(saw_oom);
+    try testing.expect(saw_success);
+}
+
+test "AssetUri normalization is idempotent for bounded seeded URI mutations" {
+    var prng = std.Random.DefaultPrng.init(0xA55E7_004);
+    const random = prng.random();
+    const segment_names = [_][]const u8{ "models", "hero", "mesh.glb", "textures", "albedo.png" };
+    for (0..192) |_| {
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(testing.allocator);
+        if (random.boolean()) {
+            const scheme = if (random.boolean()) "Project" else "MEMORY";
+            try raw.appendSlice(testing.allocator, scheme);
+            try raw.appendSlice(testing.allocator, "://");
+        }
+
+        var depth: usize = 0;
+        const count = 1 + random.uintLessThan(usize, 8);
+        for (0..count) |index| {
+            if (index > 0) {
+                const separator: u8 = if (random.boolean()) '/' else '\\';
+                try raw.append(testing.allocator, separator);
+                if (random.boolean()) try raw.append(testing.allocator, separator);
+            }
+            switch (random.uintLessThan(u8, 5)) {
+                0 => try raw.appendSlice(testing.allocator, "."),
+                1 => if (depth > 0) {
+                    try raw.appendSlice(testing.allocator, "..");
+                    depth -= 1;
+                } else {
+                    const name = segment_names[random.uintLessThan(usize, segment_names.len)];
+                    try raw.appendSlice(testing.allocator, name);
+                    depth += 1;
+                },
+                else => {
+                    const name = segment_names[random.uintLessThan(usize, segment_names.len)];
+                    try raw.appendSlice(testing.allocator, name);
+                    depth += 1;
+                },
+            }
+        }
+        if (depth == 0) try raw.appendSlice(testing.allocator, "/models/fallback.bin");
+        if (random.boolean()) {
+            try raw.append(testing.allocator, '#');
+            try raw.appendSlice(testing.allocator, if (random.boolean()) "Mesh0" else "material_main");
+        }
+        try testing.expect(raw.items.len < 256);
+
+        const normalized = try assets.AssetUri.normalize(testing.allocator, raw.items);
+        defer testing.allocator.free(normalized);
+        const parsed = try assets.AssetUri.parse(normalized);
+        try testing.expect(std.mem.eql(u8, parsed.scheme, "project") or std.mem.eql(u8, parsed.scheme, "memory"));
+        try testing.expect(parsed.path.len > 0);
+        const normalized_again = try assets.AssetUri.normalize(testing.allocator, normalized);
+        defer testing.allocator.free(normalized_again);
+        try testing.expectEqualStrings(normalized, normalized_again);
+    }
+}
+
+test "AssetUri normalization reports allocation failures and retries cleanly" {
+    const uri = "Project://models/characters/./hero/../hero.glb#Mesh0";
+    const expected = try assets.AssetUri.normalize(testing.allocator, uri);
+    defer testing.allocator.free(expected);
+
+    var completed = false;
+    var fail_at: usize = 0;
+    while (fail_at < 64 and !completed) : (fail_at += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        if (assets.AssetUri.normalize(failing.allocator(), uri)) |normalized| {
+            defer failing.allocator().free(normalized);
+            try testing.expectEqualStrings(expected, normalized);
+            completed = true;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            failing.fail_index = std.math.maxInt(usize);
+            const retry = try assets.AssetUri.normalize(failing.allocator(), uri);
+            defer failing.allocator().free(retry);
+            try testing.expectEqualStrings(expected, retry);
+        }
+    }
+    try testing.expect(completed);
+}
+
 test "AssetLoaderVTable, sub-assets, relative dependencies, ImportSettings, diagnostics, and rollback" {
     const MaterialData = struct {
         scale: u32,
@@ -938,6 +1073,7 @@ test "P1-03 & P1-04: unload returns AssetInUse when retained, forceUnload bypass
     var mem_src = assets.MemoryAssetSource.init(testing.allocator);
     defer mem_src.deinit();
     try mem_src.put("p.scn", "p");
+    try mem_src.put("observer.scn", "observer");
 
     var svc = assets.AssetService.init(testing.allocator);
     defer svc.deinit();
@@ -948,6 +1084,8 @@ test "P1-03 & P1-04: unload returns AssetInUse when retained, forceUnload bypass
     const parent = try svc.loadUri("memory://p.scn");
     const child_free = svc.getSubAsset(parent, "ChildFree").?;
     const child_held = svc.getSubAsset(parent, "ChildHeld").?;
+    const observer = try svc.loadUri("memory://observer.scn");
+    try svc.addDependency(observer, child_free);
 
     try svc.retain(parent);
     try testing.expectError(error.AssetInUse, svc.unload(parent));
@@ -955,8 +1093,12 @@ test "P1-03 & P1-04: unload returns AssetInUse when retained, forceUnload bypass
 
     try svc.retain(child_held);
     try testing.expect(try svc.unload(parent));
-    try testing.expect(svc.getBytes(child_free) == null);
+    try testing.expect(svc.getBytes(child_free) != null);
     try testing.expect(svc.getBytes(child_held) != null);
+
+    try testing.expect(try svc.unload(observer));
+    try testing.expect(try svc.unload(child_free));
+    try testing.expect(svc.getBytes(child_free) == null);
 
     try testing.expect(svc.forceUnload(child_held));
     try testing.expect(svc.getBytes(child_held) == null);
@@ -1216,6 +1358,88 @@ test "Audit2 P0-01 & P1-01: swapReloadedLoaderContext survives assets reallocati
     try testing.expectEqualStrings("Mesh0", svc.getBytes(m2.first_mesh).?);
     try testing.expectEqualStrings("Mesh63", svc.getBytes(m2.last_mesh).?);
     try testing.expectEqual(svc.getSubAsset(h, "Mesh63").?, m2.last_mesh);
+}
+
+test "hot reload plans live removed sub-assets safely across registry reallocation and stale handles" {
+    const Model = struct {
+        first_mesh: assets.AssetHandle,
+        last_mesh: assets.AssetHandle,
+    };
+    const Loader = struct {
+        fn remap(_: ?*anyopaque, raw_primary: ?*anyopaque, table: assets.loader.HandleRemapTable) anyerror!void {
+            const model: *Model = @ptrCast(@alignCast(raw_primary.?));
+            model.first_mesh = table.remap(model.first_mesh);
+            model.last_mesh = table.remap(model.last_mesh);
+        }
+
+        fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+            const count: usize = if (std.mem.eql(u8, source, "old")) 2 else try std.fmt.parseInt(usize, source, 10);
+            var first: assets.AssetHandle = .{ .index = 0, .generation = 0 };
+            var last: assets.AssetHandle = .{ .index = 0, .generation = 0 };
+            for (0..count) |i| {
+                const label = if (std.mem.eql(u8, source, "old"))
+                    try std.fmt.allocPrint(ctx.temp_allocator, "Old{d}", .{i})
+                else
+                    try std.fmt.allocPrint(ctx.temp_allocator, "Mesh{d}", .{i});
+                const sub = try ctx.addSubAsset(label, "mesh/raw", label);
+                if (i == 0) first = sub;
+                last = sub;
+            }
+            try ctx.setPrimaryTyped(Model, "scene/model", .{ .first_mesh = first, .last_mesh = last });
+            ctx.setOnCommitRemap(remap, null);
+        }
+    };
+
+    var source = assets.MemoryAssetSource.init(testing.allocator);
+    defer source.deinit();
+    try source.put("bundle.scn", "old");
+
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    try service.registerSource(source.descriptor("mem", "memory", 100, 0));
+    const vtable = assets.AssetLoaderVTable{ .load = Loader.load };
+    try service.registerLoader(.{ .id = "scn", .extension = ".scn", .vtable = &vtable });
+
+    const root = try service.loadUri("memory://bundle.scn");
+    const old_model = service.getTyped(Model, root).?;
+    try testing.expectEqualStrings("Old0", service.getBytes(old_model.first_mesh).?);
+    try testing.expectEqualStrings("Old1", service.getBytes(old_model.last_mesh).?);
+
+    // A stale entry in the parent's list must be skipped exactly like it is during commit.
+    try service.assets.items[root.index].sub_assets.append(testing.allocator, .{ .index = std.math.maxInt(u32), .generation = 1 });
+    try source.put("bundle.scn", "64");
+    try service.reloadUri("memory://bundle.scn");
+
+    const new_model = service.getTyped(Model, root).?;
+    try testing.expectEqualStrings("Mesh0", service.getBytes(new_model.first_mesh).?);
+    try testing.expectEqualStrings("Mesh63", service.getBytes(new_model.last_mesh).?);
+    try testing.expectEqual(service.getSubAsset(root, "Mesh0").?, new_model.first_mesh);
+    try testing.expectEqual(service.getSubAsset(root, "Mesh63").?, new_model.last_mesh);
+}
+
+test "asset load remap failure leaves primary and staged sub-assets unpublished" {
+    const FailingLoader = struct {
+        fn remap(_: ?*anyopaque, _: ?*anyopaque, _: assets.loader.HandleRemapTable) anyerror!void {
+            return error.TestRemapFailure;
+        }
+        fn load(ctx: *assets.AssetLoadContext, _: []const u8) !void {
+            _ = try ctx.addSubAsset("mesh", "mesh/raw", "payload");
+            try ctx.setPrimaryBytes("scene/raw", "primary");
+            ctx.setOnCommitRemap(remap, null);
+        }
+    };
+    var source = assets.MemoryAssetSource.init(testing.allocator);
+    defer source.deinit();
+    try source.put("scene.test", "load");
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    try service.registerSource(source.descriptor("mem", "memory", 100, 0));
+    const vtable = assets.AssetLoaderVTable{ .load = FailingLoader.load };
+    try service.registerLoader(.{ .id = "scene", .extension = ".test", .vtable = &vtable });
+
+    try testing.expectError(error.TestRemapFailure, service.loadUri("memory://scene.test"));
+    try testing.expect(service.uri_to_index.get("memory://scene.test") == null);
+    try testing.expect(service.uri_to_index.get("memory://scene.test#mesh") == null);
 }
 
 test "Audit2 P0-02: OOM during commit with 120+ staged sub-assets has zero leaks and zero free_indices panic" {
@@ -1685,4 +1909,144 @@ test "Audit4 P1-01: unloading invalidated asset does not evict newer valid asset
     try testing.expectEqual(@as(u32, 222), b_again.get(&svc).?.value);
 }
 
+test "asset dependency readiness visits shared DAG nodes once and fails safely on scratch OOM" {
+    const RawImporter = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            const kind = try allocator.dupe(u8, "raw-dag");
+            errdefer allocator.free(kind);
+            return .{ .kind = kind, .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+    var svc = assets.AssetService.init(failing.allocator());
+    defer svc.deinit();
+    try svc.registerImporter(.{ .id = "raw-dag", .extension = ".dag", .import_fn = RawImporter.importFn });
 
+    var handles: [32]assets.AssetHandle = undefined;
+    for (&handles, 0..) |*handle, index| {
+        const uri = try std.fmt.allocPrint(testing.allocator, "memory://node-{d}.dag", .{index});
+        defer testing.allocator.free(uri);
+        handle.* = try svc.loadFromBytes(uri, "ready");
+    }
+    for (2..handles.len) |index| {
+        try svc.addDependency(handles[index], handles[index - 1]);
+        try svc.addDependency(handles[index], handles[index - 2]);
+    }
+
+    try testing.expect(svc.isLoadedWithDependencies(handles[handles.len - 1]));
+    failing.fail_index = failing.alloc_index;
+    try testing.expect(!svc.isLoadedWithDependencies(handles[handles.len - 1]));
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(svc.isLoadedWithDependencies(handles[handles.len - 1]));
+}
+
+test "ZG-036: ready leaf and invalid handles allocate nothing, and sparse/deep/cycle readiness holds" {
+    const RawImporter = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            const kind = try allocator.dupe(u8, "raw-zg036");
+            errdefer allocator.free(kind);
+            return .{ .kind = kind, .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+    var svc = assets.AssetService.init(failing.allocator());
+    defer svc.deinit();
+    try svc.registerImporter(.{ .id = "raw-zg036", .extension = ".r36", .import_fn = RawImporter.importFn });
+
+    const leaf = try svc.loadFromBytes("memory://leaf.r36", "leaf");
+    var chain: [256]assets.AssetHandle = undefined;
+    for (&chain, 0..) |*h, i| {
+        const uri = try std.fmt.allocPrint(testing.allocator, "memory://chain-{d}.r36", .{i});
+        defer testing.allocator.free(uri);
+        h.* = try svc.loadFromBytes(uri, "node");
+        if (i > 0) try svc.addDependency(h.*, chain[i - 1]);
+    }
+
+    // Create and unload filler slots to produce a sparse registry with generation reuse.
+    var fillers: [128]assets.AssetHandle = undefined;
+    for (&fillers, 0..) |*h, i| {
+        const uri = try std.fmt.allocPrint(testing.allocator, "memory://filler-{d}.r36", .{i});
+        defer testing.allocator.free(uri);
+        h.* = try svc.loadFromBytes(uri, "tmp");
+    }
+    const stale_filler = fillers[0];
+    for (fillers) |h| try testing.expect(svc.forceUnload(h));
+    svc.collectGarbage();
+    const reused = try svc.loadFromBytes("memory://reused.r36", "reused");
+
+    // Ready leaf, stale handle, and out-of-range handle must make zero allocations.
+    const allocs_before = failing.alloc_index;
+    failing.fail_index = allocs_before;
+    try testing.expect(svc.isLoadedWithDependencies(leaf));
+    try testing.expect(!svc.isLoadedWithDependencies(stale_filler));
+    try testing.expect(!svc.isLoadedWithDependencies(.{ .index = 999_999, .generation = 1 }));
+    try testing.expectEqual(allocs_before, failing.alloc_index);
+
+    // Deep chain (256) in sparse registry succeeds repeatedly and rejects broken dependency/generation reuse.
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(svc.isLoadedWithDependencies(chain[chain.len - 1]));
+    try testing.expect(svc.isLoadedWithDependencies(chain[chain.len - 1]));
+
+    // Depending on an unloaded handle or stale generation must return false.
+    const broken_root = try svc.loadFromBytes("memory://broken.r36", "b");
+    try svc.addDependency(broken_root, reused);
+    try testing.expect(svc.isLoadedWithDependencies(broken_root));
+    try testing.expect(svc.forceUnload(reused));
+    try testing.expect(!svc.isLoadedWithDependencies(broken_root));
+    // Reusing the same slot bumps generation; stale edge must remain false.
+    _ = try svc.loadFromBytes("memory://reused-again.r36", "r2");
+    try testing.expect(!svc.isLoadedWithDependencies(broken_root));
+
+    // Unexpected cycle must return false.
+    const c_a = try svc.loadFromBytes("memory://cycle-a.r36", "a");
+    const c_b = try svc.loadFromBytes("memory://cycle-b.r36", "b");
+    try svc.addDependency(c_a, c_b);
+    try svc.assets.items[c_b.index].dependencies.append(failing.allocator(), c_a);
+    try testing.expect(!svc.isLoadedWithDependencies(c_a));
+}
+
+test "ZG-036: readiness uses sparse map branch above dense threshold and handles OOM/cycles" {
+    const RawImporter = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            const kind = try allocator.dupe(u8, "raw-zg036-big");
+            errdefer allocator.free(kind);
+            return .{ .kind = kind, .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+    var svc = assets.AssetService.init(failing.allocator());
+    defer svc.deinit();
+    try svc.registerImporter(.{ .id = "raw-zg036-big", .extension = ".r36b", .import_fn = RawImporter.importFn });
+
+    var uri_buf: [48]u8 = undefined;
+    var dag: [20]assets.AssetHandle = undefined;
+    for (&dag, 0..) |*h, i| {
+        const uri = try std.fmt.bufPrint(&uri_buf, "memory://big-dag-{d}.r36b", .{i});
+        h.* = try svc.loadFromBytes(uri, "x");
+        if (i >= 2) {
+            try svc.addDependency(h.*, dag[i - 1]);
+            try svc.addDependency(h.*, dag[i - 2]);
+        }
+    }
+    for (0..16_400) |i| {
+        const uri = try std.fmt.bufPrint(&uri_buf, "memory://pad-{d}.r36b", .{i});
+        _ = try svc.loadFromBytes(uri, "p");
+    }
+
+    const root = dag[dag.len - 1];
+    try testing.expect(svc.assets.items.len > 16_384);
+    try testing.expect(svc.isLoadedWithDependencies(root));
+
+    // OOM on every scratch allocation boundary in the >16_384 hash-map branch must fail cleanly.
+    const start_idx = failing.alloc_index;
+    failing.fail_index = start_idx;
+    try testing.expect(!svc.isLoadedWithDependencies(root));
+    failing.fail_index = start_idx + 1;
+    try testing.expect(!svc.isLoadedWithDependencies(root));
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(svc.isLoadedWithDependencies(root));
+
+    // Cycle in the >16_384 branch must return false.
+    try svc.assets.items[dag[1].index].dependencies.append(failing.allocator(), root);
+    try testing.expect(!svc.isLoadedWithDependencies(root));
+}

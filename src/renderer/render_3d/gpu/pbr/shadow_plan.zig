@@ -51,7 +51,10 @@ const Candidate = struct {
 };
 
 fn candidateBefore(_: void, a: Candidate, b: Candidate) bool {
-    if (a.score != b.score) return a.score > b.score;
+    // A NaN score (non-finite light data) ranks last so the comparison stays a strict total order.
+    const sa = if (std.math.isNan(a.score)) -std.math.inf(f32) else a.score;
+    const sb = if (std.math.isNan(b.score)) -std.math.inf(f32) else b.score;
+    if (sa != sb) return sa > sb;
     // Equal scores keep points before spots and lower indices first, which is also the submission order.
     if (a.is_point != b.is_point) return a.is_point;
     return a.index < b.index;
@@ -395,4 +398,35 @@ test "a caster hasher fed only the reachable casters ignores a caster elsewhere"
     d.addCaster(near);
     d.addFloats(&.{ 1, 2, 3 });
     try std.testing.expect(before != d.final());
+}
+
+test "prioritised ranking stays ordered when a light's relevance is NaN" {
+    const nan = std.math.nan(f32);
+    // Every light sits at the camera, so relevance equals intensity; light 2 has a NaN intensity (bad input).
+    // Two point lights fill 12 of the 16 tiles, so only the two most relevant valid lights may get a shadow.
+    const points = [_]TestLight{
+        .{ .position = .{ 0, 0, 0 }, .range = 5, .intensity_lumens = 500 },
+        .{ .position = .{ 0, 0, 0 }, .range = 5, .intensity_lumens = 300 },
+        .{ .position = .{ 0, 0, 0 }, .range = 5, .intensity_lumens = nan },
+        .{ .position = .{ 0, 0, 0 }, .range = 5, .intensity_lumens = 700 },
+    };
+    const none = [_]TestLight{};
+    const p = plan(&points, &none, .{ 0, 0, 0 }, .{ .prioritize = true });
+    // The brightest light ranks first and the next brightest second; the NaN light ranks last and gets none.
+    try std.testing.expectEqual(@as(i32, 0), p.point[3].first_tile);
+    try std.testing.expectEqual(@as(i32, 6), p.point[0].first_tile);
+    try std.testing.expectEqual(@as(i32, -1), p.point[1].first_tile);
+    try std.testing.expectEqual(@as(i32, -1), p.point[2].first_tile);
+
+    // Distinct candidates must compare in exactly one direction, or sorting is undefined.
+    const cands = [_]Candidate{
+        .{ .is_point = true, .index = 0, .score = 5, .wanted = 512 },
+        .{ .is_point = true, .index = 1, .score = nan, .wanted = 512 },
+        .{ .is_point = false, .index = 0, .score = nan, .wanted = 512 },
+        .{ .is_point = false, .index = 1, .score = 7, .wanted = 512 },
+    };
+    for (cands, 0..) |a, i| for (cands, 0..) |b, j| {
+        if (i == j) continue;
+        try std.testing.expect(candidateBefore({}, a, b) != candidateBefore({}, b, a));
+    };
 }

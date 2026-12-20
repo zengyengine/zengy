@@ -8,16 +8,59 @@ pub const ShaderHandle = struct {
     revision: u32 = 1,
 };
 
-/// Stage and entry points used to build a render pipeline.
+/// Stage and entry points used to build a render pipeline, with optional pass-specific overrides.
 pub const ShaderStages = struct {
     vertex: ShaderHandle,
     fragment: ShaderHandle,
     vertex_entry: []const u8 = "vs_main",
     fragment_entry: []const u8 = "fs_main",
+    shadow_vertex: ?ShaderHandle = null,
+    shadow_fragment: ?ShaderHandle = null,
+    shadow_vertex_entry: []const u8 = "vs_main",
+    shadow_fragment_entry: []const u8 = "fs_main",
+    prepass_vertex: ?ShaderHandle = null,
+    prepass_fragment: ?ShaderHandle = null,
+    prepass_vertex_entry: []const u8 = "vs_main",
+    prepass_fragment_entry: []const u8 = "fs_main",
+    /// Optional vertex variant for the lit pass when the motion attachment is enabled.
+    /// A full shader must match the forward vertex interface.
+    motion_vertex: ?ShaderHandle = null,
+    /// Optional fragment variant for the lit pass with motion enabled.
+    /// Full shaders must output color and motion at the active pass locations
+    /// (location 1 for forward, location 4 for screen transport).
+    motion_fragment: ?ShaderHandle = null,
+    motion_vertex_entry: []const u8 = "vs_main",
+    motion_fragment_entry: []const u8 = "fs_main",
 };
 
-/// GPU resource kind declared by a material binding.
-pub const BindingKind = enum { uniform_buffer, sampled_texture, sampler, read_only_storage_buffer };
+/// GPU resource kind declared by a material or compute binding.
+pub const BindingKind = enum {
+    uniform_buffer,
+    sampled_texture,
+    sampler,
+    read_only_storage_buffer,
+    storage_buffer,
+    storage_texture,
+};
+
+/// Access mode for storage buffers and storage textures.
+pub const StorageAccess = enum {
+    read_only,
+    write_only,
+    read_write,
+};
+
+/// Storage texture format metadata for `storage_texture` bindings.
+pub const StorageTextureFormat = enum {
+    rgba8_unorm,
+    rgba8_snorm,
+    rgba16_float,
+    rgba32_float,
+    r32_float,
+    r32_uint,
+    rg32_float,
+    bgra8_unorm,
+};
 
 /// Explicit shader binding metadata; binding numbers must be unique per group.
 pub const BindingDesc = struct {
@@ -26,6 +69,30 @@ pub const BindingDesc = struct {
     kind: BindingKind,
     min_size: u64 = 0,
     visibility: ShaderVisibility = .{ .vertex = true, .fragment = true },
+    texture_format: ?StorageTextureFormat = null,
+    access: ?StorageAccess = null,
+};
+
+/// Resource binding kind used when uploading or binding per-material custom resources.
+pub const CustomResourceKind = enum {
+    uniform_bytes,
+    sampled_texture,
+    sampler,
+    storage_buffer,
+    storage_texture,
+};
+
+/// Concrete per-material custom resource binding resolved at draw time.
+pub const CustomResourceBinding = struct {
+    group: u32,
+    binding: u32,
+    kind: CustomResourceKind,
+    texture_id: u64 = 0,
+    sampler_id: u64 = 0,
+    buffer_index: u32 = 0,
+    buffer_generation: u32 = 0,
+    uniform_bytes: []const u8 = &.{},
+    allow_fallback: bool = false,
 };
 
 /// Shader stages allowed to access a declared resource.
@@ -102,6 +169,16 @@ pub const DeviceLimits = struct {
     max_bindings_per_group: u32 = 16,
     max_uniform_buffer_size: u64 = 65536,
     min_uniform_offset_alignment: u32 = 256,
+
+    /// Returns the effective tighter limits between `self` (requested/baseline) and `actual` (device capabilities).
+    pub fn reconcile(self: DeviceLimits, actual: DeviceLimits) DeviceLimits {
+        return .{
+            .max_bind_groups = @min(self.max_bind_groups, actual.max_bind_groups),
+            .max_bindings_per_group = @min(self.max_bindings_per_group, actual.max_bindings_per_group),
+            .max_uniform_buffer_size = @min(self.max_uniform_buffer_size, actual.max_uniform_buffer_size),
+            .min_uniform_offset_alignment = @max(self.min_uniform_offset_alignment, actual.min_uniform_offset_alignment),
+        };
+    }
 };
 
 /// Extension descriptor for `ExtendedMaterial(StandardMaterial, Extension)`.
@@ -154,6 +231,17 @@ pub fn validateUniformLayout(layout: UniformLayoutDesc) !void {
 /// Packs fields of `value` into `out_buf` according to `layout` (never raw struct memcpy).
 pub fn packUniformBytes(comptime T: type, value: T, layout: UniformLayoutDesc, out_buf: []u8) !void {
     if (out_buf.len < layout.total_size) return error.UniformBufferTooSmall;
+    try validateUniformLayout(layout);
+    for (layout.fields, 0..) |field, index| {
+        for (layout.fields[0..index]) |previous| {
+            if (std.mem.eql(u8, previous.field_name, field.field_name)) return error.DuplicateUniformField;
+        }
+        var found = false;
+        inline for (@typeInfo(T).@"struct".field_names) |name| {
+            if (std.mem.eql(u8, name, field.field_name)) found = true;
+        }
+        if (!found) return error.UnknownUniformField;
+    }
     @memset(out_buf[0..layout.total_size], 0);
     inline for (@typeInfo(T).@"struct".field_names) |fname| {
         const v = @field(value, fname);
@@ -197,6 +285,16 @@ pub const BlendMode = enum { none, alpha, additive, multiply };
 /// Face culling policy.
 pub const CullMode = enum { none, front, back };
 
+/// Effective shader handles, entry points, and optional WGSL sources resolved for a specific `PassKind`.
+pub const ResolvedPassShaders = struct {
+    vertex: ShaderHandle,
+    fragment: ShaderHandle,
+    vertex_entry: []const u8,
+    fragment_entry: []const u8,
+    vs_wgsl: ?[]const u8,
+    fs_wgsl: ?[]const u8,
+};
+
 /// Declarative shader, binding, and pipeline contract for a material type.
 pub const MaterialDescriptor = struct {
     name: []const u8,
@@ -204,10 +302,73 @@ pub const MaterialDescriptor = struct {
     /// Optional composed WGSL source strings (linked from WESL) for GPU pipeline compilation.
     compiled_vs_wgsl: ?[]const u8 = null,
     compiled_fs_wgsl: ?[]const u8 = null,
+    compiled_shadow_vs_wgsl: ?[]const u8 = null,
+    compiled_shadow_fs_wgsl: ?[]const u8 = null,
+    compiled_prepass_vs_wgsl: ?[]const u8 = null,
+    compiled_prepass_fs_wgsl: ?[]const u8 = null,
+    compiled_motion_vs_wgsl: ?[]const u8 = null,
+    compiled_motion_fs_wgsl: ?[]const u8 = null,
     bindings: []const BindingDesc = &.{},
     uniform_layout: ?UniformLayoutDesc = null,
     feature_flags: []const []const u8 = &.{},
     pipeline: PipelineState = .{},
+
+    /// Resolves the effective vertex/fragment shader handles, entry points, and WGSL sources
+    /// for `pass`, falling back to the main forward shaders when pass-specific overrides are null.
+    pub fn resolvePassShaders(self: MaterialDescriptor, pass: PassKind) ResolvedPassShaders {
+        return switch (pass) {
+            .forward, .screen_transport => .{
+                .vertex = self.shaders.vertex,
+                .fragment = self.shaders.fragment,
+                .vertex_entry = self.shaders.vertex_entry,
+                .fragment_entry = self.shaders.fragment_entry,
+                .vs_wgsl = self.compiled_vs_wgsl,
+                .fs_wgsl = self.compiled_fs_wgsl,
+            },
+            .shadow_pass => .{
+                .vertex = self.shaders.shadow_vertex orelse self.shaders.vertex,
+                .fragment = self.shaders.shadow_fragment orelse self.shaders.fragment,
+                .vertex_entry = if (self.shaders.shadow_vertex != null or self.compiled_shadow_vs_wgsl != null)
+                    self.shaders.shadow_vertex_entry
+                else
+                    self.shaders.vertex_entry,
+                .fragment_entry = if (self.shaders.shadow_fragment != null or self.compiled_shadow_fs_wgsl != null)
+                    self.shaders.shadow_fragment_entry
+                else
+                    self.shaders.fragment_entry,
+                .vs_wgsl = self.compiled_shadow_vs_wgsl orelse self.compiled_vs_wgsl,
+                .fs_wgsl = self.compiled_shadow_fs_wgsl orelse self.compiled_fs_wgsl,
+            },
+            .depth_prepass => .{
+                .vertex = self.shaders.prepass_vertex orelse self.shaders.vertex,
+                .fragment = self.shaders.prepass_fragment orelse self.shaders.fragment,
+                .vertex_entry = if (self.shaders.prepass_vertex != null or self.compiled_prepass_vs_wgsl != null)
+                    self.shaders.prepass_vertex_entry
+                else
+                    self.shaders.vertex_entry,
+                .fragment_entry = if (self.shaders.prepass_fragment != null or self.compiled_prepass_fs_wgsl != null)
+                    self.shaders.prepass_fragment_entry
+                else
+                    self.shaders.fragment_entry,
+                .vs_wgsl = self.compiled_prepass_vs_wgsl orelse self.compiled_vs_wgsl,
+                .fs_wgsl = self.compiled_prepass_fs_wgsl orelse self.compiled_fs_wgsl,
+            },
+            .motion_vectors => .{
+                .vertex = self.shaders.motion_vertex orelse self.shaders.vertex,
+                .fragment = self.shaders.motion_fragment orelse self.shaders.fragment,
+                .vertex_entry = if (self.shaders.motion_vertex != null or self.compiled_motion_vs_wgsl != null)
+                    self.shaders.motion_vertex_entry
+                else
+                    self.shaders.vertex_entry,
+                .fragment_entry = if (self.shaders.motion_fragment != null or self.compiled_motion_fs_wgsl != null)
+                    self.shaders.motion_fragment_entry
+                else
+                    self.shaders.fragment_entry,
+                .vs_wgsl = self.compiled_motion_vs_wgsl orelse self.compiled_vs_wgsl,
+                .fs_wgsl = self.compiled_motion_fs_wgsl orelse self.compiled_fs_wgsl,
+            },
+        };
+    }
 };
 
 /// Validates `mat_desc` against explicit GPU `limits`, binding uniqueness, and uniform layout.
@@ -256,7 +417,10 @@ pub fn validateBindGroupReservation(bindings: []const BindingDesc) !void {
 }
 
 /// Render pass variant for pipeline specialization.
-pub const PassKind = enum { forward, depth_prepass, shadow_pass, screen_transport };
+pub const PassKind = enum { forward, depth_prepass, shadow_pass, screen_transport, motion_vectors };
+
+/// Primitive assembly topology for pipeline specialization.
+pub const PrimitiveTopology = enum { point_list, line_list, line_strip, triangle_list, triangle_strip };
 
 /// Pipeline specialization key separating compiled pipeline identity from instance uniform updates.
 pub const MaterialSpecializationKey = struct {
@@ -271,6 +435,9 @@ pub const MaterialSpecializationKey = struct {
     pass_kind: PassKind = .forward,
     is_skinned: bool = false,
     motion_vectors: bool = false,
+    attachment_format_hash: u64 = 0,
+    topology: PrimitiveTopology = .triangle_list,
+    device_features_hash: u64 = 0,
     pipeline: MaterialPipelineState,
 
     /// Derives a pipeline specialization key from `mat_desc`, extra feature flags, vertex layout hash, and MSAA sample count.
@@ -297,8 +464,11 @@ pub const MaterialSpecializationKey = struct {
         for (mat_desc.bindings) |b| {
             bh.update(std.mem.asBytes(&b.group));
             bh.update(std.mem.asBytes(&b.binding));
-            bh.update(std.mem.asBytes(&@intFromEnum(b.kind)));
+            bh.update(std.mem.asBytes(&@backingInt(b.kind)));
             bh.update(std.mem.asBytes(&b.min_size));
+            bh.update(std.mem.asBytes(&b.visibility.vertex));
+            bh.update(std.mem.asBytes(&b.visibility.fragment));
+            bh.update(std.mem.asBytes(&b.visibility.compute));
         }
         return .{
             .vertex_shader_id = mat_desc.shaders.vertex.id,
@@ -324,17 +494,125 @@ pub const MaterialSpecializationKey = struct {
         h.update(std.mem.asBytes(&self.bindings_hash));
         h.update(std.mem.asBytes(&self.vertex_layout_hash));
         h.update(std.mem.asBytes(&self.sample_count));
-        h.update(std.mem.asBytes(&@intFromEnum(self.pass_kind)));
+        h.update(std.mem.asBytes(&@backingInt(self.pass_kind)));
         h.update(std.mem.asBytes(&self.is_skinned));
         h.update(std.mem.asBytes(&self.motion_vectors));
-        h.update(std.mem.asBytes(&@intFromEnum(self.pipeline.phase)));
-        h.update(std.mem.asBytes(&@intFromEnum(self.pipeline.blend)));
-        h.update(std.mem.asBytes(&@intFromEnum(self.pipeline.cull)));
+        h.update(std.mem.asBytes(&self.attachment_format_hash));
+        h.update(std.mem.asBytes(&@backingInt(self.topology)));
+        h.update(std.mem.asBytes(&self.device_features_hash));
+        h.update(std.mem.asBytes(&@backingInt(self.pipeline.phase)));
+        h.update(std.mem.asBytes(&@backingInt(self.pipeline.blend)));
+        h.update(std.mem.asBytes(&@backingInt(self.pipeline.cull)));
         h.update(std.mem.asBytes(&self.pipeline.depth_write));
         h.update(std.mem.asBytes(&self.pipeline.casts_shadows));
         h.update(std.mem.asBytes(&self.pipeline.needs_scene_color));
         h.update(std.mem.asBytes(&self.pipeline.needs_scene_depth));
         return h.final();
+    }
+};
+
+/// Compute shader source, entry point, and workgroup size contract.
+pub const ComputeShaderDesc = struct {
+    shader: ShaderHandle,
+    entry_point: []const u8 = "cs_main",
+    compiled_cs_wgsl: ?[]const u8 = null,
+    workgroup_size: [3]u32 = .{ 64, 1, 1 },
+};
+
+/// Compute pipeline descriptor pairing a compute shader with its resource bindings.
+pub const ComputePipelineDesc = struct {
+    name: []const u8,
+    shader: ComputeShaderDesc,
+    bindings: []const BindingDesc = &.{},
+    feature_flags: []const []const u8 = &.{},
+
+    /// Clones `self` and all referenced slices using `allocator` so the descriptor outlives caller memory.
+    pub fn clone(self: ComputePipelineDesc, allocator: std.mem.Allocator) !ComputePipelineDesc {
+        var out = self;
+        out.name = try allocator.dupe(u8, self.name);
+        errdefer allocator.free(out.name);
+        out.shader.entry_point = try allocator.dupe(u8, self.shader.entry_point);
+        errdefer allocator.free(out.shader.entry_point);
+        out.shader.compiled_cs_wgsl = if (self.shader.compiled_cs_wgsl) |s| try allocator.dupe(u8, s) else null;
+        errdefer if (out.shader.compiled_cs_wgsl) |s| allocator.free(s);
+        out.bindings = if (self.bindings.len > 0) try allocator.dupe(BindingDesc, self.bindings) else &.{};
+        errdefer if (out.bindings.len > 0) allocator.free(out.bindings);
+
+        if (self.feature_flags.len > 0) {
+            const cloned_flags = try allocator.alloc([]const u8, self.feature_flags.len);
+            var flag_count: usize = 0;
+            errdefer {
+                for (cloned_flags[0..flag_count]) |f| allocator.free(f);
+                allocator.free(cloned_flags);
+            }
+            for (self.feature_flags) |f| {
+                cloned_flags[flag_count] = try allocator.dupe(u8, f);
+                flag_count += 1;
+            }
+            out.feature_flags = cloned_flags;
+        } else {
+            out.feature_flags = &.{};
+        }
+        return out;
+    }
+
+    /// Frees slices owned by a descriptor previously created with `clone`.
+    pub fn deinitOwned(self: ComputePipelineDesc, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.shader.entry_point);
+        if (self.shader.compiled_cs_wgsl) |s| allocator.free(s);
+        if (self.bindings.len > 0) allocator.free(self.bindings);
+        for (self.feature_flags) |f| allocator.free(f);
+        if (self.feature_flags.len > 0) allocator.free(self.feature_flags);
+    }
+};
+
+/// Compute dispatch dimensions, optional pipeline descriptor, and resource bindings for executing a compute pipeline.
+pub const ComputeDispatchDesc = struct {
+    workgroups: [3]u32 = .{ 1, 1, 1 },
+    workgroup_size: [3]u32 = .{ 64, 1, 1 },
+    pipeline: ?ComputePipelineDesc = null,
+    resources: []const CustomResourceBinding = &.{},
+
+    /// Clones `self`, including `pipeline` and `resources` (and their `uniform_bytes`), using `allocator`.
+    pub fn clone(self: ComputeDispatchDesc, allocator: std.mem.Allocator) !ComputeDispatchDesc {
+        var out = self;
+        out.pipeline = if (self.pipeline) |p| try p.clone(allocator) else null;
+        errdefer if (out.pipeline) |p| p.deinitOwned(allocator);
+
+        if (self.resources.len > 0) {
+            const res_copy = try allocator.alloc(CustomResourceBinding, self.resources.len);
+            var copied: usize = 0;
+            errdefer {
+                for (res_copy[0..copied]) |r| {
+                    if (r.uniform_bytes.len > 0) allocator.free(r.uniform_bytes);
+                }
+                allocator.free(res_copy);
+            }
+            for (self.resources, 0..) |r, i| {
+                res_copy[i] = r;
+                res_copy[i].uniform_bytes = if (r.uniform_bytes.len > 0)
+                    try allocator.dupe(u8, r.uniform_bytes)
+                else
+                    &.{};
+                copied += 1;
+            }
+            out.resources = res_copy;
+        } else {
+            out.resources = &.{};
+        }
+        return out;
+    }
+
+    /// Frees slices owned by a dispatch descriptor previously created with `clone`.
+    pub fn deinitOwned(self: ComputeDispatchDesc, allocator: std.mem.Allocator) void {
+        if (self.pipeline) |p| p.deinitOwned(allocator);
+        if (self.resources.len > 0) {
+            for (self.resources) |r| {
+                if (r.uniform_bytes.len > 0) allocator.free(r.uniform_bytes);
+            }
+            allocator.free(self.resources);
+        }
     }
 };
 
@@ -368,7 +646,9 @@ pub const MaterialRegistry = struct {
     slots: std.ArrayList(Slot) = .empty,
 
     /// Creates an empty registry.
-    pub fn init(allocator: std.mem.Allocator) MaterialRegistry { return .{ .allocator = allocator }; }
+    pub fn init(allocator: std.mem.Allocator) MaterialRegistry {
+        return .{ .allocator = allocator };
+    }
 
     /// Frees registered values and registry storage.
     pub fn deinit(self: *MaterialRegistry) void {
@@ -386,6 +666,22 @@ pub const MaterialRegistry = struct {
     /// Registers a material type and its explicit GPU contract.
     pub fn register(self: *MaterialRegistry, comptime T: type, mat_desc: MaterialDescriptor) !void {
         return self.registerWithOwner(T, mat_desc, 0);
+    }
+
+    /// Registers a material type using bindings generated from its reflected struct fields.
+    /// Pass the `BindingLayout` returned by `material_layout.generateReflected(T, ...)`; its slices are copied
+    /// during registration, so the generated layout may be freed afterwards. Shader handles, feature flags and
+    /// pipeline state come from `mat_desc`; generated bindings and uniform layout replace those in the descriptor.
+    pub fn registerReflected(
+        self: *MaterialRegistry,
+        comptime T: type,
+        mat_desc: MaterialDescriptor,
+        generated_layout: anytype,
+    ) !void {
+        var reflected_desc = mat_desc;
+        reflected_desc.bindings = generated_layout.bindings;
+        reflected_desc.uniform_layout = generated_layout.uniformLayout();
+        return self.registerType(T, reflected_desc);
     }
 
     /// Registers a material type owned by `owner_id`, cloning descriptor slices for lifetime safety.
@@ -414,10 +710,36 @@ pub const MaterialRegistry = struct {
         errdefer self.allocator.free(out.shaders.vertex_entry);
         out.shaders.fragment_entry = try self.allocator.dupe(u8, src.shaders.fragment_entry);
         errdefer self.allocator.free(out.shaders.fragment_entry);
+        out.shaders.shadow_vertex_entry = try self.allocator.dupe(u8, src.shaders.shadow_vertex_entry);
+        errdefer self.allocator.free(out.shaders.shadow_vertex_entry);
+        out.shaders.shadow_fragment_entry = try self.allocator.dupe(u8, src.shaders.shadow_fragment_entry);
+        errdefer self.allocator.free(out.shaders.shadow_fragment_entry);
+        out.shaders.prepass_vertex_entry = try self.allocator.dupe(u8, src.shaders.prepass_vertex_entry);
+        errdefer self.allocator.free(out.shaders.prepass_vertex_entry);
+        out.shaders.prepass_fragment_entry = try self.allocator.dupe(u8, src.shaders.prepass_fragment_entry);
+        errdefer self.allocator.free(out.shaders.prepass_fragment_entry);
+        out.shaders.motion_vertex_entry = try self.allocator.dupe(u8, src.shaders.motion_vertex_entry);
+        errdefer self.allocator.free(out.shaders.motion_vertex_entry);
+        out.shaders.motion_fragment_entry = try self.allocator.dupe(u8, src.shaders.motion_fragment_entry);
+        errdefer self.allocator.free(out.shaders.motion_fragment_entry);
+
         out.compiled_vs_wgsl = if (src.compiled_vs_wgsl) |s| try self.allocator.dupe(u8, s) else null;
         errdefer if (out.compiled_vs_wgsl) |s| self.allocator.free(s);
         out.compiled_fs_wgsl = if (src.compiled_fs_wgsl) |s| try self.allocator.dupe(u8, s) else null;
         errdefer if (out.compiled_fs_wgsl) |s| self.allocator.free(s);
+        out.compiled_shadow_vs_wgsl = if (src.compiled_shadow_vs_wgsl) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (out.compiled_shadow_vs_wgsl) |s| self.allocator.free(s);
+        out.compiled_shadow_fs_wgsl = if (src.compiled_shadow_fs_wgsl) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (out.compiled_shadow_fs_wgsl) |s| self.allocator.free(s);
+        out.compiled_prepass_vs_wgsl = if (src.compiled_prepass_vs_wgsl) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (out.compiled_prepass_vs_wgsl) |s| self.allocator.free(s);
+        out.compiled_prepass_fs_wgsl = if (src.compiled_prepass_fs_wgsl) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (out.compiled_prepass_fs_wgsl) |s| self.allocator.free(s);
+        out.compiled_motion_vs_wgsl = if (src.compiled_motion_vs_wgsl) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (out.compiled_motion_vs_wgsl) |s| self.allocator.free(s);
+        out.compiled_motion_fs_wgsl = if (src.compiled_motion_fs_wgsl) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (out.compiled_motion_fs_wgsl) |s| self.allocator.free(s);
+
         out.bindings = if (src.bindings.len > 0) try self.allocator.dupe(BindingDesc, src.bindings) else &.{};
         errdefer if (out.bindings.len > 0) self.allocator.free(out.bindings);
 
@@ -457,8 +779,20 @@ pub const MaterialRegistry = struct {
         self.allocator.free(desc.name);
         self.allocator.free(desc.shaders.vertex_entry);
         self.allocator.free(desc.shaders.fragment_entry);
+        self.allocator.free(desc.shaders.shadow_vertex_entry);
+        self.allocator.free(desc.shaders.shadow_fragment_entry);
+        self.allocator.free(desc.shaders.prepass_vertex_entry);
+        self.allocator.free(desc.shaders.prepass_fragment_entry);
+        self.allocator.free(desc.shaders.motion_vertex_entry);
+        self.allocator.free(desc.shaders.motion_fragment_entry);
         if (desc.compiled_vs_wgsl) |s| self.allocator.free(s);
         if (desc.compiled_fs_wgsl) |s| self.allocator.free(s);
+        if (desc.compiled_shadow_vs_wgsl) |s| self.allocator.free(s);
+        if (desc.compiled_shadow_fs_wgsl) |s| self.allocator.free(s);
+        if (desc.compiled_prepass_vs_wgsl) |s| self.allocator.free(s);
+        if (desc.compiled_prepass_fs_wgsl) |s| self.allocator.free(s);
+        if (desc.compiled_motion_vs_wgsl) |s| self.allocator.free(s);
+        if (desc.compiled_motion_fs_wgsl) |s| self.allocator.free(s);
         if (desc.bindings.len > 0) self.allocator.free(desc.bindings);
         for (desc.feature_flags) |f| self.allocator.free(f);
         if (desc.feature_flags.len > 0) self.allocator.free(desc.feature_flags);
@@ -618,7 +952,9 @@ pub const MaterialRegistry = struct {
     }
 };
 
-fn typeId(comptime T: type) u64 { return std.hash.Wyhash.hash(0x4D4154455249414C, @typeName(T)); }
+fn typeId(comptime T: type) u64 {
+    return std.hash.Wyhash.hash(0x4D4154455249414C, @typeName(T));
+}
 fn destroyValue(comptime T: type) *const fn (std.mem.Allocator, *anyopaque) void {
     return struct {
         fn destroy(allocator: std.mem.Allocator, value: *anyopaque) void {
@@ -696,4 +1032,183 @@ test "ExtendedMaterial combines StandardMaterial with custom extension" {
     const m = DissolveMat{ .base = .{ .roughness = 0.8 }, .extension = .{ .cutoff = 0.6 } };
     try std.testing.expectEqual(@as(f32, 0.8), m.base.roughness);
     try std.testing.expectEqual(@as(f32, 0.6), m.extension.cutoff);
+}
+
+test "uniform packing rejects unknown and duplicate fields" {
+    const Material = struct { value: f32 };
+    var buffer: [32]u8 = undefined;
+    const unknown = UniformLayoutDesc{ .total_size = 32, .fields = &.{
+        .{ .field_name = "missing", .offset = 0, .kind = .f32 },
+    } };
+    try std.testing.expectError(error.UnknownUniformField, packUniformBytes(Material, .{ .value = 1 }, unknown, &buffer));
+    const duplicate = UniformLayoutDesc{ .total_size = 32, .fields = &.{
+        .{ .field_name = "value", .offset = 0, .kind = .f32 },
+        .{ .field_name = "value", .offset = 4, .kind = .f32 },
+    } };
+    try std.testing.expectError(error.DuplicateUniformField, packUniformBytes(Material, .{ .value = 1 }, duplicate, &buffer));
+}
+
+test "custom bindings, storage metadata, bind group reservation, and DeviceLimits.reconcile" {
+    const custom_bindings = [_]BindingDesc{
+        .{ .group = 0, .binding = 3, .kind = .uniform_buffer, .min_size = 32 },
+        .{ .group = 3, .binding = 1, .kind = .storage_buffer, .access = .read_write },
+        .{ .group = 3, .binding = 2, .kind = .storage_texture, .texture_format = .rgba16_float, .access = .write_only },
+    };
+    try validateBindGroupReservation(&custom_bindings);
+
+    // Reserved slots still rejected.
+    try std.testing.expectError(error.ReservedMaterialBindingCollision, validateBindGroupReservation(&.{
+        .{ .group = 0, .binding = 0, .kind = .sampled_texture },
+    }));
+    try std.testing.expectError(error.ReservedMaterialBindingCollision, validateBindGroupReservation(&.{
+        .{ .group = 2, .binding = 0, .kind = .read_only_storage_buffer },
+    }));
+    try std.testing.expectError(error.ReservedMaterialBindingCollision, validateBindGroupReservation(&.{
+        .{ .group = 3, .binding = 0, .kind = .uniform_buffer, .min_size = 16 },
+    }));
+
+    const requested = DeviceLimits{
+        .max_bind_groups = 4,
+        .max_bindings_per_group = 16,
+        .max_uniform_buffer_size = 65536,
+        .min_uniform_offset_alignment = 256,
+    };
+    const actual = DeviceLimits{
+        .max_bind_groups = 4,
+        .max_bindings_per_group = 8,
+        .max_uniform_buffer_size = 16384,
+        .min_uniform_offset_alignment = 512,
+    };
+    const effective = requested.reconcile(actual);
+    try std.testing.expectEqual(@as(u32, 8), effective.max_bindings_per_group);
+    try std.testing.expectEqual(@as(u64, 16384), effective.max_uniform_buffer_size);
+    try std.testing.expectEqual(@as(u32, 512), effective.min_uniform_offset_alignment);
+}
+
+test "multi-pass ShaderStages resolution and MaterialRegistry ownership" {
+    const MultiPassMat = struct { value: f32 };
+    var registry = MaterialRegistry.init(std.testing.allocator);
+    defer registry.deinit();
+
+    const desc = MaterialDescriptor{
+        .name = "multipass",
+        .shaders = .{
+            .vertex = .{ .id = 10 },
+            .fragment = .{ .id = 20 },
+            .shadow_vertex = .{ .id = 11 },
+            .shadow_vertex_entry = "shadow_vs",
+            .prepass_fragment = .{ .id = 22 },
+            .prepass_fragment_entry = "prepass_fs",
+            .motion_vertex = .{ .id = 13 },
+            .motion_vertex_entry = "motion_vs",
+        },
+        .compiled_vs_wgsl = "main_vs",
+        .compiled_fs_wgsl = "main_fs",
+        .compiled_shadow_vs_wgsl = "shadow_vs_wgsl",
+        .compiled_motion_fs_wgsl = "motion_fs_wgsl",
+    };
+
+    try registry.register(MultiPassMat, desc);
+    const stored = registry.descriptor(MultiPassMat).?;
+
+    const fwd = stored.resolvePassShaders(.forward);
+    try std.testing.expectEqual(@as(u64, 10), fwd.vertex.id);
+    try std.testing.expectEqualStrings("vs_main", fwd.vertex_entry);
+    try std.testing.expectEqualStrings("main_vs", fwd.vs_wgsl.?);
+
+    const shadow = stored.resolvePassShaders(.shadow_pass);
+    try std.testing.expectEqual(@as(u64, 11), shadow.vertex.id);
+    try std.testing.expectEqual(@as(u64, 20), shadow.fragment.id);
+    try std.testing.expectEqualStrings("shadow_vs", shadow.vertex_entry);
+    try std.testing.expectEqualStrings("shadow_vs_wgsl", shadow.vs_wgsl.?);
+    try std.testing.expectEqualStrings("main_fs", shadow.fs_wgsl.?);
+
+    const prepass = stored.resolvePassShaders(.depth_prepass);
+    try std.testing.expectEqual(@as(u64, 10), prepass.vertex.id);
+    try std.testing.expectEqual(@as(u64, 22), prepass.fragment.id);
+    try std.testing.expectEqualStrings("prepass_fs", prepass.fragment_entry);
+
+    const motion = stored.resolvePassShaders(.motion_vectors);
+    try std.testing.expectEqual(@as(u64, 13), motion.vertex.id);
+    try std.testing.expectEqualStrings("motion_vs", motion.vertex_entry);
+    try std.testing.expectEqualStrings("motion_fs_wgsl", motion.fs_wgsl.?);
+}
+
+test "MaterialSpecializationKey hashes visibility, attachment format, topology, and device features" {
+    const b_vf = [_]BindingDesc{.{ .group = 3, .binding = 1, .kind = .storage_buffer, .visibility = .{ .vertex = true, .fragment = true } }};
+    const b_comp = [_]BindingDesc{.{ .group = 3, .binding = 1, .kind = .storage_buffer, .visibility = .{ .compute = true } }};
+    const desc_a = MaterialDescriptor{ .name = "a", .shaders = .{ .vertex = .{ .id = 1 }, .fragment = .{ .id = 2 } }, .bindings = &b_vf };
+    const desc_b = MaterialDescriptor{ .name = "a", .shaders = .{ .vertex = .{ .id = 1 }, .fragment = .{ .id = 2 } }, .bindings = &b_comp };
+
+    const key_a = MaterialSpecializationKey.fromDescriptor(desc_a, &.{}, 42, 1);
+    const key_b = MaterialSpecializationKey.fromDescriptor(desc_b, &.{}, 42, 1);
+    try std.testing.expect(key_a.bindings_hash != key_b.bindings_hash);
+    try std.testing.expect(key_a.hash() != key_b.hash());
+
+    var key_topo = key_a;
+    key_topo.topology = .line_list;
+    try std.testing.expect(key_a.hash() != key_topo.hash());
+
+    var key_fmt = key_a;
+    key_fmt.attachment_format_hash = 0x1234;
+    try std.testing.expect(key_a.hash() != key_fmt.hash());
+
+    var key_feat = key_a;
+    key_feat.device_features_hash = 0x5678;
+    try std.testing.expect(key_a.hash() != key_feat.hash());
+}
+
+test "ComputeShaderDesc, ComputePipelineDesc, ComputeDispatchDesc, and CustomResourceBinding" {
+    const cs = ComputeShaderDesc{ .shader = .{ .id = 77 }, .compiled_cs_wgsl = "@compute fn cs_main() {}" };
+    try std.testing.expectEqualStrings("cs_main", cs.entry_point);
+    try std.testing.expectEqual([3]u32{ 64, 1, 1 }, cs.workgroup_size);
+
+    const pipe = ComputePipelineDesc{
+        .name = "cull",
+        .shader = cs,
+        .bindings = &.{.{ .group = 0, .binding = 3, .kind = .storage_buffer, .visibility = .{ .compute = true } }},
+        .feature_flags = &.{"FRUSTUM_CULL"},
+    };
+    const owned = try pipe.clone(std.testing.allocator);
+    defer owned.deinitOwned(std.testing.allocator);
+    try std.testing.expectEqualStrings("cull", owned.name);
+    try std.testing.expectEqual(@as(usize, 1), owned.bindings.len);
+    try std.testing.expectEqualStrings("FRUSTUM_CULL", owned.feature_flags[0]);
+
+    const dispatch = ComputeDispatchDesc{};
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, dispatch.workgroups);
+    try std.testing.expectEqual([3]u32{ 64, 1, 1 }, dispatch.workgroup_size);
+    try std.testing.expect(dispatch.pipeline == null);
+    try std.testing.expectEqual(@as(usize, 0), dispatch.resources.len);
+
+    var tmp_uniform = [_]u8{ 1, 2, 3, 4 };
+    const full_dispatch = ComputeDispatchDesc{
+        .workgroups = .{ 8, 2, 1 },
+        .workgroup_size = .{ 32, 1, 1 },
+        .pipeline = pipe,
+        .resources = &.{.{
+            .group = 0,
+            .binding = 3,
+            .kind = .uniform_bytes,
+            .uniform_bytes = &tmp_uniform,
+        }},
+    };
+    const cloned_dispatch = try full_dispatch.clone(std.testing.allocator);
+    defer cloned_dispatch.deinitOwned(std.testing.allocator);
+    tmp_uniform[0] = 99;
+    try std.testing.expectEqualStrings("cull", cloned_dispatch.pipeline.?.name);
+    try std.testing.expectEqual(@as(usize, 1), cloned_dispatch.resources.len);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, cloned_dispatch.resources[0].uniform_bytes);
+
+    const crb = CustomResourceBinding{
+        .group = 3,
+        .binding = 1,
+        .kind = .storage_buffer,
+        .buffer_index = 4,
+        .buffer_generation = 2,
+        .allow_fallback = true,
+    };
+    try std.testing.expectEqual(CustomResourceKind.storage_buffer, crb.kind);
+    try std.testing.expectEqual(@as(u32, 4), crb.buffer_index);
+    try std.testing.expect(crb.allow_fallback);
 }

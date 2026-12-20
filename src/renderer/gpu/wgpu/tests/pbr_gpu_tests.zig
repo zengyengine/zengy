@@ -34,6 +34,13 @@ fn recordPrismExtension(context: ?*anyopaque, frame_context: *prism.RenderExtens
     try frame_context.frame.recorder.endRenderPass();
 }
 
+/// Registers the built-in passes on `graph` and attaches it to `service`, as `prism.module` does for an App. The PBR frame
+/// takes its recorded passes and their order from that graph (A07.2), so a service without one cannot record a frame.
+fn attachBuiltinGraph(service: *prism.PrismService, graph: *prism.render_graph.RenderGraph) !void {
+    try prism.pass_kinds.registerBuiltins(graph);
+    service.extensions.attachPasses(graph);
+}
+
 const Fixture = struct {
     allocator: std.mem.Allocator,
     device: *wgpu_gpu.Device,
@@ -96,6 +103,10 @@ const Fixture = struct {
         try self.g.submit(rec.slice());
         submitted = true;
 
+        return self.readRgba8(target, width, height);
+    }
+
+    fn readRgba8(self: *Fixture, target: gpu.TextureHandle, width: u32, height: u32) ![]u8 {
         const pitch = gpu.alignedBytesPerRow(width * 4);
         const staging = try self.g.createBuffer(.{ .size = @as(u64, pitch) * height, .usage = .{ .map_read = true, .copy_dst = true } });
         defer self.g.destroyBuffer(staging);
@@ -200,6 +211,160 @@ test "lit cube: sun-facing top is brighter than the side and the sky shows behin
     try std.testing.expect(luma(top) > luma(sky) * 0.5);
 }
 
+test "morph target weights move a mesh in the lit pass, depth prepass and shadow pass" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+
+    // One target that shifts every vertex 2.5 units to the right; normals unchanged.
+    const n = cube.vertices.len;
+    const positions = try std.testing.allocator.alloc([3]f32, n);
+    defer std.testing.allocator.free(positions);
+    const normals = try std.testing.allocator.alloc([3]f32, n);
+    defer std.testing.allocator.free(normals);
+    @memset(positions, .{ 2.5, 0, 0 });
+    @memset(normals, .{ 0, 0, 0 });
+    const targets = render_3d.gltf.MorphTargets{ .target_count = 1, .vertex_count = n, .positions = positions, .normals = normals };
+    const packed_targets = try std.testing.allocator.alloc([4]f32, targets.gpuDisplacementLen());
+    defer std.testing.allocator.free(packed_targets);
+    targets.packGpuDisplacements(packed_targets);
+    const skin = try std.testing.allocator.alloc([8]u32, n);
+    defer std.testing.allocator.free(skin);
+    @memset(skin, @splat(0));
+    const mesh = try f.r3d.createMorphMesh(
+        f.g,
+        std.mem.sliceAsBytes(cube.vertices),
+        std.mem.sliceAsBytes(skin),
+        cube.indices,
+        std.mem.sliceAsBytes(packed_targets),
+        1,
+        targets.maxDisplacementSum(),
+    );
+
+    var lights = sun;
+    lights[0].shadows_enabled = true;
+    var frames: [2][]u8 = undefined;
+    var rendered: usize = 0;
+    defer for (frames[0..rendered]) |pixels| std.testing.allocator.free(pixels);
+    for ([_]f32{ 0.0, 1.0 }, 0..) |weight, i| {
+        var data = sceneFrame(.{ 0, 0, 6.0 }, 1.0);
+        data.directional_lights = &lights;
+        data.post_process.bloom.enabled = false;
+        data.post_process.tonemap_mode = .neutral;
+        const backend = f.renderer.vtable();
+        try backend.beginPbrFrame(backend.ctx, &data);
+        const model = math3d.Mat4.identity();
+        const weights = [_]f32{weight};
+        backend.setMorphWeights.?(backend.ctx, &weights);
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+        backend.setMorphWeights.?(backend.ctx, &weights);
+        try backend.submitShadowCaster.?(backend.ctx, @bitCast(mesh), model.m);
+        try backend.endPbrFrame(backend.ctx);
+        frames[i] = try f.renderFrame(160, 160, .rgba8_unorm);
+        rendered += 1;
+    }
+
+    // Distance of a pixel from the sky at the left edge of the same row and frame (always uncovered).
+    const skyDistance = struct {
+        fn of(pixels: []const u8, x: u32) f32 {
+            const p = px(pixels, 160, x, 80);
+            const sky = px(pixels, 160, 4, 80);
+            var sum: f32 = 0;
+            for (0..3) |c| sum += @abs(@as(f32, @floatFromInt(p[c])) - @as(f32, @floatFromInt(sky[c])));
+            return sum;
+        }
+    }.of;
+    const centre_rest = skyDistance(frames[0], 80);
+    const centre_moved = skyDistance(frames[1], 80);
+    const right_rest = skyDistance(frames[0], 140);
+    const right_moved = skyDistance(frames[1], 140);
+    std.debug.print("\n[pbr morph] sky distance centre {d} -> {d}, right {d} -> {d}\n", .{ centre_rest, centre_moved, right_rest, right_moved });
+    // Weight 0 draws the undeformed cube at the centre; weight 1 moves it to the right (x in [1.5, 3.5]).
+    try std.testing.expect(centre_moved < centre_rest);
+    try std.testing.expect(right_moved > right_rest);
+}
+
+test "close-up SSAO preserves the floor gradient without a repeating pattern on a flat face" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    // Odd dimensions exercise the half-resolution depth mapping at fractional texel centers.
+    const w = 321;
+    const h = 241;
+    var data = sceneFrame(.{ 0, 0, 3 }, 321.0 / 241.0);
+    data.post_process.ssao = .{ .enabled = true, .radius = 0.65, .bias = 0.03, .intensity = 1.25 };
+    data.post_process.contact_shadows.enabled = false;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    const floor = math3d.Mat4.mul(math3d.Mat4.translation(0, -0.75, 0), math3d.Mat4.scale(5, 0.1, 5));
+    for ([_]math3d.Mat4{ floor, math3d.Mat4.scale(0.65, 0.65, 0.65) }, 1..) |model, id| {
+        const mvp = math3d.Mat4.mul(.{ .m = data.view_proj }, model);
+        try backend.submitLitMesh(backend.ctx, id, @bitCast(mesh), model.m, mvp.m, .{}, .{ 1, 1, 1, 1 });
+    }
+    std.testing.allocator.free(try f.renderFrame(w, h, .rgba8_unorm));
+    const ao = try f.readRgba8(f.renderer.ssao_blur.?.texture, w, h);
+    defer std.testing.allocator.free(ao);
+    // The wall meets the floor near row 178. Occlusion should vary vertically,
+    // while points at the same height share nearly identical visibility.
+    var variation: f32 = 0;
+    var darkening: f32 = 0;
+    for (128..192) |col| {
+        const x: u32 = @intCast(col);
+        darkening += @as(f32, @floatFromInt(px(ao, w, x, 116)[0])) - @as(f32, @floatFromInt(px(ao, w, x, 168)[0]));
+        for (144..172) |row| {
+            const y: u32 = @intCast(row);
+            const left: f32 = @floatFromInt(px(ao, w, x, y)[0]);
+            const right: f32 = @floatFromInt(px(ao, w, x + 4, y)[0]);
+            variation += @abs(right - left);
+        }
+    }
+    variation /= 64 * 28;
+    darkening /= 64;
+    std.debug.print("\n[pbr] close-up AO variation={d:.3}, darkening={d:.3}\n", .{ variation, darkening });
+    try std.testing.expect(darkening > 10);
+    try std.testing.expect(variation < 2);
+}
+
+test "FXAA reduces squared contrast on a diagonal silhouette while preserving flat regions" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 2, 2.5, 4 }, 1.0);
+    data.post_process.bloom.enabled = false;
+    data.post_process.auto_exposure.enabled = false;
+    data.post_process.tonemap_mode = .neutral;
+    var energy: [2]f64 = @splat(0);
+    var sky: [2]f32 = undefined;
+    for ([_]pbr.AntiAliasingMode{ .none, .fxaa }, 0..) |mode, i| {
+        data.post_process.anti_aliasing = mode;
+        try backend.beginPbrFrame(backend.ctx, &data);
+        const model = math3d.Mat4.identity();
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0, 0, 0, 1 }, .roughness = 1 }, .{ 1, 1, 1, 1 });
+        const pixels = try f.renderFrame(128, 128, .rgba8_unorm);
+        defer std.testing.allocator.free(pixels);
+        sky[i] = luma(px(pixels, 128, 6, 6));
+        for (24..104) |row| {
+            const y: u32 = @intCast(row);
+            for (24..104) |col| {
+                const x: u32 = @intCast(col);
+                const m = luma(px(pixels, 128, x, y));
+                const dx = m - luma(px(pixels, 128, x + 1, y));
+                const dy = m - luma(px(pixels, 128, x, y + 1));
+                energy[i] += dx * dx + dy * dy;
+            }
+        }
+    }
+    std.debug.print("\n[pbr] diagonal edge energy: off={d:.0}, FXAA={d:.0}\n", .{ energy[0], energy[1] });
+    try std.testing.expect(energy[0] > 0 and energy[1] < 0.95 * energy[0]);
+    try std.testing.expectApproxEqAbs(sky[0], sky[1], 1);
+}
+
 test "pbr frame with no meshes still produces a sky and does not leak state across frames" {
     var f = try Fixture.init(std.testing.allocator);
     defer f.deinit();
@@ -222,6 +387,11 @@ test "PBR executes plugin Prism extensions in its real recorder and resizes the 
 
     var prism_service = prism.PrismService.init(std.testing.allocator);
     defer prism_service.deinit();
+    var prism_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer prism_extracts.deinit();
+    var prism_graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &prism_extracts);
+    defer prism_graph.deinit();
+    try attachBuiltinGraph(&prism_service, &prism_graph);
     var stats = ExtensionFrameStats{};
     try prism_service.extensions.registerHook(.{
         .id = "tests.pbr_extension",
@@ -308,6 +478,11 @@ test "inactive PBR camera views release their Prism view and GPU targets" {
     defer f.deinit();
     var service = prism.PrismService.init(std.testing.allocator);
     defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
     f.renderer.setPrismService(&service);
     defer f.renderer.clearPrismService(&service);
 
@@ -396,6 +571,11 @@ test "TAA resolves GPU motion vectors with a per-view history" {
     defer f.deinit();
     var service = prism.PrismService.init(std.testing.allocator);
     defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
     service.views.default_settings.anti_aliasing = .taa;
     var prism_backend = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
     defer prism_backend.deinit();
@@ -449,6 +629,11 @@ test "failed frame submit invalidates TAA and screen-transport history" {
     defer f.deinit();
     var service = prism.PrismService.init(std.testing.allocator);
     defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
     service.views.default_settings.anti_aliasing = .taa;
     var backend_recorder = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
     defer backend_recorder.deinit();
@@ -481,6 +666,11 @@ test "TAA pre-exposure history compensates moderate gain changes and resets larg
     defer f.deinit();
     var service = prism.PrismService.init(std.testing.allocator);
     defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
     service.views.default_settings.anti_aliasing = .taa;
     var backend_recorder = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
     defer backend_recorder.deinit();
@@ -523,6 +713,11 @@ test "temporal and cinematic targets are released after an idle grace period" {
     defer f.deinit();
     var service = prism.PrismService.init(std.testing.allocator);
     defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
     service.views.default_settings.anti_aliasing = .taa;
     var prism_backend = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
     defer prism_backend.deinit();
@@ -754,6 +949,11 @@ test "Prism dispatch records screen transport, volumetric, and exposure GPU pass
     defer f.deinit();
     var service = prism.PrismService.init(std.testing.allocator);
     defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
     var recorder = prism.RecordingBackend.init(std.testing.allocator, .{});
     defer recorder.deinit();
     service.setBackend(recorder.vtable());
@@ -1200,12 +1400,62 @@ test "custom material: hot-reload invalid shader rolls back to last valid pipeli
     defer std.testing.allocator.free(p3);
     const c3 = px(p3, 64, 32, 32);
     try std.testing.expect(c3[2] > c3[0] + 40 and c3[2] > c3[1] + 40);
-    try std.testing.expectEqual(@as(usize, 1), f.renderer.retired_custom_pipelines.items.len);
+    try std.testing.expect(f.renderer.custom_retirement_queue.pending.items.len >= 1);
 
-    // 4. Next frame collects retired pipeline cleanly.
-    try backend.beginPbrFrame(backend.ctx, &data);
-    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x9999, 3, .{}, null, null, fs_blue);
-    try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
-    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
-    try std.testing.expectEqual(@as(usize, 0), f.renderer.retired_custom_pipelines.items.len);
+    // 4. Subsequent frames collect retired pipelines once the GPU submission serial advances.
+    const max_frames: usize = 16;
+    var drained = false;
+    for (0..max_frames) |_| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x9999, 3, .{}, null, null, fs_blue);
+        try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+        std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+        if (f.renderer.custom_retirement_queue.pending.items.len == 0) {
+            drained = true;
+            break;
+        }
+    }
+    try std.testing.expect(drained);
+}
+
+test "custom material: animated procedural bands change pixels without recompilation" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 2.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 0.5, 3.2 }, 1.0);
+    data.directional_lights = &sun;
+    const model = math3d.Mat4.identity();
+    const shader =
+        \\struct Params { value: vec4<f32>, }
+        \\struct FragOut { @location(0) color: vec4<f32>, @location(1) motion: vec4<f32>, }
+        \\@group(0) @binding(3) var<uniform> params: Params;
+        \\@fragment
+        \\fn main(@location(0) position: vec3<f32>) -> FragOut {
+        \\    let band = step(0.0, sin(position.x * 12.0 + params.value.x));
+        \\    let color = mix(vec3<f32>(0.05, 0.15, 0.9), vec3<f32>(0.9, 0.15, 0.05), band);
+        \\    return FragOut(vec4<f32>(color, 1.0), vec4<f32>(0.0));
+        \\}
+    ;
+    const times = [_][4]f32{ .{ 0, 0, 0, 0 }, .{ 3.14159, 0, 0, 0 } };
+    var images: [2][]u8 = undefined;
+    var count: usize = 0;
+    defer for (images[0..count]) |image| std.testing.allocator.free(image);
+    for (&times, 0..) |*params, index| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0xBADD, 1, .{}, std.mem.asBytes(params), null, shader);
+        try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+        images[index] = try f.renderFrame(64, 64, .rgba8_unorm);
+        count += 1;
+    }
+    var changed: usize = 0;
+    for (0..64 * 64) |index| {
+        const a = images[0][index * 4];
+        const b = images[1][index * 4];
+        if (@max(a, b) - @min(a, b) > 40) changed += 1;
+    }
+    try std.testing.expect(changed > 100);
+    try std.testing.expectEqual(@as(usize, 1), f.renderer.custom_pipelines.count());
 }

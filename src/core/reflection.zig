@@ -8,9 +8,23 @@
 //! - Automatic C-like field alignment and offset calculation (`FieldDescriptor`).
 //! - Three storage policies: `blittable`, `managed_handle`, and `blob`.
 //! - Safe dynamic `getField()` / `setField()` over raw component byte slices.
+//!
+//! Native Zig types are reflected through the comptime submodules: `native` derives recursive
+//! descriptors and converts values to `ReflectValue`, `patch` applies validated transactional
+//! updates, and `codec` stores versioned, checksummed envelopes.
 
 const std = @import("std");
 const world_mod = @import("world.zig");
+const path_mod = @import("reflection/path.zig");
+
+/// Comptime reflection of native Zig value types: descriptors, conversions and bounds validation.
+pub const native = @import("reflection/native.zig");
+/// Transactional, validated patches over native reflected values.
+pub const patch = @import("reflection/patch.zig");
+/// Versioned binary codec with identity, schema version, checksum and limits.
+pub const codec = @import("reflection/codec.zig");
+/// Canonical property paths (`inventory.items[0].amount`) with escaping and length and depth limits.
+pub const path = @import("reflection/path.zig");
 
 pub const FieldType = enum {
     bool_t,
@@ -71,11 +85,16 @@ pub const StoragePolicy = enum {
     blob,
 };
 
+/// One field of a component schema.
 pub const FieldDescriptor = struct {
     name: []const u8,
     field_type: FieldType,
     offset: usize = 0,
     default_value: ?FieldValue = null,
+    /// False when world snapshots and component encodings leave the field out. Such a field stays in
+    /// memory, and decoded components restore it to `default_value`. Native transient and
+    /// `serialize = false` fields are registered this way.
+    persisted: bool = true,
 };
 
 pub const SchemaId = u64;
@@ -83,6 +102,32 @@ pub const SchemaId = u64;
 /// Version-independent 128-bit identity of a component type (`namespace.name`). Persisted data
 /// stores this plus a schema version, never a runtime index or a Zig type name hash.
 pub const StableTypeId = u128;
+
+/// Stable reference to one version of a reflected type: the version-independent `id` (see `StableTypeId`)
+/// and the schema `version`. Unlike a `ComponentTypeId` or a `SchemaId`, which are runtime values, it stays
+/// valid across builds and resolves through `TypeRegistry.getVersion`.
+pub const TypeRef = struct {
+    /// Version-independent identity of the type.
+    id: StableTypeId,
+    /// Schema version of the referenced layout.
+    version: u32,
+
+    /// Returns the reference of the type that `T.reflection` declares.
+    pub fn of(comptime T: type) TypeRef {
+        const identity = native.identityOf(T);
+        return .{ .id = identity.stable_id, .version = identity.version };
+    }
+
+    /// True when both references name the same type and version.
+    pub fn eql(a: TypeRef, b: TypeRef) bool {
+        return a.id == b.id and a.version == b.version;
+    }
+
+    /// Returns the schema that this reference names in `registry`, or null when that version is not registered.
+    pub fn resolve(self: TypeRef, registry: *const TypeRegistry) ?ComponentSchema {
+        return registry.getVersion(self.id, self.version);
+    }
+};
 
 /// Owned dynamic value used by tools, migrations, and serializers that need nested reflected data.
 /// Arrays and objects are allocator-owned; object keys and strings are copied by `clone`.
@@ -104,7 +149,7 @@ pub const ReflectValue = union(enum) {
         allocator: std.mem.Allocator,
         paths: [][]u8,
         pub fn deinit(self: *Difference) void {
-            for (self.paths) |path| self.allocator.free(path);
+            for (self.paths) |entry_path| self.allocator.free(entry_path);
             self.allocator.free(self.paths);
         }
     };
@@ -226,11 +271,15 @@ pub const ReflectValue = union(enum) {
         };
     }
 
-    /// Resolves a dot-separated object path and numeric array indexes, e.g. `stats.weapons.0.damage`.
-    pub fn getPath(self: *const ReflectValue, path: []const u8) ?*const ReflectValue {
+    /// Resolves a canonical path such as `stats.weapons.0.damage` or `stats.weapons[0].damage` (see
+    /// `reflection/path.zig` for escaping). Returns null when the path is malformed or does not resolve.
+    pub fn getPath(self: *const ReflectValue, text: []const u8) ?*const ReflectValue {
+        const parsed = path_mod.parse(text) catch return null;
         var current = self;
-        var parts = std.mem.splitScalar(u8, path, '.');
-        while (parts.next()) |part| {
+        for (0..parsed.len()) |index| {
+            const part = parsed.segment(index);
+            // Optionals are transparent: a present value is addressed by the next segment, not its own name.
+            while (std.meta.activeTag(current.*) == .optional) current = current.optional orelse return null;
             switch (current.*) {
                 .object => |fields| {
                     var found: ?*const ReflectValue = null;
@@ -241,11 +290,10 @@ pub const ReflectValue = union(enum) {
                     current = found orelse return null;
                 },
                 .array => |items| {
-                    const index = std.fmt.parseInt(usize, part, 10) catch return null;
-                    if (index >= items.len) return null;
-                    current = &items[index];
+                    const item_index = std.fmt.parseInt(usize, part, 10) catch return null;
+                    if (item_index >= items.len) return null;
+                    current = &items[item_index];
                 },
-                .optional => |maybe| current = (maybe orelse return null),
                 .tagged => |tagged| {
                     if (!std.mem.eql(u8, tagged.tag, part)) return null;
                     current = tagged.value orelse return null;
@@ -256,19 +304,23 @@ pub const ReflectValue = union(enum) {
         return current;
     }
 
-    /// Replaces an existing reflected property with an owned clone of `value`.
-    pub fn setPath(self: *ReflectValue, allocator: std.mem.Allocator, path: []const u8, value: *const ReflectValue) !void {
-        var parts = std.mem.splitScalar(u8, path, '.');
-        var components: std.ArrayList([]const u8) = .empty;
-        defer components.deinit(allocator);
-        while (parts.next()) |part| try components.append(allocator, part);
-        if (components.items.len == 0) return error.EmptyPropertyPath;
-        try setPathParts(self, allocator, components.items, 0, value);
+    /// Replaces an existing reflected property, addressed by a canonical path, with an owned clone of `value`.
+    /// Fails with the path errors of `reflection/path.zig` for malformed text, and with `PropertyNotFound`
+    /// when the path does not resolve. The tree is unchanged on error.
+    pub fn setPath(self: *ReflectValue, allocator: std.mem.Allocator, text: []const u8, value: *const ReflectValue) !void {
+        const parsed = try path_mod.parse(text);
+        try setPathParts(self, allocator, &parsed, 0, value);
     }
 
-    fn setPathParts(self: *ReflectValue, allocator: std.mem.Allocator, parts: []const []const u8, depth: usize, value: *const ReflectValue) !void {
-        const part = parts[depth];
-        const is_last = depth + 1 == parts.len;
+    fn setPathParts(self: *ReflectValue, allocator: std.mem.Allocator, parsed: *const path_mod.Path, depth: usize, value: *const ReflectValue) !void {
+        // Optionals are transparent, as in `getPath`: the present value consumes the same segment.
+        // Treating the optional as a segment would replace the whole inner value.
+        if (std.meta.activeTag(self.*) == .optional) {
+            const inner = self.optional orelse return error.PropertyNotFound;
+            return setPathParts(inner, allocator, parsed, depth, value);
+        }
+        const part = parsed.segment(depth);
+        const is_last = depth + 1 == parsed.len();
         var target: *ReflectValue = undefined;
         switch (self.*) {
             .object => |fields| {
@@ -284,7 +336,6 @@ pub const ReflectValue = union(enum) {
                 if (index >= items.len) return error.PropertyNotFound;
                 target = &items[index];
             },
-            .optional => |maybe| target = maybe orelse return error.PropertyNotFound,
             .tagged => |tagged| {
                 if (!std.mem.eql(u8, tagged.tag, part)) return error.PropertyNotFound;
                 target = tagged.value orelse return error.PropertyNotFound;
@@ -295,14 +346,14 @@ pub const ReflectValue = union(enum) {
             const replacement = try value.clone(allocator);
             target.deinit(allocator);
             target.* = replacement;
-        } else try setPathParts(target, allocator, parts, depth + 1, value);
+        } else try setPathParts(target, allocator, parsed, depth + 1, value);
     }
 
     /// Deeply compares values and returns changed property paths. Object key sets are compared by name.
     pub fn diff(allocator: std.mem.Allocator, a: *const ReflectValue, b: *const ReflectValue) !Difference {
         var paths: std.ArrayList([]u8) = .empty;
         errdefer {
-            for (paths.items) |path| allocator.free(path);
+            for (paths.items) |entry_path| allocator.free(entry_path);
             paths.deinit(allocator);
         }
         try diffInto(allocator, a, b, "", &paths);
@@ -314,19 +365,19 @@ pub const ReflectValue = union(enum) {
         if (a.* == .object and b.* == .object) {
             for (a.object) |field| {
                 const child = b.getField(field.name) orelse {
-                    const path = try joinPath(allocator, prefix, field.name);
-                    defer allocator.free(path);
-                    try out.append(allocator, try allocator.dupe(u8, path));
+                    const entry_path = try joinPath(allocator, prefix, field.name);
+                    defer allocator.free(entry_path);
+                    try out.append(allocator, try allocator.dupe(u8, entry_path));
                     continue;
                 };
-                const path = try joinPath(allocator, prefix, field.name);
-                defer allocator.free(path);
-                try diffInto(allocator, &field.value, child, path, out);
+                const entry_path = try joinPath(allocator, prefix, field.name);
+                defer allocator.free(entry_path);
+                try diffInto(allocator, &field.value, child, entry_path, out);
             }
             for (b.object) |field| if (a.getField(field.name) == null) {
-                const path = try joinPath(allocator, prefix, field.name);
-                defer allocator.free(path);
-                try out.append(allocator, try allocator.dupe(u8, path));
+                const entry_path = try joinPath(allocator, prefix, field.name);
+                defer allocator.free(entry_path);
+                try out.append(allocator, try allocator.dupe(u8, entry_path));
             };
             return;
         }
@@ -335,24 +386,24 @@ pub const ReflectValue = union(enum) {
             for (a.array[0..common], b.array[0..common], 0..) |*left, *right, index| {
                 const part = try std.fmt.allocPrint(allocator, "{d}", .{index});
                 defer allocator.free(part);
-                const path = try joinPath(allocator, prefix, part);
-                defer allocator.free(path);
-                try diffInto(allocator, left, right, path, out);
+                const entry_path = try joinPath(allocator, prefix, part);
+                defer allocator.free(entry_path);
+                try diffInto(allocator, left, right, entry_path, out);
             }
             var index = common;
             while (index < a.array.len) : (index += 1) {
                 const part = try std.fmt.allocPrint(allocator, "{d}", .{index});
                 defer allocator.free(part);
-                const path = try joinPath(allocator, prefix, part);
-                defer allocator.free(path);
-                try out.append(allocator, try allocator.dupe(u8, path));
+                const entry_path = try joinPath(allocator, prefix, part);
+                defer allocator.free(entry_path);
+                try out.append(allocator, try allocator.dupe(u8, entry_path));
             }
             while (index < b.array.len) : (index += 1) {
                 const part = try std.fmt.allocPrint(allocator, "{d}", .{index});
                 defer allocator.free(part);
-                const path = try joinPath(allocator, prefix, part);
-                defer allocator.free(path);
-                try out.append(allocator, try allocator.dupe(u8, path));
+                const entry_path = try joinPath(allocator, prefix, part);
+                defer allocator.free(entry_path);
+                try out.append(allocator, try allocator.dupe(u8, entry_path));
             }
             return;
         }
@@ -364,9 +415,17 @@ pub const ReflectValue = union(enum) {
         for (self.object) |*field| if (std.mem.eql(u8, field.name, name)) return &field.value;
         return null;
     }
+    /// Joins a canonical path `prefix` and one segment. The segment is escaped, so names with separators
+    /// round-trip through `getPath` and `setPath`.
     fn joinPath(allocator: std.mem.Allocator, prefix: []const u8, part: []const u8) ![]u8 {
-        if (prefix.len == 0) return allocator.dupe(u8, part);
-        return std.fmt.allocPrint(allocator, "{s}.{s}", .{ prefix, part });
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        if (prefix.len > 0) {
+            try out.appendSlice(allocator, prefix);
+            try out.append(allocator, '.');
+        }
+        try path_mod.appendEscaped(allocator, &out, part);
+        return out.toOwnedSlice(allocator);
     }
 };
 
@@ -513,7 +572,8 @@ pub const TypeRegistry = struct {
         return self.registerSchemaWithOwner(0, namespace, name, version, storage, input_fields);
     }
 
-    /// Registers a component schema associated with `owner_id` (0 for built-in/core types).
+    /// Registers a component schema associated with `owner_id` (0 for built-in/core types). Its pool id is
+    /// derived from `namespace.name`, the identity that dynamic components use in `World`.
     pub fn registerSchemaWithOwner(
         self: *TypeRegistry,
         owner_id: u64,
@@ -523,9 +583,28 @@ pub const TypeRegistry = struct {
         storage: StoragePolicy,
         input_fields: []const FieldDescriptor,
     ) !ComponentSchema {
+        return self.registerSchemaWithPool(owner_id, namespace, name, version, storage, input_fields, null);
+    }
+
+    /// Like `registerSchemaWithOwner`, but the schema's `component_type_id` (the `World` pool that snapshots
+    /// and raw access use) is `component_type_id` when given. Native reflected types pass
+    /// `World.comptimeTypeId(T)`, the key of the pool that `World.registerComponent(T)` creates, so the schema
+    /// and the pool name the same component. Null derives the id from `namespace.name`.
+    /// A schema with the same identity but another pool id is a conflict.
+    pub fn registerSchemaWithPool(
+        self: *TypeRegistry,
+        owner_id: u64,
+        namespace: []const u8,
+        name: []const u8,
+        version: u32,
+        storage: StoragePolicy,
+        input_fields: []const FieldDescriptor,
+        component_type_id: ?world_mod.ComponentTypeId,
+    ) !ComponentSchema {
         const schema_id = computeSchemaId(namespace, name, version);
+        const pool_id = component_type_id orelse try dynamicNameTypeId(self.allocator, namespace, name);
         if (self.schemas.get(schema_id)) |existing| {
-            if (!schemaMatches(existing, owner_id, namespace, name, version, storage, input_fields)) return error.SchemaConflict;
+            if (!schemaMatches(existing, owner_id, namespace, name, version, storage, pool_id, input_fields)) return error.SchemaConflict;
             return existing;
         }
 
@@ -558,6 +637,7 @@ pub const TypeRegistry = struct {
                 .field_type = f.field_type,
                 .offset = cursor,
                 .default_value = f.default_value,
+                .persisted = f.persisted,
             };
             initialized_fields += 1;
             cursor += f.field_type.byteSize();
@@ -570,7 +650,7 @@ pub const TypeRegistry = struct {
         const schema = ComponentSchema{
             .schema_id = schema_id,
             .stable_id = computeStableId(namespace, name),
-            .component_type_id = world_mod.World.dynamicTypeId(full_name),
+            .component_type_id = pool_id,
             .owner_id = owner_id,
             .namespace = ns_copy,
             .name = name_copy,
@@ -603,8 +683,25 @@ pub const TypeRegistry = struct {
         return schema;
     }
 
-    fn schemaMatches(existing: ComponentSchema, owner_id: u64, namespace: []const u8, name: []const u8, version: u32, storage: StoragePolicy, fields: []const FieldDescriptor) bool {
+    /// Pool id of a schema whose component is keyed by its `namespace.name` string.
+    fn dynamicNameTypeId(allocator: std.mem.Allocator, namespace: []const u8, name: []const u8) !world_mod.ComponentTypeId {
+        const full_name = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ namespace, name });
+        defer allocator.free(full_name);
+        return world_mod.World.dynamicTypeId(full_name);
+    }
+
+    fn schemaMatches(
+        existing: ComponentSchema,
+        owner_id: u64,
+        namespace: []const u8,
+        name: []const u8,
+        version: u32,
+        storage: StoragePolicy,
+        component_type_id: world_mod.ComponentTypeId,
+        fields: []const FieldDescriptor,
+    ) bool {
         if (existing.owner_id != owner_id or existing.version != version or existing.storage != storage or
+            existing.component_type_id != component_type_id or
             !std.mem.eql(u8, existing.namespace, namespace) or !std.mem.eql(u8, existing.name, name) or
             existing.fields.len != fields.len)
         {
@@ -618,7 +715,7 @@ pub const TypeRegistry = struct {
             cursor = std.mem.alignForward(usize, cursor, alignment);
             const registered = existing.fields[index];
             if (registered.field_type != field.field_type or registered.offset != cursor or
-                !std.mem.eql(u8, registered.name, field.name) or
+                !std.mem.eql(u8, registered.name, field.name) or registered.persisted != field.persisted or
                 !std.meta.eql(registered.default_value, field.default_value)) return false;
             cursor += field.field_type.byteSize();
         }
@@ -642,10 +739,7 @@ pub const TypeRegistry = struct {
             }
             const sid = owned_id orelse break;
             if (self.schemas.fetchRemove(sid)) |kv| {
-                self.allocator.free(kv.value.namespace);
-                self.allocator.free(kv.value.name);
-                for (kv.value.fields) |f| self.allocator.free(f.name);
-                self.allocator.free(kv.value.fields);
+                self.freeSchemaEntry(kv.value);
                 removed_count += 1;
             }
         }
@@ -665,6 +759,30 @@ pub const TypeRegistry = struct {
             _ = self.migrations.fetchRemove(key);
         }
 
+        self.rebuildSchemaIndexes();
+        return removed_count;
+    }
+
+    /// Removes the single schema `schema_id` and frees its metadata. Other schemas, including those of
+    /// the same owner, and all migrations stay registered. Returns false when no such schema exists.
+    /// Used to roll back a registration that created the schema before a later step failed.
+    pub fn unregisterSchema(self: *TypeRegistry, schema_id: SchemaId) bool {
+        const removed = self.schemas.fetchRemove(schema_id) orelse return false;
+        self.freeSchemaEntry(removed.value);
+        self.rebuildSchemaIndexes();
+        return true;
+    }
+
+    fn freeSchemaEntry(self: *TypeRegistry, schema: ComponentSchema) void {
+        self.allocator.free(schema.namespace);
+        self.allocator.free(schema.name);
+        for (schema.fields) |f| self.allocator.free(f.name);
+        self.allocator.free(schema.fields);
+    }
+
+    /// Recomputes the latest-version, stable-name and name indexes from the remaining schemas. The
+    /// maps only shrink, so the capacity reserved at registration is reused and nothing allocates.
+    fn rebuildSchemaIndexes(self: *TypeRegistry) void {
         self.latest_version.clearRetainingCapacity();
         self.stable_names.clearRetainingCapacity();
         var rem_it = self.schemas.valueIterator();
@@ -698,8 +816,6 @@ pub const TypeRegistry = struct {
                 self.allocator.free(key);
             }
         }
-
-        return removed_count;
     }
 
     /// Registers the upgrade from `from_version` to `from_version + 1` of `namespace.name`.
@@ -734,16 +850,21 @@ pub const TypeRegistry = struct {
         return self.getVersion(stable, v);
     }
 
-    /// Size of the canonical (little-endian, unpadded) encoding of `schema`'s fields.
+    /// Size of the canonical (little-endian, unpadded) encoding of `schema`'s persisted fields.
     pub fn encodedPayloadSize(schema: ComponentSchema) usize {
         var n: usize = 0;
-        for (schema.fields) |f| n += f.field_type.byteSize();
+        for (schema.fields) |f| {
+            if (f.persisted) n += f.field_type.byteSize();
+        }
         return n;
     }
 
     fn encodedWorldPayloadSize(schema: ComponentSchema) usize {
         var n: usize = 0;
-        for (schema.fields) |field| n += if (field.field_type == .entity_ref_t) @sizeOf(world_mod.EntityGuid) else field.field_type.byteSize();
+        for (schema.fields) |field| {
+            if (!field.persisted) continue;
+            n += if (field.field_type == .entity_ref_t) @sizeOf(world_mod.EntityGuid) else field.field_type.byteSize();
+        }
         return n;
     }
 
@@ -789,6 +910,7 @@ pub const TypeRegistry = struct {
         std.mem.writeInt(u32, hdr[20..24], @intCast(payload_len), .little);
         out.appendSliceAssumeCapacity(&hdr);
         for (schema.fields) |f| {
+            if (!f.persisted) continue;
             const slot = bytes[f.offset .. f.offset + f.field_type.byteSize()];
             switch (f.field_type) {
                 .bool_t => out.appendAssumeCapacity(if (slot[0] != 0) 1 else 0),
@@ -909,6 +1031,7 @@ pub const TypeRegistry = struct {
         @memset(bytes, 0);
         var cursor: usize = 0;
         for (schema.fields) |f| {
+            if (!f.persisted) continue;
             const sz = f.field_type.byteSize();
             const dst = bytes[f.offset .. f.offset + sz];
             const wire_size = if (world_entity_refs and f.field_type == .entity_ref_t) @sizeOf(world_mod.EntityGuid) else sz;
@@ -939,6 +1062,7 @@ pub const TypeRegistry = struct {
             cursor += wire_size;
         }
 
+        try restoreNonPersisted(schema, bytes);
         var v = version;
         while (v < latest) : (v += 1) {
             const migration = self.migrations.get(.{ .stable_id = stable_id, .from_version = v }) orelse return error.MissingMigration;
@@ -946,12 +1070,20 @@ pub const TypeRegistry = struct {
             allocator.free(bytes);
             bytes = upgraded;
             schema = self.getVersion(stable_id, v + 1) orelse return error.UnknownSchema;
-            if (bytes.len != schema.byte_size) {
-                allocator.free(bytes);
-                return error.PayloadSizeMismatch;
-            }
+            // The errdefer above frees `bytes` on this path, so it is not freed here.
+            if (bytes.len != schema.byte_size) return error.PayloadSizeMismatch;
+            try restoreNonPersisted(schema, bytes);
         }
         return .{ .schema = schema, .bytes = bytes, .consumed = header_size + payload_len };
+    }
+
+    /// Writes the default of every non-persisted field of `schema` into `bytes`. Decoded components
+    /// therefore never keep zeroes or migrated bytes where the stored payload had no value.
+    fn restoreNonPersisted(schema: ComponentSchema, bytes: []u8) !void {
+        for (schema.fields) |f| {
+            if (f.persisted) continue;
+            if (f.default_value) |value| try setField(schema, bytes, f.name, value);
+        }
     }
 
     fn fromLe(comptime T: type, dst: []u8, src: []const u8) void {

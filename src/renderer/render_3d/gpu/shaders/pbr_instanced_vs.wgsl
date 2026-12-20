@@ -42,7 +42,10 @@ fn main(
     @builtin(instance_index) instance_index: u32,
 ) -> VertexOutput {
     let instance = instances[instance_index];
-    let world = instance.model * vec4<f32>(in_pos, 1.0);
+    var local_pos = vec4<f32>(in_pos, 1.0);
+    let local_norm = in_normal;
+    // @zengy:hook vertex_deform
+    let world = instance.model * local_pos;
     let world_normal = normalize((instance.normal_matrix * vec4<f32>(in_normal, 0.0)).xyz);
     let n_dot_l = clamp(dot(world_normal, global.to_sun.xyz), 0.0, 1.0);
     let slope = sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
@@ -54,8 +57,8 @@ fn main(
     let light_pos_1 = global.light_vp[1] * vec4<f32>(world.xyz + offset_1, 1.0);
     let light_pos_2 = global.light_vp[2] * vec4<f32>(world.xyz + offset_2, 1.0);
     let light_pos_3 = global.light_vp[3] * vec4<f32>(world.xyz + offset_3, 1.0);
-    let clip = instance.mvp * vec4<f32>(in_pos, 1.0);
-    let previous_clip = instance.prev_mvp * vec4<f32>(in_pos, 1.0);
+    let clip = instance.mvp * local_pos;
+    let previous_clip = instance.prev_mvp * local_pos;
     return VertexOutput(
         clip,
         world.xyz,

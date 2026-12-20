@@ -8,7 +8,7 @@ description: >-
 
 # C ABI & Native Plugin Boundaries (`include/engine_extension.h`)
 
-`include/engine_extension.h` defines the stable binary contract (`AE_ABI_MAJOR` = 1, `AE_ABI_MINOR` = 0) between the Zig host and dynamically loaded plugins (`.dll`, `.so`, `.dylib`).
+`include/engine_extension.h` defines the stable binary contract (`AE_ABI_MAJOR` = 1, `AE_ABI_MINOR` = 1) between the Zig host and dynamically loaded plugins (`.dll`, `.so`, `.dylib`).
 
 ## Mandatory ABI Rules
 

@@ -118,6 +118,8 @@ pub const SetInterpolate = sync.SetInterpolate;
 pub const physicsPrepareSystem = sync.physicsPrepareSystem;
 pub const physicsSyncInSystem = sync.physicsSyncInSystem;
 pub const physicsStepSystem = sync.physicsStepSystem;
+/// Typed form of `physicsStepSystem` (`App.addTypedSystem`), the one the physics module registers.
+pub const physicsStepTypedSystem = sync.physicsStepTypedSystem;
 pub const physicsSyncOutSystem = sync.physicsSyncOutSystem;
 pub const physicsEventsSystem = sync.physicsEventsSystem;
 pub const physicsInterpolateSystem = sync.physicsInterpolateSystem;

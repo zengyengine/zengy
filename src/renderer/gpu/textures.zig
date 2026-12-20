@@ -70,6 +70,8 @@ const MipGen = struct {
 pub const TextureStore = struct {
     allocator: std.mem.Allocator,
     entries: std.AutoHashMapUnmanaged(TextureId, Entry) = .empty,
+    /// Entries removed from `entries` since its last tombstone purge (see `createRgba8`).
+    tombstones: usize = 0,
     mipgen: ?MipGen = null,
 
     pub fn init(allocator: std.mem.Allocator) TextureStore {
@@ -89,6 +91,7 @@ pub const TextureStore = struct {
             device.destroyTexture(entry.texture);
         }
         self.entries.clearRetainingCapacity();
+        self.tombstones = 0;
         if (self.mipgen) |*m| m.deinit(device);
         self.mipgen = null;
     }
@@ -99,6 +102,7 @@ pub const TextureStore = struct {
 
     pub fn destroy(self: *TextureStore, device: gpu.GpuDevice, id: TextureId) void {
         const removed = self.entries.fetchRemove(id) orelse return;
+        self.tombstones += 1;
         device.destroyTextureView(removed.value.view);
         device.destroyTexture(removed.value.texture);
     }
@@ -124,7 +128,16 @@ pub const TextureStore = struct {
         const view = try device.createTextureView(.{ .texture = texture });
         errdefer device.destroyTextureView(view);
         const id: TextureId = @bitCast(texture);
-        try self.entries.put(self.allocator, id, .{ .texture = texture, .view = view, .width = width, .height = height, .format = format, .mip_levels = levels });
+        // Ids are generational handles, so a destroyed id never comes back, and Zig's hash map keeps a tombstone per
+        // removal without regrowing. Texture streaming would turn every free slot into a tombstone and every insert or
+        // lookup of a missing id would probe the whole table, so rehash in place (no allocation, same capacity) once
+        // tombstones reach half of the slots without a live entry; the amortized cost per removal stays O(1).
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        if (self.tombstones != 0 and self.tombstones * 2 >= self.entries.capacity() - self.entries.count()) {
+            self.entries.rehash(std.hash_map.AutoContext(TextureId){});
+            self.tombstones = 0;
+        }
+        self.entries.putAssumeCapacity(id, .{ .texture = texture, .view = view, .width = width, .height = height, .format = format, .mip_levels = levels });
         return id;
     }
 

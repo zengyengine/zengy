@@ -104,7 +104,7 @@ pub fn main() !void {
     try app.world.set(root_2d, scene.Transform2D, .{ .x = 100, .y = 200 });
     const child_2d = try app.world.spawn();
     try app.world.set(child_2d, scene.Transform2D, .{ .x = 50, .y = 25 });
-    try app.world.set(child_2d, scene.Parent, .{ .entity = root_2d });
+    try scene.graph.reparent(&app.world, child_2d, root_2d, .{});
 
     const cam = try app.world.spawn();
     try app.world.set(cam, camera.Camera, .{});

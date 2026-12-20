@@ -22,6 +22,50 @@ pub const relationships = @import("core/relationships.zig");
 /// Type-derived scheduler access identifiers for components and resources.
 pub const access = @import("core/access.zig");
 pub const scheduler = @import("core/scheduler.zig");
+/// Typed system parameters (`Res`, `ResMut`, `Query`, `Commands`) for `App.addTypedSystem`.
+pub const system_params = @import("core/system_params.zig");
+/// Read-only schedule graph inspection; see `App.scheduleSnapshot`.
+pub const schedule_inspect = @import("core/schedule_inspect.zig");
+/// Copied schedule graph and counters of one stage, returned by `App.scheduleSnapshot`.
+pub const ScheduleSnapshot = schedule_inspect.ScheduleSnapshot;
+/// Custom schedule identity and registry: ids, descriptors and ordering edges (A04).
+pub const schedule_registry = @import("core/schedule/registry.zig");
+/// Compiled frame plan of automatic schedules (A04).
+pub const schedule_plan = @import("core/schedule/plan.zig");
+/// Stable in-process schedule identifier. Stage values map to reserved ids; see `App.registerSchedule`.
+pub const ScheduleId = schedule_registry.ScheduleId;
+/// Registration request for a custom schedule passed to `App.registerSchedule`.
+pub const ScheduleDescriptor = schedule_registry.ScheduleDescriptor;
+/// `manual` (runs through `App.runSchedule`) or `automatic` (placed in the frame plan).
+pub const ScheduleExecution = schedule_registry.ScheduleExecution;
+/// `frame` (once per frame) or `fixed` (once per fixed tick) timing of an automatic schedule.
+pub const ScheduleDomain = schedule_registry.ScheduleDomain;
+/// Compiled order of the frame pipeline; see `Scheduler.framePlan`.
+pub const SchedulePlan = schedule_plan.SchedulePlan;
+/// Options of `App.runSchedule`, mainly the delta time of a manual run.
+pub const ScheduleRunOptions = app.ScheduleRunOptions;
+/// Counts returned by owner-scoped schedule removal (`Scheduler.removeSchedulesByOwner`).
+pub const ScheduleOwnerRemoval = scheduler.OwnerRemoval;
+/// Minimal isolated child containers owned by an `App` (A04.3). See `App.createSubApp`.
+pub const sub_app = @import("core/sub_app.zig");
+/// Stable handle of a child `SubApp`; stale after `App.removeSubApp`.
+pub const SubAppId = sub_app.SubAppId;
+/// Configuration passed to `App.createSubApp`.
+pub const SubAppOptions = sub_app.SubAppOptions;
+/// Execution policy of a child `SubApp`, fixed at creation: `manual` (host ticks) or `fixed_with_parent` (parent fixed steps).
+pub const SubAppRunMode = sub_app.SubAppRunMode;
+/// Read-only parent view handed to a `SubAppExtractor`.
+pub const SubAppParentView = sub_app.ParentView;
+/// Copies parent data into a child through staged commands; see `App.setSubAppExtractor`.
+pub const SubAppExtractor = sub_app.Extractor;
+/// One isolated child container with its own world, resources and scheduler.
+pub const SubApp = sub_app.SubApp;
+/// Stable handle to read-only metadata a child `SubApp` may attach; stale after `App.removeSharedMetadata`.
+pub const SubAppSharedMetadataId = sub_app.SharedMetadataId;
+/// How a leased parent resource reaches its child: `read_only_snapshot` or `handoff`. See `App.leaseResourceToSubApp`.
+pub const SubAppSyncPolicy = sub_app.SubAppSyncPolicy;
+/// Stable handle to a resource lease that a parent holds for a child; stale after `App.releaseSubAppLease`.
+pub const SubAppLeaseId = sub_app.SubAppLeaseId;
 pub const commands = @import("core/commands.zig");
 pub const events = @import("core/events.zig");
 pub const observers = @import("core/observers.zig");
@@ -36,6 +80,8 @@ pub const curves = @import("core/curves.zig");
 pub const spatial = @import("core/spatial.zig");
 pub const animation = @import("core/animation.zig");
 pub const abi = @import("core/abi.zig");
+/// Allocate an owner for a dynamically loaded runtime integration.
+pub const allocateRuntimeOwner = @import("core/runtime_owner.zig").allocate;
 
 pub const App = app.App;
 pub const AppConfig = app.AppConfig;
@@ -49,6 +95,15 @@ pub const EntityHandle = world.EntityHandle;
 pub const EntityGuid = world.EntityGuid;
 pub const ComponentTypeId = world.ComponentTypeId;
 pub const RelationshipSet = relationships.RelationshipSet;
+
+// Generic entity cloning (A03.3): plan, rules, result and the external-reference policy shared with relationships.
+pub const entity_clone = @import("core/entity_clone.zig");
+pub const EntityClonePlan = entity_clone.EntityClonePlan;
+pub const CloneResult = entity_clone.CloneResult;
+pub const ComponentClone = entity_clone.ComponentClone;
+pub const ComponentRule = entity_clone.ComponentRule;
+pub const EntityRemap = relationships.EntityRemap;
+pub const ExternalRefPolicy = relationships.ExternalRefPolicy;
 
 pub const Stage = scheduler.Stage;
 pub const SystemContext = scheduler.SystemContext;

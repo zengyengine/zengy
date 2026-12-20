@@ -1,0 +1,150 @@
+=== Zengy Benchmark Suite ===
+1. World spawn+set (10k entities): 2.121 ms (212 ns/entity)
+2. Query iter (10k x 100 = 1M updates): 3.304 ms (3 ns/update)
+3. EventBus post+drain (10k events): 0.686 ms (68 ns/event)
+4. UiTree layout+paint (1k nodes x 10): 1.115 ms (0.111 ms/frame)
+5. Scene2D propagate (1k entities x 10 frames): 0.627 ms (0.063 ms/frame)
+7. Despawn (8 registered types, 50000 entities): 36.7 ns/entity
+7. Despawn (100 registered types, 50000 entities): 38.3 ns/entity
+7. Despawn (400 registered types, 50000 entities): 47.2 ns/entity
+8. Scene2D propagate (chain depth 8000): 5.978 ms
+9. CommandBuffer.apply (10000 spawn+2set): 379.0 ns/entity
+9. Tracked write iterate (10000 entities): 7.3 ns/entity
+10. Incremental propagate (10101 nodes): first 3.671 ms, idle 0.037 ms, 1 dirty subtree (101 nodes) 0.073 ms
+11. Parallel scheduler (4 systems x 100k entities): serial 9.34 ms/frame, parallel 3.07 ms/frame (3.04x)
+6. JSON (~5 KB, 4 KB): std.json=0.295 ms vs yyjson=0.083 ms
+6. JSON (~500 KB, 468 KB): std.json=11.904 ms vs yyjson=1.670 ms
+6. JSON (~5 MB, 4687 KB): std.json=107.915 ms vs yyjson=14.496 ms
+TaskPool (median of 3 local runs; measurements, not guarantees): 10k no-op manual/workers=4.943/116.558 ms; 128 x 100k integer steps manual/workers=1.964/2.482 ms
+   allocator task pool: alloc=91188, resize=0, remap=192, free=91188, bytes=10211904, peak_live=1360608, live=0, untracked_free=0
+13a. Dispatch per system call (256 no-op systems): raw 9.0 ns, typed context 9.2 ns (1.02x), typed Res 9.4 ns (1.05x)
+13b. Query integration (10k entities): raw 0.081 ms/frame, typed 0.068 ms/frame (0.84x)
+13c. Parallel typed systems (4 x 100k entities): serial 9.78 ms/frame, parallel 3.28 ms/frame (2.98x), results match
+13d. Dispatch per system call, two parameters (256 no-op systems): direct 17.2 ns, Group 16.6 ns (0.97x)
+   allocator typed systems: alloc=40385, resize=0, remap=2100, free=40385, bytes=85246568, peak_live=17265741, live=0, untracked_free=0
+12. Plugin composition and scheduler benchmarks (single local run; values are measurements, not guarantees)
+   systems=10, entities=0: direct register/start=0.007/0.015 ms, plugin compose/build-start=0.067/0.042 ms, 100 frames direct/plugin=0.025/0.026 ms
+   systems=50, entities=0: direct register/start=0.032/0.041 ms, plugin compose/build-start=0.212/0.198 ms, 100 frames direct/plugin=0.053/0.060 ms
+   systems=100, entities=0: direct register/start=0.071/0.121 ms, plugin compose/build-start=0.322/0.322 ms, 100 frames direct/plugin=0.103/0.106 ms
+   systems=10, entities=1000: direct register/start=0.005/0.012 ms, plugin compose/build-start=0.009/0.016 ms, 100 frames direct/plugin=0.025/0.026 ms
+   systems=50, entities=1000: direct register/start=0.022/0.039 ms, plugin compose/build-start=0.048/0.104 ms, 100 frames direct/plugin=0.059/0.061 ms
+   systems=100, entities=1000: direct register/start=0.071/0.106 ms, plugin compose/build-start=0.119/0.186 ms, 100 frames direct/plugin=0.098/0.107 ms
+   allocator plugin composition: alloc=1710, resize=0, remap=364, free=1710, bytes=4591008, peak_live=421194, live=0, untracked_free=0
+14. Relationships: 10,000-entity hierarchy (ChildOf, 8 children per parent)
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   walk up, each entity to root                  5       652780.0       641220.0       652780.0       662580.0   0xac00ae6b006d4529  65.28 ns/item, 15319097 items/s
+   descend, BFS from root                        5       212740.0       212280.0       212740.0       215040.0   0x4000271002fb0408  21.27 ns/item, 47005735 items/s
+   connect, 9,999 edges (cycle check)            5      8044620.0      5514920.0      8044620.0      8101320.0   0x000000000000270f  804.54 ns/item, 1242942 items/s
+   disconnect, 9,999 edges                       5       891540.0       781360.0       891540.0       896660.0   0x000000000000270f  89.16 ns/item, 11215425 items/s
+   allocator relationships: alloc=631233, resize=0, remap=91, free=631233, bytes=76488673, peak_live=3498041, live=0, untracked_free=0
+15. Entity clone vs spawn: 1,000 entities, 3 components, subtree with relations
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   clone subtree (2 relations)                   8      1805812.5      1739800.0      1805812.5      1956125.0   0x00000000003dfb27  1805.81 ns/item, 553767 items/s
+   spawn 1k entities (no relations)              8       394012.5       382537.5       394012.5       431012.5   0x00000000003db4e0  394.01 ns/item, 2537991 items/s
+   allocator entity clone: alloc=182748, resize=0, remap=3186, free=182748, bytes=94717860, peak_live=8204091, live=0, untracked_free=0
+16. Schedules: manual runs, default frame and frame plan cache (no systems)
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   runSchedule, manual, empty               100000           27.6           25.7           27.6           28.4   0x0000000000030d40
+   tick, default pipeline, empty             20000          142.4          141.3          142.4          151.9   0x0000000000004e20
+   framePlan, cache hit (6 entries)        1000000            4.9            4.7            4.9            5.1   0x00000000005b8d80
+   framePlan, rebuild after edge change       5000         1676.4         1598.0         1676.4         1688.9   0x0000000000001388
+   allocator schedules: alloc=405552, resize=0, remap=0, free=405552, bytes=46027068, peak_live=273092, live=0, untracked_free=0
+17. Scene IR: 1,000-node composition (Health, Weapon, OwnedBy)
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   lower to World (instantiate)                  3     28694933.3     16357266.7     28694933.3     31544366.7   0x00000000000929b3  28694.93 ns/item, 34849 items/s
+   ZSN parse + write (doc bytes below)           5     29239500.0     17404480.0     29239500.0     31848880.0   0xd846b9450b60be13  29239.50 ns/item, 34200 items/s
+   ZSN document: 235517 bytes, 1000 nodes
+   allocator scene IR: alloc=115448, resize=0, remap=810, free=115448, bytes=291377445, peak_live=8141861, live=0, untracked_free=0
+18. Render extraction: ExtractRegistry.extractFrame, one ComponentExtractor lane
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   extract 1k instances, 0% dirty             2000         8164.8         7479.2         8164.8        11877.0   0xe8be0f5a954f2b60  8.16 ns/item, 122477724 items/s
+   extract 1k instances, 10% dirty            2000         8059.7         7426.4         8059.7         8474.0   0xa24fb26ef9271ade  8.06 ns/item, 124074097 items/s
+   extract 1k instances, 100% dirty           2000         8762.7         7945.0         8762.7         9863.6   0xfc6fb6f4cde572b7  8.76 ns/item, 114120728 items/s
+   extract 10k instances, 0% dirty             200        83839.5        81248.0        83839.5        90360.0   0xb5ced0a031845e48  8.38 ns/item, 119275520 items/s
+   extract 10k instances, 10% dirty            200        85296.5        81665.0        85296.5       119555.5   0xc942ce4d37186beb  8.53 ns/item, 117238105 items/s
+   extract 10k instances, 100% dirty           200        80656.5        79762.5        80656.5        84766.5   0x3c45c20bab1ba80a  8.07 ns/item, 123982568 items/s
+   published rows per frame: 1000 (1k) and 10000 (10k), one per instance, checked on every frame
+   allocator render extraction: alloc=1638, resize=0, remap=3402, free=1638, bytes=58301694, peak_live=2060721, live=0, untracked_free=0
+19. Asset references: AssetRef acquire/release through LeaseTable (one loaded mesh)
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   acquire/release, burst of 1               10000          333.6          328.9          333.6          358.8   0x0000000000002710
+   acquire/release, burst of 100             10000          477.0          474.9          477.0          646.6   0x0000000000002710
+   acquire/release, burst of 10000           10000          339.5          338.9          339.5          354.5   0x0000000000002710
+   retained leases and retain count after each release: 0 (checked on every burst)
+   allocator asset references: alloc=360396, resize=0, remap=0, free=360396, bytes=44905668, peak_live=1975666, live=0, untracked_free=0
+20. Animation graph: skeleton bridge, one frame (evaluateGraphSkeletonForAnimator)
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   eval 100 chars x 30 joints                  100          408.0          408.0          408.0          412.0   0x1c76176a4b8809b8  13.60 ns/item, 73529412 items/s
+   eval 100 chars x 60 joints                  100          596.0          586.0          596.0          602.0   0xfb22fc832913a670  9.93 ns/item, 100671141 items/s
+   eval 100 chars x 120 joints                 100          996.0          974.0          996.0         1020.0   0xa897092ced3f86e0  8.30 ns/item, 120481928 items/s
+   eval 1000 chars x 30 joints                1000          865.3          827.6          865.3         1127.6   0xf9800a352d8b15e0  28.84 ns/item, 34670057 items/s
+   eval 1000 chars x 60 joints                1000         1709.8         1648.0         1709.8         1813.7   0x22053636796eaed0  28.50 ns/item, 35091824 items/s
+   eval 1000 chars x 120 joints               1000         2990.9         2688.9         2990.9         3281.4   0x93f69f8c1866ef70  24.92 ns/item, 40121702 items/s
+   allocator animation graph: alloc=337176, resize=0, remap=144, free=337176, bytes=621920304, peak_live=42858912, live=0, untracked_free=0
+21. ECS scale: spawn (2 components), query (write Position, read Velocity), despawn
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   spawn+2 set, 1000 entities                 1000          144.2          129.0          144.2          160.1   0x00000000000003e8
+   query, 1000 entities x 1000 passes      1000000            3.2            3.2            3.2            3.3   0x00000000000f4240
+   despawn, 1000 entities                     1000           35.0           33.1           35.0           37.1   0x00000000000003e8
+   spawn+2 set, 10000 entities               10000          178.6          109.6          178.6          184.4   0x0000000000002710
+   query, 10000 entities x 100 passes      1000000            3.3            3.1            3.3            3.5   0x00000000000f4240
+   despawn, 10000 entities                   10000           38.5           35.7           38.5           69.7   0x0000000000002710
+   spawn+2 set, 100000 entities             100000          162.3          156.3          162.3          170.9   0x00000000000186a0
+   query, 100000 entities x 10 passes      1000000            3.3            3.1            3.3            3.9   0x00000000000f4240
+   despawn, 100000 entities                 100000           48.9           46.7           48.9           54.7   0x00000000000186a0
+   per-entity rows: ns/op is one entity (spawn, despawn) or one row visited (query)
+   allocator ECS scale: alloc=1092, resize=0, remap=2250, free=1092, bytes=141197304, peak_live=14250685, live=0, untracked_free=0
+22. ECS churn: spawn/despawn windows, add/remove Velocity, then holes refilled
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   cycles: despawn+spawn+add, remove half (10000 live, window 1000)      50000         1359.5         1334.4         1359.5         1411.2   0x0000000000001388
+   holes: despawn+spawn of half the slots (10000 live)       5000         5209.3         5132.0         5209.3         5350.1   0x0000000000002710
+   slot high water 10000 = live count (no new slots after churn); Velocity rows match the model
+   allocator ECS churn: alloc=366, resize=0, remap=732, free=366, bytes=12601326, peak_live=1406381, live=0, untracked_free=0
+23. Reflection: getPath/setPath on a nested struct (3 levels, one array) and native roundtrip
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   get stats.weapon.damage (parse + 3 levels)     100000           58.2           57.4           58.2           61.0   0x00000000000f4240
+   get stats.loadout.1.damage (parse + array)     100000           73.5           69.8           73.5           75.8   0x00000000001e8480
+   set stats.weapon.damage (clone + replace)     100000           69.3           66.5           69.3           71.1   0x00000000000003e7
+   native toValue+fromValue, Root (build + free tree)      10000         6355.2         3800.5         6355.2         8214.4   0x00000000000186a0
+   set read-back matches the last value written on every sample; roundtrip restores every field
+   allocator reflection: alloc=1020017, resize=0, remap=0, free=1020017, bytes=39000650, peak_live=1300, live=0, untracked_free=0
+24. Prefab instance: prepare (plan) and commit (spawn, components, hierarchy), 2 components per entity
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   prepare, 100 entities                       200        36718.0        34740.0        36718.0        37289.5   0x00000000000f6950  367.18 ns/item, 2723460 items/s
+   commit, 100 entities                        200       415434.0       389010.5       415434.0       427189.0   0x00000000000f6950  4154.34 ns/item, 240712 items/s
+   prepare, 1000 entities                       20       596515.0       568335.0       596515.0       629210.0   0x000000000098bd90  596.52 ns/item, 1676404 items/s
+   commit, 1000 entities                        20     16934580.0     16127890.0     16934580.0     19055720.0   0x000000000098bd90  16934.58 ns/item, 59051 items/s
+   allocator prefab instance: alloc=752650, resize=0, remap=716, free=752650, bytes=161568645, peak_live=2038775, live=0, untracked_free=0
+25. Hot reload: SceneInstance.reload with diff (Health, Weapon), share of changed nodes
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   reload, 1000 nodes, 0% changed (0 nodes)         10      3438750.0      3255650.0      3438750.0      3582440.0   0x00000000000186a0  3438.75 ns/item, 290803 items/s
+   reload, 1000 nodes, 1% changed (10 nodes)         10      3179620.0      3008660.0      3179620.0      3956200.0   0x00000000000186d2  3179.62 ns/item, 314503 items/s
+   reload, 1000 nodes, 10% changed (100 nodes)         10      3907210.0      3775170.0      3907210.0      4361870.0   0x0000000000018894  3907.21 ns/item, 255937 items/s
+   reload, 1000 nodes, 100% changed (1000 nodes)         10      8813340.0      8277580.0      8813340.0      8939210.0   0x0000000000019a28  8813.34 ns/item, 113464 items/s
+   every reload leaves the World at the authored damage of each node; changed nodes alternate 10 <-> 11
+   allocator hot reload: alloc=548662, resize=0, remap=8958, free=548662, bytes=1005019088, peak_live=9212274, live=0, untracked_free=0
+26. UI bindings: reactive fan-out, change one key across listeners
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   notify, 10000 listeners, 50 updates          50     31654674.0     30977820.0     31654674.0     34453592.0   0x0000000000c52d90  3165.47 ns/item, 315909 items/s
+   callback count and accumulated values checked for every sample
+   allocator UI bindings: alloc=60318, resize=0, remap=4908, free=60318, bytes=92562390, peak_live=1168065, live=0, untracked_free=0
+27. ECS query: wide scan with one absent-component filter (25% excluded)
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   filtered wide query 50000x20            1000000            3.2            2.9            3.2            3.4   0x000000045d9d3a30
+   ns/op is per candidate scanned; row count and Position sum verify the 25% exclusion
+   allocator filtered ECS query: alloc=306, resize=0, remap=864, free=306, bytes=47888484, peak_live=5534050, live=0, untracked_free=0
+29. ECS hooks: add/insert/replace/remove/despawn lifecycle churn
+   workload                             iter/sample   median ns/op      min ns/op      p50 ns/op      p95 ns/op           checksum
+   9 lifecycle callbacks/entity (10000 entities)      90000           31.5           31.0           31.5           32.7   0x00000000478860c0
+   per-kind callback counts and entity-index digest verified for every sample
+   allocator component hook churn: alloc=168, resize=0, remap=516, free=168, bytes=8541402, peak_live=1013823, live=0, untracked_free=0
+
+Hosted repeated matrix (run 48661823929, SDK code head 40a4fd7)
+  Ubuntu 24.04: three ReleaseFast repetitions; benchmark regression thresholds passed.
+  macOS 15: three ReleaseFast repetitions; workload-coverage checks passed.
+  Windows 2025: three ReleaseFast repetitions; workload-coverage checks passed.
+  Uploaded artifacts, retained through 2026-12-24:
+    benchmark-ubuntu-24.04: 16462878843
+    benchmark-macos-15: 16463714417
+    benchmark-windows-2025: 16463427414
+  The three hosted artifacts contain the full per-repetition outputs. The measurements above remain the earlier local Windows 11 / AMD Ryzen 7 7735HS run; compare timing values only on equivalent hardware and toolchain.

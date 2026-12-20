@@ -1,0 +1,13 @@
+.{
+    .name = .arch_gameplay,
+    .version = "0.1.0",
+    .fingerprint = 0xdf176bc428f43c8a,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zengy = .{
+            .path = "../../../..",
+            .lazy = true,
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "zengy.toml", "src" },
+}

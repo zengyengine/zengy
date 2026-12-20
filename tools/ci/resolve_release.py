@@ -47,8 +47,8 @@ def release_tag_for_event(event_name: str, ref: str, ref_name: str, input_tag: s
     else:
         raise ValueError(f"Unsupported release event {event_name!r}")
 
-    if not tag.startswith("v"):
-        raise ValueError(f"Release tag must start with 'v', got {tag!r}")
+    if not _SEMVER.fullmatch(tag):
+        raise ValueError(f"Release tag must be valid SemVer, got {tag!r}")
     return tag
 
 

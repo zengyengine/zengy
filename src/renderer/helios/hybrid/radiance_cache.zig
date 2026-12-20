@@ -25,6 +25,8 @@ pub const WorldRadianceCache = struct {
     cell_size: f32 = 2.0,
     max_cells: usize = 4096,
     cells: std.AutoHashMapUnmanaged(WorldCellKey, RadianceCell),
+    /// Cells removed from `cells` since its last tombstone purge (see `accumulateKey`).
+    tombstones: usize = 0,
     hits: u64 = 0,
     misses: u64 = 0,
     evictions: u64 = 0,
@@ -85,8 +87,11 @@ pub const WorldRadianceCache = struct {
     fn accumulateKey(self: *WorldRadianceCache, key: WorldCellKey, rgb: [3]f32, frame_index: u64) !void {
         for (rgb) |v| if (!std.math.isFinite(v) or v < 0.0) return;
         const initial = RadianceCell{
-            .rgb = rgb, .sample_count = 1, .confidence = 1.0 / 8.0,
-            .last_used_frame = frame_index, .last_updated_frame = frame_index,
+            .rgb = rgb,
+            .sample_count = 1,
+            .confidence = 1.0 / 8.0,
+            .last_used_frame = frame_index,
+            .last_updated_frame = frame_index,
         };
         if (self.cells.getPtr(key)) |cell| {
             if (self.stale(cell.*, frame_index)) {
@@ -100,9 +105,9 @@ pub const WorldRadianceCache = struct {
             }
             const alpha: f32 = 1.0 / @as(f32, @floatFromInt(@min(cell.sample_count + 1, 32)));
             for (0..3) |i| {
-                const a: f64=alpha;
-                const value=@as(f64,cell.rgb[i])*(1.0-a)+@as(f64,rgb[i])*a;
-                cell.rgb[i]=@floatCast(@min(value,@as(f64,std.math.floatMax(f32))));
+                const a: f64 = alpha;
+                const value = @as(f64, cell.rgb[i]) * (1.0 - a) + @as(f64, rgb[i]) * a;
+                cell.rgb[i] = @floatCast(@min(value, @as(f64, std.math.floatMax(f32))));
             }
             cell.sample_count = @min(cell.sample_count + 1, 1000);
             cell.confidence = @min(1.0, @as(f32, @floatFromInt(cell.sample_count)) / 8.0);
@@ -114,6 +119,14 @@ pub const WorldRadianceCache = struct {
         // Reserve before evicting so allocation failure preserves the existing cache.
         try self.cells.ensureUnusedCapacity(self.allocator, 1);
         if (self.cells.count() >= self.max_cells) _ = self.evictOldest();
+        // A roaming camera keeps sampling new cells and evicting old ones that may never come back, and Zig's hash
+        // map keeps a tombstone per removal without regrowing. Without a purge no free slot would be left and every
+        // miss would probe the whole table, so rehash in place (no allocation, same capacity) once tombstones reach
+        // half of the slots without a live cell; the amortized cost per removal stays O(1).
+        if (self.tombstones != 0 and self.tombstones * 2 >= self.cells.capacity() - self.cells.count()) {
+            self.cells.rehash(std.hash_map.AutoContext(WorldCellKey){});
+            self.tombstones = 0;
+        }
         self.cells.putAssumeCapacity(key, initial);
         self.appendNewest(key);
     }
@@ -195,7 +208,10 @@ pub const WorldRadianceCache = struct {
 
     fn removeKey(self: *WorldRadianceCache, key: WorldCellKey) void {
         self.unlink(key);
-        if (self.cells.remove(key)) self.evictions += 1;
+        if (self.cells.remove(key)) {
+            self.evictions += 1;
+            self.tombstones += 1;
+        }
     }
 
     pub fn evictStale(self: *WorldRadianceCache, current_frame: u64, max_age_frames: u64) usize {
@@ -223,6 +239,7 @@ pub const WorldRadianceCache = struct {
 
     pub fn invalidateAll(self: *WorldRadianceCache) void {
         self.cells.clearRetainingCapacity();
+        self.tombstones = 0;
         self.oldest_key = null;
         self.newest_key = null;
     }

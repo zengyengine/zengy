@@ -588,17 +588,13 @@ const DemoState = struct {
     prev_attack: bool = false,
 };
 
-fn findClipByCandidates(anim_svc: *const animation.AnimationService, clips: []const u64, candidates: []const []const u8) u64 {
-    for (candidates) |cand| {
-        for (clips) |cid| {
-            if (anim_svc.getClip(cid)) |c| {
-                if (c.name) |cname| {
-                    if (std.ascii.eqlIgnoreCase(cname, cand)) return cid;
-                }
-            }
-        }
+fn requireRole(service: *const animation.AnimationService, ids: []const u64, role: []const u8, aliases: []const []const u8) !u64 {
+    if (service.resolveModelClip(ids, aliases)) |id| return id;
+    std.log.err("{s}: missing animation role '{s}'. Available clips:", .{ DEFAULT_GLB, role });
+    for (ids) |id| {
+        if (service.clipInfo(id)) |clip| std.log.err("  {d}: {s} ({d}s)", .{ id, clip.name orelse "(unnamed)", clip.duration_s });
     }
-    return 0;
+    return error.RequiredAnimationClipMissing;
 }
 
 fn onAttackImpact(raw: ?*anyopaque, event: engine.events.EventEnvelope) void {
@@ -640,14 +636,13 @@ fn buildLocomotionController(
     anim_svc: *animation.AnimationService,
     clips: []const u64,
 ) !u64 {
-    const idle_clip = findClipByCandidates(anim_svc, clips, &.{ "Idle_Loop", "Idle" });
-    const walk_clip = findClipByCandidates(anim_svc, clips, &.{ "Walk_Loop", "Jog_Fwd_Loop" });
-    const run_clip = findClipByCandidates(anim_svc, clips, &.{ "Sprint_Loop", "Run_Loop" });
-    const jump_clip = findClipByCandidates(anim_svc, clips, &.{ "Jump_Loop", "Jump_Start", "Idle_Loop" });
-    const crouch_clip = findClipByCandidates(anim_svc, clips, &.{ "Crouch_Idle_Loop", "Crouch_Fwd_Loop", "Idle_Loop" });
-    const interact_clip = findClipByCandidates(anim_svc, clips, &.{ "Attack_01", "Interact", "Dance_Loop", "Idle_Loop" });
-    const attack_clip = findClipByCandidates(anim_svc, clips, &.{ "Punch_Cross", "Punch_Jab", "Sword_Attack" });
-    if (idle_clip == 0 or walk_clip == 0 or run_clip == 0 or jump_clip == 0 or crouch_clip == 0 or interact_clip == 0 or attack_clip == 0) return error.RequiredAnimationClipMissing;
+    const idle_clip = try requireRole(anim_svc, clips, "idle", &.{ "Idle_Loop", "Idle" });
+    const walk_clip = try requireRole(anim_svc, clips, "walk", &.{ "Walk_Loop", "Jog_Fwd_Loop" });
+    const run_clip = try requireRole(anim_svc, clips, "run", &.{ "Sprint_Loop", "Run_Loop" });
+    const jump_clip = try requireRole(anim_svc, clips, "jump", &.{ "Jump_Loop", "Jump_Start", "Idle_Loop" });
+    const crouch_clip = try requireRole(anim_svc, clips, "crouch", &.{ "Crouch_Idle_Loop", "Crouch_Fwd_Loop", "Idle_Loop" });
+    const interact_clip = try requireRole(anim_svc, clips, "interact", &.{ "Attack_01", "Interact", "Dance_Loop", "Idle_Loop" });
+    const attack_clip = try requireRole(anim_svc, clips, "attack", &.{ "Punch_Cross", "Punch_Jab", "Sword_Attack" });
     try anim_svc.addClipEvent(attack_clip, .{ .time_s = 0.24, .name = "attack_impact" });
 
     const params = [_]animation.ParameterDef{
@@ -827,7 +822,6 @@ fn demoInputAndAISystem(ctx: *engine.SystemContext) !void {
             npc_intent.run = false;
         }
     }
-
 }
 
 fn stepPlatformSystem(ctx: *engine.SystemContext) !void {
@@ -1238,7 +1232,7 @@ pub fn main(init: std.process.Init) !void {
     try app.world.set(player_visual_root, scene.incremental.LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
     try app.world.set(player_visual_root, scene.incremental.GlobalTransform3D, .{});
     if (player_scene.root_entity) |re| {
-        try app.world.set(re, scene.Parent, .{ .entity = player_visual_root });
+        try scene.graph.reparent(&app.world, re, player_visual_root, .{});
     }
 
     const player_anim = player_scene.player_entity.?;
@@ -1267,9 +1261,8 @@ pub fn main(init: std.process.Init) !void {
     try app.world.set(npc_visual_root, scene.incremental.LocalTransform3D, .{ .translation = .{ 7.5, 0, -4.0 } });
     try app.world.set(npc_visual_root, scene.incremental.GlobalTransform3D, .{});
     if (npc_scene.root_entity) |re| {
-        try app.world.set(re, scene.Parent, .{ .entity = npc_visual_root });
+        try scene.graph.reparent(&app.world, re, npc_visual_root, .{});
     }
-    try scene.graph.rebuildLinks(&app.world);
 
     const npc_anim = npc_scene.player_entity.?;
     try app.world.set(npc_anim, animation.Animator, .{ .controller_id = controller_id });

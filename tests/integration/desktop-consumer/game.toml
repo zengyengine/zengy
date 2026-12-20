@@ -1,0 +1,5 @@
+[game]
+title = "Zengy external desktop consumer"
+width = 640
+height = 360
+mode = "headless"

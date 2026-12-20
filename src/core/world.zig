@@ -27,6 +27,8 @@
 const std = @import("std");
 const tasks_mod = @import("tasks.zig");
 const resources = @import("resources.zig");
+const entity_clone = @import("entity_clone.zig");
+const relationships = @import("relationships.zig");
 
 /// Generational identifier distinguishing separate `World` instances.
 pub const WorldId = packed struct(u64) {
@@ -62,7 +64,9 @@ pub const EntityHandle = packed struct(u64) {
 };
 
 /// Shared query-visibility gate for entities staged as one logical activation group.
-/// Change `active` only at a scheduler boundary; query readers use acquire loads.
+/// The gate filters ECS queries only. Relationship edges, relationship traversal, cycle checks and entity clones
+/// ignore it, so a hidden entity keeps and traverses its edges. Change `active` only at a scheduler boundary;
+/// query readers use acquire loads.
 pub const VisibilityGate = struct {
     active: bool = false,
 
@@ -416,6 +420,9 @@ pub const World = struct {
     free_indices: std.ArrayList(u32),
     free_list_rebuild_needed: bool = false,
     guids: std.ArrayList(EntityGuid),
+    guid_to_entity: std.AutoHashMapUnmanaged(EntityGuid, EntityHandle) = .empty,
+    /// Entries removed from `guid_to_entity` since its last tombstone purge (see `putGuidEntryAssumeCapacity`).
+    guid_tombstones: usize = 0,
     next_guid: u128,
     pending_entity_references: std.ArrayList(PendingEntityReference) = .empty,
     pools: std.AutoHashMapUnmanaged(ComponentTypeId, *ComponentPool),
@@ -428,6 +435,10 @@ pub const World = struct {
     despawn_observers: std.ArrayList(DespawnObserver),
     next_despawn_observer_id: DespawnObserverId = 1,
     despawn_observer_dispatch_depth: u32 = 0,
+    /// The relation registry of this World (`core/relationships.zig`). Its sets attach to this World, so a
+    /// despawn removes their edges without mutating the World. The scene hierarchy (`scene.graph.ChildOf`) and
+    /// App relations share this one registry. Owned by the World: `deinit` detaches and frees it.
+    relations: relationships.Registry,
     active_queries: u32,
     entity_count: usize,
     /// True while the scheduler runs systems concurrently: every mutating `World` API (including
@@ -454,6 +465,7 @@ pub const World = struct {
             .visibility_gates = .empty,
             .free_indices = .empty,
             .guids = .empty,
+            .guid_to_entity = .empty,
             .next_guid = 1,
             .pending_entity_references = .empty,
             .pools = .empty,
@@ -462,6 +474,7 @@ pub const World = struct {
             .membership_words = 1,
             .name_to_type = .empty,
             .despawn_observers = .empty,
+            .relations = relationships.Registry.init(allocator),
             .active_queries = 0,
             .entity_count = 0,
             .gen_tag = (id.index & 0xFF) << 24,
@@ -471,6 +484,8 @@ pub const World = struct {
     /// Destroys all live entities (invoking hooks and observers) and frees all pools and bookkeeping.
     pub fn deinit(self: *World) void {
         self.destroyEntities();
+        // Relation sets detach their despawn observers here, before the observer list is checked and freed.
+        self.relations.deinit();
         std.debug.assert(self.despawn_observer_dispatch_depth == 0);
         std.debug.assert(self.despawn_observers.items.len == 0);
         var it = self.pools.valueIterator();
@@ -494,6 +509,7 @@ pub const World = struct {
         self.visibility_gates.deinit(self.allocator);
         self.free_indices.deinit(self.allocator);
         self.guids.deinit(self.allocator);
+        self.guid_to_entity.deinit(self.allocator);
         self.pending_entity_references.deinit(self.allocator);
     }
 
@@ -515,7 +531,8 @@ pub const World = struct {
         for (self.alive_flags.items, 0..) |alive, index| {
             if (!alive) continue;
             const entity = EntityHandle{ .index = @intCast(index), .generation = self.generations.items[index] };
-            _ = self.despawn(entity) catch unreachable;
+            // Every entity goes, so the relation target policies (cascade, reject) do not apply here.
+            _ = self.despawnUnchecked(entity) catch unreachable;
         }
     }
 
@@ -549,6 +566,7 @@ pub const World = struct {
                 word.* = 0;
             }
             self.alive_flags.items[index] = false;
+            self.removeGuidEntry(self.guids.items[index]);
             self.visibility_gates.items[index] = null;
             var low = (self.generations.items[index] +% 1) & 0x00FF_FFFF;
             if (low == 0) low = 1;
@@ -636,7 +654,12 @@ pub const World = struct {
 
     /// Computes the deterministic `ComponentTypeId` hash from `@typeName(T)`.
     pub fn comptimeTypeId(comptime T: type) ComponentTypeId {
-        return dynamicTypeId(@typeName(T));
+        // Forced to compile time: typed lookups (`get`, `has`, `set`, queries) would otherwise hash the type
+        // name on every call when the optimizer does not fold the hash.
+        return comptime blk: {
+            @setEvalBranchQuota(100_000);
+            break :blk dynamicTypeId(@typeName(T));
+        };
     }
 
     /// Returns the stable runtime descriptor for a Zig component, including its lifecycle hooks.
@@ -664,13 +687,17 @@ pub const World = struct {
 
     /// Registers Zig component type `T` and returns its `ComponentTypeId` (idempotent if layout matches).
     pub fn registerComponent(self: *World, comptime T: type) !ComponentTypeId {
-        return self.registerComponentDesc(componentDescriptor(T));
+        return self.registerComponentDescWithId(componentDescriptor(T), comptimeTypeId(T));
     }
 
     /// Registers or validates a component pool from `desc`, rejecting invalid alignments,
     /// layout/hook mismatches, or new pool allocation during queries/parallel phases.
     pub fn registerComponentDesc(self: *World, desc: ComponentDescriptor) !ComponentTypeId {
-        const tid = dynamicTypeId(desc.name);
+        return self.registerComponentDescWithId(desc, dynamicTypeId(desc.name));
+    }
+
+    /// `registerComponentDesc` with `tid == dynamicTypeId(desc.name)` already computed.
+    fn registerComponentDescWithId(self: *World, desc: ComponentDescriptor, tid: ComponentTypeId) !ComponentTypeId {
         const safe_align = if (desc.alignment == 0) 1 else desc.alignment;
         if (!std.math.isPowerOfTwo(safe_align)) return error.InvalidComponentAlignment;
         if (safe_align > max_component_alignment) return error.UnsupportedComponentAlignment;
@@ -826,10 +853,26 @@ pub const World = struct {
     /// Pre-allocates bookkeeping so `n` future despawns cannot hit OutOfMemory.
     pub fn reserveDespawns(self: *World, n: usize) !void {
         try self.checkMutable();
+        // Rebuild first: a later spawn would otherwise rebuild the list and could drop the reserved capacity.
+        try self.rebuildFreeIndicesIfNeeded();
         try self.free_indices.ensureUnusedCapacity(self.allocator, n);
         for (self.pool_list.items) |pool| {
             if (pool.tracked) try pool.removed_log.ensureUnusedCapacity(self.allocator, n);
         }
+    }
+
+    /// Reserves slot bookkeeping for `n` spawns that may each need a fresh slot, so those spawns cannot
+    /// run out of memory. Reserved capacity is not observable: entity state, generations and GUIDs are
+    /// unchanged. Used by `CommandBuffer.apply` before its first visible mutation.
+    pub fn reserveSpawns(self: *World, n: usize) !void {
+        try self.checkMutable();
+        try self.rebuildFreeIndicesIfNeeded();
+        try self.generations.ensureUnusedCapacity(self.allocator, n);
+        try self.alive_flags.ensureUnusedCapacity(self.allocator, n);
+        try self.visibility_gates.ensureUnusedCapacity(self.allocator, n);
+        try self.guids.ensureUnusedCapacity(self.allocator, n);
+        try self.guid_to_entity.ensureUnusedCapacity(self.allocator, @intCast(n));
+        try self.membership.ensureUnusedCapacity(self.allocator, try std.math.mul(usize, n, self.membership_words));
     }
 
     /// Reserves removal history for `additional` individual component removals.
@@ -902,6 +945,7 @@ pub const World = struct {
     fn spawnWithVisibilityGate(self: *World, gate: ?*VisibilityGate) !EntityHandle {
         try self.checkMutable();
         try self.rebuildFreeIndicesIfNeeded();
+        try self.guid_to_entity.ensureUnusedCapacity(self.allocator, 1);
 
         if (self.free_indices.pop()) |idx| {
             const guid = self.next_guid;
@@ -910,6 +954,7 @@ pub const World = struct {
             self.alive_flags.items[idx] = true;
             self.visibility_gates.items[idx] = gate;
             self.guids.items[idx] = guid;
+            self.putGuidEntryAssumeCapacity(guid, .{ .index = idx, .generation = gen });
             self.entity_count += 1;
             return .{ .index = idx, .generation = gen };
         }
@@ -918,6 +963,7 @@ pub const World = struct {
         try self.alive_flags.ensureUnusedCapacity(self.allocator, 1);
         try self.visibility_gates.ensureUnusedCapacity(self.allocator, 1);
         try self.guids.ensureUnusedCapacity(self.allocator, 1);
+        try self.guid_to_entity.ensureUnusedCapacity(self.allocator, 1);
         try self.membership.ensureUnusedCapacity(self.allocator, self.membership_words);
 
         const guid = self.next_guid;
@@ -928,15 +974,54 @@ pub const World = struct {
         self.alive_flags.appendAssumeCapacity(true);
         self.visibility_gates.appendAssumeCapacity(gate);
         self.guids.appendAssumeCapacity(guid);
+        self.putGuidEntryAssumeCapacity(guid, .{ .index = idx, .generation = self.generations.items[idx] });
         self.entity_count += 1;
         return .{ .index = idx, .generation = self.gen_tag | 1 };
     }
 
     /// Runs removal/despawn hooks and despawn observers, erases components, bumps generation, and
-    /// recycles the entity slot; returns `false` if `entity` is not alive.
+    /// recycles the entity slot; returns `false` if `entity` is not alive. Relation target policies apply first
+    /// (see `core/relationships.zig`): a `.cascade` relation also despawns the sources of `entity`, transitively, and a
+    /// `.reject` relation refuses the despawn with `error.RelationshipTargetInUse` while `entity` has such a source.
+    /// The whole plan is checked and its capacity reserved before the first change, so a refusal or an allocation
+    /// failure leaves the World unchanged. While the relation registry is frozen (a transactional sub-app tick), a
+    /// despawn that would remove relation edges is refused with `error.RelationRemovalRefused`. Nothing changes then.
     pub fn despawn(self: *World, entity: EntityHandle) !bool {
         try self.checkMutable();
         if (!self.isAlive(entity)) return false;
+        if (!self.relations.hasTargetPolicyEdges(entity)) return self.despawnUnchecked(entity);
+        return self.despawnWithTargetPolicies(entity);
+    }
+
+    /// Commits one handle from a relationship-aware despawn plan after the caller has validated
+    /// the complete command batch and reserved its storage. The caller must preserve the plan's
+    /// source-before-target order and must not interleave structural world mutations.
+    pub fn despawnPrepared(self: *World, entity: EntityHandle) !bool {
+        try self.checkMutable();
+        return self.despawnUnchecked(entity);
+    }
+
+    /// Despawns `root` together with the entities its target policies remove (see `Registry.planTargetDespawn`).
+    fn despawnWithTargetPolicies(self: *World, root: EntityHandle) !bool {
+        var removals: std.ArrayList(EntityHandle) = .empty;
+        defer removals.deinit(self.allocator);
+        try self.relations.planTargetDespawn(self.allocator, root, &removals);
+        if (self.relations.removals_frozen) return error.RelationRemovalRefused;
+        try self.reserveDespawns(removals.items.len);
+        // The plan lists the root first and each source after its target, so the reverse order despawns sources first.
+        var index = removals.items.len;
+        while (index > 0) {
+            index -= 1;
+            _ = try self.despawnUnchecked(removals.items[index]);
+        }
+        return true;
+    }
+
+    /// The despawn itself, without the target policies: the frozen check, hooks, observers, component erasure and slot
+    /// recycling. Returns `false` when `entity` is not alive, which also covers an entity a hook already despawned.
+    fn despawnUnchecked(self: *World, entity: EntityHandle) !bool {
+        if (!self.isAlive(entity)) return false;
+        if (self.relations.removals_frozen and self.relations.hasEdgesOf(entity)) return error.RelationRemovalRefused;
 
         try self.free_indices.ensureUnusedCapacity(self.allocator, 1);
 
@@ -973,6 +1058,7 @@ pub const World = struct {
             word.* = 0;
         }
 
+        self.removeGuidEntry(self.guids.items[entity.index]);
         self.alive_flags.items[entity.index] = false;
         self.visibility_gates.items[entity.index] = null;
         // Only the low 24 bits count; the world tag stays put.
@@ -1007,10 +1093,55 @@ pub const World = struct {
         self.visibility_gates.items[entity.index] = gate;
     }
 
+    /// Returns the visibility gate a live entity is assigned to, or null when it has none or is dead.
+    pub fn visibilityGateOf(self: *const World, entity: EntityHandle) ?*VisibilityGate {
+        if (!self.isAlive(entity)) return null;
+        return self.visibility_gates.items[entity.index];
+    }
+
     /// Returns the persistent `EntityGuid` of a live entity, or `null` if dead or invalid.
     pub fn getGuid(self: *const World, entity: EntityHandle) ?EntityGuid {
         if (!self.isAlive(entity)) return null;
         return self.guids.items[entity.index];
+    }
+
+    /// Returns the live entity carrying `guid`, or null when the GUID is stale or belongs to another World.
+    /// Lookup is expected O(1); each World maintains its own index across spawn, despawn, restore and rollback.
+    pub fn findByGuid(self: *const World, guid: EntityGuid) ?EntityHandle {
+        const entity = self.guid_to_entity.get(guid) orelse return null;
+        return if (self.isAlive(entity) and self.guids.items[entity.index] == guid) entity else null;
+    }
+
+    /// Removes `guid` from the GUID index without allocating. The removal leaves a tombstone that
+    /// `putGuidEntryAssumeCapacity` purges later.
+    fn removeGuidEntry(self: *World, guid: EntityGuid) void {
+        if (self.guid_to_entity.remove(guid)) self.guid_tombstones += 1;
+    }
+
+    /// Inserts into the GUID index; the caller reserved the capacity. Zig's hash map leaves a tombstone for every
+    /// removal and does not count it against the free capacity, so it never regrows to drop them. GUIDs are never
+    /// reused, so spawn/despawn churn would otherwise turn every free slot into a tombstone, and each spawn and each
+    /// missed lookup would probe the whole table. Before an insert, the map is rehashed in place (no allocation, same
+    /// capacity) once tombstones reach half of the slots without a live entry, which keeps the amortized cost per
+    /// removal O(1). Purging here rather than on removal keeps mass despawns free of rehashes.
+    fn putGuidEntryAssumeCapacity(self: *World, guid: EntityGuid, entity: EntityHandle) void {
+        if (self.guid_tombstones != 0 and
+            self.guid_tombstones * 2 >= self.guid_to_entity.capacity() - self.guid_to_entity.count())
+        {
+            self.guid_to_entity.rehash(std.hash_map.AutoContext(EntityGuid){});
+            self.guid_tombstones = 0;
+        }
+        self.guid_to_entity.putAssumeCapacity(guid, entity);
+    }
+
+    fn rebuildGuidIndexAssumeCapacity(self: *World) void {
+        self.guid_to_entity.clearRetainingCapacity();
+        self.guid_tombstones = 0;
+        for (self.alive_flags.items, 0..) |alive, index| {
+            if (!alive) continue;
+            const entity = EntityHandle{ .index = @intCast(index), .generation = self.generations.items[index] };
+            self.guid_to_entity.putAssumeCapacity(self.guids.items[index], entity);
+        }
     }
 
     /// Returns the next GUID value the world will allocate.
@@ -1067,7 +1198,12 @@ pub const World = struct {
             next_guid = @max(next_guid, after_guid);
         }
 
-        for (records) |record| self.guids.items[record.entity.index] = record.guid;
+        try self.guid_to_entity.ensureUnusedCapacity(self.allocator, @intCast(records.len));
+        for (records) |record| self.removeGuidEntry(self.guids.items[record.entity.index]);
+        for (records) |record| {
+            self.guids.items[record.entity.index] = record.guid;
+            self.putGuidEntryAssumeCapacity(record.guid, record.entity);
+        }
         self.next_guid = next_guid;
     }
 
@@ -1270,6 +1406,7 @@ pub const World = struct {
             try self.membership.ensureUnusedCapacity(self.allocator, membership_extra);
         }
         try self.free_indices.ensureUnusedCapacity(self.allocator, count);
+        try self.guid_to_entity.ensureUnusedCapacity(self.allocator, @intCast(count));
         return new_slots;
     }
 
@@ -1309,10 +1446,12 @@ pub const World = struct {
             i -= 1;
             const entity = handles[i];
             self.entity_count -= 1;
+            self.removeGuidEntry(self.guids.items[entity.index]);
             if (i < reused) {
                 self.alive_flags.items[entity.index] = false;
                 self.visibility_gates.items[entity.index] = null;
                 self.guids.items[entity.index] = prior_guids[i];
+                self.putGuidEntryAssumeCapacity(prior_guids[i], entity);
                 self.free_indices.appendAssumeCapacity(entity.index);
             } else {
                 std.debug.assert(entity.index == self.generations.items.len - 1);
@@ -1404,6 +1543,35 @@ pub const World = struct {
         return pool.has(entity);
     }
 
+    /// Iterates the component type ids stored on one entity, in pool registration order.
+    pub const ComponentTypeIterator = struct {
+        world: *const World,
+        row: []const u64,
+        word: usize = 0,
+        bits: u64,
+
+        /// Returns the next stored component type id, or null when the entity has no more components.
+        pub fn next(self: *ComponentTypeIterator) ?ComponentTypeId {
+            while (self.bits == 0) {
+                self.word += 1;
+                if (self.word >= self.row.len) return null;
+                self.bits = self.row[self.word];
+            }
+            const bit = @ctz(self.bits);
+            self.bits &= self.bits - 1;
+            return self.world.pool_list.items[self.word * 64 + bit].type_id;
+        }
+    };
+
+    /// Iterates the component type ids currently stored on `entity`. A dead entity yields nothing. The iterator
+    /// reads the membership bitset, so it is invalidated by any structural mutation.
+    pub fn componentTypesOf(self: *const World, entity: EntityHandle) ComponentTypeIterator {
+        if (!self.isAlive(entity)) return .{ .world = self, .row = &.{}, .bits = 0 };
+        const start = @as(usize, entity.index) * self.membership_words;
+        const row = self.membership.items[start..][0..self.membership_words];
+        return .{ .world = self, .row = row, .bits = row[0] };
+    }
+
     /// Removes component `T` from `entity`, firing `onRemove` and logging tracked removals; returns `false` if absent.
     pub fn remove(self: *World, entity: EntityHandle, comptime T: type) !bool {
         try self.checkMutable();
@@ -1434,6 +1602,197 @@ pub const World = struct {
     pub fn query(self: *World, comptime spec: anytype) !Query(spec) {
         if (self.despawn_observer_dispatch_depth > 0) return error.QueryDuringDespawnObserver;
         return Query(spec).init(self);
+    }
+
+    /// Clones `plan.roots`, and their descendants when requested, with the components and relationships the plan
+    /// selects. Returns the old -> new mapping, which the caller owns and frees with `CloneResult.deinit`; the cloned
+    /// entities stay alive. Source entities are not changed. A failed clone creates no entities. Hidden entities are
+    /// cloned like visible ones, and each copy shares its source's visibility gate. A stored reference to an entity
+    /// that is no longer alive is never copied: the clone writes `EntityHandle.invalid` for it under `.keep_external`
+    /// and `.clear`, and fails with `error.StaleExternalReference` under `.error`. See `core/entity_clone.zig` for
+    /// the component rules, external-reference policy and rollback guarantees.
+    pub fn cloneEntities(self: *World, allocator: std.mem.Allocator, plan: entity_clone.EntityClonePlan) !entity_clone.CloneResult {
+        return entity_clone.clone(self, allocator, plan);
+    }
+
+    /// Restorable copy of a world's entity, component and change-detection state, used to roll a failed tick back.
+    /// `capture` copies the state into buffers the snapshot keeps between calls, so a steady capture/restore cycle
+    /// allocates nothing once those buffers have grown. `restore` puts the world back to the captured state without
+    /// allocating.
+    ///
+    /// Covered: entity generations and liveness, free list, GUIDs, visibility gates, pending entity references, and
+    /// every pool's storage, change records and removal log. Membership bits are derived from the pools and are rebuilt
+    /// on restore. A pool registered after the capture is emptied and keeps its index.
+    ///
+    /// Relation edges: the snapshot records every edge of each relationship (source, target, and the relationship's
+    /// stable id) and its detach marks. Restoring removes the edges added after the capture, so the captured edges come
+    /// back exactly, in order and with their marks. That needs the registry to refuse removals (`Registry.removals_frozen`,
+    /// which a transactional sub-app tick sets): a removed edge would need an allocation to come back, and restore cannot
+    /// allocate. A safe build checks that the captured edges are still a prefix of the live ones.
+    ///
+    /// Not covered: the change-detection tick (it stays monotonic, so change stamps never repeat), despawn observer
+    /// callbacks and component hooks. Those are side effects, not component storage.
+    pub const Snapshot = struct {
+        allocator: std.mem.Allocator,
+        generations: std.ArrayList(u32) = .empty,
+        alive_flags: std.ArrayList(bool) = .empty,
+        visibility_gates: std.ArrayList(?*VisibilityGate) = .empty,
+        free_indices: std.ArrayList(u32) = .empty,
+        free_list_rebuild_needed: bool = false,
+        guids: std.ArrayList(EntityGuid) = .empty,
+        next_guid: u128 = 1,
+        pending_entity_references: std.ArrayList(PendingEntityReference) = .empty,
+        entity_count: usize = 0,
+        /// One copy per pool, indexed by `ComponentPool.pool_index`.
+        pools: std.ArrayList(PoolCopy) = .empty,
+        /// Every edge and the detach marks of each relationship, from `relationships.Registry.captureState`.
+        relation_sets: std.ArrayListUnmanaged(relationships.SetCopy) = .empty,
+
+        const PoolCopy = struct {
+            tracked: bool = false,
+            sparse: std.ArrayList(u32) = .empty,
+            dense_entities: std.ArrayList(EntityHandle) = .empty,
+            dense_bytes: std.array_list.Aligned(u8, .@"64") = .empty,
+            added_ticks: std.ArrayList(u64) = .empty,
+            changed_ticks: std.ArrayList(u64) = .empty,
+            removed_log: std.ArrayList(RemovedRecord) = .empty,
+
+            fn deinit(self: *PoolCopy, allocator: std.mem.Allocator) void {
+                self.sparse.deinit(allocator);
+                self.dense_entities.deinit(allocator);
+                self.dense_bytes.deinit(allocator);
+                self.added_ticks.deinit(allocator);
+                self.changed_ticks.deinit(allocator);
+                self.removed_log.deinit(allocator);
+            }
+        };
+
+        /// Creates an empty snapshot whose buffers use `allocator`. It holds no memory until the first `capture`.
+        pub fn init(allocator: std.mem.Allocator) Snapshot {
+            return .{ .allocator = allocator };
+        }
+
+        /// Frees every buffer. The snapshot must not be restored afterwards.
+        pub fn deinit(self: *Snapshot) void {
+            const allocator = self.allocator;
+            self.generations.deinit(allocator);
+            self.alive_flags.deinit(allocator);
+            self.visibility_gates.deinit(allocator);
+            self.free_indices.deinit(allocator);
+            self.guids.deinit(allocator);
+            self.pending_entity_references.deinit(allocator);
+            for (self.pools.items) |*copy| copy.deinit(allocator);
+            self.pools.deinit(allocator);
+            for (self.relation_sets.items) |*copy| copy.deinit(allocator);
+            self.relation_sets.deinit(allocator);
+        }
+
+        /// Copies the state of `world` into this snapshot, replacing an earlier capture. Allocates only while the
+        /// buffers grow. On `error.OutOfMemory` the world is untouched, and the snapshot must not be restored.
+        pub fn capture(self: *Snapshot, world: *const World) !void {
+            const allocator = self.allocator;
+            try copyItems(allocator, &self.generations, world.generations.items);
+            try copyItems(allocator, &self.alive_flags, world.alive_flags.items);
+            try copyItems(allocator, &self.visibility_gates, world.visibility_gates.items);
+            try copyItems(allocator, &self.free_indices, world.free_indices.items);
+            self.free_list_rebuild_needed = world.free_list_rebuild_needed;
+            try copyItems(allocator, &self.guids, world.guids.items);
+            self.next_guid = world.next_guid;
+            try copyItems(allocator, &self.pending_entity_references, world.pending_entity_references.items);
+            self.entity_count = world.entity_count;
+            try world.relations.captureState(allocator, &self.relation_sets);
+
+            // Pools are never removed, so the copy list only grows to match the registered pools.
+            while (self.pools.items.len < world.pool_list.items.len) try self.pools.append(allocator, .{});
+            for (world.pool_list.items, self.pools.items[0..world.pool_list.items.len]) |pool, *copy| {
+                copy.tracked = pool.tracked;
+                try copyItems(allocator, &copy.sparse, pool.sparse.items);
+                try copyItems(allocator, &copy.dense_entities, pool.dense_entities.items);
+                try copyItems(allocator, &copy.dense_bytes, pool.dense_bytes.items);
+                try copyItems(allocator, &copy.added_ticks, pool.added_ticks.items);
+                try copyItems(allocator, &copy.changed_ticks, pool.changed_ticks.items);
+                try copyItems(allocator, &copy.removed_log, pool.removed_log.items);
+            }
+        }
+
+        /// Puts `world` back to the captured state. Does not allocate: capacity never shrinks while a tick runs, so the
+        /// world's buffers already have room for everything captured. Call it only on a world that is not being
+        /// iterated, and only after `capture` succeeded for that world.
+        pub fn restore(self: *const Snapshot, world: *World) void {
+            world.relations.restoreState(self.relation_sets.items);
+            for (world.pool_list.items, 0..) |pool, index| {
+                if (index < self.pools.items.len) {
+                    restorePool(pool, &self.pools.items[index]);
+                } else {
+                    emptyPool(pool);
+                }
+            }
+            restoreItems(&world.generations, self.generations.items);
+            restoreItems(&world.alive_flags, self.alive_flags.items);
+            restoreItems(&world.visibility_gates, self.visibility_gates.items);
+            restoreItems(&world.free_indices, self.free_indices.items);
+            world.free_list_rebuild_needed = self.free_list_rebuild_needed;
+            restoreItems(&world.guids, self.guids.items);
+            world.rebuildGuidIndexAssumeCapacity();
+            world.next_guid = self.next_guid;
+            restoreItems(&world.pending_entity_references, self.pending_entity_references.items);
+            world.entity_count = self.entity_count;
+            world.rebuildMembership();
+        }
+
+        /// Replaces the contents of `dst` with `src`, allocating only when `dst` must grow.
+        fn copyItems(allocator: std.mem.Allocator, dst: anytype, src: anytype) !void {
+            dst.clearRetainingCapacity();
+            try dst.appendSlice(allocator, src);
+        }
+
+        /// Replaces the contents of `dst` with `saved` without allocating. The caller guarantees the capacity.
+        fn restoreItems(dst: anytype, saved: anytype) void {
+            std.debug.assert(dst.capacity >= saved.len);
+            dst.clearRetainingCapacity();
+            dst.appendSliceAssumeCapacity(saved);
+        }
+
+        /// Restores the sparse index to `saved`. The live length is kept, with absent entries past `saved`, so no
+        /// index that was valid before the restore becomes out of range.
+        fn restoreSparse(sparse: *std.ArrayList(u32), saved: []const u32) void {
+            const live_len = sparse.items.len;
+            restoreItems(sparse, saved);
+            if (live_len > saved.len) sparse.appendNTimesAssumeCapacity(ABSENT_INDEX, live_len - saved.len);
+        }
+
+        fn restorePool(pool: *ComponentPool, copy: *const PoolCopy) void {
+            pool.tracked = copy.tracked;
+            restoreSparse(&pool.sparse, copy.sparse.items);
+            restoreItems(&pool.dense_entities, copy.dense_entities.items);
+            restoreItems(&pool.dense_bytes, copy.dense_bytes.items);
+            restoreItems(&pool.added_ticks, copy.added_ticks.items);
+            restoreItems(&pool.changed_ticks, copy.changed_ticks.items);
+            restoreItems(&pool.removed_log, copy.removed_log.items);
+        }
+
+        /// Empties a pool that did not exist at capture time. It stays registered, with every index absent.
+        fn emptyPool(pool: *ComponentPool) void {
+            pool.tracked = false;
+            @memset(pool.sparse.items, ABSENT_INDEX);
+            pool.dense_entities.clearRetainingCapacity();
+            pool.dense_bytes.clearRetainingCapacity();
+            pool.added_ticks.clearRetainingCapacity();
+            pool.changed_ticks.clearRetainingCapacity();
+            pool.removed_log.clearRetainingCapacity();
+        }
+    };
+
+    /// Rebuilds the membership bitset from the pools, so it agrees with them after `Snapshot.restore`. Assumes the
+    /// membership capacity already covers the restored slot count, which holds because capacity never shrinks.
+    fn rebuildMembership(self: *World) void {
+        const size = self.generations.items.len * self.membership_words;
+        std.debug.assert(self.membership.capacity >= size);
+        self.membership.clearRetainingCapacity();
+        self.membership.appendNTimesAssumeCapacity(0, size);
+        for (self.pool_list.items) |pool| {
+            for (pool.dense_entities.items) |entity| self.markMember(entity.index, pool);
+        }
     }
 };
 

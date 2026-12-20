@@ -1,0 +1,19 @@
+.{
+    .name = .my_game,
+    .version = "0.1.0",
+    .fingerprint = 0xe30c18d8500cb450,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "assets",
+        "build",
+        "licenses",
+        "LICENSE",
+        ".agents",
+        "README.md",
+        ".gitignore",
+    },
+}

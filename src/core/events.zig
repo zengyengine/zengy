@@ -413,6 +413,19 @@ pub const EventBus = struct {
         self.prepared_posts.appendAssumeCapacity(event);
     }
 
+    /// Returns how many events the prepared batch currently holds. Indices for `patchPreparedEntityHandle`
+    /// are taken from this count just before a `preparePost` call.
+    pub fn preparedPostCount(self: *const EventBus) usize {
+        return self.prepared_posts.items.len;
+    }
+
+    /// Rewrites the entity handle of prepared event `index` without allocating. Used by `CommandBuffer.apply`
+    /// to replace a pending spawn handle once the spawn step has resolved it.
+    pub fn patchPreparedEntityHandle(self: *EventBus, index: usize, entity_handle: u64) void {
+        std.debug.assert(self.prepared_allocator != null);
+        self.prepared_posts.items[index].entity_handle = entity_handle;
+    }
+
     /// Publishes every event in the prepared batch without allocating.
     pub fn commitPreparedPosts(self: *EventBus) void {
         std.debug.assert(self.prepared_allocator != null);
@@ -541,6 +554,11 @@ pub const EventBus = struct {
             self.total_drained += 1;
         }
         return count;
+    }
+
+    /// Returns whether callbacks are currently being dispatched by `drain()`.
+    pub fn isDraining(self: *const EventBus) bool {
+        return self.dispatch_depth > 0;
     }
 
     /// Returns the number of queued events awaiting `drain()` (or buffered in an attached `EventPostBuffer`).

@@ -4,6 +4,7 @@ struct VolCompositeParams {
     cam_pos: vec4<f32>,
     vol_size_dist: vec4<f32>,
     fog_color_density: vec4<f32>,
+    fog_extra: vec4<f32>,
 }
 
 struct FragmentOutput {
@@ -99,8 +100,8 @@ fn main_1() {
         local = 1f;
     } else {
         let _e46 = global.fog_color_density;
-        let _e51 = dist_here;
-        local = exp((-(max(_e46.w, 0f)) * max(_e51, 0f)));
+        let eff_dist = max(dist_here - max(global.fog_extra.x, 0.0), 0.0);
+        local = exp((-(max(_e46.w, 0f)) * eff_dist));
     }
     let _e57 = local;
     T = _e57;

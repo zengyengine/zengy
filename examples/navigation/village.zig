@@ -138,4 +138,12 @@ pub fn main() !void {
         "village: {d} NPCs, {d} arrived, {d} following (average {d:.2} m away), {d} waiting, {d} blocked, average distance to shops {d:.2} m; debug mesh edges {d} (complete: {})\n",
         .{ npc_count, arrived, following, if (following == 0) 0 else following_distance_sum / @as(f32, @floatFromInt(following)), waiting_for_path, blocked, distance_sum / npc_count, debug_result.lines_written, debug_result.complete },
     );
+
+    // Smoke contract (fixed timestep, mock backend, deterministic obstacles): every NPC reaches a shop,
+    // none is blocked or waiting for a path, the average stop distance is within the arrival radius,
+    // and the debug mesh export is complete. A regression in Navigation, Character or the scene
+    // composition fails the `run-village` step instead of only changing the printed numbers.
+    if (arrived != npc_count or following != 0 or waiting_for_path != 0 or blocked != 0) return error.VillageAgentsDidNotArrive;
+    if (distance_sum / npc_count > 1.0) return error.VillageAverageDistanceTooLarge;
+    if (!debug_result.complete) return error.VillageDebugMeshIncomplete;
 }

@@ -1,7 +1,8 @@
 //! Anti-aliased TrueType Font Atlas (`official.text`).
 //!
 //! Bakes an embedded TTF font (such as `FiraSans-Regular.ttf`) into an RGBA8
-//! alpha-masked glyph atlas using `stb_truetype` with proportional advances.
+//! alpha-masked glyph atlas using `stb_truetype` with proportional advances. Layout walks Unicode code points
+//! independently: it does not perform script shaping, kerning, grapheme clustering or bidirectional reordering.
 
 const std = @import("std");
 const graphics = @import("graphics");

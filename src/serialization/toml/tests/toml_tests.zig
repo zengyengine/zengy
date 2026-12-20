@@ -55,3 +55,14 @@ test "game manifest explicitly selects language and UI format" {
     try testing.expectEqual(@as(usize, 1), manifest.plugins.len);
     try testing.expectEqualStrings("solver", manifest.plugins[0]);
 }
+
+test "game manifest falls back to the default size for a width or height past u32" {
+    var manifest = try toml_format.TomlService.parseGameManifest(testing.allocator,
+        \\[game]
+        \\width = 5000000000
+        \\height = 4294967296
+    );
+    defer manifest.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 1280), manifest.width);
+    try testing.expectEqual(@as(u32, 720), manifest.height);
+}

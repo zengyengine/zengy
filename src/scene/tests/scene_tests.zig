@@ -21,7 +21,7 @@ test "Transform2D parent-child propagation and SceneSnapshot restore" {
 
     const child = try app.world.spawn();
     try app.world.set(child, scene.Transform2D, .{ .x = 25, .y = -10 });
-    try app.world.set(child, scene.Parent, .{ .entity = parent });
+    try scene.graph.reparent(&app.world, child, parent, .{});
 
     try app.tick(1.0 / 60.0);
 
@@ -47,7 +47,7 @@ test "Transform2D parent-child propagation and SceneSnapshot restore" {
     while (rq.next()) |row| {
         const g = restored_world.getGuid(row.entity).?;
         if (g == child_guid_orig) {
-            const p_comp = restored_world.getConst(row.entity, scene.Parent).?;
+            const p_comp = scene.graph.parentView(&restored_world, row.entity).?;
             try testing.expectEqual(parent_guid_orig, restored_world.getGuid(p_comp.entity).?);
             found_parent_link = true;
         }
@@ -124,6 +124,38 @@ test "editable scene document validates references, serializes, and round-trips 
     placements[0].parent_id = "village.house.blacksmith.door";
     placements[1].parent_id = "village.house.blacksmith";
     try testing.expectError(error.ParentCycle, authoring.validateSceneDocument(testing.allocator, &document));
+}
+
+test "scene document normalisation fills defaults and keeps every stable placement ID" {
+    // Authored text omits the format tag and every default transform; normalising must add them without touching IDs.
+    const authored =
+        \\{"source_uri":"project://village/blacksmith.glb#Scene0",
+        \\ "placements":[
+        \\   {"id":"village.house.blacksmith","source_node_id":"village.blacksmith.root","prefab_uri":"project://prefabs/house.prefab.json"},
+        \\   {"id":"village.house.blacksmith.door","parent_id":"village.house.blacksmith","asset_uri":"project://village/blacksmith.glb#Scene0"}]}
+    ;
+    var first = try authoring.parseSceneDocument(testing.allocator, authored);
+    defer first.deinit();
+    try testing.expectEqualStrings(authoring.scene_document_format, first.value.format);
+    try testing.expectEqual(@as(f32, 1), first.value.placements[0].transform.scale[0]);
+
+    const canonical = try authoring.encodeSceneDocument(testing.allocator, &first.value);
+    defer testing.allocator.free(canonical);
+    var second = try authoring.parseSceneDocument(testing.allocator, canonical);
+    defer second.deinit();
+
+    try testing.expectEqual(first.value.placements.len, second.value.placements.len);
+    for (first.value.placements, second.value.placements) |before, after| {
+        try testing.expectEqualStrings(before.id, after.id);
+        if (before.parent_id) |parent| try testing.expectEqualStrings(parent, after.parent_id.?) else try testing.expect(after.parent_id == null);
+        if (before.source_node_id) |source| try testing.expectEqualStrings(source, after.source_node_id.?) else try testing.expect(after.source_node_id == null);
+    }
+    try testing.expectEqualStrings("project://prefabs/house.prefab.json", second.value.placements[0].prefab_uri.?);
+
+    // Normalised output is a fixed point: encoding it again yields the same bytes.
+    const again = try authoring.encodeSceneDocument(testing.allocator, &second.value);
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings(canonical, again);
 }
 
 test "scene document asset resolver reports missing prefab and collision dependencies" {
@@ -322,15 +354,15 @@ test "Transform2D propagates parent rotation + scale and breaks Parent cycles sa
     // Child at local (5, 0) -> scaled (10, 0) -> rotated 90 deg (0, 10) -> world (10, 10)
     const c = try app.world.spawn();
     try app.world.set(c, scene.Transform2D, .{ .x = 5, .y = 0 });
-    try app.world.set(c, scene.Parent, .{ .entity = p });
+    try scene.graph.reparent(&app.world, c, p, .{});
 
-    // Cycle pair A <-> B must not explode coordinates
+    // A is a child of B; the reverse link would close a cycle and is rejected, so B stays a root.
     const a = try app.world.spawn();
     const b = try app.world.spawn();
     try app.world.set(a, scene.Transform2D, .{ .x = 3, .y = 4 });
     try app.world.set(b, scene.Transform2D, .{ .x = 7, .y = 8 });
-    try app.world.set(a, scene.Parent, .{ .entity = b });
-    try app.world.set(b, scene.Parent, .{ .entity = a });
+    try scene.graph.reparent(&app.world, a, b, .{});
+    try testing.expectError(error.HierarchyCycle, scene.graph.reparent(&app.world, b, a, .{}));
 
     try app.tick(1.0 / 60.0);
 
@@ -339,12 +371,13 @@ test "Transform2D propagates parent rotation + scale and breaks Parent cycles sa
     try testing.expectApproxEqAbs(@as(f32, 10.0), ct.world_y, 0.001);
     try testing.expectApproxEqAbs(@as(f32, 2.0), ct.world_scale_x, 0.001);
 
+    // World of A = world of B (7, 8) plus its local (3, 4).
     const at = app.world.getConst(a, scene.Transform2D).?;
-    try testing.expectApproxEqAbs(@as(f32, 3.0), at.world_x, 0.001);
-    try testing.expectApproxEqAbs(@as(f32, 4.0), at.world_y, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 10.0), at.world_x, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 12.0), at.world_y, 0.001);
 }
 
-test "Transform2D propagation resolves deep chains once and keeps cycle descendants local" {
+test "Transform2D propagation resolves deep chains once and rejects cycle links" {
     var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
     defer app.deinit();
     try app.registerModule(scene.module());
@@ -355,27 +388,27 @@ test "Transform2D propagation resolves deep chains once and keeps cycle descenda
     for (1..depth) |_| {
         const e = try app.world.spawn();
         try app.world.set(e, scene.Transform2D, .{ .x = 1 });
-        try app.world.set(e, scene.Parent, .{ .entity = prev });
+        try scene.graph.reparent(&app.world, e, prev, .{});
         prev = e;
     }
 
-    // A two-node cycle plus a child hanging off it: all fall back to local values.
+    // A is a child of B; the reverse link is a cycle and is rejected. C hangs off A.
     const a = try app.world.spawn();
     const b = try app.world.spawn();
     const c = try app.world.spawn();
     try app.world.set(a, scene.Transform2D, .{ .x = 10 });
     try app.world.set(b, scene.Transform2D, .{ .x = 20 });
     try app.world.set(c, scene.Transform2D, .{ .x = 30 });
-    try app.world.set(a, scene.Parent, .{ .entity = b });
-    try app.world.set(b, scene.Parent, .{ .entity = a });
-    try app.world.set(c, scene.Parent, .{ .entity = a });
+    try scene.graph.reparent(&app.world, a, b, .{});
+    try testing.expectError(error.HierarchyCycle, scene.graph.reparent(&app.world, b, a, .{}));
+    try scene.graph.reparent(&app.world, c, a, .{});
 
     try app.tick(1.0 / 60.0);
 
     try testing.expectApproxEqAbs(@as(f32, depth), app.world.getConst(prev, scene.Transform2D).?.world_x, 0.001);
-    try testing.expectApproxEqAbs(@as(f32, 10), app.world.getConst(a, scene.Transform2D).?.world_x, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 30), app.world.getConst(a, scene.Transform2D).?.world_x, 0.001);
     try testing.expectApproxEqAbs(@as(f32, 20), app.world.getConst(b, scene.Transform2D).?.world_x, 0.001);
-    try testing.expectApproxEqAbs(@as(f32, 30), app.world.getConst(c, scene.Transform2D).?.world_x, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 60), app.world.getConst(c, scene.Transform2D).?.world_x, 0.001);
 }
 
 const graph = scene.graph;
@@ -458,23 +491,38 @@ test "SceneGraph despawn policies" {
     try testing.expect(w.isAlive(leaf1));
 }
 
-test "SceneGraph rebuildLinks repairs links from raw Parent components and breaks cycles" {
+test "SceneGraph raw World.despawn of a middle node leaves its children without a parent link" {
     var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
     defer app.deinit();
     try app.registerModule(scene.module());
     const w = &app.world;
 
-    const p = try spawnNode(w, 0);
-    const k = try spawnNode(w, 0);
-    const x = try spawnNode(w, 0);
-    const y = try spawnNode(w, 0);
-    try w.set(k, scene.Parent, .{ .entity = p });
-    try w.set(x, scene.Parent, .{ .entity = y });
-    try w.set(y, scene.Parent, .{ .entity = x });
-    try graph.rebuildLinks(w);
-    try testing.expectEqual(@as(usize, 1), graph.childCount(w, p));
-    // Exactly one edge of the 2-cycle survives.
-    try testing.expectEqual(@as(usize, 1), graph.childCount(w, x) + graph.childCount(w, y));
+    // root -> mid -> {leaf1, leaf2}. The middle node is despawned with the raw World API, not the graph API.
+    const root = try spawnNode(w, 0);
+    const mid = try spawnNode(w, 0);
+    const leaf1 = try spawnNode(w, 0);
+    const leaf2 = try spawnNode(w, 0);
+    try graph.reparent(w, mid, root, .{});
+    try graph.reparent(w, leaf1, mid, .{});
+    try graph.reparent(w, leaf2, mid, .{});
+    try testing.expectEqual(@as(usize, 3), try w.relations.count(graph.ChildOf));
+
+    try testing.expect(try w.despawn(mid));
+
+    // The children are alive roots with no parent link, and no relation edge still names the despawned node.
+    for ([_]engine.EntityHandle{ leaf1, leaf2 }) |leaf| {
+        try testing.expect(w.isAlive(leaf));
+        try testing.expect(graph.parentOf(w, leaf) == null);
+        try testing.expect(graph.parentView(w, leaf) == null);
+        try testing.expect(!(try w.relations.contains(graph.ChildOf, leaf, mid)));
+    }
+    try testing.expectEqual(@as(usize, 0), graph.childCount(w, root));
+    try testing.expectEqual(@as(usize, 0), try w.relations.count(graph.ChildOf));
+
+    // The surviving children can be attached again through the graph API.
+    try graph.reparent(w, leaf1, root, .{});
+    try testing.expectEqual(@as(usize, 1), graph.childCount(w, root));
+    try testing.expectEqual(root, graph.parentOf(w, leaf1).?);
 }
 
 const inc = scene.incremental;
@@ -581,6 +629,27 @@ test "incremental propagation touches only dirty subtrees" {
     try testing.expectApproxEqAbs(@as(f32, 1), w.getConst(t, inc.GlobalTransform2D).?.tx, 0.001);
 }
 
+test "incremental propagation finds dirty ancestors across clean intermediate nodes" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    const w = &app.world;
+
+    // Insert the leaf first so it is visited before the dirty root in dense component order.
+    const leaf = try spawnLocal(w, 1, 0);
+    const root = try spawnLocal(w, 10, 0);
+    const middle = try spawnLocal(w, 2, 0);
+    try scene.graph.reparent(w, middle, root, .{});
+    try scene.graph.reparent(w, leaf, middle, .{});
+    try app.tick(1.0 / 60.0);
+    try testing.expectApproxEqAbs(@as(f32, 13), w.getConst(leaf, inc.GlobalTransform2D).?.tx, 0.001);
+
+    w.get(root, inc.LocalTransform2D).?.x = 20;
+    w.get(leaf, inc.LocalTransform2D).?.x = 5;
+    try app.tick(1.0 / 60.0);
+    try testing.expectApproxEqAbs(@as(f32, 27), w.getConst(leaf, inc.GlobalTransform2D).?.tx, 0.001);
+}
+
 test "reparent preserve_world works with Local/Global transforms" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
@@ -616,4 +685,449 @@ test "3D propagation composes translation, quaternion rotation, and scale" {
     // Child basis X axis is rotated and scaled: (0, 2, 0).
     try testing.expectApproxEqAbs(@as(f32, 0), g.m[0], 0.001);
     try testing.expectApproxEqAbs(@as(f32, 2), g.m[1], 0.001);
+}
+
+/// Child-of edges with one parent per child: the relation twin of the scene `Parent` links.
+const ChildOf = struct {
+    pub const relationship = .{ .source = .one, .allow_cycles = false };
+};
+
+/// Clone rule of the scene components used by the subtree tests: Transform2D is plain data.
+const transform_rules = [_]engine.ComponentRule{engine.entity_clone.rule(scene.Transform2D, .{ .copy = &.{} })};
+
+/// Checks that `node` has exactly the children in `expected`, in list order, and that each one points back at `node`.
+fn expectChildren(w: *const engine.World, node: engine.EntityHandle, expected: []const engine.EntityHandle) !void {
+    var it = graph.children(w, node);
+    for (expected) |child| {
+        const got = it.next() orelse return error.TestExpectedChild;
+        try testing.expectEqual(child.toU64(), got.toU64());
+        try testing.expectEqual(node.toU64(), graph.parentOf(w, got).?.toU64());
+    }
+    try testing.expect(it.next() == null);
+}
+
+test "scene subtree clone remaps internal parent links and keeps external ones like ChildOf edges" {
+    var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerRelationship(ChildOf);
+    const w = &app.world;
+
+    // Scene chain: outside <- s_root <- s_child <- s_gc, plus s_side under s_root, listed before s_child.
+    const outside = try spawnNode(w, 500);
+    const s_root = try spawnNode(w, 1);
+    const s_child = try spawnNode(w, 2);
+    const s_gc = try spawnNode(w, 3);
+    const s_side = try spawnNode(w, 4);
+    try graph.reparent(w, s_root, outside, .{});
+    try graph.reparent(w, s_child, s_root, .{});
+    try graph.reparent(w, s_gc, s_child, .{});
+    try graph.reparent(w, s_side, s_root, .{});
+
+    // Relation chain with the same shape, on the same outside entity.
+    const r_root = try w.spawn();
+    const r_child = try w.spawn();
+    const r_gc = try w.spawn();
+    _ = try app.world.relations.connect(ChildOf, r_root, outside);
+    _ = try app.world.relations.connect(ChildOf, r_child, r_root);
+    _ = try app.world.relations.connect(ChildOf, r_gc, r_child);
+
+    var scene_clone = try graph.cloneSubtree(w, testing.allocator, &.{s_root}, .keep_external, &transform_rules);
+    defer scene_clone.deinit(testing.allocator);
+    var relation_clone = try w.cloneEntities(testing.allocator, .{
+        .roots = &.{r_root},
+        .include_descendants = true,
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.world.relations),
+        .external_refs = .keep_external,
+        .relations = &app.world.relations,
+    });
+    defer relation_clone.deinit(testing.allocator);
+
+    const c_root = scene_clone.remap.get(s_root).?;
+    const c_child = scene_clone.remap.get(s_child).?;
+    const c_gc = scene_clone.remap.get(s_gc).?;
+    const c_side = scene_clone.remap.get(s_side).?;
+    try testing.expect(c_root.toU64() != s_root.toU64());
+
+    // Internal links point at the clones; the external link is kept, and the outside entity gains the clone root.
+    try testing.expectEqual(outside.toU64(), graph.parentOf(w, c_root).?.toU64());
+    // Child order is the edge attach order, so the clone lists its children in the source's order.
+    try expectChildren(w, s_root, &.{ s_child, s_side });
+    try expectChildren(w, c_root, &.{ c_child, c_side });
+    try expectChildren(w, c_child, &.{c_gc});
+    try expectChildren(w, outside, &.{ s_root, c_root });
+
+    const q_root = relation_clone.remap.get(r_root).?;
+    const q_child = relation_clone.remap.get(r_child).?;
+    const q_gc = relation_clone.remap.get(r_gc).?;
+    try testing.expect(try app.world.relations.contains(ChildOf, q_root, outside));
+    try testing.expect(try app.world.relations.contains(ChildOf, q_child, q_root));
+    try testing.expect(try app.world.relations.contains(ChildOf, q_gc, q_child));
+
+    // The source subtree is unchanged.
+    try expectChildren(w, s_root, &.{ s_child, s_side });
+    try expectChildren(w, s_child, &.{s_gc});
+    try testing.expectEqual(outside.toU64(), graph.parentOf(w, s_root).?.toU64());
+}
+
+test "scene subtree clone under clear makes the clone root a root, and under error fails without spawning" {
+    var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerRelationship(ChildOf);
+    const w = &app.world;
+
+    const outside = try spawnNode(w, 500);
+    const s_root = try spawnNode(w, 1);
+    const s_child = try spawnNode(w, 2);
+    try graph.reparent(w, s_root, outside, .{});
+    try graph.reparent(w, s_child, s_root, .{});
+    const r_root = try w.spawn();
+    const r_child = try w.spawn();
+    _ = try app.world.relations.connect(ChildOf, r_root, outside);
+    _ = try app.world.relations.connect(ChildOf, r_child, r_root);
+
+    var scene_clone = try graph.cloneSubtree(w, testing.allocator, &.{s_root}, .clear, &transform_rules);
+    defer scene_clone.deinit(testing.allocator);
+    var relation_clone = try w.cloneEntities(testing.allocator, .{
+        .roots = &.{r_root},
+        .include_descendants = true,
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.world.relations),
+        .external_refs = .clear,
+        .relations = &app.world.relations,
+    });
+    defer relation_clone.deinit(testing.allocator);
+
+    const c_root = scene_clone.remap.get(s_root).?;
+    try testing.expect(graph.parentOf(w, c_root) == null);
+    try expectChildren(w, c_root, &.{scene_clone.remap.get(s_child).?});
+    try expectChildren(w, outside, &.{s_root});
+    const q_root = relation_clone.remap.get(r_root).?;
+    try testing.expect(!(try app.world.relations.contains(ChildOf, q_root, outside)));
+
+    // Under `error` both clones fail, and neither creates an entity or an edge.
+    const before = w.entity_count;
+    const edges_before = try app.world.relations.count(ChildOf);
+    try testing.expectError(error.ExternalReference, graph.cloneSubtree(w, testing.allocator, &.{s_root}, .@"error", &transform_rules));
+    try testing.expectError(error.ExternalReference, w.cloneEntities(testing.allocator, .{
+        .roots = &.{r_root},
+        .include_descendants = true,
+        .hierarchy = try engine.entity_clone.childrenOf(ChildOf, &app.world.relations),
+        .external_refs = .@"error",
+        .relations = &app.world.relations,
+    }));
+    try testing.expectEqual(before, w.entity_count);
+    try testing.expectEqual(edges_before, try app.world.relations.count(ChildOf));
+    try expectChildren(w, outside, &.{s_root});
+}
+
+test "scene despawn of a middle node leaves no dangling child link, as relation detach does" {
+    var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerRelationship(ChildOf);
+    const w = &app.world;
+
+    const root = try spawnNode(w, 10);
+    const mid = try spawnNode(w, 5);
+    const leaf = try spawnNode(w, 1);
+    const sibling = try spawnNode(w, 2);
+    try graph.reparent(w, mid, root, .{});
+    try graph.reparent(w, leaf, mid, .{});
+    try graph.reparent(w, sibling, root, .{});
+
+    const r_root = try w.spawn();
+    const r_mid = try w.spawn();
+    const r_leaf = try w.spawn();
+    const r_sibling = try w.spawn();
+    _ = try app.world.relations.connect(ChildOf, r_mid, r_root);
+    _ = try app.world.relations.connect(ChildOf, r_leaf, r_mid);
+    _ = try app.world.relations.connect(ChildOf, r_sibling, r_root);
+
+    // The scene detaches the children of a despawned node, as the relation's `.detach` policy removes its edges.
+    try graph.despawnNode(w, mid, .orphan);
+    try testing.expect(!w.isAlive(mid));
+    try testing.expect(graph.parentOf(w, leaf) == null);
+    try expectChildren(w, root, &.{sibling});
+    try expectChildren(w, leaf, &.{});
+
+    // The relation registry removes the same edges when the node is despawned by the World.
+    try testing.expect(try w.despawn(r_mid));
+    try testing.expect(try app.world.relations.contains(ChildOf, r_sibling, r_root));
+    var from_leaf = app.world.relations.relatedTo(ChildOf, r_leaf);
+    try testing.expect(from_leaf.next() == null);
+    try testing.expectEqual(@as(usize, 1), try app.world.relations.count(ChildOf));
+}
+
+var detach_changed_locals: u32 = 0;
+var detach_changed_globals: u32 = 0;
+fn observeDetachChanges(ctx: *engine.SystemContext) !void {
+    detach_changed_locals = 0;
+    detach_changed_globals = 0;
+    {
+        var q = try ctx.query(.{ .read = .{inc.LocalTransform2D}, .changed = .{inc.LocalTransform2D} });
+        defer q.deinit();
+        while (q.next()) |_| detach_changed_locals += 1;
+    }
+    {
+        var q = try ctx.query(.{ .read = .{inc.GlobalTransform2D}, .changed = .{inc.GlobalTransform2D} });
+        defer q.deinit();
+        while (q.next()) |_| detach_changed_globals += 1;
+    }
+}
+
+test "incremental raw World.despawn of a parent recomputes the detached child as a root on the next propagation" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    const w = &app.world;
+
+    const parent = try spawnLocal(w, 100, 0);
+    const child = try spawnLocal(w, 10, 5);
+    const kept_root = try spawnLocal(w, 7, 0);
+    const kept = try spawnLocal(w, 3, 0);
+    try scene.graph.reparent(w, child, parent, .{});
+    try scene.graph.reparent(w, kept, kept_root, .{});
+    try app.tick(1.0 / 60.0);
+    try testing.expectApproxEqAbs(@as(f32, 110), w.getConst(child, inc.GlobalTransform2D).?.tx, 0.001);
+
+    // The detach runs inside the registry observer and touches no component, so the global is stale until the next propagation.
+    try testing.expect(try w.despawn(parent));
+    try testing.expect(scene.graph.parentOf(w, child) == null);
+    try app.tick(1.0 / 60.0);
+
+    const g = w.getConst(child, inc.GlobalTransform2D).?;
+    try testing.expectApproxEqAbs(@as(f32, 10), g.tx, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 5), g.ty, 0.001);
+    // A child that was never detached keeps its global transform.
+    try testing.expectApproxEqAbs(@as(f32, 10), w.getConst(kept, inc.GlobalTransform2D).?.tx, 0.001);
+}
+
+test "incremental raw World.despawn recomputes a detached 3D child as a root on the next propagation" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    const w = &app.world;
+
+    const parent = try w.spawn();
+    try w.set(parent, inc.LocalTransform3D, .{ .translation = .{ 100, 0, 0 } });
+    const child = try w.spawn();
+    try w.set(child, inc.LocalTransform3D, .{ .translation = .{ 10, 2, 3 } });
+    try scene.graph.reparent(w, child, parent, .{});
+    try app.tick(1.0 / 60.0);
+    try testing.expectApproxEqAbs(@as(f32, 110), w.getConst(child, inc.GlobalTransform3D).?.m[12], 0.001);
+
+    try testing.expect(try w.despawn(parent));
+    try app.tick(1.0 / 60.0);
+
+    const g = w.getConst(child, inc.GlobalTransform3D).?;
+    try testing.expectApproxEqAbs(@as(f32, 10), g.m[12], 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 2), g.m[13], 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 3), g.m[14], 0.001);
+}
+
+test "a detached child is marked once, recomputed once, and not again on later propagations" {
+    detach_changed_locals = 0;
+    detach_changed_globals = 0;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.world.enableChangeTracking(inc.GlobalTransform2D);
+    try app.addSystem(.{ .name = "test.observe_detach", .stage = .post_update, .run = observeDetachChanges, .after = &.{"scene.propagate_local_2d"} });
+    const w = &app.world;
+
+    const parent = try spawnLocal(w, 100, 0);
+    const child = try spawnLocal(w, 10, 0);
+    try scene.graph.reparent(w, child, parent, .{});
+    try app.tick(1.0 / 60.0);
+
+    try testing.expect(try w.despawn(parent));
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 1), detach_changed_locals); // one mark for the one detached child
+    try testing.expectEqual(@as(u32, 1), detach_changed_globals); // one recompute, which changed the global
+    try testing.expectApproxEqAbs(@as(f32, 10), w.getConst(child, inc.GlobalTransform2D).?.tx, 0.001);
+
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 0), detach_changed_locals); // no second mark
+    try testing.expectEqual(@as(u32, 0), detach_changed_globals); // no second recompute
+}
+
+test "scene despawnNode orphan keeps the preserved global and leaves no detach mark" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    const w = &app.world;
+
+    const parent = try spawnLocal(w, 100, 0);
+    const child = try spawnLocal(w, 10, 0);
+    try scene.graph.reparent(w, child, parent, .{});
+    try app.tick(1.0 / 60.0);
+
+    try scene.graph.despawnNode(w, parent, .orphan);
+    try testing.expect(w.relations.takeDetached(scene.graph.ChildOf) == null);
+    try app.tick(1.0 / 60.0);
+    try testing.expectApproxEqAbs(@as(f32, 110), w.getConst(child, inc.GlobalTransform2D).?.tx, 0.001);
+}
+
+/// Source snapshot for the restore-policy tests: a three-level chain `root <- mid <- leaf`, and `orphan` under `anchor`.
+/// `anchor` has no Transform2D, so it stays outside the snapshot and `orphan`'s parent link is the one external reference.
+const PolicyFixture = struct {
+    snap: scene.SceneSnapshot,
+    root: engine.EntityGuid,
+    mid: engine.EntityGuid,
+    leaf: engine.EntityGuid,
+    orphan: engine.EntityGuid,
+    anchor: engine.EntityGuid,
+};
+
+fn policyFixture(allocator: std.mem.Allocator) !PolicyFixture {
+    var source = engine.World.init(allocator, .{ .index = 0, .generation = 1 });
+    defer source.deinit();
+    _ = try source.registerComponent(scene.Transform2D);
+    try scene.graph.registerHierarchy(&source);
+
+    const root = try source.spawn();
+    try source.set(root, scene.Transform2D, .{ .x = 1 });
+    const mid = try source.spawn();
+    try source.set(mid, scene.Transform2D, .{ .x = 2 });
+    try scene.graph.reparent(&source, mid, root, .{});
+    const leaf = try source.spawn();
+    try source.set(leaf, scene.Transform2D, .{ .x = 3 });
+    try scene.graph.reparent(&source, leaf, mid, .{});
+    const anchor = try source.spawn();
+    const orphan = try source.spawn();
+    try source.set(orphan, scene.Transform2D, .{ .x = 4 });
+    try scene.graph.reparent(&source, orphan, anchor, .{});
+
+    var snap = try scene.SceneSnapshot.capture(allocator, &source);
+    errdefer snap.deinit();
+    return .{
+        .snap = snap,
+        .root = source.getGuid(root).?,
+        .mid = source.getGuid(mid).?,
+        .leaf = source.getGuid(leaf).?,
+        .orphan = source.getGuid(orphan).?,
+        .anchor = source.getGuid(anchor).?,
+    };
+}
+
+/// Handle of the live entity of `world` with persistent GUID `guid`, or null.
+fn findByGuid(world: *const engine.World, guid: engine.EntityGuid) ?engine.EntityHandle {
+    for (world.alive_flags.items, 0..) |alive, index| {
+        if (!alive) continue;
+        const handle = engine.EntityHandle{ .index = @intCast(index), .generation = world.generations.items[index] };
+        if (world.getGuid(handle)) |found| {
+            if (found == guid) return handle;
+        }
+    }
+    return null;
+}
+
+/// GUID of the parent of `entity` in `world`, or null for a root.
+fn parentGuidOf(world: *const engine.World, entity: engine.EntityHandle) ?engine.EntityGuid {
+    const parent = scene.graph.parentOf(world, entity) orelse return null;
+    return world.getGuid(parent);
+}
+
+test "scene snapshot restore into a fresh world keeps a three-level hierarchy and remaps parents by GUID" {
+    var fx = try policyFixture(testing.allocator);
+    defer fx.snap.deinit();
+
+    var target = engine.World.init(testing.allocator, .{ .index = 1, .generation = 1 });
+    defer target.deinit();
+    var load = try fx.snap.restoreWithPolicy(&target, .{ .external_refs = .clear });
+    defer load.deinit();
+    try load.finish();
+    try testing.expectEqual(@as(usize, 4), load.restored);
+    try testing.expectEqual(@as(usize, 1), load.cleared);
+    try testing.expectEqual(@as(usize, 0), load.pendingLinks().len);
+
+    // Every GUID survives, and the same edges exist: leaf -> mid -> root, while the orphan has no parent in the snapshot.
+    const root = findByGuid(&target, fx.root).?;
+    const mid = findByGuid(&target, fx.mid).?;
+    const leaf = findByGuid(&target, fx.leaf).?;
+    try testing.expectEqual(@as(?engine.EntityGuid, null), parentGuidOf(&target, root));
+    try testing.expectEqual(@as(?engine.EntityGuid, fx.root), parentGuidOf(&target, mid));
+    try testing.expectEqual(@as(?engine.EntityGuid, fx.mid), parentGuidOf(&target, leaf));
+    try testing.expectEqual(@as(?engine.EntityGuid, null), parentGuidOf(&target, findByGuid(&target, fx.orphan).?));
+    try testing.expectEqual(@as(usize, 2), try target.relations.count(scene.graph.ChildOf));
+    try testing.expectEqual(@as(f32, 3), target.getConst(leaf, scene.Transform2D).?.x);
+}
+
+test "an external parent follows keep_external, clear, error, and defer_resolution in a scene restore" {
+    var fx = try policyFixture(testing.allocator);
+    defer fx.snap.deinit();
+
+    // keep_external and error: the anchor is not alive in a fresh world, so there is nothing to keep. Nothing is created.
+    var fresh = engine.World.init(testing.allocator, .{ .index = 1, .generation = 1 });
+    defer fresh.deinit();
+    try testing.expectError(error.UnresolvedExternalReference, fx.snap.restoreWithPolicy(&fresh, .{ .external_refs = .keep_external }));
+    try testing.expectError(error.ExternalReference, fx.snap.restoreWithPolicy(&fresh, .{ .external_refs = .@"error" }));
+    try testing.expectEqual(@as(usize, 0), fresh.entity_count);
+    try testing.expectEqual(@as(usize, 0), fresh.generations.items.len);
+
+    // With the anchor alive under its GUID, keep_external links the orphan to that handle. error still refuses it.
+    var with_anchor = engine.World.init(testing.allocator, .{ .index = 2, .generation = 1 });
+    defer with_anchor.deinit();
+    const anchor = try with_anchor.spawn();
+    try with_anchor.restoreGuids(&.{.{ .entity = anchor, .guid = fx.anchor }}, null);
+    try testing.expectError(error.ExternalReference, fx.snap.restoreWithPolicy(&with_anchor, .{ .external_refs = .@"error" }));
+    try testing.expectEqual(@as(usize, 1), with_anchor.entity_count);
+    {
+        var load = try fx.snap.restoreWithPolicy(&with_anchor, .{ .external_refs = .keep_external });
+        defer load.deinit();
+        try load.finish();
+        try testing.expectEqual(@as(usize, 0), load.cleared);
+        const orphan = findByGuid(&with_anchor, fx.orphan).?;
+        try testing.expect(std.meta.eql(anchor, scene.graph.parentOf(&with_anchor, orphan).?));
+    }
+
+    // defer_resolution: the orphan waits in the loader, and its link is connected once an entity with the anchor GUID exists.
+    var later = engine.World.init(testing.allocator, .{ .index = 3, .generation = 1 });
+    defer later.deinit();
+    var deferred = try fx.snap.restoreWithPolicy(&later, .{ .external_refs = .defer_resolution });
+    defer deferred.deinit();
+    try testing.expectEqual(@as(usize, 4), deferred.restored);
+    try testing.expectEqual(@as(usize, 1), deferred.pendingLinks().len);
+    try testing.expectEqual(fx.orphan, deferred.pendingLinks()[0].child);
+    try testing.expectEqual(fx.anchor, deferred.pendingLinks()[0].parent);
+    try testing.expectError(error.UnresolvedDeferredReference, deferred.finish());
+    try testing.expectEqual(@as(usize, 0), try deferred.resolvePending(&later));
+    const late_anchor = try later.spawn();
+    try later.restoreGuids(&.{.{ .entity = late_anchor, .guid = fx.anchor }}, null);
+    try testing.expectEqual(@as(usize, 1), try deferred.resolvePending(&later));
+    try deferred.finish();
+    try testing.expectEqual(@as(usize, 0), deferred.pendingLinks().len);
+    try testing.expect(std.meta.eql(late_anchor, scene.graph.parentOf(&later, findByGuid(&later, fx.orphan).?).?));
+
+    // A parent that never appears is reported by finish. The other entities were still restored.
+    var absent = engine.World.init(testing.allocator, .{ .index = 4, .generation = 1 });
+    defer absent.deinit();
+    var stuck = try fx.snap.restoreWithPolicy(&absent, .{ .external_refs = .defer_resolution });
+    defer stuck.deinit();
+    try testing.expectEqual(@as(usize, 0), try stuck.resolvePending(&absent));
+    try testing.expectError(error.UnresolvedDeferredReference, stuck.finish());
+    try testing.expectEqual(@as(usize, 1), stuck.pendingLinks().len);
+    try testing.expectEqual(@as(usize, 4), absent.entity_count);
+}
+
+test "scene restore refuses an alive GUID and a parent cycle before creating any entity" {
+    var fx = try policyFixture(testing.allocator);
+    defer fx.snap.deinit();
+
+    var target = engine.World.init(testing.allocator, .{ .index = 1, .generation = 1 });
+    defer target.deinit();
+    var first = try fx.snap.restoreWithPolicy(&target, .{ .external_refs = .clear });
+    first.deinit();
+    try testing.expectError(error.DuplicateEntityGuid, fx.snap.restoreWithPolicy(&target, .{ .external_refs = .clear }));
+    try testing.expectEqual(@as(usize, 4), target.entity_count);
+
+    // The root names the leaf as its parent, so root -> leaf -> mid -> root loops.
+    for (fx.snap.records.items) |*rec| {
+        if (rec.guid == fx.root) rec.parent_guid = fx.leaf;
+    }
+    var cyclic = engine.World.init(testing.allocator, .{ .index = 2, .generation = 1 });
+    defer cyclic.deinit();
+    try testing.expectError(error.HierarchyCycle, fx.snap.restoreWithPolicy(&cyclic, .{ .external_refs = .clear }));
+    try testing.expectEqual(@as(usize, 0), cyclic.entity_count);
 }

@@ -797,6 +797,24 @@ fn appendU32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: u32) !vo
 }
 
 fn buildTestCharacterGlb(allocator: std.mem.Allocator) ![]u8 {
+    return buildTestCharacterGlbWithImageByte(allocator, 0x89);
+}
+
+fn buildTestCharacterGlbWithImageByte(allocator: std.mem.Allocator, image_first_byte: u8) ![]u8 {
+    return buildTestCharacterGlbVariant(allocator, image_first_byte, "Idle");
+}
+
+fn buildTestCharacterGlbVariant(allocator: std.mem.Allocator, image_first_byte: u8, animation_name: ?[]const u8) ![]u8 {
+    const animations_json = if (animation_name) |name|
+        try std.fmt.allocPrint(
+            allocator,
+            "[{{\"name\":\"{s}\",\"samplers\":[{{\"input\":7,\"output\":8,\"interpolation\":\"LINEAR\"}}],\"channels\":[{{\"sampler\":0,\"target\":{{\"node\":2,\"path\":\"translation\"}}}}]}}]",
+            .{name},
+        )
+    else
+        try allocator.dupe(u8, "[]");
+    defer allocator.free(animations_json);
+
     var bin: std.ArrayList(u8) = .empty;
     defer bin.deinit(allocator);
 
@@ -844,7 +862,7 @@ fn buildTestCharacterGlb(allocator: std.mem.Allocator) ![]u8 {
 
     // 9: embedded image bytes (4 bytes)
     const img_off = bin.items.len;
-    try bin.appendSlice(allocator, &.{ 0x89, 'P', 'N', 'G' });
+    try bin.appendSlice(allocator, &.{ image_first_byte, 'P', 'N', 'G' });
 
     while (bin.items.len % 4 != 0) try bin.append(allocator, 0);
 
@@ -911,13 +929,9 @@ fn buildTestCharacterGlb(allocator: std.mem.Allocator) ![]u8 {
         \\    }}] }}
         \\  ],
         \\  "skins": [{{ "name": "Armature", "skeleton": 2, "joints": [2, 3], "inverseBindMatrices": 6 }}],
-        \\  "animations": [{{
-        \\    "name": "Idle",
-        \\    "samplers": [{{ "input": 7, "output": 8, "interpolation": "LINEAR" }}],
-        \\    "channels": [{{ "sampler": 0, "target": {{ "node": 2, "path": "translation" }} }}]
-        \\  }}]
+        \\  "animations": {s}
         \\}}
-    , .{ bin.items.len, pos_off, norm_off, uv_off, joints_off, weights_off, idx_off, ibm_off, time_off, anim_val_off, img_off });
+    , .{ bin.items.len, pos_off, norm_off, uv_off, joints_off, weights_off, idx_off, ibm_off, time_off, anim_val_off, img_off, animations_json });
     defer allocator.free(json);
 
     const json_pad = (4 - (json.len % 4)) % 4;
@@ -1417,6 +1431,329 @@ test "Real GLB hot-reload preserves #Mesh0/Primitive0 handle, adds #Mesh1/Primit
     try testing.expect(bridge.removed_count >= 1);
 }
 
+test "Real GLB hot-reload updates and removes animation labels while invalidating cached runtime clips" {
+    const glb_idle = try buildTestCharacterGlbVariant(testing.allocator, 0x89, "Idle");
+    defer testing.allocator.free(glb_idle);
+    const glb_walk = try buildTestCharacterGlbVariant(testing.allocator, 0x89, "Walk");
+    defer testing.allocator.free(glb_walk);
+    const glb_no_animation = try buildTestCharacterGlbVariant(testing.allocator, 0x89, null);
+    defer testing.allocator.free(glb_no_animation);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/animated.glb", glb_idle);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var mat_reg = try pbr.MaterialRegistry.init(testing.allocator);
+    defer mat_reg.deinit();
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+    var anim_svc = render_3d.animation.AnimationService.init(testing.allocator);
+    defer anim_svc.deinit();
+    var world = engine.World.init(testing.allocator, @bitCast(@as(u64, 1)));
+    defer world.deinit();
+
+    const scene_h = try svc.load(render_3d.gltf.GltfScene, "memory://models/animated.glb");
+    const scene_root_before = svc.getSubAsset(scene_h.raw, "Scene0").?;
+    const animation_before = svc.getSubAssetTyped(render_3d.gltf.GltfAnimation, scene_h.raw, "Animation0").?;
+    try testing.expectEqualStrings("Idle", animation_before.get(&svc).?.name.?);
+
+    var idle_instance = try render_3d.spawnGltfScene(testing.allocator, &world, &svc, &bridge, scene_h.raw, .{
+        .animations = true,
+        .animation_service = &anim_svc,
+    });
+    const idle_clip = idle_instance.clips[0];
+    try testing.expectEqualStrings("Idle", anim_svc.getClip(idle_clip).?.name.?);
+    try testing.expectEqual(@as(u32, 2), anim_svc.clips.get(idle_clip).?.ref_count);
+
+    try mem_src.put("models/animated.glb", glb_walk);
+    _ = try svc.pollHotReload();
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+    try testing.expectEqual(@as(usize, 0), bridge.scene_clips.count());
+    try testing.expectEqual(@as(u32, 1), anim_svc.clips.get(idle_clip).?.ref_count);
+    try testing.expectEqual(scene_root_before, svc.getSubAsset(scene_h.raw, "Scene0").?);
+    const animation_after = svc.getSubAssetTyped(render_3d.gltf.GltfAnimation, scene_h.raw, "Animation0").?;
+    try testing.expectEqual(animation_before, animation_after);
+    try testing.expectEqualStrings("Walk", animation_after.get(&svc).?.name.?);
+
+    var walk_instance = try render_3d.spawnGltfScene(testing.allocator, &world, &svc, &bridge, scene_h.raw, .{
+        .animations = true,
+        .animation_service = &anim_svc,
+    });
+    const walk_clip = walk_instance.clips[0];
+    try testing.expect(walk_clip != idle_clip);
+    try testing.expectEqualStrings("Walk", anim_svc.getClip(walk_clip).?.name.?);
+    try testing.expectEqual(@as(usize, 1), bridge.scene_clips.count());
+
+    try mem_src.put("models/animated.glb", glb_no_animation);
+    _ = try svc.pollHotReload();
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+    try testing.expectEqual(@as(usize, 0), bridge.scene_clips.count());
+    try testing.expect(svc.getSubAsset(scene_h.raw, "Animation0") == null);
+    try testing.expectEqual(scene_root_before, svc.getSubAsset(scene_h.raw, "Scene0").?);
+    try testing.expectEqual(@as(u32, 1), anim_svc.clips.get(walk_clip).?.ref_count);
+
+    walk_instance.deinit(&world, &svc);
+    try testing.expect(anim_svc.getClip(walk_clip) == null);
+    idle_instance.deinit(&world, &svc);
+    try testing.expect(anim_svc.getClip(idle_clip) == null);
+}
+
+test "GltfRuntimeBridge texture hot reload swaps GPU payload in place and preserves the previous texture on upload failure" {
+    const MockGpu = struct {
+        next_texture: u64 = 500,
+        upload_calls: usize = 0,
+        fail_on_call: ?usize = null,
+        fail_all: bool = false,
+        destroyed: std.ArrayList(u64) = .empty,
+        uploaded_image_markers: std.ArrayList(u8) = .empty,
+
+        fn uploadTexture(
+            ctx: *anyopaque,
+            _: *const render_3d.gltf.GltfTexture,
+            image: ?*const render_3d.gltf.GltfImage,
+            _: render_3d.ColorSpace,
+        ) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const call = self.upload_calls;
+            self.upload_calls += 1;
+            if (self.fail_all or self.fail_on_call == call) return error.OutOfDeviceMemory;
+            const source = image orelse return error.MissingImage;
+            const data = source.data orelse return error.MissingImage;
+            if (data.len == 0) return error.MissingImage;
+            try self.uploaded_image_markers.append(testing.allocator, data[0]);
+            const handle = self.next_texture;
+            self.next_texture += 1;
+            return handle;
+        }
+
+        fn destroyTexture(ctx: *anyopaque, handle: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed.append(testing.allocator, handle) catch unreachable;
+        }
+
+        fn hooks(self: *@This()) render_3d.GpuResourceHooks {
+            return .{
+                .context = self,
+                .upload_mesh = struct {
+                    fn call(_: *anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
+                        return 1;
+                    }
+                }.call,
+                .destroy_mesh = struct {
+                    fn call(_: *anyopaque, _: u64) void {}
+                }.call,
+                .upload_texture = uploadTexture,
+                .destroy_texture = destroyTexture,
+            };
+        }
+    };
+
+    const glb_v1 = try buildTestCharacterGlbWithImageByte(testing.allocator, 0x89);
+    defer testing.allocator.free(glb_v1);
+    const glb_v2 = try buildTestCharacterGlbWithImageByte(testing.allocator, 0x8a);
+    defer testing.allocator.free(glb_v2);
+    const glb_v3 = try buildTestCharacterGlbWithImageByte(testing.allocator, 0x8b);
+    defer testing.allocator.free(glb_v3);
+    const glb_v4 = try buildTestCharacterGlbWithImageByte(testing.allocator, 0x8c);
+    defer testing.allocator.free(glb_v4);
+
+    var source = assets.MemoryAssetSource.init(testing.allocator);
+    defer source.deinit();
+    try source.put("models/texture-swap.glb", glb_v1);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(source.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var mat_reg = try pbr.MaterialRegistry.init(testing.allocator);
+    defer mat_reg.deinit();
+    var gpu = MockGpu{};
+    defer gpu.destroyed.deinit(testing.allocator);
+    defer gpu.uploaded_image_markers.deinit(testing.allocator);
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+    try bridge.setGpuHooks(gpu.hooks());
+
+    const scene_handle = try svc.load(render_3d.gltf.GltfScene, "memory://models/texture-swap.glb");
+    const texture_asset = svc.getSubAsset(scene_handle.raw, "Texture0").?;
+    try bridge.uploadScene(&svc, &mat_reg, scene_handle.raw);
+    const logical_texture = bridge.getTextureId(texture_asset).?;
+    const first_gpu_texture = bridge.getGpuTextureHandle(logical_texture).?;
+    try testing.expectEqual(@as(u64, 500), first_gpu_texture);
+    try testing.expectEqual(@as(u8, 0x89), gpu.uploaded_image_markers.items[0]);
+
+    try source.put("models/texture-swap.glb", glb_v2);
+    try svc.reloadUri("memory://models/texture-swap.glb");
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+    try testing.expectEqual(logical_texture, bridge.getTextureId(texture_asset).?);
+    const second_gpu_texture = bridge.getGpuTextureHandle(logical_texture).?;
+    try testing.expectEqual(@as(u64, 501), second_gpu_texture);
+    try testing.expectEqualSlices(u64, &.{first_gpu_texture}, gpu.destroyed.items);
+    try testing.expectEqual(@as(u8, 0x8a), gpu.uploaded_image_markers.items[1]);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(texture_asset).?);
+
+    // A failed replacement must keep the currently bound GPU texture alive and mapped.
+    gpu.fail_all = true;
+    try source.put("models/texture-swap.glb", glb_v3);
+    try svc.reloadUri("memory://models/texture-swap.glb");
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+    try testing.expectEqual(logical_texture, bridge.getTextureId(texture_asset).?);
+    try testing.expectEqual(second_gpu_texture, bridge.getGpuTextureHandle(logical_texture).?);
+    try testing.expectEqualSlices(u64, &.{first_gpu_texture}, gpu.destroyed.items);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_failed, svc.getGpuState(texture_asset).?);
+
+    // A later valid reload retries against the same logical ID, then retires the old GPU handle.
+    gpu.fail_all = false;
+    try source.put("models/texture-swap.glb", glb_v4);
+    try svc.reloadUri("memory://models/texture-swap.glb");
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+    try testing.expectEqual(logical_texture, bridge.getTextureId(texture_asset).?);
+    try testing.expectEqual(@as(u64, 502), bridge.getGpuTextureHandle(logical_texture).?);
+    try testing.expectEqualSlices(u64, &.{ first_gpu_texture, second_gpu_texture }, gpu.destroyed.items);
+    try testing.expectEqual(@as(u8, 0x8c), gpu.uploaded_image_markers.items[2]);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(texture_asset).?);
+}
+
+test "external glTF image replacement revalidates materials and parent reload removes texture assets" {
+    const MockGpu = struct {
+        next_handle: u64 = 800,
+        uploaded_markers: std.ArrayList(u8) = .empty,
+        destroyed: std.ArrayList(u64) = .empty,
+
+        fn uploadTexture(
+            ctx: *anyopaque,
+            _: *const render_3d.gltf.GltfTexture,
+            image: ?*const render_3d.gltf.GltfImage,
+            _: render_3d.ColorSpace,
+        ) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const data = (image orelse return error.MissingImage).data orelse return error.MissingImage;
+            if (data.len == 0) return error.MissingImage;
+            try self.uploaded_markers.append(testing.allocator, data[0]);
+            const result = self.next_handle;
+            self.next_handle += 1;
+            return result;
+        }
+
+        fn destroyTexture(ctx: *anyopaque, handle: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed.append(testing.allocator, handle) catch unreachable;
+        }
+
+        fn hooks(self: *@This()) render_3d.GpuResourceHooks {
+            return .{
+                .context = self,
+                .upload_mesh = struct {
+                    fn upload(_: *anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
+                        return 1;
+                    }
+                }.upload,
+                .destroy_mesh = struct {
+                    fn destroy(_: *anyopaque, _: u64) void {}
+                }.destroy,
+                .upload_texture = uploadTexture,
+                .destroy_texture = destroyTexture,
+            };
+        }
+    };
+
+    const ImageImporter = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, source: []const u8) !assets.AssetArtifact {
+            return .{
+                .kind = try allocator.dupe(u8, "image/png"),
+                .bytes = try allocator.dupe(u8, source),
+            };
+        }
+    };
+
+    const scene_v1 =
+        \\{"asset":{"version":"2.0"},"images":[{"uri":"albedo.png"}],"textures":[{"source":0}],"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0.2}}]}
+    ;
+    const scene_v2 =
+        \\{"asset":{"version":"2.0"},"images":[{"uri":"albedo.png"}],"textures":[{"source":0}],"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0.8}}]}
+    ;
+    const scene_without_assets =
+        \\{"asset":{"version":"2.0"}}
+    ;
+
+    var source = assets.MemoryAssetSource.init(testing.allocator);
+    defer source.deinit();
+    try source.put("models/albedo.png", &.{ 0x11, 0x22 });
+    try source.put("models/external.gltf", scene_v1);
+
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    try service.registerSource(source.descriptor("mem", "memory", 100, 0));
+    try service.registerImporter(.{ .id = "image", .extension = ".png", .import_fn = ImageImporter.importFn });
+    try render_3d.registerGltfLoaders(&service, render_3d.MODULE_OWNER_ID);
+
+    var materials = try pbr.MaterialRegistry.init(testing.allocator);
+    defer materials.deinit();
+    var gpu = MockGpu{};
+    defer gpu.uploaded_markers.deinit(testing.allocator);
+    defer gpu.destroyed.deinit(testing.allocator);
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+    try bridge.setGpuHooks(gpu.hooks());
+
+    const scene_handle = try service.load(render_3d.gltf.GltfScene, "memory://models/external.gltf");
+    const image_handle = try service.loadUri("memory://models/albedo.png");
+    const texture_asset = service.getSubAsset(scene_handle.raw, "Texture0").?;
+    const material_asset = service.getSubAsset(scene_handle.raw, "Material0").?;
+    try testing.expectEqual(@as(usize, 1), service.dependenciesOf(scene_handle.raw).len);
+    try bridge.uploadScene(&service, &materials, scene_handle.raw);
+    _ = try bridge.pollEvents(&service, &materials);
+
+    const texture_id = bridge.getTextureId(texture_asset).?;
+    const first_gpu_texture = bridge.getGpuTextureHandle(texture_id).?;
+    const material_handle = bridge.getMaterialHandle(material_asset).?;
+    const material_before = materials.getConst(material_handle).?;
+    try testing.expectEqual(@as(f32, 0.2), material_before.metallic);
+    try testing.expectEqual(texture_id, material_before.base_color_tex);
+    try testing.expectEqualSlices(u8, &.{0x11}, gpu.uploaded_markers.items);
+
+    // Replacing the external dependency invalidates its glTF parent. Reloading that parent
+    // then refreshes the typed scene sub-assets and lets the bridge update both cached resources.
+    try source.put("models/albedo.png", &.{ 0x33, 0x44 });
+    try service.reloadUri("memory://models/albedo.png");
+    try testing.expect(service.getVersion(scene_handle.raw).? > 1);
+    try source.put("models/external.gltf", scene_v2);
+    try service.reloadUri("memory://models/external.gltf");
+    _ = try bridge.pollEvents(&service, &materials);
+
+    try testing.expectEqual(image_handle, service.dependenciesOf(scene_handle.raw)[0]);
+    try testing.expectEqual(texture_asset, service.getSubAsset(scene_handle.raw, "Texture0").?);
+    try testing.expectEqual(material_asset, service.getSubAsset(scene_handle.raw, "Material0").?);
+    try testing.expectEqual(texture_id, bridge.getTextureId(texture_asset).?);
+    try testing.expectEqual(material_handle, bridge.getMaterialHandle(material_asset).?);
+    try testing.expectEqual(@as(f32, 0.8), materials.getConst(material_handle).?.metallic);
+    try testing.expectEqual(texture_id, materials.getConst(material_handle).?.base_color_tex);
+    const second_gpu_texture = bridge.getGpuTextureHandle(texture_id).?;
+    try testing.expect(second_gpu_texture != first_gpu_texture);
+    try testing.expectEqualSlices(u8, &.{ 0x11, 0x33 }, gpu.uploaded_markers.items);
+    try testing.expectEqualSlices(u64, &.{first_gpu_texture}, gpu.destroyed.items);
+
+    // Removing the glTF references on the next parent reload removes their sub-assets and
+    // releases the material and GPU texture mappings owned by the bridge.
+    try source.put("models/external.gltf", scene_without_assets);
+    try service.reloadUri("memory://models/external.gltf");
+    _ = try bridge.pollEvents(&service, &materials);
+    try testing.expectEqual(@as(usize, 0), service.dependenciesOf(scene_handle.raw).len);
+    try testing.expect(service.getSubAsset(scene_handle.raw, "Texture0") == null);
+    try testing.expect(service.getSubAsset(scene_handle.raw, "Material0") == null);
+    try testing.expect(bridge.getTextureId(texture_asset) == null);
+    try testing.expect(bridge.getMaterialHandle(material_asset) == null);
+    try testing.expect(materials.getConst(material_handle) == null);
+    try testing.expect(bridge.getGpuTextureHandle(texture_id) == null);
+    try testing.expectEqualSlices(u64, &.{ first_gpu_texture, second_gpu_texture }, gpu.destroyed.items);
+}
+
 test "AssetService.cookAsset + loadCookedBytes round-trips typed gltf.MeshData and GltfMeshAsset preserves skinning" {
     const glb_bytes = try buildTestCharacterGlb(testing.allocator);
     defer testing.allocator.free(glb_bytes);
@@ -1508,11 +1845,8 @@ test "spawnGltfScene creates ECS hierarchy with SceneInstance, LocalTransform3D,
     }
 
     {
-        var parent_q = try world.query(.{ .read = .{scene.Parent} });
-        defer parent_q.deinit();
-        var parent_count: usize = 0;
-        while (parent_q.next()) |_| parent_count += 1;
-        try testing.expectEqual(@as(usize, 2), parent_count);
+        // One ChildOf edge per child link: the count is the number of parent links in the hierarchy.
+        try testing.expectEqual(@as(usize, 2), try world.relations.count(scene.graph.ChildOf));
     }
 
     {
@@ -1818,7 +2152,7 @@ test "P1-03: spawnGltfScene filters by scene_index and rolls back transactionall
     try testing.expect(world.getConst(imported_root, ImportedSceneMarker) != null);
     const imported_collider = inst0.findNodeByStableId("village.house.collider").?;
     const collider_transform = world.getConst(imported_collider, scene.incremental.LocalTransform3D).?;
-    try testing.expectEqual(imported_root, world.getConst(imported_collider, scene.Parent).?.entity);
+    try testing.expectEqual(imported_root, scene.graph.parentView(&world, imported_collider).?.entity);
     try testing.expectApproxEqAbs(@as(f32, 0.25), collider_transform.translation[0], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 1.5), collider_transform.translation[1], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, -0.5), collider_transform.translation[2], 1e-5);
@@ -2809,7 +3143,7 @@ test "debug UAL1_Standard Idle_Loop joint matrices" {
             const j6 = sm.joints[6];
             const j6_gt = app.world.getConst(j6, scene.incremental.GlobalTransform3D).?.m;
             const j6_lt = app.world.getConst(j6, scene.incremental.LocalTransform3D).?;
-            const j6_p = app.world.getConst(j6, scene.Parent);
+            const j6_p = scene.graph.parentView(&app.world, j6);
             std.debug.print("Head j6_gt trans=({d:.3},{d:.3},{d:.3}) lt_trans=({d:.3},{d:.3},{d:.3}) has_parent={} jm6=({d:.3},{d:.3},{d:.3})\n", .{
                 j6_gt[12],            j6_gt[13],            j6_gt[14],
                 j6_lt.translation[0], j6_lt.translation[1], j6_lt.translation[2],
@@ -2821,4 +3155,407 @@ test "debug UAL1_Standard Idle_Loop joint matrices" {
             std.debug.print("Neck j5_gt trans=({d:.3},{d:.3},{d:.3})\n", .{ j5_gt[12], j5_gt[13], j5_gt[14] });
         }
     }
+}
+
+test "Render3D A07 culling contracts isolate multiple cameras, group bins, sort transparents, retain shadow casters, and respect fallback gates" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(scene.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+
+    // Two active primary-window cameras looking at disjoint regions of the world.
+    const cam_a = try app.world.spawn();
+    try app.world.set(cam_a, camera.Camera, .{ .order = 0 });
+    try app.world.set(cam_a, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam_a, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 10 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+
+    const cam_b = try app.world.spawn();
+    try app.world.set(cam_b, camera.Camera, .{ .order = 1 });
+    try app.world.set(cam_b, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam_b, camera.CameraPose, camera.CameraPose.lookAt(.{ 200, 0, 10 }, .{ 200, 0, 0 }, .{ 0, 1, 0 }));
+
+    try app.initialize();
+    const mat_reg = app.resources.get(pbr.MaterialRegistry).?;
+    const opaque_mat = try mat_reg.add(.{ .alpha_mode = .opaque_ });
+    const mask_mat = try mat_reg.add(.{ .alpha_mode = .mask, .alpha_cutoff = 0.5 });
+    const blend_mat = try mat_reg.add(.{ .alpha_mode = .blend });
+
+    // Two compatible opaque draws visible to cam_a -> 1 shared bin.
+    const op1 = try app.world.spawn();
+    try app.world.set(op1, render_3d.Transform3D, .{ .position = .{ -0.5, 0, 0 } });
+    try app.world.set(op1, render_3d.MeshRef, .{ .mesh_asset = 100, .material_handle = opaque_mat, .bounds_radius = 1.0 });
+
+    const op2 = try app.world.spawn();
+    try app.world.set(op2, render_3d.Transform3D, .{ .position = .{ 0.5, 0, 0 } });
+    try app.world.set(op2, render_3d.MeshRef, .{ .mesh_asset = 100, .material_handle = opaque_mat, .bounds_radius = 1.0 });
+
+    // Alpha-mask draw visible to cam_a -> separate bin from opaque.
+    const mask_e = try app.world.spawn();
+    try app.world.set(mask_e, render_3d.Transform3D, .{ .position = .{ 0, 0, -1 } });
+    try app.world.set(mask_e, render_3d.MeshRef, .{ .mesh_asset = 100, .material_handle = mask_mat, .bounds_radius = 1.0 });
+
+    // Two transparent draws visible to cam_a at different distances -> excluded from bins, sorted back-to-front.
+    const trans_near = try app.world.spawn();
+    try app.world.set(trans_near, render_3d.Transform3D, .{ .position = .{ 0, 0, 4 } });
+    try app.world.set(trans_near, render_3d.MeshRef, .{ .mesh_asset = 100, .material_handle = blend_mat, .bounds_radius = 1.0 });
+
+    const trans_far = try app.world.spawn();
+    try app.world.set(trans_far, render_3d.Transform3D, .{ .position = .{ 0, 0, -5 } });
+    try app.world.set(trans_far, render_3d.MeshRef, .{ .mesh_asset = 100, .material_handle = blend_mat, .bounds_radius = 1.0 });
+
+    // Opaque draw visible to cam_b only -> off-camera shadow caster for cam_a!
+    const cam_b_mesh = try app.world.spawn();
+    try app.world.set(cam_b_mesh, render_3d.Transform3D, .{ .position = .{ 200, 0, 0 } });
+    try app.world.set(cam_b_mesh, render_3d.MeshRef, .{ .mesh_asset = 200, .material_handle = opaque_mat, .bounds_radius = 1.0 });
+
+    const r3d = app.resources.get(render_3d.Render3DService).?;
+
+    // 1. Default config (feature disabled) -> cpu_fallback with feature_disabled.
+    try app.tick(1.0 / 60.0);
+    const key_a: u64 = @bitCast(cam_a);
+    const key_b: u64 = @bitCast(cam_b);
+    const buf_a_default = r3d.cameraCullingBuffer(key_a).?;
+    const buf_b_default = r3d.cameraCullingBuffer(key_b).?;
+    try testing.expectEqual(render_3d.culling_contracts.CullingExecutionMode.cpu_fallback, buf_a_default.execution_mode);
+    try testing.expectEqual(render_3d.culling_contracts.FallbackReason.feature_disabled, buf_a_default.fallback_reason);
+    try testing.expectEqual(render_3d.culling_contracts.CullingExecutionMode.cpu_fallback, buf_b_default.execution_mode);
+
+    // 2. Enable GPU culling with full adapter capabilities and re-tick.
+    r3d.setCullingConfig(.{ .enabled = true });
+    r3d.setCullingCapabilities(.{
+        .compute_shaders = true,
+        .indirect_draw = true,
+        .indirect_first_instance = true,
+        .max_storage_buffer_binding_size = 1024 * 1024,
+    });
+    try app.tick(1.0 / 60.0);
+
+    const buf_a = r3d.cameraCullingBuffer(key_a).?;
+    const buf_b = r3d.cameraCullingBuffer(key_b).?;
+
+    // Execution mode upgraded to gpu_indirect_first_instance.
+    try testing.expectEqual(render_3d.culling_contracts.CullingExecutionMode.gpu_indirect_first_instance, buf_a.execution_mode);
+    try testing.expectEqual(render_3d.culling_contracts.FallbackReason.none, buf_a.fallback_reason);
+
+    // Camera isolation: cam_a sees 3 opaque/mask binned draws (op1, op2, mask_e) and 2 transparent draws;
+    // cam_b sees only cam_b_mesh (1 visible binned draw, 0 transparent).
+    try testing.expectEqual(@as(usize, 3), buf_a.visible_draw_ids.items.len);
+    try testing.expectEqual(@as(usize, 2), buf_a.transparent_draws.items.len);
+    try testing.expectEqual(@as(usize, 1), buf_b.visible_draw_ids.items.len);
+    try testing.expectEqual(@as(usize, 0), buf_b.transparent_draws.items.len);
+
+    // Transparent draws for cam_a are strictly ordered back-to-front: trans_far (z=-5) before trans_near (z=4).
+    try testing.expectEqual(@as(u64, @bitCast(trans_far)), buf_a.transparent_draws.items[0].stable_id.entity_key);
+    try testing.expectEqual(@as(u64, @bitCast(trans_near)), buf_a.transparent_draws.items[1].stable_id.entity_key);
+
+    // Off-camera shadow caster retention: cam_a retains cam_b_mesh as an off-camera shadow caster.
+    try testing.expectEqual(@as(usize, 4), buf_a.shadow_casters.items.len);
+    try testing.expectEqual(@as(usize, 1), buf_a.offCameraShadowCasterCount());
+    // cam_b retains op1, op2, mask_e as off-camera shadow casters (3 off-camera + 1 on-camera = 4 total).
+    try testing.expectEqual(@as(usize, 4), buf_b.shadow_casters.items.len);
+    try testing.expectEqual(@as(usize, 3), buf_b.offCameraShadowCasterCount());
+
+    // Batch grouping: op1+op2 share one bin (instance_count = 2), mask_e has its own bin (instance_count = 1),
+    // and cam_b_mesh has its own bin (instance_count = 0 for cam_a, 1 for cam_b).
+    try testing.expectEqual(@as(usize, 3), buf_a.bins.items.len);
+    var found_merged_opaque_bin = false;
+    for (buf_a.bins.items) |bin| {
+        if (bin.batch_key.mesh_asset == 100 and bin.batch_key.alpha_mode == .opaque_) {
+            try testing.expectEqual(@as(u32, 2), bin.candidate_count);
+            try testing.expectEqual(@as(u32, 2), bin.indirect_args.instance_count);
+            found_merged_opaque_bin = true;
+        }
+    }
+    try testing.expect(found_merged_opaque_bin);
+}
+
+test "glTF material conversion preserves normal and occlusion factors" {
+    const material = render_3d.gltf.GltfMaterial{ .normal_scale = 0.35, .occlusion_strength = 0.65 };
+    const converted = render_3d.GltfRuntimeBridge.toStandardMaterial(&material);
+    try testing.expectApproxEqAbs(@as(f32, 0.35), converted.normal_scale, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.65), converted.ao_strength, 1e-6);
+}
+
+test "mesh LOD history keeps free slots under LOD entity churn" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{});
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+    try app.initialize();
+    defer app.shutdown();
+
+    var lod = render_3d.MeshLod{ .level_count = 1 };
+    lod.levels[0] = .{ .mesh_asset = 2, .switch_distance = 50 };
+    // Short-lived LOD meshes (e.g. streamed props) are replaced every frame; recycled entity indices get a new
+    // generation, so the history never sees a removed key again.
+    var live: [16]engine.EntityHandle = undefined;
+    for (&live) |*entity| entity.* = try app.world.spawn();
+    for (0..3_000) |_| {
+        for (&live) |*entity| {
+            _ = try app.world.despawn(entity.*);
+            entity.* = try app.world.spawn();
+            try app.world.set(entity.*, render_3d.Transform3D, .{ .position = .{ 0, 0, 0 } });
+            try app.world.set(entity.*, render_3d.MeshRef, .{ .mesh_asset = 1, .bounds_radius = 1.0 });
+            try app.world.set(entity.*, render_3d.MeshLod, lod);
+        }
+        try app.tick(1.0 / 60.0);
+    }
+    const r3d = app.resources.get(render_3d.Render3DService).?;
+    // Tombstones must not take over the free slots, or every lookup of a new LOD entity probes the whole table.
+    const map = &r3d.lod_history;
+    var free: usize = 0;
+    for (map.metadata.?[0..map.capacity()]) |slot| {
+        if (slot.isFree()) free += 1;
+    }
+    try testing.expect(free * 4 >= map.capacity() - map.count());
+}
+
+// Moved from render_3d.zig, where it was never compiled: extraction needs the window and graphics modules.
+test "extract3DSystem preserves and forwards ShadowCasterDraw material and skinning state" {
+    const ShadowTestMat = struct {
+        tint: [4]f32 = .{ 1, 0.5, 0.25, 1 },
+    };
+
+    const MockCapture = struct {
+        shadow_calls: usize = 0,
+        layers: u32 = 0,
+        joint_count: usize = 0,
+        mat_type_id: u64 = 0,
+        spec_key_hash: u64 = 0,
+        has_uniforms: bool = false,
+        vs_wgsl: ?[]const u8 = null,
+        fs_wgsl: ?[]const u8 = null,
+        entry_vs: []const u8 = "",
+        entry_fs: []const u8 = "",
+        pass_kind: ?render_3d.materials.PassKind = null,
+        pass_vs: ?[]const u8 = null,
+        pass_fs: ?[]const u8 = null,
+        binding_count: usize = 0,
+
+        fn beginPbrFrame(_: *anyopaque, _: *const render_3d.pbr.ExtractedPbrFrame) anyerror!void {}
+        fn submitLitMesh(_: *anyopaque, _: u64, _: u64, _: [16]f32, _: [16]f32, _: render_3d.pbr.StandardMaterial, _: [4]f32) anyerror!void {}
+        fn endPbrFrame(_: *anyopaque) anyerror!void {}
+
+        fn setDrawLayers(ctx: *anyopaque, layers: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.layers = layers;
+        }
+        fn setJointMatrices(ctx: *anyopaque, jm: []const [16]f32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.joint_count = jm.len;
+        }
+        fn setCustomMaterial(
+            ctx: *anyopaque,
+            _: ?render_3d.pbr.MaterialHandle,
+            type_id: u64,
+            spec_key_hash: u64,
+            _: render_3d.materials.MaterialPipelineState,
+            uniforms: ?[]const u8,
+            vs_wgsl: ?[]const u8,
+            fs_wgsl: ?[]const u8,
+        ) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mat_type_id = type_id;
+            self.spec_key_hash = spec_key_hash;
+            self.has_uniforms = uniforms != null;
+            self.vs_wgsl = vs_wgsl;
+            self.fs_wgsl = fs_wgsl;
+        }
+        fn setCustomShaderEntries(ctx: *anyopaque, vs_entry: []const u8, fs_entry: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.entry_vs = vs_entry;
+            self.entry_fs = fs_entry;
+        }
+        fn setCustomPassShaders(
+            ctx: *anyopaque,
+            pass: render_3d.materials.PassKind,
+            _: []const u8,
+            _: []const u8,
+            vs_wgsl: ?[]const u8,
+            fs_wgsl: ?[]const u8,
+        ) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.pass_kind = pass;
+            self.pass_vs = vs_wgsl;
+            self.pass_fs = fs_wgsl;
+        }
+        fn setCustomBindings(ctx: *anyopaque, bindings: []const render_3d.materials.BindingDesc, _: []const render_3d.materials.CustomResourceBinding) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.binding_count = bindings.len;
+        }
+        fn submitShadowCaster(ctx: *anyopaque, _: u64, _: [16]f32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.shadow_calls += 1;
+        }
+    };
+
+    var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
+    defer app.deinit();
+
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+    try app.initialize();
+
+    const svc = app.resources.get(render_3d.Render3DService).?;
+    const mat_reg = app.resources.get(render_3d.pbr.MaterialRegistry).?;
+
+    try mat_reg.registerType(ShadowTestMat, .{
+        .name = "shadow_test_mat",
+        .shaders = .{
+            .vertex = .{ .id = 101 },
+            .fragment = .{ .id = 102 },
+            .shadow_vertex = .{ .id = 103 },
+            .shadow_fragment = .{ .id = 104 },
+            .shadow_vertex_entry = "shadow_vs",
+            .shadow_fragment_entry = "shadow_fs",
+        },
+        .compiled_vs_wgsl = "fwd_vs_src",
+        .compiled_fs_wgsl = "fwd_fs_src",
+        .compiled_shadow_vs_wgsl = "shadow_vs_src",
+        .compiled_shadow_fs_wgsl = "shadow_fs_src",
+        .bindings = &.{.{ .group = 3, .binding = 1, .kind = .uniform_buffer, .min_size = 16 }},
+        .uniform_layout = .{
+            .total_size = 16,
+            .fields = &.{.{ .field_name = "tint", .offset = 0, .kind = .vec4f }},
+        },
+    });
+    const mh = try mat_reg.addTyped(ShadowTestMat, .{});
+
+    var capture = MockCapture{};
+    svc.setPbrBackend(.{
+        .ctx = &capture,
+        .beginPbrFrame = MockCapture.beginPbrFrame,
+        .submitLitMesh = MockCapture.submitLitMesh,
+        .submitShadowCaster = MockCapture.submitShadowCaster,
+        .setDrawLayers = MockCapture.setDrawLayers,
+        .setJointMatrices = MockCapture.setJointMatrices,
+        .setCustomMaterial = MockCapture.setCustomMaterial,
+        .setCustomShaderEntries = MockCapture.setCustomShaderEntries,
+        .setCustomPassShaders = MockCapture.setCustomPassShaders,
+        .setCustomBindings = MockCapture.setCustomBindings,
+        .endPbrFrame = MockCapture.endPbrFrame,
+    });
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{ .order = 0 });
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+
+    // Place mesh behind camera so it is frustum-culled and routed into shadow_casters.
+    const caster = try app.world.spawn();
+    try app.world.set(caster, render_3d.Transform3D, .{ .position = .{ 0, 0, 50 } });
+    try app.world.set(caster, render_3d.MeshRef, .{
+        .mesh_asset = 42,
+        .material_handle = mh,
+        .bounds_radius = 0.5,
+        .bounds_override = true,
+    });
+    try app.world.set(caster, render_3d.pbr.RenderLayers, .{ .mask = 0b101 });
+    var jm = try scene.skin.JointMatrices.init(testing.allocator, 2);
+    var jm_owned = true;
+    errdefer if (jm_owned) jm.deinit();
+    try app.world.set(caster, scene.skin.JointMatrices, jm);
+    jm_owned = false;
+
+    try app.tick(1.0 / 60.0);
+
+    try std.testing.expectEqual(@as(usize, 0), svc.extracted_draws.items.len);
+    try std.testing.expectEqual(@as(usize, 1), svc.shadow_casters.items.len);
+    const sc = svc.shadow_casters.items[0];
+    try std.testing.expectEqualStrings("fwd_vs_src", sc.custom_vs_wgsl.?);
+    try std.testing.expectEqualStrings("fwd_fs_src", sc.custom_fs_wgsl.?);
+    try std.testing.expectEqualStrings("shadow_vs_src", sc.custom_shadow_vs_wgsl.?);
+    try std.testing.expectEqualStrings("shadow_fs_src", sc.custom_shadow_fs_wgsl.?);
+    try std.testing.expectEqual(@as(usize, 2), sc.joint_matrices.?.len);
+    try std.testing.expectEqual(@as(u32, 0b101), sc.layers);
+
+    try std.testing.expectEqual(@as(usize, 1), capture.shadow_calls);
+    try std.testing.expectEqual(@as(u32, 0b101), capture.layers);
+    try std.testing.expectEqual(@as(usize, 2), capture.joint_count);
+    try std.testing.expect(capture.mat_type_id != 0);
+    try std.testing.expect(capture.spec_key_hash != 0);
+    try std.testing.expect(capture.has_uniforms);
+    try std.testing.expectEqualStrings("fwd_vs_src", capture.vs_wgsl.?);
+    try std.testing.expectEqualStrings("fwd_fs_src", capture.fs_wgsl.?);
+    try std.testing.expectEqualStrings("shadow_vs", capture.entry_vs);
+    try std.testing.expectEqualStrings("shadow_fs", capture.entry_fs);
+    try std.testing.expectEqual(render_3d.materials.PassKind.shadow_pass, capture.pass_kind.?);
+    try std.testing.expectEqualStrings("shadow_vs_src", capture.pass_vs.?);
+    try std.testing.expectEqualStrings("shadow_fs_src", capture.pass_fs.?);
+    try std.testing.expectEqual(@as(usize, 1), capture.binding_count);
+}
+
+test "skinned mesh whose joints move it into view is not frustum-culled by its bind-pose bounds" {
+    var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
+    defer app.deinit();
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{ .order = 0 });
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+
+    // Mesh node behind the camera; its single joint carries every vertex 50 units forward, to the origin.
+    const skinned = try app.world.spawn();
+    try app.world.set(skinned, render_3d.Transform3D, .{ .position = .{ 0, 0, 50 } });
+    try app.world.set(skinned, render_3d.MeshRef, .{ .mesh_asset = 42, .bounds_radius = 0.5, .bounds_override = true });
+    var jm = try scene.skin.JointMatrices.init(testing.allocator, 1);
+    jm.matrices[0][14] = -50.0;
+    try app.world.set(skinned, scene.skin.JointMatrices, jm);
+
+    try app.initialize();
+    try app.tick(1.0 / 60.0);
+    const r3d = app.resources.get(render_3d.Render3DService).?;
+    try testing.expectEqual(@as(usize, 1), r3d.drawCount());
+}
+
+test "a LOD mesh with a non-finite transform does not stop the frame's extraction" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{});
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+    try app.initialize();
+    defer app.shutdown();
+
+    var lod = render_3d.MeshLod{ .level_count = 1 };
+    lod.levels[0] = .{ .mesh_asset = 2, .switch_distance = 50 };
+    // A LOD mesh whose transform went non-finite (e.g. a physics blow-up) next to an ordinary mesh.
+    const broken = try app.world.spawn();
+    try app.world.set(broken, render_3d.Transform3D, .{ .position = .{ std.math.nan(f32), 0, 0 } });
+    try app.world.set(broken, render_3d.MeshRef, .{ .mesh_asset = 1, .bounds_radius = 1.0 });
+    try app.world.set(broken, render_3d.MeshLod, lod);
+    const fine = try app.world.spawn();
+    try app.world.set(fine, render_3d.Transform3D, .{ .position = .{ 0, 0, 0 } });
+    try app.world.set(fine, render_3d.MeshRef, .{ .mesh_asset = 1, .bounds_radius = 1.0 });
+
+    try app.tick(1.0 / 60.0);
+    const r3d = app.resources.get(render_3d.Render3DService).?;
+    var found = false;
+    for (r3d.extracted_draws.items) |draw| {
+        if (draw.entity.index == fine.index and draw.entity.generation == fine.generation) found = true;
+    }
+    try testing.expect(found);
 }

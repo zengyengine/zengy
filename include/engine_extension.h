@@ -27,7 +27,7 @@ extern "C" {
 /** Current major ABI version. Mismatches are rejected before invoking any plugin callback. */
 #define AE_ABI_MAJOR 1u
 /** Current minor ABI version. Backward-compatible additions only. */
-#define AE_ABI_MINOR 0u
+#define AE_ABI_MINOR 1u
 
 /** Opaque generational handle used across the C ABI boundary. */
 typedef uint64_t AEHandle;
@@ -134,6 +134,8 @@ typedef struct AEReflectionApiV1 {
 /**
  * Host capability table passed to `AEPluginApi.load()`.
  * Allows plugins to log diagnostics and resolve registered engine services.
+ * The host always passes its full table (`struct_size` = sizeof(AEHostApi)); a consumer built
+ * against an older minor reads only the prefix it declares and never the appended fields.
  */
 typedef struct AEHostApi {
     uint32_t struct_size;
@@ -142,7 +144,15 @@ typedef struct AEHostApi {
     void *host_context;
     /** Emits a structured log message into the host's Diagnostics ring buffer. */
     void (*log)(void *host_context, uint32_t level, AEStringView message);
-    /** Resolves a service API pointer by capability ID and major version. */
+    /**
+     * Resolves a service API pointer by capability ID and major version.
+     * An unknown ID or an unimplemented major returns AE_MISSING_SERVICE and leaves both
+     * out parameters unchanged, so no part of the requested capability is exposed.
+     * Lookups during load() or start() retain native plugin dependencies until the
+     * consumer unloads. A provider with active consumers cannot be unloaded.
+     * Acquire and retain service pointers during these phases. Lookups outside
+     * these phases cannot be attributed to a consumer by ABI v1.
+     */
     AEStatus (*get_service)(
         void *host_context,
         AEStringView service_id,
@@ -150,17 +160,31 @@ typedef struct AEHostApi {
         const void **out_service_api,
         uint32_t *out_api_size
     );
+    /** Registers a service owned by this plugin. Valid only while this plugin's start() runs. */
+    AEStatus (*register_service)(
+        void *host_context,
+        AEStringView service_id,
+        uint32_t major_version,
+        uint32_t minor_version,
+        const void *service_api,
+        uint32_t service_api_size,
+        uint32_t exclusive
+    );
 } AEHostApi;
 
 /**
  * Plugin entrypoint descriptor exported by external shared libraries.
  * Lifecycle order: load() -> start() -> stop() -> unload().
+ * The host rejects a `struct_size` smaller than this layout before any callback runs, and ignores
+ * any bytes a consumer appends beyond it. Services and schemas are revoked before stop(); a
+ * registration attempted from stop() or unload() is rejected, and no callback runs after unload().
  */
 typedef struct AEPluginApi {
     uint32_t struct_size;
     uint32_t abi_major;
     uint32_t abi_minor;
     AEStringView plugin_id;
+    /** On failure, unload() is called with out_state to release any partial state. */
     AEStatus (*load)(const AEHostApi *host, void **out_state);
     AEStatus (*start)(void *state);
     void (*stop)(void *state);

@@ -1,6 +1,7 @@
 //! 1D and 2D animation blend spaces for parametric locomotion and directional blending.
 
 const std = @import("std");
+const pose = @import("pose.zig");
 
 /// Single sample point in a `BlendSpace1D`.
 pub const Sample1D = struct {
@@ -82,6 +83,29 @@ pub const BlendResult2D = struct {
 
     clips: [MAX_CONTRIBUTORS]WeightedClip = @splat(.{}),
     count: usize = 0,
+
+    /// Blends the first `count` contributors into one pose. `poses[k]` is the pose of `clips[k]`, so the caller
+    /// supplies at least `count` poses in contributor order.
+    ///
+    /// Formula. Let `w_k` be the normalized weight of contributor `k` and `W_0 = w_0`. The output starts at
+    /// `poses[0]`; for each `k >= 1` with `w_k > 0`, with `W_k = W_{k-1} + w_k`, it becomes
+    /// `pose.blendPose(out, poses[k], w_k / W_k)` when `W_k > 0`. Contributors with `w_k <= 0` are skipped.
+    /// With no contributor the result is the identity pose. The loop mirrors the 2D branch of the controller's
+    /// state sampling, so a single exact hit returns that sample's pose bit for bit. Does not allocate.
+    pub fn blendPoses(self: *const BlendResult2D, poses: []const pose.BonePose) pose.BonePose {
+        if (self.count == 0) return pose.BonePose.identity;
+        std.debug.assert(poses.len >= self.count);
+        var out = poses[0];
+        var running: f32 = self.clips[0].weight;
+        for (1..self.count) |k| {
+            const w = self.clips[k].weight;
+            if (w <= 0.0) continue;
+            const next_total = running + w;
+            if (next_total > 0.0) out = pose.blendPose(out, poses[k], w / next_total);
+            running = next_total;
+        }
+        return out;
+    }
 };
 
 /// 2D blend space over `(x, y)` sample points using normalized inverse-distance weighting.

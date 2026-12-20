@@ -1225,6 +1225,14 @@ fn submit(ctx: *anyopaque, commands: []const gpu.Command) anyerror!void {
                 const buffer = self.buffers.get(d.buffer) orelse return error.InvalidHandle;
                 c.wgpuRenderPassEncoderDrawIndirect(state.render, buffer.raw, d.offset);
             },
+            .draw_indexed_indirect => |d| {
+                if (state.render == null) return error.PassMismatch;
+                const buffer = self.buffers.get(d.buffer) orelse return error.InvalidHandle;
+                if (!buffer.usage.indirect) return error.MissingUsage;
+                if (d.offset % 4 != 0) return error.Unaligned;
+                if (d.offset > buffer.size or gpu.draw_indexed_indirect_args_size > buffer.size - d.offset) return error.OutOfBounds;
+                c.wgpuRenderPassEncoderDrawIndexedIndirect(state.render, buffer.raw, d.offset);
+            },
             .dispatch => |d| {
                 if (state.compute == null) return error.PassMismatch;
                 c.wgpuComputePassEncoderDispatchWorkgroups(state.compute, d.x, d.y, d.z);

@@ -42,6 +42,67 @@ pub const AssetCodec = processor.AssetCodec;
 pub const CookedAsset = processor.CookedAsset;
 pub const normalizeUri = sources.AssetUri.normalize;
 
+/// A05 persistable references, leases, entity bindings and templates (see `reference.zig`).
+pub const reference = @import("reference.zig");
+/// A05 asset templates instanced into a World (see `template.zig`).
+pub const template = @import("template.zig");
+/// A05.4 canonical text cook and validating reader for asset templates (see `template_format.zig`).
+pub const template_format = @import("template_format.zig");
+/// A05 entity-scoped lease release on despawn (see `bindings.zig`).
+pub const bindings = @import("bindings.zig");
+/// A05.4 cook cache keys, dependency diagnostics, versioned publishing and relocatable export (see `cook.zig`).
+pub const cook = @import("cook.zig");
+/// A05.3 asynchronous reference requests with a readiness policy (see `reference_request.zig`).
+pub const reference_request = @import("reference_request.zig");
+/// Set of `AssetRef(T)` prepared on a `TaskPool` and committed as leases; see `reference_request.ReferenceRequest`.
+pub const ReferenceRequest = reference_request.ReferenceRequest;
+/// Readiness a `ReferenceRequest` requires before it is ready; see `reference_request.ReferenceReadiness`.
+pub const ReferenceReadiness = reference_request.ReferenceReadiness;
+/// Lifecycle state of a `ReferenceRequest`; see `reference_request.ReferenceRequestState`.
+pub const ReferenceRequestState = reference_request.ReferenceRequestState;
+/// Asynchronous instancing of an `AssetTemplate(T)`, committed only when ready; see `template_request.TemplateRequest`.
+pub const template_request = @import("template_request.zig");
+/// Lifecycle state of a `TemplateRequest`; see `template_request.TemplateRequestState`.
+pub const TemplateRequestState = template_request.TemplateRequestState;
+/// Asynchronous template instancing request; see `template_request.TemplateRequest`.
+pub const TemplateRequest = template_request.TemplateRequest;
+/// Asynchronous batch template instancing request; see `template_request.TemplateBatchRequest`.
+pub const TemplateBatchRequest = template_request.TemplateBatchRequest;
+/// Persistable URI reference of asset type `T`; see `reference.AssetRef`.
+pub const AssetRef = reference.AssetRef;
+/// Retained lease on an asset of type `T`; see `reference.AssetLease`.
+pub const AssetLease = reference.AssetLease;
+/// Validation token carried by a lease; see `reference.LeaseToken`.
+pub const LeaseToken = reference.LeaseToken;
+/// Retention ledger for leases, with owner revocation; see `reference.LeaseTable`.
+pub const LeaseTable = reference.LeaseTable;
+/// Errors for reference resolution and lease bookkeeping; see `reference.ReferenceError`.
+pub const ReferenceError = reference.ReferenceError;
+/// Component description with named asset bindings; see `template.AssetTemplate`.
+pub const AssetTemplate = template.AssetTemplate;
+/// Errors for template authoring and instancing; see `template.AssetTemplateError`.
+pub const AssetTemplateError = template.AssetTemplateError;
+/// Caller-supplied name-to-URI bindings used when instancing a template; see `template.BindingTable`.
+pub const BindingTable = template.BindingTable;
+/// Entity-scoped lease registry tied to a World; see `bindings.EntityAssetBindings`.
+pub const EntityAssetBindings = bindings.EntityAssetBindings;
+/// Managed component write between prepare and commit; see `bindings.PreparedWrite`.
+pub const PreparedWrite = bindings.PreparedWrite;
+/// Errors for managed component writes; see `bindings.BindingError`.
+pub const BindingError = bindings.BindingError;
+/// Per-slot explanation of a failed instancing or managed write; see `bindings.BindingDiagnostic`.
+pub const BindingDiagnostic = bindings.BindingDiagnostic;
+/// Fixed-capacity normalized URI stored by every lease; see `reference.FixedUri`.
+pub const FixedUri = reference.FixedUri;
+/// Largest URI, in bytes, that a lease stores; see `reference.max_uri_bytes`.
+pub const max_uri_bytes = reference.max_uri_bytes;
+/// Named asset providers (registry, resolver contract and provider reference); see `providers.zig`.
+pub const providers = @import("providers.zig");
+/// Host-owned registry of named providers; see `providers.ProviderRegistry`.
+pub const ProviderRegistry = providers.ProviderRegistry;
+/// Named provider registration; see `providers.Provider`.
+pub const Provider = providers.Provider;
+
 /// Owner ID used when registering asset services and default importers.
 pub const MODULE_OWNER_ID: u64 = 2006;
 
@@ -49,10 +110,12 @@ pub const MODULE_OWNER_ID: u64 = 2006;
 pub const ImportFn = *const fn (allocator: std.mem.Allocator, uri: []const u8, raw_source: []const u8) anyerror!AssetArtifact;
 
 /// Importer plugin contract registered by official or community asset packages.
+/// `version` is part of the cook cache key: bump it whenever the importer's output changes for the same input.
 pub const ImporterDescriptor = struct {
     id: []const u8,
     extension: []const u8,
     priority: u32 = 100,
+    version: u32 = 1,
     owner_id: u64 = 0,
     import_fn: ImportFn,
 };
@@ -575,6 +638,8 @@ const AssetSlot = struct {
     load_state: AssetLoadState = .ready,
     gpu_state: GpuResidencyState = .cpu_only,
     ref_count: u32 = 0,
+    /// Number of live asset dependency edges targeting this slot. Maintained with `dependencies`.
+    dependent_count: usize = 0,
     source_last_modified: ?i128 = null,
     loader_owner_id: u64 = 0,
     codec_owner_id: u64 = 0,
@@ -593,7 +658,18 @@ const AssetSlot = struct {
     typed_name: ?[]const u8 = null,
     typed_decode: ?*const fn (std.mem.Allocator, []const u8) anyerror!*anyopaque = null,
     typed_destroy: ?*const fn (std.mem.Allocator, *anyopaque) void = null,
+    /// Error of the most recent failed reload attempt; cleared by a successful one. The version stays live while set.
+    reload_error: ?anyerror = null,
 };
+
+/// Whether a payload of type (`new_type_id`, `new_name`) differs from the payload `old_value` currently holds.
+/// An asset without a typed payload has no type to change, so only an existing payload can change type.
+fn payloadChanged(old_value: ?*anyopaque, old_type_id: u64, old_name: ?[]const u8, new_type_id: u64, new_name: ?[]const u8) bool {
+    if (old_value == null) return false;
+    const new = new_name orelse return true;
+    const old = old_name orelse return true;
+    return old_type_id != new_type_id or !std.mem.eql(u8, old, new);
+}
 
 const RetiredTyped = struct {
     value: *anyopaque,
@@ -623,6 +699,12 @@ const PendingRequestEntry = struct {
     task: engine.TaskHandle(PreparedLoad),
     invalidated: bool = false,
 };
+
+/// Whether a normalized URI carries a `#label` that names a sub-asset. Entry points that load one whole asset refuse
+/// such a URI rather than storing the label as part of the asset's own identity.
+fn hasLabel(normalized_uri: []const u8) bool {
+    return std.mem.indexOfScalar(u8, normalized_uri, '#') != null;
+}
 
 /// Optional asset registry, source/loader/importer/processor resolver, and artifact cache.
 pub const AssetService = struct {
@@ -843,6 +925,7 @@ pub const AssetService = struct {
             .id = id_copy,
             .extension = ext_copy,
             .priority = desc.priority,
+            .version = desc.version,
             .owner_id = desc.owner_id,
             .import_fn = desc.import_fn,
         });
@@ -1055,9 +1138,12 @@ pub const AssetService = struct {
     const SettingsDestroyFn = *const fn (std.mem.Allocator, *anyopaque) void;
 
     /// Imports `raw_source` for `uri` or returns the cached `AssetHandle` if already loaded.
+    /// Errors: `UnsupportedSubAssetLabel` for a `#label` URI. The bytes are one whole asset, and no loader produces a
+    /// sub-asset from them, so the label cannot name anything. Nothing is loaded.
     pub fn loadFromBytes(self: *AssetService, uri: []const u8, raw_source: []const u8) !AssetHandle {
         const norm_uri = try normalizeUri(self.allocator, uri);
         defer self.allocator.free(norm_uri);
+        if (hasLabel(norm_uri)) return error.UnsupportedSubAssetLabel;
 
         if (self.uri_to_index.get(norm_uri)) |idx| {
             const slot = &self.assets.items[idx];
@@ -1437,6 +1523,23 @@ pub const AssetService = struct {
             try self.assets.ensureUnusedCapacity(self.allocator, total_slots - self.free_indices.items.len);
         }
 
+        // Plan sub-asset handles against the reserved free-list/append capacity, then
+        // run the fallible remapper while every payload is still staged. A remap
+        // failure therefore leaves the published registry untouched.
+        if (remap_entries) |entries| {
+            for (payload.staged_sub_assets.items, 0..) |_, sub_i| {
+                const planned: AssetHandle = if (sub_i < self.free_indices.items.len) blk: {
+                    const index = self.free_indices.items[self.free_indices.items.len - 1 - sub_i];
+                    const generation = self.assets.items[index].generation;
+                    break :blk .{ .index = index, .generation = if (generation == 0) 1 else generation };
+                } else .{ .index = @intCast(self.assets.items.len + sub_i - self.free_indices.items.len), .generation = 1 };
+                entries[sub_i] = .{ .staged = .{ .index = @intCast(sub_i), .generation = 0 }, .committed = planned };
+            }
+        }
+        if (payload.on_commit_remap) |remap_fn| {
+            try remap_fn(payload.on_commit_user_data, payload.primary_typed_value, .{ .entries = remap_entries orelse &.{} });
+        }
+
         var primary_deps: std.ArrayList(AssetHandle) = .empty;
         errdefer primary_deps.deinit(self.allocator);
         try primary_deps.ensureTotalCapacity(self.allocator, payload.staged_dependencies.items.len);
@@ -1506,12 +1609,7 @@ pub const AssetService = struct {
                 self.uri_to_index.putAssumeCapacity(e.sub_uri, s_idx);
                 break :blk .{ .index = s_idx, .generation = 1 };
             };
-            if (remap_entries) |re| {
-                re[sub_i] = .{
-                    .staged = .{ .index = @intCast(sub_i), .generation = 0 },
-                    .committed = sub_h,
-                };
-            }
+            std.debug.assert(remap_entries == null or std.meta.eql(remap_entries.?[sub_i].committed, sub_h));
             e.sub_uri = &.{};
             e.kind = &.{};
             e.bytes = &.{};
@@ -1609,8 +1707,8 @@ pub const AssetService = struct {
         payload.primary_typed_value = null;
         payload.primary_typed_destroy = null;
 
-        if (payload.on_commit_remap) |remap_fn| {
-            try remap_fn(payload.on_commit_user_data, primary_typed_val, .{ .entries = remap_entries orelse &.{} });
+        if (self.getSlotMut(handle)) |primary_slot| {
+            for (primary_slot.dependencies.items) |dependency| self.addDependencyEdge(dependency);
         }
 
         // Phase 4: Notify
@@ -1740,9 +1838,12 @@ pub const AssetService = struct {
 
     /// Schedules an asynchronous URI load on `pool`. Source I/O and loader/importer preparation
     /// run on the worker thread; `AssetRequest.complete()` publishes the asset on the caller thread.
+    /// The request loads a whole asset. Errors: `UnsupportedSubAssetLabel` for a `#label` URI, which the request
+    /// could otherwise drop silently. Resolve the label with `loadUri` after its base asset has loaded.
     pub fn requestLoad(self: *AssetService, pool: *engine.TaskPool, uri: []const u8) !AssetRequest {
         const norm_uri = try normalizeUri(self.allocator, uri);
         defer self.allocator.free(norm_uri);
+        if (hasLabel(norm_uri)) return error.UnsupportedSubAssetLabel;
 
         const parsed = try AssetUri.parse(norm_uri);
         const base_uri = try parsed.formatBase(self.allocator);
@@ -2086,18 +2187,93 @@ pub const AssetService = struct {
 
     /// Returns `true` when `handle` is live, `.ready`, and all transitive dependencies are live and `.ready`.
     pub fn isLoadedWithDependencies(self: *const AssetService, handle: AssetHandle) bool {
-        return self.isLoadedWithDependenciesDepth(handle, self.assets.items.len);
-    }
+        const Frame = struct { handle: AssetHandle, next_dependency: usize = 0 };
+        const DenseColors = struct {
+            buf: []u8,
+            fn get(c: *const @This(), idx: u32) u8 {
+                return c.buf[idx];
+            }
+            fn setVisiting(c: *@This(), _: std.mem.Allocator, idx: u32) !void {
+                c.buf[idx] = 1;
+            }
+            fn setVisited(c: *@This(), idx: u32) void {
+                c.buf[idx] = 2;
+            }
+        };
+        const SparseColors = struct {
+            map: std.AutoHashMapUnmanaged(u32, u8) = .empty,
+            fn get(c: *const @This(), idx: u32) u8 {
+                return c.map.get(idx) orelse 0;
+            }
+            fn setVisiting(c: *@This(), alloc: std.mem.Allocator, idx: u32) !void {
+                try c.map.put(alloc, idx, 1);
+            }
+            fn setVisited(c: *@This(), idx: u32) void {
+                if (c.map.getPtr(idx)) |color| color.* = 2;
+            }
+        };
+        const Traversal = struct {
+            fn run(
+                svc: *const AssetService,
+                start: AssetHandle,
+                total_slots: usize,
+                stack_buf: *std.ArrayList(Frame),
+                colors: anytype,
+            ) bool {
+                colors.setVisiting(svc.allocator, start.index) catch return false;
+                stack_buf.appendAssumeCapacity(.{ .handle = start });
+                while (stack_buf.items.len > 0) {
+                    const frame = &stack_buf.items[stack_buf.items.len - 1];
+                    const slot = &svc.assets.items[frame.handle.index];
+                    if (frame.next_dependency == slot.dependencies.items.len) {
+                        colors.setVisited(frame.handle.index);
+                        stack_buf.items.len -= 1;
+                        continue;
+                    }
 
-    fn isLoadedWithDependenciesDepth(self: *const AssetService, handle: AssetHandle, budget: usize) bool {
-        if (handle.index >= self.assets.items.len) return false;
-        const slot = &self.assets.items[handle.index];
-        if (!slot.alive or slot.generation != handle.generation or slot.load_state != .ready) return false;
-        if (budget == 0) return false;
-        for (slot.dependencies.items) |dep| {
-            if (!self.isLoadedWithDependenciesDepth(dep, budget - 1)) return false;
+                    const dependency = slot.dependencies.items[frame.next_dependency];
+                    frame.next_dependency += 1;
+                    if (dependency.index >= total_slots) return false;
+                    const dependency_slot = &svc.assets.items[dependency.index];
+                    if (!dependency_slot.alive or dependency_slot.generation != dependency.generation or dependency_slot.load_state != .ready) return false;
+                    if (dependency_slot.dependencies.items.len == 0) continue;
+                    switch (colors.get(dependency.index)) {
+                        1 => return false, // Unexpected cycles are not ready.
+                        2 => {},
+                        else => {
+                            colors.setVisiting(svc.allocator, dependency.index) catch return false;
+                            stack_buf.append(svc.allocator, .{ .handle = dependency }) catch return false;
+                        },
+                    }
+                }
+                return true;
+            }
+        };
+
+        const dense_color_threshold = 16_384;
+        const count = self.assets.items.len;
+        if (count == 0 or handle.index >= count) return false;
+
+        const root = &self.assets.items[handle.index];
+        if (!root.alive or root.generation != handle.generation or root.load_state != .ready) return false;
+        if (root.dependencies.items.len == 0) return true;
+
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(self.allocator);
+        stack.ensureTotalCapacity(self.allocator, @min(count, 32)) catch return false;
+
+        if (count <= dense_color_threshold) {
+            const buf = self.allocator.alloc(u8, count) catch return false;
+            defer self.allocator.free(buf);
+            @memset(buf, 0);
+            var colors = DenseColors{ .buf = buf };
+            return Traversal.run(self, handle, count, &stack, &colors);
         }
-        return true;
+
+        var colors = SparseColors{};
+        defer colors.map.deinit(self.allocator);
+        colors.map.ensureTotalCapacity(self.allocator, 16) catch return false;
+        return Traversal.run(self, handle, count, &stack, &colors);
     }
 
     /// Returns loader diagnostics recorded for `handle` (empty for stale handles).
@@ -2143,13 +2319,53 @@ pub const AssetService = struct {
         return slot.ref_count;
     }
 
+    /// Returns the live handle cached for `uri`, normalized internally, or `null` when no live asset
+    /// uses that URI. Does not load. Errors: normalization errors (`InvalidAssetUri`,
+    /// `PathTraversalRejected`, `OutOfMemory`).
+    pub fn findByUri(self: *const AssetService, uri: []const u8) !?AssetHandle {
+        const normalized = try normalizeUri(self.allocator, uri);
+        defer self.allocator.free(normalized);
+        const idx = self.uri_to_index.get(normalized) orelse return null;
+        const slot = &self.assets.items[idx];
+        if (!slot.alive) return null;
+        return .{ .index = idx, .generation = slot.generation };
+    }
+
+    /// Returns the type name of the typed payload stored for `handle`, or `null` if the handle is
+    /// stale or the asset has no typed payload. The returned slice is borrowed from the slot.
+    pub fn typedName(self: *const AssetService, handle: AssetHandle) ?[]const u8 {
+        if (handle.index >= self.assets.items.len) return null;
+        const slot = &self.assets.items[handle.index];
+        if (!slot.alive or slot.generation != handle.generation) return null;
+        return slot.typed_name;
+    }
+
+    /// Number of live asset slots, including sub-assets. Returns zero once everything is unloaded.
+    pub fn liveCount(self: *const AssetService) usize {
+        var count: usize = 0;
+        for (self.assets.items) |slot| {
+            if (slot.alive) count += 1;
+        }
+        return count;
+    }
+
     // -------------------------------------------------------------------------
     // Reloading & Hot Reload
     // -------------------------------------------------------------------------
 
     /// Re-imports an existing asset in place, bumping its version while preserving its handle.
-    /// Retired payloads stay valid until `collectGarbage()` or `deinit()`.
+    /// The payload keeps its type: the decoder that produced it is reused. A failure keeps the old
+    /// version live and is reported by `getReloadError`. Retired payloads stay valid until
+    /// `collectGarbage()` or `deinit()`.
     pub fn reload(self: *AssetService, handle: AssetHandle, new_source: []const u8) !void {
+        self.reloadBody(handle, new_source) catch |err| {
+            self.recordReloadError(handle, err);
+            return err;
+        };
+        if (self.getSlotMut(handle)) |slot| slot.reload_error = null;
+    }
+
+    fn reloadBody(self: *AssetService, handle: AssetHandle, new_source: []const u8) !void {
         const slot = self.getSlotMut(handle) orelse return error.InvalidAssetHandle;
         const importer = self.resolveImporter(slot.uri) orelse return error.ImporterNotFound;
         const artifact = importer.import_fn(self.allocator, slot.uri, new_source) catch |err| {
@@ -2193,9 +2409,31 @@ pub const AssetService = struct {
     }
 
     /// Reloads an already-loaded asset from its `AssetSource` by URI.
-    /// Preserves the previous version and emits `.failed` on error; bumps version,
-    /// reconciles sub-assets & dependencies, and invalidates dependents on success.
+    ///
+    /// Hot-reload policy (A05.2):
+    /// - Same payload type: the asset is replaced in place. Its handle identity (index and generation) is kept, so
+    ///   every `AssetLease` on it stays valid and reads the new payload.
+    /// - Payload type changed while the asset is retained (`ref_count > 0`, which every lease holds): refused with
+    ///   `error.AssetTypeChangedWhileRetained`, and nothing changes. Leases are typed `AssetLease(T)`, so they cannot
+    ///   follow a payload of another type. A retained sub-asset that the new source no longer provides is refused the same
+    ///   way with `error.RetainedSubAssetRemoved`.
+    /// - Type changed with no retain: applied in place. Typed handles of the old type then stop resolving through `getTyped`.
+    /// - Any failure: the previous version stays live, `.failed` is emitted and `getReloadError` reports the error.
+    /// The next poll retries the same source change, because the recorded modification time does not move on failure.
+    /// Success bumps the version, reconciles sub-assets and dependencies, and invalidates dependents.
     pub fn reloadUri(self: *AssetService, uri: []const u8) !void {
+        var target: ?AssetHandle = null;
+        self.reloadUriBody(uri, &target) catch |err| {
+            if (target) |handle| self.recordReloadError(handle, err);
+            return err;
+        };
+        if (target) |handle| {
+            if (self.getSlotMut(handle)) |slot| slot.reload_error = null;
+        }
+    }
+
+    /// Body of `reloadUri`. Sets `target` as soon as the live asset is found, so the caller can record a failure against it.
+    fn reloadUriBody(self: *AssetService, uri: []const u8, target: *?AssetHandle) !void {
         const norm_uri = try normalizeUri(self.allocator, uri);
         defer self.allocator.free(norm_uri);
 
@@ -2207,6 +2445,7 @@ pub const AssetService = struct {
         const existing_slot = &self.assets.items[idx];
         if (!existing_slot.alive) return error.AssetNotFound;
         const handle: AssetHandle = .{ .index = idx, .generation = existing_slot.generation };
+        target.* = handle;
         const existing_version = existing_slot.version;
 
         if (self.in_flight_uris.contains(base_uri)) {
@@ -2279,6 +2518,20 @@ pub const AssetService = struct {
         }
     }
 
+    /// Returns the error that stopped the most recent reload attempt of `handle`, or `null` when that attempt
+    /// applied or none ran. A failed attempt keeps the previous version live. `error.AssetTypeChangedWhileRetained`
+    /// and `error.RetainedSubAssetRemoved` report a refused reload. Returns `null` for a stale handle.
+    pub fn getReloadError(self: *const AssetService, handle: AssetHandle) ?anyerror {
+        if (handle.index >= self.assets.items.len) return null;
+        const slot = &self.assets.items[handle.index];
+        if (!slot.alive or slot.generation != handle.generation) return null;
+        return slot.reload_error;
+    }
+
+    fn recordReloadError(self: *AssetService, handle: AssetHandle, err: anyerror) void {
+        if (self.getSlotMut(handle)) |slot| slot.reload_error = err;
+    }
+
     fn swapReloadedLoaderContext(
         self: *AssetService,
         handle: AssetHandle,
@@ -2294,6 +2547,10 @@ pub const AssetService = struct {
         for (ctx.staged_dependencies.items) |dep| {
             if (self.getSlotMut(dep) == null) return error.InvalidAssetHandle;
             if (std.meta.eql(handle, dep) or self.dependsOn(dep, handle)) return error.DependencyCycle;
+        }
+        // Refused before any mutation: a retained asset must keep the payload type its leases were typed with.
+        if (slot.ref_count > 0 and payloadChanged(slot.typed_value, slot.typed_type_id, slot.typed_name, ctx.primary_typed_type_id, ctx.primary_typed_name)) {
+            return error.AssetTypeChangedWhileRetained;
         }
         const dependents = try self.dependentsOf(self.allocator, handle);
         defer self.allocator.free(dependents);
@@ -2317,6 +2574,9 @@ pub const AssetService = struct {
             for (slot.sub_assets.items, 0..) |old_h, old_i| {
                 if (self.getSlotMut(old_h)) |old_sub| {
                     if (std.mem.eql(u8, old_sub.uri, entry.sub_uri)) {
+                        if (old_sub.ref_count > 0 and payloadChanged(old_sub.typed_value, old_sub.typed_type_id, old_sub.typed_name, entry.typed_type_id, entry.typed_name)) {
+                            return error.AssetTypeChangedWhileRetained;
+                        }
                         found_old = old_i;
                         matched_old[old_i] = true;
                         retire_alloc_count += 2;
@@ -2337,12 +2597,28 @@ pub const AssetService = struct {
         for (slot.sub_assets.items, 0..) |old_h, old_i| {
             if (!matched_old[old_i]) {
                 if (self.getSlotMut(old_h)) |old_sub| {
+                    // Removing a retained sub-asset would leave its leases pointing at a dead handle.
+                    if (old_sub.ref_count > 0) return error.RetainedSubAssetRemoved;
                     retire_alloc_count += 2;
                     if (old_sub.typed_value != null) retire_typed_count += 1;
                     freed_slot_count += 1;
                 }
             }
         }
+
+        // Keep only live removed handles for the reuse plan. The commit loop
+        // also walks stale handles in the parent list and skips them; the
+        // planner must use the same live set or it can select a dead slot.
+        const removed_sub_handles = try self.allocator.alloc(AssetHandle, freed_slot_count);
+        defer self.allocator.free(removed_sub_handles);
+        var removed_sub_count: usize = 0;
+        for (slot.sub_assets.items, 0..) |old_h, old_i| {
+            if (matched_old[old_i]) continue;
+            if (self.getSlotMut(old_h) == null) continue;
+            removed_sub_handles[removed_sub_count] = old_h;
+            removed_sub_count += 1;
+        }
+        std.debug.assert(removed_sub_count == freed_slot_count);
 
         const kind_owned = ctx.primary_kind orelse try self.allocator.dupe(u8, "asset/loaded");
         var kind_moved = false;
@@ -2377,6 +2653,40 @@ pub const AssetService = struct {
         var new_sub_handles: std.ArrayList(AssetHandle) = .empty;
         errdefer new_sub_handles.deinit(self.allocator);
         try new_sub_handles.ensureTotalCapacity(self.allocator, staging.entries.items.len);
+
+        // Resolve every staged label to the handle it will have after publication.
+        // Removed old slots are pushed onto the free list before new labels are
+        // allocated, so account for that LIFO order without mutating live state.
+        if (remap_entries) |entries| {
+            var consumed_removed: usize = 0;
+            var consumed_free: usize = 0;
+            var appended: usize = 0;
+            for (staging.entries.items, 0..) |entry, new_i| {
+                const planned: AssetHandle = if (matched_new_to_old[new_i]) |old_i| blk: {
+                    break :blk mut_slot.sub_assets.items[old_i];
+                } else if (consumed_removed < freed_slot_count) blk: {
+                    const old_h = removed_sub_handles[removed_sub_handles.len - 1 - consumed_removed];
+                    var generation = self.assets.items[old_h.index].generation +% 1;
+                    if (generation == 0) generation = 1;
+                    consumed_removed += 1;
+                    break :blk .{ .index = old_h.index, .generation = generation };
+                } else if (consumed_free < self.free_indices.items.len) blk: {
+                    const index = self.free_indices.items[self.free_indices.items.len - 1 - consumed_free];
+                    consumed_free += 1;
+                    const generation = self.assets.items[index].generation;
+                    break :blk .{ .index = index, .generation = if (generation == 0) 1 else generation };
+                } else blk: {
+                    const index: u32 = @intCast(self.assets.items.len + appended);
+                    appended += 1;
+                    break :blk .{ .index = index, .generation = 1 };
+                };
+                _ = entry;
+                entries[new_i] = .{ .staged = .{ .index = @intCast(new_i), .generation = 0 }, .committed = planned };
+            }
+        }
+        if (ctx.on_commit_remap) |remap_fn| {
+            try remap_fn(ctx.on_commit_user_data, ctx.primary_typed_value, .{ .entries = remap_entries orelse &.{} });
+        }
 
         // Phase 2: Publication — zero fallible operations from here on!
         ctx.primary_kind = null;
@@ -2413,7 +2723,7 @@ pub const AssetService = struct {
         ctx.diagnostics.clearRetainingCapacity();
 
         // Replace dependencies
-        mut_slot.dependencies.clearRetainingCapacity();
+        self.removeDependencyEdges(mut_slot);
         for (ctx.staged_dependencies.items) |dep| {
             var dup = false;
             for (mut_slot.dependencies.items) |existing| {
@@ -2422,7 +2732,10 @@ pub const AssetService = struct {
                     break;
                 }
             }
-            if (!dup) mut_slot.dependencies.appendAssumeCapacity(dep);
+            if (!dup) {
+                mut_slot.dependencies.appendAssumeCapacity(dep);
+                self.addDependencyEdge(dep);
+            }
         }
 
         // Reconcile removed sub-assets
@@ -2431,7 +2744,7 @@ pub const AssetService = struct {
                 if (self.getSlotMut(old_h)) |old_sub| {
                     self.event_queue.emit(self.event_bus, .removed, old_h, old_sub.uri, old_sub.version, null);
                     self.event_queue.emit(self.event_bus, .invalidated, old_h, old_sub.uri, old_sub.version, null);
-                    old_sub.dependencies.clearRetainingCapacity();
+                    self.removeDependencyEdges(old_sub);
                     old_sub.sub_assets.clearRetainingCapacity();
                     for (old_sub.diagnostics.items) |d| self.allocator.free(d.message);
                     old_sub.diagnostics.clearRetainingCapacity();
@@ -2565,20 +2878,11 @@ pub const AssetService = struct {
                 self.event_queue.emit(self.event_bus, .added, sub_h, emitted_uri, 1, null);
                 new_sub_handles.appendAssumeCapacity(sub_h);
             }
-            if (remap_entries) |re| {
-                re[new_i] = .{
-                    .staged = .{ .index = @intCast(new_i), .generation = 0 },
-                    .committed = committed_sub_h,
-                };
-            }
+            std.debug.assert(remap_entries == null or std.meta.eql(remap_entries.?[new_i].committed, committed_sub_h));
         }
 
         mut_slot.sub_assets.deinit(self.allocator);
         mut_slot.sub_assets = new_sub_handles;
-
-        if (ctx.on_commit_remap) |remap_fn| {
-            try remap_fn(ctx.on_commit_user_data, mut_slot.typed_value, .{ .entries = remap_entries orelse &.{} });
-        }
 
         mut_slot.version += 1;
         self.event_queue.emit(self.event_bus, .modified, handle, mut_slot.uri, mut_slot.version, null);
@@ -2595,7 +2899,9 @@ pub const AssetService = struct {
     }
 
     /// Polls `AssetSource.last_modified` for all live source-backed assets and reloads any whose
-    /// timestamp changed. Failed reloads preserve the previous version and emit `.failed`.
+    /// timestamp changed. Applies the policy of `reloadUri`. Returns the number of applied reloads.
+    /// Call it from the owner thread at a frame boundary: a reload retires the old payload, which stays
+    /// readable until `collectGarbage()`, and new reads should query the service again afterwards.
     pub fn pollHotReload(self: *AssetService) !usize {
         var reloaded: usize = 0;
         const count = self.assets.items.len;
@@ -2606,8 +2912,9 @@ pub const AssetService = struct {
         return reloaded;
     }
 
-    /// Polls up to `max_checks` live slots starting from a rotating cursor so hot-reload
-    /// overhead can be amortized across frames.
+    /// Single hot-reload step for the owner: polls up to `max_checks` live slots starting from a rotating
+    /// cursor so the overhead is amortized across frames. Applies the policy of `reloadUri`, and each failure
+    /// is visible through `getReloadError`. Returns the number of applied reloads. Owner thread only.
     pub fn pollHotReloadBudgeted(self: *AssetService, max_checks: usize) !usize {
         const count = self.assets.items.len;
         if (count == 0 or max_checks == 0) return 0;
@@ -2664,15 +2971,30 @@ pub const AssetService = struct {
     }
 
     fn hasOtherDependents(self: *const AssetService, target: AssetHandle, ignore_parent: AssetHandle) bool {
-        for (self.assets.items, 0..) |slot, i| {
-            if (!slot.alive) continue;
-            const h: AssetHandle = .{ .index = @intCast(i), .generation = slot.generation };
-            if (std.meta.eql(h, target) or std.meta.eql(h, ignore_parent)) continue;
-            for (slot.dependencies.items) |d| {
-                if (std.meta.eql(d, target)) return true;
+        const target_slot = self.liveSlot(target) orelse return false;
+        var count = target_slot.dependent_count;
+        if (ignore_parent.generation != 0) {
+            if (self.liveSlot(ignore_parent)) |parent| {
+                for (parent.dependencies.items) |dependency| {
+                    if (std.meta.eql(dependency, target)) {
+                        count -|= 1;
+                        break;
+                    }
+                }
             }
         }
-        return false;
+        return count != 0;
+    }
+
+    fn removeDependencyEdges(self: *AssetService, slot: *AssetSlot) void {
+        for (slot.dependencies.items) |dependency| {
+            if (self.getSlotMut(dependency)) |target| target.dependent_count -|= 1;
+        }
+        slot.dependencies.clearRetainingCapacity();
+    }
+
+    fn addDependencyEdge(self: *AssetService, dependency: AssetHandle) void {
+        if (self.getSlotMut(dependency)) |target| target.dependent_count += 1;
     }
 
     fn unloadInternal(self: *AssetService, handle: AssetHandle, emit_event: bool) bool {
@@ -2685,7 +3007,7 @@ pub const AssetService = struct {
             self.event_queue.emit(self.event_bus, .removed, handle, slot.uri, slot.version, null);
         }
 
-        slot.dependencies.clearRetainingCapacity();
+        self.removeDependencyEdges(slot);
         for (slot.diagnostics.items) |d| self.allocator.free(d.message);
         slot.diagnostics.clearRetainingCapacity();
 
@@ -2750,6 +3072,7 @@ pub const AssetService = struct {
             if (std.meta.eql(d, depends_on)) return;
         }
         try slot.dependencies.append(self.allocator, depends_on);
+        self.addDependencyEdge(depends_on);
     }
 
     /// Direct dependencies of `asset` (empty for stale handles).
@@ -2847,9 +3170,28 @@ pub const AssetService = struct {
     /// `AssetProcessorDescriptor` is registered), and serializes `handle` into the `"ZAST"`
     /// binary cooked format. Caller owns the returned slice.
     pub fn cookAsset(self: *const AssetService, allocator: std.mem.Allocator, handle: AssetHandle) ![]u8 {
-        if (handle.index >= self.assets.items.len) return error.InvalidAssetHandle;
-        const slot = &self.assets.items[handle.index];
-        if (!slot.alive or slot.generation != handle.generation) return error.InvalidAssetHandle;
+        const slot = self.liveSlot(handle) orelse return error.InvalidAssetHandle;
+        const dep_uris = try allocator.alloc([]const u8, slot.dependencies.items.len);
+        defer allocator.free(dep_uris);
+        for (slot.dependencies.items, 0..) |dep_h, i| {
+            const dep_slot = self.liveSlot(dep_h) orelse return error.InvalidCookedDependency;
+            dep_uris[i] = dep_slot.uri;
+        }
+        return self.cookAssetWithDependencies(allocator, handle, dep_uris);
+    }
+
+    /// Same encoding as `cookAsset`, but the cooked dependency list is `dependency_uris` instead of the graph
+    /// dependencies of `handle`. The export uses it to write relocatable references. The strings are copied into
+    /// the output and are not retained. The header records `cookCacheKey(handle)`, so a loader can detect a stale file
+    /// (see `loadCookedBytesChecked`). Errors: `InvalidAssetHandle`, `AssetCodecNotFound`, `DependencyCycle`, or
+    /// allocation failure.
+    pub fn cookAssetWithDependencies(
+        self: *const AssetService,
+        allocator: std.mem.Allocator,
+        handle: AssetHandle,
+        dependency_uris: []const []const u8,
+    ) ![]u8 {
+        const slot = self.liveSlot(handle) orelse return error.InvalidAssetHandle;
 
         var encoded_bytes: ?[]u8 = null;
         defer if (encoded_bytes) |eb| allocator.free(eb);
@@ -2879,24 +3221,111 @@ pub const AssetService = struct {
             proc_version = proc.version;
         }
 
-        var dep_uris = try allocator.alloc([]const u8, slot.dependencies.items.len);
-        defer allocator.free(dep_uris);
+        const cache_key = try self.cookCacheKey(allocator, handle);
+        return CookedAsset.cookKeyed(allocator, out_kind, .{
+            .content_hash = slot.content_hash,
+            .processor_version = proc_version,
+            .settings_hash = slot.settings_hash,
+            .cache_key = cache_key,
+        }, dependency_uris, out_bytes);
+    }
+
+    /// Errors reported by `cookCacheKey`.
+    pub const CacheKeyError = error{
+        /// Scratch memory for the key computation could not be allocated.
+        OutOfMemory,
+        /// The handle is stale, out of range, or names a dependency that is no longer live.
+        InvalidAssetHandle,
+        /// The dependency graph is deeper than the number of slots, so it is corrupt.
+        DependencyCycle,
+    };
+
+    /// Cook cache key of `handle` (see `cook.cacheKey`). It combines the content hash, the import settings hash, the
+    /// id and version of the loader (or of the importer when no loader matches the URI, as in `loadWithSettings`),
+    /// the id and version of the processor that `cookAsset` would run for the kind, and the cache keys of every
+    /// dependency. Only the registries as they are now are read, so a key changes when any of those inputs
+    /// changes, and it is stable otherwise. The caller owns nothing. Scratch memory is freed before returning.
+    pub fn cookCacheKey(self: *const AssetService, allocator: std.mem.Allocator, handle: AssetHandle) CacheKeyError!u64 {
+        var memo: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+        defer memo.deinit(allocator);
+        return self.cookCacheKeyMemo(allocator, &memo, handle, 0);
+    }
+
+    fn cookCacheKeyMemo(
+        self: *const AssetService,
+        allocator: std.mem.Allocator,
+        memo: *std.AutoHashMapUnmanaged(u64, u64),
+        handle: AssetHandle,
+        depth: usize,
+    ) CacheKeyError!u64 {
+        // `addDependency` rejects cycles, so a chain longer than the slot count means the graph is corrupt.
+        if (depth > self.assets.items.len) return error.DependencyCycle;
+        const slot = self.liveSlot(handle) orelse return error.InvalidAssetHandle;
+        const memo_key: u64 = @bitCast(handle);
+        if (memo.get(memo_key)) |known| return known;
+
+        const deps = try allocator.alloc(cook.DependencyKey, slot.dependencies.items.len);
+        defer allocator.free(deps);
         for (slot.dependencies.items, 0..) |dep_h, i| {
-            if (dep_h.index >= self.assets.items.len) return error.InvalidCookedDependency;
-            const dep_slot = &self.assets.items[dep_h.index];
-            if (!dep_slot.alive or dep_slot.generation != dep_h.generation) return error.InvalidCookedDependency;
-            dep_uris[i] = dep_slot.uri;
+            const dep_slot = self.liveSlot(dep_h) orelse return error.InvalidAssetHandle;
+            deps[i] = .{
+                .uri = dep_slot.uri,
+                .key = try self.cookCacheKeyMemo(allocator, memo, dep_h, depth + 1),
+            };
         }
 
-        return CookedAsset.cookWithMeta(allocator, out_kind, slot.content_hash, proc_version, slot.settings_hash, dep_uris, out_bytes);
+        // The load path prefers a registered loader over an importer (see `loadWithSettings`), so the key does too.
+        const loader_stage: cook.StageVersion = if (self.resolveLoader(slot.uri)) |ldr|
+            .{ .id = ldr.id, .version = ldr.version }
+        else if (self.resolveImporter(slot.uri)) |imp|
+            .{ .id = imp.id, .version = imp.version }
+        else
+            .{};
+        const processor_stage: cook.StageVersion = if (self.resolveProcessor(slot.kind)) |proc|
+            .{ .id = proc.id, .version = proc.version }
+        else
+            .{};
+
+        const key = try cook.cacheKey(allocator, .{
+            .content_hash = slot.content_hash,
+            .loader = loader_stage,
+            .processor = processor_stage,
+            .settings_hash = slot.settings_hash,
+            .dependencies = deps,
+        });
+        try memo.put(allocator, memo_key, key);
+        return key;
+    }
+
+    /// Returns the slot of a live handle, or `null` when the handle is out of range, stale, or dead.
+    fn liveSlot(self: *const AssetService, handle: AssetHandle) ?*const AssetSlot {
+        if (handle.index >= self.assets.items.len) return null;
+        const slot = &self.assets.items[handle.index];
+        if (!slot.alive or slot.generation != handle.generation) return null;
+        return slot;
     }
 
     /// Deserializes a `"ZAST"` cooked asset buffer, validates/loads all listed dependencies
     /// (returning `error.MissingCookedDependency` if any cannot be resolved or are not `.ready`),
     /// decodes typed payloads via any registered `AssetCodec`, and commits into `AssetService`.
+    /// Errors: `UnsupportedSubAssetLabel` for a `#label` URI (a cooked file is one whole asset), and the
+    /// `CookedAsset.loadCooked` errors. A URI that is already loaded returns its handle without reading the bytes.
     pub fn loadCookedBytes(self: *AssetService, uri: []const u8, cooked_bytes: []const u8) !AssetHandle {
+        return self.loadCookedBytesInternal(uri, cooked_bytes, null);
+    }
+
+    /// Like `loadCookedBytes`, but first checks that the file was cooked from inputs whose cook cache key is
+    /// `expected_key` (see `cookCacheKey`). A file whose header key differs is stale: it was cooked from an older source,
+    /// loader, processor, setting or dependency, so it is refused with `error.StaleCookedAsset` before anything is
+    /// committed. Errors: those of `loadCookedBytes`, and `StaleCookedAsset`.
+    pub fn loadCookedBytesChecked(self: *AssetService, uri: []const u8, cooked_bytes: []const u8, expected_key: u64) !AssetHandle {
+        return self.loadCookedBytesInternal(uri, cooked_bytes, expected_key);
+    }
+
+    fn loadCookedBytesInternal(self: *AssetService, uri: []const u8, cooked_bytes: []const u8, expected_key: ?u64) !AssetHandle {
         const norm_uri = try normalizeUri(self.allocator, uri);
         defer self.allocator.free(norm_uri);
+        if (hasLabel(norm_uri)) return error.UnsupportedSubAssetLabel;
 
         if (self.uri_to_index.get(norm_uri)) |idx| {
             const slot = &self.assets.items[idx];
@@ -2919,6 +3348,9 @@ pub const AssetService = struct {
 
         var cooked = try CookedAsset.loadCooked(self.allocator, cooked_bytes);
         defer cooked.deinit(self.allocator);
+        if (expected_key) |want| {
+            if (cooked.cache_key != want) return error.StaleCookedAsset;
+        }
 
         // Validate and resolve all dependencies BEFORE committing
         var dep_handles: std.ArrayList(AssetHandle) = .empty;
@@ -3042,7 +3474,10 @@ pub const AssetService = struct {
                     break;
                 }
             }
-            if (!dup) slot.dependencies.appendAssumeCapacity(dep);
+            if (!dup) {
+                slot.dependencies.appendAssumeCapacity(dep);
+                self.addDependencyEdge(dep);
+            }
         }
 
         self.event_queue.emit(self.event_bus, .added, handle, uri_copy, 1, null);
@@ -3071,6 +3506,12 @@ pub const AssetService = struct {
         const slot = &self.assets.items[handle.index];
         if (!slot.alive or slot.generation != handle.generation) return null;
         return slot.version;
+    }
+
+    /// Returns the kind of the live asset `handle`, borrowed from the slot, or `null` for a stale handle.
+    pub fn kindOf(self: *const AssetService, handle: AssetHandle) ?[]const u8 {
+        const slot = self.liveSlot(handle) orelse return null;
+        return slot.kind;
     }
 
     fn getSlotMut(self: *AssetService, handle: AssetHandle) ?*AssetSlot {

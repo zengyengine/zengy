@@ -6,8 +6,11 @@
 //! descendants, so a frame where nothing moved does no transform work, and consumers can filter
 //! `.changed = .{GlobalTransform2D}` to see exactly what moved.
 //!
-//! Descendants are found through `graph.HierarchyLinks`, so hierarchy edits must go through
-//! `scene.graph` (`reparent`, `despawnNode`, or `rebuildLinks` after raw `Parent` writes).
+//! Descendants and parents are read from the `graph.ChildOf` relation. A hierarchy edit made through `scene.graph`
+//! (`reparent`, `despawnNode`) marks the moved entity's local transform changed, so its subtree is recomputed. A raw
+//! despawn of a parent removes the child's link inside the registry's despawn observer, which may not mutate
+//! components. The `scene.mark_detached_children` system takes those children in the next `post_update`, before both
+//! propagators, and marks their local transforms changed. Each detached child is then recomputed once as a root.
 //! A global is rewritten only when its value actually changes.
 
 const std = @import("std");
@@ -143,30 +146,46 @@ pub const PropagationState = struct {
     bootstrapped_3d: bool = false,
 };
 
+/// Retained per-App storage for transform propagation. The two propagation systems execute on the
+/// main lane, so the same buffers are reused without per-frame allocations.
+const PropagationScratch = struct {
+    allocator: std.mem.Allocator,
+    dirty: std.ArrayList(engine.EntityHandle) = .empty,
+    stack: std.ArrayList(engine.EntityHandle) = .empty,
+    ancestor_path: std.ArrayList(engine.EntityHandle) = .empty,
+    dirty_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    visited: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    ancestor_cache: std.AutoHashMapUnmanaged(u32, engine.EntityHandle) = .empty,
+    in_use: bool = false,
+
+    pub fn deinit(self: *PropagationScratch) void {
+        self.dirty.deinit(self.allocator);
+        self.stack.deinit(self.allocator);
+        self.ancestor_path.deinit(self.allocator);
+        self.dirty_set.deinit(self.allocator);
+        self.visited.deinit(self.allocator);
+        self.ancestor_cache.deinit(self.allocator);
+    }
+};
+
 fn Propagator(comptime Local: type, comptime Global: type, comptime compose: anytype, comptime bootstrap_field: []const u8) type {
     return struct {
         pub fn run(ctx: *engine.SystemContext) !void {
             const world = ctx.world;
             const allocator = world.allocator;
             const state = ctx.resources.get(PropagationState) orelse return;
+            const scratch = ctx.resources.get(PropagationScratch) orelse return;
+            if (scratch.in_use) return error.PropagationAlreadyRunning;
+            scratch.in_use = true;
+            defer scratch.in_use = false;
 
-            var dirty: std.ArrayList(engine.EntityHandle) = .empty;
-            defer dirty.deinit(allocator);
+            const dirty = &scratch.dirty;
+            dirty.clearRetainingCapacity();
 
             {
                 var q = try ctx.query(.{ .read = .{Local}, .changed = .{Local} });
                 defer q.deinit();
                 while (q.next()) |row| try dirty.append(allocator, row.entity);
-            }
-            {
-                var q = try ctx.query(.{ .read = .{ Local, scene.Parent }, .changed = .{scene.Parent} });
-                defer q.deinit();
-                while (q.next()) |row| try dirty.append(allocator, row.entity);
-            }
-            // Entities whose Parent was removed become roots and must be recomputed.
-            var removed = ctx.removedSince(scene.Parent);
-            while (removed.next()) |gone| {
-                if (world.isAlive(gone) and world.has(gone, Local)) try dirty.append(allocator, gone);
             }
             // Components that existed before change tracking was enabled carry tick 0 and are never
             // "changed"; sweep them in once.
@@ -178,26 +197,48 @@ fn Propagator(comptime Local: type, comptime Global: type, comptime compose: any
             }
             if (dirty.items.len == 0) return;
 
-            var dirty_set: std.AutoHashMapUnmanaged(u32, void) = .empty;
-            defer dirty_set.deinit(allocator);
+            const dirty_set = &scratch.dirty_set;
+            dirty_set.clearRetainingCapacity();
             try dirty_set.ensureTotalCapacity(allocator, @intCast(dirty.items.len));
             for (dirty.items) |e| dirty_set.putAssumeCapacity(e.index, {});
 
-            var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
-            defer visited.deinit(allocator);
-            var stack: std.ArrayList(engine.EntityHandle) = .empty;
-            defer stack.deinit(allocator);
+            const visited = &scratch.visited;
+            visited.clearRetainingCapacity();
+            const stack = &scratch.stack;
+            stack.clearRetainingCapacity();
+            const ancestor_cache = &scratch.ancestor_cache;
+            ancestor_cache.clearRetainingCapacity();
+            const ancestor_path = &scratch.ancestor_path;
+            ancestor_path.clearRetainingCapacity();
 
             for (dirty.items) |start| {
                 if (!world.isAlive(start) or visited.contains(start.index)) continue;
-                // Recompute from the top-most dirty ancestor so parents are always updated first.
-                var root = start;
-                var hops: usize = 0;
-                while (hops <= world.entity_count) : (hops += 1) {
-                    const p = graph.parentOf(world, root) orelse break;
-                    if (!dirty_set.contains(p.index) or visited.contains(p.index)) break;
-                    root = p;
+                // Search the full ancestor chain: a clean intermediate transform must not hide a
+                // dirty higher ancestor from a dirty descendant.
+                ancestor_path.clearRetainingCapacity();
+                var ancestor = graph.parentOf(world, start);
+                var found_cached = false;
+                while (ancestor) |parent| {
+                    if (ancestor_cache.contains(parent.index)) {
+                        found_cached = true;
+                        break;
+                    }
+                    try ancestor_path.append(allocator, parent);
+                    if (!world.has(parent, Local)) break;
+                    ancestor = graph.parentOf(world, parent);
                 }
+                var candidate: engine.EntityHandle = if (found_cached)
+                    ancestor_cache.get(ancestor.?.index).?
+                else
+                    .invalid;
+                var path_index = ancestor_path.items.len;
+                while (path_index > 0) {
+                    path_index -= 1;
+                    const node = ancestor_path.items[path_index];
+                    if (!candidate.isValid() and dirty_set.contains(node.index)) candidate = node;
+                    try ancestor_cache.put(allocator, node.index, candidate);
+                }
+                const root = if (candidate.isValid()) candidate else start;
                 try stack.append(allocator, root);
                 while (stack.pop()) |node| {
                     if (visited.contains(node.index)) continue;
@@ -221,7 +262,19 @@ fn Propagator(comptime Local: type, comptime Global: type, comptime compose: any
 pub const propagateLocal2DSystem = Propagator(LocalTransform2D, GlobalTransform2D, composeGlobal2D, "bootstrapped_2d").run;
 pub const propagateLocal3DSystem = Propagator(LocalTransform3D, GlobalTransform3D, composeGlobal3D, "bootstrapped_3d").run;
 
-/// Registers the components, enables change tracking, and installs both systems.
+/// Marks the local transforms of the children that a raw despawn of their parent detached since the previous run.
+/// The change mark is what makes both propagators recompute such a child as a root: they select entities by `changed`.
+/// Only the system's own change tick is stamped, so no component value changes. As with `graph.reparent`, a `.changed`
+/// filter on `LocalTransform2D/3D` sees the child in that update. Marks are cleared as they are taken, so each detach is
+/// consumed by exactly one run. Costs one comparison when nothing was detached.
+fn markDetachedChildren(ctx: *engine.SystemContext) !void {
+    while (ctx.world.relations.takeDetached(graph.ChildOf)) |child| {
+        ctx.markChanged(child, LocalTransform2D);
+        ctx.markChanged(child, LocalTransform3D);
+    }
+}
+
+/// Registers the components, enables change tracking, and installs the detach marker and both propagation systems.
 pub fn install(app: *engine.App) !void {
     _ = try app.registerComponent(LocalTransform2D);
     _ = try app.registerComponent(GlobalTransform2D);
@@ -229,30 +282,31 @@ pub fn install(app: *engine.App) !void {
     _ = try app.registerComponent(GlobalTransform3D);
     try app.world.enableChangeTracking(LocalTransform2D);
     try app.world.enableChangeTracking(LocalTransform3D);
-    try app.world.enableChangeTracking(scene.Parent);
     try app.resources.insert(PropagationState, .{});
+    try app.resources.insert(PropagationScratch, .{ .allocator = app.allocator });
+    try app.addSystem(.{
+        .name = "scene.mark_detached_children",
+        .stage = .post_update,
+        .thread_affinity = .main,
+        .writes = engine.access.components(.{ LocalTransform2D, LocalTransform3D }),
+        .run = markDetachedChildren,
+    });
     try app.addSystem(.{
         .name = "scene.propagate_local_2d",
         .stage = .post_update,
         .thread_affinity = .main,
-        .reads = &.{
-            engine.access.components(.{ LocalTransform2D, scene.Parent, graph.HierarchyLinks })[0],
-            engine.access.components(.{ LocalTransform2D, scene.Parent, graph.HierarchyLinks })[1],
-            engine.access.components(.{ LocalTransform2D, scene.Parent, graph.HierarchyLinks })[2],
-        },
+        .reads = &.{engine.access.components(.{LocalTransform2D})[0]},
         .writes = &.{ engine.access.components(.{GlobalTransform2D})[0], engine.access.resources(.{PropagationState})[0] },
+        .after = &.{"scene.mark_detached_children"},
         .run = propagateLocal2DSystem,
     });
     try app.addSystem(.{
         .name = "scene.propagate_local_3d",
         .stage = .post_update,
         .thread_affinity = .main,
-        .reads = &.{
-            engine.access.components(.{ LocalTransform3D, scene.Parent, graph.HierarchyLinks })[0],
-            engine.access.components(.{ LocalTransform3D, scene.Parent, graph.HierarchyLinks })[1],
-            engine.access.components(.{ LocalTransform3D, scene.Parent, graph.HierarchyLinks })[2],
-        },
+        .reads = &.{engine.access.components(.{LocalTransform3D})[0]},
         .writes = &.{ engine.access.components(.{GlobalTransform3D})[0], engine.access.resources(.{PropagationState})[0] },
+        .after = &.{"scene.mark_detached_children"},
         .run = propagateLocal3DSystem,
     });
 }

@@ -7,8 +7,7 @@
 // - `c_plugin`: Phase 3 pure C11 shared library plugin (`examples/plugins/native-c/plugin.c`)
 // - Optional packages: `window`, `graphics`, `ui_core`, `ui_markup`,
 //   `scripting_host`, `assets`, `scene`, `render_3d`
-// - Application: `zengy-runtime` (`apps/runtime/src/main.zig`)
-// - `engine-cli`: Diagnostic CLI (`zig build run-cli`)
+// - Application: `zengy-runtime` (`examples/runtimes/zengy-runtime/src/main.zig`)
 // - `test`: Per-module test suites organized inside each module's `tests/` directory
 //
 // Layout: `build/modules.zig` (module graph), `build/examples.zig`, `build/tools.zig`,
@@ -43,7 +42,7 @@ pub fn build(b: *std.Build) void {
 /// The caller must use the same target, optimize mode and profile as the SDK dependency.
 pub fn createRuntime(b: *std.Build, sdk: *std.Build.Dependency, composition: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, desktop: bool) *std.Build.Step.Compile {
     const runtime_mod = b.createModule(.{
-        .root_source_file = sdk.path(if (desktop) "apps/runtime/src/main.zig" else "apps/runtime/src/main_headless.zig"),
+        .root_source_file = sdk.path(if (desktop) "examples/runtimes/zengy-runtime/src/main.zig" else "examples/runtimes/zengy-runtime/src/main_headless.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -52,5 +51,15 @@ pub fn createRuntime(b: *std.Build, sdk: *std.Build.Dependency, composition: *st
     runtime_mod.addImport("runtime_composition", composition);
     if (target.result.os.tag == .linux) runtime_mod.addRPathSpecial("$ORIGIN");
     if (target.result.os.tag == .macos) runtime_mod.addRPathSpecial("@loader_path");
-    return b.addExecutable(.{ .name = "zengy-runtime", .root_module = runtime_mod });
+    const runtime = b.addExecutable(.{ .name = "zengy-runtime", .root_module = runtime_mod });
+    if (desktop and target.result.os.tag == .windows) {
+        // Windows resolves SDL beside the executable. Reuse the SDK's pinned
+        // SDL package instead of asking the consumer to locate a DLL manually.
+        if (sdk.builder.lazyDependency("sdl3_win64", .{})) |sdl3| {
+            const install_sdl = b.addInstallBinFile(sdl3.path("SDL3.dll"), "SDL3.dll");
+            runtime.step.dependOn(&install_sdl.step);
+            b.getInstallStep().dependOn(&install_sdl.step);
+        }
+    }
+    return runtime;
 }

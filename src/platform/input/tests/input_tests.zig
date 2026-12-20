@@ -165,6 +165,7 @@ test "input recording replays ordered key taps, pointer values, and frame timing
     source.injectMouseMove(24, 18);
     source.injectMouseWheel(0, 1.5);
     source.injectText("x");
+    source.injectTextEditing("に", 1, 0);
     try recording.recordFrame(&source, 1.0 / 30.0);
 
     var target: window.InputService = .{};
@@ -178,12 +179,97 @@ test "input recording replays ordered key taps, pointer values, and frame timing
     try std.testing.expectEqual([2]f32{ 24, 18 }, [2]f32{ target.mouse_x, target.mouse_y });
     try std.testing.expectEqual([2]f32{ 0, 1.5 }, [2]f32{ target.scroll_x, target.scroll_y });
     try std.testing.expectEqualStrings("x", target.last_text[0..target.last_text_len]);
+    try std.testing.expectEqualStrings("に", target.text_editing[0..target.text_editing_len]);
+    try std.testing.expectEqual(@as(i32, 1), target.text_editing_start);
+    try std.testing.expectEqual(@as(i32, 0), target.text_editing_selection_len);
     try std.testing.expect(playback.step(&target) == null);
 
     playback.rewind();
     var replay_again: window.InputService = .{};
     try std.testing.expect(playback.step(&replay_again) != null);
     try std.testing.expect(replay_again.wasKeyPressed(@backingInt(input.KeyCode.key_w)));
+}
+
+test "IME preedit is separate from committed text, bounded at UTF-8 boundaries, and cleared each frame" {
+    var service: window.InputService = .{};
+    service.injectText("committed");
+    service.injectTextEditing("に", 0, 1);
+    try std.testing.expectEqualStrings("committed", service.last_text[0..service.last_text_len]);
+    try std.testing.expectEqualStrings("に", service.text_editing[0..service.text_editing_len]);
+    try std.testing.expectEqual(@as(i32, 0), service.text_editing_start);
+    try std.testing.expectEqual(@as(i32, 1), service.text_editing_selection_len);
+
+    var long_preedit: [66]u8 = undefined;
+    @memset(long_preedit[0..63], 'a');
+    @memcpy(long_preedit[63..66], "に");
+    service.injectTextEditing(&long_preedit, -1, -1);
+    try std.testing.expectEqual(@as(usize, 63), service.text_editing_len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(service.text_editing[0..service.text_editing_len]));
+
+    service.beginFrame();
+    try std.testing.expectEqual(@as(usize, 0), service.text_editing_len);
+    try std.testing.expectEqual(@as(i32, -1), service.text_editing_start);
+    try std.testing.expectEqual(@as(i32, -1), service.text_editing_selection_len);
+}
+
+test "committed IME text keeps complete code points at every buffer boundary" {
+    const committed = "\u{65e5}\u{1f600}\u{00e9}";
+    for (0..committed.len + 1) |room| {
+        var service: window.InputService = .{};
+        const prefix_len = service.last_text.len - room;
+        var prefix: [64]u8 = @splat('a');
+        service.injectText(prefix[0..prefix_len]);
+        service.injectText(committed);
+        const result = service.last_text[0..service.last_text_len];
+        try std.testing.expect(std.unicode.utf8ValidateSlice(result));
+        try std.testing.expect(service.last_text_len <= service.last_text.len);
+        const retained: usize = if (room >= 9) 9 else if (room >= 7) 7 else if (room >= 3) 3 else 0;
+        try std.testing.expectEqual(prefix_len + retained, result.len);
+        try std.testing.expectEqualSlices(u8, prefix[0..prefix_len], result[0..prefix_len]);
+        // All retained bytes must be the original committed prefix.
+        try std.testing.expectEqualSlices(u8, committed[0 .. result.len - prefix_len], result[prefix_len..]);
+    }
+}
+
+test "IME recording distinguishes idle frames from explicit composition cancellation" {
+    var source: window.InputService = .{};
+    var recording = input.InputRecording.init(std.testing.allocator, &source);
+    defer recording.deinit();
+    source.injectTextEditing("\u{65e5}", 0, 1);
+    try recording.recordFrame(&source, 0.01);
+    source.beginFrame();
+    try std.testing.expect(!source.text_editing_updated);
+    try recording.recordFrame(&source, 0.02);
+    source.beginFrame();
+    source.injectTextEditing("", 0, 0);
+    try std.testing.expect(source.text_editing_updated);
+    try recording.recordFrame(&source, 0.03);
+
+    var playback = input.InputPlayback{ .recording = &recording };
+    var target: window.InputService = .{};
+    try std.testing.expect(playback.step(&target) != null);
+    try std.testing.expect(target.text_editing_updated);
+    try std.testing.expectEqualStrings("\u{65e5}", target.text_editing[0..target.text_editing_len]);
+    try std.testing.expect(playback.step(&target) != null);
+    try std.testing.expect(!target.text_editing_updated);
+    try std.testing.expectEqual(@as(usize, 0), target.text_editing_len);
+    try std.testing.expect(playback.step(&target) != null);
+    try std.testing.expect(target.text_editing_updated);
+    try std.testing.expectEqual(@as(usize, 0), target.text_editing_len);
+    try std.testing.expectEqual(@as(i32, 0), target.text_editing_start);
+    playback.rewind();
+    try std.testing.expect(playback.step(&target) != null);
+    try std.testing.expect(target.text_editing_updated);
+    try std.testing.expectEqualStrings("\u{65e5}", target.text_editing[0..target.text_editing_len]);
+}
+
+test "IME candidate area is independently set and cleared" {
+    var service: window.InputService = .{};
+    const area = window.TextInputArea{ .x = 24, .y = 40, .width = 180, .height = 28, .cursor_x = 62 };
+    service.setTextInputArea(area);
+    try std.testing.expectEqual(area, service.text_input_area.?);
+    service.setTextInputArea(null);
+    try std.testing.expect(service.text_input_area == null);
 }
 
 test "input recording restores gamepad state without replacing the active backend" {

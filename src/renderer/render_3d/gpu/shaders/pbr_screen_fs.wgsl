@@ -79,6 +79,7 @@ struct PbrFragUniforms {
     camera_fwd_overlap: vec4<f32>,
     cascade_splits: vec4<f32>,
     cascade_depth_ranges: vec4<f32>,
+    cascade_texel_world: vec4<f32>,
     cluster_factors: vec4<f32>,
     probe_volumetric: vec4<f32>,
     layer_info: vec4<f32>,
@@ -304,34 +305,7 @@ fn packRgb(v_16: vec3<f32>) -> f32 {
 }
 
 fn distributionGGX(N: vec3<f32>, H: vec3<f32>, roughness: f32) -> f32 {
-    var N_1: vec3<f32>;
-    var H_1: vec3<f32>;
-    var roughness_1: f32;
-    var a: f32;
-    var a2_: f32;
-    var NdotH: f32;
-    var denom: f32;
-
-    N_1 = N;
-    H_1 = H;
-    roughness_1 = zengyPerceptualRoughness(roughness);
-    let _e115 = roughness_1;
-    let _e116 = roughness_1;
-    a = (_e115 * _e116);
-    let _e119 = a;
-    let _e120 = a;
-    a2_ = (_e119 * _e120);
-    let _e123 = N_1;
-    let _e124 = H_1;
-    NdotH = max(dot(_e123, _e124), 0f);
-    let _e129 = NdotH;
-    let _e130 = NdotH;
-    let _e132 = a2_;
-    denom = (((_e129 * _e130) * (_e132 - 1f)) + 1f);
-    let _e139 = a2_;
-    let _e140 = denom;
-    let _e142 = denom;
-    return (_e139 / max(((PI * _e140) * _e142), 0.0001f));
+    return zengyDistributionGGX(max(dot(N, H), 0.0), roughness);
 }
 
 fn fresnelSchlick(cosTheta: f32, F0_: vec3<f32>) -> vec3<f32> {
@@ -570,378 +544,6 @@ fn vogelDisk(idx: i32, count: i32, phi: f32) -> vec2<f32> {
     return (vec2<f32>(cos(_e131), sin(_e133)) * _e136);
 }
 
-fn sampleCascadePCF(c_idx: i32, N_6: vec3<f32>, L_2: vec3<f32>, rot: f32, view_depth: f32) -> f32 {
-    var c_idx_1: i32;
-    var N_7: vec3<f32>;
-    var L_3: vec3<f32>;
-    var rot_1: f32;
-    var view_depth_1: f32;
-    var light_pos: vec4<f32>;
-    var proj: vec3<f32>;
-    var uv_2: vec2<f32>;
-    var q_min: vec2<f32>;
-    var q_max: vec2<f32>;
-    var slope: f32;
-    var depth_range: f32;
-    var bias_m: f32;
-    var bias: f32;
-    var texel: vec2<f32>;
-    var local_1: f32;
-    var pcss_boost: f32;
-    var radius_texels: f32;
-    var local_2: i32;
-    var taps: i32;
-    var texel_world: f32;
-    var blocker_sum: f32 = 0f;
-    var blocker_n: f32 = 0f;
-    var i_1: i32 = 0i;
-    var o: vec2<f32>;
-    var suv: vec2<f32>;
-    var r_2: f32;
-    var depth_gap_m: f32;
-    var shadow: f32 = 0f;
-    var i_2: i32 = 0i;
-    var o_1: vec2<f32>;
-    var suv_1: vec2<f32>;
-
-    c_idx_1 = c_idx;
-    N_7 = N_6;
-    L_3 = L_2;
-    rot_1 = rot;
-    view_depth_1 = view_depth;
-    let _e119 = c_idx_1;
-    let _e121 = v_light_pos_4[_e119];
-    light_pos = _e121;
-    let _e123 = light_pos;
-    let _e125 = light_pos;
-    proj = (_e123.xyz / vec3(max(_e125.w, 0.0001f)));
-    let _e132 = proj;
-    let _e139 = proj;
-    uv_2 = vec2<f32>(((_e132.x * 0.5f) + 0.5f), (0.5f - (_e139.y * 0.5f)));
-    let _e146 = uv_2;
-    let _e150 = uv_2;
-    let _e155 = uv_2;
-    let _e160 = uv_2;
-    let _e165 = proj;
-    let _e170 = proj;
-    if ((((((_e146.x < 0.01f) || (_e150.x > 0.99f)) || (_e155.y < 0.01f)) || (_e160.y > 0.99f)) || (_e165.z > 1f)) || (_e170.z < 0f)) {
-        {
-            return -1f;
-        }
-    }
-    let _e177 = c_idx_1;
-    let _e183 = c_idx_1;
-    q_min = vec2<f32>((f32((_e177 & 1i)) * 0.5f), (f32((_e183 >> 1u)) * 0.5f));
-    let _e192 = q_min;
-    q_max = (_e192 + vec2<f32>(0.5f, 0.5f));
-    let _e198 = q_min;
-    let _e199 = q_max;
-    let _e200 = uv_2;
-    uv_2 = mix(_e198, _e199, _e200);
-    let _e203 = N_7;
-    let _e204 = L_3;
-    slope = (1f - max(dot(_e203, _e204), 0f));
-    let _e210 = c_idx_1;
-    let _e212 = global_4.cascade_depth_ranges[_e210];
-    depth_range = max(_e212, 1f);
-    let _e216 = global_4.cascade_info;
-    let _e218 = global_4.mat_flags;
-    let _e224 = slope;
-    let _e230 = c_idx_1;
-    bias_m = ((max(_e216.z, (_e218.z * 8f)) * (1f + (_e224 * 3.5f))) * (1f + (f32(_e230) * 0.65f)));
-    let _e237 = bias_m;
-    let _e238 = depth_range;
-    bias = (_e237 / _e238);
-    let _e243 = textureDimensions(zengy_u_shadow_tex_image, 0i);
-    texel = (vec2(1f) / vec2<f32>(vec2<i32>(_e243)));
-    let _e249 = global_4.probe_volumetric;
-    if (_e249.y > 0.5f) {
-        let _e254 = view_depth_1;
-        local_1 = (1f + clamp((_e254 / 30f), 0f, 1.5f));
-    } else {
-        local_1 = 1f;
-    }
-    let _e263 = local_1;
-    pcss_boost = _e263;
-    let _e266 = c_idx_1;
-    let _e271 = pcss_boost;
-    radius_texels = ((2.2f - (f32(_e266) * 0.2f)) * _e271);
-    let _e274 = c_idx_1;
-    if (_e274 < 2i) {
-        local_2 = 16i;
-    } else {
-        local_2 = 12i;
-    }
-    let _e280 = local_2;
-    taps = _e280;
-    let _e282 = global_4.probe_volumetric;
-    if (_e282.y > 1.5f) {
-        {
-            let _e287 = c_idx_1;
-            let _e289 = global_4.cascade_splits[_e287];
-            texel_world = ((2f * max((_e289 * 1.25f), 12f)) / 1024f);
-            loop {
-                let _e304 = i_1;
-                if !((_e304 < 12i)) {
-                    break;
-                }
-                {
-                    let _e311 = i_1;
-                    let _e313 = rot_1;
-                    let _e314 = vogelDisk(_e311, 12i, _e313);
-                    let _e317 = texel;
-                    o = ((_e314 * 6f) * _e317);
-                    let _e320 = uv_2;
-                    let _e321 = o;
-                    let _e323 = q_min;
-                    let _e324 = texel;
-                    let _e326 = q_max;
-                    let _e327 = texel;
-                    suv = clamp((_e320 + _e321), (_e323 + _e324), (_e326 - _e327));
-                    let _e331 = suv;
-                    let _e333 = textureSampleLevel(zengy_u_shadow_raw_image, zengy_u_shadow_raw_sampler, _e331, 0f);
-                    r_2 = _e333.x;
-                    let _e336 = r_2;
-                    let _e337 = proj;
-                    let _e339 = bias;
-                    let receiver_reference = _e337.z + dot(csm_depth_gradient[c_idx_1], suv - uv_2) - _e339;
-                    if (_e336 < receiver_reference) {
-                        {
-                            let _e342 = blocker_sum;
-                            let _e343 = r_2;
-                            blocker_sum = (_e342 + _e343);
-                            let _e345 = blocker_n;
-                            blocker_n = (_e345 + 1f);
-                        }
-                    }
-                }
-                continuing {
-                    let _e308 = i_1;
-                    i_1 = (_e308 + 1i);
-                }
-            }
-            let _e348 = blocker_n;
-            if (_e348 < 0.5f) {
-                return 1f;
-            }
-            let _e352 = proj;
-            let _e354 = blocker_sum;
-            let _e355 = blocker_n;
-            let _e358 = depth_range;
-            depth_gap_m = ((_e352.z - (_e354 / _e355)) * _e358);
-            let _e361 = depth_gap_m;
-            let _e362 = global_4.cascade_info;
-            let _e365 = texel_world;
-            radius_texels = clamp(((_e361 * _e362.y) / _e365), 1f, 14f);
-            taps = 16i;
-        }
-    }
-    loop {
-        let _e375 = i_2;
-        let _e376 = taps;
-        if !((_e375 < _e376)) {
-            break;
-        }
-        {
-            let _e382 = i_2;
-            let _e383 = taps;
-            let _e384 = rot_1;
-            let _e385 = vogelDisk(_e382, _e383, _e384);
-            let _e386 = radius_texels;
-            let _e388 = texel;
-            o_1 = ((_e385 * _e386) * _e388);
-            let _e391 = uv_2;
-            let _e392 = o_1;
-            let _e394 = q_min;
-            let _e395 = texel;
-            let _e397 = q_max;
-            let _e398 = texel;
-            suv_1 = clamp((_e391 + _e392), (_e394 + _e395), (_e397 - _e398));
-            let _e402 = shadow;
-            let _e403 = suv_1;
-            let _e404 = proj;
-            let _e406 = bias;
-            let receiver_reference = _e404.z + dot(csm_depth_gradient[c_idx_1], suv_1 - uv_2) - _e406;
-            let _e410 = vec3<f32>(_e403.x, _e403.y, receiver_reference);
-            let _e413 = textureSampleCompareLevel(zengy_u_shadow_tex_image, zengy_u_shadow_tex_sampler, _e410.xy, _e410.z);
-            shadow = (_e402 + _e413);
-        }
-        continuing {
-            let _e379 = i_2;
-            i_2 = (_e379 + 1i);
-        }
-    }
-    let _e415 = shadow;
-    let _e416 = taps;
-    return (_e415 / f32(_e416));
-}
-
-fn sampleShadowCSM(N_8: vec3<f32>, L_4: vec3<f32>, view_depth_2: f32) -> f32 {
-    var N_9: vec3<f32>;
-    var L_5: vec3<f32>;
-    var view_depth_3: f32;
-    var count_2: i32;
-    var max_dist: f32;
-    var idx_2: i32 = 0i;
-    var i_3: i32 = 0i;
-    var rot_2: f32;
-    var lit: f32;
-    var k_1: i32;
-    var local_3: f32;
-    var prev_b: f32;
-    var split: f32;
-    var band: f32;
-    var t: f32;
-    var next_lit: f32;
-    var fade: f32;
-
-    N_9 = N_8;
-    L_5 = L_4;
-    view_depth_3 = view_depth_2;
-    let _e115 = global_4.cascade_info;
-    count_2 = clamp(i32((_e115.x + 0.5f)), 0i, 4i);
-    let _e124 = global_4.mat_flags;
-    let _e128 = count_2;
-    if ((_e124.w < 0.5f) || (_e128 == 0i)) {
-        return 1f;
-    }
-    let _e133 = count_2;
-    let _e137 = global_4.cascade_splits[(_e133 - 1i)];
-    max_dist = max(_e137, 1f);
-    let _e141 = view_depth_3;
-    let _e142 = max_dist;
-    if (_e141 > _e142) {
-        return 1f;
-    }
-    loop {
-        let _e149 = i_3;
-        if !((_e149 < 3i)) {
-            break;
-        }
-        {
-            let _e156 = i_3;
-            let _e157 = count_2;
-            let _e161 = view_depth_3;
-            let _e162 = i_3;
-            let _e164 = global_4.cascade_splits[_e162];
-            if ((_e156 < (_e157 - 1i)) && (_e161 > _e164)) {
-                let _e167 = i_3;
-                idx_2 = (_e167 + 1i);
-            }
-        }
-        continuing {
-            let _e153 = i_3;
-            i_3 = (_e153 + 1i);
-        }
-    }
-    let selected_light_clip = v_light_pos_4[idx_2];
-    let selected_light_ndc = selected_light_clip.xyz / max(selected_light_clip.w, 0.0001f);
-    let selected_local_uv = vec2<f32>(selected_light_ndc.x * 0.5f + 0.5f, 0.5f - selected_light_ndc.y * 0.5f);
-    let cascade_origin = vec2<f32>(f32(idx_2 & 1i) * 0.5f, f32(idx_2 >> 1u) * 0.5f);
-    let selected_atlas_uv = cascade_origin + selected_local_uv * 0.5f;
-    let _e171 = textureDimensions(zengy_u_shadow_tex_image, 0i);
-    let shadow_texel = floor(selected_atlas_uv * vec2<f32>(_e171));
-    let _e173 = ign(shadow_texel);
-    rot_2 = (_e173 * 6.2831855f);
-    let _e177 = idx_2;
-    let _e178 = N_9;
-    let _e179 = L_5;
-    let _e180 = rot_2;
-    let _e181 = view_depth_3;
-    let _e182 = sampleCascadePCF(_e177, _e178, _e179, _e180, _e181);
-    lit = _e182;
-    let _e184 = lit;
-    if (_e184 < 0f) {
-        {
-            let _e187 = idx_2;
-            k_1 = (_e187 + 1i);
-            loop {
-                let _e191 = k_1;
-                let _e192 = count_2;
-                if !((_e191 < _e192)) {
-                    break;
-                }
-                {
-                    let _e198 = k_1;
-                    let _e199 = N_9;
-                    let _e200 = L_5;
-                    let _e201 = rot_2;
-                    let _e202 = view_depth_3;
-                    let _e203 = sampleCascadePCF(_e198, _e199, _e200, _e201, _e202);
-                    lit = _e203;
-                    let _e204 = lit;
-                    if (_e204 >= 0f) {
-                        break;
-                    }
-                }
-                continuing {
-                    let _e195 = k_1;
-                    k_1 = (_e195 + 1i);
-                }
-            }
-            let _e207 = lit;
-            if (_e207 < 0f) {
-                lit = 1f;
-            }
-        }
-    } else {
-        let _e211 = idx_2;
-        let _e212 = count_2;
-        if (_e211 < (_e212 - 1i)) {
-            {
-                let _e216 = idx_2;
-                if (_e216 == 0i) {
-                    local_3 = 0f;
-                } else {
-                    let _e220 = idx_2;
-                    let _e224 = global_4.cascade_splits[(_e220 - 1i)];
-                    local_3 = _e224;
-                }
-                let _e226 = local_3;
-                prev_b = _e226;
-                let _e228 = idx_2;
-                let _e230 = global_4.cascade_splits[_e228];
-                split = _e230;
-                let _e232 = split;
-                let _e233 = prev_b;
-                let _e235 = global_4.camera_fwd_overlap;
-                band = max(((_e232 - _e233) * clamp(_e235.w, 0.02f, 0.4f)), 0.5f);
-                let _e244 = view_depth_3;
-                let _e245 = split;
-                let _e246 = band;
-                let _e249 = band;
-                t = clamp(((_e244 - (_e245 - _e246)) / _e249), 0f, 1f);
-                let _e255 = t;
-                if (_e255 > 0f) {
-                    {
-                        let _e258 = idx_2;
-                        let _e261 = N_9;
-                        let _e262 = L_5;
-                        let _e263 = rot_2;
-                        let _e264 = view_depth_3;
-                        let _e265 = sampleCascadePCF((_e258 + 1i), _e261, _e262, _e263, _e264);
-                        next_lit = _e265;
-                        let _e267 = next_lit;
-                        if (_e267 >= 0f) {
-                            let _e270 = lit;
-                            let _e271 = next_lit;
-                            let _e272 = t;
-                            lit = mix(_e270, _e271, _e272);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let _e274 = view_depth_3;
-    let _e275 = max_dist;
-    let _e279 = max_dist;
-    fade = clamp(((_e274 - (_e275 * 0.85f)) / (_e279 * 0.15f)), 0f, 1f);
-    let _e287 = lit;
-    let _e289 = fade;
-    return mix(_e287, 1f, _e289);
-}
-
 fn localLinearDepth(z: f32, near_d: f32, far_d: f32) -> f32 {
     var z_1: f32;
     var near_d_1: f32;
@@ -1161,7 +763,7 @@ fn sampleLocalTile(tile_idx: i32, world_pos: vec3<f32>, bias_1: f32, rot_3: f32,
     return (_e412 / f32(_e413));
 }
 
-fn samplePointShadow(base_tile: i32, light_pos_1: vec3<f32>, N_10: vec3<f32>, L_6: vec3<f32>, rot_5: f32, light_size_2: f32) -> f32 {
+fn samplePointShadow(base_tile: i32, light_pos_1: vec3<f32>, N_10: vec3<f32>, L_6: vec3<f32>, rot_5: f32, light_size_2: f32, depth_bias: f32) -> f32 {
     var base_tile_1: i32;
     var light_pos_2: vec3<f32>;
     var N_11: vec3<f32>;
@@ -1241,7 +843,7 @@ fn samplePointShadow(base_tile: i32, light_pos_1: vec3<f32>, N_10: vec3<f32>, L_
     let _e187 = L_7;
     slope_1 = (1f - max(dot(_e186, _e187), 0f));
     let _e194 = slope_1;
-    bias_3 = (0.0015f + (_e194 * 0.0045f));
+    bias_3 = zengyLocalShadowBias(depth_bias, _e194, true);
     let _e199 = base_tile_1;
     let _e200 = face;
     let _e202 = v_world_pos_1;
@@ -2459,6 +2061,7 @@ fn main_1() {
             N_22 = -(_e205);
         }
     }
+    let geom_N = N_22;
     let _e207 = global_4.camera_pos_fog;
     let _e209 = v_world_pos_1;
     V_14 = normalize((_e207.xyz - _e209));
@@ -2495,6 +2098,8 @@ fn main_1() {
             roughness_18 = pow(clamp(((_e249 * _e250) + _e252), 0.0000041f, 1f), 0.25f);
         }
     }
+    var _zengy_hook_ao: f32 = 1.0;
+    // @zengy:hook surface_modify
     let _e260 = global_4.mat_params;
     let _e263 = global_4.mat_params;
     let _e267 = albedo_a;
@@ -2540,10 +2145,7 @@ fn main_1() {
         {
             let _e343 = global_4.dir_light_dir;
             L_12 = normalize(_e343.xyz);
-            let _e347 = N_22;
-            let _e348 = L_12;
-            let _e349 = view_depth_4;
-            let _e350 = sampleShadowCSM(_e347, _e348, _e349);
+            let _e350 = sampleShadowCSM(geom_N, L_12, view_depth_4);
             let _e351 = contact_shadow;
             vis_1 = (_e350 * _e351);
             let _e354 = Lo;
@@ -2610,16 +2212,7 @@ fn main_1() {
                     let _e473 = range_3;
                     if (_e472 < _e473) {
                         {
-                            let _e476 = dist_3;
-                            let _e477 = range_3;
-                            att_2 = clamp((1f - pow((_e476 / _e477), 4f)), 0f, 1f);
-                            let _e486 = att_2;
-                            let _e487 = att_2;
-                            let _e489 = dist_3;
-                            let _e490 = dist_3;
-                            let _e494 = pl;
-                            let _e497 = pl;
-                            att_2 = ((_e486 * _e487) / (((_e489 * _e490) + 1f) + (_e494.shadow_params.x * _e497.shadow_params.x)));
+                            att_2 = zengyDistanceAttenuation(dist_3, range_3, pl.shadow_params.x);
                             let _e503 = to_l_1;
                             let _e504 = dist_3;
                             L_13 = (_e503 / vec3(max(_e504, 0.0001f)));
@@ -2632,11 +2225,10 @@ fn main_1() {
                             if (_e515.col_radius.w >= 0f) {
                                 let _e520 = pl;
                                 let _e526 = pl;
-                                let _e529 = N_22;
                                 let _e530 = L_13;
                                 let _e531 = rot_7;
                                 let _e532 = pl;
-                                let _e535 = samplePointShadow(i32((_e520.col_radius.w + 0.5f)), _e526.pos_range.xyz, _e529, _e530, _e531, _e532.shadow_params.x);
+                                let _e535 = samplePointShadow(i32((_e520.col_radius.w + 0.5f)), _e526.pos_range.xyz, geom_N, _e530, _e531, _e532.shadow_params.x, _e532.shadow_params.w);
                                 local_21 = _e535;
                             } else {
                                 local_21 = 1f;
@@ -2711,23 +2303,15 @@ fn main_1() {
                             let _e639 = sl;
                             let _e643 = eps;
                             cone = clamp(((_e638 - _e639.col_cos_outer.w) / _e643), 0f, 1f);
-                            let _e650 = dist_4;
-                            let _e651 = range_4;
-                            att_3 = clamp((1f - pow((_e650 / _e651), 4f)), 0f, 1f);
-                            let _e660 = att_3;
-                            let _e661 = att_3;
-                            let _e663 = dist_4;
-                            let _e664 = dist_4;
-                            att_3 = ((_e660 * _e661) / ((_e663 * _e664) + 1f));
+                            cone = cone * cone;
+                            att_3 = zengyDistanceAttenuation(dist_4, range_4, sl.shadow_params.z);
                             let _e669 = cone;
                             let _e672 = N_22;
                             let _e673 = L_14;
                             if ((_e669 <= 0f) || (dot(_e672, _e673) <= 0f)) {
                                 continue;
                             }
-                            let _e680 = N_22;
-                            let _e681 = L_14;
-                            spot_bias = (0.0012f + ((1f - max(dot(_e680, _e681), 0f)) * 0.004f));
+                            spot_bias = zengyLocalShadowBias(sl.shadow_params.y, 1.0 - max(dot(geom_N, L_14), 0.0), false);
                             let _e690 = sl;
                             if (_e690.shadow_params.x >= 0f) {
                                 let _e695 = sl;
@@ -3021,15 +2605,9 @@ fn main_1() {
     let _e1158 = v_uv_1;
     let _e1159 = textureSample(zengy_u_ao_tex_image, zengy_u_ao_tex_sampler, _e1158);
     ao_tex_val = _e1159.x;
-    let _e1163 = ao_tex_val;
-    let _e1164 = global_4.mat_params;
-    let _e1167 = ssao;
-    diff_ao = (mix(1f, _e1163, _e1164.w) * _e1167);
-    let _e1170 = NdotV_2;
-    let _e1171 = diff_ao;
-    let _e1175 = roughness_18;
-    let _e1183 = diff_ao;
-    spec_ao = clamp(((pow((_e1170 + _e1171), exp2(((-16f * _e1175) - 1f))) - 1f) + _e1183), 0f, 1f);
+    let _mat_ao = mix(1f, ao_tex_val, global_4.mat_params.w) * _zengy_hook_ao;
+    diff_ao = zengyCombineDiffuseAo(_mat_ao, ssao);
+    spec_ao = zengySpecularOcclusion(NdotV_2, diff_ao, roughness_18);
     let _e1189 = kD_env;
     let _e1190 = diffuse_ibl;
     let _e1192 = diff_ao;
@@ -3094,6 +2672,7 @@ fn main_1() {
             color = mix(_e1306, _e1307.xyz, vec3(clamp(_e1309, 0f, 1f)));
         }
     }
+    // @zengy:hook post_lighting
     let _e1315 = color;
     let _e1316 = global_4.layer_info;
     let _e1318 = (_e1315 * _e1316.z);

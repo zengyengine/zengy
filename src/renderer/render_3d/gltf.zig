@@ -4,9 +4,10 @@
 //! - `Vertex3D`, `MeshData`, `createCubeMesh`, and `loadGltfFromMemory` (single-primitive fast path).
 //! - Full GLB 2.0 + glTF 2.0 scene importer (`loadGltfSceneFromMemory` -> `GltfScene`)
 //!   supporting multi-buffer (GLB BIN, base64 data URIs, external buffers), multi-mesh,
-//!   multi-primitive (with morph target count, `JOINTS_0`, `WEIGHTS_0`), PBR materials,
+//!   multi-primitive (with morph target `POSITION`/`NORMAL` displacements, `JOINTS_0`, `WEIGHTS_0`; `TRIANGLE_STRIP` and
+//!   `TRIANGLE_FAN` primitives are expanded to triangle lists), PBR materials,
 //!   textures/images, node hierarchy and extras metadata, scenes, skins
-//!   (`inverseBindMatrices`), and animations.
+//!   (`inverseBindMatrices`), and animations (float or normalized integer sampler outputs).
 
 const std = @import("std");
 const pbr = @import("pbr.zig");
@@ -65,18 +66,141 @@ pub const GlbChunks = struct {
     bin_bytes: ?[]const u8,
 };
 
+/// What a primitive's indices describe. Strips and fans are expanded to `.triangles` at import.
+pub const PrimitiveTopology = enum {
+    /// glTF mode 0 (POINTS). Not drawn by the 3D renderer.
+    points,
+    /// glTF modes 1-3 (LINES, LINE_LOOP, LINE_STRIP), indices kept as authored. Not drawn by the 3D renderer.
+    lines,
+    /// glTF modes 4-6, as a triangle list.
+    triangles,
+};
+
+/// Maximum number of morph targets imported per primitive. Equal to `animation.MorphWeights.MAX_WEIGHTS`,
+/// so every imported target has a weight slot; further targets are dropped at import with a warning.
+pub const MAX_MORPH_TARGETS: usize = 64;
+
+/// Per-vertex morph target displacements of one primitive (glTF `primitive.targets`).
+///
+/// Both arrays are target-major and dense: the displacement of vertex `v` in target `t` is at
+/// `[t * vertex_count + v]`. A target without a `POSITION` (or `NORMAL`) accessor contributes zeros.
+/// `TANGENT` displacements are not imported because `Vertex3D` has no tangent. Owned by the allocator
+/// passed to `deinit`/`clone`.
+pub const MorphTargets = struct {
+    /// Number of imported targets (at most `MAX_MORPH_TARGETS`).
+    target_count: usize = 0,
+    /// Number of vertices of the primitive; every target holds exactly this many displacements.
+    vertex_count: usize = 0,
+    /// `target_count * vertex_count` position displacements in model units.
+    positions: [][3]f32 = &.{},
+    /// `target_count * vertex_count` normal displacements (added before renormalization).
+    normals: [][3]f32 = &.{},
+
+    /// Number of `[4]f32` slots of the GPU displacement buffer written by `packGpuDisplacements`.
+    pub fn gpuDisplacementLen(self: *const MorphTargets) usize {
+        return 1 + self.target_count * self.vertex_count * 2;
+    }
+
+    /// Writes the storage buffer layout read by the built-in WGSL morph path into `out`
+    /// (`out.len == gpuDisplacementLen()`): slot 0 is a header whose first two lanes hold the
+    /// bit patterns of `target_count` and `vertex_count` as `u32`; then, target-major, each vertex
+    /// takes two `vec4<f32>` slots, position displacement then normal displacement (`w = 0`), at
+    /// `1 + (t * vertex_count + v) * 2`.
+    pub fn packGpuDisplacements(self: *const MorphTargets, out: [][4]f32) void {
+        std.debug.assert(out.len == self.gpuDisplacementLen());
+        out[0] = .{
+            @bitCast(@as(u32, @intCast(self.target_count))),
+            @bitCast(@as(u32, @intCast(self.vertex_count))),
+            0,
+            0,
+        };
+        for (self.positions, self.normals, 0..) |dp, dn, i| {
+            out[1 + i * 2] = .{ dp[0], dp[1], dp[2], 0 };
+            out[2 + i * 2] = .{ dn[0], dn[1], dn[2], 0 };
+        }
+    }
+
+    /// Largest position displacement length of each target summed over all targets: the radius
+    /// growth that keeps a bounding sphere conservative for any weights in `[-1, 1]`.
+    pub fn maxDisplacementSum(self: *const MorphTargets) f32 {
+        var total: f32 = 0;
+        for (0..self.target_count) |t| {
+            var max_len: f32 = 0;
+            for (self.positions[t * self.vertex_count ..][0..self.vertex_count]) |d| {
+                max_len = @max(max_len, @sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+            }
+            total += max_len;
+        }
+        return total;
+    }
+
+    /// Deep-copies both displacement arrays into `allocator`.
+    pub fn clone(self: *const MorphTargets, allocator: std.mem.Allocator) !MorphTargets {
+        const positions = try allocator.dupe([3]f32, self.positions);
+        errdefer allocator.free(positions);
+        const normals = try allocator.dupe([3]f32, self.normals);
+        return .{ .target_count = self.target_count, .vertex_count = self.vertex_count, .positions = positions, .normals = normals };
+    }
+
+    /// Frees both displacement arrays.
+    pub fn deinit(self: *MorphTargets, allocator: std.mem.Allocator) void {
+        allocator.free(self.positions);
+        allocator.free(self.normals);
+        self.* = .{};
+    }
+};
+
+/// CPU reference of the GPU morph path: writes `base` deformed by `targets` and `weights` into `out`.
+///
+/// `position += sum(w_t * dpos_t)` and `normal = normalize(normal + sum(w_t * dnormal_t))` (a zero-length
+/// result keeps the base normal), with `t < min(weights.len, targets.target_count)`. UVs are copied.
+/// The built-in vertex shaders apply the same sums before skinning; they renormalize after skinning,
+/// which is the same direction for the rigid (or identity) transforms used here.
+pub fn applyMorphTargetsCpu(base: []const Vertex3D, targets: *const MorphTargets, weights: []const f32, out: []Vertex3D) void {
+    std.debug.assert(out.len == base.len);
+    const count = @min(weights.len, targets.target_count);
+    for (base, 0..) |vtx, v| {
+        var p = [3]f32{ vtx.x, vtx.y, vtx.z };
+        var n = [3]f32{ vtx.nx, vtx.ny, vtx.nz };
+        if (v < targets.vertex_count) {
+            for (0..count) |t| {
+                const w = weights[t];
+                const i = t * targets.vertex_count + v;
+                for (0..3) |c| {
+                    p[c] += w * targets.positions[i][c];
+                    n[c] += w * targets.normals[i][c];
+                }
+            }
+        }
+        const len = @sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (len > 1e-12) {
+            n = .{ n[0] / len, n[1] / len, n[2] / len };
+        } else {
+            n = .{ vtx.nx, vtx.ny, vtx.nz };
+        }
+        out[v] = .{ .x = p[0], .y = p[1], .z = p[2], .nx = n[0], .ny = n[1], .nz = n[2], .u = vtx.u, .v = vtx.v };
+    }
+}
+
 /// A single renderable primitive within a `GltfMesh`.
 pub const GltfPrimitive = struct {
     name: ?[]u8 = null,
     mesh_data: MeshData,
+    /// Topology of `mesh_data.indices`; `spawnGltfScene` only draws `.triangles`.
+    topology: PrimitiveTopology = .triangles,
     material_index: ?usize = null,
+    /// Number of morph targets authored in `primitive.targets` (may exceed `MAX_MORPH_TARGETS`).
     morph_target_count: usize = 0,
+    /// Imported displacements of the first `MAX_MORPH_TARGETS` targets, or `null` without targets. Owned.
+    /// When present, `mesh_data.bounds_radius` already includes `MorphTargets.maxDisplacementSum()`.
+    morph_targets: ?MorphTargets = null,
     joint_indices: ?[][4]u16 = null,
     joint_weights: ?[][4]f32 = null,
 
     pub fn deinit(self: *GltfPrimitive, allocator: std.mem.Allocator) void {
         if (self.name) |n| allocator.free(n);
         self.mesh_data.deinit();
+        if (self.morph_targets) |*mt| mt.deinit(allocator);
         if (self.joint_indices) |ji| allocator.free(ji);
         if (self.joint_weights) |jw| allocator.free(jw);
     }
@@ -86,9 +210,12 @@ pub const GltfPrimitive = struct {
 pub const GltfMesh = struct {
     name: ?[]u8 = null,
     primitives: []GltfPrimitive = &.{},
+    /// Default morph target weights from the mesh `weights` property, or `null` when absent. Owned.
+    weights: ?[]f32 = null,
 
     pub fn deinit(self: *GltfMesh, allocator: std.mem.Allocator) void {
         if (self.name) |n| allocator.free(n);
+        if (self.weights) |w| allocator.free(w);
         for (self.primitives) |*prim| prim.deinit(allocator);
         if (self.primitives.len > 0) allocator.free(self.primitives);
     }
@@ -109,6 +236,10 @@ pub const GltfMaterial = struct {
     normal_tex: ?usize = null,
     occlusion_tex: ?usize = null,
     emissive_tex: ?usize = null,
+    /// Scalar multiplier applied to sampled tangent-space normal XY components (`normalTexture.scale`).
+    normal_scale: f32 = 1.0,
+    /// Scalar multiplier controlling ambient occlusion influence (`occlusionTexture.strength`).
+    occlusion_strength: f32 = 1.0,
 
     pub fn deinit(self: *GltfMaterial, allocator: std.mem.Allocator) void {
         if (self.name) |n| allocator.free(n);
@@ -515,7 +646,122 @@ fn componentByteSize(comp_type: i64) !usize {
     };
 }
 
+/// Owner for accessor data that has to be materialized (sparse accessors) while a document is parsed.
+const AccessorScratch = struct {
+    allocator: std.mem.Allocator,
+    buffers: *std.ArrayList([]u8),
+};
+
+/// Upper bound for one materialized sparse accessor, so a tiny document cannot request a huge zero buffer.
+const max_sparse_accessor_bytes: usize = 1 << 30;
+
+fn bufferViewSlice(
+    buffer_views: []const std.json.Value,
+    resolved_buffers: []const []const u8,
+    bv_idx: usize,
+) ![]const u8 {
+    if (bv_idx >= buffer_views.len) return error.InvalidGltf;
+    const bv = try jsonObject(buffer_views[bv_idx]);
+    const buf_idx: usize = if (bv.get("buffer")) |b| try jsonUsize(b) else 0;
+    if (buf_idx >= resolved_buffers.len) return error.InvalidGltf;
+    const off: usize = if (bv.get("byteOffset")) |o| try jsonUsize(o) else 0;
+    const len = try jsonUsize(bv.get("byteLength") orelse return error.InvalidGltf);
+    const end = std.math.add(usize, off, len) catch return error.InvalidGltf;
+    const buf = resolved_buffers[buf_idx];
+    if (end > buf.len) return error.InvalidGltf;
+    return buf[off..end];
+}
+
+/// Returns `byte_len` bytes of a sparse `indices`/`values` object (`bufferView` + optional `byteOffset`).
+fn sparseRegion(
+    buffer_views: []const std.json.Value,
+    resolved_buffers: []const []const u8,
+    region_val: std.json.Value,
+    byte_len: usize,
+) ![]const u8 {
+    const region = try jsonObject(region_val);
+    const view = try bufferViewSlice(buffer_views, resolved_buffers, try jsonUsize(region.get("bufferView") orelse return error.InvalidGltf));
+    const off: usize = if (region.get("byteOffset")) |o| try jsonUsize(o) else 0;
+    const end = std.math.add(usize, off, byte_len) catch return error.InvalidGltf;
+    if (end > view.len) return error.InvalidGltf;
+    return view[off..end];
+}
+
+/// Resolves an accessor to a readable view. Dense accessors view the source buffer directly;
+/// sparse accessors are materialized (base data or zeros, then sparse substitutions) into a
+/// tightly packed buffer owned by `scratch`.
 fn resolveAccessorView(
+    scratch: AccessorScratch,
+    accessors: []const std.json.Value,
+    buffer_views: []const std.json.Value,
+    resolved_buffers: []const []const u8,
+    acc_idx: usize,
+) !AccessorView {
+    if (acc_idx >= accessors.len) return error.InvalidGltf;
+    const acc = try jsonObject(accessors[acc_idx]);
+    const sparse_val = acc.get("sparse") orelse
+        return resolveDenseAccessorView(accessors, buffer_views, resolved_buffers, acc_idx);
+
+    const count = try jsonUsize(acc.get("count") orelse return error.InvalidGltf);
+    const comp_type = try jsonInt(acc.get("componentType") orelse return error.InvalidGltf);
+    const type_str = try jsonString(acc.get("type") orelse return error.InvalidGltf);
+    const comp_count = try componentCountForType(type_str);
+    const comp_size = try componentByteSize(comp_type);
+    const elem_size = std.math.mul(usize, comp_count, comp_size) catch return error.InvalidGltf;
+    const total = std.math.mul(usize, count, elem_size) catch return error.InvalidGltf;
+    if (total > max_sparse_accessor_bytes) return error.InvalidGltf;
+
+    const sparse = try jsonObject(sparse_val);
+    const sparse_count = try jsonUsize(sparse.get("count") orelse return error.InvalidGltf);
+    if (sparse_count == 0 or sparse_count > count) return error.InvalidGltf;
+    const indices_val = sparse.get("indices") orelse return error.InvalidGltf;
+    const index_type = try jsonInt((try jsonObject(indices_val)).get("componentType") orelse return error.InvalidGltf);
+    const index_size: usize = switch (index_type) {
+        5121 => 1,
+        5123 => 2,
+        5125 => 4,
+        else => return error.InvalidGltf,
+    };
+    const index_bytes = try sparseRegion(buffer_views, resolved_buffers, indices_val, sparse_count * index_size);
+    const value_len = std.math.mul(usize, sparse_count, elem_size) catch return error.InvalidGltf;
+    const value_bytes = try sparseRegion(buffer_views, resolved_buffers, sparse.get("values") orelse return error.InvalidGltf, value_len);
+
+    const data = try scratch.allocator.alloc(u8, total);
+    var data_owned = true;
+    errdefer if (data_owned) scratch.allocator.free(data);
+
+    if (acc.get("bufferView") != null) {
+        const base = try resolveDenseAccessorView(accessors, buffer_views, resolved_buffers, acc_idx);
+        for (0..count) |i| {
+            @memcpy(data[i * elem_size ..][0..elem_size], base.bytes[base.offset + i * base.stride ..][0..elem_size]);
+        }
+    } else {
+        @memset(data, 0);
+    }
+
+    for (0..sparse_count) |si| {
+        const target: usize = switch (index_size) {
+            1 => index_bytes[si],
+            2 => std.mem.readInt(u16, index_bytes[si * 2 ..][0..2], .little),
+            else => std.mem.readInt(u32, index_bytes[si * 4 ..][0..4], .little),
+        };
+        if (target >= count) return error.InvalidGltf;
+        @memcpy(data[target * elem_size ..][0..elem_size], value_bytes[si * elem_size ..][0..elem_size]);
+    }
+
+    try scratch.buffers.append(scratch.allocator, data);
+    data_owned = false;
+    return .{
+        .bytes = data,
+        .offset = 0,
+        .count = count,
+        .stride = elem_size,
+        .component_type = comp_type,
+        .type_str = type_str,
+    };
+}
+
+fn resolveDenseAccessorView(
     accessors: []const std.json.Value,
     buffer_views: []const std.json.Value,
     resolved_buffers: []const []const u8,
@@ -577,14 +823,86 @@ fn resolveAccessorView(
 fn readNormalizedComponentF32(bytes: []const u8, offset: usize, comp_type: i64) !f32 {
     return switch (comp_type) {
         5126 => readF32(bytes, offset),
+        // Signed normalized values map to [-1, 1]; the most negative code clamps to -1 (glTF 2.0, 3.11).
+        5120 => @max(@as(f32, @floatFromInt(@as(i8, @bitCast(bytes[offset])))) / 127.0, -1.0),
+        5122 => @max(@as(f32, @floatFromInt(std.mem.readInt(i16, bytes[offset..][0..2], .little))) / 32767.0, -1.0),
         5121 => @as(f32, @floatFromInt(bytes[offset])) / 255.0,
         5123 => @as(f32, @floatFromInt(std.mem.readInt(u16, bytes[offset..][0..2], .little))) / 65535.0,
         else => error.InvalidGltf,
     };
 }
 
+/// Reads one VEC3 morph target displacement accessor into `dst` (`dst.len` vertices). glTF 2.0 and
+/// `KHR_mesh_quantization` allow float, and signed byte/short either normalized or (for positions) raw.
+fn readMorphDisplacements(
+    scratch: AccessorScratch,
+    accessors: []const std.json.Value,
+    buffer_views: []const std.json.Value,
+    resolved_buffers: []const []const u8,
+    acc_idx: usize,
+    allow_raw_integers: bool,
+    dst: [][3]f32,
+) !void {
+    const view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, acc_idx);
+    if (!std.mem.eql(u8, view.type_str, "VEC3") or view.count != dst.len) return error.InvalidGltf;
+    const normalized = if ((try jsonObject(accessors[acc_idx])).get("normalized")) |nv| try jsonBool(nv) else false;
+    switch (view.component_type) {
+        5126 => {},
+        5120, 5122 => if (!normalized and !allow_raw_integers) return error.InvalidGltf,
+        else => return error.InvalidGltf,
+    }
+    const csz = try componentByteSize(view.component_type);
+    for (dst, 0..) |*d, vi| {
+        const base = view.offset + vi * view.stride;
+        for (0..3) |c| {
+            const off = base + c * csz;
+            d[c] = if (view.component_type == 5126 or normalized)
+                try readNormalizedComponentF32(view.bytes, off, view.component_type)
+            else switch (view.component_type) {
+                5120 => @floatFromInt(@as(i8, @bitCast(view.bytes[off]))),
+                else => @floatFromInt(std.mem.readInt(i16, view.bytes[off..][0..2], .little)),
+            };
+            if (!std.math.isFinite(d[c])) return error.InvalidGltf;
+        }
+    }
+}
+
+/// Imports `POSITION` and `NORMAL` displacements of `primitive.targets`. Targets past `MAX_MORPH_TARGETS`
+/// are dropped with a warning (their weights could not be stored in `animation.MorphWeights` either).
+fn parseMorphTargets(
+    allocator: std.mem.Allocator,
+    scratch: AccessorScratch,
+    target_items: []const std.json.Value,
+    accessors: []const std.json.Value,
+    buffer_views: []const std.json.Value,
+    resolved_buffers: []const []const u8,
+    vert_count: usize,
+) !?MorphTargets {
+    if (target_items.len == 0) return null;
+    const target_count = @min(target_items.len, MAX_MORPH_TARGETS);
+    if (target_items.len > MAX_MORPH_TARGETS) {
+        std.log.warn("glTF primitive has {d} morph targets; only the first {d} are imported", .{ target_items.len, MAX_MORPH_TARGETS });
+    }
+    const total = std.math.mul(usize, target_count, vert_count) catch return error.InvalidGltf;
+    const positions = try allocator.alloc([3]f32, total);
+    errdefer allocator.free(positions);
+    const normals = try allocator.alloc([3]f32, total);
+    errdefer allocator.free(normals);
+    @memset(positions, .{ 0, 0, 0 });
+    @memset(normals, .{ 0, 0, 0 });
+    for (target_items[0..target_count], 0..) |t_val, t| {
+        const t_obj = try jsonObject(t_val);
+        const dst_p = positions[t * vert_count ..][0..vert_count];
+        const dst_n = normals[t * vert_count ..][0..vert_count];
+        if (t_obj.get("POSITION")) |pv| try readMorphDisplacements(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(pv), true, dst_p);
+        if (t_obj.get("NORMAL")) |nv| try readMorphDisplacements(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(nv), false, dst_n);
+    }
+    return .{ .target_count = target_count, .vertex_count = vert_count, .positions = positions, .normals = normals };
+}
+
 fn parsePrimitive(
     allocator: std.mem.Allocator,
+    scratch: AccessorScratch,
     prim: std.json.ObjectMap,
     accessors: []const std.json.Value,
     buffer_views: []const std.json.Value,
@@ -592,18 +910,18 @@ fn parsePrimitive(
 ) !GltfPrimitive {
     const attrs = try jsonObject(prim.get("attributes") orelse return error.InvalidGltf);
     const pos_acc_idx = try jsonUsize(attrs.get("POSITION") orelse return error.MissingPositionAttribute);
-    const pos_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers, pos_acc_idx);
+    const pos_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, pos_acc_idx);
     if (!std.mem.eql(u8, pos_view.type_str, "VEC3") or pos_view.component_type != 5126) return error.InvalidGltf;
     const vert_count = pos_view.count;
 
     const norm_view: ?AccessorView = if (attrs.get("NORMAL")) |nv| blk: {
-        const v = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(nv));
+        const v = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(nv));
         if (!std.mem.eql(u8, v.type_str, "VEC3") or v.component_type != 5126 or v.count != vert_count) return error.InvalidGltf;
         break :blk v;
     } else null;
 
     const uv_view: ?AccessorView = if (attrs.get("TEXCOORD_0")) |tv| blk: {
-        const v = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(tv));
+        const v = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(tv));
         if (!std.mem.eql(u8, v.type_str, "VEC2") or v.count != vert_count) return error.InvalidGltf;
         if (v.component_type != 5126 and v.component_type != 5121 and v.component_type != 5123) return error.InvalidGltf;
         break :blk v;
@@ -641,7 +959,7 @@ fn parsePrimitive(
 
     var indices: []u32 = undefined;
     if (prim.get("indices")) |idx_val| {
-        const idx_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(idx_val));
+        const idx_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(idx_val));
         if (!std.mem.eql(u8, idx_view.type_str, "SCALAR")) return error.InvalidGltf;
         if (idx_view.component_type != 5121 and idx_view.component_type != 5123 and idx_view.component_type != 5125) {
             return error.UnsupportedIndexType;
@@ -665,10 +983,36 @@ fn parsePrimitive(
     }
     errdefer allocator.free(indices);
 
+    // The renderer draws triangle lists; strips and fans are expanded here (glTF 2.0, 3.7.2.1).
+    // POINTS and LINES* (0-3) keep their indices and are tagged so they are not drawn as triangles.
+    const mode: i64 = if (prim.get("mode")) |mv| try jsonInt(mv) else 4;
+    const topology: PrimitiveTopology = switch (mode) {
+        0 => .points,
+        1, 2, 3 => .lines,
+        else => .triangles,
+    };
+    switch (mode) {
+        0...4 => {},
+        5, 6 => {
+            const tri_count = if (indices.len >= 3) indices.len - 2 else 0;
+            const list = try allocator.alloc(u32, tri_count * 3);
+            for (0..tri_count) |i| {
+                const tri: [3]u32 = if (mode == 5)
+                    (if (i % 2 == 0) .{ indices[i], indices[i + 1], indices[i + 2] } else .{ indices[i], indices[i + 2], indices[i + 1] })
+                else
+                    .{ indices[i + 1], indices[i + 2], indices[0] };
+                list[i * 3 ..][0..3].* = tri;
+            }
+            allocator.free(indices);
+            indices = list;
+        },
+        else => return error.InvalidGltf,
+    }
+
     var joint_indices: ?[][4]u16 = null;
     errdefer if (joint_indices) |ji| allocator.free(ji);
     if (attrs.get("JOINTS_0")) |jv| {
-        const j_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(jv));
+        const j_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(jv));
         if (!std.mem.eql(u8, j_view.type_str, "VEC4") or j_view.count != vert_count) return error.InvalidGltf;
         if (j_view.component_type != 5121 and j_view.component_type != 5123) return error.InvalidGltf;
         const ji = try allocator.alloc([4]u16, j_view.count);
@@ -701,7 +1045,7 @@ fn parsePrimitive(
     var joint_weights: ?[][4]f32 = null;
     errdefer if (joint_weights) |jw| allocator.free(jw);
     if (attrs.get("WEIGHTS_0")) |wv| {
-        const w_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers, try jsonUsize(wv));
+        const w_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(wv));
         if (!std.mem.eql(u8, w_view.type_str, "VEC4") or w_view.count != vert_count) return error.InvalidGltf;
         if (w_view.component_type != 5126 and w_view.component_type != 5121 and w_view.component_type != 5123) return error.InvalidGltf;
         const csz = try componentByteSize(w_view.component_type);
@@ -721,7 +1065,14 @@ fn parsePrimitive(
 
     const material_index: ?usize = if (prim.get("material")) |mv| try jsonUsize(mv) else null;
     const morph_target_count: usize = if (prim.get("targets")) |tv| (try jsonArray(tv)).len else 0;
-    const bounds = computeBounds(vertices);
+    var morph_targets: ?MorphTargets = if (prim.get("targets")) |tv|
+        try parseMorphTargets(allocator, scratch, try jsonArray(tv), accessors, buffer_views, resolved_buffers, vert_count)
+    else
+        null;
+    errdefer if (morph_targets) |*mt| mt.deinit(allocator);
+    var bounds = computeBounds(vertices);
+    // Keep culling conservative for any weights in [-1, 1]: the deformed mesh stays inside this sphere.
+    if (morph_targets) |*mt| bounds.radius += mt.maxDisplacementSum();
 
     return .{
         .name = null,
@@ -732,8 +1083,10 @@ fn parsePrimitive(
             .bounds_center = bounds.center,
             .bounds_radius = bounds.radius,
         },
+        .topology = topology,
         .material_index = material_index,
         .morph_target_count = morph_target_count,
+        .morph_targets = morph_targets,
         .joint_indices = joint_indices,
         .joint_weights = joint_weights,
     };
@@ -747,6 +1100,20 @@ pub fn loadGltfSceneFromMemory(
     external_buffers: ?[]const ExternalBuffer,
 ) !GltfScene {
     return loadGltfSceneInternal(allocator, bytes, external_buffers, null);
+}
+
+fn parseTextureInfoIndex(obj: std.json.ObjectMap, slot_name: []const u8, mat_name: ?[]const u8) !usize {
+    const idx = try jsonUsize(obj.get("index") orelse return error.InvalidGltf);
+    if (obj.get("texCoord")) |tc_val| {
+        const tc = try jsonUsize(tc_val);
+        if (tc != 0) {
+            std.log.warn(
+                "glTF material \"{s}\" {s} uses texCoord={d}, which is unsupported (using TEXCOORD_0)",
+                .{ mat_name orelse "<unnamed>", slot_name, tc },
+            );
+        }
+    }
+    return idx;
 }
 
 fn loadGltfSceneInternal(
@@ -810,6 +1177,9 @@ fn loadGltfSceneInternal(
     const buffer_views = if (root.get("bufferViews")) |bv| try jsonArray(bv) else empty_vals;
     const accessors = if (root.get("accessors")) |ac| try jsonArray(ac) else empty_vals;
 
+    // Sparse accessors are materialized into `owned_buffers`, which outlive every accessor view below.
+    const scratch: AccessorScratch = .{ .allocator = allocator, .buffers = &owned_buffers };
+
     var scene = GltfScene{ .allocator = allocator };
     errdefer scene.deinit();
 
@@ -823,6 +1193,15 @@ fn loadGltfSceneInternal(
         for (mesh_items, 0..) |m_val, mi| {
             const m_obj = try jsonObject(m_val);
             meshes[mi].name = try optName(allocator, m_obj);
+            if (m_obj.get("weights")) |w_val| {
+                const w_items = try jsonArray(w_val);
+                const weights = try allocator.alloc(f32, w_items.len);
+                meshes[mi].weights = weights;
+                for (w_items, 0..) |item, wi| {
+                    weights[wi] = try jsonFloat(item);
+                    if (!std.math.isFinite(weights[wi])) return error.InvalidGltf;
+                }
+            }
             const prim_items = try jsonArray(m_obj.get("primitives") orelse return error.InvalidGltf);
             const prims = try allocator.alloc(GltfPrimitive, prim_items.len);
             var prim_count: usize = 0;
@@ -831,7 +1210,7 @@ fn loadGltfSceneInternal(
                 allocator.free(prims);
             }
             for (prim_items, 0..) |p_val, pi| {
-                prims[pi] = try parsePrimitive(allocator, try jsonObject(p_val), accessors, buffer_views, resolved_buffers.items);
+                prims[pi] = try parsePrimitive(allocator, scratch, try jsonObject(p_val), accessors, buffer_views, resolved_buffers.items);
                 prim_count += 1;
             }
             meshes[mi].primitives = prims;
@@ -862,11 +1241,11 @@ fn loadGltfSceneInternal(
                 if (pbr_obj.get("roughnessFactor")) |rf| mat.roughness_factor = try jsonFloat(rf);
                 if (pbr_obj.get("baseColorTexture")) |bct| {
                     const bct_obj = try jsonObject(bct);
-                    mat.base_color_tex = try jsonUsize(bct_obj.get("index") orelse return error.InvalidGltf);
+                    mat.base_color_tex = try parseTextureInfoIndex(bct_obj, "baseColorTexture", mat.name);
                 }
                 if (pbr_obj.get("metallicRoughnessTexture")) |mrt| {
                     const mrt_obj = try jsonObject(mrt);
-                    mat.metallic_roughness_tex = try jsonUsize(mrt_obj.get("index") orelse return error.InvalidGltf);
+                    mat.metallic_roughness_tex = try parseTextureInfoIndex(mrt_obj, "metallicRoughnessTexture", mat.name);
                 }
             }
             if (m_obj.get("emissiveFactor")) |ef| {
@@ -889,15 +1268,17 @@ fn loadGltfSceneInternal(
             if (m_obj.get("doubleSided")) |ds| mat.double_sided = try jsonBool(ds);
             if (m_obj.get("normalTexture")) |nt| {
                 const nt_obj = try jsonObject(nt);
-                mat.normal_tex = try jsonUsize(nt_obj.get("index") orelse return error.InvalidGltf);
+                mat.normal_tex = try parseTextureInfoIndex(nt_obj, "normalTexture", mat.name);
+                if (nt_obj.get("scale")) |sc| mat.normal_scale = try jsonFloat(sc);
             }
             if (m_obj.get("occlusionTexture")) |ot| {
                 const ot_obj = try jsonObject(ot);
-                mat.occlusion_tex = try jsonUsize(ot_obj.get("index") orelse return error.InvalidGltf);
+                mat.occlusion_tex = try parseTextureInfoIndex(ot_obj, "occlusionTexture", mat.name);
+                if (ot_obj.get("strength")) |st| mat.occlusion_strength = try jsonFloat(st);
             }
             if (m_obj.get("emissiveTexture")) |et| {
                 const et_obj = try jsonObject(et);
-                mat.emissive_tex = try jsonUsize(et_obj.get("index") orelse return error.InvalidGltf);
+                mat.emissive_tex = try parseTextureInfoIndex(et_obj, "emissiveTexture", mat.name);
             }
             materials[mi] = mat;
         }
@@ -936,7 +1317,11 @@ fn loadGltfSceneInternal(
                 const end = std.math.add(usize, off, len) catch return error.InvalidGltf;
                 const buf = resolved_buffers.items[buf_idx];
                 if (end > buf.len) return error.InvalidGltf;
-                img.data = try allocator.dupe(u8, buf[off..end]);
+                const view_data = try allocator.dupe(u8, buf[off..end]);
+                // An image must not define both `uri` and `bufferView`; if a malformed file does,
+                // the bufferView payload wins and the data-URI payload decoded above is released.
+                if (img.data) |old_data| allocator.free(old_data);
+                img.data = view_data;
             }
             images[ii] = img;
         }
@@ -970,14 +1355,13 @@ fn loadGltfSceneInternal(
             const n_obj = try jsonObject(n_val);
             var node = GltfNode{
                 .name = try optName(allocator, n_obj),
-                .mesh = if (n_obj.get("mesh")) |m| try jsonUsize(m) else null,
-                .skin = if (n_obj.get("skin")) |s| try jsonUsize(s) else null,
-                .extras_json = if (n_obj.get("extras")) |extras|
-                    try std.json.Stringify.valueAlloc(allocator, extras, .{})
-                else
-                    null,
             };
             errdefer node.deinit(allocator);
+            if (n_obj.get("mesh")) |m| node.mesh = try jsonUsize(m);
+            if (n_obj.get("skin")) |s| node.skin = try jsonUsize(s);
+            if (n_obj.get("extras")) |extras| {
+                node.extras_json = try std.json.Stringify.valueAlloc(allocator, extras, .{});
+            }
             if (n_obj.get("children")) |ch_val| {
                 const ch_arr = try jsonArray(ch_val);
                 const ch = try allocator.alloc(usize, ch_arr.len);
@@ -1081,9 +1465,9 @@ fn loadGltfSceneInternal(
             const sk_obj = try jsonObject(sk_val);
             var skin = GltfSkin{
                 .name = try optName(allocator, sk_obj),
-                .skeleton_root = if (sk_obj.get("skeleton")) |s| try jsonUsize(s) else null,
             };
             errdefer skin.deinit(allocator);
+            if (sk_obj.get("skeleton")) |s| skin.skeleton_root = try jsonUsize(s);
             if (sk_obj.get("joints")) |j_val| {
                 const j_arr = try jsonArray(j_val);
                 const jts = try allocator.alloc(usize, j_arr.len);
@@ -1098,7 +1482,7 @@ fn loadGltfSceneInternal(
                 if (joint >= scene.nodes.len) return error.InvalidGltf;
             }
             if (sk_obj.get("inverseBindMatrices")) |ibm_val| {
-                const ibm_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers.items, try jsonUsize(ibm_val));
+                const ibm_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers.items, try jsonUsize(ibm_val));
                 if (!std.mem.eql(u8, ibm_view.type_str, "MAT4") or ibm_view.component_type != 5126) return error.InvalidGltf;
                 if (ibm_view.count != skin.joints.len) return error.InvalidGltf;
                 const mats = try allocator.alloc([16]f32, ibm_view.count);
@@ -1139,15 +1523,17 @@ fn loadGltfSceneInternal(
                 }
                 for (s_items, 0..) |sp_val, si| {
                     const sp_obj = try jsonObject(sp_val);
-                    const in_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers.items, try jsonUsize(sp_obj.get("input") orelse return error.InvalidGltf));
+                    const in_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers.items, try jsonUsize(sp_obj.get("input") orelse return error.InvalidGltf));
                     if (!std.mem.eql(u8, in_view.type_str, "SCALAR") or in_view.component_type != 5126) return error.InvalidGltf;
 
-                    const out_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers.items, try jsonUsize(sp_obj.get("output") orelse return error.InvalidGltf));
+                    const out_view = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers.items, try jsonUsize(sp_obj.get("output") orelse return error.InvalidGltf));
                     if (!std.mem.eql(u8, out_view.type_str, "VEC3") and !std.mem.eql(u8, out_view.type_str, "VEC4") and !std.mem.eql(u8, out_view.type_str, "SCALAR")) {
                         return error.InvalidGltf;
                     }
-                    if (out_view.component_type != 5126 and out_view.component_type != 5121 and out_view.component_type != 5123) {
-                        return error.InvalidGltf;
+                    // Rotation and morph weight outputs may be quantized as (un)signed normalized bytes or shorts.
+                    switch (out_view.component_type) {
+                        5126, 5120, 5121, 5122, 5123 => {},
+                        else => return error.InvalidGltf,
                     }
                     const out_comps = try componentCountForType(out_view.type_str);
 
@@ -1298,4 +1684,152 @@ pub fn createCubeMesh(allocator: std.mem.Allocator, h: f32) !MeshData {
         .bounds_center = bounds.center,
         .bounds_radius = bounds.radius,
     };
+}
+
+test "loadGltfSceneFromMemory parses normalTexture.scale, occlusionTexture.strength, and handles texCoord" {
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "textures": [{}, {}],
+        \\  "materials": [
+        \\    {
+        \\      "name": "CustomFactors",
+        \\      "pbrMetallicRoughness": {
+        \\        "baseColorTexture": { "index": 0, "texCoord": 0 },
+        \\        "metallicRoughnessTexture": { "index": 1, "texCoord": 1 }
+        \\      },
+        \\      "normalTexture": { "index": 0, "scale": 0.35, "texCoord": 2 },
+        \\      "occlusionTexture": { "index": 1, "strength": 0.65 },
+        \\      "emissiveTexture": { "index": 0 }
+        \\    },
+        \\    {
+        \\      "name": "DefaultFactors",
+        \\      "normalTexture": { "index": 0 },
+        \\      "occlusionTexture": { "index": 1 }
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    var sc = try loadGltfSceneFromMemory(std.testing.allocator, json, null);
+    defer sc.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), sc.materials.len);
+    const custom = sc.materials[0];
+    try std.testing.expectEqual(@as(?usize, 0), custom.base_color_tex);
+    try std.testing.expectEqual(@as(?usize, 1), custom.metallic_roughness_tex);
+    try std.testing.expectEqual(@as(?usize, 0), custom.normal_tex);
+    try std.testing.expectEqual(@as(?usize, 1), custom.occlusion_tex);
+    try std.testing.expectEqual(@as(?usize, 0), custom.emissive_tex);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.35), custom.normal_scale, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.65), custom.occlusion_strength, 1e-6);
+
+    const defaults = sc.materials[1];
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), defaults.normal_scale, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), defaults.occlusion_strength, 1e-6);
+}
+
+test "loadGltfSceneFromMemory frees node and skin names when a later field is invalid" {
+    // Each document allocates the object's `name` and then fails on a later field of the same object.
+    const docs = [_][]const u8{
+        \\{ "asset": { "version": "2.0" }, "textures": [{ "name": "tex", "source": -1 }] }
+        ,
+        \\{ "asset": { "version": "2.0" }, "nodes": [{ "name": "node", "mesh": "not-an-index" }] }
+        ,
+        \\{ "asset": { "version": "2.0" }, "nodes": [{}], "skins": [{ "name": "skin", "skeleton": -1 }] }
+        ,
+    };
+    for (docs) |doc| {
+        try std.testing.expectError(error.InvalidGltf, loadGltfSceneFromMemory(std.testing.allocator, doc, null));
+    }
+}
+
+test "loadGltfSceneFromMemory does not leak image data when an image has both a data uri and a bufferView" {
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "buffers": [{ "byteLength": 3, "uri": "data:application/octet-stream;base64,AQID" }],
+        \\  "bufferViews": [{ "buffer": 0, "byteLength": 3 }],
+        \\  "images": [{ "uri": "data:image/png;base64,BAUG", "bufferView": 0 }]
+        \\}
+    ;
+    var sc = try loadGltfSceneFromMemory(std.testing.allocator, json, null);
+    defer sc.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, sc.images[0].data.?);
+}
+
+test "loadGltfSceneFromMemory applies sparse accessor substitutions" {
+    // Buffer (little-endian f32 / u16):
+    //   [0..36)  base POSITION: (0,0,0) (1,1,1) (2,2,2)
+    //   [36..38) sparse index: 1 (u16)
+    //   [38..40) padding
+    //   [40..52) sparse value: (9,8,7)
+    const allocator = std.testing.allocator;
+    var bin: [52]u8 = @splat(0);
+    for (0..3) |vi| for (0..3) |c| {
+        std.mem.writeInt(u32, bin[(vi * 3 + c) * 4 ..][0..4], @bitCast(@as(f32, @floatFromInt(vi))), .little);
+    };
+    std.mem.writeInt(u16, bin[36..38], 1, .little);
+    std.mem.writeInt(u32, bin[40..44], @bitCast(@as(f32, 9)), .little);
+    std.mem.writeInt(u32, bin[44..48], @bitCast(@as(f32, 8)), .little);
+    std.mem.writeInt(u32, bin[48..52], @bitCast(@as(f32, 7)), .little);
+
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "buffers": [{ "byteLength": 52 }],
+        \\  "bufferViews": [
+        \\    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+        \\    { "buffer": 0, "byteOffset": 36, "byteLength": 2 },
+        \\    { "buffer": 0, "byteOffset": 40, "byteLength": 12 }
+        \\  ],
+        \\  "accessors": [{
+        \\    "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+        \\    "sparse": {
+        \\      "count": 1,
+        \\      "indices": { "bufferView": 1, "componentType": 5123 },
+        \\      "values": { "bufferView": 2 }
+        \\    }
+        \\  }],
+        \\  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        \\}
+    ;
+    var mesh = try loadGltfFromMemory(allocator, json, &bin);
+    defer mesh.deinit();
+    try std.testing.expectEqual(@as(usize, 3), mesh.vertices.len);
+    try std.testing.expectEqual(@as(f32, 0), mesh.vertices[0].x);
+    try std.testing.expectEqual(@as(f32, 9), mesh.vertices[1].x);
+    try std.testing.expectEqual(@as(f32, 8), mesh.vertices[1].y);
+    try std.testing.expectEqual(@as(f32, 7), mesh.vertices[1].z);
+    try std.testing.expectEqual(@as(f32, 2), mesh.vertices[2].x);
+}
+
+test "sparse accessor without bufferView starts from zeros and rejects out-of-range indices" {
+    const allocator = std.testing.allocator;
+    var bin: [16]u8 = @splat(0);
+    bin[0] = 2; // sparse index (u8) = 2
+    std.mem.writeInt(u32, bin[4..8], @bitCast(@as(f32, 5)), .little);
+    std.mem.writeInt(u32, bin[8..12], @bitCast(@as(f32, 6)), .little);
+    std.mem.writeInt(u32, bin[12..16], @bitCast(@as(f32, 7)), .little);
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "buffers": [{ "byteLength": 16 }],
+        \\  "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 1 }, { "buffer": 0, "byteOffset": 4, "byteLength": 12 }],
+        \\  "accessors": [{
+        \\    "componentType": 5126, "count": 3, "type": "VEC3",
+        \\    "sparse": { "count": 1, "indices": { "bufferView": 0, "componentType": 5121 }, "values": { "bufferView": 1 } }
+        \\  }],
+        \\  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        \\}
+    ;
+    var mesh = try loadGltfFromMemory(allocator, json, &bin);
+    defer mesh.deinit();
+    try std.testing.expectEqual(@as(f32, 0), mesh.vertices[0].x);
+    try std.testing.expectEqual(@as(f32, 0), mesh.vertices[1].z);
+    try std.testing.expectEqual(@as(f32, 5), mesh.vertices[2].x);
+    try std.testing.expectEqual(@as(f32, 7), mesh.vertices[2].z);
+
+    bin[0] = 3; // index == count
+    try std.testing.expectError(error.InvalidGltf, loadGltfFromMemory(allocator, json, &bin));
 }

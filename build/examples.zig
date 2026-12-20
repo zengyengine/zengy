@@ -11,7 +11,28 @@ pub const Result = struct {
     capture_check_step: *std.Build.Step,
     plugin_example_test_steps: [3]*std.Build.Step,
     ui_examples_test_step: ?*std.Build.Step,
+    /// Runs the assertion-checked village navigation smoke; null unless official integrations are enabled.
+    village_smoke_step: ?*std.Build.Step,
 };
+
+/// Creates a run step for a visual example: uses the installed `.exe` on Windows (so DLLs
+/// sit beside it) and `addRunArtifact` on POSIX (which forwards library search paths).
+fn addVisualRun(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    exe: *std.Build.Step.Compile,
+    wgpu_missing: ?*std.Build.Step.Fail,
+) *std.Build.Step.Run {
+    const run = if (target.result.os.tag == .windows) blk: {
+        // Run the installed copy on Windows so SDL3.dll and wgpu_native.dll sit beside the binary.
+        const cmd = b.addSystemCommand(&.{b.fmt("zig-out/bin/{s}.exe", .{exe.name})});
+        cmd.step.dependOn(b.getInstallStep());
+        break :blk cmd;
+    } else b.addRunArtifact(exe);
+    run.setCwd(b.path("."));
+    if (wgpu_missing) |fail| run.step.dependOn(&fail.step);
+    return run;
+}
 
 /// Adds all examples. Returns the pieces the test suite depends on.
 pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mods: Modules, integrations: ?Integrations) Result {
@@ -50,6 +71,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const wgpu_missing = mods.wgpu_missing;
     const wgpu_examples_step = b.step("build-wgpu-examples", "Install the examples that run on the wgpu stack");
 
+    var village_smoke_step: ?*std.Build.Step = null;
     if (integrations) |ext| {
         const recast_dep = ext.navigation_dep.builder.dependency("zrecast", .{ .target = target, .optimize = optimize });
         const village_navigation_mod = b.createModule(.{
@@ -76,7 +98,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         village_mod.addImport("navigation_recast", village_navigation_mod);
         const village_exe = b.addExecutable(.{ .name = "village", .root_module = village_mod });
         const run_village = b.addRunArtifact(village_exe);
-        b.step("run-village", "Run the headless village navigation example").dependOn(&run_village.step);
+        const run_village_step = b.step("run-village", "Run the headless village navigation example and assert its outcome");
+        run_village_step.dependOn(&run_village.step);
+        village_smoke_step = run_village_step;
     }
 
     const fog_of_war_mod = b.createModule(.{
@@ -151,6 +175,42 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_headless = b.addRunArtifact(headless_exe);
     const run_headless_step = b.step("run-headless", "Run the headless ECS example (1000 entities)");
     run_headless_step.dependOn(&run_headless.step);
+
+    // Native reflection example (A01): declarations, validated patches and the versioned codec.
+    const reflection_mod = b.createModule(.{
+        .root_source_file = b.path("examples/reflection/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    reflection_mod.addImport("engine", engine_mod);
+
+    const reflection_exe = b.addExecutable(.{
+        .name = "reflection",
+        .root_module = reflection_mod,
+    });
+    b.installArtifact(reflection_exe);
+
+    const run_reflection = b.addRunArtifact(reflection_exe);
+    const run_reflection_step = b.step("run-reflection", "Run the headless native reflection example");
+    run_reflection_step.dependOn(&run_reflection.step);
+
+    // Typed system parameters (A02): queries, resources, commands, local state and messages.
+    const typed_systems_mod = b.createModule(.{
+        .root_source_file = b.path("examples/typed-systems/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    typed_systems_mod.addImport("engine", engine_mod);
+
+    const typed_systems_exe = b.addExecutable(.{
+        .name = "typed-systems",
+        .root_module = typed_systems_mod,
+    });
+    b.installArtifact(typed_systems_exe);
+
+    const run_typed_systems = b.addRunArtifact(typed_systems_exe);
+    const run_typed_systems_step = b.step("run-typed-systems", "Run the headless typed system parameters example");
+    run_typed_systems_step.dependOn(&run_typed_systems.step);
 
     // Headless physics verification scenes (free-fall, explosion plugin, spatial queries)
     const physics_scenes_mod = b.createModule(.{
@@ -383,13 +443,70 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             b.getInstallStep().dependOn(&install_sdl3_dll.step);
         }
     }
-    // Run the installed copy: the cache copy has no SDL3.dll beside it (Windows exit 0xC0000135).
-    const run_visual_hello = b.addSystemCommand(&.{"zig-out/bin/visual-hello.exe"});
-    run_visual_hello.setCwd(b.path("."));
-    run_visual_hello.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_hello.step.dependOn(&fail.step);
+        const run_visual_hello = addVisualRun(b, target, visual_hello_exe, wgpu_missing);
     const run_visual_hello_step = b.step("run-visual-hello", "Open the native SDL3 hello window (D1)");
     run_visual_hello_step.dependOn(&run_visual_hello.step);
+
+    // 2D platformer game example (`examples/platformer-2d`).
+    const platformer_mod = b.createModule(.{
+        .root_source_file = b.path("examples/platformer-2d/src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    platformer_mod.addImport("engine", engine_mod);
+    platformer_mod.addImport("window_sdl3", window_sdl3_mod);
+    platformer_mod.addImport("sdl3_c", window_sdl3_mod.import_table.get("sdl3_c").?);
+    platformer_mod.addImport("toml_format", mods.toml_format_mod);
+    platformer_mod.addImport("scripting_host", scripting_host_mod);
+    const platformer_exe = b.addExecutable(.{
+        .name = "platformer-2d",
+        .root_module = platformer_mod,
+    });
+    const run_platformer = b.addRunArtifact(platformer_exe);
+    run_platformer.setCwd(b.path("examples/platformer-2d"));
+    run_platformer.addPassthruArgs();
+    b.step("run-platformer-2d", "Play the 2D platformer game example").dependOn(&run_platformer.step);
+
+    // 3D top-down survival game example (`examples/topdown-3d`).
+    if (mods.desktop_profile) {
+        const topdown_3d_mod = b.createModule(.{
+            .root_source_file = b.path("examples/topdown-3d/src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        topdown_3d_mod.addImport("zengy", mods.zengy_mod);
+        topdown_3d_mod.addImport("engine", engine_mod);
+        topdown_3d_mod.addImport("window", window_mod);
+        topdown_3d_mod.addImport("window_sdl3", window_sdl3_mod);
+        topdown_3d_mod.addImport("graphics", graphics_mod);
+        topdown_3d_mod.addImport("draw_2d", draw_2d_mod);
+        topdown_3d_mod.addImport("ui_core", mods.ui_core_mod);
+        topdown_3d_mod.addImport("ui_widgets", ui_widgets_mod);
+        topdown_3d_mod.addImport("ui_plume", ui_plume_mod);
+        topdown_3d_mod.addImport("gpu_3d", gpu_3d_mod);
+        topdown_3d_mod.addImport("camera", camera_mod);
+        topdown_3d_mod.addImport("render_3d", render_3d_mod);
+        topdown_3d_mod.addImport("toml_format", mods.toml_format_mod);
+        topdown_3d_mod.addImport("scripting_host", scripting_host_mod);
+        if (wgpu_present) {
+            topdown_3d_mod.addRPathSpecial("../../.deps/wgpu-native/lib");
+            if (target.result.os.tag == .macos) topdown_3d_mod.addRPathSpecial("@executable_path/../../../.deps/wgpu-native/lib");
+            if (target.result.os.tag == .linux) topdown_3d_mod.addRPathSpecial("$ORIGIN/../../../.deps/wgpu-native/lib");
+        }
+        const topdown_3d_exe = b.addExecutable(.{
+            .name = "topdown-3d",
+            .root_module = topdown_3d_mod,
+        });
+        const run_topdown_3d = addVisualRun(b, target, topdown_3d_exe, wgpu_missing);
+        run_topdown_3d.setCwd(b.path("examples/topdown-3d"));
+        run_topdown_3d.addPassthruArgs();
+        b.step("run-topdown-3d", "Play the 3D top-down survival game example").dependOn(&run_topdown_3d.step);
+    } else {
+        const need_desktop = b.addFail("run-topdown-3d requires -Dzengy-profile=desktop from the repo root (or run `zig build run` inside examples/topdown-3d).");
+        b.step("run-topdown-3d", "Play the 3D top-down survival game example (requires -Dzengy-profile=desktop)").dependOn(&need_desktop.step);
+    }
 
     // Real-GPU conformance tests. Kept out of the default `test` step, which must run without a GPU.
     const gpu_test_mod = b.createModule(.{
@@ -512,10 +629,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_gpu_exe.step.dependOn(&fail.step) else b.installArtifact(visual_gpu_exe);
 
-    const run_visual_gpu = b.addSystemCommand(&.{"zig-out/bin/visual-gpu.exe"});
-    run_visual_gpu.setCwd(b.path("."));
-    run_visual_gpu.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_gpu.step.dependOn(&fail.step);
+    const run_visual_gpu = addVisualRun(b, target, visual_gpu_exe, wgpu_missing);
     const run_visual_gpu_step = b.step("run-visual-gpu", "Open the native SDL3 + SDL_GPU hello window (D2)");
     run_visual_gpu_step.dependOn(&run_visual_gpu.step);
 
@@ -543,10 +657,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_2d_exe.step.dependOn(&fail.step) else b.installArtifact(visual_2d_exe);
 
-    const run_visual_2d = b.addSystemCommand(&.{"zig-out/bin/visual-2d.exe"});
-    run_visual_2d.setCwd(b.path("."));
-    run_visual_2d.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_2d.step.dependOn(&fail.step);
+    const run_visual_2d = addVisualRun(b, target, visual_2d_exe, wgpu_missing);
     const run_visual_2d_step = b.step("run-visual-2d", "Open the native SDL3 2D sprites & Camera2D demo (D3)");
     run_visual_2d_step.dependOn(&run_visual_2d.step);
 
@@ -574,10 +685,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_plume_exe.step.dependOn(&fail.step) else b.installArtifact(visual_plume_exe);
 
-    const run_visual_plume = b.addSystemCommand(&.{"zig-out/bin/visual-plume.exe"});
-    run_visual_plume.setCwd(b.path("."));
-    run_visual_plume.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_plume.step.dependOn(&fail.step);
+    const run_visual_plume = addVisualRun(b, target, visual_plume_exe, wgpu_missing);
     const run_visual_plume_step = b.step("run-visual-plume", "Open the native SDL3 Plume Widget Gallery demo");
     run_visual_plume_step.dependOn(&run_visual_plume.step);
 
@@ -606,10 +714,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         if (wgpu_missing) |fail| visual_ui_exe.step.dependOn(&fail.step) else b.installArtifact(visual_ui_exe);
         wgpu_examples_step.dependOn(&b.addInstallArtifact(visual_ui_exe, .{}).step);
 
-        const run_visual_ui = b.addSystemCommand(&.{"zig-out/bin/visual-ui.exe"});
-        run_visual_ui.setCwd(b.path("."));
-        run_visual_ui.step.dependOn(b.getInstallStep());
-        if (wgpu_missing) |fail| run_visual_ui.step.dependOn(&fail.step);
+        const run_visual_ui = addVisualRun(b, target, visual_ui_exe, wgpu_missing);
         const run_visual_ui_step = b.step("run-visual-ui", "Open the native SDL3 UI & text demo (D4)");
         run_visual_ui_step.dependOn(&run_visual_ui.step);
 
@@ -640,10 +745,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         if (wgpu_missing) |fail| visual_pg_exe.step.dependOn(&fail.step) else b.installArtifact(visual_pg_exe);
         wgpu_examples_step.dependOn(&b.addInstallArtifact(visual_pg_exe, .{}).step);
 
-        const run_visual_pg = b.addSystemCommand(&.{"zig-out/bin/visual-playground.exe"});
-        run_visual_pg.setCwd(b.path("."));
-        run_visual_pg.step.dependOn(b.getInstallStep());
-        if (wgpu_missing) |fail| run_visual_pg.step.dependOn(&fail.step);
+        const run_visual_pg = addVisualRun(b, target, visual_pg_exe, wgpu_missing);
         const run_visual_pg_step = b.step("run-visual-playground", "Open the integrated 2D + UI Visual Playground (D5)");
         run_visual_pg_step.dependOn(&run_visual_pg.step);
 
@@ -676,10 +778,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .root_module = plugin_tools_mod,
         });
         if (wgpu_missing) |fail| plugin_tools_exe.step.dependOn(&fail.step) else b.installArtifact(plugin_tools_exe);
-        const run_plugin_tools = b.addSystemCommand(&.{"zig-out/bin/plugin-tools.exe"});
-        run_plugin_tools.setCwd(b.path("."));
-        run_plugin_tools.step.dependOn(b.getInstallStep());
-        if (wgpu_missing) |fail| run_plugin_tools.step.dependOn(&fail.step);
+        const run_plugin_tools = addVisualRun(b, target, plugin_tools_exe, wgpu_missing);
         const run_plugin_tools_step = b.step("run-plugin-tools", "Open the plugin-owned runtime tools example");
         run_plugin_tools_step.dependOn(&run_plugin_tools.step);
 
@@ -712,10 +811,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         if (wgpu_missing) |fail| visual_py_exe.step.dependOn(&fail.step) else b.installArtifact(visual_py_exe);
         wgpu_examples_step.dependOn(&b.addInstallArtifact(visual_py_exe, .{}).step);
 
-        const run_visual_py = b.addSystemCommand(&.{"zig-out/bin/visual-python.exe"});
-        run_visual_py.setCwd(b.path("."));
-        run_visual_py.step.dependOn(b.getInstallStep());
-        if (wgpu_missing) |fail| run_visual_py.step.dependOn(&fail.step);
+        const run_visual_py = addVisualRun(b, target, visual_py_exe, wgpu_missing);
         const run_visual_py_step = b.step("run-visual-python", "Open the PocketPy + SDL_GPU visual demo");
         run_visual_py_step.dependOn(&run_visual_py.step);
     }
@@ -742,10 +838,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_3d_exe.step.dependOn(&fail.step) else b.installArtifact(visual_3d_exe);
 
-    const run_visual_3d = b.addSystemCommand(&.{"zig-out/bin/visual-3d.exe"});
-    run_visual_3d.setCwd(b.path("."));
-    run_visual_3d.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_3d.step.dependOn(&fail.step);
+    const run_visual_3d = addVisualRun(b, target, visual_3d_exe, wgpu_missing);
     const run_visual_3d_step = b.step("run-visual-3d", "Open the Phase E 3D Foundation demo");
     run_visual_3d_step.dependOn(&run_visual_3d.step);
 
@@ -772,13 +865,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_gltf_exe.step.dependOn(&fail.step) else b.installArtifact(visual_gltf_exe);
 
-    const run_visual_gltf = b.addSystemCommand(&.{b.fmt("zig-out/bin/visual-gltf{s}", .{target.result.exeFileExt()})});
-    run_visual_gltf.setCwd(b.path("."));
+    const run_visual_gltf = addVisualRun(b, target, visual_gltf_exe, wgpu_missing);
     if (b.option([]const u8, "visual-gltf-path", "Optional GLB path for run-visual-gltf")) |glb_path| {
         run_visual_gltf.addArgs(&.{ "--glb", glb_path });
     }
-    run_visual_gltf.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_gltf.step.dependOn(&fail.step);
     const run_visual_gltf_step = b.step("run-visual-gltf", "Open the Visual glTF 2.0 / GLB Runtime Bridge demo");
     run_visual_gltf_step.dependOn(&run_visual_gltf.step);
 
@@ -807,13 +897,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_animation_exe.step.dependOn(&fail.step) else b.installArtifact(visual_animation_exe);
 
-    const run_visual_animation = b.addSystemCommand(&.{b.fmt("zig-out/bin/visual-animation{s}", .{target.result.exeFileExt()})});
-    run_visual_animation.setCwd(b.path("."));
+    const run_visual_animation = addVisualRun(b, target, visual_animation_exe, wgpu_missing);
     if (b.option([]const u8, "visual-animation-path", "Optional GLB path for run-visual-animation")) |glb_path| {
         run_visual_animation.addArgs(&.{ "--glb", glb_path });
     }
-    run_visual_animation.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_animation.step.dependOn(&fail.step);
     const run_visual_animation_step = b.step("run-visual-animation", "Open the Visual Animation & Character Controller demo");
     run_visual_animation_step.dependOn(&run_visual_animation.step);
 
@@ -845,10 +932,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         if (wgpu_missing) |fail| visual_char_anim_exe.step.dependOn(&fail.step) else b.installArtifact(visual_char_anim_exe);
         wgpu_examples_step.dependOn(&b.addInstallArtifact(visual_char_anim_exe, .{}).step);
 
-        const run_visual_char_anim = b.addSystemCommand(&.{b.fmt("zig-out/bin/visual-character-animation{s}", .{target.result.exeFileExt()})});
-        run_visual_char_anim.setCwd(b.path("."));
-        run_visual_char_anim.step.dependOn(b.getInstallStep());
-        if (wgpu_missing) |fail| run_visual_char_anim.step.dependOn(&fail.step);
+        const run_visual_char_anim = addVisualRun(b, target, visual_char_anim_exe, wgpu_missing);
         const run_visual_char_anim_step = b.step("run-visual-character-animation", "Open the Visual Character Controller & Animation State Machine demo");
         run_visual_char_anim_step.dependOn(&run_visual_char_anim.step);
     }
@@ -867,12 +951,29 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .root_module = visual_custom_mat_mod,
     });
     if (wgpu_missing) |fail| visual_custom_mat_exe.step.dependOn(&fail.step) else b.installArtifact(visual_custom_mat_exe);
-    const run_visual_custom_mat = b.addSystemCommand(&.{b.fmt("zig-out/bin/visual-custom-material{s}", .{target.result.exeFileExt()})});
-    run_visual_custom_mat.setCwd(b.path("."));
-    run_visual_custom_mat.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_custom_mat.step.dependOn(&fail.step);
+    const run_visual_custom_mat = addVisualRun(b, target, visual_custom_mat_exe, wgpu_missing);
     const run_visual_custom_mat_step = b.step("run-visual-custom-material", "Open the Visual Custom & Extended WESL Material demo");
     run_visual_custom_mat_step.dependOn(&run_visual_custom_mat.step);
+
+    // Visual render extension consumer of generated material bindings. Run with `zig build run-visual-render-extension -Dzengy-profile=desktop`.
+    const visual_render_extension_mod = b.createModule(.{
+        .root_source_file = b.path("examples/visual-render-extension/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    visual_render_extension_mod.addImport("zengy", mods.zengy_mod);
+    visual_render_extension_mod.addImport("gpu_3d", gpu_3d_mod);
+    const visual_render_extension_exe = b.addExecutable(.{
+        .name = "visual-render-extension",
+        .root_module = visual_render_extension_mod,
+    });
+    if (wgpu_missing) |fail| visual_render_extension_exe.step.dependOn(&fail.step) else b.installArtifact(visual_render_extension_exe);
+    const build_visual_render_extension = b.step("build-visual-render-extension", "Build the reflected material binding showcase");
+    build_visual_render_extension.dependOn(&visual_render_extension_exe.step);
+    const run_visual_render_extension = addVisualRun(b, target, visual_render_extension_exe, wgpu_missing);
+    const run_visual_render_extension_step = b.step("run-visual-render-extension", "Open the reflected material binding showcase");
+    run_visual_render_extension_step.dependOn(&run_visual_render_extension.step);
 
     // Visual 3D Physics Showcase. Run with `zig build run-visual-physics -Dzengy-profile=desktop`.
     const visual_physics_mod = b.createModule(.{
@@ -905,11 +1006,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_physics_exe.step.dependOn(&fail.step) else b.installArtifact(visual_physics_exe);
 
-    const visual_physics_bin = if (target.result.os.tag == .windows) "zig-out/bin/visual-physics.exe" else "zig-out/bin/visual-physics";
-    const run_visual_physics = b.addSystemCommand(&.{visual_physics_bin});
-    run_visual_physics.setCwd(b.path("."));
-    run_visual_physics.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_physics.step.dependOn(&fail.step);
+    const run_visual_physics = addVisualRun(b, target, visual_physics_exe, wgpu_missing);
     const run_visual_physics_step = b.step("run-visual-physics", "Open the 3D Visual Physics Showcase");
     run_visual_physics_step.dependOn(&run_visual_physics.step);
 
@@ -958,10 +1055,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_camera_exe.step.dependOn(&fail.step) else b.installArtifact(visual_camera_exe);
 
-    const run_visual_camera = b.addSystemCommand(&.{"zig-out/bin/visual-camera.exe"});
-    run_visual_camera.setCwd(b.path("."));
-    run_visual_camera.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_camera.step.dependOn(&fail.step);
+    const run_visual_camera = addVisualRun(b, target, visual_camera_exe, wgpu_missing);
     const run_visual_camera_step = b.step("run-visual-camera", "Open the camera and farm interaction demo");
     run_visual_camera_step.dependOn(&run_visual_camera.step);
 
@@ -991,10 +1085,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_gamepad_exe.step.dependOn(&fail.step) else b.installArtifact(visual_gamepad_exe);
 
-    const run_visual_gamepad = b.addSystemCommand(&.{"zig-out/bin/visual-gamepad.exe"});
-    run_visual_gamepad.setCwd(b.path("."));
-    run_visual_gamepad.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_gamepad.step.dependOn(&fail.step);
+    const run_visual_gamepad = addVisualRun(b, target, visual_gamepad_exe, wgpu_missing);
     const run_visual_gamepad_step = b.step("run-visual-gamepad", "Open the Visual PS5 DualSense & Haptics demo");
     run_visual_gamepad_step.dependOn(&run_visual_gamepad.step);
 
@@ -1025,10 +1116,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_audio_exe.step.dependOn(&fail.step) else b.installArtifact(visual_audio_exe);
 
-    const run_visual_audio = b.addSystemCommand(&.{"zig-out/bin/visual-audio.exe"});
-    run_visual_audio.setCwd(b.path("."));
-    run_visual_audio.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_audio.step.dependOn(&fail.step);
+    const run_visual_audio = addVisualRun(b, target, visual_audio_exe, wgpu_missing);
     const run_visual_audio_step = b.step("run-visual-audio", "Open the Visual Audio, State & Time demo");
     run_visual_audio_step.dependOn(&run_visual_audio.step);
 
@@ -1063,10 +1151,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_pbr_exe.step.dependOn(&fail.step) else b.installArtifact(visual_pbr_exe);
 
-    const run_visual_pbr = b.addSystemCommand(&.{"zig-out/bin/visual-pbr.exe"});
-    run_visual_pbr.setCwd(b.path("."));
-    run_visual_pbr.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_pbr.step.dependOn(&fail.step);
+    const run_visual_pbr = addVisualRun(b, target, visual_pbr_exe, wgpu_missing);
     const run_visual_pbr_step = b.step("run-visual-pbr", "Open the Visual PBR, Shadows, AutoExposure & Tonemapping demo");
     run_visual_pbr_step.dependOn(&run_visual_pbr.step);
 
@@ -1098,10 +1183,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_city_exe.step.dependOn(&fail.step) else b.installArtifact(visual_city_exe);
 
-    const run_visual_city = b.addSystemCommand(&.{"zig-out/bin/visual-city.exe"});
-    run_visual_city.setCwd(b.path("."));
-    run_visual_city.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_city.step.dependOn(&fail.step);
+    const run_visual_city = addVisualRun(b, target, visual_city_exe, wgpu_missing);
     const run_visual_city_step = b.step("run-visual-city", "Open the procedural city rendering workload");
     run_visual_city_step.dependOn(&run_visual_city.step);
 
@@ -1137,10 +1219,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_gizmos_exe.step.dependOn(&fail.step) else b.installArtifact(visual_gizmos_exe);
 
-    const run_visual_gizmos = b.addSystemCommand(&.{"zig-out/bin/visual-gizmos.exe"});
-    run_visual_gizmos.setCwd(b.path("."));
-    run_visual_gizmos.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_gizmos.step.dependOn(&fail.step);
+    const run_visual_gizmos = addVisualRun(b, target, visual_gizmos_exe, wgpu_missing);
     const run_visual_gizmos_step = b.step("run-visual-gizmos", "Open the Visual 3D Gizmos Showcase");
     run_visual_gizmos_step.dependOn(&run_visual_gizmos.step);
 
@@ -1179,10 +1258,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_prism_exe.step.dependOn(&fail.step) else b.installArtifact(visual_prism_exe);
 
-    const run_visual_prism = b.addSystemCommand(&.{"zig-out/bin/visual-prism.exe"});
-    run_visual_prism.setCwd(b.path("."));
-    run_visual_prism.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_prism.step.dependOn(&fail.step);
+    const run_visual_prism = addVisualRun(b, target, visual_prism_exe, wgpu_missing);
     const run_visual_prism_step = b.step("run-visual-prism", "Open the Visual Prism Stage 01+02 Showcase");
     run_visual_prism_step.dependOn(&run_visual_prism.step);
 
@@ -1200,21 +1276,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // Render regression harness: renders the fixed scenarios of `visual-pbr` and compares them with
     // `tests/golden/visual-pbr` (`capture-check`) or rewrites those goldens (`capture-update`).
     // Needs a GPU and a window; see docs/roadmap/visual-risk-plan.md.
-    const capture_exe_path = b.fmt("zig-out/bin/visual-pbr{s}", .{target.result.exeFileExt()});
-    const capture_check = b.addSystemCommand(&.{capture_exe_path});
-    capture_check.setCwd(b.path("."));
+    const capture_check = addVisualRun(b, target, visual_pbr_exe, wgpu_missing);
     capture_check.setEnvironmentVariable("ZENGY_CAPTURE_DIR", "zig-out/capture");
-    capture_check.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| capture_check.step.dependOn(&fail.step);
     const capture_check_step = b.step("capture-check", "Render the visual-pbr scenarios and compare them with the golden images");
     capture_check_step.dependOn(&capture_check.step);
 
-    const capture_update = b.addSystemCommand(&.{capture_exe_path});
-    capture_update.setCwd(b.path("."));
+    const capture_update = addVisualRun(b, target, visual_pbr_exe, wgpu_missing);
     capture_update.setEnvironmentVariable("ZENGY_CAPTURE_DIR", "zig-out/capture");
     capture_update.setEnvironmentVariable("ZENGY_CAPTURE_UPDATE", "1");
-    capture_update.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| capture_update.step.dependOn(&fail.step);
     const capture_update_step = b.step("capture-update", "Re-render the visual-pbr scenarios and overwrite the golden images");
     capture_update_step.dependOn(&capture_update.step);
 
@@ -1273,6 +1342,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .capture_check_step = capture_check_step,
         .plugin_example_test_steps = .{ advanced_navigation_tests, occlusion_fade_tests, procedural_world_tests },
         .ui_examples_test_step = ui_examples_test,
+        .village_smoke_step = village_smoke_step,
     };
 }
 

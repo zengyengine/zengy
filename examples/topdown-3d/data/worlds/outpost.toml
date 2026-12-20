@@ -1,0 +1,113 @@
+[world]
+title = "Outpost Sector 01"
+half_extent = 11.5
+player_speed = 5.4
+dash_speed = 11.5
+max_hp = 100
+start_hour = 9.5
+hours_per_minute = 3.0
+entry_script = "scripts/rules.rules"
+
+[spawn]
+x = -7.5
+z = 7.5
+
+[extract]
+x = 8.5
+z = -8.5
+radius = 1.6
+
+[[structures]]
+x = -3.0
+z = 3.0
+w = 3.6
+h = 2.4
+d = 0.7
+
+[[structures]]
+x = -4.5
+z = -1.5
+w = 0.7
+h = 2.4
+d = 5.0
+
+[[structures]]
+x = 1.8
+z = -1.0
+w = 4.2
+h = 2.4
+d = 0.7
+
+[[structures]]
+x = 4.0
+z = 4.2
+w = 0.8
+h = 2.4
+d = 4.4
+
+[[loot]]
+x = -7.5
+z = -5.5
+item_id = "supply_crate"
+
+[[loot]]
+x = 0.2
+z = 5.8
+item_id = "canned_food"
+
+[[loot]]
+x = -5.8
+z = 4.6
+item_id = "scrap_cloth"
+
+[[loot]]
+x = -2.2
+z = 5.2
+item_id = "scrap_cloth"
+
+[[loot]]
+x = 2.4
+z = -5.4
+item_id = "supply_crate"
+
+[[loot]]
+x = 5.6
+z = -3.2
+item_id = "water_bottle"
+
+[[loot]]
+x = 6.2
+z = 5.8
+item_id = "antiseptic"
+
+[[loot]]
+x = 7.8
+z = 1.8
+item_id = "supply_crate"
+
+[[hostiles]]
+x = -1.2
+z = 0.5
+patrol_x = 3.5
+patrol_z = 0.5
+speed = 2.6
+sight_radius = 4.5
+noise_radius = 7.0
+
+[[hostiles]]
+x = 4.5
+z = -5.0
+patrol_x = 4.5
+patrol_z = 0.5
+speed = 2.9
+sight_radius = 4.8
+noise_radius = 7.5
+
+[[hostiles]]
+x = -6.0
+z = -6.0
+patrol_x = -1.5
+patrol_z = -6.0
+speed = 2.5
+sight_radius = 4.2
+noise_radius = 6.5

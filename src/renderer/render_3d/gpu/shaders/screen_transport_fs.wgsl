@@ -812,31 +812,49 @@ fn main_1() {
     }
     accumulated_ssgi = ssgi_delta;
     accumulated_ssr = ssr_delta;
-    var history_motion_valid = false;
-    var history_previous_px = vec2<i32>(0);
     if (global_1.temporal.x > 0.5) {
         let motion = textureLoad(zengy_u_motion_image, px, 0);
         let previous_uv = uv_2 - motion.xy;
-        let previous_size = vec2<i32>(global_1.output_size.xy);
-        if (motion.z > 0.5 && all(previous_uv >= vec2(0.0)) && all(previous_uv < vec2(1.0))) {
-            let previous_px = clamp(vec2<i32>(previous_uv * vec2<f32>(previous_size)), vec2<i32>(0), previous_size - vec2<i32>(1));
-            history_previous_px = previous_px;
-            let previous_history = textureLoad(zengy_u_history_image, previous_px, 0);
-            let depth_tolerance = global_1.temporal.z * max(depth_1, 0.1);
-            if (abs(previous_history.w - depth_1) <= depth_tolerance) {
-                history_motion_valid = true;
-                let clamp_extent = max(abs(ssgi_delta) * 3.0, vec3(global_1.temporal.w));
-                let clamped_history = clamp(previous_history.xyz, ssgi_delta - clamp_extent, ssgi_delta + clamp_extent);
-                accumulated_ssgi = mix(ssgi_delta, clamped_history, clamp(global_1.temporal.y, 0.0, 0.97));
+        let size = vec2<i32>(global_1.output_size.xy);
+        if (motion.z > 0.5 && motion.w >= 0.0 && motion.w <= 1.0 &&
+            all(previous_uv >= vec2(0.0)) && all(previous_uv < vec2(1.0))) {
+            // Compare in previous clip space. Reject disoccluded taps before
+            // interpolation so a foreground silhouette cannot pull in the sky.
+            let coord = previous_uv * vec2<f32>(size) - 0.5;
+            let base = vec2<i32>(floor(coord));
+            let phase = fract(coord);
+            let tolerance = max(0.0006, global_1.temporal.z * (1.0 - motion.w));
+            var indirect = vec3(0.0);
+            var reflected = vec3(0.0);
+            var coverage = 0.0;
+            var reflection_weight = 0.0;
+            for (var i = 0; i < 4; i++) {
+                let offset = vec2<i32>(i & 1, i >> 1u);
+                let tap = clamp(base + offset, vec2<i32>(0), size - 1);
+                let sample_gi = textureLoad(zengy_u_history_image, tap, 0);
+                if (abs(sample_gi.w - motion.w) > tolerance || sample_gi.w >= 1.0) { continue; }
+                let bilinear = mix(1.0 - phase, phase, vec2<f32>(offset));
+                let weight = bilinear.x * bilinear.y;
+                indirect += sample_gi.rgb * weight;
+                coverage += weight;
+                if (ssr_confidence > 0.03) {
+                    let sample_ssr = textureLoad(zengy_u_ssr_history_image, tap, 0);
+                    let confidence = weight * smoothstep(0.03, 0.25, sample_ssr.w);
+                    reflected += sample_ssr.rgb * confidence;
+                    reflection_weight += confidence;
+                }
+            }
+            if (coverage > 0.01) {
+                let extent = max(abs(ssgi_delta) * 3.0, vec3(global_1.temporal.w));
+                let history = clamp(indirect / coverage, ssgi_delta - extent, ssgi_delta + extent);
+                accumulated_ssgi = mix(ssgi_delta, history, coverage * clamp(global_1.temporal.y, 0.0, 0.97));
+            }
+            if (reflection_weight > 0.01) {
+                let extent = max(abs(ssr_delta) * 2.0, vec3(0.08));
+                let history = clamp(reflected / reflection_weight, ssr_delta - extent, ssr_delta + extent);
+                accumulated_ssr = mix(ssr_delta, history, 0.65 * reflection_weight);
             }
         }
-    }
-    if (history_motion_valid && ssr_confidence > 0.03) {
-        let previous_reflection = textureLoad(zengy_u_ssr_history_image, history_previous_px, 0);
-        let clamp_extent = max(abs(ssr_delta) * 2.0, vec3(0.08));
-        let clamped_reflection = clamp(previous_reflection.xyz, ssr_delta - clamp_extent, ssr_delta + clamp_extent);
-        // SSR samples are surface-stable; keep enough history to hide subpixel motion without lagging camera motion.
-        accumulated_ssr = mix(ssr_delta, clamped_reflection, 0.65);
     }
     accumulated_ssgi = sanitizeTransportDelta(accumulated_ssgi);
     accumulated_ssr = sanitizeTransportDelta(accumulated_ssr);

@@ -579,15 +579,21 @@ fn distance3(a: [3]f32, b: [3]f32) f32 {
 }
 
 /// `.update` system driving `CameraPose` from `FreeCamera` and `official.input` resources.
-pub fn freeCameraSystem(ctx: *engine.SystemContext) !void {
-    const keys = ctx.resources.get(input.KeyInput) orelse return;
-    const mouse = ctx.resources.get(input.MouseInput) orelse return;
-    const motion = ctx.resources.get(input.AccumulatedMouseMotion) orelse return;
-    const scroll = ctx.resources.get(input.AccumulatedMouseScroll) orelse return;
+pub fn freeCameraSystem(
+    ctx: *engine.SystemContext,
+    key_input: engine.system_params.OptionalRes(input.KeyInput),
+    mouse_input: engine.system_params.OptionalRes(input.MouseInput),
+    motion_input: engine.system_params.OptionalRes(input.AccumulatedMouseMotion),
+    scroll_input: engine.system_params.OptionalRes(input.AccumulatedMouseScroll),
+    query: *engine.system_params.Query(.{ .write = .{ FreeCamera, CameraPose } }),
+) !void {
+    // Missing input resources end the frame quietly, as before the typed migration.
+    const keys = key_input.get() orelse return;
+    const mouse = mouse_input.get() orelse return;
+    const motion = motion_input.get() orelse return;
+    const scroll = scroll_input.get() orelse return;
 
-    var q = try ctx.query(.{ .write = .{ FreeCamera, CameraPose } });
-    defer q.deinit();
-    while (q.next()) |row| {
+    while (query.next()) |row| {
         const cfg = row.write(FreeCamera);
         if (!cfg.enabled) continue;
         const pose = row.write(CameraPose);
@@ -663,11 +669,11 @@ fn buildModule(raw_app: *anyopaque) !void {
         .api_size = @sizeOf(CameraService),
     });
 
-    try app.scheduler.addSystem(.{
+    // Registered on the scheduler directly, as before, so the system keeps its core owner.
+    try app.scheduler.addSystem(engine.system_params.descriptor(freeCameraSystem, .{
         .name = "camera.free_controller",
         .stage = .update,
-        .run = freeCameraSystem,
-    });
+    }));
     const has_scene = app.scheduler.hasSystem("scene.propagate_local_3d");
     try app.scheduler.addSystem(.{
         .name = "camera.follow_rig",

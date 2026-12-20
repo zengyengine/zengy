@@ -14,6 +14,7 @@ const events = @import("../collision/events.zig");
 const interface = @import("../backend/interface.zig");
 const physics_world = @import("../world/physics_world.zig");
 const validation = @import("../validation.zig");
+const owner = @import("../owner.zig");
 
 /// Public system set names that gameplay plugins can order against via `before_sets` / `after_sets`.
 pub const SetPrepare = engine.scheduler.SystemSet("physics.prepare");
@@ -25,7 +26,8 @@ pub const SetEvents = engine.scheduler.SystemSet("physics.events");
 pub const SetAfterStep = engine.scheduler.SystemSet("physics.after_step");
 pub const SetInterpolate = engine.scheduler.SystemSet("physics.interpolate");
 
-const PHYSICS_PRESENTATION_OWNER_ID: u64 = 2012;
+/// Owner stamped on presentation values physics writes. It is the module owner, so unload releases them.
+const PHYSICS_PRESENTATION_OWNER_ID: u64 = owner.MODULE_OWNER_ID;
 
 fn buildColliderDesc(world: *const engine.World, entity: engine.EntityHandle, col: components.Collider) interface.ColliderDesc {
     const mat = if (world.getConst(entity, components.PhysicsMaterial)) |m| m.* else components.PhysicsMaterial{};
@@ -76,6 +78,35 @@ fn isTransientRetryError(err: anyerror) bool {
     return err == error.BackendFailed or
         err == error.MissingPhysicsBackend or
         err == error.BufferTooSmall;
+}
+
+const retry_body_properties: u8 = 1 << 0;
+const retry_body_pose: u8 = 1 << 1;
+const retry_body_sleep: u8 = 1 << 2;
+const retry_body_enabled: u8 = 1 << 3;
+
+fn setBodyRetry(svc: *physics_world.PhysicsService, entity: engine.EntityHandle, flag: u8, pending: bool) !void {
+    const current = svc.pending_body_retries.get(entity) orelse 0;
+    const next = if (pending) current | flag else current & ~flag;
+    if (next == 0) {
+        physics_world.forgetPending(&svc.pending_body_retries, entity);
+    } else {
+        try svc.pending_body_retries.put(svc.allocator, entity, next);
+    }
+}
+
+fn pushVelocity(ctx: *engine.SystemContext, svc: *physics_world.PhysicsService, entity: engine.EntityHandle, body_id: u64, velocity: components.Velocity) !void {
+    svc.setBodyVelocityInternal(body_id, velocity) catch |err| {
+        if (isTransientRetryError(err)) {
+            try svc.pending_velocity.put(svc.allocator, entity, velocity);
+        } else {
+            physics_world.forgetPending(&svc.pending_velocity, entity);
+        }
+        ctx.diagnostics.log(.warn, "physics", "backend rejected body velocity") catch {};
+        return;
+    };
+    physics_world.forgetPending(&svc.pending_velocity, entity);
+    try svc.last_solver_velocity.put(svc.allocator, entity, velocity);
 }
 
 fn collectDirtyEntities(ctx: *engine.SystemContext, comptime T: type, set: *std.AutoHashMapUnmanaged(engine.EntityHandle, void), allocator: std.mem.Allocator) !void {
@@ -216,10 +247,6 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
     try collectDirtyEntities(ctx, components.Sleeping, sleeping_dirty, svc.allocator);
     try collectDirtyEntities(ctx, components.BodyEnabled, enabled_dirty, svc.allocator);
     try collectDirtyEntities(ctx, components.Joint, joint_dirty, svc.allocator);
-    var parent_removed = ctx.removedSince(scene.Parent);
-    while (parent_removed.next()) |e| {
-        try body_dirty.put(svc.allocator, e, {});
-    }
     var retry_it = svc.pending_collider_retries.keyIterator();
     while (retry_it.next()) |ep| {
         try collider_dirty.put(svc.allocator, ep.*, {});
@@ -227,6 +254,15 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
     var joint_retry_it = svc.pending_joint_retries.keyIterator();
     while (joint_retry_it.next()) |ep| {
         try joint_dirty.put(svc.allocator, ep.*, {});
+    }
+    var body_retry_it = svc.pending_body_retries.iterator();
+    while (body_retry_it.next()) |entry| {
+        const e = entry.key_ptr.*;
+        const flags = entry.value_ptr.*;
+        if (flags & retry_body_properties != 0) try body_dirty.put(svc.allocator, e, {});
+        if (flags & retry_body_pose != 0) try pose_dirty.put(svc.allocator, e, {});
+        if (flags & retry_body_sleep != 0) try sleeping_dirty.put(svc.allocator, e, {});
+        if (flags & retry_body_enabled != 0) try enabled_dirty.put(svc.allocator, e, {});
     }
 
     var q = try ctx.query(.{ .read = .{ components.RigidBody, LocalTransform3D } });
@@ -251,7 +287,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
         var body_id = svc.entity_to_body.get(e) orelse 0;
         if (body_id == 0) {
             // Reject unsupported hierarchy or non-unit scale explicitly rather than creating misaligned bodies.
-            if (ctx.world.has(e, scene.Parent) or !isUnitScale(xf.scale)) {
+            if ((scene.graph.parentOf(ctx.world, e) != null) or !isUnitScale(xf.scale)) {
                 ctx.diagnostics.log(.warn, "physics", "RigidBody entity has Parent or non-unit scale (unsupported in Phase 1); skipped") catch {};
                 try svc.failed_entities.put(svc.allocator, e, .{ .epoch = svc.backend_epoch, .reason = .invalid_hierarchy_or_scale });
                 try ctx.commands.set(e, components.PhysicsBodyHandle, .{
@@ -312,10 +348,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             }
 
             if (ctx.world.getConst(e, components.Velocity)) |vel| {
-                svc.setBodyVelocityInternal(body_id, vel.*) catch {
-                    ctx.diagnostics.log(.warn, "physics", "setBodyVelocity failed during body creation") catch {};
-                };
-                try svc.last_solver_velocity.put(svc.allocator, e, vel.*);
+                try pushVelocity(ctx, svc, e, body_id, vel.*);
             }
             if (ctx.world.get(e, components.PhysicsInterpolation)) |interp| {
                 interp.previous_pos = xf.translation;
@@ -330,17 +363,29 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 const start_asleep = rb.start_asleep or
                     (if (ctx.world.getConst(e, components.Sleeping)) |slp| slp.sleeping else false);
                 if (start_asleep) {
-                    svc.sleepInternal(body_id) catch {};
+                    if (svc.sleepInternal(body_id)) |_| {
+                        try setBodyRetry(svc, e, retry_body_sleep, false);
+                    } else |err| {
+                        const retry = isTransientRetryError(err);
+                        try setBodyRetry(svc, e, retry_body_sleep, retry);
+                        ctx.diagnostics.log(.warn, "physics", if (retry) "sleep failed; queuing retry" else "sleep failed with permanent error") catch {};
+                    }
                 }
             }
             if (ctx.world.getConst(e, components.BodyEnabled)) |be| {
                 if (!be.enabled) {
-                    svc.setBodyEnabledInternal(body_id, false) catch {};
+                    if (svc.setBodyEnabledInternal(body_id, false)) |_| {
+                        try setBodyRetry(svc, e, retry_body_enabled, false);
+                    } else |err| {
+                        const retry = isTransientRetryError(err);
+                        try setBodyRetry(svc, e, retry_body_enabled, retry);
+                        ctx.diagnostics.log(.warn, "physics", if (retry) "setBodyEnabled failed; queuing retry" else "setBodyEnabled failed with permanent error") catch {};
+                    }
                 }
             }
         } else {
             // Runtime check: if Parent or non-unit scale was added after creation, destroy body and mark failed.
-            if (ctx.world.has(e, scene.Parent) or !isUnitScale(xf.scale)) {
+            if ((scene.graph.parentOf(ctx.world, e) != null) or !isUnitScale(xf.scale)) {
                 ctx.diagnostics.log(.warn, "physics", "RigidBody entity gained Parent or non-unit scale at runtime; body destroyed") catch {};
                 svc.destroyBodyInternal(body_id);
                 try svc.failed_entities.put(svc.allocator, e, .{ .epoch = svc.backend_epoch, .reason = .invalid_hierarchy_or_scale });
@@ -349,6 +394,11 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                     .epoch = svc.backend_epoch,
                 });
                 continue;
+            }
+
+            var velocity_to_push = svc.pending_velocity.get(e);
+            if (velocity_to_push != null) {
+                if (ctx.world.getConst(e, components.Velocity)) |latest| velocity_to_push = latest.*;
             }
 
             // For backends without separate colliders (e.g. Jolt), rebuild the body transactionally
@@ -379,17 +429,15 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
 
                     if (svc.replaceBodyInternal(body_id, new_desc)) |new_handle| {
                         body_id = new_handle.id;
-                        _ = svc.pending_collider_retries.remove(e);
+                        physics_world.forgetPending(&svc.pending_collider_retries, e);
                         try ctx.commands.set(e, components.PhysicsBodyHandle, new_handle);
-                        svc.setBodyVelocityInternal(body_id, saved_vel) catch {
-                            ctx.diagnostics.log(.warn, "physics", "failed to restore velocity after collider rebuild") catch {};
-                        };
+                        if (velocity_to_push == null) velocity_to_push = saved_vel;
                     } else |err| {
                         if (isTransientRetryError(err)) {
                             try svc.pending_collider_retries.put(svc.allocator, e, {});
                             ctx.diagnostics.log(.warn, "physics", "transactional collider rebuild failed; preserving existing body and queuing retry") catch {};
                         } else {
-                            _ = svc.pending_collider_retries.remove(e);
+                            physics_world.forgetPending(&svc.pending_collider_retries, e);
                             ctx.diagnostics.log(.warn, "physics", "transactional collider rebuild failed with permanent error; skipping retry") catch {};
                         }
                     }
@@ -409,13 +457,13 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                     if (collider_dirty.contains(e)) {
                         if (ctx.world.getConst(e, components.Collider)) |col| {
                             if (svc.updateColliderInternal(cid, buildColliderUpdate(ctx.world, e, col.*))) |_| {
-                                _ = svc.pending_collider_retries.remove(e);
+                                physics_world.forgetPending(&svc.pending_collider_retries, e);
                             } else |err| {
                                 if (isTransientRetryError(err)) {
                                     try svc.pending_collider_retries.put(svc.allocator, e, {});
                                     ctx.diagnostics.log(.warn, "physics", "updateCollider failed; queuing retry") catch {};
                                 } else {
-                                    _ = svc.pending_collider_retries.remove(e);
+                                    physics_world.forgetPending(&svc.pending_collider_retries, e);
                                     ctx.diagnostics.log(.warn, "physics", "updateCollider failed with permanent error; skipping retry") catch {};
                                 }
                             }
@@ -432,19 +480,35 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 }
             }
 
+            if (velocity_to_push) |velocity| try pushVelocity(ctx, svc, e, body_id, velocity);
+
             if (sleeping_dirty.contains(e) and svc.getCapabilities().sleeping) {
-                if (ctx.world.getConst(e, components.Sleeping)) |slp| {
-                    if (slp.sleeping) {
-                        svc.sleepInternal(body_id) catch {};
-                    } else {
-                        svc.wakeUpInternal(body_id) catch {};
-                    }
+                const should_sleep = if (ctx.world.getConst(e, components.Sleeping)) |slp|
+                    slp.sleeping
+                else
+                    rb.start_asleep;
+                const result = if (should_sleep)
+                    svc.sleepInternal(body_id)
+                else
+                    svc.wakeUpInternal(body_id);
+                if (result) |_| {
+                    try setBodyRetry(svc, e, retry_body_sleep, false);
+                } else |err| {
+                    const retry = isTransientRetryError(err);
+                    try setBodyRetry(svc, e, retry_body_sleep, retry);
+                    ctx.diagnostics.log(.warn, "physics", if (retry) "sleep state update failed; queuing retry" else "sleep state update failed with permanent error") catch {};
                 }
             }
 
             if (enabled_dirty.contains(e)) {
                 const enabled = if (ctx.world.getConst(e, components.BodyEnabled)) |be| be.enabled else true;
-                svc.setBodyEnabledInternal(body_id, enabled) catch {};
+                if (svc.setBodyEnabledInternal(body_id, enabled)) |_| {
+                    try setBodyRetry(svc, e, retry_body_enabled, false);
+                } else |err| {
+                    const retry = isTransientRetryError(err);
+                    try setBodyRetry(svc, e, retry_body_enabled, retry);
+                    ctx.diagnostics.log(.warn, "physics", if (retry) "setBodyEnabled failed; queuing retry" else "setBodyEnabled failed with permanent error") catch {};
+                }
             }
 
             const has_body_edit = body_dirty.contains(e);
@@ -460,7 +524,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 const grav_scale = if (ctx.world.getConst(e, components.GravityScale)) |g| g.* else components.GravityScale{};
                 const locked_axes = normalizeLockedAxes(rb.*, if (ctx.world.getConst(e, components.LockedAxes)) |l| l.* else components.LockedAxes{});
                 const ccd = if (ctx.world.getConst(e, components.Ccd)) |c| c.enabled else false;
-                svc.updateBodyInternal(body_id, .{
+                if (svc.updateBodyInternal(body_id, .{
                     .body_type = rb.body_type,
                     .linear_damping = rb.linear_damping,
                     .angular_damping = rb.angular_damping,
@@ -469,16 +533,24 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                     .locked_axes = locked_axes,
                     .can_sleep = rb.can_sleep,
                     .ccd = ccd,
-                }) catch {
-                    ctx.diagnostics.log(.warn, "physics", "updateBody failed") catch {};
-                };
+                })) |_| {
+                    try setBodyRetry(svc, e, retry_body_properties, false);
+                } else |err| {
+                    const retry = isTransientRetryError(err);
+                    try setBodyRetry(svc, e, retry_body_properties, retry);
+                    ctx.diagnostics.log(.warn, "physics", if (retry) "updateBody failed; queuing retry" else "updateBody failed with permanent error") catch {};
+                }
             }
 
             if (rb.body_type == .static) {
                 if (has_pose_edit) {
-                    svc.setBodyPoseInternal(body_id, .{ .pos = xf.translation, .rot = xf.rotation }) catch {
-                        ctx.diagnostics.log(.warn, "physics", "setBodyPose failed on static body") catch {};
-                    };
+                    if (svc.setBodyPoseInternal(body_id, .{ .pos = xf.translation, .rot = xf.rotation })) |_| {
+                        try setBodyRetry(svc, e, retry_body_pose, false);
+                    } else |err| {
+                        const retry = isTransientRetryError(err);
+                        try setBodyRetry(svc, e, retry_body_pose, retry);
+                        ctx.diagnostics.log(.warn, "physics", if (retry) "setBodyPose failed on static body; queuing retry" else "setBodyPose failed on static body with permanent error") catch {};
+                    }
                 }
                 continue;
             }
@@ -492,9 +564,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                     },
                     .velocity_based => {
                         if (ctx.world.getConst(e, components.Velocity)) |vel| {
-                            svc.setBodyVelocityInternal(body_id, vel.*) catch {
-                                ctx.diagnostics.log(.warn, "physics", "setBodyVelocity failed on kinematic body") catch {};
-                            };
+                            if (velocity_to_push == null) try pushVelocity(ctx, svc, e, body_id, vel.*);
                         }
                     },
                 }
@@ -507,11 +577,8 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                     !std.meta.eql(vel.*, prev_v)
                 else
                     true;
-                if (changed_from_solver) {
-                    svc.setBodyVelocityInternal(body_id, vel.*) catch {
-                        ctx.diagnostics.log(.warn, "physics", "setBodyVelocity failed on dynamic body") catch {};
-                    };
-                    try svc.last_solver_velocity.put(svc.allocator, e, vel.*);
+                if (changed_from_solver and !svc.pending_velocity.contains(e)) {
+                    try pushVelocity(ctx, svc, e, body_id, vel.*);
                 }
             }
         }
@@ -566,13 +633,13 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 } else {
                     if (collider_dirty.contains(ce)) {
                         if (svc.updateColliderInternal(cid, buildColliderUpdate(ctx.world, ce, col.*))) |_| {
-                            _ = svc.pending_collider_retries.remove(ce);
+                            physics_world.forgetPending(&svc.pending_collider_retries, ce);
                         } else |err| {
                             if (isTransientRetryError(err)) {
                                 try svc.pending_collider_retries.put(svc.allocator, ce, {});
                                 ctx.diagnostics.log(.warn, "physics", "updateCollider failed on child collider; queuing retry") catch {};
                             } else {
-                                _ = svc.pending_collider_retries.remove(ce);
+                                physics_world.forgetPending(&svc.pending_collider_retries, ce);
                                 ctx.diagnostics.log(.warn, "physics", "updateCollider failed on child collider with permanent error; skipping retry") catch {};
                             }
                         }
@@ -609,7 +676,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             if (svc.jointIdFor(je)) |jid| {
                 if (joint_dirty.contains(je)) {
                     if (svc.updateJointInternal(jid, joint.*)) {
-                        _ = svc.pending_joint_retries.remove(je);
+                        physics_world.forgetPending(&svc.pending_joint_retries, je);
                         if (svc.jointHandleFor(je)) |new_jh| {
                             if (new_jh.id != jid) {
                                 try ctx.commands.set(je, components.PhysicsJointHandle, new_jh);
@@ -620,7 +687,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                             try svc.pending_joint_retries.put(svc.allocator, je, {});
                             ctx.diagnostics.log(.warn, "physics", "updateJoint failed; queuing retry") catch {};
                         } else {
-                            _ = svc.pending_joint_retries.remove(je);
+                            physics_world.forgetPending(&svc.pending_joint_retries, je);
                             ctx.diagnostics.log(.warn, "physics", "updateJoint failed with permanent error; skipping retry") catch {};
                         }
                     }
@@ -647,10 +714,22 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
     }
 }
 
-/// Executes the active physics backend step during `.fixed_update`.
+/// Raw form of the physics step: executes the active backend step during `.fixed_update`. It returns
+/// without error when `PhysicsService` is absent. The module registers `physicsStepTypedSystem` instead.
 pub fn physicsStepSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(physics_world.PhysicsService) orelse return;
     try svc.step(ctx.fixedDeltaSeconds());
+}
+
+/// Typed form of `physicsStepSystem`, registered with `App.addTypedSystem`. It writes `PhysicsService` and
+/// reads the fixed timestep from `Time`, which equals `SystemContext.fixedDeltaSeconds()` for the same
+/// scheduler. The module inserts `PhysicsService` before it registers this system and removes the system
+/// with its owner, so a missing service is a frame error here rather than a silent skip.
+pub fn physicsStepTypedSystem(
+    service: engine.system_params.ResMut(physics_world.PhysicsService),
+    time: engine.system_params.Res(engine.Time),
+) !void {
+    try service.get().step(time.get().fixed_delta_s);
 }
 
 /// Pulls dynamic body poses and velocities back into `LocalTransform3D` and `Velocity`.
@@ -699,15 +778,21 @@ pub fn physicsSyncOutSystem(ctx: *engine.SystemContext) !void {
 
         if (rb.body_type == .dynamic) {
             if (ctx.world.getConst(e, components.Velocity)) |vel_const| {
-                if (svc.getBodyVelocityInternal(body_id)) |bv| {
+                const solver_velocity = if (svc.pending_velocity.contains(e)) null else svc.getBodyVelocityInternal(body_id);
+                if (solver_velocity) |bv| {
+                    const has_unacknowledged_gameplay_edit = if (svc.last_solver_velocity.get(e)) |previous|
+                        !std.meta.eql(vel_const.*, previous)
+                    else
+                        false;
                     try svc.last_solver_velocity.put(svc.allocator, e, bv);
-                    if (!std.meta.eql(vel_const.*, bv)) {
+                    if (!has_unacknowledged_gameplay_edit and !std.meta.eql(vel_const.*, bv)) {
                         const vel = ctx.get(e, components.Velocity).?;
                         vel.* = bv;
                     }
                 }
             }
-            if (svc.getCapabilities().sleeping) {
+            const retries = svc.pending_body_retries.get(e) orelse 0;
+            if (svc.getCapabilities().sleeping and (retries & retry_body_sleep) == 0) {
                 if (ctx.world.get(e, components.Sleeping)) |slp| {
                     if (svc.isSleepingInternal(body_id) catch null) |is_slp| {
                         slp.sleeping = is_slp;

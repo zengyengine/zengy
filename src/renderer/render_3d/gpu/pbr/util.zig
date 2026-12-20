@@ -5,6 +5,39 @@ const render_3d = @import("render_3d");
 
 const math3d = render_3d.math3d;
 
+/// Fit a sphere around an unjittered frustum slice. Its radius is independent
+/// of camera rotation. Reserve a border for snapping and the widest PCSS kernel.
+pub fn cascadeFit(proj: [16]f32, near: f32, far: f32, resolution: f32) struct { distance: f32, radius: f32 } {
+    const midpoint = (near + far) * 0.5;
+    if (@abs(proj[0]) < 1e-5 or @abs(proj[5]) < 1e-5)
+        return .{ .distance = midpoint, .radius = @max(12, far * 1.25) };
+    const perspective = @abs(proj[11]) > 0.5;
+    const x = (1 + @abs(if (perspective) proj[8] else proj[12])) / proj[0];
+    const y = (1 + @abs(if (perspective) proj[9] else proj[13])) / proj[5];
+    const diagonal_sq = x * x + y * y;
+    // Equate squared distances to the near and far corners, capped at the far plane.
+    const distance = if (perspective) @min(far, midpoint * (1 + diagonal_sq)) else midpoint;
+    const radial_sq = if (perspective) diagonal_sq * far * far else diagonal_sq;
+    const radius = @sqrt(radial_sq + (far - distance) * (far - distance));
+    return .{ .distance = distance, .radius = @max(0.01, radius) * resolution / @max(1, resolution - 32) };
+}
+
+test "stable cascade includes both planes and reserves filter space" {
+    for ([_]f32{ 0.45, 1.05, 1.6 }) |fov| {
+        const proj = perspectiveMat(fov, 2.1, 0.1, 200).m;
+        const fit = cascadeFit(proj, 7, 25, 1024);
+        for ([_]f32{ 7, 25 }) |z| {
+            const x = z / proj[0];
+            const y = z / proj[5];
+            const d = z - fit.distance;
+            try std.testing.expect(@sqrt(x * x + y * y + d * d) <= fit.radius * 0.97);
+        }
+    }
+    const ortho = cascadeFit(orthoMat(-4, 4, -3, 3, 0, 100).m, 2, 14, 1024);
+    try std.testing.expectEqual(@as(f32, 8), ortho.distance);
+    try std.testing.expect(ortho.radius > @sqrt(@as(f32, 61)) and ortho.radius < 8.2);
+}
+
 pub fn computeCascadeMatrix(ldir: math3d.Vec3, center: math3d.Vec3, half_ext: f32, tex_size: f32, depth_range: f32) math3d.Mat4 {
     const up = math3d.Vec3{ .x = 0, .y = if (@abs(ldir.y) > 0.95) 0.0 else 1.0, .z = if (@abs(ldir.y) > 0.95) 1.0 else 0.0 };
     const eye = math3d.Vec3{
@@ -112,7 +145,7 @@ pub fn invertMat4(m: [16]f32) [16]f32 {
 }
 
 pub fn safeClamp(v: f32, lo: f32, hi: f32, fallback: f32) f32 {
-    return if (std.math.isFinite(v)) std.math.clamp(v,lo,hi) else fallback;
+    return if (std.math.isFinite(v)) std.math.clamp(v, lo, hi) else fallback;
 }
 
 /// Cheap content fingerprint of an HDRI: samples about 256 pixels spread over the image.

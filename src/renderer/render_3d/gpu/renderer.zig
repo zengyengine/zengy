@@ -26,8 +26,15 @@ pub const Mesh = struct {
     skin_buffer: ?gpu.BufferHandle = null,
     index_buffer: gpu.BufferHandle,
     index_count: u32,
-    /// Bounding sphere in model space, used by shadow caster culling.
+    /// Bounding sphere in model space, used by shadow caster culling (grown by the morph displacements).
     bounds: shadow_cull.Sphere,
+    /// Storage buffer of morph target displacements in the `gltf.MorphTargets.packGpuDisplacements` layout,
+    /// or null for meshes without morph targets. Morph meshes always have a `skin_buffer`.
+    morph_buffer: ?gpu.BufferHandle = null,
+    /// Size of `morph_buffer` in bytes.
+    morph_buffer_size: u64 = 0,
+    /// Number of morph targets stored in `morph_buffer`.
+    morph_target_count: u32 = 0,
 };
 
 pub const QueuedMesh = struct {
@@ -95,6 +102,8 @@ pub const Renderer3D = struct {
     /// Device that owns the meshes and GPU state; set on first use so deinit can release everything.
     device: ?gpu.GpuDevice = null,
     texture_groups: std.AutoHashMapUnmanaged(graphics.TextureId, gpu.BindGroupHandle) = .empty,
+    /// Entries removed from `texture_groups` since its last tombstone purge (see `cacheTextureGroup`).
+    texture_group_tombstones: usize = 0,
     depth: ?DepthTarget = null,
     /// The world pass drew this frame, so gizmo depth tests have a populated depth buffer to load.
     world_drawn: bool = false,
@@ -162,6 +171,7 @@ pub const Renderer3D = struct {
         return self.createMeshInternal(device, vertex_bytes, null, indices);
     }
 
+    /// Uploads a skinned mesh: 32-byte vertices plus one 32-byte skin vertex (`u32x4` joints, `f32x4` weights) each.
     pub fn createSkinnedMesh(
         self: *Renderer3D,
         device: gpu.GpuDevice,
@@ -170,6 +180,33 @@ pub const Renderer3D = struct {
         indices: []const u32,
     ) !MeshHandle {
         return self.createMeshInternal(device, vertex_bytes, skin_bytes, indices);
+    }
+
+    /// Uploads a mesh with morph targets. `skin_bytes` holds one skin vertex per vertex (all-zero weights for a
+    /// mesh without a skin, which the skinning shaders treat as the identity). `morph_bytes` is the
+    /// `gltf.MorphTargets.packGpuDisplacements` buffer of `target_count` targets. `bounds_growth` (model units) is
+    /// added to the bind-pose bounding sphere so shadow culling stays conservative for weights in `[-1, 1]`.
+    pub fn createMorphMesh(
+        self: *Renderer3D,
+        device: gpu.GpuDevice,
+        vertex_bytes: []const u8,
+        skin_bytes: []const u8,
+        indices: []const u32,
+        morph_bytes: []const u8,
+        target_count: u32,
+        bounds_growth: f32,
+    ) !MeshHandle {
+        if (skin_bytes.len == 0 or morph_bytes.len < 16 or morph_bytes.len % 16 != 0 or target_count == 0) return error.InvalidMorphData;
+        const mb = try device.createBuffer(.{ .label = "mesh morph targets", .size = morph_bytes.len, .usage = .{ .storage = true, .copy_dst = true } });
+        errdefer device.destroyBuffer(mb);
+        try device.writeBuffer(mb, 0, morph_bytes);
+        const handle = try self.createMeshInternal(device, vertex_bytes, skin_bytes, indices);
+        const mesh = self.meshes.get(handle).?;
+        mesh.morph_buffer = mb;
+        mesh.morph_buffer_size = morph_bytes.len;
+        mesh.morph_target_count = target_count;
+        mesh.bounds.radius += @max(bounds_growth, 0);
+        return handle;
     }
 
     fn createMeshInternal(
@@ -211,6 +248,7 @@ pub const Renderer3D = struct {
     pub fn destroyMesh(self: *Renderer3D, device: gpu.GpuDevice, handle: MeshHandle) void {
         const mesh = self.meshes.release(handle) orelse return;
         device.destroyBuffer(mesh.index_buffer);
+        if (mesh.morph_buffer) |mb| device.destroyBuffer(mb);
         if (mesh.skin_buffer) |sb| device.destroyBuffer(sb);
         device.destroyBuffer(mesh.vertex_buffer);
     }
@@ -222,7 +260,23 @@ pub const Renderer3D = struct {
     /// Drops the cached bind group of a texture about to be destroyed in the shared store.
     pub fn forgetTexture(self: *Renderer3D, device: gpu.GpuDevice, id: graphics.TextureId) void {
         const removed = self.texture_groups.fetchRemove(id) orelse return;
+        self.texture_group_tombstones += 1;
         device.destroyBindGroup(removed.value);
+    }
+
+    /// Caches the bind group of texture `id`. Texture ids are generational handles, so a forgotten id never comes
+    /// back, and Zig's hash map keeps a tombstone per removal without regrowing. Texture streaming would turn every
+    /// free slot into a tombstone and every lookup of a new texture would probe the whole table, so the map is rehashed
+    /// in place (no allocation, same capacity) once tombstones reach half of the slots without a live entry.
+    fn cacheTextureGroup(self: *Renderer3D, id: graphics.TextureId, group: gpu.BindGroupHandle) !void {
+        try self.texture_groups.ensureUnusedCapacity(self.allocator, 1);
+        if (self.texture_group_tombstones != 0 and
+            self.texture_group_tombstones * 2 >= self.texture_groups.capacity() - self.texture_groups.count())
+        {
+            self.texture_groups.rehash(std.hash_map.AutoContext(graphics.TextureId){});
+            self.texture_group_tombstones = 0;
+        }
+        self.texture_groups.putAssumeCapacity(id, group);
     }
 
     // ---------------------------------------------------------------- gizmos
@@ -258,6 +312,7 @@ pub const Renderer3D = struct {
         var groups = self.texture_groups.valueIterator();
         while (groups.next()) |g| device.destroyBindGroup(g.*);
         self.texture_groups.clearRetainingCapacity();
+        self.texture_group_tombstones = 0;
         if (self.depth) |d| {
             device.destroyTextureView(d.view);
             device.destroyTexture(d.texture);
@@ -265,6 +320,8 @@ pub const Renderer3D = struct {
         }
         for (self.meshes.slots.items) |slot| if (slot.alive) {
             device.destroyBuffer(slot.value.index_buffer);
+            if (slot.value.morph_buffer) |mb| device.destroyBuffer(mb);
+            if (slot.value.skin_buffer) |sb| device.destroyBuffer(sb);
             device.destroyBuffer(slot.value.vertex_buffer);
         };
         self.meshes.deinit(self.allocator);
@@ -316,7 +373,7 @@ pub const Renderer3D = struct {
             .{ .binding = 0, .resource = .{ .texture_view = entry.view } },
             .{ .binding = 1, .resource = .{ .sampler = gs.sampler } },
         } }) catch return gs.white_group;
-        self.texture_groups.put(self.allocator, id, group) catch {
+        self.cacheTextureGroup(id, group) catch {
             gs.device.destroyBindGroup(group);
             return gs.white_group;
         };
@@ -619,4 +676,86 @@ fn createGpuState(device: gpu.GpuDevice) !GpuState {
         .gizmo_vertex_buffer = gizmo_vertex_buffer,
         .gizmo_vertex_capacity = min_vertex_bytes,
     };
+}
+
+/// Hands out generational handles like a real provider; only the calls the texture caches make are implemented.
+const ChurnFakeDevice = struct {
+    next: u32 = 0,
+    live_groups: usize = 0,
+
+    fn of(ctx: *anyopaque) *ChurnFakeDevice {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn createTexture(ctx: *anyopaque, _: gpu.TextureDesc) anyerror!gpu.TextureHandle {
+        const s = of(ctx);
+        s.next += 1;
+        return .{ .index = s.next % 64, .generation = s.next };
+    }
+    fn destroyTexture(_: *anyopaque, _: gpu.TextureHandle) void {}
+    fn writeTexture(_: *anyopaque, _: gpu.TextureCopyLocation, _: []const u8, _: gpu.BufferLayout, _: gpu.Extent3D) anyerror!void {}
+    fn createView(ctx: *anyopaque, _: gpu.TextureViewDesc) anyerror!gpu.TextureViewHandle {
+        return .{ .index = 0, .generation = of(ctx).next };
+    }
+    fn destroyView(_: *anyopaque, _: gpu.TextureViewHandle) void {}
+    fn createBindGroup(ctx: *anyopaque, _: gpu.BindGroupDesc) anyerror!gpu.BindGroupHandle {
+        const s = of(ctx);
+        s.next += 1;
+        s.live_groups += 1;
+        return .{ .index = 1, .generation = s.next };
+    }
+    fn destroyBindGroup(ctx: *anyopaque, _: gpu.BindGroupHandle) void {
+        of(ctx).live_groups -= 1;
+    }
+
+    fn device(self: *ChurnFakeDevice, vtable: *gpu.GpuDevice.VTable) gpu.GpuDevice {
+        vtable.create_texture = createTexture;
+        vtable.destroy_texture = destroyTexture;
+        vtable.write_texture = writeTexture;
+        vtable.create_texture_view = createView;
+        vtable.destroy_texture_view = destroyView;
+        vtable.create_bind_group = createBindGroup;
+        vtable.destroy_bind_group = destroyBindGroup;
+        return .{ .ctx = self, .vtable = vtable };
+    }
+};
+
+fn expectFreeSlots(map: anytype) !void {
+    var free: usize = 0;
+    for (map.metadata.?[0..map.capacity()]) |slot| {
+        if (slot.isFree()) free += 1;
+    }
+    try std.testing.expect(free * 4 >= map.capacity() - map.count());
+}
+
+test "Renderer3D: texture churn keeps free slots in the texture bind group cache" {
+    var fake: ChurnFakeDevice = .{};
+    var vtable: gpu.GpuDevice.VTable = undefined;
+    const device = fake.device(&vtable);
+    var r = Renderer3D.init(std.testing.allocator);
+    defer r.deinit();
+    var store = graphics.textures.TextureStore.init(std.testing.allocator);
+    defer store.deinit(device);
+    var gs: GpuState = undefined;
+    gs.device = device;
+    gs.white_group = .none;
+
+    // Streamed mesh textures are drawn, then unloaded; their ids (generational handles) never come back.
+    const pixel = [_]u8{ 255, 255, 255, 255 };
+    var live: [8]graphics.TextureId = undefined;
+    for (&live) |*id| {
+        id.* = try store.createRgba8(device, 1, 1, &pixel, true);
+        _ = r.bindGroupForTexture(&gs, &store, id.*);
+    }
+    for (0..5_000) |i| {
+        const slot = i % live.len;
+        r.forgetTexture(device, live[slot]);
+        store.destroy(device, live[slot]);
+        live[slot] = try store.createRgba8(device, 1, 1, &pixel, true);
+        try std.testing.expect(!r.bindGroupForTexture(&gs, &store, live[slot]).eql(.none));
+    }
+    try std.testing.expectEqual(@as(usize, live.len), r.texture_groups.count());
+    // Tombstones must not take over the free slots, or every lookup of a new texture probes the whole table.
+    try expectFreeSlots(&r.texture_groups);
+    for (live) |id| r.forgetTexture(device, id);
+    try std.testing.expectEqual(@as(usize, 0), fake.live_groups);
 }

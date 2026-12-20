@@ -8,9 +8,9 @@ const Integrations = @import("official_integrations.zig").Integrations;
 pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mods: Modules, integrations: ?Integrations) void {
     const runtime_mod = b.createModule(.{
         .root_source_file = b.path(if (mods.desktop_profile)
-            "apps/runtime/src/main.zig"
+            "examples/runtimes/zengy-runtime/src/main.zig"
         else
-            "apps/runtime/src/main_headless.zig"),
+            "examples/runtimes/zengy-runtime/src/main_headless.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -20,7 +20,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .root_source_file = b.path(if (integrations != null)
             "tests/integration/official/runtime_composition.zig"
         else
-            "apps/runtime/src/empty_composition.zig"),
+            "examples/runtimes/zengy-runtime/src/empty_composition.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -39,6 +39,15 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const install_runtime = b.addInstallArtifact(runtime_exe, .{});
     const runtime_step = b.step("runtime", "Build and install only zengy-runtime");
     runtime_step.dependOn(&install_runtime.step);
+    if (mods.desktop_profile and target.result.os.tag == .windows) {
+        // Keep the SDL loader next to desktop runtimes just like wgpu-native.
+        // This is the same pinned dependency used by the Windows SDK build.
+        if (b.lazyDependency("sdl3_win64", .{})) |sdl3| {
+            const install_sdl = b.addInstallBinFile(sdl3.path("SDL3.dll"), "SDL3.dll");
+            runtime_step.dependOn(&install_sdl.step);
+            b.getInstallStep().dependOn(&install_sdl.step);
+        }
+    }
     if (mods.desktop_profile and mods.wgpu_missing != null) {
         const fail = mods.wgpu_missing.?;
         runtime_exe.step.dependOn(&fail.step);

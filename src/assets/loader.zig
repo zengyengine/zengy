@@ -27,10 +27,12 @@ pub const AssetLoaderVTable = struct {
 };
 
 /// Registration descriptor for an extension-matched asset loader.
+/// `version` is part of the cook cache key: bump it whenever the loader's output changes for the same input.
 pub const AssetLoaderDescriptor = struct {
     id: []const u8,
     extension: []const u8,
     priority: u32 = 100,
+    version: u32 = 1,
     owner_id: u64 = 0,
     vtable: *const AssetLoaderVTable,
     context: ?*anyopaque = null,
@@ -64,6 +66,7 @@ pub const LoaderRegistry = struct {
             .id = id_copy,
             .extension = ext_copy,
             .priority = desc.priority,
+            .version = desc.version,
             .owner_id = desc.owner_id,
             .vtable = desc.vtable,
             .context = desc.context,

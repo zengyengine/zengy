@@ -11,11 +11,14 @@
 //! - Resolves and builds registered modules in topological order.
 //! - Rolls back already-initialized modules in reverse order if startup fails.
 //! - Drives the headless simulation loop (`run`, `tick`) or delegates stepping to an external loop.
-//! - Tears down modules and native plugins deterministically in reverse order on `shutdown()`.
+//! - Stops modules before unloading dynamic native providers so borrowed services remain valid.
 
 const std = @import("std");
 const world_mod = @import("world.zig");
 const scheduler_mod = @import("scheduler.zig");
+const system_params_mod = @import("system_params.zig");
+const schedule_inspect_mod = @import("schedule_inspect.zig");
+const messages_mod = @import("messages.zig");
 const commands_mod = @import("commands.zig");
 const events_mod = @import("events.zig");
 const observers_mod = @import("observers.zig");
@@ -24,6 +27,7 @@ const service_mod = @import("service_registry.zig");
 const module_mod = @import("module_registry.zig");
 const reflection_mod = @import("reflection.zig");
 const diagnostics_mod = @import("diagnostics.zig");
+const sub_app_mod = @import("sub_app.zig");
 const time_mod = @import("time.zig");
 const abi_mod = @import("abi.zig");
 
@@ -37,6 +41,19 @@ pub const AppState = enum {
     stopping,
     stopped,
 };
+
+fn validateFrameDelta(frame_dt: f64) error{InvalidDeltaTime}!void {
+    // Diagnostics store nanoseconds in u64, so reject inputs that cannot be represented before
+    // initialization, clocks, or scheduler state can change.
+    if (!std.math.isFinite(frame_dt) or frame_dt < 0.0 or frame_dt >= 18_446_744_073.0) return error.InvalidDeltaTime;
+    if (!std.math.isFinite(@as(f32, @floatCast(frame_dt)))) return error.InvalidDeltaTime;
+}
+
+fn validateFixedDelta(fixed_dt: f64) error{InvalidFixedTimestep}!void {
+    if (!std.math.isFinite(fixed_dt) or fixed_dt <= 0.0 or !std.math.isFinite(@as(f32, @floatCast(fixed_dt)))) {
+        return error.InvalidFixedTimestep;
+    }
+}
 
 /// Configuration parameters for `App.init`.
 pub const AppConfig = struct {
@@ -62,6 +79,13 @@ pub const AppConfig = struct {
     /// Maximum inline event-buffer storage used by one parallel system batch before it falls back
     /// to serial execution. Dynamically allocated event payload bytes are excluded from this budget.
     parallel_event_buffer_budget_bytes: usize = scheduler_mod.Scheduler.default_parallel_event_buffer_budget_bytes,
+};
+
+/// Options for `App.runSchedule`.
+pub const ScheduleRunOptions = struct {
+    /// Delta time in seconds, reported to the schedule's systems through `SystemContext.deltaSeconds`.
+    /// Must be finite and non-negative.
+    delta_seconds: f64 = 1.0 / 60.0,
 };
 
 const PluginCleanup = struct {
@@ -174,6 +198,19 @@ fn freeStringList(allocator: std.mem.Allocator, items: []const []const u8) void 
     allocator.free(items);
 }
 
+/// Ends one message channel's frame; see `messages.Messages.advanceFrame`.
+const MessageAdvancer = *const fn (resources: *resources_mod.ResourceRegistry) void;
+
+/// Builds the advancer for channel `T`. A missing channel is a no-op, so removing one is harmless.
+fn advanceMessageChannel(comptime T: type) MessageAdvancer {
+    const Advance = struct {
+        fn run(resources: *resources_mod.ResourceRegistry) void {
+            if (resources.get(messages_mod.Messages(T))) |channel| channel.advanceFrame();
+        }
+    };
+    return &Advance.run;
+}
+
 /// Root application container composing all core subsystems.
 pub const App = struct {
     allocator: std.mem.Allocator,
@@ -188,6 +225,10 @@ pub const App = struct {
     services: service_mod.ServiceRegistry,
     modules: module_mod.ModuleRegistry,
     types: reflection_mod.TypeRegistry,
+    /// Child containers created with `createSubApp`. Destroyed first in `deinit`.
+    sub_apps: sub_app_mod.Registry,
+    /// Read-only metadata blobs that children may attach. Freed after `sub_apps` in `deinit`.
+    shared_metadata: sub_app_mod.SharedMetadataRegistry,
     diagnostics: diagnostics_mod.Diagnostics,
     plugin_host: ?*abi_mod.PluginHost,
     active_plugin_owner_id: u64 = 0,
@@ -195,8 +236,11 @@ pub const App = struct {
     plugin_cleanups: std.ArrayList(PluginCleanup) = .empty,
     pending_system_overrides: std.ArrayList(PendingSystemOverride) = .empty,
     plugin_registrations: std.ArrayList(PluginRegistration) = .empty,
+    /// One entry per registered message channel type, advanced after every `tick`.
+    message_advancers: std.ArrayList(MessageAdvancer) = .empty,
     plugin_registration_depth: u32 = 0,
     system_registration_closed: bool = false,
+    execution_boundary_active: bool = false,
     parallel_io: ?*std.Io.Threaded = null,
     should_quit: bool,
 
@@ -220,17 +264,28 @@ pub const App = struct {
             .services = service_mod.ServiceRegistry.init(allocator),
             .modules = module_mod.ModuleRegistry.init(allocator),
             .types = reflection_mod.TypeRegistry.init(allocator),
+            .sub_apps = sub_app_mod.Registry.init(allocator),
+            .shared_metadata = sub_app_mod.SharedMetadataRegistry.init(allocator),
             .diagnostics = diagnostics_mod.Diagnostics.init(allocator, config.log_capacity),
             .plugin_host = null,
             .should_quit = false,
         };
     }
 
-    /// Shuts down the application if still active and releases all owned subsystems.
+    /// Shuts down the application if still active and releases all owned subsystems. If called from
+    /// an executing callback, logs the refusal and leaves the App intact; call `deinit` again after it returns.
     pub fn deinit(self: *App) void {
+        if (self.scheduler.isExecuting() or self.sub_apps.anyBusy(self.scheduler.in_fixed_loop) or self.execution_boundary_active or self.events.isDraining()) {
+            std.log.warn("App.deinit refused while app or child execution is active", .{});
+            return;
+        }
         if (self.state == .initialized or self.state == .running) {
             self.shutdownInternal(true);
         }
+        // Children created before initialization are still alive here; they go before the world and host.
+        // Their metadata views are released with them, so the blobs can be freed right after.
+        self.sub_apps.deinit();
+        self.shared_metadata.deinit();
         self.world.destroyEntities();
         // Unload external C ABI plugins if shutdown() was not called (e.g. failed startup).
         self.deinitPluginHost();
@@ -239,6 +294,7 @@ pub const App = struct {
         self.clearPendingSystemOverrides();
         self.pending_system_overrides.deinit(self.allocator);
         self.plugin_registrations.deinit(self.allocator);
+        self.message_advancers.deinit(self.allocator);
         self.services.deinit();
         self.types.deinit();
         self.observers.deinit();
@@ -277,12 +333,11 @@ pub const App = struct {
         }
     }
 
-    fn deinitPluginHostBeforeModuleRollback(raw_app: *anyopaque) void {
+    fn destroyEntitiesBeforeModuleRollback(raw_app: *anyopaque) void {
         const app: *App = @ptrCast(@alignCast(raw_app));
-        // ModuleRegistry invokes this while every module service is still active, before its
-        // failing module's rollback hook or any already-built module's stop hook.
+        // Keep entities alive until module rollback/stop hooks have finished, while leaving
+        // dynamic providers loaded for any modules that consume their services.
         app.world.destroyEntities();
-        app.deinitPluginHost();
     }
 
     fn clearPendingSystemOverrides(self: *App) void {
@@ -534,6 +589,25 @@ pub const App = struct {
 
     fn cleanupPluginOwnedRegistrations(self: *App, owner_id: u64) void {
         _ = self.scheduler.removeSystemsByOwner(owner_id);
+        // This path runs inside plugin stop/rollback, which cannot return an error, so it cannot refuse. The unload
+        // entry points refuse first (`tryShutdown`, `initializeWithPreStart`). If a child of this owner is still
+        // running or inside the parent's fixed loop, the children are marked instead of destroyed: they take no more
+        // ticks and are removed when the tick ends (`Registry.flushDeferredRemovals`). Never destroyed while busy.
+        if (self.sub_apps.removeOwnedBy(owner_id, self.scheduler.in_fixed_loop)) |_| {} else |err| switch (err) {
+            error.SubAppBusy => {
+                const marked = self.sub_apps.deferOwnedRemoval(owner_id);
+                var buffer: [160]u8 = undefined;
+                const message = std.fmt.bufPrint(&buffer, "plugin unload deferred: {d} owned sub app(s) are running or inside the parent's fixed loop", .{marked}) catch "plugin unload deferred: owned sub apps are running or inside the parent's fixed loop";
+                self.diagnostics.log(.warn, "sub_app", message) catch {};
+            },
+        }
+        if (self.scheduler.removeSchedulesByOwner(owner_id)) |removal| {
+            if (removal.foreign_edges > 0) {
+                self.diagnostics.log(.warn, "schedule", "placement edges of another owner were dropped with a removed schedule") catch {};
+            }
+        } else |err| {
+            self.reportScheduleError(null, err);
+        }
         _ = self.events.unsubscribeByOwner(owner_id);
         _ = self.observers.unsubscribeByOwner(owner_id);
         _ = self.types.unregisterByOwner(owner_id);
@@ -547,6 +621,12 @@ pub const App = struct {
             self.active_plugin_hook_phase = .cleanup;
             cleanup.run();
             self.active_plugin_hook_phase = previous_phase;
+        }
+        // Cleanup callbacks above may still read the plugin's relations, so they are removed last. The unchecked unload
+        // is sound here: every entity is destroyed before a plugin's stop or rollback runs (see `unloadOwnerUnchecked`).
+        // Removals are frozen only inside a transactional sub-app tick, which already refuses shutdown and initialization.
+        if (self.world.relations.unloadOwnerUnchecked(owner_id)) |_| {} else |_| {
+            self.diagnostics.log(.err, "relation", "plugin relations were not removed: relation removals are frozen") catch {};
         }
     }
 
@@ -575,12 +655,373 @@ pub const App = struct {
         return self.world.registerComponent(T);
     }
 
+    /// Registers a native component declaring `reflection` metadata in both the `World` and the
+    /// reflection registry, deriving the flat schema from the Zig declaration (`reflection.native`).
+    /// The schema is owned by the plugin currently being built, so its shutdown or rollback removes it.
+    /// Shutdown and module rollback destroy the world's entities before plugin stop hooks run, so the
+    /// removal never leaves a live component without its schema.
+    /// Outside plugin hooks the schema is owned by the core (owner 0) and lives until `TypeRegistry.deinit`.
+    /// The registration is transactional: when the World rejects the component, the schema this call
+    /// created (with its owner association) is removed again and the World error is returned. An identical
+    /// schema that was already registered is left in place, because this call did not create it.
+    pub fn registerReflectedComponent(self: *App, comptime T: type) !world_mod.ComponentTypeId {
+        const identity = comptime reflection_mod.native.identityOf(T);
+        const existed = self.types.getVersion(identity.stable_id, identity.version) != null;
+        const schema = try reflection_mod.native.registerFlatSchema(&self.types, self.currentPluginOwnerId() orelse 0, T);
+        return self.world.registerComponent(T) catch |err| {
+            if (!existed) _ = self.types.unregisterSchema(schema.schema_id);
+            return err;
+        };
+    }
+
+    /// Saves the resource `T` with the versioned reflection codec. Only types that declare `reflection`
+    /// can be saved: other resources fail to compile, because they may hold memory or handles that
+    /// must not be persisted. The caller owns the returned bytes.
+    pub fn encodeResource(self: *App, allocator: std.mem.Allocator, comptime T: type, limits: reflection_mod.codec.Limits) ![]u8 {
+        comptime requireReflectedResource(T);
+        const value = self.resources.getConst(T) orelse return error.ResourceNotFound;
+        return reflection_mod.codec.encodeTyped(T, allocator, value.*, limits);
+    }
+
+    /// Replaces the resource `T` with the value stored in `bytes`, upgrading older versions with
+    /// `migrations`. The value is decoded and validated before it replaces the current one, so a
+    /// failed restore keeps the resource that was there before.
+    pub fn restoreResource(
+        self: *App,
+        allocator: std.mem.Allocator,
+        comptime T: type,
+        bytes: []const u8,
+        limits: reflection_mod.codec.Limits,
+        migrations: []const reflection_mod.codec.Migration,
+    ) !void {
+        comptime requireReflectedResource(T);
+        const value = try reflection_mod.codec.decodeMigrated(T, allocator, bytes, limits, migrations);
+        try self.resources.insert(T, value);
+    }
+
+    fn requireReflectedResource(comptime T: type) void {
+        const declared = switch (@typeInfo(T)) {
+            .@"struct", .@"enum", .@"union", .@"opaque" => @hasDecl(T, "reflection"),
+            else => false,
+        };
+        if (!declared) {
+            @compileError("resource " ++ @typeName(T) ++ " is not reflected; declare pub const reflection to save it");
+        }
+    }
+
     /// Registers a system descriptor in the `Scheduler`.
     pub fn addSystem(self: *App, desc: scheduler_mod.SystemDescriptor) !void {
         try self.validateSystemConfigurationPhase();
         var owned_desc = desc;
         if (owned_desc.owner_id == 0) owned_desc.owner_id = self.active_plugin_owner_id;
         try self.scheduler.addSystem(owned_desc);
+    }
+
+    /// Registers a typed system (see `core/system_params.zig`). Its `reads`/`writes` come from the
+    /// signature; `options` supplies only scheduling metadata. Owned like `addSystem`.
+    pub fn addTypedSystem(self: *App, options: system_params_mod.Options, comptime func: anytype) !void {
+        try self.addSystem(system_params_mod.descriptor(func, options));
+    }
+
+    /// Copies the schedule of `stage` (serial order, parallel batches, declared access, ordering edges,
+    /// owner ids and counters) into a snapshot owned by the caller; free it with its `deinit`. Read-only:
+    /// it does not build or change the scheduler, and it fails with the scheduler's graph errors when
+    /// the stage's constraints are invalid. See `core/schedule_inspect.zig`.
+    pub fn scheduleSnapshot(
+        self: *const App,
+        allocator: std.mem.Allocator,
+        stage: scheduler_mod.Stage,
+    ) !schedule_inspect_mod.ScheduleSnapshot {
+        return schedule_inspect_mod.capture(allocator, &self.scheduler, stage);
+    }
+
+    /// Copies custom schedule `id` (serial order, parallel batches, declared access, edges, owners and counters)
+    /// into a snapshot owned by the caller; free it with its `deinit`. Read-only. Fails with `UnknownSchedule` or
+    /// `StaleScheduleId` for an id that is not live. See `core/schedule_inspect.zig`.
+    pub fn customScheduleSnapshot(
+        self: *const App,
+        allocator: std.mem.Allocator,
+        id: scheduler_mod.ScheduleId,
+    ) !schedule_inspect_mod.ScheduleSnapshot {
+        return schedule_inspect_mod.captureCustom(allocator, &self.scheduler, id);
+    }
+
+    /// Registers a custom schedule (`scheduler.ScheduleDescriptor`) owned by the active plugin lifecycle hook, or by
+    /// the application when no hook is active. A `manual` schedule runs only through `runSchedule`. An `automatic`
+    /// schedule runs from `tick` or `tickFixed` once it is placed with `insertScheduleBefore` or `insertScheduleAfter`.
+    /// The name must be unique among live schedules and must not equal a `Stage` name. Fails with `DuplicateSchedule`,
+    /// `ScheduleIdCollision`, `ReservedScheduleName`, `InvalidScheduleName`, `InvalidScheduleDescriptor`,
+    /// `InvalidAppState` after shutdown, `PluginTeardownInProgress`, or `ScheduleMutationDuringRun` during a run.
+    pub fn registerSchedule(self: *App, desc: scheduler_mod.ScheduleDescriptor) !scheduler_mod.ScheduleId {
+        try self.validateScheduleMutation();
+        return self.scheduler.registerSchedule(desc, self.active_plugin_owner_id) catch |err| {
+            self.reportScheduleError(null, err);
+            return err;
+        };
+    }
+
+    /// Adds the system described by `desc` to custom schedule `id`. Names are unique across every schedule, and the
+    /// owner defaults to the active plugin, as for `addSystem`. The `stage` field is ignored. Systems in a custom
+    /// schedule take the same `sets`, `before`/`after`, `run_if`, `Local` state and parallel batching as stage systems.
+    pub fn addSystemToSchedule(self: *App, id: scheduler_mod.ScheduleId, desc: scheduler_mod.SystemDescriptor) !void {
+        try self.validateScheduleMutation();
+        var owned_desc = desc;
+        if (owned_desc.owner_id == 0) owned_desc.owner_id = self.active_plugin_owner_id;
+        self.scheduler.addSystemToSchedule(id, owned_desc) catch |err| {
+            self.reportScheduleError(id, err);
+            return err;
+        };
+    }
+
+    /// Adds a typed system (see `core/system_params.zig`) to custom schedule `id`, as `addTypedSystem` does for stages.
+    pub fn addTypedSystemToSchedule(
+        self: *App,
+        id: scheduler_mod.ScheduleId,
+        comptime func: anytype,
+        options: system_params_mod.Options,
+    ) !void {
+        try self.addSystemToSchedule(id, system_params_mod.descriptor(func, options));
+    }
+
+    /// Removes custom schedule `id` with its systems. Fails with `ScheduleInUse` while an ordering edge still names it;
+    /// remove those edges first with `removeScheduleEdge`.
+    pub fn removeSchedule(self: *App, id: scheduler_mod.ScheduleId) !void {
+        try self.validateScheduleMutation();
+        self.scheduler.removeSchedule(id) catch |err| {
+            self.reportScheduleError(id, err);
+            return err;
+        };
+    }
+
+    /// Places automatic schedule `id` before `anchor` in the frame plan, adding the edge `id -> anchor`. `anchor` is
+    /// a frame stage (`scheduler.stageId(.update)`, ...) or another automatic schedule. A `fixed` schedule joins the
+    /// fixed block and runs once per fixed tick. Fails with `ScheduleOrderCycle` when the edge would close a cycle; the
+    /// registry is then unchanged and a diagnostic is logged. Fails with `InvalidScheduleEdge` for a manual schedule or
+    /// a stage-to-stage edge, and with `DuplicateScheduleEdge` for an existing edge.
+    pub fn insertScheduleBefore(self: *App, id: scheduler_mod.ScheduleId, anchor: scheduler_mod.ScheduleId) !void {
+        try self.addScheduleEdge(id, id, anchor);
+    }
+
+    /// Places automatic schedule `id` after `anchor`, adding the edge `anchor -> id`. See `insertScheduleBefore`.
+    pub fn insertScheduleAfter(self: *App, id: scheduler_mod.ScheduleId, anchor: scheduler_mod.ScheduleId) !void {
+        try self.addScheduleEdge(id, anchor, id);
+    }
+
+    /// Removes the ordering edge `before -> after`. Fails with `UnknownScheduleEdge` when no such edge exists.
+    pub fn removeScheduleEdge(self: *App, before: scheduler_mod.ScheduleId, after: scheduler_mod.ScheduleId) !void {
+        try self.validateScheduleMutation();
+        self.scheduler.removeScheduleEdge(before, after) catch |err| {
+            self.reportScheduleError(before, err);
+            return err;
+        };
+    }
+
+    /// Runs manual schedule `id` once, outside the automatic frame loop, with `options.delta_seconds` as its delta.
+    /// It uses the same executor as the default stages: sets, `run_if`, typed parameters, parallel batches and the
+    /// command barrier. Message channels are not advanced here; they advance once per `tick`. Fails with
+    /// `InvalidAppState` unless the app is initialized or running, `InvalidDeltaTime` for a bad delta, `UnknownSchedule`
+    /// or `StaleScheduleId` for an id that is not live, `AutomaticScheduleRunNotAllowed` for an automatic schedule, and
+    /// `ReentrantScheduleRun` when called from a running system or from inside another run. Event callbacks drained
+    /// after the schedule remain within the same execution boundary; lifecycle calls there fail with
+    /// `AppExecutionInProgress`. Failures are logged.
+    pub fn runSchedule(self: *App, id: scheduler_mod.ScheduleId, options: ScheduleRunOptions) !void {
+        if (self.state != .initialized and self.state != .running) return error.InvalidAppState;
+        if (!std.math.isFinite(options.delta_seconds) or options.delta_seconds < 0.0) return error.InvalidDeltaTime;
+        if (self.scheduler.executing) return error.ReentrantScheduleRun;
+        if (@atomicLoad(bool, &self.world.parallel_phase, .acquire)) return error.ReentrantScheduleRun;
+        if (self.execution_boundary_active or self.events.isDraining()) return error.AppExecutionInProgress;
+        self.execution_boundary_active = true;
+        defer self.execution_boundary_active = false;
+        var ctx = self.makeSystemContext(@floatCast(options.delta_seconds));
+        self.scheduler.runManualSchedule(id, &ctx) catch |err| {
+            self.reportScheduleError(id, err);
+            return err;
+        };
+        _ = self.drainEvents();
+    }
+
+    /// Drains application events within the App execution boundary. Use this instead of calling
+    /// `events.drain()` directly when callbacks may interact with App lifecycle methods.
+    pub fn drainEvents(self: *App) usize {
+        if (self.scheduler.isExecuting() or @atomicLoad(bool, &self.world.parallel_phase, .acquire)) return 0;
+        const was_in_boundary = self.execution_boundary_active;
+        self.execution_boundary_active = true;
+        defer self.execution_boundary_active = was_in_boundary;
+        return self.events.drain();
+    }
+
+    fn addScheduleEdge(self: *App, subject: scheduler_mod.ScheduleId, before: scheduler_mod.ScheduleId, after: scheduler_mod.ScheduleId) !void {
+        try self.validateScheduleMutation();
+        self.scheduler.addScheduleEdge(self.active_plugin_owner_id, before, after) catch |err| {
+            self.reportScheduleError(subject, err);
+            return err;
+        };
+    }
+
+    /// Schedule mutations are closed while the app is stopping, during plugin teardown and during a parallel phase.
+    /// The scheduler separately rejects mutation while any lane runs.
+    fn validateScheduleMutation(self: *const App) !void {
+        switch (self.state) {
+            .created, .configured, .initializing, .initialized, .running => {},
+            .stopping, .stopped => return error.InvalidAppState,
+        }
+        switch (self.active_plugin_hook_phase) {
+            .rollback, .stop, .cleanup => return error.PluginTeardownInProgress,
+            .none, .build, .start => {},
+        }
+        if (@atomicLoad(bool, &self.world.parallel_phase, .acquire)) return error.ScheduleMutationDuringRun;
+    }
+
+    /// Logs a schedule failure to the diagnostics under the `schedule` subsystem. It names the schedule when `id`
+    /// is known, and otherwise the schedule that made the frame plan fail, when one was recorded.
+    fn reportScheduleError(self: *App, id: ?scheduler_mod.ScheduleId, err: anyerror) void {
+        var buffer: [256]u8 = undefined;
+        const name: []const u8 = blk: {
+            const subject = id orelse self.scheduler.plan_issue orelse break :blk "";
+            const record = self.scheduler.schedules.find(subject) orelse break :blk "";
+            break :blk record.name;
+        };
+        const message = std.fmt.bufPrint(&buffer, "schedule '{s}' failed: {s}", .{ name, @errorName(err) }) catch return;
+        self.diagnostics.log(.err, "schedule", message) catch {};
+    }
+
+    /// Creates a child `SubApp` with its own world, resources, scheduler and buffers. The data it can share with
+    /// the parent is read-only metadata attached with `attachSharedMetadata`, and resources leased with
+    /// `leaseResourceToSubApp`. A `manual` child runs
+    /// only through `tickSubApp`; a `fixed_with_parent` child is ticked once per parent fixed step, inside
+    /// `tick` and `tickFixed` (see `SubAppRunMode`). A `fixed_with_parent` child created while a fixed step is
+    /// executing begins stepping on the next parent fixed step. The run mode is fixed here. Errors: `TooManySubApps`,
+    /// `OutOfMemory`.
+    pub fn createSubApp(self: *App, options: sub_app_mod.SubAppOptions) !sub_app_mod.SubAppId {
+        return self.sub_apps.create(options, self.active_plugin_owner_id);
+    }
+
+    /// Returns the live child for `id`, or null when the id is stale or was never issued.
+    pub fn subApp(self: *App, id: sub_app_mod.SubAppId) ?*sub_app_mod.SubApp {
+        return self.sub_apps.find(id);
+    }
+
+    /// Sets the extractor that `extractSubApp` runs for `id`.
+    pub fn setSubAppExtractor(self: *App, id: sub_app_mod.SubAppId, extractor: sub_app_mod.Extractor) !void {
+        const child = self.sub_apps.find(id) orelse return error.StaleSubAppId;
+        if (child.busy or child.destroying) return error.SubAppBusy;
+        child.extractor = extractor;
+    }
+
+    /// Runs the child's extractor against this app's world. Staged writes are applied to the child only
+    /// if the extractor succeeds, so a failed extract leaves the previous child state in place. On success every
+    /// lease of the child refreshes its copy from the parent. Errors: `StaleSubAppId`, `LeasedResourceMissing` (a
+    /// leased resource was removed from the parent or from the child, checked before the extractor runs), and those of
+    /// `SubApp.extract`.
+    pub fn extractSubApp(self: *App, id: sub_app_mod.SubAppId) !void {
+        const child = self.sub_apps.find(id) orelse return error.StaleSubAppId;
+        if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
+        try self.sub_apps.checkLeases(id, &self.resources);
+        try child.extract(.{ .world = &self.world });
+        try self.sub_apps.refreshLeases(id, &self.resources);
+    }
+
+    /// Advances a `manual` child by one frame of `frame_dt` seconds. Host-driven: parent frames never tick it.
+    /// A child whose plugin unload was deferred while it ran is destroyed when this call returns. When the tick
+    /// completes without error, the copies of the child's `handoff` leases are published to the parent.
+    /// Errors: `StaleSubAppId`, `SubAppBusy` while any child is inside a tick or an extract (a nested run is refused),
+    /// `SubAppRunModeMismatch` for a `fixed_with_parent` child, `LeasedResourceMissing`, and those of `SubApp.tick`.
+    pub fn tickSubApp(self: *App, id: sub_app_mod.SubAppId, frame_dt: f64) !void {
+        const child = self.sub_apps.find(id) orelse return error.StaleSubAppId;
+        if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
+        defer self.sub_apps.flushDeferredRemovals(self.scheduler.in_fixed_loop);
+        try self.sub_apps.checkLeases(id, &self.resources);
+        try child.tick(frame_dt);
+        try self.sub_apps.publishHandoffs(id, &self.resources);
+    }
+
+    /// Destroys the child, ends its leases and retires `id`. Refused with `SubAppBusy` while the child is running or extracting,
+    /// and while it is `fixed_with_parent` and this app's fixed loop runs (a system of a fixed step calls this).
+    pub fn removeSubApp(self: *App, id: sub_app_mod.SubAppId) !void {
+        try self.sub_apps.remove(id, self.scheduler.in_fixed_loop);
+    }
+
+    /// Leases the parent's resource `T` to child `child` under `policy` and returns the lease id. The lease is owned by
+    /// this app, and the child gets its own copy of `T` under the name `T`, visible to its systems through its resources.
+    /// `read_only_snapshot` copies are refreshed by `extractSubApp` and their writes are never published. `handoff`
+    /// copies are refreshed the same way and published back after each successful child tick (`tickSubApp`, or the
+    /// child's fixed step). The parent must not write `T` between an extract and the next tick of a `handoff` child.
+    /// Shutdown is refused while the lease lives (`tryShutdown`), and so is removing `T` from this app (`removeResource`);
+    /// `releaseSubAppLease` or `removeSubApp` ends it.
+    /// `T` must be a plain value without `deinit`. Errors: `InvalidAppState` (the app is not initialized or running),
+    /// `StaleSubAppId`, `SubAppBusy`, `SubAppLeaseAlreadyHeld`, `LeaseResourceConflict`, `LeasedResourceMissing`,
+    /// `TooManySubAppLeases`, `OutOfMemory`.
+    pub fn leaseResourceToSubApp(self: *App, child: sub_app_mod.SubAppId, comptime T: type, policy: sub_app_mod.SubAppSyncPolicy) !sub_app_mod.SubAppLeaseId {
+        // Leases exist only in the running state: plugin rollback during initialization must never find one.
+        if (self.state != .initialized and self.state != .running) return error.InvalidAppState;
+        return self.sub_apps.leaseResource(&self.resources, child, T, policy);
+    }
+
+    /// Ends lease `lease`, removing the child's copy of the leased resource. Errors: `StaleSubAppLeaseId`, `SubAppBusy`
+    /// (the child is running or extracting).
+    pub fn releaseSubAppLease(self: *App, lease: sub_app_mod.SubAppLeaseId) !void {
+        try self.sub_apps.releaseLease(lease);
+    }
+
+    /// Removes resource `T` from this app and returns whether it was present. Refused with `error.ResourceLeasedToSubApp`
+    /// while any child holds a lease on `T`, since the child's copy would outlive its source: the removal goes through
+    /// once every such lease ends (`releaseSubAppLease`, or `removeSubApp` of the child). This is the checked path. A raw
+    /// `resources.remove` is not checked, and the holding child's next extract or tick then fails with
+    /// `error.LeasedResourceMissing`.
+    pub fn removeResource(self: *App, comptime T: type) !bool {
+        if (self.sub_apps.leasesType(T)) return error.ResourceLeasedToSubApp;
+        return self.resources.remove(T);
+    }
+
+    /// Copies `bytes` into read-only storage owned by this app, for children to attach. The blob lives until
+    /// `removeSharedMetadata` or `deinit`. Errors: `OutOfMemory`, `TooManySharedMetadata`.
+    pub fn createSharedMetadata(self: *App, bytes: []const u8) !sub_app_mod.SharedMetadataId {
+        return self.shared_metadata.create(bytes);
+    }
+
+    /// Frees shared metadata `id`. Refused with `SharedMetadataInUse` while any child still holds a view.
+    /// Errors: `StaleSharedMetadataId`, `SharedMetadataInUse`.
+    pub fn removeSharedMetadata(self: *App, id: sub_app_mod.SharedMetadataId) !void {
+        try self.shared_metadata.remove(id);
+    }
+
+    /// Gives child `child` a read-only view of shared metadata `id`. The child can read the bytes through
+    /// `SubApp.sharedMetadata` but cannot change them. Errors: `StaleSubAppId`, `SubAppBusy`,
+    /// `StaleSharedMetadataId`, `SharedMetadataAlreadyAttached`, `OutOfMemory`.
+    pub fn attachSharedMetadata(self: *App, child: sub_app_mod.SubAppId, id: sub_app_mod.SharedMetadataId) !void {
+        const target = self.sub_apps.find(child) orelse return error.StaleSubAppId;
+        if (target.busy or target.destroying) return error.SubAppBusy;
+        try self.shared_metadata.attachTo(target, id);
+    }
+
+    /// Releases the view of shared metadata `id` that child `child` holds. Errors: `StaleSubAppId`, `SubAppBusy`,
+    /// `SharedMetadataNotAttached`.
+    pub fn detachSharedMetadata(self: *App, child: sub_app_mod.SubAppId, id: sub_app_mod.SharedMetadataId) !void {
+        const target = self.sub_apps.find(child) orelse return error.StaleSubAppId;
+        if (target.busy or target.destroying) return error.SubAppBusy;
+        try sub_app_mod.SharedMetadataRegistry.detachFrom(target, id);
+    }
+
+    /// Registers relationship type `T` (`pub const relationship = .{ ... }`) with this App's world's relation registry
+    /// (`World.relations`), attaching its edges to the world. The owner is the plugin being built, or the core (owner 0)
+    /// outside plugin hooks; a plugin's relations are unloaded with it (see `relationships.Registry.unloadOwner`). Registering
+    /// the same type again for the same owner does nothing. The App must stay at this address after registration, because
+    /// the sets keep a pointer to its world. Errors: `OutOfMemory`, `RelationshipOwnerConflict`.
+    pub fn registerRelationship(self: *App, comptime T: type) !void {
+        try self.world.relations.registerOwned(T, &self.world, self.active_plugin_owner_id);
+    }
+
+    /// Registers the message channel for `T` (see `core/messages.zig`) so that
+    /// `system_params.MessageReader(T)` and `MessageWriter(T)` can be used. Channels advance once per
+    /// `tick`, after all stages; `tickFixed` does not advance them. Calling this again does nothing.
+    pub fn addMessageChannel(self: *App, comptime T: type) !void {
+        const Channel = messages_mod.Messages(T);
+        const advance = advanceMessageChannel(T);
+        if (std.mem.indexOfScalar(MessageAdvancer, self.message_advancers.items, advance) == null) {
+            try self.message_advancers.append(self.allocator, advance);
+        }
+        if (self.resources.contains(Channel)) return;
+        try self.resources.insert(Channel, Channel.init(self.allocator));
     }
 
     /// Registers a typed observer owned by the active plugin lifecycle hook, if any.
@@ -758,11 +1199,20 @@ pub const App = struct {
         };
     }
 
-    /// Resolves and builds all modules, starts them, compiles schedules, and runs `.startup`.
-    pub fn initialize(self: *App) !void {
+    /// Resolves/builds modules, invokes an optional extension hook, then starts modules and schedules.
+    /// The hook runs after module build callbacks register their services and before module start callbacks.
+    pub fn initializeWithPreStart(self: *App, hook: ?*const fn (*App, *anyopaque) anyerror!void, context: ?*anyopaque) !void {
+        if (self.events.isDraining()) return error.AppExecutionInProgress;
         if (self.state == .stopped or self.state == .stopping) return error.InvalidAppState;
         if (self.state == .initializing) return error.InitializationInProgress;
         if (self.state == .initialized or self.state == .running) return;
+
+        // Module rollback below unloads plugins and their children; refuse while a child is running or in the fixed loop.
+        if (self.sub_apps.anyBusy(self.scheduler.in_fixed_loop)) return error.SubAppBusy;
+
+        const was_in_boundary = self.execution_boundary_active;
+        self.execution_boundary_active = true;
+        defer self.execution_boundary_active = was_in_boundary;
 
         // Initialization is terminal on error: module rollback may have released plugin
         // configuration and other state that cannot be reconstructed for a second attempt.
@@ -775,14 +1225,20 @@ pub const App = struct {
         defer sched_checkpoint.deinit();
         errdefer self.scheduler.rollbackTo(&sched_checkpoint);
 
-        try self.modules.buildAllWithRollbackHook(self, deinitPluginHostBeforeModuleRollback);
+        self.modules.buildAllWithRollbackHook(self, destroyEntitiesBeforeModuleRollback) catch |err| {
+            // ModuleRegistry has already rolled back built modules. Providers can now be unloaded.
+            self.deinitPluginHost();
+            return err;
+        };
+        // Register provider cleanup before module teardown so error defers run modules first.
+        errdefer self.deinitPluginHost();
         // Cover failures while applying user overrides as well as later start/schedule failures.
         errdefer self.modules.stopAll(self);
-        // Dynamic plugins may depend on services or resources owned by modules being stopped.
-        errdefer self.deinitPluginHost();
         // Startup/build callbacks may have created entities. Their destruction hooks must run
         // while plugin/module services are still registered, including rollback after startup.
         errdefer self.world.destroyEntities();
+
+        if (hook) |callback| try callback(self, context orelse return error.MissingInitializationHookContext);
 
         for (self.pending_system_overrides.items) |pending| {
             switch (pending.operation) {
@@ -798,7 +1254,11 @@ pub const App = struct {
         self.clearPendingSystemOverrides();
 
         self.system_registration_closed = true;
-        try self.modules.startAllWithRollbackHook(self, deinitPluginHostBeforeModuleRollback);
+        self.modules.startAllWithRollbackHook(self, destroyEntitiesBeforeModuleRollback) catch |err| {
+            // The registry has stopped modules in reverse order; release their providers afterward.
+            self.deinitPluginHost();
+            return err;
+        };
 
         if (self.config.enable_parallel and self.parallel_io == null) {
             const pio = try self.allocator.create(std.Io.Threaded);
@@ -820,7 +1280,10 @@ pub const App = struct {
             try self.resources.insert(time_mod.ClockRegistry, time_mod.ClockRegistry.init(self.allocator));
         }
 
-        try self.scheduler.buildAll();
+        self.scheduler.buildAll() catch |err| {
+            self.reportScheduleError(null, err);
+            return err;
+        };
 
         var ctx = self.makeSystemContext(0.0);
         try self.scheduler.runStage(.startup, &ctx);
@@ -829,8 +1292,23 @@ pub const App = struct {
         self.state = .initialized;
     }
 
-    /// Advances the application by one frame of duration `frame_dt` seconds.
+    /// Resolves and builds all modules, starts them, compiles schedules, and runs `.startup`.
+    pub fn initialize(self: *App) !void {
+        return self.initializeWithPreStart(null, null);
+    }
+
+    /// Advances the application by one frame of duration `frame_dt` seconds. A child whose plugin unload was deferred
+    /// during the frame is destroyed when the frame ends. Refused with `error.SubAppBusy` while a child is inside a tick
+    /// or an extract: a frame never nests inside another child's run (see the header of `sub_app.zig`).
     pub fn tick(self: *App, frame_dt: f64) !void {
+        try validateFrameDelta(frame_dt);
+        try validateFixedDelta(self.scheduler.fixed_dt);
+        if (self.state == .initializing) return error.InvalidAppState;
+        if (self.scheduler.isExecuting()) return error.ReentrantScheduleRun;
+        if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
+        if (self.execution_boundary_active or self.events.isDraining()) return error.AppExecutionInProgress;
+        self.execution_boundary_active = true;
+        defer self.execution_boundary_active = false;
         if (self.state == .created or self.state == .configured) {
             try self.initialize();
         }
@@ -847,15 +1325,30 @@ pub const App = struct {
             clocks.setFixedDelta(@floatCast(self.scheduler.fixed_dt));
         }
         var ctx = self.makeSystemContext(@floatCast(frame_dt));
-        _ = try self.scheduler.stepFrame(frame_dt, &ctx);
+        // Runs at frame end, after the fixed loop: a child deferred by a plugin unload inside the loop goes here.
+        defer self.sub_apps.flushDeferredRemovals(self.scheduler.in_fixed_loop);
+        // Each fixed step ticks the `fixed_with_parent` children after that step's fixed systems and before `update`.
+        var fixed_loop = self.sub_apps.fixedLoop(&self.resources);
+        _ = try self.scheduler.stepFrameHooked(frame_dt, &ctx, fixed_loop.hook());
+        // Advance after every stage so the window does not depend on the order of systems.
+        for (self.message_advancers.items) |advance| advance(&self.resources);
         self.diagnostics.frame_count += 1;
         if (std.math.isFinite(frame_dt) and frame_dt >= 0.0) {
             self.diagnostics.last_frame_ns = @intFromFloat(frame_dt * 1_000_000_000.0);
         }
     }
 
-    /// Runs `.pre_update` state barriers, then advances exactly one `.fixed_update` tick.
+    /// Runs `.pre_update` state barriers, then advances exactly one `.fixed_update` tick. Each `.fixed_with_parent`
+    /// child ticks once after that block, since this call is one parent fixed step. A child whose plugin unload was
+    /// deferred during the call is destroyed when the call ends. Refused with `error.SubAppBusy` while a child is inside
+    /// a tick or an extract (see `tick`).
     pub fn tickFixed(self: *App) !void {
+        try validateFixedDelta(self.scheduler.fixed_dt);
+        if (self.scheduler.isExecuting()) return error.ReentrantScheduleRun;
+        if (self.sub_apps.anyBusy(false)) return error.SubAppBusy;
+        if (self.execution_boundary_active or self.events.isDraining()) return error.AppExecutionInProgress;
+        self.execution_boundary_active = true;
+        defer self.execution_boundary_active = false;
         if (self.state == .created or self.state == .configured) {
             try self.initialize();
         }
@@ -872,8 +1365,10 @@ pub const App = struct {
             clocks.setFixedDelta(@floatCast(self.scheduler.fixed_dt));
         }
         var ctx = self.makeSystemContext(@floatCast(self.scheduler.fixed_dt));
-        try self.scheduler.runStage(.pre_update, &ctx);
-        try self.scheduler.stepFixedTick(&ctx);
+        defer self.sub_apps.flushDeferredRemovals(self.scheduler.in_fixed_loop);
+        try self.scheduler.runFramePre(&ctx);
+        var fixed_loop = self.sub_apps.fixedLoop(&self.resources);
+        try self.scheduler.stepFixedTickWith(self.scheduler.fixed_dt, &ctx, fixed_loop.hook());
         self.diagnostics.frame_count += 1;
     }
 
@@ -933,13 +1428,34 @@ pub const App = struct {
         self.should_quit = true;
     }
 
-    /// Executes `.shutdown` systems, destroys entities, drains events, and stops modules in reverse order.
+    /// Executes `.shutdown` systems, destroys entities, stops modules, then unloads native providers.
+    /// Refused while app callbacks or a child `SubApp` are running (see `tryShutdown`): the app then keeps running
+    /// and an error is logged. Call `tryShutdown` to observe the refusal as an error.
     pub fn shutdown(self: *App) void {
+        self.tryShutdown() catch {
+            std.log.warn("App.shutdown refused while execution is active or a child lease is held", .{});
+        };
+    }
+
+    /// Like `shutdown`, but returns `error.AppExecutionInProgress` from an app callback and `error.SubAppBusy` when a
+    /// child `SubApp` is running or extracting, or when a
+    /// `fixed_with_parent` child is live while this app's fixed loop runs (a fixed system called this). It returns
+    /// `error.SubAppLeaseHeld` while any child holds a resource lease: the leased copy would outlive its parent's
+    /// plugin or resource. In those cases nothing is shut down, stopped or destroyed: stop hooks of plugins that created
+    /// the child would otherwise free state the running child still uses. Children are destroyed by a successful call.
+    pub fn tryShutdown(self: *App) !void {
+        if (self.sub_apps.anyBusy(self.scheduler.in_fixed_loop)) return error.SubAppBusy;
+        if (self.sub_apps.hasLeases()) return error.SubAppLeaseHeld;
+        if (self.scheduler.isExecuting()) return error.AppExecutionInProgress;
+        if (self.execution_boundary_active or self.events.isDraining()) return error.AppExecutionInProgress;
         self.shutdownInternal(true);
     }
 
     fn shutdownInternal(self: *App, cleanup_world: bool) void {
         if (self.state == .stopped or self.state == .stopping or self.state == .initializing) return;
+        const was_in_boundary = self.execution_boundary_active;
+        self.execution_boundary_active = true;
+        defer self.execution_boundary_active = was_in_boundary;
         self.state = .stopping;
 
         var ctx = self.makeSystemContext(0.0);
@@ -948,10 +1464,11 @@ pub const App = struct {
 
         if (cleanup_world) self.world.destroyEntities();
 
-        // Unload external C ABI plugins before stopping modules and unregistering their services.
-        self.deinitPluginHost();
-
+        // Static modules may retain borrowed service pointers from native providers until stop.
         self.modules.stopAll(self);
+        // Plugin cleanup above may still need the children. They go before native providers unload.
+        self.sub_apps.destroyAll();
+        self.deinitPluginHost();
         self.state = .stopped;
     }
 };

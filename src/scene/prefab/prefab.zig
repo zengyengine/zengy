@@ -6,13 +6,32 @@
 //! `(local entity id, stable type id, field name)`, never memory offsets.
 //!
 //! `instantiate` is batched and atomic: everything is decoded, migrated, and overridden first;
-//! entities are then spawned and filled, and any failure despawns what was created. Parenting is
-//! delegated to a caller-provided link function so the package works with any hierarchy
-//! implementation (for example `scene.graph.reparent`).
+//! entities are then spawned and filled, and any failure despawns what was created. A prefab hierarchy
+//! is linked through the World's single hierarchy owner, the `ChildOf` relation of `scene.graph`
+//! (`graph.reparent`), so an instance is detached, cleaned up and cloned under the same rules as any
+//! scene subtree. A caller may replace that link with `InstantiateOptions.link`.
+//!
+//! Scene representations. Three forms describe a scene, and none replaces another:
+//! - `Prefab` (this module) is a reusable template. It names what to spawn: local entity IDs, encoded component
+//!   blobs, nested prefabs and asset dependencies. It holds no runtime handles, and instantiation takes it by const pointer.
+//! - `authoring.SceneDocument` (`scene/authoring.zig`) is the editor's placement list. Each placement has a durable
+//!   stable ID, names a glTF node, asset or prefab URI, and stores a local transform. It carries no component data.
+//! - A world snapshot (`TypeRegistry.serializeWorld`) records the live state of entities and components, keyed by
+//!   persistent GUIDs. It stores state, so it does not duplicate the template it was spawned from.
+//!
+//! Nested prefabs. `Prefab.addNested` adds an anchor entity that instantiates another prefab, found by name through
+//! `InstantiateOptions.resolver`, beneath it. The nested prefab's asset dependencies must resolve through
+//! `asset_resolver`, and its overrides address its own local IDs; each must hit a component that entity carries. The
+//! nesting path is checked by identity, so a prefab that nests itself, directly or through others, fails with
+//! `error.NestedPrefabCycle`. Nesting deeper than `max_nesting_depth` fails with `error.NestingTooDeep`. The same prefab
+//! under two anchors is not a cycle. The JSON format cannot express nesting yet.
 
 const std = @import("std");
 const engine = @import("engine");
 const assets = @import("assets");
+const scene = @import("scene");
+
+const graph = scene.graph;
 
 pub const MODULE_OWNER_ID: u64 = 2030;
 
@@ -43,8 +62,14 @@ pub const Override = struct {
     value: engine.reflection.FieldValue,
 };
 
-/// Callback that attaches `child` under `parent` in the caller's hierarchy implementation.
+/// Callback that attaches `child` under `parent`. The default is `graphLink`, which uses the World's hierarchy owner.
 pub const LinkFn = *const fn (ctx: ?*anyopaque, world: *engine.World, child: engine.EntityHandle, parent: engine.EntityHandle) anyerror!void;
+
+/// Default `LinkFn`: attaches `child` under `parent` through `scene.graph.reparent`, which writes the `ChildOf` edge
+/// into the World's relation registry. Errors are those of `graph.reparent`, such as `error.InvalidEntity`.
+pub fn graphLink(_: ?*anyopaque, world: *engine.World, child: engine.EntityHandle, parent: engine.EntityHandle) anyerror!void {
+    try graph.reparent(world, child, parent, .{});
+}
 
 /// Looks up prefabs by name for nested instantiation (see `PrefabLibrary.resolver`).
 pub const Resolver = struct {
@@ -61,13 +86,25 @@ pub const AssetDependencyResolver = struct {
 /// Maximum depth of nested prefabs; deeper (or cyclic) nesting is an error.
 pub const max_nesting_depth: usize = 16;
 
+/// Options of `instantiate`, `prepare` and `commit`.
 pub const InstantiateOptions = struct {
     /// Needed only when the prefab contains nested prefabs.
     resolver: ?Resolver = null,
     overrides: []const Override = &.{},
-    /// Parent for prefab roots (entities without a prefab-internal parent), or null for none.
+    /// Parent for prefab roots (entities without a prefab-internal parent), or null for none. It names an entity
+    /// outside the prefab, so `external_refs` decides how it is linked.
     root_parent: ?engine.EntityHandle = null,
+    /// Treatment of `root_parent`, named with the policies of `World.cloneEntities`. `keep_external` links the roots
+    /// under it, and a dead parent fails with `error.InvalidEntity`: unlike a clone, which drops stale references, the
+    /// caller named this parent. `clear` leaves the roots unlinked. `error` fails with `error.ExternalReference`, or
+    /// `error.StaleExternalReference` for a dead parent. `.defer_resolution` is refused with `error.DeferredResolutionUnsupported`,
+    /// because a prefab instance has no loader to hold the pending link. `instantiate` decides all of this before the
+    /// first spawn; streamed activation reports it while linking and rolls back.
+    external_refs: engine.relationships.ExternalRefPolicy = .keep_external,
+    /// Creates each prefab link. Null (the default) links through the World's hierarchy owner (`graphLink`). A custom
+    /// function replaces that owner for this instance, so the caller then owns the hierarchy.
     link: ?LinkFn = null,
+    /// Context passed to `link`.
     link_ctx: ?*anyopaque = null,
     /// Required when any prefab in the nested tree declares asset dependencies.
     asset_resolver: ?AssetDependencyResolver = null,
@@ -376,7 +413,9 @@ pub const Prefab = struct {
     }
 
     /// Adds an anchor entity that instantiates the prefab `prefab_name` (resolved at instantiate time
-    /// through a `Resolver`) as its children. `overrides` address entities of the nested prefab.
+    /// through a `Resolver`) as its children. `overrides` address local IDs of the nested prefab and must each
+    /// match a component of that entity. Instantiation rejects a missing name, a cycle, or a dependency the
+    /// `asset_resolver` cannot resolve. Nested prefabs are not part of the JSON format.
     pub fn addNested(self: *Prefab, local_id: []const u8, parent: ?[]const u8, prefab_name: []const u8, overrides: []const Override) !void {
         try self.addEntity(local_id, parent);
         const a = self.arena.allocator();
@@ -546,6 +585,8 @@ pub const Prepared = struct {
     }
 };
 
+/// Expands `prefab` into `list`. `path[0..depth + 1]` holds the prefabs from the root down to `prefab`, so the
+/// nesting check compares prefab identities: a repeat on the path is a cycle, whatever name it was reached by.
 fn prepareInto(
     a: std.mem.Allocator,
     types: *const engine.TypeRegistry,
@@ -555,7 +596,7 @@ fn prepareInto(
     asset_resolver: ?AssetDependencyResolver,
     list: *std.ArrayList(PreparedEntity),
     base_parent: ?u32,
-    stack: *[max_nesting_depth][]const u8,
+    path: *[max_nesting_depth]*const Prefab,
     depth: usize,
 ) !void {
     try prefab.validateAssetDependencies();
@@ -566,6 +607,9 @@ fn prepareInto(
     for (overrides) |ov| {
         if (prefab.indexOf(ov.local_id) == null) return error.UnknownOverrideTarget;
     }
+    // An override that matches no component of its target would be a silent no-op. It is an error instead.
+    const applied = try a.alloc(bool, overrides.len);
+    @memset(applied, false);
     const base = list.items.len;
     try list.resize(a, base + prefab.entities.items.len);
 
@@ -573,9 +617,10 @@ fn prepareInto(
         const comps = try a.alloc(PreparedComponent, ent.components.items.len);
         for (ent.components.items, 0..) |blob, ci| {
             const dec = try types.decodeComponent(a, blob);
-            for (overrides) |ov| {
+            for (overrides, 0..) |ov, oi| {
                 if (!std.mem.eql(u8, ov.local_id, ent.local_id) or ov.stable_id != dec.schema.stable_id) continue;
                 try engine.TypeRegistry.setField(dec.schema, dec.bytes, ov.field, ov.value);
+                applied[oi] = true;
             }
             comps[ci] = .{
                 .name = try std.fmt.allocPrint(a, "{s}.{s}", .{ dec.schema.namespace, dec.schema.name }),
@@ -586,24 +631,27 @@ fn prepareInto(
         const parent: ?u32 = if (ent.parent) |p| @intCast(base + prefab.indexOf(p).?) else base_parent;
         list.items[base + ei] = .{ .parent = parent, .components = comps };
     }
+    for (applied) |hit| if (!hit) return error.UnknownOverrideComponent;
 
     for (prefab.entities.items, 0..) |ent, ei| {
         const n = ent.nested orelse continue;
         const res = resolver orelse return error.UnknownPrefab;
         if (depth + 1 >= max_nesting_depth) return error.NestingTooDeep;
-        for (stack[0..depth]) |name| {
-            if (std.mem.eql(u8, name, n.prefab_name)) return error.NestedPrefabCycle;
-        }
         const sub = res.lookup(res.ctx, n.prefab_name) orelse return error.UnknownPrefab;
-        stack[depth] = n.prefab_name;
-        try prepareInto(a, types, sub, n.overrides, resolver, asset_resolver, list, @intCast(base + ei), stack, depth + 1);
+        for (path[0 .. depth + 1]) |ancestor| {
+            if (ancestor == sub) return error.NestedPrefabCycle;
+        }
+        path[depth + 1] = sub;
+        try prepareInto(a, types, sub, n.overrides, resolver, asset_resolver, list, @intCast(base + ei), path, depth + 1);
     }
 }
 
 /// Builds the instance plan for `prefab` (decode, migrate, override, expand nested prefabs).
 /// Does not touch any `World`. Declared asset dependencies require `asset_resolver` and must all
-/// resolve before a plan is returned. Errors include `UnknownOverrideTarget`, `UnknownSchema`,
-/// `MissingMigration`, `FieldNotFound`, `UnknownPrefab`, `MissingAssetDependency`,
+/// resolve before a plan is returned, including those of nested prefabs. Errors include
+/// `UnknownOverrideTarget` (an override names no entity of its prefab), `UnknownOverrideComponent`
+/// (the entity carries no component of the override's type), `UnknownSchema`, `MissingMigration`,
+/// `FieldNotFound`, `UnknownPrefab`, `MissingAssetResolver`, `MissingAssetDependency`,
 /// `NestedPrefabCycle`, `NestingTooDeep`, and `OutOfMemory`.
 pub fn prepare(
     allocator: std.mem.Allocator,
@@ -615,26 +663,72 @@ pub fn prepare(
     errdefer arena.deinit();
     const a = arena.allocator();
     var list: std.ArrayList(PreparedEntity) = .empty;
-    var stack: [max_nesting_depth][]const u8 = undefined;
-    stack[0] = "";
-    try prepareInto(a, types, prefab, opts.overrides, opts.resolver, opts.asset_resolver, &list, null, &stack, 0);
+    var path: [max_nesting_depth]*const Prefab = undefined;
+    path[0] = prefab;
+    try prepareInto(a, types, prefab, opts.overrides, opts.resolver, opts.asset_resolver, &list, null, &path, 0);
     return .{ .arena = arena, .entities = list.items, .top_level = prefab.entities.items.len };
 }
 
+/// The link function of `opts`: the caller's `link`, or `graphLink` when none is set.
+fn linkOf(opts: InstantiateOptions) LinkFn {
+    return opts.link orelse &graphLink;
+}
+
+/// True when `entities` has at least one root, that is an entity without a prefab-internal parent. Such a root is
+/// the one that `root_parent` applies to. A nested prefab's roots have their anchor as parent, so they are not roots here.
+fn hasRoot(entities: []const PreparedEntity) bool {
+    for (entities) |pe| if (pe.parent == null) return true;
+    return false;
+}
+
+/// Decides how prefab roots treat `opts.root_parent` under `opts.external_refs`. Returns true when the roots link to
+/// it, false when they stay unlinked (no parent, or `clear`), and the error that rejects the reference otherwise.
+/// A dead parent is rejected: a caller that names a parent expects it to exist.
+fn linksToRootParent(world: *const engine.World, opts: InstantiateOptions) !bool {
+    const root = opts.root_parent orelse return false;
+    const alive = world.isAlive(root);
+    return switch (opts.external_refs) {
+        .keep_external => if (alive) true else error.InvalidEntity,
+        .clear => false,
+        .@"error" => if (alive) error.ExternalReference else error.StaleExternalReference,
+        .defer_resolution => error.DeferredResolutionUnsupported,
+    };
+}
+
+/// Links an instance entity to its parent in the same instance, or, when `parent` is null, a prefab root to
+/// `opts.root_parent` under `opts.external_refs`. The link goes through `linkOf(opts)`, which is `graphLink` by default,
+/// so the edge is the World's `ChildOf` relation. Errors are those of the link function and of `linksToRootParent`.
+pub fn linkChild(opts: InstantiateOptions, world: *engine.World, child: engine.EntityHandle, parent: ?engine.EntityHandle) anyerror!void {
+    if (parent) |p| return linkOf(opts)(opts.link_ctx, world, child, p);
+    if (try linksToRootParent(world, opts)) try linkOf(opts)(opts.link_ctx, world, child, opts.root_parent.?);
+}
+
+/// True when linking `entities` under `opts` creates any edge: an entity with a parent, or a root under `root_parent`.
+/// Streaming uses it to skip the link phase of a plan with nothing to link, when no custom link is set.
+pub fn hasLinks(entities: []const PreparedEntity, opts: InstantiateOptions) bool {
+    for (entities) |pe| if (pe.parent != null) return true;
+    return opts.root_parent != null and hasRoot(entities);
+}
+
 /// Applies a plan to `world`: registers component types, spawns and fills every entity, then links
-/// the hierarchy. Any failure despawns what was created, leaving the world unchanged.
+/// the hierarchy through `linkChild`. External references are decided before the first spawn. Any failure despawns what
+/// was created, leaving the world unchanged.
 pub fn commit(
     allocator: std.mem.Allocator,
     world: *engine.World,
     plan: *const Prepared,
     opts: InstantiateOptions,
 ) !Instance {
+    // A prefab has no loader that owns a pending list, so a deferred external parent is refused before any change.
+    if (opts.external_refs == .defer_resolution) return error.DeferredResolutionUnsupported;
     // Register every component type up front: the only step that can add pools.
     for (plan.entities) |pe| {
         for (pe.components) |c| {
             _ = try world.registerComponentDesc(.{ .name = c.name, .size = c.size, .alignment = 16, .schema_version = 1 });
         }
     }
+    // A rejected external parent must change nothing, so it is checked before anything is spawned.
+    if (hasRoot(plan.entities)) _ = try linksToRootParent(world, opts);
 
     const handles = try allocator.alloc(engine.EntityHandle, plan.entities.len);
     errdefer allocator.free(handles);
@@ -651,14 +745,9 @@ pub fn commit(
         }
     }
 
-    if (opts.link) |link| {
-        for (plan.entities, 0..) |pe, i| {
-            if (pe.parent) |p| {
-                try link(opts.link_ctx, world, handles[i], handles[p]);
-            } else if (opts.root_parent) |rp| {
-                try link(opts.link_ctx, world, handles[i], rp);
-            }
-        }
+    for (plan.entities, 0..) |pe, i| {
+        const parent: ?engine.EntityHandle = if (pe.parent) |p| handles[p] else null;
+        try linkChild(opts, world, handles[i], parent);
     }
     return .{ .allocator = allocator, .handles = handles };
 }
