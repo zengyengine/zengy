@@ -25,6 +25,12 @@ Gameplay packages, rendering extractors, physics synchronization, and UI binding
    - Preserve deterministic hook ordering and extend `on_add`, `on_insert`, `on_replace`, `on_remove`, and `on_despawn` + `required_components` dependency propagation in A01 without bypassing `CommandBuffer` safety.
    - `ObserverRegistry` (`src/core/observers.zig`) and `EventBus` (`src/core/events.zig`) remain the reactive event substrates alongside `MessageQueue(T)`.
 
+5. **Default Query Filters: Disabling Components and Visibility Gates (0.5):**
+   - A query skips an entity when it holds a disabling component or sits behind an inactive `VisibilityGate`. `Disabled` is the built-in disabling component; `World.registerDisablingComponent(T)` adds others (bounded by `max_disabling_components`), for example a prefab prototype marker.
+   - The two filters answer different needs. A disabling component hides one entity and costs a structural insert or remove. A gate hides a whole staged group and opens it with one atomic store, which streaming needs.
+   - Naming a disabling component in any query term lifts its filter. `.allow = .{T, ...}` lifts filters without other effect, and `.allow = .{VisibilityGate}` lifts the gate filter. `World.isQueryable(entity)` reports whether a default query can match an entity.
+   - Direct access (`get`, `has`), relationships, clones and world serialization ignore disabling components. Disabling an entity does not disable its children.
+
 ## Zig Adaptation vs. Bevy `v0.19.0`
 
 | Aspect | Bevy `v0.19.0` Mechanism | Zengy / Zig Adaptation |
@@ -33,6 +39,7 @@ Gameplay packages, rendering extractors, physics synchronization, and UI binding
 | Borrow checking | Rust static lifetimes + runtime `WorldCell` / `Access` | Static `access.components(.{...})` hints for scheduler conflict detection + explicit `row.read(T)`/`row.write(T)` |
 | Hooks / Required components | `ComponentHooks` & `#[require(T)]` attribute macro | `ComponentDescriptor` (`hooks`, `required_components`) registered at `registerComponentWithDescriptor` / module `build` |
 | Deferred mutations | `Commands` queue flushed between schedules | Explicit `CommandBuffer` with arena-backed command slices flushed by `Scheduler` barriers |
+| Entity disabling | `Disabled` + `DefaultQueryFilters`, lifted by `Allow<T>` or by naming `T` | `Disabled` + `World.registerDisablingComponent`, lifted by `.allow` or by naming `T`; `VisibilityGate` is a second default filter for staged groups |
 
 ## Contracts & Invariants
 

@@ -64,7 +64,9 @@ pub const EntityHandle = packed struct(u64) {
 };
 
 /// Shared query-visibility gate for entities staged as one logical activation group.
-/// The gate filters ECS queries only. Relationship edges, relationship traversal, cycle checks and entity clones
+/// It is one of the two default query filters, beside disabling components such as `Disabled`: a gate hides a
+/// whole group and opens it with one store, a disabling component hides one entity. A query that lists
+/// `VisibilityGate` in `.allow` also sees entities behind inactive gates. The gate filters ECS queries only. Relationship edges, relationship traversal, cycle checks and entity clones
 /// ignore it, so a hidden entity keeps and traverses its edges. Change `active` only at a scheduler boundary;
 /// query readers use acquire loads.
 pub const VisibilityGate = struct {
@@ -80,6 +82,19 @@ pub const VisibilityGate = struct {
         return @atomicLoad(bool, &self.active, .acquire);
     }
 };
+
+/// Marker component that disables an entity: default queries skip every entity holding it.
+///
+/// Insert it (`World.set(entity, Disabled, .{})` or `CommandBuffer`) to take an entity out of every system
+/// that does not ask for disabled entities, and remove it to bring the entity back. The entity stays alive:
+/// handles, direct access (`get`, `getConst`, `has`), relationships, clones and world serialization are not
+/// affected, and its children are not disabled with it. A query sees disabled entities only when it names
+/// `Disabled` in a term (`read`, `write`, `optional`, `any_of`, `without`, `added`, `changed`) or in `allow`.
+/// `Disabled` is the built-in disabling component; `World.registerDisablingComponent` adds others.
+pub const Disabled = struct {};
+
+/// Most disabling components a World tracks, `Disabled` included.
+pub const max_disabling_components = 8;
 
 /// Persistent 128-bit entity identifier preserved across scene snapshots.
 pub const EntityGuid = u128;
@@ -454,6 +469,10 @@ pub const World = struct {
     /// Tick after which `.added`/`.changed` query filters match. The scheduler sets this to the
     /// running system's previous run tick; outside systems it is 0 (everything counts as new).
     query_since: u64 = 0,
+    /// Components that hide an entity from default queries (`registerDisablingComponent`). `Disabled` is
+    /// always the first entry. Pools are looked up when a query opens, so a type need not be registered yet.
+    disabling_components: [max_disabling_components]ComponentTypeId = initialDisablingComponents(),
+    disabling_component_count: usize = 1,
 
     /// Initializes an empty `World` tagged with `id.index & 0xFF` and starting at tick `1`.
     pub fn init(allocator: std.mem.Allocator, id: WorldId) World {
@@ -1083,6 +1102,57 @@ pub const World = struct {
         if (!self.isAlive(entity)) return false;
         const gate = self.visibility_gates.items[entity.index] orelse return true;
         return gate.isActive();
+    }
+
+    fn initialDisablingComponents() [max_disabling_components]ComponentTypeId {
+        var ids: [max_disabling_components]ComponentTypeId = @splat(0);
+        ids[0] = comptimeTypeId(Disabled);
+        return ids;
+    }
+
+    /// Adds `T` to the components that hide an entity from default queries, like `Disabled`. Use it for
+    /// marker components such as a prefab prototype or an editor-only entity. Registering a type twice is a
+    /// no-op. Fails with `error.TooManyDisablingComponents` past `max_disabling_components`. Change it only
+    /// when no query is open: it is read when a query opens.
+    pub fn registerDisablingComponent(self: *World, comptime T: type) !void {
+        try self.registerDisablingComponentRaw(comptimeTypeId(T));
+    }
+
+    /// Type-id variant of `registerDisablingComponent` for dynamically registered components.
+    pub fn registerDisablingComponentRaw(self: *World, tid: ComponentTypeId) !void {
+        try self.checkMutable();
+        if (self.isDisablingComponent(tid)) return;
+        if (self.disabling_component_count == max_disabling_components) return error.TooManyDisablingComponents;
+        self.disabling_components[self.disabling_component_count] = tid;
+        self.disabling_component_count += 1;
+    }
+
+    /// Returns whether `tid` hides entities from default queries.
+    pub fn isDisablingComponent(self: *const World, tid: ComponentTypeId) bool {
+        return std.mem.indexOfScalar(ComponentTypeId, self.disablingComponents(), tid) != null;
+    }
+
+    /// Component types that hide an entity from default queries, `Disabled` first.
+    pub fn disablingComponents(self: *const World) []const ComponentTypeId {
+        return self.disabling_components[0..self.disabling_component_count];
+    }
+
+    /// Returns true when a live entity holds `Disabled` or another disabling component. Does not look at
+    /// visibility gates; see `isQueryable`.
+    pub fn isDisabled(self: *const World, entity: EntityHandle) bool {
+        if (!self.isAlive(entity)) return false;
+        for (self.disablingComponents()) |tid| {
+            const pool = self.pools.get(tid) orelse continue;
+            if (pool.has(entity)) return true;
+        }
+        return false;
+    }
+
+    /// Returns true when a default query (one that allows nothing) can match a live entity: its visibility gate,
+    /// if any, is active and it holds no disabling component. Both are default query filters: a gate hides a
+    /// group of staged entities at once, a disabling component hides one entity.
+    pub fn isQueryable(self: *const World, entity: EntityHandle) bool {
+        return self.isVisible(entity) and !self.isDisabled(entity);
     }
 
     /// Reassigns a live entity to a visibility gate, or detaches it with null.
@@ -1962,8 +2032,13 @@ const ComponentWritePlan = struct {
     }
 };
 
-/// Builds an ECS query iterator type over `spec` (`write`, `read`, `without`, `added`, `changed`, `optional`, `any_of`).
-/// Active queries increment `World.active_queries` until `deinit()`, blocking structural world mutations.
+/// Builds an ECS query iterator type over `spec` (`write`, `read`, `without`, `added`, `changed`, `optional`, `any_of`,
+/// `allow`). Active queries increment `World.active_queries` until `deinit()`, blocking structural world mutations.
+///
+/// Default filters: a query skips entities behind an inactive `VisibilityGate` and entities holding `Disabled` or
+/// another disabling component (`World.registerDisablingComponent`). Naming a disabling component in any term
+/// lifts its filter. `.allow = .{T, ...}` lifts filters without other effect: list a disabling component to see
+/// entities that hold it, or `VisibilityGate` to also see entities behind inactive gates.
 pub fn Query(comptime spec: anytype) type {
     const write_types = if (@hasField(@TypeOf(spec), "write")) spec.write else .{};
     const read_types = if (@hasField(@TypeOf(spec), "read")) spec.read else .{};
@@ -1977,7 +2052,25 @@ pub fn Query(comptime spec: anytype) type {
     const optional_types = if (@hasField(@TypeOf(spec), "optional")) spec.optional else .{};
     // `.any_of = .{A, B}` matches when the entity has at least one listed component.
     const any_of_types = if (@hasField(@TypeOf(spec), "any_of")) spec.any_of else .{};
+    // `.allow = .{T, ...}` lifts the default filter for each listed disabling component, or for visibility
+    // gates when it lists `VisibilityGate`, without requiring or excluding anything.
+    const allow_types = if (@hasField(@TypeOf(spec), "allow")) spec.allow else .{};
     const total_terms = write_types.len + read_types.len;
+    const mentioned_types = write_types ++ read_types ++ without_types ++ added_types ++ changed_types ++
+        optional_types ++ any_of_types ++ allow_types;
+    const allows_hidden = comptime blk: {
+        for (allow_types) |T| {
+            if (T == VisibilityGate) break :blk true;
+        }
+        break :blk false;
+    };
+    // Type ids of every component the query names; a disabling component among them is not filtered.
+    const mentioned_ids = comptime blk: {
+        var ids: [mentioned_types.len]ComponentTypeId = undefined;
+        for (mentioned_types, 0..) |T, i| ids[i] = World.comptimeTypeId(T);
+        const frozen = ids;
+        break :blk frozen;
+    };
 
     return struct {
         const Self = @This();
@@ -2087,7 +2180,13 @@ pub fn Query(comptime spec: anytype) type {
         write_tick: u64,
         cursor: usize,
         active: bool = true,
+        /// True when `disabled_pools` holds at least one pool; `next` reads it once per call.
+        has_disabled_pools: bool = false,
         any_of_pool_cursor: usize = 0,
+        /// Number of entries of `disabled_pools` in use. Zero in the common case.
+        disabled_pool_count: usize = 0,
+        /// Non-empty pools of disabling components this query filters out; see `World.disablingComponents`.
+        disabled_pools: [max_disabling_components]*ComponentPool = undefined,
 
         /// Opens a query using `world`'s current `query_since` and `tick`. Caller must call `deinit()`.
         pub fn init(world: *World) !Self {
@@ -2153,8 +2252,23 @@ pub fn Query(comptime spec: anytype) type {
                 any_pools[idx] = world.pools.get(World.comptimeTypeId(T));
             }
 
+            // Resolved once per query. Membership cannot change while the query is open (structural
+            // mutation is rejected), so an empty pool here stays empty and can be skipped.
+            var dis_pools: [max_disabling_components]*ComponentPool = undefined;
+            var dis_count: usize = 0;
+            for (world.disablingComponents()) |tid| {
+                if (std.mem.indexOfScalar(ComponentTypeId, &mentioned_ids, tid) != null) continue;
+                const pool = world.pools.get(tid) orelse continue;
+                if (pool.dense_entities.items.len == 0) continue;
+                dis_pools[dis_count] = pool;
+                dis_count += 1;
+            }
+
             _ = @atomicRmw(u32, &world.active_queries, .Add, 1, .acq_rel);
             return .{
+                .disabled_pools = dis_pools,
+                .disabled_pool_count = dis_count,
+                .has_disabled_pools = dis_count != 0,
                 .world = world,
                 .driver_pool = if (missing) null else smallest,
                 .write_pools = w_pools,
@@ -2187,7 +2301,14 @@ pub fn Query(comptime spec: anytype) type {
         }
 
         fn filtersMatch(self: *const Self, entity: EntityHandle) bool {
-            if (!self.world.isVisible(entity)) return false;
+            if (self.has_disabled_pools and self.anyDisabledPoolHas(entity)) return false;
+            return self.filtersMatchExceptDisabled(entity);
+        }
+
+        inline fn filtersMatchExceptDisabled(self: *const Self, entity: EntityHandle) bool {
+            if (comptime allows_hidden) {
+                if (!self.world.isAlive(entity)) return false;
+            } else if (!self.world.isVisible(entity)) return false;
             inline for (0..without_types.len) |idx| {
                 if (self.without_pools[idx]) |pool| {
                     if (pool.has(entity)) return false;
@@ -2209,6 +2330,14 @@ pub fn Query(comptime spec: anytype) type {
                 if (!has_any) return false;
             }
             return true;
+        }
+
+        // Inline: an out-of-line call on the row path measured slower for every row, even when it was never taken.
+        inline fn anyDisabledPoolHas(self: *const Self, entity: EntityHandle) bool {
+            for (self.disabled_pools[0..self.disabled_pool_count]) |pool| {
+                if (pool.has(entity)) return true;
+            }
+            return false;
         }
 
         fn rowForEntity(self: *Self, entity: EntityHandle) ?Row {
@@ -2439,6 +2568,8 @@ pub fn Query(comptime spec: anytype) type {
                 return self.nextAnyOfOnly();
             }
             const driver = self.driver_pool orelse return null;
+            // Read once per call: the common case has no disabled pool, so skipped rows test a local, not the query.
+            const check_disabled = self.has_disabled_pools;
 
             while (self.cursor < driver.dense_entities.items.len) {
                 const driver_dense: u32 = @intCast(self.cursor);
@@ -2447,7 +2578,8 @@ pub fn Query(comptime spec: anytype) type {
 
                 var w_dense: [write_types.len]u32 = undefined;
                 var r_dense: [read_types.len]u32 = undefined;
-                if (!self.filtersMatch(entity)) continue;
+                if (!self.filtersMatchExceptDisabled(entity)) continue;
+                if (check_disabled and self.anyDisabledPoolHas(entity)) continue;
 
                 var matches = true;
 
