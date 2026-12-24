@@ -92,6 +92,8 @@ pub const AppState = app.AppState;
 pub const World = world.World;
 /// Shared visibility gate for entities staged before atomic region activation.
 pub const VisibilityGate = world.VisibilityGate;
+/// Marker component that hides an entity from default queries; see `World.registerDisablingComponent`.
+pub const Disabled = world.Disabled;
 pub const WorldId = world.WorldId;
 pub const EntityHandle = world.EntityHandle;
 pub const EntityGuid = world.EntityGuid;

@@ -133,6 +133,8 @@ pub const AppConfig = core.AppConfig;
 pub const World = core.World;
 /// Shared visibility gate for entities staged before atomic region activation.
 pub const VisibilityGate = core.VisibilityGate;
+/// Marker component that hides an entity from default queries.
+pub const Disabled = core.Disabled;
 /// Entity handle type.
 pub const EntityHandle = core.EntityHandle;
 /// Scheduler system context.
