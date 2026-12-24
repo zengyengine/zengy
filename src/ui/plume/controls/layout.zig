@@ -212,6 +212,7 @@ pub fn addTabCloseButton(
     tree.nodes.items[close].style.height = 18;
     tree.nodes.items[close].style.min_height = 18;
     tree.nodes.items[tab].style.padding_edges = .{ .left = 10, .right = 26, .top = 4, .bottom = 4 };
+    tree.nodes.items[tab].style.fit_text = true;
     try mgr.addSync(CloseSync, meta.node, .{ .tab = handles.tabs[index] }, CloseSync.run);
     return meta.node;
 }
@@ -263,6 +264,7 @@ pub fn addTabBadge(
     for (tree.nodes.items[tab].children.items) |c| closable = closable or tree.nodes.items[c].kind == .button;
     const right: f32 = if (closable) 22 else 4;
     tree.nodes.items[tab].style.padding_edges = .{ .left = 10, .right = right + 30, .top = 4, .bottom = 4 };
+    tree.nodes.items[tab].style.fit_text = true;
     return tree.createNode(tab, .{
         .id = "",
         .kind = .label,

@@ -264,7 +264,7 @@ pub fn syncCommandPalette(
     th: *const theme.UiTheme,
     cp: *CommandPaletteHandles,
 ) void {
-    if (input.modifiers.ctrl and input.wasKeyPressed(window.KeyCode.a + 10)) { // 'K' = 4 + 10 = 14
+    if (input.modifiers.isShortcut() and input.wasKeyPressed(window.KeyCode.a + 10)) { // 'K' = 4 + 10 = 14
         cp.open = !cp.open;
     }
     if (cp.open and !cp.was_open) {

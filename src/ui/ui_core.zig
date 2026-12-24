@@ -390,6 +390,9 @@ pub const UiStyle = struct {
     font_handle: ?fonts.FontHandle = null,
     font_size_px: ?f32 = null,
     text_align: TextAlign = .left,
+    /// In a row, size an `.auto` width label or button to its own text and padding even when it
+    /// has children, such as an absolutely positioned close button.
+    fit_text: bool = false,
     text_overflow: TextOverflow = .clip,
     text_shadow: ?ShadowSpec = null,
     shader_effect_id: u32 = 0,
@@ -1276,7 +1279,7 @@ pub const UiTree = struct {
 
     fn estimateAutoRowChildWidth(self: *const UiTree, c_idx: usize, inner_w: f32) ?f32 {
         const c_node = &self.nodes.items[c_idx];
-        if (c_node.children.items.len != 0) return null;
+        if (c_node.children.items.len != 0 and !c_node.style.fit_text) return null;
         if (self.measure_hook) |mh| {
             if (self.idOf(c_idx)) |nid| {
                 if (mh(self.hook_ctx, self, nid, inner_w, std.math.inf(f32))) |measured| {
@@ -2233,6 +2236,8 @@ pub const UiTree = struct {
         self.allocator.free(node.text);
         node.text = next;
         self.text_cursor = pos + input_text.len;
+        // An anchor left by a click would turn the edit into a selection.
+        self.selection_anchor = null;
         self.caret_phase = 0.0;
         self.clearPreedit();
         return true;
@@ -2253,6 +2258,8 @@ pub const UiTree = struct {
         node.text = next;
         self.text_cursor = start;
         self.caret_phase = 0.0;
+        // An anchor left by a click would turn the edit into a selection.
+        self.selection_anchor = null;
         self.clearPreedit();
         return true;
     }
@@ -2272,6 +2279,8 @@ pub const UiTree = struct {
         node.text = next;
         self.text_cursor = pos;
         self.caret_phase = 0.0;
+        // An anchor left by a click would turn the edit into a selection.
+        self.selection_anchor = null;
         self.clearPreedit();
         return true;
     }

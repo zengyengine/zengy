@@ -158,8 +158,7 @@ pub const TextEditState = struct {
         if (composing and input.last_text_len == 0) return out;
         const mod = input.modifiers;
 
-        // `AltGr` reports as `Ctrl+Alt` and types characters; it is not a shortcut.
-        const shortcut = mod.ctrl and !mod.alt;
+        const shortcut = mod.isShortcut();
         if (shortcut and input.wasKeyPressed(window.KeyCode.a)) {
             _ = tree.selectAll();
             return out;

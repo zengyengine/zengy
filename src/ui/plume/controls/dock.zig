@@ -30,7 +30,13 @@ pub const Dock = struct {
     const Group = struct { items: [max_panels]u8 = undefined, count: u8 = 0, active: u8 = 0 };
     const Split = struct { stacked: bool, ratio: f32, a: u8, b: u8 };
     const Node = union(enum) { free, group: Group, split: Split };
-    const Panel = struct { title: []const u8 = "", content: ui_core.UiNodeId = undefined, tab: ?ui_core.UiNodeId = null };
+    const Panel = struct {
+        title: []const u8 = "",
+        content: ui_core.UiNodeId = undefined,
+        tab: ?ui_core.UiNodeId = null,
+        closable: bool = false,
+        close_button: ?ui_core.UiNodeId = null,
+    };
 
     tree: *ui_core.UiTree,
     mgr: *ui_widgets.WidgetManager,
@@ -141,29 +147,66 @@ pub const Dock = struct {
         self.dirty = true;
     }
 
-    /// Moves `panel` to the group holding `target`, as a tab or as a new region on one side.
-    pub fn move(self: *Dock, panel: u8, target: u8, zone: Zone) !void {
-        var source = self.groupOf(panel) orelse return error.UnknownPanel;
-        var dest = self.groupOf(target) orelse return error.UnknownPanel;
-        // A lone panel cannot split away from itself.
-        if (source == dest and (zone == .center or self.nodes[source].group.count == 1)) return;
+    /// Shows or hides the close button of `panel`. Closing from it, by middle-clicking the tab or
+    /// with `Delete` on the focused tab emits `.close_requested` on the content node, after the
+    /// panel has closed.
+    pub fn setClosable(self: *Dock, panel: u8, closable: bool) !void {
+        if (panel >= self.panel_count) return error.UnknownPanel;
+        self.panels[panel].closable = closable;
+        self.dirty = true;
+    }
 
+    /// Whether `panel` is currently part of the layout.
+    pub fn isOpen(self: *const Dock, panel: u8) bool {
+        return self.groupOf(panel) != null;
+    }
+
+    /// Removes `panel` from the layout. Its content is kept and `open` brings it back.
+    pub fn close(self: *Dock, panel: u8) !void {
+        const source = self.groupOf(panel) orelse return error.UnknownPanel;
+        _ = self.detach(panel, source);
+        self.dirty = true;
+    }
+
+    /// Brings a closed panel back as the active tab of the first group.
+    pub fn open(self: *Dock, panel: u8) !void {
+        if (panel >= self.panel_count) return error.UnknownPanel;
+        if (!self.isOpen(panel)) {
+            const group = &self.nodes[self.firstGroup(self.root)].group;
+            group.items[group.count] = panel;
+            group.count += 1;
+        }
+        try self.activate(panel);
+    }
+
+    /// Takes `panel` out of group `source`, collapsing the group when it empties. Returns the
+    /// nodes that changed place as `.{ from, to }`, so callers can follow a moved group.
+    fn detach(self: *Dock, panel: u8, source: u8) ?[2]u8 {
         const group = &self.nodes[source].group;
         const at = std.mem.indexOfScalar(u8, group.items[0..group.count], panel).?;
         std.mem.copyForwards(u8, group.items[at .. group.count - 1], group.items[at + 1 .. group.count]);
         group.count -= 1;
         group.active = @min(group.active, group.count -| 1);
+        if (group.count > 0) return null;
+        // The last group stays, empty; otherwise the sibling takes the place of the parent split.
+        const parent = self.parentOf(source) orelse return null;
+        const split = self.nodes[parent].split;
+        const sibling = if (split.a == source) split.b else split.a;
+        self.nodes[parent] = self.nodes[sibling];
+        self.nodes[sibling] = .free;
+        self.nodes[source] = .free;
+        return .{ sibling, parent };
+    }
 
-        if (group.count == 0) {
-            // The sibling takes the place of the parent split.
-            const parent = self.parentOf(source).?;
-            const split = self.nodes[parent].split;
-            const sibling = if (split.a == source) split.b else split.a;
-            self.nodes[parent] = self.nodes[sibling];
-            self.nodes[sibling] = .free;
-            self.nodes[source] = .free;
-            if (dest == sibling) dest = parent;
-            source = parent;
+    /// Moves `panel` to the group holding `target`, as a tab or as a new region on one side.
+    pub fn move(self: *Dock, panel: u8, target: u8, zone: Zone) !void {
+        const source = self.groupOf(panel) orelse return error.UnknownPanel;
+        var dest = self.groupOf(target) orelse return error.UnknownPanel;
+        // A lone panel cannot split away from itself.
+        if (source == dest and (zone == .center or self.nodes[source].group.count == 1)) return;
+
+        if (self.detach(panel, source)) |moved| {
+            if (dest == moved[0]) dest = moved[1];
         }
 
         if (zone == .center) {
@@ -197,6 +240,7 @@ pub const Dock = struct {
         const host = tree.resolveId(self.host) orelse return error.InvalidNode;
         for (self.panels[0..self.panel_count]) |*panel| {
             panel.tab = null;
+            panel.close_button = null;
             if (tree.resolveId(panel.content)) |c| try tree.reparent(c, stash);
         }
         if (self.frame) |frame| {
@@ -255,6 +299,20 @@ pub const Dock = struct {
                     _ = try self.mgr.attach(meta.node, "", .{ .tabs = .{ .active_tab = i, .list = list } });
                     try sync.bind(self.mgr, self.th, tree, meta.node, .{ .tab = meta });
                     panel.tab = meta.node;
+                    if (panel.closable) {
+                        const tab = tree.resolveId(meta.node).?;
+                        const close_meta = try button.button(tree, self.mgr, self.th, tab, .{ .icon = .close_x, .variant = .plain });
+                        const close_node = &tree.nodes.items[tree.resolveId(close_meta.node).?];
+                        close_node.style.position = .absolute;
+                        close_node.style.right = 2;
+                        close_node.style.top = 2;
+                        close_node.style.width = 18;
+                        close_node.style.height = 18;
+                        close_node.style.min_height = 18;
+                        tree.nodes.items[tab].style.padding_edges = .{ .left = 10, .right = 26, .top = 4, .bottom = 4 };
+                        tree.nodes.items[tab].style.fit_text = true;
+                        panel.close_button = close_meta.node;
+                    }
                     if (i == group.active) {
                         if (tree.resolveId(panel.content)) |c| try tree.reparent(c, body);
                     }
@@ -294,12 +352,20 @@ pub const Dock = struct {
             };
         }
 
+        try self.closeRequested(input);
+
         if (input.wasMouseClicked(.left)) {
             self.drag_panel = null;
             if (tree.hitTest(input.mouse_x, input.mouse_y)) |hit| {
                 for (self.panels[0..self.panel_count], 0..) |panel, p| {
                     const tab = tree.resolveId(panel.tab orelse continue) orelse continue;
                     if (!tree.isInSubtree(hit, tab)) continue;
+                    // A press on the close button must not start a drag.
+                    if (panel.close_button) |c| {
+                        if (tree.resolveId(c)) |ci| {
+                            if (tree.isInSubtree(hit, ci)) continue;
+                        }
+                    }
                     self.drag_panel = @intCast(p);
                     self.drag_start = .{ input.mouse_x, input.mouse_y };
                 }
@@ -315,6 +381,22 @@ pub const Dock = struct {
             }
         }
         try self.rebuild();
+    }
+
+    fn closeRequested(self: *Dock, input: *const window.InputService) !void {
+        const tree = self.tree;
+        const middle = if (input.wasMouseClicked(.middle)) tree.hitTest(input.mouse_x, input.mouse_y) else null;
+        for (self.panels[0..self.panel_count], 0..) |panel, p| {
+            const tab = tree.resolveId(panel.tab orelse continue) orelse continue;
+            if (!panel.closable) continue;
+            var wanted = if (panel.close_button) |c| self.mgr.activated(c) else false;
+            if (middle) |hit| wanted = wanted or tree.isInSubtree(hit, tab);
+            if (tree.focused_node == tab and input.wasKeyPressed(window.KeyCode.delete)) wanted = true;
+            if (!wanted) continue;
+            try self.close(@intCast(p));
+            try self.mgr.event_queue.push(.{ .node = panel.content, .payload = .{ .close_requested = {} } });
+            return;
+        }
     }
 
     fn drop(self: *Dock, panel: u8, x: f32, y: f32) !void {

@@ -516,14 +516,16 @@ pub fn virtualKeyboard(
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
-    const rows = [3][]const []const u8{
+    const rows = [_][]const []const u8{
+        &.{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "0" },
         &.{ "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P" },
         &.{ "A", "S", "D", "F", "G", "H", "J", "K", "L" },
         &.{ "Z", "X", "C", "V", "B", "N", "M", "<-" },
+        &.{ ",", ".", "-", "_", "/", "@", ":", "(", ")", "'" },
+        &.{ "shift", "space" },
     };
-    const extra = [_][]const u8{ "shift", "space" };
     var typing = KeyboardSync{};
-    for (rows ++ [_][]const []const u8{&extra}) |keys| {
+    for (rows) |keys| {
         const r = try tree.createNode(root, .{
             .id = "",
             .kind = .panel,
@@ -549,7 +551,7 @@ pub fn virtualKeyboard(
 const KeyboardSync = struct {
     const Key = struct { node: ui_core.UiNodeId, label: []const u8 };
 
-    keys: [29]Key = undefined,
+    keys: [49]Key = undefined,
     count: usize = 0,
     target: ?ui_core.UiNodeId = null,
     cursor: usize = 0,
@@ -598,7 +600,7 @@ const KeyboardSync = struct {
             var typed = [1]u8{if (std.mem.eql(u8, label, "space")) ' ' else std.ascii.toLower(label[0])};
             if (self.shift) typed[0] = std.ascii.toUpper(typed[0]);
             self.shift = false;
-            if (field.numeric_only) return;
+            if (field.numeric_only and !std.ascii.isDigit(typed[0]) and typed[0] != '.' and typed[0] != '-') return;
             if (field.hex_only and !std.ascii.isHex(typed[0])) return;
             changed = try tree.deleteSelection();
             if (tree.nodes.items[idx].text.len < field.max_len) changed = try tree.handleTextInput(&typed) or changed;

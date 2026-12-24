@@ -518,7 +518,7 @@ pub const WidgetManager = struct {
             .ctrl = input.modifiers.ctrl,
             .alt = input.modifiers.alt,
             .modifiers = mods,
-            .text = if (!input.modifiers.ctrl and input.last_text_len > 0) input.last_text[0..input.last_text_len] else "",
+            .text = if (!input.modifiers.isShortcut() and input.last_text_len > 0) input.last_text[0..input.last_text_len] else "",
         };
     }
 
@@ -694,7 +694,7 @@ pub const WidgetManager = struct {
             }
         }
 
-        if (!self.last_edit_consumed_undo and input.modifiers.ctrl) {
+        if (!self.last_edit_consumed_undo and input.modifiers.isShortcut()) {
             if (!input.modifiers.shift and input.wasKeyPressed(window.KeyCode.z)) {
                 try self.applyGlobalUndo(&rt.tree);
             } else if (input.wasKeyPressed(window.KeyCode.y) or (input.modifiers.shift and input.wasKeyPressed(window.KeyCode.z))) {
@@ -879,7 +879,7 @@ pub const WidgetManager = struct {
         }
 
         // Global editor/widget Undo (Ctrl+Z) and Redo (Ctrl+Y / Ctrl+Shift+Z) when not consumed by active text edit.
-        if (!self.last_edit_consumed_undo and input.modifiers.ctrl) {
+        if (!self.last_edit_consumed_undo and input.modifiers.isShortcut()) {
             if (!input.modifiers.shift and input.wasKeyPressed(window.KeyCode.z)) {
                 try self.applyGlobalUndo(tree);
             } else if (input.wasKeyPressed(window.KeyCode.y) or (input.modifiers.shift and input.wasKeyPressed(window.KeyCode.z))) {

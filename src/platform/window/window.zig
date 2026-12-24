@@ -78,6 +78,12 @@ pub const KeyModifiers = packed struct(u8) {
     alt: bool = false,
     super: bool = false,
     _pad: u4 = 0,
+
+    /// Whether these modifiers mean a `Ctrl` shortcut. `AltGr` reports as `Ctrl+Alt` on Windows
+    /// and types characters, so it is not one.
+    pub fn isShortcut(self: KeyModifiers) bool {
+        return self.ctrl and !self.alt;
+    }
 };
 
 /// Standard SDL-aligned physical scancode constants for cross-package UI navigation.

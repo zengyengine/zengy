@@ -56,6 +56,11 @@ be resized; a second click selects a word and a third the whole field; the virtu
 into the last focused text input. `tabStrip`, `dockPanel` and `splitPaneHorizontal` now act on
 their own instead of only drawing.
 
+Dock panels can be closable and reopened (`Dock.setClosable`, `close`, `open`, `isOpen`), and the
+virtual keyboard has digits and punctuation. `KeyModifiers.isShortcut` excludes `AltGr` from all
+`Ctrl` shortcuts. `UiStyle.fit_text` lets a button with absolute children keep its text width in a
+row.
+
 ## Breaking changes
 
 - `splitPaneHorizontal` takes the `WidgetManager`, after the tree.

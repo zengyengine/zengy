@@ -29,6 +29,18 @@ const Models = struct {
 
 var models: Models = .{};
 
+/// Shows `target` when the node it is registered on is activated.
+const ShowOnActivate = struct {
+    target: ui_core.UiNodeId,
+
+    fn run(self: *ShowOnActivate, ctx: *const ui_widgets.SyncContext, node: ?ui_core.UiNodeId) void {
+        if (!ctx.manager.activated(node.?)) return;
+        const idx = ctx.tree.resolveId(self.target) orelse return;
+        ctx.tree.nodes.items[idx].style.visible = true;
+        ctx.tree.markLayoutDirty();
+    }
+};
+
 const State = struct {
     app: *engine.App,
     gfx: *graphics.GraphicsDeviceService,
@@ -98,6 +110,10 @@ fn buildUi(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *ui_plume.
     try models.dock.move(inspector.panel, scene.panel, .right);
     try models.dock.move(console.panel, scene.panel, .bottom);
     try models.dock.move(assets.panel, console.panel, .center);
+    const input_panel = try models.dock.addPanel("Input");
+    try models.dock.move(input_panel.panel, console.panel, .center);
+    try models.dock.setClosable(input_panel.panel, true);
+    try models.dock.setClosable(assets.panel, true);
     try models.dock.activate(console.panel);
     try models.dock.rebuild();
 
@@ -121,6 +137,18 @@ fn buildUi(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *ui_plume.
     models.gradient = editor.Gradient.between(.{ .r = 0.1, .g = 0.2, .b = 0.8, .a = 1 }, .{ .r = 1, .g = 0.6, .b = 0.1, .a = 1 });
     const tint = try editor.propertyRow(tree, mgr, th, insp, "Tint ramp", .higher);
     _ = try editor.gradientEditor(tree, mgr, th, tint.value, &models.gradient, 220, 32, "tint", .higher);
+
+    _ = try ui_plume.controls.inputs.textInput(tree, mgr, th, input_panel.content, .{ .text = "", .placeholder = "Type here", .level = .higher });
+    var tabs = try layout.tabView(tree, mgr, th, input_panel.content, &.{ "Keys", "Notes" }, 0, "input-tabs", .base);
+    try layout.enableTabReorder(mgr, &tabs);
+    _ = try tooling.virtualKeyboard(tree, mgr, th, tabs.panels[0], "vk", .higher);
+
+    const about = try overlays.dialog(tree, th, "About", 320, 180, false);
+    try layout.makeMovable(tree, mgr, about);
+    _ = try layout.makeResizable(tree, mgr, th, about, .{ 240, 140 });
+    _ = try ui_plume.display.label(tree, about.body, th, .floating, "Plume editor demo", .main);
+    const about_item = try overlays.menuItem(tree, mgr, th, file, "About", "about");
+    try mgr.addSync(ShowOnActivate, about_item, .{ .target = about.backdrop }, ShowOnActivate.run);
 
     models.log.append(.info, "editor started");
     models.log.append(.warning, "material 'rock' has no normal map");

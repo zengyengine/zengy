@@ -738,12 +738,112 @@ test "virtual keyboard types into the last focused field and old widgets act" {
 
     try f.click(field);
     const top = f.tree.nodes.items[f.tree.nodes.items[kb].children.items[0]].children.items;
+    const letters = f.tree.nodes.items[f.tree.nodes.items[kb].children.items[1]].children.items;
+    const marks = f.tree.nodes.items[f.tree.nodes.items[kb].children.items[4]].children.items;
+    try f.click(f.tree.idOf(letters[0]).?);
     try f.click(f.tree.idOf(top[0]).?);
-    try f.click(f.tree.idOf(top[1]).?);
-    try testing.expectEqualStrings("qw", f.node(field).text);
+    try f.click(f.tree.idOf(marks[1]).?);
+    try testing.expectEqualStrings("q1.", f.node(field).text);
 
     try f.click(dock.tabs.tab_buttons[1].?.node);
     try testing.expect(f.tree.nodes.items[dock.bodies[1]].style.visible);
     try testing.expect(!f.tree.nodes.items[dock.bodies[0]].style.visible);
     try testing.expect(f.mgr.findByNode(f.tree.idOf(split.handle).?).?.behavior == .split_handle);
+}
+
+test "dock panels close from their tab and reopen" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 600, .height = 400, .direction = .column, .padding = 0, .gap = 0 } });
+    var dock: ui_plume.controls.dock.Dock = undefined;
+    try dock.init(f.tree, f.mgr, f.th, root);
+    const scene = try dock.addPanel("Scene");
+    const props = try dock.addPanel("Properties");
+    try dock.move(props.panel, scene.panel, .right);
+    try dock.setClosable(props.panel, true);
+    f.tree.layoutTree(800, 600);
+    f.input.beginFrame();
+    try f.frame();
+
+    try f.click(dock.panels[props.panel].close_button.?);
+    var told = false;
+    for (f.mgr.eventsSlice()) |ev| told = told or ev.payload == .close_requested;
+    try testing.expect(told);
+    try testing.expect(!dock.isOpen(props.panel));
+    try testing.expectEqual(@as(usize, 1), dock.groupCount());
+
+    try dock.open(props.panel);
+    f.input.beginFrame();
+    try f.frame();
+    try testing.expect(dock.isOpen(props.panel));
+
+    // Closing every panel leaves one empty group that panels can return to.
+    try dock.close(props.panel);
+    try dock.close(scene.panel);
+    f.input.beginFrame();
+    try f.frame();
+    try testing.expectEqual(@as(usize, 1), dock.groupCount());
+    try dock.open(scene.panel);
+    try testing.expect(dock.isOpen(scene.panel));
+}
+
+test "AltGr is not a shortcut" {
+    try testing.expect((window.KeyModifiers{ .ctrl = true }).isShortcut());
+    try testing.expect(!(window.KeyModifiers{ .ctrl = true, .alt = true }).isShortcut());
+}
+
+test "AltGr types characters into a text field" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 300 } });
+    const field = try ui_plume.controls.inputs.textInput(f.tree, f.mgr, f.th, root, .{ .text = "a" });
+    f.tree.layoutTree(800, 600);
+    try f.click(field);
+    f.input.beginFrame();
+    f.input.injectModifiers(.{ .ctrl = true, .alt = true });
+    f.input.injectText("@");
+    try f.frame();
+    try testing.expectEqualStrings("a@", f.node(field).text);
+}
+
+test "closable tabs keep their text width" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 600, .direction = .column } });
+    var tabs = try layout.tabView(f.tree, f.mgr, f.th, root, &.{ "same", "same" }, 0, "t", .base);
+    _ = try layout.addTabCloseButton(f.tree, f.mgr, f.th, &tabs, 1);
+    f.tree.layoutTree(800, 600);
+    const plain = f.node(tabs.tabs[0]).layout.width;
+    const closable = f.node(tabs.tabs[1]).layout.width;
+    // Only the room reserved for the button differs.
+    try testing.expectApproxEqAbs(plain + 16, closable, 0.5);
+}
+
+test "typing after a held click keeps every character" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 300 } });
+    const field = try ui_plume.controls.inputs.textInput(f.tree, f.mgr, f.th, root, .{ .text = "" });
+    f.tree.layoutTree(800, 600);
+    const r = f.node(field).layout;
+    f.input.beginFrame();
+    f.input.injectMouseMove(r.x + 5, r.y + 5);
+    f.input.injectMouseButton(.left, true);
+    try f.frame();
+    // A real click stays pressed for several frames.
+    f.input.beginFrame();
+    try f.frame();
+    f.input.beginFrame();
+    f.input.injectMouseButton(.left, false);
+    try f.frame();
+    for ([_][]const u8{ "h", "i" }) |c| {
+        f.input.beginFrame();
+        f.input.injectText(c);
+        try f.frame();
+    }
+    try testing.expectEqualStrings("hi", f.node(field).text);
 }
