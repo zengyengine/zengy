@@ -29,14 +29,15 @@ const Models = struct {
 
 var models: Models = .{};
 
-/// Shows `target` when the node it is registered on is activated.
+/// Shows or hides `target` when the node it is registered on is activated.
 const ShowOnActivate = struct {
     target: ui_core.UiNodeId,
+    visible: bool = true,
 
     fn run(self: *ShowOnActivate, ctx: *const ui_widgets.SyncContext, node: ?ui_core.UiNodeId) void {
         if (!ctx.manager.activated(node.?)) return;
         const idx = ctx.tree.resolveId(self.target) orelse return;
-        ctx.tree.nodes.items[idx].style.visible = true;
+        ctx.tree.nodes.items[idx].style.visible = self.visible;
         ctx.tree.markLayoutDirty();
     }
 };
@@ -147,6 +148,8 @@ fn buildUi(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *ui_plume.
     try layout.makeMovable(tree, mgr, about);
     _ = try layout.makeResizable(tree, mgr, th, about, .{ 240, 140 });
     _ = try ui_plume.display.label(tree, about.body, th, .floating, "Plume editor demo", .main);
+    const ok = try ui_plume.controls.button.button(tree, mgr, th, about.footer, .{ .label = "OK", .variant = .primary });
+    try mgr.addSync(ShowOnActivate, ok.node, .{ .target = about.backdrop, .visible = false }, ShowOnActivate.run);
     const about_item = try overlays.menuItem(tree, mgr, th, file, "About", "about");
     try mgr.addSync(ShowOnActivate, about_item, .{ .target = about.backdrop }, ShowOnActivate.run);
 

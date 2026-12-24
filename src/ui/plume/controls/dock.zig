@@ -309,6 +309,7 @@ pub const Dock = struct {
                         close_node.style.width = 18;
                         close_node.style.height = 18;
                         close_node.style.min_height = 18;
+                        close_node.style.min_width = 18;
                         tree.nodes.items[tab].style.padding_edges = .{ .left = 10, .right = 26, .top = 4, .bottom = 4 };
                         tree.nodes.items[tab].style.fit_text = true;
                         panel.close_button = close_meta.node;

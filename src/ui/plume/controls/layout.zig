@@ -211,6 +211,7 @@ pub fn addTabCloseButton(
     tree.nodes.items[close].style.width = 18;
     tree.nodes.items[close].style.height = 18;
     tree.nodes.items[close].style.min_height = 18;
+    tree.nodes.items[close].style.min_width = 18;
     tree.nodes.items[tab].style.padding_edges = .{ .left = 10, .right = 26, .top = 4, .bottom = 4 };
     tree.nodes.items[tab].style.fit_text = true;
     try mgr.addSync(CloseSync, meta.node, .{ .tab = handles.tabs[index] }, CloseSync.run);

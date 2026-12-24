@@ -47,7 +47,7 @@ const SdlState = struct {
     owns_sdl: bool,
     applied_text_input_area: ?window.TextInputArea = null,
     applied_cursor: window.CursorShape = .default,
-    cursors: [7]?*c.SDL_Cursor = .{ null, null, null, null, null, null, null },
+    cursors: [std.enums.values(window.CursorShape).len]?*c.SDL_Cursor = @splat(null),
     relative_mouse: bool = false,
 };
 

@@ -814,8 +814,11 @@ test "closable tabs keep their text width" {
     defer f.deinit();
     const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 600, .direction = .column } });
     var tabs = try layout.tabView(f.tree, f.mgr, f.th, root, &.{ "same", "same" }, 0, "t", .base);
-    _ = try layout.addTabCloseButton(f.tree, f.mgr, f.th, &tabs, 1);
+    const close = try layout.addTabCloseButton(f.tree, f.mgr, f.th, &tabs, 1);
     f.tree.layoutTree(800, 600);
+    const tab_rect = f.node(tabs.tabs[1]).layout;
+    const close_rect = f.node(close).layout;
+    try testing.expect(close_rect.x + close_rect.width <= tab_rect.x + tab_rect.width);
     const plain = f.node(tabs.tabs[0]).layout.width;
     const closable = f.node(tabs.tabs[1]).layout.width;
     // Only the room reserved for the button differs.
