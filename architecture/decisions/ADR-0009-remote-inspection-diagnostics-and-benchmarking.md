@@ -2,6 +2,7 @@
 
 - **Status:** Accepted (A00 Baseline); evolves in A09 and A10
 - **Milestone:** A00 (`A00.2`)
+- **Extended by:** [ADR-0013](./ADR-0013-observability-and-introspection.md) for metrics, profiling, introspection and the remote protocol
 
 ## Context
 

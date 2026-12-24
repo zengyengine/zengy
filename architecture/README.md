@@ -34,6 +34,9 @@ This directory holds the living architectural specification, system inventory, m
 | [ADR-0008](./decisions/ADR-0008-animation-and-ui-reactivity.md) | Animation, UI Core, Styling, and Reactivity | A00 / A08 | Accepted (A00 Baseline) |
 | [ADR-0009](./decisions/ADR-0009-remote-inspection-diagnostics-and-benchmarking.md) | Remote Inspection, Diagnostics, and Benchmarking | A00 / A09 / A10 | Accepted (A00 Baseline) |
 | [ADR-0010](./decisions/ADR-0010-sdk-abi-compatibility-and-release-governance.md) | SDK Compatibility, C ABI, Packaging, and Release Governance | A00–A11 | Accepted (A00 Baseline) |
+| [ADR-0011](./decisions/ADR-0011-render-plugin-extensibility.md) | Render Plugin Extensibility | 0.5 M01 | Proposed |
+| [ADR-0012](./decisions/ADR-0012-plume-editor-widget-foundation.md) | Plume Editor Widget Foundation | 0.5 | Proposed |
+| [ADR-0013](./decisions/ADR-0013-observability-and-introspection.md) | Observability and Introspection | 0.5 M02–M06 | Proposed |
 
 ## Milestone Roadmap & Verification Status (`A00`–`A11`)
 

@@ -15,6 +15,7 @@ This table is consumed by `tools/ci/check_architecture.py`. Keep it synchronized
 | `ui_core` | sdk | |
 | `scripting_host` | sdk | |
 | `dev_tools` | sdk | |
+| `observability` | sdk | |
 | `picking` | sdk | |
 | `log` | sdk | |
 | `window` | sdk | |

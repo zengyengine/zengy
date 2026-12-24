@@ -712,6 +712,11 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "dev_tools", .mod = dev_tools_mod },
     }, null);
 
+    // The observability example is a test root as well.
+    addModuleTest(b, test_step, "examples/observability/main.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "observability", .mod = observability_mod },
+    }, null);
     addModuleTest(b, test_step, "src/diagnostics/tests/observability_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "dev_tools", .mod = dev_tools_mod },

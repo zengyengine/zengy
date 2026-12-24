@@ -194,6 +194,21 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_headless_step = b.step("run-headless", "Run the headless ECS example (1000 entities)");
     run_headless_step.dependOn(&run_headless.step);
 
+    // Metrics, profiling and inspection of a headless app.
+    const observability_example_mod = b.createModule(.{
+        .root_source_file = b.path("examples/observability/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    observability_example_mod.addImport("engine", engine_mod);
+    observability_example_mod.addImport("observability", mods.observability_mod);
+    const observability_exe = b.addExecutable(.{ .name = "observability", .root_module = observability_example_mod });
+    b.installArtifact(observability_exe);
+    const run_observability = b.addRunArtifact(observability_exe);
+    run_observability.addPassthruArgs();
+    const run_observability_step = b.step("run-observability", "Run the headless metrics and profiling example");
+    run_observability_step.dependOn(&run_observability.step);
+
     // Native reflection example (A01): declarations, validated patches and the versioned codec.
     const reflection_mod = b.createModule(.{
         .root_source_file = b.path("examples/reflection/main.zig"),
