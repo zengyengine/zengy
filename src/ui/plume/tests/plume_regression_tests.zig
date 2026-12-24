@@ -638,3 +638,112 @@ test "automatic styling keeps application colours and one-shot variant changes" 
     try testing.expectEqualDeep(blue, f.node(second.node).style.bg_color);
     try testing.expectEqualDeep(red, f.node(custom.node).style.bg_color);
 }
+
+test "tabs reorder by dragging, request closing and follow the new order" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 600, .direction = .column } });
+    var tabs = try layout.tabView(f.tree, f.mgr, f.th, root, &.{ "a", "b", "c" }, 0, "t", .base);
+    const close = try layout.addTabCloseButton(f.tree, f.mgr, f.th, &tabs, 1);
+    _ = try layout.addTabBadge(f.tree, f.th, &tabs, 1, "3");
+    try layout.enableTabReorder(f.mgr, &tabs);
+    f.tree.layoutTree(800, 600);
+
+    const first = f.node(tabs.tabs[0]).layout;
+    const third = f.node(tabs.tabs[2]).layout;
+    f.input.beginFrame();
+    f.input.injectMouseMove(first.x + 4, first.y + 4);
+    f.input.injectMouseButton(.left, true);
+    try f.frame();
+    f.input.beginFrame();
+    f.input.injectMouseMove(third.x + third.width * 0.75, third.y + 4);
+    try f.frame();
+    f.input.beginFrame();
+    f.input.injectMouseButton(.left, false);
+    try f.frame();
+    var order: [layout.max_tabs]usize = undefined;
+    try testing.expectEqualSlices(usize, &.{ 1, 2, 0 }, layout.tabOrder(f.tree, &tabs, &order));
+
+    try f.click(close);
+    var asked = false;
+    for (f.mgr.eventsSlice()) |ev| asked = asked or (ev.payload == .close_requested and std.meta.eql(ev.node, tabs.tabs[1]));
+    try testing.expect(asked);
+    try layout.closeTab(f.tree, f.mgr, &tabs, 1);
+    try testing.expectEqual(@as(usize, 2), tabs.count);
+    f.input.beginFrame();
+    try f.frame();
+}
+
+test "list rows multi-select, double click selects a word and a dialog resizes" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const overlays = ui_plume.controls.overlays;
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 400, .direction = .column } });
+    const list = try overlays.listView(f.tree, f.mgr, f.th, root, 120, "l", .base);
+    try layout.setMultiSelect(f.mgr, list);
+    var rows: [4]ui_core.UiNodeId = undefined;
+    for (&rows, 0..) |*r, i| r.* = try overlays.listRow(f.tree, f.mgr, f.th, list, i, "row", false);
+    const field = try ui_plume.controls.inputs.textInput(f.tree, f.mgr, f.th, root, .{ .text = "hello world" });
+    f.tree.layoutTree(800, 600);
+
+    var out: [4]usize = undefined;
+    try f.click(rows[0]);
+    f.input.injectModifiers(.{ .shift = true });
+    try f.click(rows[2]);
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, layout.selectedRows(f.tree, f.mgr, list, &out));
+    f.input.injectModifiers(.{ .ctrl = true });
+    try f.click(rows[1]);
+    try testing.expectEqualSlices(usize, &.{ 0, 2 }, layout.selectedRows(f.tree, f.mgr, list, &out));
+    f.input.injectModifiers(.{});
+
+    try f.click(field);
+    try f.click(field);
+    const range = f.tree.selectionRange().?;
+    try testing.expect(range.end - range.start == 5);
+
+    const dlg = try overlays.dialog(f.tree, f.th, "T", 300, 200, true);
+    const grip = try layout.makeResizable(f.tree, f.mgr, f.th, dlg, .{ 200, 100 });
+    f.tree.layoutTree(800, 600);
+    const before = f.node(dlg.panel).layout;
+    const g = f.node(grip).layout;
+    f.input.beginFrame();
+    f.input.injectMouseMove(g.x + 2, g.y + 2);
+    f.input.injectMouseButton(.left, true);
+    try f.frame();
+    f.input.beginFrame();
+    f.input.injectMouseMove(g.x + 62, g.y + 42);
+    try f.frame();
+    f.input.beginFrame();
+    f.input.injectMouseButton(.left, false);
+    try f.frame();
+    f.tree.layoutTree(800, 600);
+    const after = f.node(dlg.panel).layout;
+    try testing.expectApproxEqAbs(before.width + 60, after.width, 0.5);
+    try testing.expectApproxEqAbs(before.x, after.x, 0.5);
+}
+
+test "virtual keyboard types into the last focused field and old widgets act" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const tooling = ui_plume.controls.tooling;
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 600, .direction = .column } });
+    const field = try ui_plume.controls.inputs.textInput(f.tree, f.mgr, f.th, root, .{ .text = "" });
+    const kb = try tooling.virtualKeyboard(f.tree, f.mgr, f.th, root, "vk", .base);
+    const dock = try tooling.dockPanel(f.tree, f.mgr, f.th, root, &.{ "a", "b" }, 0, "d", .base);
+    const split = try tooling.splitPaneHorizontal(f.tree, f.mgr, f.th, root, 1, 1);
+    f.tree.layoutTree(800, 900);
+
+    try f.click(field);
+    const top = f.tree.nodes.items[f.tree.nodes.items[kb].children.items[0]].children.items;
+    try f.click(f.tree.idOf(top[0]).?);
+    try f.click(f.tree.idOf(top[1]).?);
+    try testing.expectEqualStrings("qw", f.node(field).text);
+
+    try f.click(dock.tabs.tab_buttons[1].?.node);
+    try testing.expect(f.tree.nodes.items[dock.bodies[1]].style.visible);
+    try testing.expect(!f.tree.nodes.items[dock.bodies[0]].style.visible);
+    try testing.expect(f.mgr.findByNode(f.tree.idOf(split.handle).?).?.behavior == .split_handle);
+}

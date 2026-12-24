@@ -699,7 +699,8 @@ pub fn syncColorInput(
     for (mgr.eventsSlice()) |ev| {
         for (ci.mode_tabs.tab_buttons, 0..) |maybe_tb, ti| {
             if (maybe_tb) |tb| {
-                if (std.meta.eql(ev.node, tb.node) and ev.payload == .activate) {
+                const by_key = ev.payload == .value_index and ev.payload.value_index == ti and std.meta.eql(ev.node, ci.mode_tabs.root);
+                if (by_key or (std.meta.eql(ev.node, tb.node) and ev.payload == .activate)) {
                     ci.mode = switch (ti) {
                         0 => .wheel,
                         1 => .rgb,

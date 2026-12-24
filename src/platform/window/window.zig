@@ -57,6 +57,7 @@ pub const CursorShape = enum {
     ns_resize,
     grab,
     crosshair,
+    nwse_resize,
 };
 
 /// Window-relative geometry used to place the platform IME candidate window.

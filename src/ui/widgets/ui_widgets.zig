@@ -78,6 +78,10 @@ pub const BehaviorKind = union(enum) {
     listbox: struct {
         selected_index: ?usize = null,
         auto_update: bool = true,
+        /// `Ctrl` toggles rows and `Shift` selects a range; `selected_index` is the last row used.
+        multiple: bool = false,
+        /// Row where a `Shift` range starts.
+        anchor: ?usize = null,
     },
     list_item: struct {
         listbox_node: ui_core.UiNodeId,
@@ -174,6 +178,12 @@ pub const BehaviorKind = union(enum) {
         min_px: f32 = 64,
         grab: f32 = 0,
     },
+    /// Corner grip that resizes `target` (a floating panel or dialog) by dragging or with arrows.
+    resize_handle: struct {
+        target: ui_core.UiNodeId,
+        min: [2]f32 = .{ 160, 80 },
+        grab: [2]f32 = .{ 0, 0 },
+    },
     /// Title bar that moves `target` (a floating panel or dialog) by dragging.
     move_handle: struct {
         target: ui_core.UiNodeId,
@@ -225,6 +235,9 @@ pub const WidgetManager = struct {
     modal_stack: [8]ModalFocus = undefined,
     modal_depth: usize = 0,
     last_focus: ?ui_core.UiNodeId = null,
+    /// Time accumulated from frame deltas, used to recognise double clicks.
+    clock_ms: f64 = 0,
+    last_press: struct { node: ?ui_core.UiNodeId = null, x: f32 = 0, y: f32 = 0, ms: f64 = 0, count: u8 = 0 } = .{},
     hook_index: std.AutoHashMapUnmanaged(HookKey, u32) = .empty,
 
     const ModalFocus = struct { modal: ui_core.UiNodeId, prior: ?ui_core.UiNodeId };
@@ -673,6 +686,7 @@ pub const WidgetManager = struct {
                     .pointer => .pointer,
                     .text => .text,
                     .ew_resize => .ew_resize,
+                    .nwse_resize => .nwse_resize,
                     .ns_resize => .ns_resize,
                     .grab => .grab,
                     .crosshair => .crosshair,
@@ -744,6 +758,7 @@ pub const WidgetManager = struct {
         viewport_h: f32,
         dt_ms: f32,
     ) !void {
+        self.clock_ms += dt_ms;
         self.event_queue.clear();
         self.pruneDeadBindings(tree);
         // Never keep keyboard focus on destroyed, hidden, or modal-blocked nodes.
@@ -773,6 +788,7 @@ pub const WidgetManager = struct {
                     .pointer => .pointer,
                     .text => .text,
                     .ew_resize => .ew_resize,
+                    .nwse_resize => .nwse_resize,
                     .ns_resize => .ns_resize,
                     .grab => .grab,
                     .crosshair => .crosshair,
@@ -1108,7 +1124,7 @@ pub const WidgetManager = struct {
                 tree.pointer_capture_node = idx;
                 self.updateScrollbarFromPointer(tree, sb, idx, input.mouse_x, input.mouse_y);
             },
-            .list_item => |li| try self.selectListItem(tree, li),
+            .list_item => |li| try self.selectListItem(tree, li, input.modifiers),
             .menu_trigger => |mt| self.toggleMenu(tree, b.node, mt.menubar_group, mt.popup_node),
             .range_slider => |*rs| {
                 const rect = tree.nodes.items[idx].layout;
@@ -1133,6 +1149,12 @@ pub const WidgetManager = struct {
             .split_handle => |*sh| {
                 const r = tree.nodes.items[idx].layout;
                 sh.grab = if (sh.stacked) input.mouse_y - r.y else input.mouse_x - r.x;
+                tree.pointer_capture_node = idx;
+            },
+            .resize_handle => |*rh| {
+                const target = tree.resolveId(rh.target) orelse return;
+                const r = tree.nodes.items[target].layout;
+                rh.grab = .{ input.mouse_x - (r.x + r.width), input.mouse_y - (r.y + r.height) };
                 tree.pointer_capture_node = idx;
             },
             .move_handle => |*mh| {
@@ -1189,8 +1211,16 @@ pub const WidgetManager = struct {
                 ti.edit.clearPreedit();
                 if (tree.focused_node == idx) {
                     // `setFocus` left the caret at the end; place it under the pointer.
-                    tree.setTextCursor(tree.textOffsetAt(idx, input.mouse_x, input.mouse_y), input.modifiers.shift);
-                    tree.pointer_capture_node = idx;
+                    const at = tree.textOffsetAt(idx, input.mouse_x, input.mouse_y);
+                    switch (self.countPress(b.node, input.mouse_x, input.mouse_y)) {
+                        1 => {
+                            tree.setTextCursor(at, input.modifiers.shift);
+                            tree.pointer_capture_node = idx;
+                        },
+                        // No capture: a drag would replace the word or full selection.
+                        2 => tree.selectWordAt(at),
+                        else => _ = tree.selectAll(),
+                    }
                 }
             },
             else => {},
@@ -1266,6 +1296,19 @@ pub const WidgetManager = struct {
         }
         tree.markLayoutDirty();
         try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .payload = .{ .value_f64 = next / total } });
+    }
+
+    /// Gives `target` a new size, pinning its current top-left corner so it does not re-centre.
+    fn resizeTarget(tree: *ui_core.UiTree, target: ui_core.UiNodeId, width: f32, height: f32, min: [2]f32) void {
+        const idx = tree.resolveId(target) orelse return;
+        const r = tree.nodes.items[idx].layout;
+        moveTarget(tree, target, r.x, r.y);
+        const node = &tree.nodes.items[idx];
+        node.style.width = @max(min[0], width);
+        node.style.height = @max(min[1], height);
+        node.style.width_spec = null;
+        node.style.height_spec = null;
+        tree.markLayoutDirty();
     }
 
     fn moveTarget(tree: *ui_core.UiTree, target: ui_core.UiNodeId, x: f32, y: f32) void {
@@ -1378,12 +1421,46 @@ pub const WidgetManager = struct {
         return input.wasKeyPressed(window.KeyCode.enter) or input.wasKeyPressed(window.KeyCode.space);
     }
 
-    fn selectListItem(self: *WidgetManager, tree: *ui_core.UiTree, li: anytype) !void {
+    const double_click_ms = 400;
+
+    /// Number of consecutive presses on `node` at about the same place, from 1 to 3.
+    fn countPress(self: *WidgetManager, node: ui_core.UiNodeId, x: f32, y: f32) u8 {
+        const last = &self.last_press;
+        const repeated = last.node != null and std.meta.eql(last.node.?, node) and
+            self.clock_ms - last.ms <= double_click_ms and @abs(x - last.x) <= 4 and @abs(y - last.y) <= 4;
+        const count: u8 = if (repeated) @min(last.count + 1, 3) else 1;
+        last.* = .{ .node = node, .x = x, .y = y, .ms = self.clock_ms, .count = count };
+        return count;
+    }
+
+    fn selectListItem(self: *WidgetManager, tree: *ui_core.UiTree, li: anytype, mods: window.KeyModifiers) !void {
         const lb_bind = self.findByNode(li.listbox_node) orelse return;
         if (lb_bind.behavior != .listbox) return;
-        if (lb_bind.behavior.listbox.auto_update) {
-            lb_bind.behavior.listbox.selected_index = li.index;
-            self.syncListboxSelection(tree, li.listbox_node, li.index);
+        const box = &lb_bind.behavior.listbox;
+        if (box.auto_update) {
+            box.selected_index = li.index;
+            if (box.multiple and mods.shift) {
+                const anchor = box.anchor orelse li.index;
+                for (self.bindings.items) |b| {
+                    if (b.behavior != .list_item or !std.meta.eql(b.behavior.list_item.listbox_node, li.listbox_node)) continue;
+                    const i = b.behavior.list_item.index;
+                    const inside = i >= @min(anchor, li.index) and i <= @max(anchor, li.index);
+                    if (tree.resolveId(b.node)) |ni| {
+                        tree.nodes.items[ni].selected = inside or (mods.ctrl and tree.nodes.items[ni].selected);
+                    }
+                }
+                box.anchor = anchor;
+            } else if (box.multiple and mods.ctrl) {
+                for (self.bindings.items) |b| {
+                    if (b.behavior != .list_item or !std.meta.eql(b.behavior.list_item.listbox_node, li.listbox_node)) continue;
+                    if (b.behavior.list_item.index != li.index) continue;
+                    if (tree.resolveId(b.node)) |ni| tree.nodes.items[ni].selected = !tree.nodes.items[ni].selected;
+                }
+                box.anchor = li.index;
+            } else {
+                box.anchor = li.index;
+                self.syncListboxSelection(tree, li.listbox_node, li.index);
+            }
         }
         try self.event_queue.push(.{ .node = li.listbox_node, .tag = lb_bind.tag, .payload = .{ .value_index = li.index } });
     }
@@ -1400,6 +1477,11 @@ pub const WidgetManager = struct {
                 if (delta != 0) try self.resizeSplit(tree, b, delta);
             },
             .move_handle => |mh| moveTarget(tree, mh.target, input.mouse_x - mh.grab[0], input.mouse_y - mh.grab[1]),
+            .resize_handle => |rh| {
+                const target = tree.resolveId(rh.target) orelse return;
+                const r = tree.nodes.items[target].layout;
+                resizeTarget(tree, rh.target, input.mouse_x - rh.grab[0] - r.x, input.mouse_y - rh.grab[1] - r.y, rh.min);
+            },
             .text_input => {
                 if (tree.focused_node == idx) tree.setTextCursor(tree.textOffsetAt(idx, input.mouse_x, input.mouse_y), true);
             },
@@ -1720,7 +1802,22 @@ pub const WidgetManager = struct {
         var before: ?ui_core.UiNodeId = null;
         var after: ?ui_core.UiNodeId = null;
         var seen = false;
-        for (self.bindings.items) |b| {
+        // Tabs that are children of their strip follow the strip order, which users may change.
+        var ordered: []const usize = &.{};
+        if (group == .tabs) {
+            if (tree.resolveId(group.tabs)) |list| {
+                for (tree.nodes.items[list].children.items) |child| {
+                    const binding = self.findByNode(tree.idOf(child) orelse continue) orelse continue;
+                    if (group.contains(binding.behavior)) ordered = tree.nodes.items[list].children.items;
+                }
+            }
+        }
+        const total = if (ordered.len > 0) ordered.len else self.bindings.items.len;
+        for (0..total) |n| {
+            const b = if (ordered.len > 0)
+                (self.findByNode(tree.idOf(ordered[n]) orelse continue) orelse continue).*
+            else
+                self.bindings.items[n];
             if (!group.contains(b.behavior)) continue;
             const idx = tree.resolveId(b.node) orelse continue;
             if (tree.nodes.items[idx].disabled or !tree.isEffectivelyVisible(idx)) continue;
@@ -1839,7 +1936,7 @@ pub const WidgetManager = struct {
                 .list_item => .list_item,
                 .menu_item => .menu_item,
                 .tabs => .tab,
-                .popover, .tooltip, .split_handle, .move_handle => .none,
+                .popover, .tooltip, .split_handle, .move_handle, .resize_handle => .none,
             };
         }
     }
@@ -1902,10 +1999,13 @@ pub const WidgetManager = struct {
                 }
             },
             .list_item => |li| {
-                if (activationPressed(input)) try self.selectListItem(tree, li);
+                if (activationPressed(input)) try self.selectListItem(tree, li, input.modifiers);
                 if (moveKey(input, false)) |move| {
                     if (self.focusInGroup(tree, .{ .list = li.listbox_node }, fid, move)) |target| {
-                        try self.selectListItem(tree, self.findByNode(target).?.behavior.list_item);
+                        const box = self.findByNode(li.listbox_node) orelse return;
+                        // `Ctrl` with arrows moves through a multiple selection without changing it.
+                        const only_focus = input.modifiers.ctrl and box.behavior == .listbox and box.behavior.listbox.multiple;
+                        if (!only_focus) try self.selectListItem(tree, self.findByNode(target).?.behavior.list_item, input.modifiers);
                     }
                 }
             },
@@ -1919,6 +2019,19 @@ pub const WidgetManager = struct {
                     null;
                 if (move != null and tb.list != null) {
                     if (self.focusInGroup(tree, .{ .tabs = tb.list.? }, fid, move.?)) |target| try self.selectTab(tree, target);
+                }
+            },
+            .resize_handle => |rh| {
+                var dw: f32 = 0;
+                var dh: f32 = 0;
+                if (input.wasKeyPressed(window.KeyCode.right)) dw += 16;
+                if (input.wasKeyPressed(window.KeyCode.left)) dw -= 16;
+                if (input.wasKeyPressed(window.KeyCode.down)) dh += 16;
+                if (input.wasKeyPressed(window.KeyCode.up)) dh -= 16;
+                if (dw != 0 or dh != 0) {
+                    const target = tree.resolveId(rh.target) orelse return;
+                    const r = tree.nodes.items[target].layout;
+                    resizeTarget(tree, rh.target, r.width + dw, r.height + dh, rh.min);
                 }
             },
             .split_handle => |sh| {

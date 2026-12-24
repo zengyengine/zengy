@@ -201,6 +201,7 @@ fn applyRequestedCursor(state: *SdlState) void {
             .pointer => c.SDL_SYSTEM_CURSOR_POINTER,
             .text => c.SDL_SYSTEM_CURSOR_TEXT,
             .ew_resize => c.SDL_SYSTEM_CURSOR_EW_RESIZE,
+            .nwse_resize => c.SDL_SYSTEM_CURSOR_NWSE_RESIZE,
             .ns_resize => c.SDL_SYSTEM_CURSOR_NS_RESIZE,
             .grab => c.SDL_SYSTEM_CURSOR_MOVE,
             .crosshair => c.SDL_SYSTEM_CURSOR_CROSSHAIR,

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const graphics = @import("graphics");
+const window = @import("window");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
@@ -189,6 +190,196 @@ pub fn tabView(
         handles.count += 1;
     }
     return handles;
+}
+
+/// Appends a close button to tab `index`. Clicking it, middle-clicking the tab or pressing
+/// `Delete` while the tab is focused emits `.close_requested` on the tab; answer with `closeTab`.
+pub fn addTabCloseButton(
+    tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
+    th: *const theme.UiTheme,
+    handles: *const TabViewHandles,
+    index: usize,
+) !ui_core.UiNodeId {
+    if (index >= handles.count) return error.InvalidNode;
+    const tab = tree.resolveId(handles.tabs[index]) orelse return error.InvalidNode;
+    const meta = try button.button(tree, mgr, th, tab, .{ .icon = .close_x, .variant = .plain });
+    const close = tree.resolveId(meta.node).?;
+    tree.nodes.items[close].style.position = .absolute;
+    tree.nodes.items[close].style.right = 2;
+    tree.nodes.items[close].style.top = 2;
+    tree.nodes.items[close].style.width = 18;
+    tree.nodes.items[close].style.height = 18;
+    tree.nodes.items[close].style.min_height = 18;
+    tree.nodes.items[tab].style.padding_edges = .{ .left = 10, .right = 26, .top = 4, .bottom = 4 };
+    try mgr.addSync(CloseSync, meta.node, .{ .tab = handles.tabs[index] }, CloseSync.run);
+    return meta.node;
+}
+
+const CloseSync = struct {
+    tab: ui_core.UiNodeId,
+
+    fn run(self: *CloseSync, ctx: *const ui_widgets.SyncContext, node: ?ui_core.UiNodeId) void {
+        const tree = ctx.tree;
+        const tab = tree.resolveId(self.tab) orelse return;
+        var wanted = ctx.manager.activated(node.?);
+        if (ctx.input.wasMouseClicked(.middle)) {
+            if (tree.hitTest(ctx.input.mouse_x, ctx.input.mouse_y)) |hit| wanted = wanted or tree.isInSubtree(hit, tab);
+        }
+        if (tree.focused_node == tab and ctx.input.wasKeyPressed(window.KeyCode.delete)) wanted = true;
+        if (!wanted) return;
+        const b = ctx.manager.findByNode(self.tab) orelse return;
+        ctx.manager.event_queue.push(.{ .node = self.tab, .tag = b.tag, .payload = .{ .close_requested = {} } }) catch {};
+    }
+};
+
+/// Removes tab `index` and its panel, selecting a neighbour when it was the active one.
+pub fn closeTab(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, handles: *TabViewHandles, index: usize) !void {
+    if (index >= handles.count) return error.InvalidNode;
+    const was_active = handles.activeIndex(tree) == index;
+    if (tree.resolveId(handles.tabs[index])) |tab| tree.removeSubtree(tab);
+    tree.removeSubtree(handles.panels[index]);
+    std.mem.copyForwards(ui_core.UiNodeId, handles.tabs[index .. handles.count - 1], handles.tabs[index + 1 .. handles.count]);
+    std.mem.copyForwards(usize, handles.panels[index .. handles.count - 1], handles.panels[index + 1 .. handles.count]);
+    handles.count -= 1;
+    for (handles.tabs[0..handles.count], 0..) |id, i| {
+        const b = mgr.findByNode(id) orelse continue;
+        if (b.behavior == .tabs) b.behavior.tabs.active_tab = i;
+    }
+    if (was_active and handles.count > 0) try mgr.selectTab(tree, handles.tabs[@min(index, handles.count - 1)]);
+}
+
+/// Shows a short text such as a count at the right of tab `index` and returns its label node.
+pub fn addTabBadge(
+    tree: *ui_core.UiTree,
+    th: *const theme.UiTheme,
+    handles: *const TabViewHandles,
+    index: usize,
+    text: []const u8,
+) !usize {
+    if (index >= handles.count) return error.InvalidNode;
+    const tab = tree.resolveId(handles.tabs[index]) orelse return error.InvalidNode;
+    var closable = false;
+    for (tree.nodes.items[tab].children.items) |c| closable = closable or tree.nodes.items[c].kind == .button;
+    const right: f32 = if (closable) 22 else 4;
+    tree.nodes.items[tab].style.padding_edges = .{ .left = 10, .right = right + 30, .top = 4, .bottom = 4 };
+    return tree.createNode(tab, .{
+        .id = "",
+        .kind = .label,
+        .pickable = false,
+        .text = text,
+        .style = .{ .position = .absolute, .right = right, .top = 4, .width = 28, .height = 14, .min_height = 14, .padding = 0, .text_align = .center, .font_scale = theme.Metrics.font_small, .bg_color = transparent, .text_color = th.color(.text_dim, .base), .text_ref = theme.ref(.text_dim, .base) },
+    });
+}
+
+const ReorderSync = struct {
+    dragged: ?ui_core.UiNodeId = null,
+
+    fn run(self: *ReorderSync, ctx: *const ui_widgets.SyncContext, node: ?ui_core.UiNodeId) void {
+        const tree = ctx.tree;
+        const input = ctx.input;
+        const list = tree.resolveId(node.?) orelse return;
+        const children = tree.nodes.items[list].children.items;
+        if (input.wasMouseClicked(.left)) {
+            self.dragged = null;
+            const hit = tree.hitTest(input.mouse_x, input.mouse_y) orelse return;
+            for (children) |c| {
+                // Presses on the close button must not start a drag.
+                if (hit == c) self.dragged = tree.idOf(c);
+            }
+            return;
+        }
+        if (!input.isMouseDown(.left)) {
+            self.dragged = null;
+            return;
+        }
+        const dragged = tree.resolveId(self.dragged orelse return) orelse return;
+        const from = std.mem.indexOfScalar(usize, children, dragged) orelse return;
+        for (children, 0..) |c, to| {
+            if (to == from) continue;
+            const r = tree.nodes.items[c].layout;
+            // Swap once the pointer passes the middle of a neighbour.
+            const passed = if (to > from) input.mouse_x > r.x + r.width / 2 else input.mouse_x < r.x + r.width / 2;
+            const inside = input.mouse_x >= r.x and input.mouse_x < r.x + r.width;
+            if (!passed or !inside) continue;
+            const items = tree.nodes.items[list].children.items;
+            if (to > from) {
+                std.mem.copyForwards(usize, items[from..to], items[from + 1 .. to + 1]);
+            } else {
+                std.mem.copyBackwards(usize, items[to + 1 .. from + 1], items[to..from]);
+            }
+            items[to] = dragged;
+            tree.markLayoutDirty();
+            return;
+        }
+    }
+};
+
+/// Lets the user reorder the tabs by dragging them. Indices in `handles` do not change; read the
+/// visible order with `tabOrder`.
+pub fn enableTabReorder(mgr: *ui_widgets.WidgetManager, handles: *const TabViewHandles) !void {
+    try mgr.addSync(ReorderSync, handles.list, .{}, ReorderSync.run);
+}
+
+/// Writes the indices of the tabs from left to right into `out` and returns them.
+pub fn tabOrder(tree: *const ui_core.UiTree, handles: *const TabViewHandles, out: *[max_tabs]usize) []usize {
+    var n: usize = 0;
+    const list = tree.resolveId(handles.list) orelse return out[0..0];
+    for (tree.nodes.items[list].children.items) |c| {
+        for (handles.tabs[0..handles.count], 0..) |id, i| {
+            if (tree.resolveId(id) != c) continue;
+            out[n] = i;
+            n += 1;
+        }
+    }
+    return out[0..n];
+}
+
+/// Adds a grip to the bottom-right corner of `dialog` that resizes it, down to `min`.
+pub fn makeResizable(
+    tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
+    th: *const theme.UiTheme,
+    dialog: overlays.DialogHandles,
+    min: [2]f32,
+) !ui_core.UiNodeId {
+    const panel = tree.resolveId(dialog.panel) orelse return error.InvalidNode;
+    const grip = try tree.createNode(panel, .{
+        .id = "",
+        .kind = .custom,
+        .focusable = true,
+        .cursor = .nwse_resize,
+        .style = .{ .position = .absolute, .right = 1, .bottom = 1, .width = 10, .height = 10, .min_height = 10, .padding = 0, .bg_color = th.color(.scrollbar_thumb, .floating), .bg_ref = theme.ref(.scrollbar_thumb, .floating) },
+    });
+    const id = tree.idOf(grip).?;
+    _ = try mgr.attach(id, "", .{ .resize_handle = .{ .target = dialog.panel, .min = min } });
+    return id;
+}
+
+/// Allows selecting several rows of a `listView` with `Ctrl` and `Shift`.
+pub fn setMultiSelect(mgr: *ui_widgets.WidgetManager, list: overlays.ListViewHandles) !void {
+    const b = mgr.findByNode(list.scroll_area) orelse return error.InvalidNode;
+    if (b.behavior != .listbox) return error.InvalidNode;
+    b.behavior.listbox.multiple = true;
+}
+
+/// Writes the indices of the selected rows of a `listView`, ascending, and returns them.
+pub fn selectedRows(
+    tree: *const ui_core.UiTree,
+    mgr: *const ui_widgets.WidgetManager,
+    list: overlays.ListViewHandles,
+    out: []usize,
+) []usize {
+    var n: usize = 0;
+    for (mgr.bindings.items) |b| {
+        if (b.behavior != .list_item or !std.meta.eql(b.behavior.list_item.listbox_node, list.scroll_area)) continue;
+        const idx = tree.resolveId(b.node) orelse continue;
+        if (!tree.nodes.items[idx].selected or n >= out.len) continue;
+        out[n] = b.behavior.list_item.index;
+        n += 1;
+    }
+    std.mem.sort(usize, out[0..n], {}, std.sort.asc(usize));
+    return out[0..n];
 }
 
 /// Creates a vertically scrolling region with a draggable scrollbar. Add children to `content`.

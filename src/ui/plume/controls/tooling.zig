@@ -1,5 +1,6 @@
 //! Advanced Tooling Controls: Tabs, SplitPane & TreeView (`official.ui.plume`).
 
+const std = @import("std");
 const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
@@ -65,8 +66,14 @@ pub fn tabStrip(
             .tag = tag_prefix,
             .level = level,
         });
+        // Selection follows clicks and the arrow keys and is reported as `.value_index` on `root`.
+        const meta = handles.tab_buttons[i].?;
+        tree.nodes.items[tree.resolveId(meta.node).?].selected = i == active_idx;
+        _ = try mgr.attach(meta.node, tag_prefix, .{ .tabs = .{ .active_tab = i, .list = handles.root } });
+        try sync.bind(mgr, th, tree, meta.node, .{ .tab = meta });
         handles.count += 1;
     }
+    tree.nodes.items[root_idx].role = .tab_list;
 
     return handles;
 }
@@ -82,14 +89,16 @@ pub fn setActiveTab(
     for (0..handles.count) |i| {
         if (handles.tab_buttons[i]) |*meta| {
             meta.variant = button.ButtonVariant.selected(i == new_active);
+            if (tree.resolveId(meta.node)) |idx| tree.nodes.items[idx].selected = i == new_active;
             button.syncButtonStyle(tree, th, meta.*);
         }
     }
 }
 
-/// Creates a 2-pane horizontal split container with a 4px divider handle.
+/// Creates a 2-pane horizontal split container with a draggable 4px divider handle.
 pub fn splitPaneHorizontal(
     tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
     th: *const theme.UiTheme,
     parent: ?usize,
     left_grow: f32,
@@ -139,6 +148,9 @@ pub fn splitPaneHorizontal(
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
     });
+    const divider = tree.idOf(handle).?;
+    tree.nodes.items[handle].focusable = true;
+    _ = try mgr.attach(divider, "", .{ .split_handle = .{ .before = tree.idOf(left).?, .after = tree.idOf(right).? } });
     return .{ .root = root, .left = left, .handle = handle, .right = right };
 }
 
@@ -431,7 +443,8 @@ fn hasHiddenAncestorTreeItem(tree: *const ui_core.UiTree, mgr: *ui_widgets.Widge
     return false;
 }
 
-/// Creates a docked tabbed panel container (`tabStrip` + body).
+/// Creates a docked tabbed panel container (`tabStrip` + one body per tab). `body` is the body of
+/// the initially active tab and `bodies[i]` the body shown while tab `i` is selected.
 pub fn dockPanel(
     tree: *ui_core.UiTree,
     mgr: *ui_widgets.WidgetManager,
@@ -441,7 +454,7 @@ pub fn dockPanel(
     active_tab: usize,
     tag_prefix: []const u8,
     level: theme.SurfaceLevel,
-) !struct { root: usize, tabs: TabStripHandles, body: usize } {
+) !struct { root: usize, tabs: TabStripHandles, body: usize, bodies: [16]usize } {
     const root = try tree.createNode(parent, .{
         .id = "",
         .kind = .panel,
@@ -458,21 +471,28 @@ pub fn dockPanel(
         },
     });
     const tabs = try tabStrip(tree, mgr, th, root, tab_titles, active_tab, tag_prefix, level);
-    const body = try tree.createNode(root, .{
-        .id = "",
-        .kind = .panel,
-        .style = .{
-            .direction = .column,
-            .width_spec = .{ .grow = 1.0 },
-            .padding = 8,
-            .gap = 6,
-            .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-        },
-    });
-    return .{ .root = root, .tabs = tabs, .body = body };
+    var bodies: [16]usize = @splat(0);
+    for (0..tabs.count) |t| {
+        bodies[t] = try tree.createNode(root, .{
+            .id = "",
+            .kind = .panel,
+            .style = .{
+                .direction = .column,
+                .width_spec = .{ .grow = 1.0 },
+                .padding = 8,
+                .gap = 6,
+                .visible = t == active_tab,
+                .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+            },
+        });
+        const binding = mgr.findByNode(tabs.tab_buttons[t].?.node).?;
+        binding.behavior.tabs.panel = tree.idOf(bodies[t]).?;
+    }
+    return .{ .root = root, .tabs = tabs, .body = bodies[@min(active_tab, tabs.count -| 1)], .bodies = bodies };
 }
 
-/// Creates a compact on-screen `virtualKeyboard` widget (QWERTY rows).
+/// Creates a compact on-screen `virtualKeyboard` widget. Its keys type into the text input that
+/// had focus last, which keeps focus and caret; `shift` applies to the next letter.
 pub fn virtualKeyboard(
     tree: *ui_core.UiTree,
     mgr: *ui_widgets.WidgetManager,
@@ -501,20 +521,90 @@ pub fn virtualKeyboard(
         &.{ "A", "S", "D", "F", "G", "H", "J", "K", "L" },
         &.{ "Z", "X", "C", "V", "B", "N", "M", "<-" },
     };
-    for (rows) |keys| {
+    const extra = [_][]const u8{ "shift", "space" };
+    var typing = KeyboardSync{};
+    for (rows ++ [_][]const []const u8{&extra}) |keys| {
         const r = try tree.createNode(root, .{
             .id = "",
             .kind = .panel,
             .style = .{ .direction = .row, .padding = 0, .gap = 3, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } },
         });
         for (keys) |k| {
-            _ = try button.button(tree, mgr, th, r, .{
+            const meta = try button.button(tree, mgr, th, r, .{
                 .label = k,
                 .width_spec = .{ .grow = 1.0 },
                 .tag = tag_prefix,
                 .level = level,
             });
+            // A focusable key would take focus away from the field being typed into.
+            tree.nodes.items[tree.resolveId(meta.node).?].focusable = false;
+            typing.keys[typing.count] = .{ .node = meta.node, .label = k };
+            typing.count += 1;
         }
     }
+    try mgr.addSync(KeyboardSync, tree.idOf(root).?, typing, KeyboardSync.run);
     return root;
 }
+
+const KeyboardSync = struct {
+    const Key = struct { node: ui_core.UiNodeId, label: []const u8 };
+
+    keys: [29]Key = undefined,
+    count: usize = 0,
+    target: ?ui_core.UiNodeId = null,
+    cursor: usize = 0,
+    anchor: ?usize = null,
+    shift: bool = false,
+
+    fn run(self: *KeyboardSync, ctx: *const ui_widgets.SyncContext, _: ?ui_core.UiNodeId) void {
+        const tree = ctx.tree;
+        if (tree.focused_node) |focused| {
+            const id = tree.idOf(focused).?;
+            if (ctx.manager.findByNode(id)) |b| {
+                if (b.behavior == .text_input) {
+                    self.target = id;
+                    self.cursor = tree.text_cursor;
+                    self.anchor = tree.selection_anchor;
+                }
+            }
+        }
+        for (self.keys[0..self.count]) |key| {
+            if (!ctx.manager.activated(key.node)) continue;
+            if (std.mem.eql(u8, key.label, "shift")) {
+                self.shift = !self.shift;
+                continue;
+            }
+            self.press(ctx, key.label) catch |err| std.log.scoped(.ui_plume).warn("virtual key failed: {t}", .{err});
+        }
+    }
+
+    fn press(self: *KeyboardSync, ctx: *const ui_widgets.SyncContext, label: []const u8) !void {
+        const tree = ctx.tree;
+        const id = self.target orelse return;
+        const idx = tree.resolveId(id) orelse return;
+        const b = ctx.manager.findByNode(id) orelse return;
+        if (b.behavior != .text_input or tree.nodes.items[idx].disabled or !tree.isEffectivelyVisible(idx)) return;
+        const field = &b.behavior.text_input;
+        if (tree.focused_node != idx) {
+            tree.setFocus(idx, false);
+            tree.text_cursor = @min(self.cursor, tree.nodes.items[idx].text.len);
+            tree.selection_anchor = self.anchor;
+        }
+        field.edit.pushUndo(tree.nodes.items[idx].text);
+        var changed = false;
+        if (std.mem.eql(u8, label, "<-")) {
+            changed = try tree.handleBackspace();
+        } else {
+            var typed = [1]u8{if (std.mem.eql(u8, label, "space")) ' ' else std.ascii.toLower(label[0])};
+            if (self.shift) typed[0] = std.ascii.toUpper(typed[0]);
+            self.shift = false;
+            if (field.numeric_only) return;
+            if (field.hex_only and !std.ascii.isHex(typed[0])) return;
+            changed = try tree.deleteSelection();
+            if (tree.nodes.items[idx].text.len < field.max_len) changed = try tree.handleTextInput(&typed) or changed;
+        }
+        self.cursor = tree.text_cursor;
+        self.anchor = tree.selection_anchor;
+        if (changed) try ctx.manager.event_queue.push(.{ .node = id, .tag = b.tag, .payload = .{ .text_changed = {} } });
+    }
+};

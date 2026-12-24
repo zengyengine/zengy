@@ -230,6 +230,7 @@ pub const CursorHint = enum {
     ns_resize,
     grab,
     crosshair,
+    nwse_resize,
 };
 
 /// Dimensional sizing specification.
@@ -2386,6 +2387,22 @@ pub const UiTree = struct {
         self.clearPreedit();
         self.markLayoutDirty();
         return true;
+    }
+
+    /// Selects the word of the focused textbox around byte offset `pos`.
+    pub fn selectWordAt(self: *UiTree, pos: usize) void {
+        const idx = self.focusedTextbox() orelse return;
+        const text = self.nodes.items[idx].text;
+        var start = utf8Floor(text, pos);
+        if (start == text.len or !isWordByte(text[start])) {
+            // A click just after a word selects that word.
+            if (start > 0 and isWordByte(text[start - 1])) start -= 1 else return self.setTextCursor(start, false);
+        }
+        var end = start;
+        while (end < text.len and isWordByte(text[end])) end += 1;
+        while (start > 0 and isWordByte(text[start - 1])) start -= 1;
+        self.setTextCursor(start, false);
+        self.setTextCursor(end, true);
     }
 
     /// Selects all text in the currently focused `.textbox` node.

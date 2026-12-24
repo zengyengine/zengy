@@ -51,7 +51,19 @@ docking layout. `examples/visual-plume-editor` shows them together. Models with 
 `Dock`) are owned by the application and must outlive their widgets. Sync hooks may now register
 further hooks, which first run on the following frame.
 
+Tabs can be reordered, closed and carry badges; `listView` can select several rows; dialogs can
+be resized; a second click selects a word and a third the whole field; the virtual keyboard types
+into the last focused text input. `tabStrip`, `dockPanel` and `splitPaneHorizontal` now act on
+their own instead of only drawing.
+
 ## Breaking changes
+
+- `splitPaneHorizontal` takes the `WidgetManager`, after the tree.
+- `tabStrip` buttons carry a `.tabs` behavior instead of `.button` and also report
+  `.value_index` on the strip; `.activate` is still emitted on clicks.
+- `dockPanel` returns `bodies`, one per tab.
+- `BehaviorKind` gains `resize_handle`, `listbox` gains `multiple` and `anchor`, and
+  `CursorShape` gains `nwse_resize`.
 
 - `SemanticRole` has new values and `SemanticNode` new fields; exhaustive switches must handle them.
 - `TextEditState.all_selected` is removed; use `UiTree.selectionRange`.
