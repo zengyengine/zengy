@@ -25,8 +25,10 @@ const observers_mod = @import("observers.zig");
 const resources_mod = @import("resources.zig");
 const service_mod = @import("service_registry.zig");
 const module_mod = @import("module_registry.zig");
+const introspection_mod = @import("introspection.zig");
 const reflection_mod = @import("reflection.zig");
 const diagnostics_mod = @import("diagnostics.zig");
+const metrics_mod = @import("metrics.zig");
 const sub_app_mod = @import("sub_app.zig");
 const time_mod = @import("time.zig");
 const abi_mod = @import("abi.zig");
@@ -225,6 +227,8 @@ pub const App = struct {
     services: service_mod.ServiceRegistry,
     modules: module_mod.ModuleRegistry,
     types: reflection_mod.TypeRegistry,
+    /// Reflected components and resources by name, for tools. See `core/introspection.zig`.
+    introspection: introspection_mod.Registry,
     /// Child containers created with `createSubApp`. Destroyed first in `deinit`.
     sub_apps: sub_app_mod.Registry,
     /// Read-only metadata blobs that children may attach. Freed after `sub_apps` in `deinit`.
@@ -264,6 +268,7 @@ pub const App = struct {
             .services = service_mod.ServiceRegistry.init(allocator),
             .modules = module_mod.ModuleRegistry.init(allocator),
             .types = reflection_mod.TypeRegistry.init(allocator),
+            .introspection = introspection_mod.Registry.init(allocator),
             .sub_apps = sub_app_mod.Registry.init(allocator),
             .shared_metadata = sub_app_mod.SharedMetadataRegistry.init(allocator),
             .diagnostics = diagnostics_mod.Diagnostics.init(allocator, config.log_capacity),
@@ -297,6 +302,7 @@ pub const App = struct {
         self.message_advancers.deinit(self.allocator);
         self.services.deinit();
         self.types.deinit();
+        self.introspection.deinit();
         self.observers.deinit();
         self.resources.deinit();
         self.events.deinit();
@@ -611,6 +617,8 @@ pub const App = struct {
         _ = self.events.unsubscribeByOwner(owner_id);
         _ = self.observers.unsubscribeByOwner(owner_id);
         _ = self.types.unregisterByOwner(owner_id);
+        _ = self.introspection.unregisterByOwner(owner_id);
+        if (self.resources.get(metrics_mod.MetricsRegistry)) |registry| _ = registry.unregisterByOwner(owner_id);
         var i = self.plugin_cleanups.items.len;
         while (i > 0) {
             i -= 1;
@@ -650,6 +658,34 @@ pub const App = struct {
         });
     }
 
+    /// Returns the application's `MetricsRegistry` resource, inserting an empty one when there is none. The registry
+    /// only stores what is recorded into it; the `observability` module adds the engine's own metrics.
+    pub fn ensureMetrics(self: *App) !*metrics_mod.MetricsRegistry {
+        if (self.resources.get(metrics_mod.MetricsRegistry)) |registry| return registry;
+        try self.resources.insert(metrics_mod.MetricsRegistry, metrics_mod.MetricsRegistry.init(self.allocator));
+        return self.resources.get(metrics_mod.MetricsRegistry).?;
+    }
+
+    /// Registers a metric owned by the plugin being built or started, creating the registry when needed.
+    /// `desc.owner_id` is ignored. The metric is removed with the plugin.
+    pub fn registerPluginMetric(self: *App, desc: metrics_mod.MetricDescriptor) !metrics_mod.MetricId {
+        const owner_id = try self.requirePluginRegistrationOwner();
+        const registry = try self.ensureMetrics();
+        var owned = desc;
+        owned.owner_id = owner_id;
+        return registry.register(owned);
+    }
+
+    /// Adds a metric source owned by the plugin being built or started, creating the registry when needed.
+    /// `source.owner_id` is ignored. The source is removed right after the plugin's `stop` hook.
+    pub fn registerPluginMetricSource(self: *App, source: metrics_mod.MetricSource) !void {
+        const owner_id = try self.requirePluginRegistrationOwner();
+        const registry = try self.ensureMetrics();
+        var owned = source;
+        owned.owner_id = owner_id;
+        try registry.addSource(owned);
+    }
+
     /// Pre-registers a Zig component type in the `World`.
     pub fn registerComponent(self: *App, comptime T: type) !world_mod.ComponentTypeId {
         return self.world.registerComponent(T);
@@ -661,6 +697,7 @@ pub const App = struct {
     /// Shutdown and module rollback destroy the world's entities before plugin stop hooks run, so the
     /// removal never leaves a live component without its schema.
     /// Outside plugin hooks the schema is owned by the core (owner 0) and lives until `TypeRegistry.deinit`.
+    /// The type is also added to `introspection`, so tools can read and patch it by name.
     /// The registration is transactional: when the World rejects the component, the schema this call
     /// created (with its owner association) is removed again and the World error is returned. An identical
     /// schema that was already registered is left in place, because this call did not create it.
@@ -668,10 +705,30 @@ pub const App = struct {
         const identity = comptime reflection_mod.native.identityOf(T);
         const existed = self.types.getVersion(identity.stable_id, identity.version) != null;
         const schema = try reflection_mod.native.registerFlatSchema(&self.types, self.currentPluginOwnerId() orelse 0, T);
-        return self.world.registerComponent(T) catch |err| {
-            if (!existed) _ = self.types.unregisterSchema(schema.schema_id);
-            return err;
+        errdefer if (!existed) {
+            _ = self.types.unregisterSchema(schema.schema_id);
         };
+        const type_id = try self.world.registerComponent(T);
+        try self.introspection.register(T, .component, self.currentPluginOwnerId() orelse 0);
+        return type_id;
+    }
+
+    /// Registers a native component declaring `reflection` metadata in the `World` and in `introspection`, without a
+    /// flat schema. Use it for components with nested structs, optionals, unions or arrays, which
+    /// `registerReflectedComponent` rejects: tools can read and patch them, but world snapshots do not store them.
+    /// Ownership is the same as for `registerReflectedComponent`.
+    pub fn registerInspectableComponent(self: *App, comptime T: type) !world_mod.ComponentTypeId {
+        const type_id = try self.world.registerComponent(T);
+        try self.introspection.register(T, .component, self.currentPluginOwnerId() orelse 0);
+        return type_id;
+    }
+
+    /// Makes the resource type `T`, which declares `reflection` metadata, readable and patchable by name through
+    /// `introspection`. The resource may be inserted before or after. Ownership is the same as for
+    /// `registerReflectedComponent`.
+    pub fn registerReflectedResource(self: *App, comptime T: type) !void {
+        comptime requireReflectedResource(T);
+        try self.introspection.register(T, .resource, self.currentPluginOwnerId() orelse 0);
     }
 
     /// Saves the resource `T` with the versioned reflection codec. Only types that declare `reflection`
@@ -1317,6 +1374,14 @@ pub const App = struct {
         }
         if (self.state != .running) return error.InvalidAppState;
 
+        // Before any system, so every system of the frame sees the same values.
+        _ = self.introspection.applyQueued(self);
+
+        // Copied, so removing the probe during the frame cannot unbalance it. Ends after child removals are flushed.
+        const frame_probe = self.scheduler.probe;
+        const frame_token = if (frame_probe) |p| p.begin(p.context, .frame, "frame") else 0;
+        defer if (frame_probe) |p| p.end(p.context, .frame, "frame", frame_token);
+
         if (self.resources.get(time_mod.Time)) |t| {
             t.advance(@floatCast(frame_dt), @floatCast(self.scheduler.fixed_dt));
         }
@@ -1356,6 +1421,14 @@ pub const App = struct {
             self.state = .running;
         }
         if (self.state != .running) return error.InvalidAppState;
+
+        // Before any system, so every system of the frame sees the same values.
+        _ = self.introspection.applyQueued(self);
+
+        // Copied, so removing the probe during the frame cannot unbalance it. Ends after child removals are flushed.
+        const frame_probe = self.scheduler.probe;
+        const frame_token = if (frame_probe) |p| p.begin(p.context, .frame, "frame") else 0;
+        defer if (frame_probe) |p| p.end(p.context, .frame, "frame", frame_token);
 
         if (self.resources.get(time_mod.Time)) |t| {
             t.advance(@floatCast(self.scheduler.fixed_dt), @floatCast(self.scheduler.fixed_dt));

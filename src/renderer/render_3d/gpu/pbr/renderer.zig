@@ -6153,6 +6153,7 @@ pub const PbrRenderer = struct {
                 try rec.setIndexBuffer(mesh.index_buffer, .uint32, 0, 0);
                 try rec.drawIndexed(mesh.index_count, entry.batch_len, 0, 0, entry.instance_offset);
                 self.submission_stats.recorded_draw_calls +|= 1;
+                self.submission_stats.submitted_triangles +|= @as(u64, mesh.index_count / 3) * entry.batch_len;
             }
         }
         try rec.endRenderPass();

@@ -1029,6 +1029,53 @@ pub const Registry = struct {
         self.bound_world = world;
     }
 
+    /// Describes one registered relation, for tools.
+    pub const RelationInfo = struct {
+        /// Stable relation id, valid while the relation is registered.
+        id: []const u8,
+        owner: u64,
+        edge_count: usize,
+    };
+
+    /// Lists every relation, sorted by id. The caller frees the slice.
+    pub fn listRelations(self: *const Registry, allocator: std.mem.Allocator) std.mem.Allocator.Error![]RelationInfo {
+        const out = try allocator.alloc(RelationInfo, self.entries.count());
+        var it = self.entries.valueIterator();
+        for (out) |*info| {
+            const entry = it.next().?;
+            info.* = .{ .id = entry.id, .owner = entry.owner, .edge_count = entry.ops.edge_count(entry.set) };
+        }
+        std.mem.sort(RelationInfo, out, {}, struct {
+            fn less(_: void, a: RelationInfo, b: RelationInfo) bool {
+                return std.mem.lessThan(u8, a.id, b.id);
+            }
+        }.less);
+        return out;
+    }
+
+    /// Appends the entities that relation `id` connects to `entity`: the targets of its edges, or the sources that
+    /// point to it. For the scene hierarchy, targets are parents and sources are children. An unknown id appends
+    /// nothing. Finding targets visits every edge of the relation; typed code should use `relatedTo`.
+    pub fn appendRelated(
+        self: *const Registry,
+        allocator: std.mem.Allocator,
+        id: []const u8,
+        entity: EntityHandle,
+        direction: enum { targets, sources },
+        out: *std.ArrayList(EntityHandle),
+    ) std.mem.Allocator.Error!void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| {
+            if (!std.mem.eql(u8, entry.id, id)) continue;
+            if (direction == .sources) return entry.ops.append_sources(entry.set, allocator, entity, out);
+            for (0..entry.ops.edge_count(entry.set)) |index| {
+                const edge = entry.ops.edge_endpoints(entry.set, index);
+                if (edge.source.toU64() == entity.toU64()) try out.append(allocator, edge.target);
+            }
+            return;
+        }
+    }
+
     /// Returns whether this registry has no bound world or belongs to `world`.
     /// An empty, never-registered registry is safe to use with any world because it contains no handles.
     pub fn belongsTo(self: *const Registry, world: *const world_mod.World) bool {

@@ -383,6 +383,7 @@ fn stopModule(raw: *anyopaque) void {
     const slot = app.resources.get(StateRef) orelse return;
     const state = slot.state;
     app.scheduler.render_extract_enabled = false;
+    if (app.resources.get(engine.MetricsRegistry)) |registry| _ = registry.unregisterByOwner(MODULE_OWNER_ID);
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
     _ = app.resources.remove(graphics.GraphicsDeviceResource);
     _ = app.resources.remove(StateRef);
@@ -396,6 +397,12 @@ fn stopModule(raw: *anyopaque) void {
     app.allocator.destroy(state);
 }
 
+fn startModule(raw: *anyopaque) !void {
+    const app: *engine.App = @ptrCast(@alignCast(raw));
+    const slot = app.resources.get(StateRef) orelse return;
+    try graphics.attachMetrics(app, &slot.state.service, MODULE_OWNER_ID);
+}
+
 pub fn module() engine.Module {
     return .{
         .descriptor = .{
@@ -405,6 +412,7 @@ pub fn module() engine.Module {
             .required_capabilities = &.{"engine.window/1"},
         },
         .build = buildModule,
+        .start = startModule,
         .stop = stopModule,
     };
 }

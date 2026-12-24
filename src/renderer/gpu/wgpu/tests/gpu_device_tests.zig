@@ -143,6 +143,22 @@ test "buffer write and blocking readback round trip" {
     h.g.destroyBuffer(staging);
 }
 
+test "resource usage follows creation and destruction" {
+    var h = try Harness.init(std.testing.allocator);
+    defer h.deinit();
+    const before = h.g.resourceUsage().?;
+    const buffer = try h.g.createBuffer(.{ .size = 256, .usage = .{ .copy_dst = true } });
+    const texture = try h.g.createTexture(.{ .width = 8, .height = 4, .mip_levels = 2, .format = .rgba8_unorm, .usage = .{ .texture_binding = true } });
+    const during = h.g.resourceUsage().?;
+    try std.testing.expectEqual(before.buffers + 1, during.buffers);
+    try std.testing.expectEqual(before.buffer_bytes + 256, during.buffer_bytes);
+    try std.testing.expectEqual(before.textures + 1, during.textures);
+    try std.testing.expectEqual(before.texture_bytes + (8 * 4 + 4 * 2) * 4, during.texture_bytes);
+    h.g.destroyBuffer(buffer);
+    h.g.destroyTexture(texture);
+    try std.testing.expectEqual(before, h.g.resourceUsage().?);
+}
+
 test "asynchronous readback reports pending then completes" {
     var h = try Harness.init(std.testing.allocator);
     defer h.deinit();

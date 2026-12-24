@@ -34,6 +34,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const gizmos_mod = mods.gizmos_mod;
     const shapes_mod = mods.shapes_mod;
     const dev_tools_mod = mods.dev_tools_mod;
+    const observability_mod = mods.observability_mod;
     const picking_mod = mods.picking_mod;
     const log_mod = mods.log_mod;
     const zaudio_pkg_mod = mods.zaudio_pkg_mod;
@@ -289,6 +290,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
     }, null);
     addModuleTest(b, core_tests_step, "src/core/tests/entity_clone_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
+    addModuleTest(b, core_tests_step, "src/core/tests/introspection_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
     addModuleTest(b, core_tests_step, "src/core/tests/schedule_inspect_tests.zig", target, optimize, false, &.{
@@ -706,6 +710,13 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, test_step, "src/diagnostics/tests/dev_tools_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "dev_tools", .mod = dev_tools_mod },
+    }, null);
+
+    addModuleTest(b, test_step, "src/diagnostics/tests/observability_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "dev_tools", .mod = dev_tools_mod },
+        .{ .name = "assets", .mod = assets_mod },
+        .{ .name = "observability", .mod = observability_mod },
     }, null);
 
     addModuleTest(b, rendering_tests_step, "src/interaction/picking/tests/picking_tests.zig", target, optimize, false, &.{

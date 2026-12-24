@@ -345,6 +345,32 @@ fn stopModule(raw_app: *anyopaque) void {
     _ = app.resources.remove(GraphicsDeviceService);
 }
 
+/// Publishes the live GPU resources of `service` as `gpu/*` metrics when the app has a `MetricsRegistry`.
+/// Device providers call it from their module start and call `MetricsRegistry.unregisterByOwner(owner_id)` in stop.
+pub fn attachMetrics(app: *engine.App, service: *GraphicsDeviceService, owner_id: u64) !void {
+    const registry = app.resources.get(engine.MetricsRegistry) orelse return;
+    try registry.addSource(.{ .context = service, .owner_id = owner_id, .sample = sampleMetrics });
+}
+
+fn sampleMetrics(context: *anyopaque, registry: *engine.MetricsRegistry) void {
+    const service: *GraphicsDeviceService = @ptrCast(@alignCast(context));
+    const device = service.gpu_device orelse return;
+    const usage = device.resourceUsage() orelse return;
+    // Metrics registered at run time belong to the application, so they outlive a provider that is replaced.
+    const values = .{
+        .{ "gpu/buffers", .count, usage.buffers },
+        .{ "gpu/buffer_memory", .bytes, usage.buffer_bytes },
+        .{ "gpu/textures", .count, usage.textures },
+        .{ "gpu/texture_memory", .bytes, usage.texture_bytes },
+        .{ "gpu/render_pipelines", .count, usage.render_pipelines },
+        .{ "gpu/compute_pipelines", .count, usage.compute_pipelines },
+        .{ "gpu/bind_groups", .count, usage.bind_groups },
+    };
+    inline for (values) |entry| {
+        if (registry.getOrRegister(.{ .name = entry[0], .unit = entry[1] })) |id| registry.recordCount(id, entry[2]) else |_| {}
+    }
+}
+
 /// Returns the `official.graphics` `engine.Module` descriptor providing `"engine.graphics.device/1"`.
 pub fn module() engine.Module {
     return .{
