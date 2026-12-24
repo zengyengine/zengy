@@ -349,7 +349,7 @@ pub fn treeItemEx(
         ch.items[1] = tmp;
     }
     tree.nodes.items[row].role = .tree_item;
-    try sync.bind(mgr, th, tree.idOf(row).?, .tree_row);
+    try sync.bind(mgr, th, tree, tree.idOf(row).?, .tree_row);
     return .{
         .row = row,
         .chevron = tree.idOf(chev).?,

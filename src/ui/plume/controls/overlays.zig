@@ -114,7 +114,7 @@ pub fn menuItem(
     });
     const nid = tree.idOf(idx).?;
     _ = try mgr.attach(nid, tag, .{ .menu_item = .{ .popup_node = mh.popup } });
-    try sync.bind(mgr, th, tree.idOf(idx).?, .menu_item);
+    try sync.bind(mgr, th, tree, tree.idOf(idx).?, .menu_item);
     return nid;
 }
 
@@ -266,7 +266,7 @@ pub fn listRow(
     _ = try mgr.attach(nid, "", .{
         .list_item = .{ .listbox_node = lv.scroll_area, .index = index },
     });
-    try sync.bind(mgr, th, tree.idOf(idx).?, .list_row);
+    try sync.bind(mgr, th, tree, tree.idOf(idx).?, .list_row);
     return nid;
 }
 
@@ -666,6 +666,7 @@ pub fn alertDialog(
     if (destructive) {
         if (tree.resolveId(confirm_meta.node)) |ci| {
             tree.nodes.items[ci].style.bg_color = .{ .r = 0.72, .g = 0.18, .b = 0.20, .a = 1.0 };
+            tree.nodes.items[ci].style.bg_ref = 0;
         }
     }
     return .{

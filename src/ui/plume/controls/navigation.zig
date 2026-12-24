@@ -227,6 +227,8 @@ pub fn commandPalette(
             .level = .floating,
         });
         if (tree.resolveId(btn_meta.node)) |bi| {
+            // The palette paints the row, not the button.
+            tree.nodes.items[bi].style.bg_ref = 0;
             tree.nodes.items[bi].style.width_spec = .{ .grow = 1.0 };
             tree.nodes.items[bi].style.text_align = .left;
             tree.nodes.items[bi].style.bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };

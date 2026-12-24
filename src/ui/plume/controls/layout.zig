@@ -183,7 +183,7 @@ pub fn tabView(
         const idx = tree.resolveId(meta.node).?;
         tree.nodes.items[idx].selected = i == active;
         _ = try mgr.attach(meta.node, tag, .{ .tabs = .{ .active_tab = i, .list = handles.list, .panel = tree.idOf(panel).? } });
-        try sync.bind(mgr, th, meta.node, .{ .tab = meta });
+        try sync.bind(mgr, th, tree, meta.node, .{ .tab = meta });
         handles.tabs[i] = meta.node;
         handles.panels[i] = panel;
         handles.count += 1;

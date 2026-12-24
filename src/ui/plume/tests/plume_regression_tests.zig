@@ -605,3 +605,36 @@ test "dock panels split by dragging a tab and merge back" {
         try f.frame();
     }
 }
+
+test "automatic styling keeps application colours and one-shot variant changes" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel });
+    const custom = try ui_plume.controls.button.button(f.tree, f.mgr, f.th, root, .{ .label = "Bag" });
+    const red = graphics.Color{ .r = 0.7, .g = 0.1, .b = 0.1, .a = 1 };
+    f.node(custom.node).style.bg_color = red;
+    var tabs = try ui_plume.controls.tooling.tabStrip(f.tree, f.mgr, f.th, root, &.{ "a", "b" }, 0, "t", .base);
+    f.tree.layoutTree(800, 600);
+    ui_plume.controls.tooling.setActiveTab(f.tree, f.th, &tabs, 1);
+    for (0..2) |_| {
+        f.input.beginFrame();
+        try f.frame();
+    }
+    try testing.expectEqualDeep(red, f.node(custom.node).style.bg_color);
+    const second = tabs.tab_buttons[1].?;
+    try testing.expectEqualDeep(f.th.color(.button_primary_bg, second.level), f.node(second.node).style.bg_color);
+
+    // Changed again after several frames, the application still wins.
+    const blue = graphics.Color{ .r = 0.1, .g = 0.1, .b = 0.7, .a = 1 };
+    f.node(second.node).style.bg_color = blue;
+    f.input.beginFrame();
+    try f.frame();
+    f.th.* = ui_plume.UiTheme.initLight();
+    for (0..2) |_| {
+        f.input.beginFrame();
+        try f.frame();
+    }
+    try testing.expectEqualDeep(blue, f.node(second.node).style.bg_color);
+    try testing.expectEqualDeep(red, f.node(custom.node).style.bg_color);
+}

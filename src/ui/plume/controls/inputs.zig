@@ -56,8 +56,8 @@ pub fn textInput(
     _ = try mgr.attach(nid, props.tag, .{
         .text_input = .{ .max_len = props.max_len },
     });
-    try sync.bind(mgr, th, nid, .text_input);
-    try sync.bind(mgr, th, nid, .text_input);
+    try sync.bind(mgr, th, tree, nid, .text_input);
+    try sync.bind(mgr, th, tree, nid, .text_input);
     return nid;
 }
 
@@ -171,7 +171,7 @@ pub fn slider(
         .precision = props.precision,
         .level = level,
     };
-    try sync.bind(mgr, th, meta.root, .{ .slider = meta });
+    try sync.bind(mgr, th, tree, meta.root, .{ .slider = meta });
     return meta;
 }
 
@@ -375,8 +375,8 @@ pub fn numberInput(
     });
     _ = try mgr.attach(tree.idOf(dec_idx).?, "", .{ .number_stepper = .{ .target_input = val_id, .dir = -1 } });
     _ = try mgr.attach(tree.idOf(inc_idx).?, "", .{ .number_stepper = .{ .target_input = val_id, .dir = 1 } });
-    try sync.bind(mgr, th, val_id, .number_input);
-    try sync.bind(mgr, th, val_id, .number_input);
+    try sync.bind(mgr, th, tree, val_id, .number_input);
+    try sync.bind(mgr, th, tree, val_id, .number_input);
     return val_id;
 }
 
@@ -555,8 +555,8 @@ pub fn textarea(
             .multiline = true,
         },
     });
-    try sync.bind(mgr, th, nid, .text_input);
-    try sync.bind(mgr, th, nid, .text_input);
+    try sync.bind(mgr, th, tree, nid, .text_input);
+    try sync.bind(mgr, th, tree, nid, .text_input);
     return nid;
 }
 
@@ -887,7 +887,7 @@ pub fn rangeSlider(
         },
     });
     const meta: RangeSliderHandles = .{ .root = root_id, .fill = fill_id, .min_thumb = min_id, .max_thumb = max_id };
-    try sync.bind(mgr, th, meta.root, .{ .range_slider = meta });
+    try sync.bind(mgr, th, tree, meta.root, .{ .range_slider = meta });
     return meta;
 }
 

@@ -246,7 +246,7 @@ pub const Dock = struct {
                     const meta = try button.button(tree, self.mgr, self.th, strip, .{ .label = panel.title, .level = .base });
                     tree.nodes.items[tree.resolveId(meta.node).?].selected = i == group.active;
                     _ = try self.mgr.attach(meta.node, "", .{ .tabs = .{ .active_tab = i, .list = list } });
-                    try sync.bind(self.mgr, self.th, meta.node, .{ .tab = meta });
+                    try sync.bind(self.mgr, self.th, tree, meta.node, .{ .tab = meta });
                     panel.tab = meta.node;
                     if (i == group.active) {
                         if (tree.resolveId(panel.content)) |c| try tree.reparent(c, body);

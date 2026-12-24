@@ -141,7 +141,7 @@ pub fn segmented(
         const meta = try button.button(tree, mgr, th, root, .{ .label = label, .level = level, .width_spec = .{ .grow = 1.0 } });
         tree.nodes.items[tree.resolveId(meta.node).?].selected = i == selected;
         _ = try mgr.attach(meta.node, tag, .{ .tabs = .{ .active_tab = i, .list = handles.root } });
-        try sync.bind(mgr, th, meta.node, .{ .tab = meta });
+        try sync.bind(mgr, th, tree, meta.node, .{ .tab = meta });
         handles.items[i] = meta.node;
         handles.count += 1;
     }

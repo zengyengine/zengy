@@ -108,7 +108,7 @@ pub fn button(
         .variant = props.variant,
         .level = level,
     };
-    try sync.bind(mgr, th, nid, .{ .button = meta });
+    try sync.bind(mgr, th, tree, nid, .{ .button = meta });
     return meta;
 }
 
@@ -150,6 +150,10 @@ pub fn syncButtonStyle(
         .primary => if (node.disabled) .button_primary_text_disabled else .button_primary_text,
     };
 
+    // The node remembers the variant and theme references so later frames agree with this call.
+    node.variant = @as(u8, @intCast(@backingInt(meta.variant))) + 1;
+    node.style.bg_ref = theme.ref(bg_tok, meta.level);
+    node.style.text_ref = theme.ref(txt_tok, meta.level);
     node.style.bg_color = th.color(bg_tok, meta.level);
     node.style.text_color = th.color(txt_tok, meta.level);
     if (node.paint_extra == .icon) {

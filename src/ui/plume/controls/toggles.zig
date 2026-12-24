@@ -136,7 +136,7 @@ pub fn checkbox(
         .level = level,
         .kind = .checkbox,
     };
-    try sync.bind(mgr, th, meta.root, .{ .toggle = meta });
+    try sync.bind(mgr, th, tree, meta.root, .{ .toggle = meta });
     return meta;
 }
 
@@ -248,7 +248,7 @@ pub fn radio(
         .level = level,
         .kind = .radio,
     };
-    try sync.bind(mgr, th, meta.root, .{ .toggle = meta });
+    try sync.bind(mgr, th, tree, meta.root, .{ .toggle = meta });
     return meta;
 }
 
@@ -331,7 +331,7 @@ pub fn toggleSwitch(
         .level = level,
         .kind = .toggle_switch,
     };
-    try sync.bind(mgr, th, meta.root, .{ .toggle = meta });
+    try sync.bind(mgr, th, tree, meta.root, .{ .toggle = meta });
     return meta;
 }
 
@@ -485,7 +485,7 @@ pub fn disclosureToggle(
         .level = level,
         .kind = .disclosure,
     };
-    try sync.bind(mgr, th, meta.root, .{ .toggle = meta });
+    try sync.bind(mgr, th, tree, meta.root, .{ .toggle = meta });
     return meta;
 }
 
