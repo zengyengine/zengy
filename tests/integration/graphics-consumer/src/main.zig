@@ -56,11 +56,16 @@ test "external Zig consumer composes two graph-ordered GPU passes without privat
     };
     var cursor = service.extensions.gpu.begin();
     try std.testing.expectEqual(@as(usize, 2), try service.extensions.gpu.advance(service.extensions.passes.?, &cursor, "Bloom", &ctx));
+    ctx.depth = .{ .index = 2, .generation = 1 };
+    ctx.depth_format = .depth32_float;
+    try service.recordPhase(.transparent, &ctx);
     try recorder.finish();
 
     const state = app.resources.get(plugin.Probe).?;
-    try std.testing.expectEqualStrings("cr", state.events[0..state.count]);
-    try std.testing.expectEqual(@as(usize, 6), recorder.slice().len);
+    try std.testing.expectEqualStrings("crq", state.events[0..state.count]);
+    try std.testing.expectEqual(@as(u32, 1), service.phase_stats[@backingInt(prism.RenderPhase.transparent)].draws);
+    // Compute pass (3 commands), graph render pass (3), transparent phase pass (4).
+    try std.testing.expectEqual(@as(usize, 10), recorder.slice().len);
 
     app.shutdown();
     // Do not dereference `service` after shutdown: Prism releases it.
