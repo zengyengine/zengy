@@ -30,7 +30,6 @@ pub const ExternalRenderPlugin = struct {
         try prism.registerPluginGpuPass(app, .{
             .name = "community.render",
             .point = .before_bloom,
-            .priority = -20,
             .after = &.{"community.compute"},
             .inputs = &.{ "community.simulation_data", "hdr_color" },
             .outputs = &.{"hdr_color"},

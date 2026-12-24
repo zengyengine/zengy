@@ -22,7 +22,7 @@
             .lazy = true,
         },
         .zaudio = .{
-            .url = "https://github.com/zig-gamedev/zaudio/archive/refs/heads/main.tar.gz",
+            .url = "https://github.com/zig-gamedev/zaudio/archive/2823eee6d1081703a282e43d1a9439dd1b1ef2d0.tar.gz",
             .hash = "zaudio-0.11.0-dev-_M-91hV9QQDDAxcE4rPrEU90b3yiP25XYL1215u9M4sj",
         },
         .official_integrations = .{ .path = "tests/integration/official", .lazy = true },

@@ -1489,7 +1489,7 @@ pub fn main(init: std.process.Init) !void {
 
     // The VFX lab is deliberately opt-in: ordinary Prism scenes remain unchanged.
     if (std.mem.eql(u8, init.environ_map.get("ZENGY_VISUAL_VFX") orelse "0", "1")) {
-        try app.resources.insert(vfx_lab.EnergyVfxState, .{});
+        try app.resources.insert(vfx_lab.EnergyVfxState, vfx_lab.EnergyVfxState.init(allocator));
         try app.addPlugin(vfx_lab.EnergyVfxPlugin);
     }
 

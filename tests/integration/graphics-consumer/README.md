@@ -8,4 +8,4 @@ Run from this directory:
 zig build test
 \`\`\`
 
-It is also executed from the isolated SDK archive in \`.github/workflows/sdk-independence.yml\`. The test composes a static Zig plugin, registers two dependent GPU hooks, records a compute pass and HDR instanced draw through public interfaces, and verifies shutdown removes plugin callbacks. This test cannot establish actual shader execution; run \`zig build test-vfx-lab-gpu\` for that.
+It is also executed from the isolated SDK archive in \`.github/workflows/sdk-independence.yml\`. The test composes a static Zig plugin, registers two dependent GPU graph passes, records a compute pass and HDR instanced draw through public interfaces, and verifies shutdown removes plugin callbacks. This test cannot establish actual shader execution; run \`zig build test-vfx-lab-gpu\` for that.

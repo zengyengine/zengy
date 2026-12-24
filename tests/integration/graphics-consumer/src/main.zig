@@ -23,7 +23,7 @@ fn graphicsModule() engine.Module {
 
 pub fn main(_: std.process.Init) !void {}
 
-test "external Zig consumer composes two ordered GPU render hooks without private imports" {
+test "external Zig consumer composes two graph-ordered GPU passes without private imports" {
     var app = engine.App.init(std.testing.allocator, .{});
     defer app.deinit();
     try app.resources.insert(plugin.Probe, .{});
@@ -33,7 +33,7 @@ test "external Zig consumer composes two ordered GPU render hooks without privat
     try app.initialize();
 
     const service = app.resources.get(prism.PrismService).?;
-    try std.testing.expectEqual(@as(usize, 2), service.extensions.count());
+    try std.testing.expectEqual(@as(usize, 2), service.extensions.gpu.count());
     try std.testing.expectEqual(prism.pass_kinds.table.len + 2, service.extensions.passes.?.passCount());
 
     var recorder = gpu.CommandRecorder.init(std.testing.allocator);
@@ -54,7 +54,8 @@ test "external Zig consumer composes two ordered GPU render hooks without privat
         .scene_color = .{ .index = 1, .generation = 1 },
         .scene_color_format = .rgba16_float,
     };
-    try std.testing.expectEqual(@as(usize, 2), try service.extensions.executePoint(&ctx));
+    var cursor = service.extensions.gpu.begin();
+    try std.testing.expectEqual(@as(usize, 2), try service.extensions.gpu.advance(service.extensions.passes.?, &cursor, "Bloom", &ctx));
     try recorder.finish();
 
     const state = app.resources.get(plugin.Probe).?;

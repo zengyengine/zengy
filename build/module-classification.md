@@ -19,3 +19,4 @@ This table is consumed by `tools/ci/check_architecture.py`. Keep it synchronized
 | `log` | sdk | |
 | `window` | sdk | |
 | `graphics` | sdk | |
+| `prism` | sdk | |
