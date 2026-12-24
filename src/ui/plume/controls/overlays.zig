@@ -36,7 +36,8 @@ pub fn menu(
         .id = "",
         .kind = .custom,
         .pickable = false,
-        .style = .{ .icon_ref = theme.ref(.button_text, level),
+        .style = .{
+            .icon_ref = theme.ref(.button_text, level),
             .position = .absolute,
             .right = 8,
             .top = 6,

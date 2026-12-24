@@ -474,3 +474,91 @@ test "menus support check items, submenus and type-ahead; trees select ranges" {
     try testing.expect(f.node(rows[0]).focused and f.node(rows[0]).selected);
     try testing.expect(!f.node(rows[2]).selected);
 }
+
+const editor = ui_plume.controls.editor;
+
+test "quaternion and Euler conversions round-trip" {
+    const angles = [3]f32{ 30, -45, 60 };
+    const back = editor.eulerFromQuaternion(editor.quaternionFromEuler(angles));
+    for (angles, back) |a, b| try testing.expectApproxEqAbs(a, b, 0.001);
+}
+
+test "property reset, enum selector, console filters and asset selection" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 500, .direction = .column } });
+    const prop = try editor.numberProperty(f.tree, f.mgr, f.th, root, "Mass", 4, 1, "mass", .higher);
+    const Mode = enum { local, world };
+    const mode = try editor.enumSelector(Mode, f.tree, f.mgr, f.th, root, .world, "mode", .higher);
+    var model = editor.LogModel{};
+    model.append(.info, "boot");
+    model.append(.err, "failed");
+    const log = try editor.console(f.tree, f.mgr, f.th, root, &model, 60, .base);
+    var tiles: [2]ui_core.UiNodeId = undefined;
+    _ = try editor.assetGrid(f.tree, f.mgr, f.th, root, &.{ .{ .label = "a" }, .{ .label = "b" } }, 2, "asset", .base, &tiles);
+    f.tree.layoutTree(800, 600);
+
+    try testing.expectEqual(@as(usize, 1), mode.selected(f.tree));
+    try f.click(mode.items[0]);
+    try testing.expectEqual(@as(usize, 0), mode.selected(f.tree));
+
+    try f.click(prop.row.reset);
+    try testing.expectEqual(@as(f64, 1), f.mgr.findByNode(prop.input).?.behavior.number_input.value.asF64());
+
+    try f.click(log.filters[0]);
+    f.input.beginFrame();
+    try f.frame();
+    try testing.expectEqual(@as(usize, 1), model.visibleCount());
+
+    try f.click(tiles[1]);
+    try testing.expect(f.node(tiles[1]).selected and !f.node(tiles[0]).selected);
+}
+
+test "curve and gradient editors add and drag points; drag and drop delivers payloads" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 400, .direction = .column, .gap = 8 } });
+    var curve = editor.Curve.linear();
+    const area = try editor.curveEditor(f.tree, f.mgr, f.th, root, &curve, 100, 100, "c", .base);
+    var gradient = editor.Gradient.between(.{ .r = 0, .g = 0, .b = 0, .a = 1 }, .{ .r = 1, .g = 1, .b = 1, .a = 1 });
+    const ramp = try editor.gradientEditor(f.tree, f.mgr, f.th, root, &gradient, 100, 40, "g", .base);
+    var dnd = editor.DragAndDrop{};
+    try dnd.install(f.mgr);
+    const src = try ui_plume.controls.button.button(f.tree, f.mgr, f.th, root, .{ .label = "mesh" });
+    const dst = try ui_plume.controls.button.button(f.tree, f.mgr, f.th, root, .{ .label = "slot" });
+    try dnd.addSource(src.node, .{ .kind = 7, .item_id = 42 }, "mesh");
+    try dnd.addTarget(dst.node, 7);
+    f.tree.layoutTree(800, 600);
+
+    const r = f.node(area).layout;
+    f.input.beginFrame();
+    f.input.injectMouseMove(r.x + 50, r.y + 20);
+    f.input.injectMouseButton(.left, true);
+    try f.frame();
+    f.input.beginFrame();
+    f.input.injectMouseButton(.left, false);
+    try f.frame();
+    try testing.expectEqual(@as(usize, 3), curve.len);
+    try testing.expectApproxEqAbs(@as(f32, 0.8), curve.evaluate(0.5), 0.02);
+
+    try f.click(ramp);
+    try testing.expectEqual(@as(usize, 3), gradient.len);
+
+    const from = f.node(src.node).layout;
+    const to = f.node(dst.node).layout;
+    f.input.beginFrame();
+    f.input.injectMouseMove(from.x + 4, from.y + 4);
+    f.input.injectMouseButton(.left, true);
+    try f.frame();
+    f.input.beginFrame();
+    f.input.injectMouseMove(to.x + 4, to.y + 4);
+    try f.frame();
+    f.input.beginFrame();
+    f.input.injectMouseButton(.left, false);
+    try f.frame();
+    const drop = dnd.take().?;
+    try testing.expectEqual(@as(u64, 42), drop.payload.item_id);
+    try testing.expectEqualDeep(dst.node, drop.target);
+}

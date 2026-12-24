@@ -82,7 +82,8 @@ pub fn checkbox(
         .id = "",
         .kind = .custom,
         .pickable = false,
-        .style = .{ .icon_ref = theme.ref(.checkbox_mark, level),
+        .style = .{
+            .icon_ref = theme.ref(.checkbox_mark, level),
             .position = .absolute,
             .left = 3,
             .top = 3,
@@ -436,7 +437,8 @@ pub fn disclosureToggle(
     const icon_idx = try tree.createNode(root_idx, .{
         .id = "",
         .kind = .custom,
-        .style = .{ .icon_ref = theme.ref(.text_main, level),
+        .style = .{
+            .icon_ref = theme.ref(.text_main, level),
             .width = 14,
             .height = 14,
             .min_height = 14,

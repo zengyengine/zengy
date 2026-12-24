@@ -248,7 +248,8 @@ pub fn treeItemEx(
         .id = "",
         .kind = .custom,
         .pickable = false,
-        .style = .{ .icon_ref = theme.ref(.text_dim, opts.level),
+        .style = .{
+            .icon_ref = theme.ref(.text_dim, opts.level),
             .width = 12,
             .height = 12,
             .min_height = 12,
@@ -310,7 +311,8 @@ pub fn treeItemEx(
             .kind = .button,
             .focusable = true,
             .cursor = .pointer,
-            .style = .{ .icon_ref = theme.ref(if (opts.visible_state) .text_main else .text_dim, opts.level),
+            .style = .{
+                .icon_ref = theme.ref(if (opts.visible_state) .text_main else .text_dim, opts.level),
                 .width = 18,
                 .height = 18,
                 .min_height = 18,

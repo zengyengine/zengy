@@ -320,7 +320,8 @@ pub fn numberInput(
         .id = "",
         .kind = .custom,
         .cursor = .pointer,
-        .style = .{ .icon_ref = theme.ref(.text_dim, level),
+        .style = .{
+            .icon_ref = theme.ref(.text_dim, level),
             .position = .absolute,
             .left = 2,
             .top = 4,
@@ -343,7 +344,8 @@ pub fn numberInput(
         .id = "",
         .kind = .custom,
         .cursor = .pointer,
-        .style = .{ .icon_ref = theme.ref(.text_dim, level),
+        .style = .{
+            .icon_ref = theme.ref(.text_dim, level),
             .position = .absolute,
             .right = 2,
             .top = 4,
