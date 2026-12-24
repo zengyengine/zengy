@@ -483,6 +483,15 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "testing_sdk", .mod = testing_sdk_mod },
     }, null);
 
+    addModuleTest(b, ui_tests_step, "src/ui/plume/tests/plume_regression_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "window", .mod = window_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
+        .{ .name = "ui_core", .mod = ui_core_mod },
+        .{ .name = "ui_widgets", .mod = ui_widgets_mod },
+        .{ .name = "ui_plume", .mod = ui_plume_mod },
+    }, null);
+
     addModuleTest(b, scripting_tests_step, "src/scripting/tests/scripting_host_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "scripting_host", .mod = scripting_host_mod },

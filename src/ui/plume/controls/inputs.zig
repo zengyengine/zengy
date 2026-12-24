@@ -408,6 +408,10 @@ fn formatNumeric(val: ui_widgets.events.NumericValue, precision: u8, buf: []u8) 
         .i64 => |v| std.fmt.bufPrint(buf, "{d}", .{v}) catch "0",
         .f32, .f64 => blk: {
             const f = val.asF64();
+            // Beyond this magnitude integers are not exact and `@intFromFloat` would trap.
+            if (!std.math.isFinite(f) or @abs(f) >= 1e15) {
+                break :blk std.fmt.bufPrint(buf, "{e}", .{f}) catch "0";
+            }
             if (@abs(f - @round(f)) < 1e-5) {
                 break :blk std.fmt.bufPrint(buf, "{d}", .{@as(i64, @intFromFloat(@round(f)))}) catch "0";
             }
@@ -615,6 +619,7 @@ pub fn comboboxEx(
         },
     });
     const popup_id = tree.idOf(popup_idx).?;
+    tree.setOwner(popup_idx, trig_idx);
     const search_id = try textInput(tree, mgr, th, popup_idx, .{
         .text = "",
         .placeholder = opts.search_placeholder,

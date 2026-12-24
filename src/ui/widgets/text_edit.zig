@@ -161,12 +161,18 @@ pub const TextEditState = struct {
             return out;
         }
 
+        // Masked (password) fields never reach the clipboard.
+        const masked = tree.nodes.items[idx].mask_char != null;
         if (mod.ctrl and input.wasKeyPressed(window.KeyCode.c)) {
-            if (win_svc) |ws| ws.setClipboardText(tree.nodes.items[idx].text) catch {};
+            if (!masked) {
+                if (win_svc) |ws| ws.setClipboardText(tree.nodes.items[idx].text) catch {};
+            }
             return out;
         }
 
         if (mod.ctrl and input.wasKeyPressed(window.KeyCode.x)) {
+            // Cut removes only what is selected; without a selection it is a no-op.
+            if (masked or !self.all_selected) return out;
             self.pushUndo(tree.nodes.items[idx].text);
             if (win_svc) |ws| ws.setClipboardText(tree.nodes.items[idx].text) catch {};
             if (tree.nodes.items[idx].text.len > 0) {

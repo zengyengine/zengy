@@ -96,10 +96,14 @@ pub const BehaviorKind = union(enum) {
     menu_trigger: struct {
         popup_node: ui_core.UiNodeId,
         menubar_group: u32 = 0,
+        /// Last option chosen from a select-style popup.
+        selected_index: ?usize = null,
     },
     menu_item: struct {
         popup_node: ui_core.UiNodeId,
         select_trigger: ?ui_core.UiNodeId = null,
+        /// Position of this option; reported when `select_trigger` is set.
+        index: usize = 0,
     },
     tooltip: struct {
         target_node: ui_core.UiNodeId,
@@ -756,7 +760,7 @@ pub const WidgetManager = struct {
                     var should_close = esc_pressed;
                     if (!should_close and pop.dismiss_on_outside) {
                         const hit_inside = if (hit_opt) |hi|
-                            isDescendantOrSelf(tree, hi, p_idx) or
+                            tree.isInScope(hi, p_idx) or
                                 (if (tree.resolveId(pop.anchor)) |ai| isDescendantOrSelf(tree, hi, ai) else false)
                         else
                             false;
@@ -901,30 +905,8 @@ pub const WidgetManager = struct {
                 tree.pointer_capture_node = idx;
                 self.updateScrollbarFromPointer(tree, sb, idx, input.mouse_x, input.mouse_y);
             },
-            .list_item => |li| {
-                if (self.findByNode(li.listbox_node)) |lb_bind| {
-                    if (lb_bind.behavior == .listbox) {
-                        if (lb_bind.behavior.listbox.auto_update) {
-                            lb_bind.behavior.listbox.selected_index = li.index;
-                            self.syncListboxSelection(tree, li.listbox_node, li.index);
-                        }
-                        try self.event_queue.push(.{ .node = li.listbox_node, .tag = lb_bind.tag, .payload = .{ .value_index = li.index } });
-                    }
-                }
-            },
-            .menu_trigger => |mt| {
-                if (mt.menubar_group > 0) {
-                    self.closeMenubarGroupExcept(tree, mt.menubar_group, b.node);
-                }
-                if (self.findByNode(mt.popup_node)) |pop_b| {
-                    if (pop_b.behavior == .popover) {
-                        const next = !pop_b.behavior.popover.open;
-                        pop_b.behavior.popover.open = next;
-                        pop_b.behavior.popover.anchor_point = null;
-                        if (tree.resolveId(mt.popup_node)) |pi| tree.nodes.items[pi].style.visible = next;
-                    }
-                }
-            },
+            .list_item => |li| try self.selectListItem(tree, li),
+            .menu_trigger => |mt| self.toggleMenu(tree, b.node, mt.menubar_group, mt.popup_node),
             .range_slider => |*rs| {
                 const rect = tree.nodes.items[idx].layout;
                 const w = @max(@as(f32, 1.0), rect.width);
@@ -944,20 +926,7 @@ pub const WidgetManager = struct {
                     try self.applyKeybindLabel(tree, idx, kb);
                 }
             },
-            .menu_item => |mi| {
-                if (mi.select_trigger) |st_id| {
-                    if (tree.resolveId(st_id)) |ti| {
-                        try tree.setNodeText(ti, tree.nodes.items[idx].text);
-                    }
-                }
-                try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .payload = .{ .activate = {} } });
-                if (self.findByNode(mi.popup_node)) |pop_b| {
-                    if (pop_b.behavior == .popover) {
-                        pop_b.behavior.popover.open = false;
-                        if (tree.resolveId(mi.popup_node)) |pi| tree.nodes.items[pi].style.visible = false;
-                    }
-                }
-            },
+            .menu_item => try self.chooseMenuItem(tree, b),
             .color_plane => |*cp| {
                 cp.dragging = true;
                 tree.pointer_capture_node = idx;
@@ -1005,6 +974,50 @@ pub const WidgetManager = struct {
             },
             else => {},
         }
+    }
+
+    fn toggleMenu(self: *WidgetManager, tree: *ui_core.UiTree, trigger: ui_core.UiNodeId, group: u32, popup: ui_core.UiNodeId) void {
+        if (group > 0) self.closeMenubarGroupExcept(tree, group, trigger);
+        const pop_b = self.findByNode(popup) orelse return;
+        if (pop_b.behavior != .popover) return;
+        const next = !pop_b.behavior.popover.open;
+        pop_b.behavior.popover.open = next;
+        pop_b.behavior.popover.anchor_point = null;
+        if (tree.resolveId(popup)) |pi| tree.nodes.items[pi].style.visible = next;
+    }
+
+    fn chooseMenuItem(self: *WidgetManager, tree: *ui_core.UiTree, b: *const WidgetBinding) !void {
+        const mi = b.behavior.menu_item;
+        const idx = tree.resolveId(b.node) orelse return;
+        if (mi.select_trigger) |st_id| {
+            if (tree.resolveId(st_id)) |ti| {
+                try tree.setNodeText(ti, tree.nodes.items[idx].text);
+            }
+            if (self.findByNode(st_id)) |tb| {
+                if (tb.behavior == .menu_trigger) tb.behavior.menu_trigger.selected_index = mi.index;
+            }
+            try self.event_queue.push(.{ .node = st_id, .tag = b.tag, .payload = .{ .value_index = mi.index } });
+        }
+        try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .payload = .{ .activate = {} } });
+        const pop_b = self.findByNode(mi.popup_node) orelse return;
+        if (pop_b.behavior == .popover) {
+            pop_b.behavior.popover.open = false;
+            if (tree.resolveId(mi.popup_node)) |pi| tree.nodes.items[pi].style.visible = false;
+        }
+    }
+
+    fn activationPressed(input: *const window.InputService) bool {
+        return input.wasKeyPressed(window.KeyCode.enter) or input.wasKeyPressed(window.KeyCode.space);
+    }
+
+    fn selectListItem(self: *WidgetManager, tree: *ui_core.UiTree, li: anytype) !void {
+        const lb_bind = self.findByNode(li.listbox_node) orelse return;
+        if (lb_bind.behavior != .listbox) return;
+        if (lb_bind.behavior.listbox.auto_update) {
+            lb_bind.behavior.listbox.selected_index = li.index;
+            self.syncListboxSelection(tree, li.listbox_node, li.index);
+        }
+        try self.event_queue.push(.{ .node = li.listbox_node, .tag = lb_bind.tag, .payload = .{ .value_index = li.index } });
     }
 
     fn onPointerDrag(self: *WidgetManager, tree: *ui_core.UiTree, cap_id: ui_core.UiNodeId, input: *const window.InputService) !void {
@@ -1185,7 +1198,8 @@ pub const WidgetManager = struct {
             std.math.clamp(1.0 - (my - rect.y) / span_raw, 0.0, 1.0);
         var val = sl.range.min + (sl.range.max - sl.range.min) * @as(f64, t);
         if (sl.step > 0.0) {
-            val = @round(val / sl.step) * sl.step;
+            const origin = if (std.math.isFinite(sl.range.min)) sl.range.min else 0.0;
+            val = origin + @round((val - origin) / sl.step) * sl.step;
         }
         val = sl.range.clamp(val);
         if (sl.auto_update) sl.value = val;
@@ -1298,9 +1312,21 @@ pub const WidgetManager = struct {
 
         switch (b.behavior) {
             .button => {
-                if (input.wasKeyPressed(window.KeyCode.enter) or input.wasKeyPressed(window.KeyCode.space)) {
+                if (activationPressed(input)) {
                     try self.event_queue.push(.{ .node = fid, .tag = b.tag, .payload = .{ .activate = {} } });
                 }
+            },
+            .radio => |*rd| {
+                if (activationPressed(input)) try self.selectRadio(tree, b, rd, idx);
+            },
+            .menu_trigger => |mt| {
+                if (activationPressed(input)) self.toggleMenu(tree, fid, mt.menubar_group, mt.popup_node);
+            },
+            .menu_item => {
+                if (activationPressed(input)) try self.chooseMenuItem(tree, b);
+            },
+            .list_item => |li| {
+                if (activationPressed(input)) try self.selectListItem(tree, li);
             },
             .checkbox => |*cb| {
                 if (input.wasKeyPressed(window.KeyCode.enter) or input.wasKeyPressed(window.KeyCode.space)) {
@@ -1320,6 +1346,7 @@ pub const WidgetManager = struct {
                     const next = if (expand_req) true else if (collapse_req) false else !dc.expanded;
                     if (dc.auto_update) {
                         dc.expanded = next;
+                        tree.nodes.items[idx].expanded = next;
                         if (dc.target_body) |tb_id| {
                             if (tree.resolveId(tb_id)) |bi| tree.nodes.items[bi].style.visible = next;
                         }
@@ -1407,6 +1434,15 @@ pub const WidgetManager = struct {
             if (b.behavior != .popover) continue;
             const pop = &b.behavior.popover;
             const p_idx = tree.resolveId(b.node) orelse continue;
+            const owner = &tree.nodes.items[p_idx];
+            if (owner.parent == null and owner.owner == null) {
+                if (tree.resolveId(pop.anchor)) |ai| tree.setOwner(p_idx, ai);
+            }
+            if (pop.open) {
+                if (tree.resolveId(pop.anchor)) |ai| {
+                    if (!tree.isEffectivelyVisible(ai)) pop.open = false;
+                }
+            }
             tree.nodes.items[p_idx].style.visible = pop.open;
             if (!pop.open) {
                 pop.was_open = false;
@@ -1518,6 +1554,7 @@ pub const WidgetManager = struct {
             const tt = &b.behavior.tooltip;
             const t_idx = tree.resolveId(tt.target_node) orelse continue;
             const p_idx = tree.resolveId(b.node) orelse continue;
+            if (tree.nodes.items[p_idx].parent == null and tree.nodes.items[p_idx].owner == null) tree.setOwner(p_idx, t_idx);
             if (tree.nodes.items[t_idx].hovered and !mouse_down and !tree.nodes.items[t_idx].disabled) {
                 tt.hover_ms += dt_ms;
                 if (tt.hover_ms >= tt.delay_ms) {

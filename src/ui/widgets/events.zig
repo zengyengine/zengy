@@ -32,11 +32,20 @@ pub const NumericValue = union(NumericFormat) {
     /// Constructs a `NumericValue` of `fmt` from an `f64`.
     pub fn fromF64(fmt: NumericFormat, v: f64) NumericValue {
         return switch (fmt) {
-            .f32 => .{ .f32 = @floatCast(v) },
+            .f32 => .{ .f32 = @floatCast(std.math.clamp(v, -@as(f64, std.math.floatMax(f32)), @as(f64, std.math.floatMax(f32)))) },
             .f64 => .{ .f64 = v },
             .i32 => .{ .i32 = @intFromFloat(@round(std.math.clamp(v, @as(f64, std.math.minInt(i32)), @as(f64, std.math.maxInt(i32))))) },
-            .i64 => .{ .i64 = @intFromFloat(@round(v)) },
+            .i64 => .{ .i64 = saturateI64(v) },
         };
+    }
+
+    fn saturateI64(v: f64) i64 {
+        if (std.math.isNan(v)) return 0;
+        const rounded = @round(v);
+        // 2^63 is exactly representable; `maxInt(i64)` itself is not.
+        if (rounded >= 9223372036854775808.0) return std.math.maxInt(i64);
+        if (rounded <= -9223372036854775808.0) return std.math.minInt(i64);
+        return @intFromFloat(rounded);
     }
 };
 

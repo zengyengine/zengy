@@ -269,6 +269,32 @@ pub fn colorPlane(
             },
         },
     });
+    _ = try tree.createNode(idx, .{
+        .id = "",
+        .kind = .custom,
+        .pickable = false,
+        .user_tag = saturation_overlay_tag,
+        .style = .{
+            .position = .absolute,
+            .left = 0,
+            .top = 0,
+            .width_spec = .{ .percent = 100 },
+            .height = height_px,
+            .min_height = height_px,
+            .padding = 0,
+            .visible = false,
+            .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+        },
+        .paint_extra = .{ .gradient = .{
+            .kind = .bilinear,
+            .stops = .{
+                .{ .r = 0.5, .g = 0.5, .b = 0.5, .a = 0 },
+                .{ .r = 0.5, .g = 0.5, .b = 0.5, .a = 0 },
+                .{ .r = 0.5, .g = 0.5, .b = 0.5, .a = 1 },
+                .{ .r = 0.5, .g = 0.5, .b = 0.5, .a = 1 },
+            },
+        } },
+    });
     const thumb_idx = try tree.createNode(idx, .{
         .id = "",
         .kind = .custom,
@@ -307,6 +333,7 @@ pub fn syncColorPlane(
     const p_idx = tree.resolveId(plane_id) orelse return;
     b.behavior.color_plane.x_val = x_val;
     b.behavior.color_plane.y_val = y_val;
+    setSaturationOverlay(tree, p_idx, false);
     tree.nodes.items[p_idx].paint_extra = .{
         .gradient = .{
             .kind = .bilinear,
@@ -326,6 +353,27 @@ pub fn syncColorPlane(
         tree.nodes.items[t_idx].style.top = (1.0 - std.math.clamp(y_val, 0.0, 1.0)) * (pr.height - 12.0);
     }
 }
+
+/// Repaints a `ColorPlane` as hue (x) by saturation (y) at 50% lightness.
+fn syncHueSaturationPlane(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, plane_id: ui_core.UiNodeId, hue_0_1: f32, saturation: f32) void {
+    syncColorPlane(tree, mgr, plane_id, hue_0_1, saturation, 0.5);
+    const p_idx = tree.resolveId(plane_id) orelse return;
+    tree.nodes.items[p_idx].paint_extra = .{ .gradient = .{
+        .kind = .hue_horizontal,
+        .stops = @splat(.{ .r = 1, .g = 0, .b = 0, .a = 1 }),
+    } };
+    setSaturationOverlay(tree, p_idx, true);
+}
+
+/// Shows the mid-grey fade that turns the hue strip into a hue/saturation plane. At 50% lightness
+/// HSL saturation is a linear blend between mid grey and the pure hue, so the overlay is exact.
+fn setSaturationOverlay(tree: *ui_core.UiTree, plane_idx: usize, visible: bool) void {
+    for (tree.nodes.items[plane_idx].children.items) |c| {
+        if (tree.nodes.items[c].user_tag == saturation_overlay_tag) tree.nodes.items[c].style.visible = visible;
+    }
+}
+
+const saturation_overlay_tag: u64 = 0x706c756d655f7361;
 
 /// Creates the HWB `ColorWheel` widget (hue ring + inner HWB triangle).
 pub fn colorWheel(
@@ -366,6 +414,23 @@ pub fn colorWheel(
         },
     });
     return nid;
+}
+
+/// Moves a `ColorWheel`'s indicator to `col`, unless the user is dragging it. Hue is kept for
+/// greys, where it is undefined.
+pub fn syncColorWheel(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, wheel_id: ui_core.UiNodeId, col: graphics.Color) void {
+    const b = mgr.findByNode(wheel_id) orelse return;
+    if (b.behavior != .color_wheel) return;
+    const cw = &b.behavior.color_wheel;
+    if (cw.drag_part != .none) return;
+    const hwb = color_math.srgbaToHwba(col);
+    if (hwb.w + hwb.b < 0.999) cw.hue_deg = hwb.h;
+    cw.whiteness = hwb.w;
+    cw.blackness = hwb.b;
+    const idx = tree.resolveId(wheel_id) orelse return;
+    if (tree.nodes.items[idx].paint_extra == .color_wheel) {
+        tree.nodes.items[idx].paint_extra.color_wheel.hue_deg = cw.hue_deg;
+    }
 }
 
 /// Handles for a `colorSwatchGrid` (root panel + 24 recent-color cell node IDs).
@@ -593,6 +658,7 @@ pub fn colorInput(
 
     const trig_id = tree.idOf(trig_idx).?;
     const popup_id = tree.idOf(popup_idx).?;
+    tree.setOwner(popup_idx, trig_idx);
     _ = try mgr.attach(trig_id, tag, .{ .menu_trigger = .{ .popup_node = popup_id } });
     _ = try mgr.attach(popup_id, "", .{ .popover = .{ .anchor = trig_id } });
 
@@ -750,8 +816,9 @@ pub fn syncColorInput(
     if (ci.mode == .rgb) {
         syncColorPlane(tree, mgr, ci.plane, ci.color.r, ci.color.g, ci.color.b);
     } else if (ci.mode == .hsl) {
-        syncColorPlane(tree, mgr, ci.plane, hsla.h / 360.0, hsla.s, 0.5);
+        syncHueSaturationPlane(tree, mgr, ci.plane, hsla.h / 360.0, hsla.s);
     }
+    syncColorWheel(tree, mgr, ci.wheel, ci.color);
     const lbls = if (ci.mode == .rgb) [4][]const u8{ "R", "G", "B", "A" } else [4][]const u8{ "H", "S", "L", "A" };
     const kinds = if (ci.mode == .rgb)
         [4]ColorChannel{ .red, .green, .blue, .alpha }

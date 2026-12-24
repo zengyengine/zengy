@@ -487,6 +487,8 @@ pub const UiNode = struct {
     pickable: bool = true,
     cursor: CursorHint = .default,
     tab_index: i32 = 0,
+    /// Logical owner of an out-of-layout root; see `UiTree.setOwner`.
+    owner: ?UiNodeId = null,
     user_tag: u64 = 0,
     paint_extra: PaintExtra = .none,
     scroll_x: f32 = 0,
@@ -1017,6 +1019,7 @@ pub const UiTree = struct {
             }
         }
         self.destroySubtreeRecursive(idx);
+        self.sweepOrphanedRoots();
         self.markLayoutDirty();
     }
 
@@ -1104,6 +1107,7 @@ pub const UiTree = struct {
             const c_idx = self.nodes.items[parent_idx].children.pop().?;
             self.destroySubtreeRecursive(c_idx);
         }
+        self.sweepOrphanedRoots();
         self.markLayoutDirty();
     }
 
@@ -1169,6 +1173,13 @@ pub const UiTree = struct {
         const rx = style.left orelse if (style.right) |r| @max(0.0, vw - w - r) else anchored.x;
         const ry = style.top orelse if (style.bottom) |b| @max(0.0, vh - h_avail - b) else anchored.y;
         self.layoutNode(idx, rx, ry, vw, vh);
+        // An auto-height root anchored to the bottom only knows its height after layout.
+        if (style.top == null and resolveHeightSpec(style) == .auto) {
+            if (style.bottom) |b| {
+                const final_y = @max(0.0, vh - self.nodes.items[idx].layout.height - b);
+                if (final_y != ry) self.layoutNode(idx, rx, final_y, vw, vh);
+            }
+        }
     }
 
     fn resolveAnchorPos(anchor: Anchor, ox: f32, oy: f32, pw: f32, ph: f32, cw: f32, ch: f32) struct { x: f32, y: f32 } {
@@ -1717,6 +1728,13 @@ pub const UiTree = struct {
         const px = pt.x;
         const py = pt.y;
 
+        var oi = self.roots.items.len;
+        while (oi > 0) {
+            oi -= 1;
+            const root_idx = self.roots.items[oi];
+            if (!self.nodes.items[root_idx].style.visible or !self.isRaisedOverModal(root_idx)) continue;
+            if (self.hitTestNode(root_idx, px, py, false, .{})) |hit| return hit;
+        }
         if (self.hitTestPortalsInLayer(.modal, px, py)) |hit| return hit;
         var mi = self.roots.items.len;
         while (mi > 0) {
@@ -1899,6 +1917,68 @@ pub const UiTree = struct {
         return false;
     }
 
+    /// Declares `owner_idx` as the logical owner of the root node `idx` (a popup, menu or tooltip
+    /// that lives outside its owner's layout). An owned root is destroyed with its owner, belongs
+    /// to the owner's modal focus scope, and is painted and hit-tested above the owner's modal.
+    /// Pass `null` to remove the relation.
+    pub fn setOwner(self: *UiTree, idx: usize, owner_idx: ?usize) void {
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
+        self.nodes.items[idx].owner = if (owner_idx) |o| self.idOf(o) else null;
+        self.markPaintDirty();
+    }
+
+    /// Returns the parent of `idx`, or its owner when `idx` is an owned root.
+    pub fn logicalParent(self: *const UiTree, idx: usize) ?usize {
+        if (idx >= self.nodes.items.len) return null;
+        const n = &self.nodes.items[idx];
+        if (n.parent) |p| return p;
+        if (n.owner) |o| return self.resolveId(o);
+        return null;
+    }
+
+    /// Like `isInSubtree`, but also follows ownership from popups back to their owners.
+    pub fn isInScope(self: *const UiTree, idx: usize, ancestor: usize) bool {
+        var cur: ?usize = idx;
+        var guard: usize = 0;
+        while (cur) |i| : (guard += 1) {
+            if (i == ancestor) return true;
+            if (guard > self.nodes.items.len) return false;
+            cur = self.logicalParent(i);
+        }
+        return false;
+    }
+
+    /// True when `idx` is an owned `.overlay` root whose owner chain reaches a visible modal.
+    fn isRaisedOverModal(self: *const UiTree, idx: usize) bool {
+        const n = &self.nodes.items[idx];
+        if (!n.alive or n.parent != null or n.owner == null or n.style.layer != .overlay) return false;
+        var cur: ?usize = self.logicalParent(idx);
+        var guard: usize = 0;
+        while (cur) |i| : (guard += 1) {
+            const c = &self.nodes.items[i];
+            if (c.parent == null and c.style.layer == .modal) return c.alive and c.style.visible;
+            if (guard > self.nodes.items.len) return false;
+            cur = self.logicalParent(i);
+        }
+        return false;
+    }
+
+    /// Destroys every owned root whose owner no longer exists.
+    fn sweepOrphanedRoots(self: *UiTree) void {
+        var i: usize = 0;
+        while (i < self.roots.items.len) {
+            const r = self.roots.items[i];
+            const owner = self.nodes.items[r].owner;
+            if (owner != null and self.resolveId(owner.?) == null) {
+                _ = self.roots.orderedRemove(i);
+                self.destroySubtreeRecursive(r);
+                i = 0; // Destroying may orphan further roots and reorder the list.
+                continue;
+            }
+            i += 1;
+        }
+    }
+
     /// Returns the topmost visible root in `UiLayer.modal` (the focus scope while a modal is open).
     pub fn activeModalRoot(self: *const UiTree) ?usize {
         var i = self.roots.items.len;
@@ -1916,7 +1996,7 @@ pub const UiTree = struct {
     fn isFocusCandidate(self: *const UiTree, idx: usize, modal: ?usize) bool {
         const n = &self.nodes.items[idx];
         if (!n.alive or n.disabled or !n.focusable or !self.isEffectivelyVisible(idx)) return false;
-        if (modal) |m| return self.isInSubtree(idx, m);
+        if (modal) |m| return self.isInScope(idx, m);
         return true;
     }
 
@@ -1927,7 +2007,7 @@ pub const UiTree = struct {
         const modal = self.activeModalRoot();
         if (modal) |m| {
             if (self.focused_node) |pf| {
-                if (pf < self.nodes.items.len and self.nodes.items[pf].alive and !self.isInSubtree(pf, m)) {
+                if (pf < self.nodes.items.len and self.nodes.items[pf].alive and !self.isInScope(pf, m)) {
                     self.modal_restore_focus = self.idOf(pf);
                 }
             }
@@ -1947,7 +2027,7 @@ pub const UiTree = struct {
 
         const f = self.focused_node orelse return;
         const valid = f < self.nodes.items.len and self.nodes.items[f].alive and
-            self.isEffectivelyVisible(f) and (modal == null or self.isInSubtree(f, modal.?));
+            self.isEffectivelyVisible(f) and (modal == null or self.isInScope(f, modal.?));
         if (!valid) self.setFocus(null, false);
     }
 
@@ -2432,6 +2512,7 @@ pub const UiTree = struct {
             for (self.roots.items) |root_idx| {
                 const root = &self.nodes.items[root_idx];
                 if (!root.alive or !root.style.visible or root.style.layer != layer) continue;
+                if (self.isRaisedOverModal(root_idx)) continue;
                 try self.paintNode(allocator, root_idx, base_ctx, out_cmds, &portals);
             }
         }
@@ -2478,6 +2559,19 @@ pub const UiTree = struct {
                 }
             }
             m_start = m_end;
+        }
+
+        // Popups owned by a modal (select menus, pickers) sit above it.
+        var raised_portals: std.ArrayList(PortalEntry) = .empty;
+        defer raised_portals.deinit(allocator);
+        for (self.roots.items) |root_idx| {
+            if (!self.nodes.items[root_idx].style.visible or !self.isRaisedOverModal(root_idx)) continue;
+            try self.paintNode(allocator, root_idx, base_ctx, out_cmds, &raised_portals);
+        }
+        var r_i: usize = 0;
+        while (r_i < raised_portals.items.len) : (r_i += 1) {
+            const p = raised_portals.items[r_i];
+            try self.paintNode(allocator, p.idx, p.ctx, out_cmds, &raised_portals);
         }
     }
 

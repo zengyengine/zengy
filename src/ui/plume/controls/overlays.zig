@@ -73,6 +73,7 @@ pub fn menu(
         },
     });
     const popup_id = tree.idOf(popup_idx).?;
+    tree.setOwner(popup_idx, tree.resolveId(trig.node));
 
     _ = try mgr.attach(trig.node, "", .{ .menu_trigger = .{ .popup_node = popup_id } });
     _ = try mgr.attach(popup_id, "", .{ .popover = .{ .anchor = trig.node } });
@@ -359,15 +360,32 @@ pub fn select(
         .popup = mh.popup,
         .popup_idx = item_parent_idx,
     };
-    for (options) |opt| {
+    for (options, 0..) |opt, i| {
         const item_id = try menuItem(tree, mgr, th, item_mh, opt, tag_prefix);
         if (mgr.findByNode(item_id)) |ib| {
             if (ib.behavior == .menu_item) {
                 ib.behavior.menu_item.select_trigger = mh.trigger.node;
+                ib.behavior.menu_item.index = i;
             }
         }
     }
+    if (mgr.findByNode(mh.trigger.node)) |tb| {
+        if (tb.behavior == .menu_trigger and selected_idx < options.len) {
+            tb.behavior.menu_trigger.selected_index = selected_idx;
+        }
+    }
     return .{ .menu_handles = mh, .selected_idx = selected_idx };
+}
+
+/// Copies the option chosen by the user into `handles.selected_idx` and returns it. A choice also
+/// emits `.value_index` on the trigger node, tagged with the select's `tag_prefix`.
+pub fn syncSelect(mgr: *ui_widgets.WidgetManager, handles: *SelectHandles) usize {
+    if (mgr.findByNode(handles.menu_handles.trigger.node)) |tb| {
+        if (tb.behavior == .menu_trigger) {
+            if (tb.behavior.menu_trigger.selected_index) |i| handles.selected_idx = i;
+        }
+    }
+    return handles.selected_idx;
 }
 
 /// Handles for a modal `dialog` overlay.
@@ -523,6 +541,7 @@ pub fn tooltip(
         },
     });
     const popup_id = tree.idOf(popup_idx).?;
+    tree.setOwner(popup_idx, tree.resolveId(target_node));
     _ = try mgr.attach(popup_id, "", .{
         .tooltip = .{
             .target_node = target_node,
@@ -558,6 +577,7 @@ pub fn contextMenu(
         },
     });
     const popup_id = tree.idOf(popup_idx).?;
+    tree.setOwner(popup_idx, tree.resolveId(target_node));
     _ = try mgr.attach(popup_id, "", .{ .popover = .{ .anchor = target_node, .context_target = target_node } });
     return .{
         .trigger = .{ .node = target_node, .variant = .normal, .level = .floating },
@@ -643,7 +663,12 @@ pub fn syncAlertDialog(
                 }
             }
         }
-        if (input.wasKeyPressed(window.KeyCode.enter)) {
+        // A focused button handles `Enter` itself through its `.activate` event.
+        const button_focused = if (tree.focused_node) |f| blk: {
+            const fid = tree.idOf(f) orelse break :blk false;
+            break :blk std.meta.eql(fid, ad.confirm_btn) or std.meta.eql(fid, ad.cancel_btn);
+        } else false;
+        if (!button_focused and input.wasKeyPressed(window.KeyCode.enter)) {
             ad.open = false;
             confirmed = true;
         }
@@ -849,12 +874,15 @@ pub const ToastEntry = struct {
     action_btn: ?ui_core.UiNodeId = null,
     remaining_ms: f32 = 3500.0,
     alive: bool = false,
+    /// Push order, used to evict the oldest toast when the host is full.
+    sequence: u64 = 0,
 };
 
 /// Stackable `Toast` / `Sonner` notification host anchored in `UiLayer.overlay`.
 pub const ToastHost = struct {
     container: ui_core.UiNodeId,
     entries: [6]ToastEntry = @splat(.{}),
+    next_sequence: u64 = 0,
 
     /// Creates a bottom-right overlay `ToastHost`.
     pub fn init(tree: *ui_core.UiTree) !ToastHost {
@@ -941,26 +969,25 @@ pub const ToastHost = struct {
             .level = .floating,
         });
 
+        var target: *ToastEntry = &self.entries[0];
         for (&self.entries) |*slot| {
             if (!slot.alive) {
-                slot.* = .{
-                    .root = tree.idOf(card_idx).?,
-                    .close_btn = cls.node,
-                    .action_btn = act_id,
-                    .remaining_ms = duration_ms,
-                    .alive = true,
-                };
-                return;
+                target = slot;
+                break;
             }
+            if (slot.sequence < target.sequence) target = slot;
         }
-        // Evict slot 0 if full.
-        if (tree.resolveId(self.entries[0].root)) |old_idx| tree.nodes.items[old_idx].style.visible = false;
-        self.entries[0] = .{
+        if (target.alive) {
+            if (tree.resolveId(target.root)) |old_idx| tree.removeSubtree(old_idx);
+        }
+        self.next_sequence += 1;
+        target.* = .{
             .root = tree.idOf(card_idx).?,
             .close_btn = cls.node,
             .action_btn = act_id,
             .remaining_ms = duration_ms,
             .alive = true,
+            .sequence = self.next_sequence,
         };
     }
 
@@ -975,7 +1002,8 @@ pub const ToastHost = struct {
                 if (ev.payload == .activate and std.meta.eql(ev.node, slot.close_btn)) dismiss = true;
             }
             if (dismiss) {
-                if (tree.resolveId(slot.root)) |ri| tree.nodes.items[ri].style.visible = false;
+                // Widget bindings of the removed nodes are pruned on the next widget frame.
+                if (tree.resolveId(slot.root)) |ri| tree.removeSubtree(ri);
                 slot.alive = false;
             }
         }

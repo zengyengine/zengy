@@ -1,0 +1,201 @@
+//! Regression tests for `ui-plume` interaction behavior.
+
+const std = @import("std");
+const testing = std.testing;
+const engine = @import("engine");
+const window = @import("window");
+const graphics = @import("graphics");
+const ui_core = @import("ui_core");
+const ui_widgets = @import("ui_widgets");
+const ui_plume = @import("ui_plume");
+
+const Fixture = struct {
+    app: engine.App,
+    tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
+    th: *ui_plume.UiTheme,
+    input: *window.InputService,
+
+    fn init(f: *Fixture) !void {
+        f.app = engine.App.init(testing.allocator, .{});
+        errdefer f.app.deinit();
+        try f.app.registerModule(window.module());
+        try f.app.registerModule(graphics.module());
+        try f.app.registerModule(ui_core.module());
+        try f.app.registerModule(ui_widgets.module());
+        try f.app.registerModule(ui_plume.module());
+        try f.app.initialize();
+        f.tree = ui_core.treeOf(&f.app).?;
+        f.mgr = f.app.resources.get(ui_widgets.WidgetManager).?;
+        f.th = f.app.resources.get(ui_plume.UiTheme).?;
+        f.input = @ptrCast(@alignCast(@constCast((try f.app.services.getService("engine.input", 1)).api_ptr)));
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.app.deinit();
+    }
+
+    fn frame(f: *Fixture) !void {
+        try f.mgr.processFrame(f.tree, f.input, null, 800, 600);
+        f.tree.layoutTree(800, 600);
+    }
+
+    fn node(f: *Fixture, id: ui_core.UiNodeId) *ui_core.UiNode {
+        return &f.tree.nodes.items[f.tree.resolveId(id).?];
+    }
+
+    fn click(f: *Fixture, id: ui_core.UiNodeId) !void {
+        const r = f.node(id).layout;
+        f.input.beginFrame();
+        f.input.injectMouseMove(r.x + r.width / 2, r.y + r.height / 2);
+        f.input.injectMouseButton(.left, true);
+        try f.frame();
+        f.input.beginFrame();
+        f.input.injectMouseButton(.left, false);
+        try f.frame();
+    }
+
+    /// Presses and releases `code`, running one widget frame while it is down.
+    fn press(f: *Fixture, code: u8) !void {
+        f.input.beginFrame();
+        f.input.injectKey(code, true);
+        try f.frame();
+        f.input.injectKey(code, false);
+    }
+
+    fn focus(f: *Fixture, id: ui_core.UiNodeId) void {
+        f.tree.setFocus(f.tree.resolveId(id).?, true);
+    }
+};
+
+test "Enter on a focused Cancel button does not confirm an alert dialog" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var ad = try ui_plume.controls.overlays.alertDialog(f.tree, f.mgr, f.th, "Delete?", "Sure?", "Delete", "Cancel", true, true, "d");
+    f.tree.layoutTree(800, 600);
+    f.focus(ad.cancel_btn);
+    try f.press(window.KeyCode.enter);
+    try testing.expect(!ui_plume.controls.overlays.syncAlertDialog(f.tree, f.mgr, f.input, &ad));
+    try testing.expect(!ad.open);
+}
+
+test "popups owned by a modal dialog are hit above it and die with their owner" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dlg = try ui_plume.controls.overlays.dialog(f.tree, f.th, "T", 300, 200, true);
+    var sel = try ui_plume.controls.overlays.select(f.tree, f.mgr, f.th, dlg.body, &.{ "A", "B" }, 0, "s", .floating);
+    f.tree.layoutTree(800, 600);
+    try f.click(sel.menu_handles.trigger.node);
+    try f.frame();
+    const item_idx = f.node(sel.menu_handles.popup).children.items[1];
+    const item = f.tree.idOf(item_idx).?;
+    const r = f.node(item).layout;
+    try testing.expectEqual(@as(?usize, item_idx), f.tree.hitTest(r.x + r.width / 2, r.y + r.height / 2));
+    try f.click(item);
+    try testing.expectEqual(@as(usize, 1), ui_plume.controls.overlays.syncSelect(f.mgr, &sel));
+
+    const popup = sel.menu_handles.popup;
+    f.tree.removeSubtree(f.tree.resolveId(dlg.backdrop).?);
+    try testing.expect(f.tree.resolveId(popup) == null);
+}
+
+test "toasts anchor to the bottom, release their nodes and evict the oldest" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var host = try ui_plume.controls.overlays.ToastHost.init(f.tree);
+    const empty_nodes = f.tree.nodeCount();
+    try host.push(f.tree, f.mgr, f.th, .info, "hello", null, "", 100);
+    f.tree.layoutTree(800, 600);
+    const c = f.node(host.container).layout;
+    try testing.expectApproxEqAbs(@as(f32, 600 - 14), c.y + c.height, 0.5);
+    for (0..20) |_| try host.push(f.tree, f.mgr, f.th, .info, "x", null, "", 1000);
+    var alive: usize = 0;
+    for (host.entries) |e| {
+        if (e.alive) alive += 1;
+        try testing.expect(e.sequence > 14);
+    }
+    try testing.expectEqual(@as(usize, 6), alive);
+    host.update(f.tree, f.mgr, 2000);
+    try f.frame();
+    try testing.expectEqual(empty_nodes, f.tree.nodeCount());
+    try testing.expectEqual(@as(usize, 0), f.mgr.bindings.items.len);
+}
+
+test "radios, menu triggers, menu items and disclosures work from the keyboard" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel });
+    const rd = try ui_plume.controls.toggles.radio(f.tree, f.mgr, f.th, root, .{ .label = "R" });
+    const mh = try ui_plume.controls.overlays.menu(f.tree, f.mgr, f.th, root, "M", .higher);
+    const item = try ui_plume.controls.overlays.menuItem(f.tree, f.mgr, f.th, mh, "One", "one");
+    const ac = try ui_plume.controls.toggles.accordion(f.tree, f.mgr, f.th, root, .{ .title = "A", .expanded = true });
+    f.tree.layoutTree(800, 600);
+
+    f.focus(rd.root);
+    try f.press(window.KeyCode.space);
+    try testing.expect(f.node(rd.root).checked);
+
+    f.focus(mh.trigger.node);
+    try f.press(window.KeyCode.enter);
+    try testing.expect(f.mgr.findByNode(mh.popup).?.behavior.popover.open);
+    f.focus(item);
+    try f.press(window.KeyCode.enter);
+    try testing.expect(!f.mgr.findByNode(mh.popup).?.behavior.popover.open);
+
+    f.focus(ac.meta.root);
+    try f.press(window.KeyCode.enter);
+    try testing.expect(!f.node(ac.meta.root).expanded);
+    try testing.expect(!f.tree.nodes.items[ac.body].style.visible);
+}
+
+test "table sorting is numeric and keeps the selected row" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var t = try ui_plume.controls.data.table(f.tree, f.mgr, f.th, null, &.{.{ .header = "N" }}, &.{ &.{"9"}, &.{"10"}, &.{"2"} }, .{}, "t");
+    f.tree.layoutTree(800, 600);
+    try f.click(t.row_nodes[0].?);
+    ui_plume.controls.data.syncTable(f.tree, f.mgr, f.th, &t);
+    const selected = t.row_nodes[t.selected_row.?].?;
+    try f.click(t.header_btns[0].?);
+    ui_plume.controls.data.syncTable(f.tree, f.mgr, f.th, &t);
+    const expected = [3][]const u8{ "2", "9", "10" };
+    for (expected, 0..) |text, i| try testing.expectEqualStrings(text, f.node(t.cell_nodes[i][0].?).text);
+    try testing.expectEqual(selected, t.row_nodes[t.selected_row.?].?);
+}
+
+test "cut needs a selection, slider steps start at min, huge numbers format" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const tx = try ui_plume.controls.inputs.textInput(f.tree, f.mgr, f.th, null, .{ .text = "important" });
+    const sl = try ui_plume.controls.inputs.slider(f.tree, f.mgr, f.th, null, .{ .value = 1, .min = 1, .max = 11, .step = 2 });
+    const ni = try ui_plume.controls.inputs.numberInput(f.tree, f.mgr, f.th, null, .{});
+    f.tree.layoutTree(800, 600);
+
+    f.focus(tx);
+    f.input.injectModifiers(.{ .ctrl = true });
+    try f.press(window.KeyCode.a + 23); // 'X'
+    f.input.injectModifiers(.{});
+    try testing.expectEqualStrings("important", f.node(tx).text);
+
+    const r = f.node(sl.root).layout;
+    f.input.beginFrame();
+    f.input.injectMouseMove(r.x + r.width * 0.3, r.y + 4);
+    f.input.injectMouseButton(.left, true);
+    try f.frame();
+    const value = f.mgr.findByNode(sl.root).?.behavior.slider.value;
+    try testing.expectEqual(@as(f64, 1), @mod(value, 2));
+
+    for ([_]ui_widgets.events.NumericValue{ .{ .f32 = 1e30 }, .{ .f64 = -1e300 } }) |huge| {
+        f.mgr.findByNode(ni).?.behavior.number_input.value = huge;
+        ui_plume.controls.inputs.syncNumberInput(f.tree, f.mgr, ni);
+        try testing.expect(f.node(ni).text.len > 1);
+    }
+    const i = ui_widgets.events.NumericValue.fromF64(.i64, 1e30);
+    try testing.expectEqual(@as(i64, std.math.maxInt(i64)), i.i64);
+}

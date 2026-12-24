@@ -260,9 +260,12 @@ pub fn syncTable(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManager, th
                 while (j + 1 < tbl.row_count - i) : (j += 1) {
                     const a_txt = cellText(tree, tbl.cell_nodes[j][sort_c]);
                     const b_txt = cellText(tree, tbl.cell_nodes[j + 1][sort_c]);
-                    const ord = std.mem.order(u8, a_txt, b_txt);
+                    const ord = naturalOrder(a_txt, b_txt);
                     const swap = if (tbl.sort_asc) ord == .gt else ord == .lt;
                     if (swap) {
+                        if (tbl.selected_row) |sel| {
+                            if (sel == j) tbl.selected_row = j + 1 else if (sel == j + 1) tbl.selected_row = j;
+                        }
                         std.mem.swap(?ui_core.UiNodeId, &tbl.row_nodes[j], &tbl.row_nodes[j + 1]);
                         std.mem.swap([8]?ui_core.UiNodeId, &tbl.cell_nodes[j], &tbl.cell_nodes[j + 1]);
                         std.mem.swap(usize, &children.items[j], &children.items[j + 1]);
@@ -270,6 +273,7 @@ pub fn syncTable(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManager, th
                 }
             }
         }
+        tree.markLayoutDirty();
         for (0..tbl.col_count) |ci| {
             if (tbl.header_btns[ci]) |hid| {
                 if (tree.resolveId(hid)) |hi| {
@@ -300,6 +304,37 @@ pub fn syncTable(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManager, th
             }
         }
     }
+}
+
+/// Compares cell texts so digit runs order by value ("2" before "10").
+fn naturalOrder(a: []const u8, b: []const u8) std.math.Order {
+    const fa = std.fmt.parseFloat(f64, a) catch null;
+    const fb = std.fmt.parseFloat(f64, b) catch null;
+    if (fa != null and fb != null) return std.math.order(fa.?, fb.?);
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < a.len and j < b.len) {
+        if (std.ascii.isDigit(a[i]) and std.ascii.isDigit(b[j])) {
+            var ie = i;
+            while (ie < a.len and std.ascii.isDigit(a[ie])) ie += 1;
+            var je = j;
+            while (je < b.len and std.ascii.isDigit(b[je])) je += 1;
+            const na = std.mem.trimStart(u8, a[i..ie], "0");
+            const nb = std.mem.trimStart(u8, b[j..je], "0");
+            if (na.len != nb.len) return std.math.order(na.len, nb.len);
+            const ord = std.mem.order(u8, na, nb);
+            if (ord != .eq) return ord;
+            i = ie;
+            j = je;
+            continue;
+        }
+        const ca = std.ascii.toLower(a[i]);
+        const cb = std.ascii.toLower(b[j]);
+        if (ca != cb) return std.math.order(ca, cb);
+        i += 1;
+        j += 1;
+    }
+    return std.math.order(a.len - i, b.len - j);
 }
 
 fn cellText(tree: *const ui_core.UiTree, maybe_id: ?ui_core.UiNodeId) []const u8 {
