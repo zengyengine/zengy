@@ -107,8 +107,13 @@ pub const Renderer3D = struct {
     depth: ?DepthTarget = null,
     /// The world pass drew this frame, so gizmo depth tests have a populated depth buffer to load.
     world_drawn: bool = false,
-    /// The PBR renderer already drew the frame; the unlit pass then only reports the shared depth buffer.
+    /// The PBR renderer already drew the frame, so the unlit pass is skipped.
     pbr_rendered: bool = false,
+    /// Depth of the PBR view that covers the whole target, set by the PBR renderer. Null when no view does; gizmos
+    /// are then drawn without occlusion, because attachments of a pass must have the same size.
+    pbr_depth: ?gpu.TextureViewHandle = null,
+    /// `pbr_depth` of the frame being drawn, taken over by the world pass for the gizmo pass.
+    gizmo_scene_depth: ?gpu.TextureViewHandle = null,
 
     gizmo_view_proj: [16]f32 = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 },
     gizmo_line_width: f32 = 2.0,
@@ -449,10 +454,12 @@ pub const Renderer3D = struct {
     fn renderWorld(self: *Renderer3D, input: *frame.FrameInput) !void {
         defer self.queued.clearRetainingCapacity();
         self.world_drawn = false;
+        self.gizmo_scene_depth = null;
         if (self.pbr_rendered) {
-            // A PBR frame replaces the unlit pass (as before); gizmos still depth-test against its depth buffer.
+            // A PBR frame replaces the unlit pass. It has a depth buffer of its own, which gizmos test against.
             self.pbr_rendered = false;
-            self.world_drawn = true;
+            self.gizmo_scene_depth = self.pbr_depth;
+            self.pbr_depth = null;
             return;
         }
         if (self.queued.items.len == 0) return;
@@ -560,7 +567,7 @@ pub const Renderer3D = struct {
         try gs.device.writeBuffer(gs.gizmo_uniform_buffer, 0, uniforms[0 .. slot * 2]);
 
         const rec = input.recorder;
-        const depth_view = try self.ensureDepth(input.device, input.target.width, input.target.height);
+        const depth_view = self.gizmo_scene_depth orelse try self.ensureDepth(input.device, input.target.width, input.target.height);
         const depth_count: u32 = @intCast(depth_slice.len);
         const xray_count: u32 = @intCast(xray_slice.len);
         const solid_count: u32 = @intCast(self.gizmo_solid_verts.items.len);
@@ -570,7 +577,7 @@ pub const Renderer3D = struct {
             const attachments = [_]gpu.ColorAttachment{input.colorAttachment()};
             try rec.beginRenderPass(.{ .label = "gizmos depth", .color_attachments = &attachments, .depth = .{
                 .view = depth_view,
-                .depth_load = if (self.world_drawn) .load else .clear,
+                .depth_load = if (self.world_drawn or self.gizmo_scene_depth != null) .load else .clear,
             } });
             try rec.setRenderPipeline(gs.gizmo_pipelines[if (thick) 2 else 0].?);
             try rec.setBindGroup(0, gs.gizmo_uniform_group, &.{0});

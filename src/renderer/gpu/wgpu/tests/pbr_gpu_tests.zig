@@ -99,6 +99,8 @@ const Fixture = struct {
         var submitted = false;
         defer if (r.frame_result) |notify| notify(r.ctx, submitted);
         try r.render(r.ctx, &input);
+        // As in an app: the unlit pass steps back for the PBR frame, and gizmos come last.
+        for ([_]frame.FrameRenderer{ self.r3d.worldRenderer(), self.r3d.gizmoRenderer() }) |next| try next.render(next.ctx, &input);
         try rec.finish();
         try self.g.submit(rec.slice());
         submitted = true;
@@ -209,6 +211,38 @@ test "lit cube: sun-facing top is brighter than the side and the sky shows behin
     std.debug.print("\n[pbr] sky={any} top={any} front={any}\n", .{ sky, top, front });
     try std.testing.expect(luma(top) > luma(front)); // the sun comes from above
     try std.testing.expect(luma(top) > luma(sky) * 0.5);
+}
+
+test "gizmo depth lines are tested against the depth of a PBR frame" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    var data = sceneFrame(.{ 0, 0, 5 }, 1.0);
+    data.directional_lights = &sun;
+    data.post_process.bloom.enabled = false;
+    const red = [4]f32{ 1, 0, 0, 1 };
+    // The second frame checks that no state of the first one leaks into it.
+    for (0..2) |_| {
+        const backend = f.renderer.vtable();
+        try backend.beginPbrFrame(backend.ctx, &data);
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), math3d.Mat4.identity().m, data.view_proj, .{ .base_color = .{ 0.2, 0.8, 0.2, 1 } }, .{ 1, 1, 1, 1 });
+        // One line in front of the cube and one behind it that is longer than the cube is wide.
+        try f.r3d.stageGizmos(.{ .view_proj = data.view_proj, .line_width = 6 }, &.{
+            .{ .pos = .{ -2, 0.25, 1.5 }, .color = red },   .{ .pos = .{ 2, 0.25, 1.5 }, .color = red },
+            .{ .pos = .{ -3, -0.25, -1.5 }, .color = red }, .{ .pos = .{ 3, -0.25, -1.5 }, .color = red },
+        }, &.{}, &.{});
+        const pixels = try f.renderFrame(128, 128, .rgba8_unorm);
+        defer std.testing.allocator.free(pixels);
+        // Rows of the lines: 64 - 64 * y / (distance * tan(30 deg)).
+        const front = px(pixels, 128, 64, 56);
+        const hidden = px(pixels, 128, 64, 68);
+        const beside = px(pixels, 128, 24, 68);
+        try std.testing.expect(front[0] > 240 and front[1] < 20);
+        try std.testing.expect(hidden[1] > hidden[0]);
+        try std.testing.expect(beside[0] > 240 and beside[1] < 20);
+    }
 }
 
 test "morph target weights move a mesh in the lit pass, depth prepass and shadow pass" {

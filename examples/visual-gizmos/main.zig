@@ -12,6 +12,7 @@
 //! - W/A/S/D (+Shift sprint, Q/E down/up) + Right-Click Drag: Fly FreeCamera
 //! - G: Toggle Gizmos
 //! - X: Toggle X-Ray overlay lines
+//! - L: Toggle the "labels" group; H: Draw the "colliders" group over everything or depth-tested
 //!
 //! Run with: `zig build run-visual-gizmos`
 
@@ -194,6 +195,12 @@ fn updateShowcase(ctx: *engine.SystemContext) !void {
     st.time += ctx.dt;
     if (keys.justPressed(.key_g)) giz.config.enabled = !giz.config.enabled;
     if (keys.justPressed(.key_x)) st.show_xray = !st.show_xray;
+    if (keys.justPressed(.key_l)) if (giz.group("labels")) |labels| {
+        labels.config.enabled = !labels.config.enabled;
+    };
+    if (keys.justPressed(.key_h)) if (giz.group("colliders")) |colliders| {
+        colliders.depth = if (colliders.depth == .always_on_top) .as_drawn else .always_on_top;
+    };
     if (keys.justPressed(.digit_1)) giz.config.line.style = .solid;
     if (keys.justPressed(.digit_2)) giz.config.line.style = .{ .dashed = .{ .gap_scale = 1.5, .line_scale = 2.5 } };
     if (keys.justPressed(.digit_3)) giz.config.line.style = .dotted;
@@ -476,6 +483,23 @@ fn updateShowcase(ctx: *engine.SystemContext) !void {
         giz.sphere(.{ -4.8 + 0.4 * @cos(phase), 0.7 + 0.2 * @sin(phase), 2.4 - @as(f32, @floatFromInt(si)) * 0.45 }, 0.36, 14, .{ 0.75, 0.95, 0.2, 0.85 });
     }
 
+    // Groups have their own width, depth and switch. The frustum belongs to a camera that watches the cube.
+    giz.beginGroup("colliders");
+    giz.capsule(.{ 1.9, 0.45, 2.6 }, .{ 1.9, 1.35, 2.6 }, 0.4, 20, .{ 0.4, 1.0, 0.45, 0.95 });
+    giz.cylinder(.{ -2.4, 0.05, 3.0 }, .{ -2.4, 1.3, 3.0 }, 0.45, 20, .{ 0.4, 1.0, 0.45, 0.95 });
+    const watcher: camera.CameraPose = .lookAt(.{ 2.6, 3.4, -4.6 }, cur, .{ 0, 1, 0 });
+    const lens: camera.Projection = .{ .perspective = .{ .fov_rad = 0.5, .aspect_ratio = 1.6, .near = 0.6, .far = 4.0 } };
+    _ = giz.frustum(render_3d.math3d.Mat4.mul(.{ .m = lens.clipFromView() }, .{ .m = watcher.viewFromWorld() }).m, .{ 1.0, 0.6, 0.2, 0.9 });
+    giz.endGroup();
+
+    giz.beginGroup("labels");
+    giz.text(.{ 1.9, 2.0, 2.6 }, 0.22, .{ 0.8, 1.0, 0.8, 1.0 }, "Capsule");
+    giz.text(.{ -2.4, 1.6, 3.0 }, 0.22, .{ 0.8, 1.0, 0.8, 1.0 }, "Cylinder");
+    giz.text(watcher.position, 0.22, .{ 1.0, 0.8, 0.5, 1.0 }, "Camera");
+    var label: [48]u8 = undefined;
+    giz.text(.{ cur[0], cur[1] + box_tf.scale[1] * 0.5 + 0.45, cur[2] }, 0.26, .{ 1, 1, 1, 1 }, std.fmt.bufPrint(&label, "Cube\n{d:.1}, {d:.1}, {d:.1}", .{ cur[0], cur[1], cur[2] }) catch "Cube");
+    giz.endGroup();
+
     // Clean Unity-style selection wireframe + sleek interactive RGB transform gizmo on the center cube.
     if (st.selected or st.hovered_axis != .none) {
         const box_col: [4]f32 = if (st.drag_axis != .none)
@@ -585,6 +609,8 @@ pub fn main(init: std.process.Init) !void {
     if (app.resources.get(gizmos.GizmoService)) |giz| {
         giz.config.line.width = 2.0;
         giz.config.xray_alpha = 0.95;
+        try giz.defineGroup("colliders", .{ .config = .{ .line = .{ .width = 3.0 } } });
+        try giz.defineGroup("labels", .{ .config = .{ .line = .{ .width = 1.5 } }, .depth = .always_on_top });
     }
 
     const g_entry = try app.services.getService("engine.graphics.device", 1);

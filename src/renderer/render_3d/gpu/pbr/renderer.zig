@@ -1026,6 +1026,7 @@ pub const PbrRenderer = struct {
         if (self.timing) |*t| t.abortRecorded();
         self.rendered_this_frame = false;
         self.base.pbr_rendered = false;
+        self.base.pbr_depth = null;
     }
 
     fn forgetTextureThunk(ctx: *anyopaque, _: gpu.GpuDevice, _: graphics.TextureId) void {
@@ -4851,6 +4852,8 @@ pub const PbrRenderer = struct {
         self.recordSubmissionFence(device, rec);
         self.rendered_this_frame = true;
         self.base.pbr_rendered = true;
+        // The first view that fills the target wins, like the camera that gizmos are projected with.
+        if (self.base.pbr_depth == null and tex_w == input.target.width and tex_h == input.target.height) self.base.pbr_depth = depth_view;
         if (self.timing) |*t| t.endFrame(rec, first_command) catch {
             t.abortRecorded();
         };
