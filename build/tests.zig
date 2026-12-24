@@ -281,6 +281,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, core_tests_step, "src/core/tests/messages_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
+    addModuleTest(b, core_tests_step, "src/core/tests/run_conditions_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
     addModuleTest(b, core_tests_step, "src/core/tests/relationship_contract_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);

@@ -22,6 +22,8 @@ pub const relationships = @import("core/relationships.zig");
 /// Type-derived scheduler access identifiers for components and resources.
 pub const access = @import("core/access.zig");
 pub const scheduler = @import("core/scheduler.zig");
+/// Run condition combinators (`all`, `any`, `not`, `xor`) and common conditions for `SystemDescriptor.run_if`.
+pub const conditions = @import("core/schedule/conditions.zig");
 /// Typed system parameters (`Res`, `ResMut`, `Query`, `Commands`) for `App.addTypedSystem`.
 pub const system_params = @import("core/system_params.zig");
 /// Read-only schedule graph inspection; see `App.scheduleSnapshot`.

@@ -123,6 +123,8 @@ pub const TaskPool = core.TaskPool;
 pub const ReflectValue = core.ReflectValue;
 pub const Clock = core.Clock;
 pub const ClockRegistry = core.ClockRegistry;
+/// Run condition combinators and common conditions for `run_if`.
+pub const conditions = core.conditions;
 pub const curves = core.curves;
 pub const spatial = core.spatial;
 pub const animation = core.animation;
