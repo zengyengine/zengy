@@ -29,6 +29,7 @@ pub const CURATED_ROOTS = [_]RootSpec{
     .{ .domain = "core", .module_id = "engine.app", .import_path = "engine.App", .file_path = "src/core/app.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "core", .module_id = "engine.world", .import_path = "engine.World", .file_path = "src/core/world.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "core", .module_id = "engine.scheduler", .import_path = "engine.scheduler", .file_path = "src/core/scheduler.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
+    .{ .domain = "core", .module_id = "engine.conditions", .import_path = "engine.conditions", .file_path = "src/core/schedule/conditions.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "core", .module_id = "engine.commands", .import_path = "engine.CommandBuffer", .file_path = "src/core/commands.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "core", .module_id = "engine.events", .import_path = "engine.events", .file_path = "src/core/events.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "core", .module_id = "engine.resources", .import_path = "engine.ResourceRegistry", .file_path = "src/core/resources.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },

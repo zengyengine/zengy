@@ -264,6 +264,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, core_tests_step, "src/core/tests/world_evolution_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
+    addModuleTest(b, core_tests_step, "src/core/tests/entity_disabling_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
     addModuleTest(b, core_tests_step, "src/core/tests/relationships_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
@@ -280,6 +283,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
     }, null);
     addModuleTest(b, core_tests_step, "src/core/tests/messages_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
+    addModuleTest(b, core_tests_step, "src/core/tests/run_conditions_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
     addModuleTest(b, core_tests_step, "src/core/tests/relationship_contract_tests.zig", target, optimize, false, &.{
@@ -597,6 +603,11 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "assets", .mod = assets_mod },
     }, null);
     addModuleTest(b, assets_tests_step, "src/scene/tests/composition_reload_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = scene_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
+    addModuleTest(b, assets_tests_step, "src/scene/tests/composition_auto_reload_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "scene", .mod = scene_mod },
         .{ .name = "assets", .mod = assets_mod },

@@ -25,8 +25,12 @@
 //! Asynchronous instancing is `template_request.TemplateRequest`, which prepares the same slots on a task pool and
 //! commits them only when every slot holds a lease.
 //!
-//! Out of scope for this slice: hot reload, prefab/scene/ZSN adapters, and declared-or-discovered dependency graphs.
-//! Those belong to the resolver of the later phases.
+//! Hot reload: a lease reads its asset through its handle, so when the service reloads a slot's asset the instance sees
+//! the new payload without being instanced again. A scene that names the template reloads with its `.zsn` file through
+//! `scene.composition.SceneWatcher`. Changing which URI a slot binds still needs a new instancing.
+//!
+//! Out of scope for this slice: prefab/scene/ZSN adapters and declared-or-discovered dependency graphs. Those belong to
+//! the resolver of the later phases.
 
 const std = @import("std");
 const engine = @import("engine");

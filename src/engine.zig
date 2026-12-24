@@ -24,6 +24,8 @@ pub const relationships = @import("core/relationships.zig");
 /// Type-derived scheduler access identifiers for components and resources.
 pub const access = @import("core/access.zig");
 pub const scheduler = @import("core/scheduler.zig");
+/// Run condition combinators (`all`, `any`, `not`, `xor`) and common conditions for `SystemDescriptor.run_if`.
+pub const conditions = @import("core/schedule/conditions.zig");
 /// Typed system parameters (`Res`, `ResMut`, `Query`, `Commands`) for `App.addTypedSystem`.
 pub const system_params = @import("core/system_params.zig");
 /// Read-only schedule graph inspection; see `App.scheduleSnapshot`.
@@ -100,6 +102,8 @@ pub const AppState = app.AppState;
 pub const World = world.World;
 /// Shared visibility gate for entities staged before atomic region activation.
 pub const VisibilityGate = world.VisibilityGate;
+/// Marker component that hides an entity from default queries; see `World.registerDisablingComponent`.
+pub const Disabled = world.Disabled;
 pub const WorldId = world.WorldId;
 pub const EntityHandle = world.EntityHandle;
 pub const EntityGuid = world.EntityGuid;
