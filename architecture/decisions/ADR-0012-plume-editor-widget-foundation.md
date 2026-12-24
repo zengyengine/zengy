@@ -47,7 +47,7 @@ adds these together with scroll areas, search fields and a virtualized list.
 
 `controls.editor` adds vector and rotation helpers, enum selectors, property rows, a filtered
 console, an asset grid, curve and gradient editors and drag and drop. `controls.dock` adds a
-docking layout. Models with application data (`LogModel`, `Curve`, `Gradient`, `DragAndDrop`,
+docking layout. `examples/visual-plume-editor` shows them together. Models with application data (`LogModel`, `Curve`, `Gradient`, `DragAndDrop`,
 `Dock`) are owned by the application and must outlive their widgets. Sync hooks may now register
 further hooks, which first run on the following frame.
 

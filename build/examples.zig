@@ -774,6 +774,34 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_visual_plume_step = b.step("run-visual-plume", "Open the native SDL3 Plume Widget Gallery demo");
     run_visual_plume_step.dependOn(&run_visual_plume.step);
 
+    // Plume editor shell: docking and the editor widget set. Run with `zig build run-visual-plume-editor`.
+    const visual_plume_editor_mod = b.createModule(.{
+        .root_source_file = b.path("examples/visual-plume-editor/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    visual_plume_editor_mod.addImport("engine", engine_mod);
+    visual_plume_editor_mod.addImport("zengy", mods.zengy_mod);
+    visual_plume_editor_mod.addImport("window", window_mod);
+    visual_plume_editor_mod.addImport("window_sdl3", window_sdl3_mod);
+    visual_plume_editor_mod.addImport("graphics", graphics_mod);
+    visual_plume_editor_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
+    visual_plume_editor_mod.addImport("draw_2d", draw_2d_mod);
+    visual_plume_editor_mod.addImport("ui_core", ui_core_mod);
+    visual_plume_editor_mod.addImport("ui_widgets", ui_widgets_mod);
+    visual_plume_editor_mod.addImport("ui_plume", ui_plume_mod);
+
+    const visual_plume_editor_exe = b.addExecutable(.{
+        .name = "visual-plume-editor",
+        .root_module = visual_plume_editor_mod,
+    });
+    if (wgpu_missing) |fail| visual_plume_editor_exe.step.dependOn(&fail.step) else b.installArtifact(visual_plume_editor_exe);
+
+    const run_visual_plume_editor = addVisualRun(b, target, visual_plume_editor_exe, wgpu_missing);
+    const run_visual_plume_editor_step = b.step("run-visual-plume-editor", "Open the Plume editor widgets demo");
+    run_visual_plume_editor_step.dependOn(&run_visual_plume_editor.step);
+
     if (integrations) |ext| {
         // Visual UI hello (D4): UiTree, ui_markup, font atlas text, click, textbox & clipping. Run with `zig build run-visual-ui`.
         const visual_ui_mod = b.createModule(.{
@@ -1361,7 +1389,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     run_visual_gallery_step.dependOn(&run_visual_gallery.step);
 
     // Builds and installs only the examples already running on wgpu (plus runtime DLLs), without the SDL GPU ones.
-    for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_pbr_exe, visual_city_exe, visual_prism_exe, visual_custom_mat_exe }) |exe| {
+    for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_plume_editor_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_pbr_exe, visual_city_exe, visual_prism_exe, visual_custom_mat_exe }) |exe| {
         wgpu_examples_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
     if (wgpu_present and target.result.os.tag == .windows) {

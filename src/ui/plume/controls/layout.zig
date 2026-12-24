@@ -391,6 +391,8 @@ const MarkSync = struct {
     }
 };
 
+const shortcut_width = 56;
+
 /// Appends a menu entry that can be disabled, checkable or show a shortcut.
 pub fn menuItemEx(
     tree: *ui_core.UiTree,
@@ -430,7 +432,7 @@ pub fn menuItemEx(
             .kind = .label,
             .pickable = false,
             .text = props.shortcut,
-            .style = .{ .position = .absolute, .right = if (props.kind == .action) 8 else 26, .top = 5, .padding = 0, .min_height = 14, .font_scale = theme.Metrics.font_small, .bg_color = transparent, .text_color = th.color(.text_dim, .floating), .text_ref = theme.ref(.text_dim, .floating) },
+            .style = .{ .position = .absolute, .right = if (props.kind == .action) 8 else 26, .top = 5, .width = shortcut_width, .height = 14, .text_align = .right, .padding = 0, .min_height = 14, .font_scale = theme.Metrics.font_small, .bg_color = transparent, .text_color = th.color(.text_dim, .floating), .text_ref = theme.ref(.text_dim, .floating) },
         });
     }
     return id;
@@ -458,6 +460,9 @@ pub fn subMenu(
     mgr.findByNode(child.trigger.node).?.behavior.menu_trigger.submenu_of = mh.popup;
     mgr.findByNode(child.popup).?.behavior.popover.placement.side = .right;
     const trigger = tree.resolveId(child.trigger.node).?;
+    // Look like the sibling entries rather than like a standalone button.
+    tree.nodes.items[trigger].variant = @as(u8, @backingInt(button.ButtonVariant.plain)) + 1;
+    tree.nodes.items[trigger].style.text_align = .left;
     for (tree.nodes.items[trigger].children.items) |c| {
         if (tree.nodes.items[c].paint_extra == .icon) tree.nodes.items[c].paint_extra.icon.kind = .chevron_right;
     }

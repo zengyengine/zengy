@@ -178,8 +178,9 @@ pub const PropertyRow = struct {
     reset: ui_core.UiNodeId,
 };
 
-/// Creates an inspector row: a name column, a value slot and a reset button. Show `reset` only
-/// while the property differs from its default and check `WidgetManager.activated` on it.
+/// Creates an inspector row: a name column, a value slot and a reset button. The button starts
+/// hidden: show it while the property differs from its default and check
+/// `WidgetManager.activated` on it.
 pub fn propertyRow(
     tree: *ui_core.UiTree,
     mgr: *ui_widgets.WidgetManager,
@@ -203,6 +204,7 @@ pub fn propertyRow(
     const reset = try button.button(tree, mgr, th, root, .{ .label = "R", .variant = .plain, .level = level });
     const idx = tree.resolveId(reset.node).?;
     tree.nodes.items[idx].style.width = theme.Metrics.row_height;
+    tree.nodes.items[idx].style.visible = false;
     return .{ .root = root, .value = value, .reset = reset.node };
 }
 

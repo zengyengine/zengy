@@ -134,6 +134,13 @@ pub const Dock = struct {
         return null;
     }
 
+    /// Shows `panel` in its group.
+    pub fn activate(self: *Dock, panel: u8) !void {
+        const group = &self.nodes[self.groupOf(panel) orelse return error.UnknownPanel].group;
+        group.active = @intCast(std.mem.indexOfScalar(u8, group.items[0..group.count], panel).?);
+        self.dirty = true;
+    }
+
     /// Moves `panel` to the group holding `target`, as a tab or as a new region on one side.
     pub fn move(self: *Dock, panel: u8, target: u8, zone: Zone) !void {
         var source = self.groupOf(panel) orelse return error.UnknownPanel;
