@@ -4,6 +4,7 @@
 //! container's `SurfaceLevel` (`base`, `higher`, `highest`, `floating`).
 
 const std = @import("std");
+const ui_core = @import("ui_core");
 const graphics = @import("graphics");
 const color = @import("ui_widgets").color;
 const palette = @import("palette.zig");
@@ -71,7 +72,117 @@ pub const UiTheme = struct {
     pub fn color(self: *const UiTheme, token: tokens.ThemeToken, level: SurfaceLevel) graphics.Color {
         return self.props.resolve(token, level);
     }
+
+    /// True when text is darker than the window behind it.
+    pub fn isLight(self: *const UiTheme) bool {
+        const c = self.color(.text_main, .base);
+        return c.r + c.g + c.b < 1.5;
+    }
+
+    /// Resolves one part of a status tone, adjusted for light or dark themes.
+    pub fn toneColor(self: *const UiTheme, tone: StatusTone, part: TonePart, level: SurfaceLevel) graphics.Color {
+        const hue: graphics.Color = switch (tone) {
+            .neutral => return switch (part) {
+                .bg => self.color(.button_bg, level),
+                .border => self.color(.field_border, level),
+                .fg => self.color(.text_main, level),
+            },
+            .accent => .{ .r = 0.25, .g = 0.55, .b = 0.92 },
+            .success => .{ .r = 0.22, .g = 0.72, .b = 0.44 },
+            .warning => .{ .r = 0.88, .g = 0.62, .b = 0.18 },
+            .danger => .{ .r = 0.88, .g = 0.30, .b = 0.32 },
+        };
+        const light = self.isLight();
+        return switch (part) {
+            .bg => .{ .r = hue.r, .g = hue.g, .b = hue.b, .a = if (light) 0.16 else 0.22 },
+            .border => .{ .r = hue.r, .g = hue.g, .b = hue.b, .a = 0.85 },
+            // Text moves toward black on light surfaces and toward white on dark ones.
+            .fg => if (light)
+                .{ .r = hue.r * 0.45, .g = hue.g * 0.45, .b = hue.b * 0.45, .a = 1 }
+            else
+                .{ .r = 0.3 * hue.r + 0.7, .g = 0.3 * hue.g + 0.7, .b = 0.3 * hue.b + 0.7, .a = 1 },
+        };
+    }
+
+    /// Hash of every resolved colour; changes when the theme changes.
+    pub fn fingerprint(self: *const UiTheme) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        for (self.props.semantic_base) |c| hasher.update(std.mem.asBytes(&c));
+        for (self.props.semantic_overrides) |level| {
+            for (level) |maybe| {
+                const c = maybe orelse graphics.Color{ .r = -1, .g = 0, .b = 0, .a = 0 };
+                hasher.update(std.mem.asBytes(&c));
+            }
+        }
+        hasher.update(std.mem.sliceAsBytes(&self.props.token_map));
+        return hasher.final();
+    }
+
+    /// `UiTree.recolor` resolver for references made by `ref` and `toneRef`.
+    pub fn resolveRef(context: *const anyopaque, value: u32) ?graphics.Color {
+        const self: *const UiTheme = @ptrCast(@alignCast(context));
+        const kind = value >> 24;
+        const a: u8 = @truncate(value >> 8);
+        const level = std.enums.fromInt(SurfaceLevel, @as(usize, value & 0xff)) orelse return null;
+        return switch (kind) {
+            ref_token => self.color(std.enums.fromInt(tokens.ThemeToken, a) orelse return null, level),
+            ref_tone => self.toneColor(
+                std.enums.fromInt(StatusTone, a >> 2) orelse return null,
+                std.enums.fromInt(TonePart, a & 3) orelse return null,
+                level,
+            ),
+            else => null,
+        };
+    }
 };
+
+const ref_token: u32 = 1;
+const ref_tone: u32 = 2;
+
+/// Visual tone for status widgets such as badges, chips, alerts and toasts.
+pub const StatusTone = enum(u8) {
+    neutral,
+    accent,
+    success,
+    warning,
+    danger,
+};
+
+/// One paintable part of a status tone.
+pub const TonePart = enum(u8) { bg, border, fg };
+
+/// Reference stored in `UiStyle.*_ref` so a theme change can repaint the node.
+pub fn ref(token: tokens.ThemeToken, level: SurfaceLevel) u32 {
+    return (ref_token << 24) | (@as(u32, @intCast(@backingInt(token))) << 8) | @as(u32, @intCast(@backingInt(level)));
+}
+
+/// Like `ref`, for a status tone.
+pub fn toneRef(tone: StatusTone, part: TonePart, level: SurfaceLevel) u32 {
+    const a = (@as(u32, @intCast(@backingInt(tone))) << 2) | @backingInt(part);
+    return (ref_tone << 24) | (a << 8) | @as(u32, @intCast(@backingInt(level)));
+}
+
+/// Surface level for a widget that did not ask for one: one step above the nearest
+/// container surface, or `.higher` outside any container.
+pub fn inheritedLevel(tree: *const ui_core.UiTree, parent: ?usize) SurfaceLevel {
+    var cur = parent;
+    var guard: usize = 0;
+    while (cur) |i| : (guard += 1) {
+        if (i >= tree.nodes.items.len or guard > tree.nodes.items.len) break;
+        const surface = tree.nodes.items[i].surface;
+        if (surface != 0) {
+            const base = std.enums.fromInt(SurfaceLevel, @as(usize, surface) - 1) orelse break;
+            return switch (base) {
+                .base => .higher,
+                .higher => .highest,
+                .highest => .highest,
+                .floating => .floating,
+            };
+        }
+        cur = tree.logicalParent(i);
+    }
+    return .higher;
+}
 
 fn defaultTokenMap() [TOKEN_COUNT]tokens.SemanticToken {
     var m: [TOKEN_COUNT]tokens.SemanticToken = undefined;

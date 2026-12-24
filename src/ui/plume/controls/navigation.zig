@@ -27,7 +27,9 @@ pub fn menubar(
             .gap = 4,
             .align_items = .center,
             .bg_color = th.color(.pane_header_bg, level),
+            .bg_ref = theme.ref(.pane_header_bg, level),
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 0, 0, 1, 0 },
         },
     });
@@ -105,6 +107,7 @@ pub fn breadcrumb(
                 .font_scale = theme.Metrics.font_small,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(if (is_last) .text_main else .text_dim, level),
+                .text_ref = theme.ref(if (is_last) .text_main else .text_dim, level),
             },
         });
         const bid = tree.idOf(btn).?;
@@ -166,7 +169,9 @@ pub fn commandPalette(
             .padding = 8,
             .gap = 6,
             .bg_color = th.color(.menu_bg, .floating),
+            .bg_ref = theme.ref(.menu_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -234,6 +239,7 @@ pub fn commandPalette(
                     .font_scale = theme.Metrics.font_small,
                     .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                     .text_color = th.color(.text_dim, .floating),
+                    .text_ref = theme.ref(.text_dim, .floating),
                 },
             });
         }

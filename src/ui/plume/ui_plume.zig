@@ -10,6 +10,7 @@ const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 
 pub const palette = @import("palette.zig");
+pub const sync = @import("sync.zig");
 pub const tokens = @import("tokens.zig");
 pub const theme = @import("theme.zig");
 pub const rounded_corners = @import("rounded_corners.zig");
@@ -46,21 +47,25 @@ fn buildModule(raw_app: *anyopaque) !void {
         .api_ptr = th,
         .api_size = @sizeOf(UiTheme),
     });
+
+    if (app.resources.get(ui_widgets.WidgetManager)) |mgr| try sync.watchTheme(mgr, th);
 }
 
 fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    if (app.resources.get(ui_widgets.WidgetManager)) |mgr| sync.removeAll(mgr);
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
     _ = app.resources.remove(UiTheme);
 }
 
-/// Synchronizes hover/selection/editing styles across all bound `ui-plume` widgets.
+/// Synchronizes hover/selection/editing styles across all bound `ui-plume` widgets. Widgets
+/// created by Plume already synchronize themselves; this covers bindings attached by hand.
 pub fn syncAll(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *const UiTheme) void {
     for (mgr.bindings.items) |b| {
         switch (b.behavior) {
             .menu_item => controls.overlays.syncMenuItem(tree, th, b.node),
             .list_item => controls.overlays.syncListRow(tree, th, b.node),
-            .number_input => controls.inputs.syncNumberInput(tree, mgr, b.node),
+            .number_input => controls.inputs.syncNumberInput(tree, mgr, th, b.node),
             .text_input => controls.inputs.syncTextInput(tree, th, b.node),
             .disclosure => controls.tooling.syncTreeRow(tree, mgr, th, b.node),
             else => {},
@@ -101,7 +106,7 @@ pub const PlumeBehaviorState = struct {
         switch (resolved_kind) {
             .menu_item => controls.overlays.syncMenuItem(tree, self.theme, node_id),
             .list_item => controls.overlays.syncListRow(tree, self.theme, node_id),
-            .number_input => if (self.mgr) |m| controls.inputs.syncNumberInput(tree, m, node_id),
+            .number_input => if (self.mgr) |m| controls.inputs.syncNumberInput(tree, m, self.theme, node_id),
             .text_input => controls.inputs.syncTextInput(tree, self.theme, node_id),
             .disclosure => if (self.mgr) |m| controls.tooling.syncTreeRow(tree, m, self.theme, node_id),
             .auto => {},

@@ -161,6 +161,25 @@ pub const WidgetBinding = struct {
     behavior: BehaviorKind,
 };
 
+/// Frame data handed to synchronization hooks registered with `WidgetManager.addSync`.
+pub const SyncContext = struct {
+    tree: *ui_core.UiTree,
+    manager: *WidgetManager,
+    /// Input of the current frame.
+    input: *const window.InputService,
+    /// Frame delta in milliseconds.
+    dt_ms: f32,
+};
+
+const SyncHook = struct {
+    /// `null` for frame hooks, which live as long as the manager.
+    node: ?ui_core.UiNodeId,
+    type_key: *const anyopaque,
+    state: *anyopaque,
+    run: *const fn (state: *anyopaque, ctx: *const SyncContext, node: ?ui_core.UiNodeId) void,
+    destroy: *const fn (state: *anyopaque, allocator: std.mem.Allocator) void,
+};
+
 /// Central headless widget runtime managing interactions, popovers, and events.
 pub const WidgetManager = struct {
     allocator: std.mem.Allocator,
@@ -173,6 +192,130 @@ pub const WidgetManager = struct {
     focused_input_handled_frame: bool = false,
     pending_pointer_down_node: ?ui_core.UiNodeId = null,
     suppressed_pointer_down_node: ?ui_core.UiNodeId = null,
+    /// Frame hooks run first, then node hooks, each in registration order.
+    hooks: std.ArrayList(SyncHook) = .empty,
+    hook_index: std.AutoHashMapUnmanaged(HookKey, u32) = .empty,
+
+    const HookKey = struct { node: ?ui_core.UiNodeId, type_key: usize };
+
+    /// Keeps `value` and calls `run` at the end of every widget frame while `node` is alive.
+    /// This is how styling libraries and third-party widgets stay synchronized without the
+    /// application calling them. Registering the same type on the same node replaces the value.
+    /// A `null` node registers a frame hook that runs before all node hooks. `run` must not
+    /// register further hooks.
+    pub fn addSync(
+        self: *WidgetManager,
+        comptime T: type,
+        node: ?ui_core.UiNodeId,
+        value: T,
+        comptime run: fn (state: *T, ctx: *const SyncContext, node: ?ui_core.UiNodeId) void,
+    ) !void {
+        const Wrapper = struct {
+            fn call(raw: *anyopaque, ctx: *const SyncContext, id: ?ui_core.UiNodeId) void {
+                run(@ptrCast(@alignCast(raw)), ctx, id);
+            }
+            fn destroy(raw: *anyopaque, allocator: std.mem.Allocator) void {
+                allocator.destroy(@as(*T, @ptrCast(@alignCast(raw))));
+            }
+        };
+        const hook_key = HookKey{ .node = node, .type_key = @intFromPtr(syncTypeKey(T)) };
+        if (self.hook_index.get(hook_key)) |i| {
+            @as(*T, @ptrCast(@alignCast(self.hooks.items[i].state))).* = value;
+            return;
+        }
+        try self.hook_index.ensureUnusedCapacity(self.allocator, 1);
+        try self.hooks.ensureUnusedCapacity(self.allocator, 1);
+        const state = try self.allocator.create(T);
+        state.* = value;
+        self.hook_index.putAssumeCapacity(hook_key, @intCast(self.hooks.items.len));
+        self.hooks.appendAssumeCapacity(.{
+            .node = node,
+            .type_key = syncTypeKey(T),
+            .state = state,
+            .run = Wrapper.call,
+            .destroy = Wrapper.destroy,
+        });
+    }
+
+    /// Removes every hook registered with state type `T`. A module calls this before the
+    /// data its hooks borrow goes away.
+    pub fn removeSync(self: *WidgetManager, comptime T: type) void {
+        const key = syncTypeKey(T);
+        var kept: usize = 0;
+        for (self.hooks.items) |hook| {
+            if (hook.type_key == key) {
+                hook.destroy(hook.state, self.allocator);
+                continue;
+            }
+            self.hooks.items[kept] = hook;
+            kept += 1;
+        }
+        self.reindexHooks(kept);
+    }
+
+    fn syncTypeKey(comptime T: type) *const anyopaque {
+        const Key = struct {
+            const Type = T;
+            var byte: u8 = 0;
+        };
+        return &Key.byte;
+    }
+
+    fn reindexHooks(self: *WidgetManager, kept: usize) void {
+        if (kept == self.hooks.items.len) return;
+        self.hooks.shrinkRetainingCapacity(kept);
+        self.hook_index.clearRetainingCapacity();
+        for (self.hooks.items, 0..) |hook, i| {
+            // Capacity is retained and the map only shrank.
+            self.hook_index.putAssumeCapacity(.{ .node = hook.node, .type_key = @intFromPtr(hook.type_key) }, @intCast(i));
+        }
+    }
+
+    fn runSyncHooks(self: *WidgetManager, tree: *ui_core.UiTree, input: *const window.InputService, dt_ms: f32) void {
+        const ctx = SyncContext{ .tree = tree, .manager = self, .input = input, .dt_ms = dt_ms };
+        for (self.hooks.items) |hook| {
+            if (hook.node == null) hook.run(hook.state, &ctx, null);
+        }
+        for (self.hooks.items) |hook| {
+            const node = hook.node orelse continue;
+            if (tree.resolveId(node) != null) hook.run(hook.state, &ctx, node);
+        }
+    }
+
+    fn pruneDeadHooks(self: *WidgetManager, tree: *const ui_core.UiTree) void {
+        var kept: usize = 0;
+        for (self.hooks.items) |hook| {
+            if (hook.node != null and tree.resolveId(hook.node.?) == null) {
+                hook.destroy(hook.state, self.allocator);
+                continue;
+            }
+            self.hooks.items[kept] = hook;
+            kept += 1;
+        }
+        self.reindexHooks(kept);
+    }
+
+    fn clearHooks(self: *WidgetManager) void {
+        for (self.hooks.items) |hook| hook.destroy(hook.state, self.allocator);
+        self.hooks.clearRetainingCapacity();
+        self.hook_index.clearRetainingCapacity();
+    }
+
+    /// Returns the first event emitted for `node` in the last frame.
+    pub fn eventFor(self: *const WidgetManager, node: ui_core.UiNodeId) ?events.WidgetEvent {
+        for (self.eventsSlice()) |ev| {
+            if (std.meta.eql(ev.node, node)) return ev;
+        }
+        return null;
+    }
+
+    /// True when `node` was activated (clicked or triggered from the keyboard) in the last frame.
+    pub fn activated(self: *const WidgetManager, node: ui_core.UiNodeId) bool {
+        for (self.eventsSlice()) |ev| {
+            if (ev.payload == .activate and std.meta.eql(ev.node, node)) return true;
+        }
+        return false;
+    }
 
     /// Initializes `WidgetManager`.
     pub fn init(allocator: std.mem.Allocator) WidgetManager {
@@ -189,6 +332,9 @@ pub const WidgetManager = struct {
         }
         self.bindings.deinit(self.allocator);
         self.node_index.deinit(self.allocator);
+        self.clearHooks();
+        self.hooks.deinit(self.allocator);
+        self.hook_index.deinit(self.allocator);
         self.event_queue.deinit();
     }
 
@@ -199,6 +345,7 @@ pub const WidgetManager = struct {
         }
         self.bindings.clearRetainingCapacity();
         self.node_index.clearRetainingCapacity();
+        self.clearHooks();
         self.event_queue.clear();
         self.focused_input_handled_frame = false;
         self.pending_pointer_down_node = null;
@@ -501,6 +648,7 @@ pub const WidgetManager = struct {
         self.syncTooltips(&rt.tree, dt_ms, down, vw, vh);
         self.syncPopovers(&rt.tree, vw, vh);
         self.syncScrollbars(&rt.tree);
+        self.runSyncHooks(&rt.tree, input, dt_ms);
         self.syncPreedit(&rt.tree, input);
         syncTextInputArea(&rt.tree, input);
         return consumed;
@@ -520,6 +668,7 @@ pub const WidgetManager = struct {
 
     /// Removes bindings whose target `UiNodeId` is no longer alive in `tree`.
     pub fn pruneDeadBindings(self: *WidgetManager, tree: *const ui_core.UiTree) void {
+        self.pruneDeadHooks(tree);
         var i: usize = 0;
         var removed = false;
         while (i < self.bindings.items.len) {
@@ -680,6 +829,7 @@ pub const WidgetManager = struct {
         self.syncTooltips(tree, dt_ms, down, viewport_w, viewport_h);
         self.syncPopovers(tree, viewport_w, viewport_h);
         self.syncScrollbars(tree);
+        self.runSyncHooks(tree, input, dt_ms);
         self.syncPreedit(tree, input);
         syncTextInputArea(tree, input);
     }

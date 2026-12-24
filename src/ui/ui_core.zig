@@ -320,6 +320,14 @@ pub const FlexWrap = enum {
 
 /// Styling and layout configuration for a `UiNode`.
 pub const UiStyle = struct {
+    /// Opaque theme reference behind `bg_color`; `0` means a literal colour. See `UiTree.recolor`.
+    bg_ref: u32 = 0,
+    /// Opaque theme reference behind `text_color`.
+    text_ref: u32 = 0,
+    /// Opaque theme reference behind `border_color`.
+    border_ref: u32 = 0,
+    /// Opaque theme reference behind the node's vector icon colour.
+    icon_ref: u32 = 0,
     direction: FlexDirection = .column,
     width: ?f32 = null,
     height: ?f32 = null,
@@ -455,6 +463,8 @@ pub const UiNodeDescriptor = struct {
     mask_char: ?u8 = null,
     on_render: ?CustomRenderFn = null,
     on_render_ctx: ?*anyopaque = null,
+    /// See `UiNode.surface`.
+    surface: u8 = 0,
 };
 
 /// Retained node stored inside `UiTree`.
@@ -489,6 +499,10 @@ pub const UiNode = struct {
     tab_index: i32 = 0,
     /// Logical owner of an out-of-layout root; see `UiTree.setOwner`.
     owner: ?UiNodeId = null,
+    /// Widget-defined visual variant, interpreted by the styling library that created the node.
+    variant: u8 = 0,
+    /// Surface context published to descendants; `0` inherits from the parent.
+    surface: u8 = 0,
     user_tag: u64 = 0,
     paint_extra: PaintExtra = .none,
     scroll_x: f32 = 0,
@@ -961,6 +975,7 @@ pub const UiTree = struct {
             .cursor = desc.cursor,
             .tab_index = desc.tab_index,
             .user_tag = desc.user_tag,
+            .surface = desc.surface,
             .paint_extra = desc.paint_extra,
             .rich_text = desc.rich_text,
             .mask_char = desc.mask_char,
@@ -1915,6 +1930,27 @@ pub const UiTree = struct {
             cur = self.nodes.items[i].parent;
         }
         return false;
+    }
+
+    /// Re-resolves every themed colour. `resolve` receives each non-zero `*_ref` and returns
+    /// the current colour, or `null` to keep the stored one.
+    pub fn recolor(self: *UiTree, context: *const anyopaque, resolve: *const fn (context: *const anyopaque, ref: u32) ?graphics.Color) void {
+        for (self.nodes.items) |*n| {
+            if (!n.alive) continue;
+            if (n.style.bg_ref != 0) {
+                if (resolve(context, n.style.bg_ref)) |c| n.style.bg_color = c;
+            }
+            if (n.style.text_ref != 0) {
+                if (resolve(context, n.style.text_ref)) |c| n.style.text_color = c;
+            }
+            if (n.style.border_ref != 0) {
+                if (resolve(context, n.style.border_ref)) |c| n.style.border_color = c;
+            }
+            if (n.style.icon_ref != 0 and n.paint_extra == .icon) {
+                if (resolve(context, n.style.icon_ref)) |c| n.paint_extra.icon.color = c;
+            }
+        }
+        self.markPaintDirty();
     }
 
     /// Declares `owner_idx` as the logical owner of the root node `idx` (a popup, menu or tooltip

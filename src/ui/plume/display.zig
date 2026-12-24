@@ -74,45 +74,25 @@ pub fn icon(
 }
 
 /// Visual tone for `badge`, `chip`, and `alert`.
-pub const StatusTone = enum {
-    neutral,
-    accent,
-    success,
-    warning,
-    danger,
-};
+pub const StatusTone = theme.StatusTone;
 
-fn toneColors(th: *const theme.UiTheme, level: theme.SurfaceLevel, tone: StatusTone) struct {
+const ToneStyle = struct {
     bg: graphics.Color,
     border: graphics.Color,
     fg: graphics.Color,
-} {
-    return switch (tone) {
-        .neutral => .{
-            .bg = .{ .r = 0.20, .g = 0.21, .b = 0.24, .a = 0.90 },
-            .border = th.color(.field_border, level),
-            .fg = th.color(.text_main, level),
-        },
-        .accent => .{
-            .bg = .{ .r = 0.13, .g = 0.31, .b = 0.56, .a = 0.35 },
-            .border = .{ .r = 0.25, .g = 0.55, .b = 0.92, .a = 0.85 },
-            .fg = .{ .r = 0.78, .g = 0.90, .b = 1.0, .a = 1.0 },
-        },
-        .success => .{
-            .bg = .{ .r = 0.11, .g = 0.36, .b = 0.22, .a = 0.35 },
-            .border = .{ .r = 0.22, .g = 0.72, .b = 0.44, .a = 0.85 },
-            .fg = .{ .r = 0.74, .g = 0.96, .b = 0.82, .a = 1.0 },
-        },
-        .warning => .{
-            .bg = .{ .r = 0.48, .g = 0.32, .b = 0.08, .a = 0.28 },
-            .border = .{ .r = 0.88, .g = 0.62, .b = 0.18, .a = 0.85 },
-            .fg = .{ .r = 0.98, .g = 0.88, .b = 0.64, .a = 1.0 },
-        },
-        .danger => .{
-            .bg = .{ .r = 0.48, .g = 0.14, .b = 0.16, .a = 0.35 },
-            .border = .{ .r = 0.88, .g = 0.30, .b = 0.32, .a = 0.85 },
-            .fg = .{ .r = 1.0, .g = 0.80, .b = 0.80, .a = 1.0 },
-        },
+    bg_ref: u32,
+    border_ref: u32,
+    fg_ref: u32,
+};
+
+fn toneColors(th: *const theme.UiTheme, level: theme.SurfaceLevel, tone: StatusTone) ToneStyle {
+    return .{
+        .bg = th.toneColor(tone, .bg, level),
+        .border = th.toneColor(tone, .border, level),
+        .fg = th.toneColor(tone, .fg, level),
+        .bg_ref = theme.toneRef(tone, .bg, level),
+        .border_ref = theme.toneRef(tone, .border, level),
+        .fg_ref = theme.toneRef(tone, .fg, level),
     };
 }
 
@@ -138,7 +118,9 @@ pub fn badge(
             .align_items = .center,
             .justify_content = .center,
             .bg_color = cols.bg,
+            .bg_ref = cols.bg_ref,
             .border_color = cols.border,
+            .border_ref = cols.border_ref,
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(4.0),
         },
@@ -155,6 +137,7 @@ pub fn badge(
             .font_scale = theme.Metrics.font_small,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = cols.fg,
+            .text_ref = cols.fg_ref,
         },
     });
     return pill;
@@ -190,7 +173,9 @@ pub fn chip(
             .min_height = 20,
             .align_items = .center,
             .bg_color = cols.bg,
+            .bg_ref = cols.bg_ref,
             .border_color = cols.border,
+            .border_ref = cols.border_ref,
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(4.0),
         },
@@ -206,6 +191,7 @@ pub fn chip(
             .font_scale = theme.Metrics.font_small,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = cols.fg,
+            .text_ref = cols.fg_ref,
         },
     });
     const x_idx = try tree.createNode(root, .{
@@ -247,7 +233,9 @@ pub fn alert(
             .gap = 8,
             .align_items = .start,
             .bg_color = cols.bg,
+            .bg_ref = cols.bg_ref,
             .border_color = cols.border,
+            .border_ref = cols.border_ref,
             .border_widths = .{ 1, 1, 1, 3 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -291,6 +279,7 @@ pub fn alert(
             .font_scale = theme.Metrics.font_medium,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = cols.fg,
+            .text_ref = cols.fg_ref,
         },
     });
     if (description.len > 0) {
@@ -304,6 +293,7 @@ pub fn alert(
                 .font_scale = theme.Metrics.font_small,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_dim, level),
+                .text_ref = theme.ref(.text_dim, level),
             },
         });
     }
@@ -392,7 +382,9 @@ pub fn progressBar(
             .min_height = 8,
             .padding = 0,
             .bg_color = th.color(.slider_bg, level),
+            .bg_ref = theme.ref(.slider_bg, level),
             .border_color = th.color(.field_border, level),
+            .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -409,6 +401,7 @@ pub fn progressBar(
             .min_height = 8,
             .padding = 0,
             .bg_color = th.color(.slider_bar, level),
+            .bg_ref = theme.ref(.slider_bar, level),
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
@@ -466,6 +459,7 @@ pub fn spinner(
             .padding = 0,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .border_color = th.color(.field_border, level),
+            .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 2, 2, 2, 2 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(size_px * 0.5),
         },
@@ -483,6 +477,7 @@ pub fn spinner(
             .min_height = dot_sz,
             .padding = 0,
             .bg_color = th.color(.focus_ring, level),
+            .bg_ref = theme.ref(.focus_ring, level),
             .corner_radii = rounded.RoundedCorners.all.toRadii(dot_sz * 0.5),
         },
     });

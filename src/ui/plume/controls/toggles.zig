@@ -5,6 +5,7 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const sync = @import("../sync.zig");
 const rounded = @import("../rounded_corners.zig");
 
 const color_math = ui_widgets.color;
@@ -26,7 +27,8 @@ pub const CheckboxProps = struct {
     disabled: bool = false,
     auto_update: bool = true,
     tag: []const u8 = "",
-    level: theme.SurfaceLevel = .higher,
+    /// `null` sits one level above the surrounding container surface.
+    level: ?theme.SurfaceLevel = null,
 };
 
 /// Creates a styled checkbox with optional caption label.
@@ -37,6 +39,7 @@ pub fn checkbox(
     parent: ?usize,
     props: CheckboxProps,
 ) !ToggleVisualMeta {
+    const level = props.level orelse theme.inheritedLevel(tree, parent);
     const root_idx = try tree.createNode(parent, .{
         .id = "",
         .kind = .panel,
@@ -68,8 +71,10 @@ pub fn checkbox(
             .justify_content = .center,
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
-            .bg_color = th.color(if (props.checked) .checkbox_bg_checked else .checkbox_bg, props.level),
-            .border_color = th.color(.checkbox_border, props.level),
+            .bg_color = th.color(if (props.checked) .checkbox_bg_checked else .checkbox_bg, level),
+            .bg_ref = theme.ref(if (props.checked) .checkbox_bg_checked else .checkbox_bg, level),
+            .border_color = th.color(.checkbox_border, level),
+            .border_ref = theme.ref(.checkbox_border, level),
         },
     });
 
@@ -77,7 +82,7 @@ pub fn checkbox(
         .id = "",
         .kind = .custom,
         .pickable = false,
-        .style = .{
+        .style = .{ .icon_ref = theme.ref(.checkbox_mark, level),
             .position = .absolute,
             .left = 3,
             .top = 3,
@@ -92,7 +97,7 @@ pub fn checkbox(
             .icon = .{
                 .kind = .check,
                 .size = 12,
-                .color = th.color(.checkbox_mark, props.level),
+                .color = th.color(.checkbox_mark, level),
             },
         },
     });
@@ -108,7 +113,8 @@ pub fn checkbox(
                 .min_height = 16,
                 .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-                .text_color = th.color(if (props.disabled) .button_text_disabled else .checkbox_text, props.level),
+                .text_color = th.color(if (props.disabled) .button_text_disabled else .checkbox_text, level),
+                .text_ref = theme.ref(if (props.disabled) .button_text_disabled else .checkbox_text, level),
             },
         });
     }
@@ -122,13 +128,15 @@ pub fn checkbox(
         },
     });
 
-    return .{
+    const meta: ToggleVisualMeta = .{
         .root = root_id,
         .box = tree.idOf(box_idx).?,
         .mark = tree.idOf(mark_idx).?,
-        .level = props.level,
+        .level = level,
         .kind = .checkbox,
     };
+    try sync.bind(mgr, th, meta.root, .{ .toggle = meta });
+    return meta;
 }
 
 /// Configuration properties for `radio`.
@@ -140,7 +148,8 @@ pub const RadioProps = struct {
     disabled: bool = false,
     auto_update: bool = true,
     tag: []const u8 = "",
-    level: theme.SurfaceLevel = .higher,
+    /// `null` sits one level above the surrounding container surface.
+    level: ?theme.SurfaceLevel = null,
 };
 
 /// Creates a styled radio button belonging to `group_id`.
@@ -151,6 +160,7 @@ pub fn radio(
     parent: ?usize,
     props: RadioProps,
 ) !ToggleVisualMeta {
+    const level = props.level orelse theme.inheritedLevel(tree, parent);
     const root_idx = try tree.createNode(parent, .{
         .id = "",
         .kind = .panel,
@@ -180,8 +190,10 @@ pub fn radio(
             .padding = 4,
             .border_widths = .{ 2, 2, 2, 2 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(sz * 0.5),
-            .bg_color = th.color(.radio_bg, props.level),
-            .border_color = th.color(if (props.checked) .radio_mark else .radio_border, props.level),
+            .bg_color = th.color(.radio_bg, level),
+            .bg_ref = theme.ref(.radio_bg, level),
+            .border_color = th.color(if (props.checked) .radio_mark else .radio_border, level),
+            .border_ref = theme.ref(if (props.checked) .radio_mark else .radio_border, level),
         },
     });
 
@@ -196,7 +208,8 @@ pub fn radio(
             .padding = 0,
             .visible = props.checked,
             .corner_radii = rounded.RoundedCorners.all.toRadii(5.0),
-            .bg_color = th.color(.radio_mark, props.level),
+            .bg_color = th.color(.radio_mark, level),
+            .bg_ref = theme.ref(.radio_mark, level),
         },
     });
 
@@ -211,7 +224,8 @@ pub fn radio(
                 .min_height = 16,
                 .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-                .text_color = th.color(if (props.disabled) .button_text_disabled else .checkbox_text, props.level),
+                .text_color = th.color(if (props.disabled) .button_text_disabled else .checkbox_text, level),
+                .text_ref = theme.ref(if (props.disabled) .button_text_disabled else .checkbox_text, level),
             },
         });
     }
@@ -226,13 +240,15 @@ pub fn radio(
         },
     });
 
-    return .{
+    const meta: ToggleVisualMeta = .{
         .root = root_id,
         .box = tree.idOf(box_idx).?,
         .mark = tree.idOf(mark_idx).?,
-        .level = props.level,
+        .level = level,
         .kind = .radio,
     };
+    try sync.bind(mgr, th, meta.root, .{ .toggle = meta });
+    return meta;
 }
 
 /// Configuration properties for `toggleSwitch`.
@@ -242,7 +258,8 @@ pub const ToggleSwitchProps = struct {
     disabled: bool = false,
     auto_update: bool = true,
     tag: []const u8 = "",
-    level: theme.SurfaceLevel = .higher,
+    /// `null` sits one level above the surrounding container surface.
+    level: ?theme.SurfaceLevel = null,
 };
 
 /// Creates a pill-shaped sliding toggle switch (32x18px).
@@ -253,6 +270,7 @@ pub fn toggleSwitch(
     parent: ?usize,
     props: ToggleSwitchProps,
 ) !ToggleVisualMeta {
+    const level = props.level orelse theme.inheritedLevel(tree, parent);
     const w = theme.Metrics.toggle_width;
     const h = theme.Metrics.toggle_height;
     const root_idx = try tree.createNode(parent, .{
@@ -268,8 +286,10 @@ pub fn toggleSwitch(
             .padding = 0,
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
-            .bg_color = th.color(if (props.checked) .switch_bg_checked else .switch_bg, props.level),
-            .border_color = th.color(.switch_border, props.level),
+            .bg_color = th.color(if (props.checked) .switch_bg_checked else .switch_bg, level),
+            .bg_ref = theme.ref(if (props.checked) .switch_bg_checked else .switch_bg, level),
+            .border_color = th.color(.switch_border, level),
+            .border_ref = theme.ref(.switch_border, level),
         },
     });
     tree.nodes.items[root_idx].checked = props.checked;
@@ -288,7 +308,8 @@ pub fn toggleSwitch(
             .min_height = h - 4.0,
             .padding = 0,
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
-            .bg_color = th.color(.switch_slide, props.level),
+            .bg_color = th.color(.switch_slide, level),
+            .bg_ref = theme.ref(.switch_slide, level),
         },
     });
 
@@ -301,13 +322,15 @@ pub fn toggleSwitch(
         },
     });
 
-    return .{
+    const meta: ToggleVisualMeta = .{
         .root = root_id,
         .box = root_id,
         .mark = tree.idOf(slide_idx).?,
-        .level = props.level,
+        .level = level,
         .kind = .toggle_switch,
     };
+    try sync.bind(mgr, th, meta.root, .{ .toggle = meta });
+    return meta;
 }
 
 /// Synchronizes visual appearance of checkbox/radio/switch with `checked` and `disabled` state.
@@ -371,7 +394,8 @@ pub const AccordionProps = struct {
     title: []const u8 = "",
     expanded: bool = true,
     tag: []const u8 = "",
-    level: theme.SurfaceLevel = .higher,
+    /// `null` sits one level above the surrounding container surface.
+    level: ?theme.SurfaceLevel = null,
 };
 
 /// Handles for a collapsible `accordion` section.
@@ -404,6 +428,7 @@ pub fn disclosureToggle(
             .gap = 6,
             .align_items = .center,
             .bg_color = th.color(.subpane_header_bg, level),
+            .bg_ref = theme.ref(.subpane_header_bg, level),
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
@@ -412,7 +437,7 @@ pub fn disclosureToggle(
     const icon_idx = try tree.createNode(root_idx, .{
         .id = "",
         .kind = .custom,
-        .style = .{
+        .style = .{ .icon_ref = theme.ref(.text_main, level),
             .width = 14,
             .height = 14,
             .min_height = 14,
@@ -439,6 +464,7 @@ pub fn disclosureToggle(
                 .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, level),
+                .text_ref = theme.ref(.text_main, level),
             },
         });
     }
@@ -451,13 +477,15 @@ pub fn disclosureToggle(
         },
     });
 
-    return .{
+    const meta: ToggleVisualMeta = .{
         .root = root_id,
         .box = root_id,
         .mark = tree.idOf(icon_idx).?,
         .level = level,
         .kind = .disclosure,
     };
+    try sync.bind(mgr, th, meta.root, .{ .toggle = meta });
+    return meta;
 }
 
 /// Creates an expandable/collapsible `accordion` section (header + collapsible body).
@@ -468,6 +496,7 @@ pub fn accordion(
     parent: ?usize,
     props: AccordionProps,
 ) !AccordionHandles {
+    const level = props.level orelse theme.inheritedLevel(tree, parent);
     const outer = try tree.createNode(parent, .{
         .id = "",
         .kind = .panel,
@@ -475,10 +504,12 @@ pub fn accordion(
             .direction = .column,
             .padding = 0,
             .gap = 0,
-            .border_color = th.color(.group_border, props.level),
+            .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
-            .bg_color = th.color(.group_bg, props.level),
+            .bg_color = th.color(.group_bg, level),
+            .bg_ref = theme.ref(.group_bg, level),
         },
     });
 
@@ -504,7 +535,7 @@ pub fn accordion(
         props.expanded,
         tree.idOf(body).?,
         props.tag,
-        props.level,
+        level,
     );
     const children = &tree.nodes.items[outer].children;
     if (children.items.len == 2) {
@@ -544,7 +575,9 @@ pub fn toggleGroup(
             .padding = 2,
             .gap = 2,
             .bg_color = th.color(.group_bg, level),
+            .bg_ref = theme.ref(.group_bg, level),
             .border_color = th.color(.field_border, level),
+            .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -567,8 +600,11 @@ pub fn toggleGroup(
                 .text_align = .center,
                 .font_scale = theme.Metrics.font_small,
                 .bg_color = th.color(if (on) .button_primary_bg else .button_bg, level),
+                .bg_ref = theme.ref(if (on) .button_primary_bg else .button_bg, level),
                 .text_color = th.color(if (on) .button_primary_text else .button_text, level),
+                .text_ref = theme.ref(if (on) .button_primary_text else .button_text, level),
                 .border_color = th.color(if (on) .focus_ring else .field_border, level),
+                .border_ref = theme.ref(if (on) .focus_ring else .field_border, level),
                 .border_widths = .{ 1, 1, 1, 1 },
                 .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
             },

@@ -88,7 +88,6 @@ test "popups owned by a modal dialog are hit above it and die with their owner" 
     var sel = try ui_plume.controls.overlays.select(f.tree, f.mgr, f.th, dlg.body, &.{ "A", "B" }, 0, "s", .floating);
     f.tree.layoutTree(800, 600);
     try f.click(sel.menu_handles.trigger.node);
-    try f.frame();
     const item_idx = f.node(sel.menu_handles.popup).children.items[1];
     const item = f.tree.idOf(item_idx).?;
     const r = f.node(item).layout;
@@ -193,9 +192,35 @@ test "cut needs a selection, slider steps start at min, huge numbers format" {
 
     for ([_]ui_widgets.events.NumericValue{ .{ .f32 = 1e30 }, .{ .f64 = -1e300 } }) |huge| {
         f.mgr.findByNode(ni).?.behavior.number_input.value = huge;
-        ui_plume.controls.inputs.syncNumberInput(f.tree, f.mgr, ni);
+        ui_plume.controls.inputs.syncNumberInput(f.tree, f.mgr, f.th, ni);
         try testing.expect(f.node(ni).text.len > 1);
     }
     const i = ui_widgets.events.NumericValue.fromF64(.i64, 1e30);
     try testing.expectEqual(@as(i64, std.math.maxInt(i64)), i.i64);
+}
+
+test "widgets restyle on hover and theme changes without application sync calls" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const pane = (try ui_plume.containers.pane(f.tree, null, f.th, "P")).body;
+    const btn = try ui_plume.controls.button.button(f.tree, f.mgr, f.th, pane, .{ .label = "Go" });
+    const chk = try ui_plume.controls.toggles.checkbox(f.tree, f.mgr, f.th, pane, .{ .label = "C" });
+    f.tree.layoutTree(800, 600);
+    try testing.expectEqual(ui_plume.SurfaceLevel.higher, btn.level);
+
+    const r = f.node(btn.node).layout;
+    f.input.beginFrame();
+    f.input.injectMouseMove(r.x + r.width / 2, r.y + r.height / 2);
+    try f.frame();
+    try testing.expectEqualDeep(f.th.color(.button_bg_hover, btn.level), f.node(btn.node).style.bg_color);
+    try f.click(chk.root);
+    try testing.expect(f.node(chk.mark).style.visible);
+
+    f.th.* = ui_plume.UiTheme.initLight();
+    f.input.beginFrame();
+    f.input.injectMouseMove(799, 599);
+    try f.frame();
+    try testing.expectEqualDeep(f.th.color(.button_bg, btn.level), f.node(btn.node).style.bg_color);
+    try testing.expectEqualDeep(f.th.color(.button_text, btn.level), f.node(btn.node).style.text_color);
 }

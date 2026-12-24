@@ -6,6 +6,7 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const sync = @import("../sync.zig");
 const rounded = @import("../rounded_corners.zig");
 const button = @import("button.zig");
 
@@ -35,7 +36,7 @@ pub fn menu(
         .id = "",
         .kind = .custom,
         .pickable = false,
-        .style = .{
+        .style = .{ .icon_ref = theme.ref(.button_text, level),
             .position = .absolute,
             .right = 8,
             .top = 6,
@@ -67,7 +68,9 @@ pub fn menu(
             .padding = 4,
             .gap = 2,
             .bg_color = th.color(.menu_bg, .floating),
+            .bg_ref = theme.ref(.menu_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -103,11 +106,13 @@ pub fn menuItem(
             .font_scale = theme.Metrics.font_medium,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_main, .floating),
+            .text_ref = theme.ref(.text_main, .floating),
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
     const nid = tree.idOf(idx).?;
     _ = try mgr.attach(nid, tag, .{ .menu_item = .{ .popup_node = mh.popup } });
+    try sync.bind(mgr, th, tree.idOf(idx).?, .menu_item);
     return nid;
 }
 
@@ -149,7 +154,9 @@ pub fn listView(
             .padding = 0,
             .gap = 2,
             .bg_color = th.color(.pane_body_bg, level),
+            .bg_ref = theme.ref(.pane_body_bg, level),
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -181,6 +188,7 @@ pub fn listView(
             .min_height = height_px - 2,
             .padding = 0,
             .bg_color = th.color(.scrollbar_bg, level),
+            .bg_ref = theme.ref(.scrollbar_bg, level),
         },
     });
 
@@ -197,6 +205,7 @@ pub fn listView(
             .padding = 0,
             .corner_radii = rounded.RoundedCorners.all.toRadii(3.0),
             .bg_color = th.color(.scrollbar_thumb, level),
+            .bg_ref = theme.ref(.scrollbar_thumb, level),
         },
     });
 
@@ -246,6 +255,7 @@ pub fn listRow(
             .font_scale = theme.Metrics.font_medium,
             .bg_color = if (selected) th.color(.item_selected, .higher) else .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_main, .higher),
+            .text_ref = theme.ref(.text_main, .higher),
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
@@ -254,6 +264,7 @@ pub fn listRow(
     _ = try mgr.attach(nid, "", .{
         .list_item = .{ .listbox_node = lv.scroll_area, .index = index },
     });
+    try sync.bind(mgr, th, tree.idOf(idx).?, .list_row);
     return nid;
 }
 
@@ -324,6 +335,7 @@ pub fn select(
                 .min_height = 154,
                 .padding = 0,
                 .bg_color = th.color(.scrollbar_bg, .floating),
+                .bg_ref = theme.ref(.scrollbar_bg, .floating),
                 .corner_radii = rounded.RoundedCorners.all.toRadii(4.0),
             },
         });
@@ -340,6 +352,7 @@ pub fn select(
                 .padding = 0,
                 .corner_radii = rounded.RoundedCorners.all.toRadii(3.0),
                 .bg_color = th.color(.scrollbar_thumb, .floating),
+                .bg_ref = theme.ref(.scrollbar_thumb, .floating),
             },
         });
         _ = try mgr.attach(tree.idOf(sb_idx).?, "", .{
@@ -406,6 +419,7 @@ pub fn dialog(
     visible: bool,
 ) !DialogHandles {
     const backdrop_idx = try tree.createNode(null, .{
+        .surface = @as(u8, @intCast(@backingInt(@as(theme.SurfaceLevel, .floating)))) + 1,
         .id = "",
         .kind = .panel,
         .style = .{
@@ -432,7 +446,9 @@ pub fn dialog(
             .padding = 0,
             .gap = 0,
             .bg_color = th.color(.pane_body_bg, .floating),
+            .bg_ref = theme.ref(.pane_body_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -446,6 +462,7 @@ pub fn dialog(
             .min_height = theme.Metrics.header_height,
             .padding_edges = ui_core.Edges.xy(10, 6),
             .bg_color = th.color(.pane_header_bg, .floating),
+            .bg_ref = theme.ref(.pane_header_bg, .floating),
             .corner_radii = rounded.RoundedCorners.top.toRadii(theme.Metrics.corner_radius),
         },
     });
@@ -460,6 +477,7 @@ pub fn dialog(
                 .font_scale = theme.Metrics.font_header,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, .floating),
+                .text_ref = theme.ref(.text_main, .floating),
             },
         });
     }
@@ -522,7 +540,9 @@ pub fn tooltip(
             .visible = false,
             .padding_edges = ui_core.Edges.xy(8, 4),
             .bg_color = th.color(.menu_bg, .floating),
+            .bg_ref = theme.ref(.menu_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -538,6 +558,7 @@ pub fn tooltip(
             .font_scale = theme.Metrics.font_small,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_main, .floating),
+            .text_ref = theme.ref(.text_main, .floating),
         },
     });
     const popup_id = tree.idOf(popup_idx).?;
@@ -571,7 +592,9 @@ pub fn contextMenu(
             .padding = 4,
             .gap = 2,
             .bg_color = th.color(.menu_bg, .floating),
+            .bg_ref = theme.ref(.menu_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -619,6 +642,7 @@ pub fn alertDialog(
             .font_scale = theme.Metrics.font_medium,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_dim, .floating),
+            .text_ref = theme.ref(.text_dim, .floating),
         },
     });
     const cancel_meta = try button.button(tree, mgr, th, dlg.footer, .{
@@ -720,6 +744,7 @@ pub fn sheet(
     tag: []const u8,
 ) !SheetHandles {
     const backdrop_idx = try tree.createNode(null, .{
+        .surface = @as(u8, @intCast(@backingInt(@as(theme.SurfaceLevel, .floating)))) + 1,
         .id = "",
         .kind = .panel,
         .style = .{
@@ -752,7 +777,9 @@ pub fn sheet(
             .padding = 0,
             .gap = 0,
             .bg_color = th.color(.pane_body_bg, .floating),
+            .bg_ref = theme.ref(.pane_body_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
         },
     });
@@ -766,6 +793,7 @@ pub fn sheet(
             .justify_content = .space_between,
             .align_items = .center,
             .bg_color = th.color(.pane_header_bg, .floating),
+            .bg_ref = theme.ref(.pane_header_bg, .floating),
         },
     });
     _ = try tree.createNode(hdr, .{
@@ -778,6 +806,7 @@ pub fn sheet(
             .font_scale = theme.Metrics.font_header,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_main, .floating),
+            .text_ref = theme.ref(.text_main, .floating),
         },
     });
     const close_meta = try button.button(tree, mgr, th, hdr, .{
@@ -934,6 +963,7 @@ pub const ToastHost = struct {
                 .padding_edges = ui_core.Edges.xy(10, 8),
                 .gap = 8,
                 .bg_color = th.color(.menu_bg, .floating),
+                .bg_ref = theme.ref(.menu_bg, .floating),
                 .border_color = border_col,
                 .border_widths = .{ 1, 1, 1, 3 },
                 .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
@@ -950,6 +980,7 @@ pub const ToastHost = struct {
                 .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, .floating),
+                .text_ref = theme.ref(.text_main, .floating),
             },
         });
         var act_id: ?ui_core.UiNodeId = null;

@@ -63,7 +63,9 @@ pub fn table(
             .padding = 0,
             .gap = 0,
             .bg_color = th.color(.pane_body_bg, level),
+            .bg_ref = theme.ref(.pane_body_bg, level),
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -78,7 +80,9 @@ pub fn table(
             .gap = 6,
             .align_items = .center,
             .bg_color = th.color(.subpane_header_bg, hdr_lvl),
+            .bg_ref = theme.ref(.subpane_header_bg, hdr_lvl),
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 0, 0, 1, 0 },
         },
     });
@@ -107,6 +111,7 @@ pub fn table(
                 .font_scale = theme.Metrics.font_small,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, hdr_lvl),
+                .text_ref = theme.ref(.text_main, hdr_lvl),
             },
         });
         const hid = tree.idOf(hb).?;
@@ -154,6 +159,7 @@ pub fn table(
                 .min_height = opts.body_height,
                 .padding = 0,
                 .bg_color = th.color(.scrollbar_bg, level),
+                .bg_ref = theme.ref(.scrollbar_bg, level),
             },
         });
         const thumb_idx = try tree.createNode(sb_idx, .{
@@ -169,6 +175,7 @@ pub fn table(
                 .padding = 0,
                 .corner_radii = rounded.RoundedCorners.all.toRadii(3.0),
                 .bg_color = th.color(.scrollbar_thumb, level),
+                .bg_ref = theme.ref(.scrollbar_thumb, level),
             },
         });
         _ = try mgr.attach(tree.idOf(sb_idx).?, "", .{
@@ -219,6 +226,7 @@ pub fn table(
                     .font_scale = theme.Metrics.font_small,
                     .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                     .text_color = th.color(.text_main, level),
+                    .text_ref = theme.ref(.text_main, level),
                 },
             });
             handles.cell_nodes[ri][ci] = tree.idOf(c_idx).?;

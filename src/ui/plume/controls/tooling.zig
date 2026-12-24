@@ -4,6 +4,7 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const sync = @import("../sync.zig");
 const rounded = @import("../rounded_corners.zig");
 const button = @import("button.zig");
 
@@ -35,6 +36,7 @@ pub fn tabStrip(
             .gap = 0,
             .min_height = theme.Metrics.row_height,
             .bg_color = th.color(.tab_strip_bg, level),
+            .bg_ref = theme.ref(.tab_strip_bg, level),
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
@@ -122,6 +124,7 @@ pub fn splitPaneHorizontal(
             .min_height = 24,
             .padding = 0,
             .bg_color = th.color(.pane_header_divider, .base),
+            .bg_ref = theme.ref(.pane_header_divider, .base),
         },
     });
     const right = try tree.createNode(root, .{
@@ -170,7 +173,9 @@ pub fn treeView(tree: *ui_core.UiTree, th: *const theme.UiTheme, parent: ?usize,
             .padding = 4,
             .gap = 2,
             .bg_color = th.color(.pane_body_bg, level),
+            .bg_ref = theme.ref(.pane_body_bg, level),
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -240,7 +245,7 @@ pub fn treeItemEx(
         .id = "",
         .kind = .custom,
         .pickable = false,
-        .style = .{
+        .style = .{ .icon_ref = theme.ref(.text_dim, opts.level),
             .width = 12,
             .height = 12,
             .min_height = 12,
@@ -286,6 +291,7 @@ pub fn treeItemEx(
             .font_scale = theme.Metrics.font_small,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(if (opts.visible_state) .text_main else .text_dim, opts.level),
+            .text_ref = theme.ref(if (opts.visible_state) .text_main else .text_dim, opts.level),
         },
     });
     var eye_id: ?ui_core.UiNodeId = null;
@@ -301,7 +307,7 @@ pub fn treeItemEx(
             .kind = .button,
             .focusable = true,
             .cursor = .pointer,
-            .style = .{
+            .style = .{ .icon_ref = theme.ref(if (opts.visible_state) .text_main else .text_dim, opts.level),
                 .width = 18,
                 .height = 18,
                 .min_height = 18,
@@ -337,6 +343,7 @@ pub fn treeItemEx(
         ch.items[0] = ch.items[1];
         ch.items[1] = tmp;
     }
+    try sync.bind(mgr, th, tree.idOf(row).?, .tree_row);
     return .{
         .row = row,
         .chevron = tree.idOf(chev).?,
@@ -436,9 +443,11 @@ pub fn dockPanel(
             .padding = 0,
             .gap = 0,
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
             .bg_color = th.color(.pane_body_bg, level),
+            .bg_ref = theme.ref(.pane_body_bg, level),
         },
     });
     const tabs = try tabStrip(tree, mgr, th, root, tab_titles, active_tab, tag_prefix, level);
@@ -473,7 +482,9 @@ pub fn virtualKeyboard(
             .padding = 6,
             .gap = 4,
             .bg_color = th.color(.pane_header_bg, level),
+            .bg_ref = theme.ref(.pane_header_bg, level),
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },

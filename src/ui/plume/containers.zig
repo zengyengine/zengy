@@ -22,6 +22,7 @@ pub fn pane(
     title: []const u8,
 ) !ContainerHandles {
     const root = try tree.createNode(parent, .{
+        .surface = @as(u8, @intCast(@backingInt(@as(theme.SurfaceLevel, .base)))) + 1,
         .id = "",
         .kind = .panel,
         .style = .{
@@ -42,7 +43,9 @@ pub fn pane(
             .gap = 6,
             .align_items = .center,
             .bg_color = th.color(.pane_header_bg, .base),
+            .bg_ref = theme.ref(.pane_header_bg, .base),
             .border_color = th.color(.pane_header_border, .base),
+            .border_ref = theme.ref(.pane_header_border, .base),
             .border_widths = .{ 1, 1, 0, 1 },
             .corner_radii = rounded.RoundedCorners.top.toRadii(theme.Metrics.corner_radius),
         },
@@ -59,6 +62,7 @@ pub fn pane(
                 .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.pane_header_text, .base),
+                .text_ref = theme.ref(.pane_header_text, .base),
             },
         });
     }
@@ -71,6 +75,7 @@ pub fn pane(
             .padding = 6,
             .gap = 4,
             .bg_color = th.color(.pane_body_bg, .higher),
+            .bg_ref = theme.ref(.pane_body_bg, .higher),
             .corner_radii = rounded.RoundedCorners.bottom.toRadii(theme.Metrics.corner_radius),
         },
     });
@@ -88,6 +93,7 @@ pub fn paneHeaderDivider(tree: *ui_core.UiTree, header_idx: usize, th: *const th
             .min_height = 18,
             .padding = 0,
             .bg_color = th.color(.pane_header_divider, .base),
+            .bg_ref = theme.ref(.pane_header_divider, .base),
         },
     });
 }
@@ -120,7 +126,9 @@ pub fn subpane(
             .gap = 4,
             .align_items = .center,
             .bg_color = th.color(.subpane_header_bg, .highest),
+            .bg_ref = theme.ref(.subpane_header_bg, .highest),
             .border_color = th.color(.subpane_header_border, .highest),
+            .border_ref = theme.ref(.subpane_header_border, .highest),
             .border_widths = .{ 1, 1, 0, 1 },
             .corner_radii = rounded.RoundedCorners.top.toRadii(theme.Metrics.corner_radius),
         },
@@ -137,6 +145,7 @@ pub fn subpane(
                 .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.subpane_header_text, .highest),
+                .text_ref = theme.ref(.subpane_header_text, .highest),
             },
         });
     }
@@ -149,7 +158,9 @@ pub fn subpane(
             .padding = 6,
             .gap = 4,
             .bg_color = th.color(.subpane_body_bg, .higher),
+            .bg_ref = theme.ref(.subpane_body_bg, .higher),
             .border_color = th.color(.subpane_body_border, .higher),
+            .border_ref = theme.ref(.subpane_body_border, .higher),
             .border_widths = .{ 0, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.bottom.toRadii(theme.Metrics.corner_radius),
         },
@@ -166,6 +177,7 @@ pub fn group(
     title: []const u8,
 ) !ContainerHandles {
     const root = try tree.createNode(parent, .{
+        .surface = @as(u8, @intCast(@backingInt(@as(theme.SurfaceLevel, .base)))) + 1,
         .id = "",
         .kind = .panel,
         .style = .{
@@ -173,7 +185,9 @@ pub fn group(
             .padding = 0,
             .gap = 0,
             .bg_color = th.color(.group_bg, .highest),
+            .bg_ref = theme.ref(.group_bg, .highest),
             .border_color = th.color(.group_border, .highest),
+            .border_ref = theme.ref(.group_border, .highest),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -203,6 +217,7 @@ pub fn group(
                 .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.group_header_text, .highest),
+                .text_ref = theme.ref(.group_header_text, .highest),
             },
         });
     }
@@ -254,6 +269,7 @@ pub fn card(
 ) !CardHandles {
     const inner_lvl: theme.SurfaceLevel = if (level == .base) .higher else .highest;
     const root = try tree.createNode(parent, .{
+        .surface = @as(u8, @intCast(@backingInt(@as(theme.SurfaceLevel, level)))) + 1,
         .id = "",
         .kind = .panel,
         .style = .{
@@ -261,7 +277,9 @@ pub fn card(
             .padding = 0,
             .gap = 0,
             .bg_color = th.color(.subpane_body_bg, level),
+            .bg_ref = theme.ref(.subpane_body_bg, level),
             .border_color = th.color(.subpane_body_border, level),
+            .border_ref = theme.ref(.subpane_body_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -274,7 +292,9 @@ pub fn card(
             .padding_edges = ui_core.Edges.xy(10, 8),
             .gap = 2,
             .bg_color = th.color(.subpane_header_bg, inner_lvl),
+            .bg_ref = theme.ref(.subpane_header_bg, inner_lvl),
             .border_color = th.color(.subpane_header_border, inner_lvl),
+            .border_ref = theme.ref(.subpane_header_border, inner_lvl),
             .border_widths = .{ 0, 0, 1, 0 },
         },
     });
@@ -289,6 +309,7 @@ pub fn card(
                 .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, inner_lvl),
+                .text_ref = theme.ref(.text_main, inner_lvl),
             },
         });
     }
@@ -303,6 +324,7 @@ pub fn card(
                 .font_scale = theme.Metrics.font_small,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_dim, inner_lvl),
+                .text_ref = theme.ref(.text_dim, inner_lvl),
             },
         });
     }
@@ -326,6 +348,7 @@ pub fn card(
             .align_items = .center,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .border_color = th.color(.subpane_body_border, level),
+            .border_ref = theme.ref(.subpane_body_border, level),
             .border_widths = .{ 1, 0, 0, 0 },
         },
     });
