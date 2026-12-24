@@ -25,8 +25,8 @@
             .lazy = true,
         },
         .remote_pkg = .{
-            .url = "https://github.com/zengyengine/remote/archive/b418456330a82e6027949f2e498dfe65473c7a3d.tar.gz",
-            .hash = "remote-0.1.0-SsQfWiHmAABD-iABEnIWq4CJiBb3eolxQNI7bl4D5_F3",
+            .url = "https://github.com/zengyengine/remote/archive/bff67f11bb6e8455ea23a8495ad920100c2ae141.tar.gz",
+            .hash = "remote-0.3.0-SsQfWnlsAgBp2sxTcIwLFaneXnheizMRsc3GQbNExcdC",
             .lazy = true,
         },
     },

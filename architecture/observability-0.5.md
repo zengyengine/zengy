@@ -16,7 +16,7 @@ The engine provides data and public contracts. It has no official editor, profil
 | M03 Profiling | Span per system and schedule, nested spans, threads, GPU passes, frame history, trace export | `test`, `test-core`, `run-observability` |
 | M04 Debug rendering | Groups, capsule, cylinder, frustum, spatial text, width per group, depth per group | `test-rendering`, `test-wgpu-gpu`, `visual-gizmos` |
 | M05 Introspection | Components, resources, relations, schedules, field metadata, change watch, checked edits | `test-core` |
-| M06 Remote | Package `remote` 0.3.0: discovery, permissions, snapshots, metrics, profiling, events, custom methods, HTTP | the package's own tests |
+| M06 Remote | Package `remote` 0.3.0: discovery, permissions, snapshots, metrics, profiling, events, custom methods, HTTP | the package's own tests, also run by the official integration jobs |
 
 ## Use
 
