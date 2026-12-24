@@ -35,8 +35,8 @@
 //! `SceneInstance.reload` moves a live instance to a new authored definition of the same scene. The reload keeps
 //! local overrides, reports the conflicts it keeps, and fails without a change when it cannot apply the new definition.
 //!
-//! Not implemented yet: file watching, automatic reload when a source changes, and automatic reinstantiation of
-//! templates whose source changed.
+//! Automatic reload: `SceneWatcher` (`auto_reload.zig`) polls the asset service for changed files and reloads every
+//! watched instance whose `.zsn` scene, or a document it includes, changed. The same override and conflict rules apply.
 
 const std = @import("std");
 const definition = @import("definition.zig");
@@ -172,6 +172,16 @@ pub const instantiate = instance.instantiate;
 
 /// Asset loader that makes `.zsn` files loadable through an `AssetService` (A06.5). See `zsn_loader.register`.
 pub const zsn_loader = @import("zsn_loader.zig");
+/// Reloads watched scene instances when their `.zsn` file or an included document changes (A06.5).
+pub const SceneWatcher = auto_reload.SceneWatcher;
+/// Options of `SceneWatcher.poll`.
+pub const SceneWatchPollOptions = auto_reload.PollOptions;
+/// What one `SceneWatcher.poll` did.
+pub const SceneWatchPollResult = auto_reload.PollResult;
+/// How `SceneWatcher.poll` checks asset sources before it looks at the watched scenes.
+pub const SceneWatchSourcePolling = auto_reload.SourcePolling;
+/// Automatic reload module; see `SceneWatcher`.
+pub const auto_reload = @import("auto_reload.zig");
 /// What a reload does with nodes that the new authored definition removes (A06.5).
 pub const ReloadRemovePolicy = reload_mod.RemovePolicy;
 /// Options of `SceneInstance.reload` (A06.5).
