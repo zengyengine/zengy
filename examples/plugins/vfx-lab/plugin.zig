@@ -22,18 +22,15 @@ const Parameters = extern struct {
 pub const EnergyVfxState = struct {
     /// Borrowed only while the App and the plugin registration are alive.
     app: ?*engine.App = null,
-    device: ?gpu.GpuDevice = null,
+    /// Owns every GPU handle below.
+    resources: graphics.extension_resources.GpuResourceScope,
+    /// Renderer device generation the handles belong to.
+    generation: u64 = 0,
     format: ?gpu.TextureFormat = null,
     particles: ?gpu.BufferHandle = null,
     params: ?gpu.BufferHandle = null,
-    simulation_shader: ?gpu.ShaderModuleHandle = null,
-    drawing_shader: ?gpu.ShaderModuleHandle = null,
-    simulation_bind_layout: ?gpu.BindGroupLayoutHandle = null,
-    drawing_bind_layout: ?gpu.BindGroupLayoutHandle = null,
     simulation_bind: ?gpu.BindGroupHandle = null,
     drawing_bind: ?gpu.BindGroupHandle = null,
-    simulation_pipeline_layout: ?gpu.PipelineLayoutHandle = null,
-    drawing_pipeline_layout: ?gpu.PipelineLayoutHandle = null,
     simulation_pipeline: ?gpu.ComputePipelineHandle = null,
     drawing_pipeline: ?gpu.RenderPipelineHandle = null,
     elapsed: f32 = 0,
@@ -42,42 +39,28 @@ pub const EnergyVfxState = struct {
     /// Simulation advances once per App.tick, not once per camera/view render.
     last_simulated_tick: ?u64 = null,
 
-    pub fn deinit(self: *EnergyVfxState) void {
-        self.release();
+    /// `allocator` tracks the GPU handles.
+    pub fn init(allocator: std.mem.Allocator) EnergyVfxState {
+        return .{ .resources = graphics.extension_resources.GpuResourceScope.init(allocator) };
     }
 
-    /// Call while the creating GpuDevice is alive and all submitted work has retired.
-    pub fn release(self: *EnergyVfxState) void {
-        if (self.device) |device| {
-            if (self.drawing_pipeline) |handle| device.destroyRenderPipeline(handle);
-            if (self.simulation_pipeline) |handle| device.destroyComputePipeline(handle);
-            if (self.drawing_pipeline_layout) |handle| device.destroyPipelineLayout(handle);
-            if (self.simulation_pipeline_layout) |handle| device.destroyPipelineLayout(handle);
-            if (self.drawing_bind) |handle| device.destroyBindGroup(handle);
-            if (self.simulation_bind) |handle| device.destroyBindGroup(handle);
-            if (self.drawing_bind_layout) |handle| device.destroyBindGroupLayout(handle);
-            if (self.simulation_bind_layout) |handle| device.destroyBindGroupLayout(handle);
-            if (self.drawing_shader) |handle| device.destroyShaderModule(handle);
-            if (self.simulation_shader) |handle| device.destroyShaderModule(handle);
-            if (self.params) |handle| device.destroyBuffer(handle);
-            if (self.particles) |handle| device.destroyBuffer(handle);
-        }
+    /// Frees the handle list. Handles still tracked are destroyed after the device goes idle.
+    pub fn deinit(self: *EnergyVfxState) void {
+        self.resources.deinit();
+    }
+
+    /// Hands every handle to the renderer's submission-safe release queue.
+    fn retire(self: *EnergyVfxState, queue: *graphics.extension_resources.DeferredRelease) void {
+        queue.retireScope(&self.resources);
         self.forget();
     }
 
     fn forget(self: *EnergyVfxState) void {
-        self.device = null;
         self.format = null;
         self.particles = null;
         self.params = null;
-        self.simulation_shader = null;
-        self.drawing_shader = null;
-        self.simulation_bind_layout = null;
-        self.drawing_bind_layout = null;
         self.simulation_bind = null;
         self.drawing_bind = null;
-        self.simulation_pipeline_layout = null;
-        self.drawing_pipeline_layout = null;
         self.simulation_pipeline = null;
         self.drawing_pipeline = null;
         self.last_simulated_epoch = 0;
@@ -85,54 +68,45 @@ pub const EnergyVfxState = struct {
         self.frame_number = 0;
     }
 
-    fn prepare(self: *EnergyVfxState, device: gpu.GpuDevice, format: gpu.TextureFormat) !void {
-        if (self.device) |prior| {
-            const same_device = prior.ctx == device.ctx and prior.vtable == device.vtable;
-            if (same_device and self.format == format and self.drawing_pipeline != null) return;
-            // The old provider may already have been destroyed; never call its
-            // vtable after a device switch. Device-lost resources are owned by
-            // the provider and will be reclaimed with the old device.
-            if (same_device) {
-                // Changing target formats requires rebuilding pipelines. Do not
-                // release resources still referenced by prior submitted frames.
-                prior.poll(true);
-                self.release();
-            } else {
-                self.forget();
-            }
-        }
+    fn prepare(self: *EnergyVfxState, hook: *prism.RenderExtensionContext, format: gpu.TextureFormat) !void {
+        const release = hook.release orelse return error.MissingExtensionResource;
+        const device = hook.frame.device;
+        if (self.generation == hook.device_generation and self.format == format and self.drawing_pipeline != null) return;
+        // A new format retires the old objects; they outlive frames already recorded with them.
+        self.retire(release);
         if (!device.capabilities().supportsCompute()) return error.ComputeNotSupported;
 
-        self.device = device;
+        try self.resources.bind(device);
+        self.generation = hook.device_generation;
         self.format = format;
-        errdefer self.release();
-        self.particles = try device.createBuffer(.{
+        errdefer self.retire(release);
+        self.particles = try self.resources.createBuffer(.{
             .label = "vfx particle state",
             .size = @as(u64, particle_count) * particle_stride,
             .usage = .{ .storage = true, .copy_dst = true },
         });
-        self.params = try device.createBuffer(.{
+        self.params = try self.resources.createBuffer(.{
             .label = "vfx frame parameters",
             .size = @sizeOf(Parameters),
             .usage = .{ .uniform = true, .copy_dst = true },
         });
-        self.simulation_shader = try device.createShaderModule(.{
+        const simulation_shader = try self.resources.createShaderModule(.{
             .label = "vfx compute shader",
             .wgsl = simulate_source,
         });
-        self.drawing_shader = try device.createShaderModule(.{
+        const drawing_shader = try self.resources.createShaderModule(.{
             .label = "vfx billboard shader",
             .wgsl = render_source,
         });
 
-        self.simulation_bind_layout = try device.createBindGroupLayout(.{
+        const simulation_bind_layout = try self.resources.createBindGroupLayout(.{
             .label = "vfx compute bindings",
             .entries = &.{
                 .{ .binding = 0, .visibility = .{ .compute = true }, .kind = .{ .buffer = .{ .type = .storage } } },
                 .{ .binding = 1, .visibility = .{ .compute = true }, .kind = .{ .buffer = .{ .type = .uniform } } },
             },
         });
-        self.drawing_bind_layout = try device.createBindGroupLayout(.{
+        const drawing_bind_layout = try self.resources.createBindGroupLayout(.{
             .label = "vfx render bindings",
             .entries = &.{
                 .{ .binding = 0, .visibility = .{ .vertex = true }, .kind = .{ .buffer = .{ .type = .read_only_storage } } },
@@ -143,34 +117,34 @@ pub const EnergyVfxState = struct {
             .{ .binding = 0, .resource = .{ .buffer = .{ .buffer = self.particles.? } } },
             .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = self.params.? } } },
         };
-        self.simulation_bind = try device.createBindGroup(.{
+        self.simulation_bind = try self.resources.createBindGroup(.{
             .label = "vfx compute group",
-            .layout = self.simulation_bind_layout.?,
+            .layout = simulation_bind_layout,
             .entries = &entries,
         });
-        self.drawing_bind = try device.createBindGroup(.{
+        self.drawing_bind = try self.resources.createBindGroup(.{
             .label = "vfx render group",
-            .layout = self.drawing_bind_layout.?,
+            .layout = drawing_bind_layout,
             .entries = &entries,
         });
-        self.simulation_pipeline_layout = try device.createPipelineLayout(.{
+        const simulation_pipeline_layout = try self.resources.createPipelineLayout(.{
             .label = "vfx compute layout",
-            .bind_group_layouts = &.{self.simulation_bind_layout.?},
+            .bind_group_layouts = &.{simulation_bind_layout},
         });
-        self.drawing_pipeline_layout = try device.createPipelineLayout(.{
+        const drawing_pipeline_layout = try self.resources.createPipelineLayout(.{
             .label = "vfx render layout",
-            .bind_group_layouts = &.{self.drawing_bind_layout.?},
+            .bind_group_layouts = &.{drawing_bind_layout},
         });
-        self.simulation_pipeline = try device.createComputePipeline(.{
+        self.simulation_pipeline = try self.resources.createComputePipeline(.{
             .label = "vfx compute",
-            .layout = self.simulation_pipeline_layout.?,
-            .shader = self.simulation_shader.?,
+            .layout = simulation_pipeline_layout,
+            .shader = simulation_shader,
             .entry = "cs_main",
         });
-        self.drawing_pipeline = try device.createRenderPipeline(.{
+        self.drawing_pipeline = try self.resources.createRenderPipeline(.{
             .label = "vfx glowing particles",
-            .layout = self.drawing_pipeline_layout.?,
-            .shader = self.drawing_shader.?,
+            .layout = drawing_pipeline_layout,
+            .shader = drawing_shader,
             .color_targets = &.{.{ .format = format, .blend = gpu.BlendState.additive }},
             .cull_mode = .none,
         });
@@ -200,13 +174,17 @@ pub const EnergyVfxPlugin = struct {
         try prism.registerPluginGpuPass(app, .{
             .name = "zengy.example.energy_vfx.draw",
             .point = .before_bloom,
-            .priority = -10,
             .after = &.{"zengy.example.energy_vfx.simulate"},
             .inputs = &.{ "zengy.example.energy_vfx.particle_state", "hdr_color" },
             .outputs = &.{"hdr_color"},
             .accesses = &.{.{ .resource = .scene_color, .mode = .write }},
             .ctx = state,
             .execute = render,
+        });
+        try prism.registerPluginDeviceRelease(app, .{
+            .name = "zengy.example.energy_vfx.device",
+            .ctx = state,
+            .release = releaseDevice,
         });
         try app.registerPluginCleanup(@ptrCast(state), releaseOwnedResources);
     }
@@ -221,11 +199,7 @@ fn simulate(raw: ?*anyopaque, hook: *prism.RenderExtensionContext) anyerror!void
     const tick: u64 = if (time) |t| t.frame_count else hook.frame_epoch;
     const device = hook.frame.device;
     const format = hook.scene_color_format orelse return error.MissingExtensionResource;
-    const same_device = if (state.device) |prior|
-        prior.ctx == device.ctx and prior.vtable == device.vtable
-    else
-        false;
-    if (same_device and state.format == format and state.last_simulated_tick != null and
+    if (state.generation == hook.device_generation and state.format == format and state.last_simulated_tick != null and
         state.last_simulated_tick.? == tick and state.drawing_pipeline != null)
     {
         // Another camera of the same game frame still gets its own HDR draw.
@@ -233,7 +207,7 @@ fn simulate(raw: ?*anyopaque, hook: *prism.RenderExtensionContext) anyerror!void
         return;
     }
     if (!device.capabilities().supportsCompute()) return error.ComputeNotSupported;
-    try state.prepare(device, format);
+    try state.prepare(hook, format);
     const delta: f32 = if (time) |t|
         @min(@max(t.delta_s, 0), 0.05)
     else
@@ -269,12 +243,22 @@ fn render(raw: ?*anyopaque, hook: *prism.RenderExtensionContext) anyerror!void {
     try rec.endRenderPass();
 }
 
+/// The device is idle and about to go away.
+fn releaseDevice(raw: ?*anyopaque, _: gpu.GpuDevice) void {
+    const state: *EnergyVfxState = @ptrCast(@alignCast(raw.?));
+    state.resources.release();
+    state.forget();
+}
+
 fn releaseOwnedResources(raw: *anyopaque, _: u64) void {
     const state: *EnergyVfxState = @ptrCast(@alignCast(raw));
-    // Plugin cleanup occurs after the App has stopped scheduling frames. Wait
-    // for work already submitted before destroying provider-owned handles.
-    // Unload must not occur inside a frame whose commands are unsubmitted.
-    if (state.device) |device| device.poll(true);
-    state.release();
+    const app = state.app orelse return;
+    // The queue destroys at once when no renderer is attached, otherwise after the GPU is done.
+    if (app.resources.get(prism.PrismService)) |service| {
+        state.retire(&service.release);
+    } else {
+        state.resources.releaseWhenIdle();
+        state.forget();
+    }
     state.app = null;
 }

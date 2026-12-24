@@ -369,7 +369,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     log_mod.addImport("engine", engine_mod);
 
-    const prism_mod = b.createModule(.{
+    const prism_mod = b.addModule("prism", .{
         .root_source_file = b.path("src/renderer/prism/prism.zig"),
         .target = target,
         .optimize = optimize,

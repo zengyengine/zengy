@@ -158,7 +158,7 @@ test "0.5: third-party GPU effect records compute and instancing into live HDR" 
 
     var app = engine.App.init(std.testing.allocator, .{});
     defer app.deinit();
-    try app.resources.insert(vfx_lab.EnergyVfxState, .{});
+    try app.resources.insert(vfx_lab.EnergyVfxState, vfx_lab.EnergyVfxState.init(std.testing.allocator));
     const state = app.resources.get(vfx_lab.EnergyVfxState).?;
     try app.registerModule(prism.module());
     try app.registerModule(testGraphicsLifetimeModule());
@@ -181,7 +181,7 @@ test "0.5: third-party GPU effect records compute and instancing into live HDR" 
     try std.testing.expectEqual(@as(u32, 1), state.frame_number);
     try std.testing.expect(state.simulation_pipeline != null);
     try std.testing.expect(state.drawing_pipeline != null);
-    try std.testing.expectEqual(@as(usize, 2), service.extensions.count());
+    try std.testing.expectEqual(@as(usize, 2), service.extensions.gpu.count());
     try std.testing.expectEqual(@as(usize, 96 * 96 * 4), pixels.len);
 
     // The animated purple energy occupies the middle-right portion of the

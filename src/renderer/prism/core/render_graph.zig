@@ -16,7 +16,8 @@
 //! 2. Protected writes: passes never write `extracted` resources, and only owner 0 writes `host` resources
 //!    (`ProtectedResourceWrite`).
 //! 3. Writers of one resource must be ordered by `after` / `before` edges, directly or transitively. Otherwise the
-//!    second writer is rejected with `DuplicateWriterWithoutOrder`.
+//!    second writer is rejected with `DuplicateWriterWithoutOrder`. Exception: two plugin passes (nonzero owner) may
+//!    write a `shared_writes` resource without an edge; they are then ordered by name and do not depend on each other.
 //! 4. A read needs a producer: a writer that is not required to run after the reader. A writer that must run after
 //!    the reader does not count, so a read placed before every writer fails with `ReadBeforeWrite`. A read of an
 //!    `imported` resource needs no writer. Readers run after all their producers and therefore observe the last
@@ -385,7 +386,9 @@ pub const RenderGraph = struct {
                     if (q == p or !visible[ext_count + q] or !containsName(other.outputs, name)) continue;
                     const a = ext_count + p;
                     const b = ext_count + q;
-                    if (!reach[a * n + b] and !reach[b * n + a]) return error.DuplicateWriterWithoutOrder;
+                    if (reach[a * n + b] or reach[b * n + a]) continue;
+                    if (self.accumulates(name, pass, other)) continue;
+                    return error.DuplicateWriterWithoutOrder;
                 }
             }
         }
@@ -405,6 +408,11 @@ pub const RenderGraph = struct {
                     const wn = ext_count + w;
                     if (w == p or !visible[wn] or !containsName(writer.outputs, name)) continue;
                     if (reach[me * n + wn]) continue;
+                    // Unordered co-writers of an accumulating target must not become each other's producers.
+                    if (!reach[wn * n + me] and containsName(pass.outputs, name) and self.accumulates(name, pass, writer)) {
+                        producers += 1;
+                        continue;
+                    }
                     final[wn * n + me] = true;
                     producers += 1;
                 }
@@ -445,6 +453,27 @@ pub const RenderGraph = struct {
                 if (visible[j] and final[node * n + j]) indegree[j] -= 1;
             }
         }
+    }
+
+    fn accumulates(self: *const RenderGraph, name: []const u8, a: PassRecord, b: PassRecord) bool {
+        const resource = self.resources.find(name) orelse return false;
+        return resource.shared_writes and a.owner_id != 0 and b.owner_id != 0;
+    }
+
+    /// Returns true when the pass named `name` belongs to the host (owner 0).
+    pub fn passIsHost(self: *const RenderGraph, name: []const u8) bool {
+        const index = self.passIndex(name, .{}) orelse return false;
+        return self.passes.items[index].owner_id == 0;
+    }
+
+    /// Returns true when the pass at index `a` is compiled ahead of the pass at index `b`.
+    pub fn runsBefore(self: *const RenderGraph, a: usize, b: usize) bool {
+        for (self.order.items) |step| {
+            if (step.kind != .pass) continue;
+            if (step.index == a) return true;
+            if (step.index == b) return false;
+        }
+        return false;
     }
 
     fn nodeBefore(self: *const RenderGraph, a: usize, b: usize) bool {
@@ -728,6 +757,11 @@ const PassRecord = struct {
     inputs: [][]u8,
     outputs: [][]u8,
     orphaned: bool = false,
+
+    /// Returns true when the pass lists `name` as an output.
+    pub fn writes(self: PassRecord, name: []const u8) bool {
+        return containsName(self.outputs, name);
+    }
 
     fn init(allocator: std.mem.Allocator, desc: PassDescriptor) std.mem.Allocator.Error!PassRecord {
         const name = try allocator.dupe(u8, desc.name);

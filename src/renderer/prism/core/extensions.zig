@@ -9,8 +9,29 @@ const engine = @import("engine");
 const types = @import("types.zig");
 const render_graph = @import("render_graph.zig");
 const graphics = @import("graphics");
+const extract = @import("extract.zig");
+/// Callbacks of external passes executed in render graph order.
+pub const gpu_passes = @import("gpu_passes.zig");
+/// Render phases and draw providers for external geometry.
+pub const draw_phase = @import("draw_phase.zig");
 
 const gpu = graphics.gpu;
+const DeferredRelease = graphics.extension_resources.DeferredRelease;
+
+/// Camera and target of the view being recorded. Matrices are column-major.
+pub const ViewData = struct {
+    view_matrix: [16]f32 = identity,
+    proj_matrix: [16]f32 = identity,
+    view_proj: [16]f32 = identity,
+    camera_position: [3]f32 = .{ 0, 0, 0 },
+    /// Unit view direction.
+    camera_forward: [3]f32 = .{ 0, 0, -1 },
+    /// Size of the HDR and depth targets in pixels.
+    width: u32 = 0,
+    height: u32 = 0,
+
+    const identity = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+};
 
 /// Ordered hook points where external packages can inject custom render work.
 pub const RenderHookPoint = enum(u8) {
@@ -62,6 +83,17 @@ pub const RenderExtensionContext = struct {
     /// Current depth attachment where PBR has made it available.
     depth: ?gpu.TextureViewHandle = null,
     depth_format: ?gpu.TextureFormat = null,
+    /// Texture behind `scene_color`, for passes that must copy the scene before writing it (distortion,
+    /// refraction). Copy it; do not sample and render into it in one pass.
+    scene_color_texture: ?gpu.TextureHandle = null,
+    /// Camera of this view.
+    view: ViewData = .{},
+    /// Changes when the renderer drops its GPU device. Handles created under another generation are stale.
+    device_generation: u64 = 0,
+    /// Submission-safe destruction queue. Retire handles here instead of destroying them in a frame.
+    release: ?*DeferredRelease = null,
+    /// Lanes published by the last `render.extract` run, or null when there is none.
+    lanes: ?*const extract.ExtractRegistry = null,
 
     /// Attach a plugin draw directly to the live HDR scene, without clearing it.
     /// Use only at scene hook points; late overlays must use frame.colorAttachment().
@@ -103,6 +135,95 @@ pub const RenderExtensionHook = struct {
     last_success_epoch: u64 = 0,
 };
 
+/// Input of a per-tick preparation step. Valid only during the call.
+pub const PrepareContext = struct {
+    device: gpu.GpuDevice,
+    recorder: *gpu.CommandRecorder,
+    /// Simulation tick (`App.Time.frame_count`).
+    tick: u64,
+    /// Scaled seconds since this step last ran. Zero while the game is paused.
+    delta_seconds: f32,
+    /// Scaled elapsed simulation time.
+    elapsed_seconds: f64,
+    device_generation: u64,
+    release: *DeferredRelease,
+    lanes: ?*const extract.ExtractRegistry = null,
+};
+
+/// Work recorded once per simulation tick before any view renders: uploads and simulation dispatches.
+/// Drawing belongs in graph passes or draw providers, which run for every view.
+pub const PrepareStep = struct {
+    name: []const u8,
+    owner_id: u64 = 0,
+    failure: RenderHookFailurePolicy = .abort_frame,
+    ctx: ?*anyopaque = null,
+    run: *const fn (ctx: ?*anyopaque, prepare: *PrepareContext) anyerror!void,
+};
+
+/// Input of a draw provider for one view.
+pub const DrawQueueContext = struct {
+    frame: *const RenderExtensionContext,
+    phase: draw_phase.RenderPhase,
+    /// Color target format pipelines must use.
+    color_format: gpu.TextureFormat,
+    /// Depth target format pipelines must use.
+    depth_format: gpu.TextureFormat,
+    collector: *draw_phase.DrawCollector,
+};
+
+/// Provider of external geometry for one render phase. It only queues items; it records nothing.
+pub const DrawProvider = struct {
+    name: []const u8,
+    owner_id: u64 = 0,
+    phase: draw_phase.RenderPhase = .transparent,
+    failure: RenderHookFailurePolicy = .abort_frame,
+    ctx: ?*anyopaque = null,
+    queue: *const fn (ctx: ?*anyopaque, draws: *DrawQueueContext) anyerror!void,
+};
+
+/// Notification that the renderer is about to drop its GPU device. The device is still valid during
+/// the call, and submitted work has finished; destroy or forget every handle created on it.
+pub const DeviceReleaseHandler = struct {
+    name: []const u8,
+    owner_id: u64 = 0,
+    ctx: ?*anyopaque = null,
+    release: *const fn (ctx: ?*anyopaque, device: gpu.GpuDevice) void,
+};
+
+fn NamedList(comptime T: type) type {
+    return struct {
+        items: std.ArrayList(T) = .empty,
+
+        fn add(self: *@This(), allocator: std.mem.Allocator, value: T) !void {
+            if (value.name.len == 0) return error.InvalidRenderHookId;
+            var index: usize = self.items.items.len;
+            for (self.items.items, 0..) |existing, i| {
+                if (std.mem.eql(u8, existing.name, value.name)) return error.DuplicateRenderHook;
+                // Name order keeps execution independent of registration order.
+                if (index == self.items.items.len and std.mem.lessThan(u8, value.name, existing.name)) index = i;
+            }
+            var owned = value;
+            owned.name = try allocator.dupe(u8, value.name);
+            errdefer allocator.free(owned.name);
+            try self.items.insert(allocator, index, owned);
+        }
+
+        fn removeOwner(self: *@This(), allocator: std.mem.Allocator, owner_id: u64) void {
+            var i: usize = 0;
+            while (i < self.items.items.len) {
+                if (self.items.items[i].owner_id == owner_id) {
+                    allocator.free(self.items.orderedRemove(i).name);
+                } else i += 1;
+            }
+        }
+
+        fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            for (self.items.items) |item| allocator.free(item.name);
+            self.items.deinit(allocator);
+        }
+    };
+}
+
 /// Errors returned by `ExtensionRegistry.registerPass`.
 pub const ExtensionPassError = render_graph.RenderGraphError || error{PassGraphNotAttached};
 
@@ -139,6 +260,48 @@ pub const ExtensionRegistry = struct {
     /// Pass graph that receives the extension passes. Borrowed: the attaching owner keeps it alive until `attachPasses`
     /// is called again with another graph or the registry is destroyed. Null until attached.
     passes: ?*render_graph.RenderGraph = null,
+    /// GPU callbacks of graph passes, executed in the graph's compiled order.
+    gpu: gpu_passes.Registry = .{},
+    prepare_steps: NamedList(PrepareStep) = .{},
+    draw_providers: NamedList(DrawProvider) = .{},
+    device_release_handlers: NamedList(DeviceReleaseHandler) = .{},
+
+    /// Adds a per-tick preparation step. Errors: `DuplicateRenderHook`, `InvalidRenderHookId`, `OutOfMemory`.
+    pub fn addPrepareStep(self: *ExtensionRegistry, step: PrepareStep) !void {
+        try self.prepare_steps.add(self.allocator, step);
+    }
+
+    /// Adds a draw provider. Errors as `addPrepareStep`.
+    pub fn addDrawProvider(self: *ExtensionRegistry, provider: DrawProvider) !void {
+        try self.draw_providers.add(self.allocator, provider);
+    }
+
+    /// Adds a device release handler. Errors as `addPrepareStep`.
+    pub fn addDeviceReleaseHandler(self: *ExtensionRegistry, handler: DeviceReleaseHandler) !void {
+        try self.device_release_handlers.add(self.allocator, handler);
+    }
+
+    /// Fills `collector` with the items of every provider of `phase` in name order, sorted for the view.
+    /// A failing `skip_pass` provider contributes nothing.
+    pub fn collectDraws(self: *const ExtensionRegistry, phase: draw_phase.RenderPhase, context: *const RenderExtensionContext, collector: *draw_phase.DrawCollector) !void {
+        collector.reset();
+        for (self.draw_providers.items.items) |provider| {
+            if (provider.phase != phase) continue;
+            var draws = DrawQueueContext{
+                .frame = context,
+                .phase = phase,
+                .color_format = context.scene_color_format orelse return error.MissingExtensionResource,
+                .depth_format = context.depth_format orelse return error.MissingExtensionResource,
+                .collector = collector,
+            };
+            const mark = collector.count();
+            provider.queue(provider.ctx, &draws) catch |err| {
+                collector.truncate(mark);
+                if (provider.failure == .abort_frame) return err;
+            };
+        }
+        collector.sort(phase, context.view.camera_position, context.view.camera_forward);
+    }
 
     /// Initializes an empty `ExtensionRegistry` with no pass graph attached.
     pub fn init(allocator: std.mem.Allocator) ExtensionRegistry {
@@ -200,6 +363,10 @@ pub const ExtensionRegistry = struct {
             self.allocator.free(h.after);
         }
         self.hooks.deinit(self.allocator);
+        self.gpu.deinit(self.allocator);
+        self.prepare_steps.deinit(self.allocator);
+        self.draw_providers.deinit(self.allocator);
+        self.device_release_handlers.deinit(self.allocator);
     }
 
     /// Registers a hook with deterministic, validated dependencies. Forward and
@@ -307,8 +474,13 @@ pub const ExtensionRegistry = struct {
         return false;
     }
 
-    /// Removes all hooks owned by `owner_id` (used on plugin unload / module stop).
+    /// Removes every callback owned by `owner_id` (used on plugin unload / module stop): hooks, graph
+    /// pass callbacks, preparation steps, draw providers and release handlers. Returns the hooks removed.
     pub fn unregisterByOwner(self: *ExtensionRegistry, owner_id: u64) usize {
+        _ = self.gpu.unregisterByOwner(self.allocator, owner_id);
+        self.prepare_steps.removeOwner(self.allocator, owner_id);
+        self.draw_providers.removeOwner(self.allocator, owner_id);
+        self.device_release_handlers.removeOwner(self.allocator, owner_id);
         var removed: usize = 0;
         var i: usize = 0;
         while (i < self.hooks.items.len) {
@@ -348,7 +520,7 @@ pub const ExtensionRegistry = struct {
                 }
             }
             if (failed_dependency) continue;
-            try validateContext(h.*, context.*);
+            try validateAccesses(h.accesses, context.*);
             const recorder = context.frame.recorder;
             const mark = recorder.mark();
             const was_color_used = context.frame.color_target_used;
@@ -390,19 +562,20 @@ pub const ExtensionRegistry = struct {
         }
     }
 
-    fn validateContext(hook: RenderExtensionHook, context: RenderExtensionContext) !void {
-        for (hook.accesses) |access| switch (access.resource) {
-            .scene_color => if (context.scene_color == null) return error.MissingExtensionResource,
-            .depth => if (context.depth == null) return error.MissingExtensionResource,
-            .frame_color => {},
-        };
-    }
-
     /// Returns total registered hook count.
     pub fn count(self: *const ExtensionRegistry) usize {
         return self.hooks.items.len;
     }
 };
+
+/// Fails with `MissingExtensionResource` when a declared attachment is not available in `context`.
+pub fn validateAccesses(accesses: []const ExtensionResourceAccess, context: RenderExtensionContext) !void {
+    for (accesses) |access| switch (access.resource) {
+        .scene_color => if (context.scene_color == null) return error.MissingExtensionResource,
+        .depth => if (context.depth == null) return error.MissingExtensionResource,
+        .frame_color => {},
+    };
+}
 
 /// Diagnostics subsystem of the messages that a plugin teardown writes.
 pub const teardown_subsystem = "render.extension";
