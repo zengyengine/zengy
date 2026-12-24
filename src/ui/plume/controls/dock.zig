@@ -246,7 +246,7 @@ pub const Dock = struct {
                 const body = try tree.createNode(root, .{
                     .id = "",
                     .kind = .panel,
-                    .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .height_spec = .{ .grow = 1.0 }, .padding = 0, .gap = 0 },
+                    .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .height_spec = .{ .grow = 1.0 }, .padding = 0, .gap = 0, .clip_children = true },
                 });
                 for (group.items[0..group.count], 0..) |p, i| {
                     const panel = &self.panels[p];
