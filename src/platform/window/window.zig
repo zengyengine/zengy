@@ -89,6 +89,9 @@ pub const KeyCode = struct {
     pub const z: u8 = 29;
     pub const enter: u8 = 40;
     pub const escape: u8 = 41;
+    pub const f10: u8 = 67;
+    /// The "context menu" key next to the right control key.
+    pub const menu: u8 = 101;
     pub const backspace: u8 = 42;
     pub const tab: u8 = 43;
     pub const space: u8 = 44;

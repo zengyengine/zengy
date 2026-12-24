@@ -313,6 +313,7 @@ pub fn toggleSwitch(
         },
     });
 
+    tree.nodes.items[root_idx].role = .switch_control;
     const root_id = tree.idOf(root_idx).?;
     _ = try mgr.attach(root_id, props.tag, .{
         .checkbox = .{

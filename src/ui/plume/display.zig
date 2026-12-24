@@ -405,6 +405,7 @@ pub fn progressBar(
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
+    tree.nodes.items[track].role = .progress_bar;
     const pb = ProgressBarHandles{
         .track = tree.idOf(track).?,
         .fill = tree.idOf(fill).?,

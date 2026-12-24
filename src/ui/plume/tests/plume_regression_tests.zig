@@ -267,3 +267,71 @@ test "command palette runs the highlighted command with Enter and clears its sea
     try testing.expect(f.mgr.activated(cp.btn_nodes[1].?));
     try testing.expect(!cp.open);
 }
+
+test "arrow keys move inside radio groups and menus, and the menu opens from the keyboard" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel });
+    const r1 = try ui_plume.controls.toggles.radio(f.tree, f.mgr, f.th, root, .{ .label = "1", .checked = true });
+    const r2 = try ui_plume.controls.toggles.radio(f.tree, f.mgr, f.th, root, .{ .label = "2" });
+    const mh = try ui_plume.controls.overlays.menu(f.tree, f.mgr, f.th, root, "M", .higher);
+    const one = try ui_plume.controls.overlays.menuItem(f.tree, f.mgr, f.th, mh, "One", "one");
+    const two = try ui_plume.controls.overlays.menuItem(f.tree, f.mgr, f.th, mh, "Two", "two");
+    f.tree.layoutTree(800, 600);
+
+    f.focus(r1.root);
+    try f.press(window.KeyCode.down);
+    try testing.expect(f.node(r2.root).checked and f.node(r2.root).focused);
+    try testing.expect(!f.node(r1.root).checked);
+
+    f.focus(mh.trigger.node);
+    try f.press(window.KeyCode.down);
+    try testing.expect(f.node(one).focused);
+    try f.press(window.KeyCode.down);
+    try testing.expect(f.node(two).focused);
+    try f.press(window.KeyCode.down);
+    try testing.expect(f.node(one).focused);
+    try f.press(window.KeyCode.escape);
+    try testing.expect(!f.mgr.findByNode(mh.popup).?.behavior.popover.open);
+    try testing.expect(f.node(mh.trigger.node).focused);
+}
+
+test "closing a dialog restores focus, tooltips follow keyboard focus and roles are exposed" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel });
+    const btn = try ui_plume.controls.button.button(f.tree, f.mgr, f.th, root, .{ .label = "Open" });
+    const tip = try ui_plume.controls.overlays.tooltip(f.tree, f.mgr, f.th, btn.node, "Opens it", 0);
+    const sw = try ui_plume.controls.toggles.toggleSwitch(f.tree, f.mgr, f.th, root, .{});
+    f.tree.layoutTree(800, 600);
+    f.focus(btn.node);
+    f.input.beginFrame();
+    try f.frame();
+    try testing.expect(f.node(tip).style.visible);
+    try f.press(window.KeyCode.escape);
+    try testing.expect(!f.node(tip).style.visible);
+
+    const dlg = try ui_plume.controls.overlays.dialog(f.tree, f.th, "T", 200, 120, true);
+    f.tree.layoutTree(800, 600);
+    f.input.beginFrame();
+    try f.frame();
+    f.node(dlg.backdrop).style.visible = false;
+    f.input.beginFrame();
+    try f.frame();
+    try testing.expect(f.node(btn.node).focused);
+
+    var nodes: std.ArrayList(ui_core.accessibility.SemanticNode) = .empty;
+    defer nodes.deinit(testing.allocator);
+    try ui_core.accessibility.buildSemanticSnapshot(testing.allocator, f.tree, &nodes);
+    var described = false;
+    var switches: usize = 0;
+    for (nodes.items) |n| {
+        if (std.mem.eql(u8, n.description, "Opens it")) described = true;
+        if (n.role == .switch_control) switches += 1;
+    }
+    try testing.expect(described);
+    try testing.expectEqual(@as(usize, 1), switches);
+    _ = sw;
+}

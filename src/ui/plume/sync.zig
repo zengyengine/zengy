@@ -53,6 +53,7 @@ const ThemeWatch = struct {
     fingerprint: u64,
 
     fn run(self: *ThemeWatch, ctx: *const ui_widgets.SyncContext, _: ?ui_core.UiNodeId) void {
+        ctx.tree.focus_ring_override = self.th.color(.focus_ring, .base);
         const current = self.th.fingerprint();
         if (current == self.fingerprint) return;
         self.fingerprint = current;

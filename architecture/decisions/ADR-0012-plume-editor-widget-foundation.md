@@ -25,8 +25,18 @@ existing nodes, and that popups had no relation to the widget that opened them.
   shares the owner's modal focus scope and is painted and hit-tested above that modal.
 - `WidgetManager.eventFor` and `activated` query events by node handle.
 
+## Keyboard, focus and accessibility
+
+Arrow keys, `Home` and `End` move within radio groups, menus and lists; `Down`/`Up` on a menu
+trigger opens the menu; the context-menu key and `Shift+F10` open context menus; arrows adjust the
+colour plane and wheel; tooltips appear on keyboard focus and close with `Escape`; closing a modal
+restores focus. `UiNode.role` (`ui_core.SemanticRole`) is filled by widgets, and the semantic
+snapshot reports `expanded` and the tooltip `description`. Plume is an editor UI kit, so gamepad
+navigation is out of scope.
+
 ## Breaking changes
 
+- `SemanticRole` has new values and `SemanticNode` new fields; exhaustive switches must handle them.
 - `syncNumberInput` takes the theme as its third argument.
 - `ButtonProps.level`, `TextInputProps.level`, `SliderProps.level`, toggle and accordion properties
   are optional (`null` by default). Code that read these fields must handle `null`.

@@ -467,6 +467,38 @@ pub const UiNodeDescriptor = struct {
     surface: u8 = 0,
 };
 
+/// Semantic accessibility role of a UI node.
+pub const SemanticRole = enum {
+    /// Derived from the node's kind.
+    none,
+    panel,
+    label,
+    button,
+    textbox,
+    list,
+    custom,
+    list_item,
+    checkbox,
+    radio,
+    switch_control,
+    slider,
+    spinbutton,
+    scrollbar,
+    menu,
+    menu_item,
+    tab_list,
+    tab,
+    dialog,
+    tooltip,
+    tree,
+    tree_item,
+    table,
+    row,
+    cell,
+    progress_bar,
+    combobox,
+};
+
 /// Retained node stored inside `UiTree`.
 pub const UiNode = struct {
     id: []const u8,
@@ -503,6 +535,8 @@ pub const UiNode = struct {
     variant: u8 = 0,
     /// Surface context published to descendants; `0` inherits from the parent.
     surface: u8 = 0,
+    /// Accessibility role; widgets fill it, `.none` derives one from `kind`.
+    role: SemanticRole = .none,
     user_tag: u64 = 0,
     paint_extra: PaintExtra = .none,
     scroll_x: f32 = 0,
@@ -514,6 +548,8 @@ pub const UiNode = struct {
 /// Retained UI tree IR providing layout, hit testing, interaction state, and draw emission.
 pub const UiTree = struct {
     allocator: std.mem.Allocator,
+    /// Theme-wide focus ring colour that replaces each node's `focus_ring_color`.
+    focus_ring_override: ?graphics.Color = null,
     nodes: std.ArrayList(UiNode),
     roots: std.ArrayList(usize),
     id_index: std.StringHashMapUnmanaged(usize),
@@ -3273,7 +3309,7 @@ pub const UiTree = struct {
                         .width = draw_rect.width + ring_off * 2.0,
                         .height = draw_rect.height + ring_off * 2.0,
                         .color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-                        .border_color = node.style.focus_ring_color,
+                        .border_color = self.focus_ring_override orelse node.style.focus_ring_color,
                         .border_widths = .{ ring_bw, ring_bw, ring_bw, ring_bw },
                         .corner_radii = scaled_radii,
                     },

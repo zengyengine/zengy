@@ -111,6 +111,8 @@ pub const BehaviorKind = union(enum) {
         target_node: ui_core.UiNodeId,
         delay_ms: f32 = 350.0,
         hover_ms: f32 = 0.0,
+        /// Set by `Escape`; cleared when hover and focus leave the target.
+        dismissed: bool = false,
         open: bool = false,
     },
     range_slider: struct {
@@ -196,8 +198,13 @@ pub const WidgetManager = struct {
     suppressed_pointer_down_node: ?ui_core.UiNodeId = null,
     /// Frame hooks run first, then node hooks, each in registration order.
     hooks: std.ArrayList(SyncHook) = .empty,
+    /// Open modals and the node focused before each one, restored when it closes.
+    modal_stack: [8]ModalFocus = undefined,
+    modal_depth: usize = 0,
+    last_focus: ?ui_core.UiNodeId = null,
     hook_index: std.AutoHashMapUnmanaged(HookKey, u32) = .empty,
 
+    const ModalFocus = struct { modal: ui_core.UiNodeId, prior: ?ui_core.UiNodeId };
     const HookKey = struct { node: ?ui_core.UiNodeId, type_key: usize };
 
     /// Keeps `value` and calls `run` at the end of every widget frame while `node` is alive.
@@ -647,9 +654,12 @@ pub const WidgetManager = struct {
             }
         }
 
+        if (input.wasKeyPressed(window.KeyCode.escape)) self.dismissTooltips();
         self.syncTooltips(&rt.tree, dt_ms, down, vw, vh);
         self.syncPopovers(&rt.tree, vw, vh);
         self.syncScrollbars(&rt.tree);
+        self.syncModalFocus(&rt.tree);
+        self.syncRoles(&rt.tree);
         self.runSyncHooks(&rt.tree, input, dt_ms);
         self.syncPreedit(&rt.tree, input);
         syncTextInputArea(&rt.tree, input);
@@ -828,9 +838,12 @@ pub const WidgetManager = struct {
         }
 
         // Update popovers, tooltips, and scrollbars geometry after state updates.
+        if (input.wasKeyPressed(window.KeyCode.escape)) self.dismissTooltips();
         self.syncTooltips(tree, dt_ms, down, viewport_w, viewport_h);
         self.syncPopovers(tree, viewport_w, viewport_h);
         self.syncScrollbars(tree);
+        self.syncModalFocus(tree);
+        self.syncRoles(tree);
         self.runSyncHooks(tree, input, dt_ms);
         self.syncPreedit(tree, input);
         syncTextInputArea(tree, input);
@@ -1458,6 +1471,140 @@ pub const WidgetManager = struct {
         try self.event_queue.push(.{ .node = node_id, .tag = tag, .is_final = is_final, .payload = .{ .value_color = col } });
     }
 
+    /// Widgets that arrow keys move between.
+    const Group = union(enum) {
+        radio: u32,
+        menu: ui_core.UiNodeId,
+        list: ui_core.UiNodeId,
+
+        fn contains(group: Group, behavior: BehaviorKind) bool {
+            return switch (group) {
+                .radio => |id| behavior == .radio and behavior.radio.group_id == id,
+                .menu => |popup| behavior == .menu_item and std.meta.eql(behavior.menu_item.popup_node, popup),
+                .list => |box| behavior == .list_item and std.meta.eql(behavior.list_item.listbox_node, box),
+            };
+        }
+    };
+
+    const Move = enum { previous, next, first, last };
+
+    fn moveKey(input: *const window.InputService, horizontal_too: bool) ?Move {
+        if (input.wasKeyPressed(window.KeyCode.down)) return .next;
+        if (input.wasKeyPressed(window.KeyCode.up)) return .previous;
+        if (horizontal_too and input.wasKeyPressed(window.KeyCode.right)) return .next;
+        if (horizontal_too and input.wasKeyPressed(window.KeyCode.left)) return .previous;
+        if (input.wasKeyPressed(window.KeyCode.home)) return .first;
+        if (input.wasKeyPressed(window.KeyCode.end)) return .last;
+        return null;
+    }
+
+    /// Focuses the group member reached by `move` from `current` and returns it.
+    fn focusInGroup(self: *WidgetManager, tree: *ui_core.UiTree, group: Group, current: ?ui_core.UiNodeId, move: Move) ?ui_core.UiNodeId {
+        var first: ?ui_core.UiNodeId = null;
+        var last: ?ui_core.UiNodeId = null;
+        var before: ?ui_core.UiNodeId = null;
+        var after: ?ui_core.UiNodeId = null;
+        var seen = false;
+        for (self.bindings.items) |b| {
+            if (!group.contains(b.behavior)) continue;
+            const idx = tree.resolveId(b.node) orelse continue;
+            if (tree.nodes.items[idx].disabled or !tree.isEffectivelyVisible(idx)) continue;
+            if (first == null) first = b.node;
+            if (current != null and std.meta.eql(b.node, current.?)) {
+                seen = true;
+            } else if (!seen) {
+                before = b.node;
+            } else if (after == null) {
+                after = b.node;
+            }
+            last = b.node;
+        }
+        const target = switch (move) {
+            .first => first,
+            .last => last,
+            .next => after orelse first,
+            .previous => before orelse last,
+        } orelse return null;
+        tree.setFocus(tree.resolveId(target).?, true);
+        return target;
+    }
+
+    /// Opens `popup` if needed and focuses its first or last item.
+    fn enterMenu(self: *WidgetManager, tree: *ui_core.UiTree, trigger: ui_core.UiNodeId, group: u32, popup: ui_core.UiNodeId, move: Move) void {
+        const pop_b = self.findByNode(popup) orelse return;
+        if (pop_b.behavior != .popover) return;
+        if (!pop_b.behavior.popover.open) self.toggleMenu(tree, trigger, group, popup);
+        _ = self.focusInGroup(tree, .{ .menu = popup }, null, move);
+    }
+
+    /// Opens the context menu of the focused node from the keyboard.
+    fn openContextMenu(self: *WidgetManager, tree: *ui_core.UiTree, idx: usize) void {
+        for (self.bindings.items) |*b| {
+            if (b.behavior != .popover) continue;
+            const pop = &b.behavior.popover;
+            const target = tree.resolveId(pop.context_target orelse continue) orelse continue;
+            if (!isDescendantOrSelf(tree, idx, target)) continue;
+            const r = tree.nodes.items[idx].layout;
+            pop.anchor_point = .{ r.x, r.y + r.height };
+            pop.open = true;
+            if (tree.resolveId(b.node)) |pi| tree.nodes.items[pi].style.visible = true;
+            _ = self.focusInGroup(tree, .{ .menu = b.node }, null, .first);
+            return;
+        }
+    }
+
+    fn syncModalFocus(self: *WidgetManager, tree: *ui_core.UiTree) void {
+        while (self.modal_depth > 0) {
+            const top = self.modal_stack[self.modal_depth - 1];
+            if (tree.resolveId(top.modal)) |mi| {
+                if (tree.nodes.items[mi].style.visible) break;
+            }
+            self.modal_depth -= 1;
+            if (top.prior) |prior| {
+                if (tree.resolveId(prior)) |pi| {
+                    if (tree.isEffectivelyVisible(pi) and !tree.nodes.items[pi].disabled) {
+                        tree.setFocus(pi, true);
+                        self.last_focus = prior;
+                    }
+                }
+            }
+        }
+        if (tree.activeModalRoot()) |modal| {
+            const id = tree.idOf(modal).?;
+            var known = false;
+            for (self.modal_stack[0..self.modal_depth]) |entry| {
+                if (std.meta.eql(entry.modal, id)) known = true;
+            }
+            if (!known and self.modal_depth < self.modal_stack.len) {
+                self.modal_stack[self.modal_depth] = .{ .modal = id, .prior = self.last_focus };
+                self.modal_depth += 1;
+            }
+        }
+        self.last_focus = if (tree.focused_node) |f| tree.idOf(f) else null;
+    }
+
+    fn syncRoles(self: *const WidgetManager, tree: *ui_core.UiTree) void {
+        for (self.bindings.items) |b| {
+            const idx = tree.resolveId(b.node) orelse continue;
+            const node = &tree.nodes.items[idx];
+            if (node.role != .none) continue;
+            node.role = switch (b.behavior) {
+                .button, .menu_trigger, .keybind_input, .number_stepper, .disclosure => .button,
+                .checkbox => .checkbox,
+                .radio => .radio,
+                .slider, .range_slider, .color_plane, .color_wheel => .slider,
+                .number_input => .spinbutton,
+                .text_input => .textbox,
+                .scrollbar => .scrollbar,
+                .listbox => .list,
+                .list_item => .list_item,
+                .menu_item => .menu_item,
+                .tabs => .tab,
+                .popover, .tooltip => .none,
+            };
+        }
+    }
+
     fn onFocusedInput(
         self: *WidgetManager,
         tree: *ui_core.UiTree,
@@ -1465,8 +1612,14 @@ pub const WidgetManager = struct {
         input: *const window.InputService,
         win_svc: ?*window.WindowService,
     ) !void {
-        const b = self.findByNode(fid) orelse return;
         const idx = tree.resolveId(fid) orelse return;
+        if (input.wasKeyPressed(window.KeyCode.menu) or
+            (input.modifiers.shift and input.wasKeyPressed(window.KeyCode.f10)))
+        {
+            self.openContextMenu(tree, idx);
+            return;
+        }
+        const b = self.findByNode(fid) orelse return;
 
         switch (b.behavior) {
             .button => {
@@ -1476,15 +1629,63 @@ pub const WidgetManager = struct {
             },
             .radio => |*rd| {
                 if (activationPressed(input)) try self.selectRadio(tree, b, rd, idx);
+                if (moveKey(input, true)) |move| {
+                    if (self.focusInGroup(tree, .{ .radio = rd.group_id }, fid, move)) |target| {
+                        const other = self.findByNode(target).?;
+                        try self.selectRadio(tree, other, &other.behavior.radio, tree.resolveId(target).?);
+                    }
+                }
             },
             .menu_trigger => |mt| {
-                if (activationPressed(input)) self.toggleMenu(tree, fid, mt.menubar_group, mt.popup_node);
+                if (activationPressed(input)) {
+                    self.toggleMenu(tree, fid, mt.menubar_group, mt.popup_node);
+                } else if (input.wasKeyPressed(window.KeyCode.down)) {
+                    self.enterMenu(tree, fid, mt.menubar_group, mt.popup_node, .first);
+                } else if (input.wasKeyPressed(window.KeyCode.up)) {
+                    self.enterMenu(tree, fid, mt.menubar_group, mt.popup_node, .last);
+                }
             },
-            .menu_item => {
-                if (activationPressed(input)) try self.chooseMenuItem(tree, b);
+            .menu_item => |mi| {
+                if (activationPressed(input)) {
+                    try self.chooseMenuItem(tree, b);
+                } else if (moveKey(input, false)) |move| {
+                    _ = self.focusInGroup(tree, .{ .menu = mi.popup_node }, fid, move);
+                }
             },
             .list_item => |li| {
                 if (activationPressed(input)) try self.selectListItem(tree, li);
+                if (moveKey(input, false)) |move| {
+                    if (self.focusInGroup(tree, .{ .list = li.listbox_node }, fid, move)) |target| {
+                        try self.selectListItem(tree, self.findByNode(target).?.behavior.list_item);
+                    }
+                }
+            },
+            .color_plane => |*cp| {
+                const step: f32 = if (input.modifiers.shift) 0.1 else 0.02;
+                var dx: f32 = 0;
+                var dy: f32 = 0;
+                if (input.wasKeyPressed(window.KeyCode.right)) dx += step;
+                if (input.wasKeyPressed(window.KeyCode.left)) dx -= step;
+                if (input.wasKeyPressed(window.KeyCode.up)) dy += step;
+                if (input.wasKeyPressed(window.KeyCode.down)) dy -= step;
+                if (dx != 0 or dy != 0) {
+                    cp.x_val = std.math.clamp(cp.x_val + dx, 0.0, 1.0);
+                    cp.y_val = std.math.clamp(cp.y_val + dy, 0.0, 1.0);
+                    try self.event_queue.push(.{ .node = fid, .tag = b.tag, .is_final = true, .payload = .{ .value_vec2 = .{ cp.x_val, cp.y_val } } });
+                }
+            },
+            .color_wheel => |*cw| {
+                var turn: f32 = 0;
+                if (input.wasKeyPressed(window.KeyCode.right)) turn += 5;
+                if (input.wasKeyPressed(window.KeyCode.left)) turn -= 5;
+                if (turn != 0) {
+                    cw.hue_deg = @mod(cw.hue_deg + turn, 360.0);
+                    if (tree.nodes.items[idx].paint_extra == .color_wheel) {
+                        tree.nodes.items[idx].paint_extra.color_wheel.hue_deg = cw.hue_deg;
+                    }
+                    const col = color.hwbaToSrgba(.{ .h = cw.hue_deg, .w = cw.whiteness, .b = cw.blackness, .a = 1.0 });
+                    try self.event_queue.push(.{ .node = fid, .tag = b.tag, .is_final = true, .payload = .{ .value_color = col } });
+                }
             },
             .checkbox => |*cb| {
                 if (input.wasKeyPressed(window.KeyCode.enter) or input.wasKeyPressed(window.KeyCode.space)) {
@@ -1706,6 +1907,12 @@ pub const WidgetManager = struct {
         }
     }
 
+    fn dismissTooltips(self: *WidgetManager) void {
+        for (self.bindings.items) |*b| {
+            if (b.behavior == .tooltip and b.behavior.tooltip.open) b.behavior.tooltip.dismissed = true;
+        }
+    }
+
     fn syncTooltips(self: *WidgetManager, tree: *ui_core.UiTree, dt_ms: f32, mouse_down: bool, vw: f32, vh: f32) void {
         for (self.bindings.items) |*b| {
             if (b.behavior != .tooltip) continue;
@@ -1713,7 +1920,10 @@ pub const WidgetManager = struct {
             const t_idx = tree.resolveId(tt.target_node) orelse continue;
             const p_idx = tree.resolveId(b.node) orelse continue;
             if (tree.nodes.items[p_idx].parent == null and tree.nodes.items[p_idx].owner == null) tree.setOwner(p_idx, t_idx);
-            if (tree.nodes.items[t_idx].hovered and !mouse_down and !tree.nodes.items[t_idx].disabled) {
+            const target = &tree.nodes.items[t_idx];
+            const keyboard_focus = target.focused and target.focus_visible;
+            if (!target.hovered and !keyboard_focus) tt.dismissed = false;
+            if ((target.hovered or keyboard_focus) and !tt.dismissed and !mouse_down and !target.disabled) {
                 tt.hover_ms += dt_ms;
                 if (tt.hover_ms >= tt.delay_ms) {
                     tt.open = true;

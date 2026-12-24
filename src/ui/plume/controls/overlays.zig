@@ -76,6 +76,7 @@ pub fn menu(
         },
     });
     const popup_id = tree.idOf(popup_idx).?;
+    tree.nodes.items[popup_idx].role = .menu;
     tree.setOwner(popup_idx, tree.resolveId(trig.node));
 
     _ = try mgr.attach(trig.node, "", .{ .menu_trigger = .{ .popup_node = popup_id } });
@@ -514,6 +515,7 @@ pub fn dialog(
         },
     });
 
+    tree.nodes.items[panel_idx].role = .dialog;
     return .{
         .backdrop = tree.idOf(backdrop_idx).?,
         .panel = tree.idOf(panel_idx).?,
@@ -563,6 +565,7 @@ pub fn tooltip(
         },
     });
     const popup_id = tree.idOf(popup_idx).?;
+    tree.nodes.items[popup_idx].role = .tooltip;
     tree.setOwner(popup_idx, tree.resolveId(target_node));
     _ = try mgr.attach(popup_id, "", .{
         .tooltip = .{
@@ -601,6 +604,7 @@ pub fn contextMenu(
         },
     });
     const popup_id = tree.idOf(popup_idx).?;
+    tree.nodes.items[popup_idx].role = .menu;
     tree.setOwner(popup_idx, tree.resolveId(target_node));
     _ = try mgr.attach(popup_id, "", .{ .popover = .{ .anchor = target_node, .context_target = target_node } });
     return .{
@@ -829,6 +833,7 @@ pub fn sheet(
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
     });
+    tree.nodes.items[panel_idx].role = .dialog;
     return .{
         .backdrop = tree.idOf(backdrop_idx).?,
         .panel = tree.idOf(panel_idx).?,
