@@ -201,6 +201,32 @@ test "gizmo lines draw over the scene and respect depth when requested" {
     try expect(pixels, 128, 64, 90, .{ 0, 0, 128, 255 }, 1); // well off the line
 }
 
+test "gizmo line runs draw with their own width" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    const vp = viewProj(.{ 0, 0, 4 }, 1.0);
+    const red = [4]f32{ 1, 0, 0, 1 };
+    try f.r3d.stageGizmos(
+        .{ .view_proj = vp.m, .line_width = 1.0, .xray_runs = &.{ .{ .vertices = 2, .width = 2 }, .{ .vertices = 2, .width = 10 } } },
+        &.{},
+        &.{
+            .{ .pos = .{ -1, 1, 0 }, .color = red },  .{ .pos = .{ 1, 1, 0 }, .color = red },
+            .{ .pos = .{ -1, -1, 0 }, .color = red }, .{ .pos = .{ 1, -1, 0 }, .color = red },
+        },
+        &.{},
+    );
+    const pixels = try f.renderFrame(128, 128);
+    defer std.testing.allocator.free(pixels);
+    var upper: usize = 0;
+    var lower: usize = 0;
+    for (0..128) |y| {
+        if (px(pixels, 128, 64, @intCast(y))[0] < 128) continue;
+        if (y < 64) upper += 1 else lower += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), upper);
+    try std.testing.expectEqual(@as(usize, 10), lower);
+}
+
 test "gizmo depth lines are hidden behind a nearer mesh" {
     var f = try Fixture.init(std.testing.allocator);
     defer f.deinit();

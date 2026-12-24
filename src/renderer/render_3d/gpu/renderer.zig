@@ -113,6 +113,8 @@ pub const Renderer3D = struct {
     gizmo_view_proj: [16]f32 = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 },
     gizmo_line_width: f32 = 2.0,
     gizmo_depth_bias: f32 = 0.0,
+    gizmo_depth_runs: std.ArrayList(gizmos.GizmoLineRun) = .empty,
+    gizmo_xray_runs: std.ArrayList(gizmos.GizmoLineRun) = .empty,
     gizmo_depth_verts: std.ArrayList(gizmos.GizmoVertex) = .empty,
     gizmo_xray_verts: std.ArrayList(gizmos.GizmoVertex) = .empty,
     gizmo_solid_verts: std.ArrayList(gizmos.GizmoVertex) = .empty,
@@ -129,6 +131,8 @@ pub const Renderer3D = struct {
         self.queued.deinit(self.allocator);
         self.uniform_scratch.deinit(self.allocator);
         self.texture_groups.deinit(self.allocator);
+        self.gizmo_depth_runs.deinit(self.allocator);
+        self.gizmo_xray_runs.deinit(self.allocator);
         self.gizmo_depth_verts.deinit(self.allocator);
         self.gizmo_xray_verts.deinit(self.allocator);
         self.gizmo_solid_verts.deinit(self.allocator);
@@ -295,6 +299,10 @@ pub const Renderer3D = struct {
         self.gizmo_depth_verts.clearRetainingCapacity();
         self.gizmo_xray_verts.clearRetainingCapacity();
         self.gizmo_solid_verts.clearRetainingCapacity();
+        self.gizmo_depth_runs.clearRetainingCapacity();
+        self.gizmo_xray_runs.clearRetainingCapacity();
+        try self.gizmo_depth_runs.appendSlice(self.allocator, params.depth_runs);
+        try self.gizmo_xray_runs.appendSlice(self.allocator, params.xray_runs);
         try self.gizmo_depth_verts.appendSlice(self.allocator, depth_lines);
         try self.gizmo_xray_verts.appendSlice(self.allocator, xray_lines);
         try self.gizmo_solid_verts.appendSlice(self.allocator, solid_tris);
@@ -483,6 +491,24 @@ pub const Renderer3D = struct {
 
     // ---------------------------------------------------------- gizmo passes
 
+    fn widestGizmoLine(self: *const Renderer3D) f32 {
+        var widest: f32 = if (self.gizmo_depth_runs.items.len + self.gizmo_xray_runs.items.len == 0) self.gizmo_line_width else 0;
+        for (self.gizmo_depth_runs.items) |run| widest = @max(widest, run.width);
+        for (self.gizmo_xray_runs.items) |run| widest = @max(widest, run.width);
+        return widest;
+    }
+
+    /// Expands `lines` with the width of each run. Vertices past the last run use the frame's `line_width`.
+    fn expandGizmoLines(self: *Renderer3D, lines: []const gizmos.GizmoVertex, runs: []const gizmos.GizmoLineRun, depth_bias: f32, input: *const frame.FrameInput) !void {
+        var rest = lines;
+        for (runs) |run| {
+            const n = @min(run.vertices, rest.len);
+            try gizmo_lines.appendExpandedGizmoQuads(self.allocator, &self.gizmo_quad_verts, rest[0..n], self.gizmo_view_proj, input.target.width, input.target.height, @max(run.width, 1), depth_bias);
+            rest = rest[n..];
+        }
+        try gizmo_lines.appendExpandedGizmoQuads(self.allocator, &self.gizmo_quad_verts, rest, self.gizmo_view_proj, input.target.width, input.target.height, self.gizmo_line_width, depth_bias);
+    }
+
     fn renderGizmos(self: *Renderer3D, input: *frame.FrameInput) !void {
         const depth_n = self.gizmo_depth_verts.items.len;
         const xray_n = self.gizmo_xray_verts.items.len;
@@ -498,15 +524,15 @@ pub const Renderer3D = struct {
         try ensureGizmoPipelines(gs, input.target.color_format);
 
         // Thick lines are expanded to screen-space quads and drawn with an identity matrix.
-        const thick = self.gizmo_line_width > 1.25;
+        const thick = self.widestGizmoLine() > 1.25;
         var depth_slice: []const gizmos.GizmoVertex = self.gizmo_depth_verts.items;
         var xray_slice: []const gizmos.GizmoVertex = self.gizmo_xray_verts.items;
         var draw_vp = self.gizmo_view_proj;
         if (thick) {
             self.gizmo_quad_verts.clearRetainingCapacity();
-            try gizmo_lines.appendExpandedGizmoQuads(self.allocator, &self.gizmo_quad_verts, self.gizmo_depth_verts.items, self.gizmo_view_proj, input.target.width, input.target.height, self.gizmo_line_width, self.gizmo_depth_bias);
+            try self.expandGizmoLines(self.gizmo_depth_verts.items, self.gizmo_depth_runs.items, self.gizmo_depth_bias, input);
             const depth_quads = self.gizmo_quad_verts.items.len;
-            try gizmo_lines.appendExpandedGizmoQuads(self.allocator, &self.gizmo_quad_verts, self.gizmo_xray_verts.items, self.gizmo_view_proj, input.target.width, input.target.height, self.gizmo_line_width, 0.0);
+            try self.expandGizmoLines(self.gizmo_xray_verts.items, self.gizmo_xray_runs.items, 0.0, input);
             depth_slice = self.gizmo_quad_verts.items[0..depth_quads];
             xray_slice = self.gizmo_quad_verts.items[depth_quads..];
             draw_vp = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };

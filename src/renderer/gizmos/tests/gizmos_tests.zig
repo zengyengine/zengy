@@ -83,3 +83,102 @@ test "gizmos axes, sphere, grid, dashed lines, and arrow styles work headlessly"
     svc.popConfig();
     try std.testing.expectEqual(gizmos.ArrowStyle.cone, svc.config.arrow.style);
 }
+
+fn expectNear(expected: [3]f32, actual: [3]f32) !void {
+    for (expected, actual) |e, a| try std.testing.expectApproxEqAbs(e, a, 1e-3);
+}
+
+test "gizmo groups switch, tint, move layers and nest" {
+    var svc = gizmos.GizmoService.init(std.testing.allocator);
+    defer svc.deinit();
+    const white = [4]f32{ 1, 1, 1, 1 };
+    try svc.defineGroup("physics", .{ .config = .{ .line = .{ .width = 5 } }, .depth = .always_on_top, .tint = .{ 1, 0.5, 0, 1 } });
+    try svc.defineGroup("physics", .{ .config = .{ .line = .{ .width = 6 } }, .depth = .always_on_top, .tint = .{ 1, 0.5, 0, 1 } });
+    try svc.defineGroup("inner", .{ .tint = .{ 0.5, 1, 1, 1 } });
+    try std.testing.expectEqual(@as(usize, 2), svc.groupNames().len);
+
+    svc.line(.{ 0, 0, 0 }, .{ 1, 0, 0 }, white);
+    svc.beginGroup("physics");
+    svc.line(.{ 0, 0, 0 }, .{ 1, 0, 0 }, white);
+    svc.beginGroup("inner");
+    svc.line(.{ 0, 0, 0 }, .{ 1, 0, 0 }, white);
+    svc.endGroup();
+    svc.endGroup();
+    svc.beginGroup("nobody defined this");
+    svc.line(.{ 0, 0, 0 }, .{ 1, 0, 0 }, white);
+    svc.endGroup();
+    try std.testing.expectEqual(@as(usize, 4), svc.depth_vertices.items.len);
+    try std.testing.expectEqual(@as(usize, 4), svc.xray_vertices.items.len);
+    try std.testing.expectEqual([4]f32{ 1, 0.5, 0, 1 }, svc.xray_vertices.items[0].color);
+    try std.testing.expectEqual([4]f32{ 0.5, 0.5, 0, 1 }, svc.xray_vertices.items[2].color);
+    try std.testing.expectEqualSlices(gizmos.GizmoLineRun, &.{ .{ .vertices = 2, .width = 6 }, .{ .vertices = 2, .width = 2 } }, svc.xray_runs.items);
+    try std.testing.expectEqualSlices(gizmos.GizmoLineRun, &.{.{ .vertices = 4, .width = 2 }}, svc.depth_runs.items);
+
+    // A hidden outer group hides the inner one and every primitive, arrow heads and text included.
+    try std.testing.expect(svc.setGroupEnabled("physics", false));
+    svc.beginGroup("physics");
+    svc.beginGroup("inner");
+    svc.arrow(.{ 0, 0, 0 }, .{ 1, 0, 0 }, white);
+    svc.text(.{ 0, 0, 0 }, 1, white, "hidden");
+    svc.cuboidSolidXray(.{ 0, 0, 0 }, .{ 1, 1, 1 }, white);
+    svc.endGroup();
+    svc.endGroup();
+    svc.endGroup(); // Unbalanced: ignored.
+    try std.testing.expectEqual(@as(usize, 4), svc.depth_vertices.items.len);
+    try std.testing.expectEqual(@as(usize, 0), svc.billboards.items.len + svc.solid_xray_vertices.items.len);
+    try std.testing.expect(svc.config.enabled);
+    try std.testing.expect(svc.removeGroup("physics"));
+    try std.testing.expect(!svc.setGroupEnabled("physics", true));
+}
+
+test "capsule surrounds its segment and a frustum matches its camera" {
+    var svc = gizmos.GizmoService.init(std.testing.allocator);
+    defer svc.deinit();
+    const color = [4]f32{ 1, 1, 1, 1 };
+    svc.capsule(.{ 0, 1, 0 }, .{ 0, 3, 0 }, 0.5, 16, color);
+    var low: f32 = 100;
+    var high: f32 = -100;
+    for (svc.depth_vertices.items) |v| {
+        low = @min(low, v.pos[1]);
+        high = @max(high, v.pos[1]);
+        // Every point is `radius` away from the segment.
+        const nearest = std.math.clamp(v.pos[1], 1, 3);
+        const dy = v.pos[1] - nearest;
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), @sqrt(v.pos[0] * v.pos[0] + dy * dy + v.pos[2] * v.pos[2]), 1e-4);
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), low, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.5), high, 1e-4);
+    // A segment of no length is a sphere, not NaN.
+    svc.capsule(.{ 0, 0, 0 }, .{ 0, 0, 0 }, 1, 8, color);
+    for (svc.depth_vertices.items) |v| for (v.pos) |value| try std.testing.expect(std.math.isFinite(value));
+
+    svc.depth_vertices.clearRetainingCapacity();
+    // Orthographic: x,y in [-2,2], z from -1 (depth 0) to -5 (depth 1).
+    const ortho = [16]f32{ 0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, -0.25, 0, 0, 0, -0.25, 1 };
+    try std.testing.expect(svc.frustum(ortho, color));
+    try std.testing.expectEqual(@as(usize, 24), svc.depth_vertices.items.len);
+    try expectNear(.{ -2, -2, -1 }, svc.depth_vertices.items[0].pos);
+    try expectNear(.{ -2, -2, -5 }, svc.depth_vertices.items[2].pos);
+    try std.testing.expect(!svc.frustum(@splat(0), color));
+    try std.testing.expectEqual(@as(usize, 24), svc.depth_vertices.items.len);
+}
+
+test "gizmo text faces the camera, aligns and wraps lines" {
+    var svc = gizmos.GizmoService.init(std.testing.allocator);
+    defer svc.deinit();
+    const color = [4]f32{ 1, 1, 1, 1 };
+    // 'L' is two segments from (0, cap) down to the baseline and 4 units right.
+    svc.textWith(.{ 1, 1, 1 }, color, "L", .{ .height = 0.6, .alignment = .left });
+    try std.testing.expectEqual(@as(usize, 0), svc.depth_vertices.items.len);
+    svc.expandBillboards(.{ 0, 0, 1 }, .{ 0, 1, 0 });
+    try std.testing.expectEqual(@as(usize, 4), svc.depth_vertices.items.len);
+    try expectNear(.{ 1, 1.6, 1 }, svc.depth_vertices.items[0].pos);
+    try expectNear(.{ 1, 1, 1.4 }, svc.depth_vertices.items[3].pos);
+    svc.expandBillboards(.{ 0, 0, 1 }, .{ 0, 1, 0 });
+    try std.testing.expectEqual(@as(usize, 4), svc.depth_vertices.items.len);
+
+    svc.depth_vertices.clearRetainingCapacity();
+    svc.textOriented(.{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, color, "\nL", .{ .height = 6, .alignment = .center });
+    try expectNear(.{ -2, -3, 0 }, svc.depth_vertices.items[0].pos);
+    try expectNear(.{ 2, -9, 0 }, svc.depth_vertices.items[3].pos);
+}
