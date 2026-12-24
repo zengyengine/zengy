@@ -100,6 +100,16 @@ const PluginCleanup = struct {
     }
 };
 
+/// Work that must change the world or resources from outside the schedule, such as edits that arrived from a tool.
+pub const FrameBoundaryHook = struct {
+    /// The hook is removed with this owner. Zero is the application.
+    owner_id: u64 = 0,
+    context: *anyopaque,
+    /// Runs on the app's thread at the start of `tick` and `tickFixed`, before any system. Systems are not executing,
+    /// so the world may be changed directly. It must not tick or shut down the app.
+    run: *const fn (context: *anyopaque, app: *App) void,
+};
+
 const PluginRegistration = struct {
     id: []const u8,
     remove_config: *const fn (*App) void,
@@ -238,6 +248,8 @@ pub const App = struct {
     active_plugin_owner_id: u64 = 0,
     active_plugin_hook_phase: PluginHookPhase = .none,
     plugin_cleanups: std.ArrayList(PluginCleanup) = .empty,
+    /// Run in registration order. Change it with `addFrameBoundaryHook` and `removeFrameBoundaryHooks`.
+    frame_hooks: std.ArrayList(FrameBoundaryHook) = .empty,
     pending_system_overrides: std.ArrayList(PendingSystemOverride) = .empty,
     plugin_registrations: std.ArrayList(PluginRegistration) = .empty,
     /// One entry per registered message channel type, advanced after every `tick`.
@@ -296,6 +308,7 @@ pub const App = struct {
         self.deinitPluginHost();
         self.modules.deinit();
         self.plugin_cleanups.deinit(self.allocator);
+        self.frame_hooks.deinit(self.allocator);
         self.clearPendingSystemOverrides();
         self.pending_system_overrides.deinit(self.allocator);
         self.plugin_registrations.deinit(self.allocator);
@@ -618,6 +631,7 @@ pub const App = struct {
         _ = self.observers.unsubscribeByOwner(owner_id);
         _ = self.types.unregisterByOwner(owner_id);
         _ = self.introspection.unregisterByOwner(owner_id);
+        _ = self.removeFrameBoundaryHooks(owner_id);
         if (self.resources.get(metrics_mod.MetricsRegistry)) |registry| _ = registry.unregisterByOwner(owner_id);
         var i = self.plugin_cleanups.items.len;
         while (i > 0) {
@@ -656,6 +670,36 @@ pub const App = struct {
             .context = context,
             .callback = callback,
         });
+    }
+
+    /// Adds a hook that runs before every frame. `hook.context` must stay valid until the hook is removed. Without an
+    /// owner, a hook added while a plugin is built or started belongs to that plugin.
+    pub fn addFrameBoundaryHook(self: *App, hook: FrameBoundaryHook) !void {
+        var owned = hook;
+        if (owned.owner_id == 0) owned.owner_id = self.active_plugin_owner_id;
+        try self.frame_hooks.append(self.allocator, owned);
+    }
+
+    /// Removes the hooks of one owner and returns how many there were. Zero is ignored.
+    pub fn removeFrameBoundaryHooks(self: *App, owner_id: u64) usize {
+        if (owner_id == 0) return 0;
+        const before = self.frame_hooks.items.len;
+        var i = before;
+        while (i > 0) {
+            i -= 1;
+            if (self.frame_hooks.items[i].owner_id == owner_id) _ = self.frame_hooks.orderedRemove(i);
+        }
+        return before - self.frame_hooks.items.len;
+    }
+
+    fn runFrameBoundary(self: *App) void {
+        _ = self.introspection.applyQueued(self);
+        // By index: a hook may add or remove hooks.
+        var i: usize = 0;
+        while (i < self.frame_hooks.items.len) : (i += 1) {
+            const hook = self.frame_hooks.items[i];
+            hook.run(hook.context, self);
+        }
     }
 
     /// Returns the application's `MetricsRegistry` resource, inserting an empty one when there is none. The registry
@@ -1375,7 +1419,7 @@ pub const App = struct {
         if (self.state != .running) return error.InvalidAppState;
 
         // Before any system, so every system of the frame sees the same values.
-        _ = self.introspection.applyQueued(self);
+        self.runFrameBoundary();
 
         // Copied, so removing the probe during the frame cannot unbalance it. Ends after child removals are flushed.
         const frame_probe = self.scheduler.probe;
@@ -1423,7 +1467,7 @@ pub const App = struct {
         if (self.state != .running) return error.InvalidAppState;
 
         // Before any system, so every system of the frame sees the same values.
-        _ = self.introspection.applyQueued(self);
+        self.runFrameBoundary();
 
         // Copied, so removing the probe during the frame cannot unbalance it. Ends after child removals are flushed.
         const frame_probe = self.scheduler.probe;

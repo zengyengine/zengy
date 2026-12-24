@@ -93,6 +93,8 @@ pub const allocateRuntimeOwner = @import("core/runtime_owner.zig").allocate;
 
 pub const App = app.App;
 pub const AppConfig = app.AppConfig;
+/// Work that runs before every frame, outside the schedule.
+pub const FrameBoundaryHook = app.FrameBoundaryHook;
 pub const AppState = app.AppState;
 
 pub const World = world.World;

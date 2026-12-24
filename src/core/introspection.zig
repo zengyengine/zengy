@@ -67,6 +67,8 @@ pub const TypeInfo = struct {
     /// What remote tools and scripts may see.
     remote_descriptor: *const reflection.native.TypeDescriptor,
     type_key: u64,
+    /// Pool of a component. Null for resources.
+    component_type_id: ?world_mod.ComponentTypeId,
     ops: *const Ops,
 
     /// Descriptor of the fields in `view`.
@@ -166,6 +168,7 @@ pub const Registry = struct {
             .descriptor = reflection.native.describe(T),
             .remote_descriptor = reflection.native.describeScript(T),
             .type_key = key,
+            .component_type_id = if (kind == .component) world_mod.World.comptimeTypeId(T) else null,
             .ops = opsFor(T, kind),
         });
     }

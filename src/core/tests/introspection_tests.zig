@@ -179,6 +179,33 @@ test "edits from systems wait for the next frame boundary" {
     // Left queued on purpose: `deinit` frees it.
 }
 
+const HookPlugin = struct {
+    pub const id = "test.hook";
+    var runs: u32 = 0;
+    pub fn build(app: *engine.App) !void {
+        try app.addFrameBoundaryHook(.{ .context = &runs, .run = run });
+    }
+    fn run(context: *anyopaque, app: *engine.App) void {
+        const count: *u32 = @ptrCast(@alignCast(context));
+        count.* += 1;
+        std.debug.assert(!app.scheduler.isExecuting());
+        _ = app.world.spawn() catch unreachable;
+    }
+};
+
+test "frame boundary hooks run before systems and leave with their plugin" {
+    HookPlugin.runs = 0;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(HookPlugin);
+    try app.tick(0.016);
+    try app.tickFixed();
+    try testing.expectEqual(@as(u32, 2), HookPlugin.runs);
+    try testing.expectEqual(@as(usize, 2), app.world.entity_count);
+    app.shutdown();
+    try testing.expectEqual(@as(usize, 0), app.frame_hooks.items.len);
+}
+
 test "a watch reports the changed paths" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
