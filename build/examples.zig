@@ -461,7 +461,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             b.getInstallStep().dependOn(&install_sdl3_dll.step);
         }
     }
-        const run_visual_hello = addVisualRun(b, target, visual_hello_exe, wgpu_missing);
+    const run_visual_hello = addVisualRun(b, target, visual_hello_exe, wgpu_missing);
     const run_visual_hello_step = b.step("run-visual-hello", "Open the native SDL3 hello window (D1)");
     run_visual_hello_step.dependOn(&run_visual_hello.step);
 
@@ -661,7 +661,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // compiler/type errors in the test fixture must still fail CI.
     wgpu_examples_step.dependOn(&vfx_gpu_tests.step);
     wgpu_examples_step.dependOn(&gallery_gpu_tests.step);
-
 
     const visual_wgpu_mod = b.createModule(.{
         .root_source_file = b.path("examples/visual-wgpu/main.zig"),
