@@ -179,6 +179,37 @@ test "edits from systems wait for the next frame boundary" {
     // Left queued on purpose: `deinit` frees it.
 }
 
+fn queueEdits(app: *engine.App, failures: *std.atomic.Value(u32)) void {
+    for (0..edits_per_thread) |i| {
+        _ = app.introspection.queuePatch(.{ .resource = "test.Weather" }, .local, &.{
+            .{ .path = "rain", .value = .{ .float = @as(f64, @floatFromInt(i)) / edits_per_thread } },
+        }) catch {
+            _ = failures.fetchAdd(1, .monotonic);
+        };
+    }
+}
+const edits_per_thread = 50;
+
+test "edits may be queued from other threads while frames run" {
+    var app = engine.App.init(std.heap.smp_allocator, .{});
+    defer app.deinit();
+    try app.registerReflectedResource(Weather);
+    try app.resources.insert(Weather, .{});
+    var failures: std.atomic.Value(u32) = .init(0);
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, queueEdits, .{ &app, &failures });
+    for (0..20) |_| try app.tick(0.001);
+    for (threads) |thread| thread.join();
+    try app.tick(0.001);
+    // The queue holds more than all threads send, so no edit may be lost, and every one is valid.
+    try testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), app.diagnostics.count());
+    const last = try app.introspection.queuePatch(.{ .resource = "test.Weather" }, .local, &.{.{ .path = "rain", .value = .{ .float = 1 } }});
+    try testing.expectEqual(@as(u64, threads.len * edits_per_thread + 1), last);
+    try app.tick(0.001);
+    try testing.expectEqual(@as(f32, 1), app.resources.get(Weather).?.rain);
+}
+
 const HookPlugin = struct {
     pub const id = "test.hook";
     var runs: u32 = 0;

@@ -681,6 +681,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
     }, null);
 
+    // Has no dependencies, so its in-file test runs with the file as root.
+    addModuleTest(b, rendering_tests_step, "src/renderer/gizmos/stroke_font.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gizmos/tests/gizmos_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "camera", .mod = camera_mod },

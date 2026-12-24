@@ -143,6 +143,8 @@ test "tracking allocator counts live and peak bytes" {
     try testing.expect(during.peak_bytes >= 400);
     try testing.expect(during.live_bytes >= 300 and during.live_bytes < during.peak_bytes);
     try testing.expectEqual(@as(u64, 1), during.liveBlocks());
+    tracking.resetPeak();
+    try testing.expectEqual(during.live_bytes, tracking.counters().peak_bytes);
     list.deinit(a);
     try testing.expectEqual(@as(usize, 0), tracking.counters().live_bytes);
     try testing.expectEqual(@as(u64, 0), tracking.counters().liveBlocks());

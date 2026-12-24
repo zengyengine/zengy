@@ -163,6 +163,19 @@ test "capsule surrounds its segment and a frustum matches its camera" {
     try std.testing.expectEqual(@as(usize, 24), svc.depth_vertices.items.len);
 }
 
+test "cylinder keeps its radius between two flat caps" {
+    var svc = gizmos.GizmoService.init(std.testing.allocator);
+    defer svc.deinit();
+    svc.cylinder(.{ 1, 0, 0 }, .{ 1, 0, 4 }, 0.5, 12, .{ 1, 1, 1, 1 });
+    // Two caps of 12 segments and four lines along the side.
+    try std.testing.expectEqual(@as(usize, (12 * 2 + 4) * 2), svc.depth_vertices.items.len);
+    for (svc.depth_vertices.items) |v| {
+        const x = v.pos[0] - 1;
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), @sqrt(x * x + v.pos[1] * v.pos[1]), 1e-4);
+        try std.testing.expect(@abs(v.pos[2]) < 1e-4 or @abs(v.pos[2] - 4) < 1e-4);
+    }
+}
+
 test "gizmo text faces the camera, aligns and wraps lines" {
     var svc = gizmos.GizmoService.init(std.testing.allocator);
     defer svc.deinit();
