@@ -4743,8 +4743,10 @@ pub const PbrRenderer = struct {
 
         // Allow third-party HDR VFX after temporal effects but before the bloom threshold.
         // This is the preferred point for emissive particles/ribbons that must glow.
-        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Bloom", .before_bloom, scene, depth_view);
+        // Transparent draw providers are scene content, so they land before every `.before_bloom`
+        // pass and hook: a distortion or composite pass at that point sees them.
         try self.recordPrismPhase(input, prism_frame, .transparent, scene, depth_view);
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Bloom", .before_bloom, scene, depth_view);
         try self.executePrismPoint(input, prism_frame, .before_bloom, scene, depth_view);
 
         // 5. Bloom: downsample chain, then additive upsample back to the first level.

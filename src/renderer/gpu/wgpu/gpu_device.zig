@@ -1080,8 +1080,9 @@ fn beginRenderPass(self: *Device, encoder: c.WGPUCommandEncoder, desc: gpu.Rende
     native.colorAttachments = &colors;
     if (desc.depth) |d| {
         depth_native.view = (self.views.get(d.view) orelse return error.InvalidHandle).raw;
-        depth_native.depthLoadOp = loadOp(d.depth_load);
-        depth_native.depthStoreOp = storeOp(d.depth_store);
+        // WebGPU forbids load/store operations on a read-only attachment.
+        depth_native.depthLoadOp = if (d.read_only) c.WGPULoadOp_Undefined else loadOp(d.depth_load);
+        depth_native.depthStoreOp = if (d.read_only) c.WGPUStoreOp_Undefined else storeOp(d.depth_store);
         depth_native.depthClearValue = d.depth_clear;
         depth_native.depthReadOnly = @intFromBool(d.read_only);
         depth_native.stencilLoadOp = c.WGPULoadOp_Undefined;
