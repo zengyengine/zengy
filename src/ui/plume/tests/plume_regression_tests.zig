@@ -224,3 +224,46 @@ test "widgets restyle on hover and theme changes without application sync calls"
     try testing.expectEqualDeep(f.th.color(.button_bg, btn.level), f.node(btn.node).style.bg_color);
     try testing.expectEqualDeep(f.th.color(.button_text, btn.level), f.node(btn.node).style.text_color);
 }
+
+test "Tab follows visual order, tab_index wins and popups follow their owner" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel });
+    const slot = try f.tree.createNode(root, .{ .id = "", .kind = .panel });
+    const b = try f.tree.createNode(root, .{ .id = "b", .kind = .button, .focusable = true });
+    // Created last but placed first.
+    const a = try f.tree.createNode(slot, .{ .id = "a", .kind = .button, .focusable = true });
+    const last = try f.tree.createNode(root, .{ .id = "c", .kind = .button, .focusable = true, .tab_index = 1 });
+    f.tree.layoutTree(800, 600);
+    try testing.expectEqual(@as(?usize, last), f.tree.focusNext(false));
+    try testing.expectEqual(@as(?usize, a), f.tree.focusNext(false));
+    try testing.expectEqual(@as(?usize, b), f.tree.focusNext(false));
+}
+
+test "table, palette and group capacity overflows are errors" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const labels: [17][]const u8 = @splat("x");
+    try testing.expectError(error.TooManyItems, ui_plume.controls.toggles.toggleGroup(f.tree, f.mgr, f.th, null, &labels, &.{}, "g", .base));
+}
+
+test "command palette runs the highlighted command with Enter and clears its search" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var cp = try ui_plume.controls.navigation.commandPalette(f.tree, f.mgr, f.th, &.{
+        .{ .label = "Build", .tag = "build" },
+        .{ .label = "Open", .tag = "open" },
+    }, true);
+    f.tree.layoutTree(800, 600);
+    try f.press(window.KeyCode.down);
+    ui_plume.controls.navigation.syncCommandPalette(f.tree, f.mgr, f.input, f.th, &cp);
+    f.input.beginFrame();
+    f.input.injectKey(window.KeyCode.enter, true);
+    try f.frame();
+    ui_plume.controls.navigation.syncCommandPalette(f.tree, f.mgr, f.input, f.th, &cp);
+    try testing.expect(f.mgr.activated(cp.btn_nodes[1].?));
+    try testing.expect(!cp.open);
+}

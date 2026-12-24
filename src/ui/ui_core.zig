@@ -2084,33 +2084,44 @@ pub const UiTree = struct {
     /// is open focus is confined to it. Any number of focusable nodes is supported.
     pub fn focusNext(self: *UiTree, reverse: bool) ?usize {
         const modal = self.activeModalRoot();
-        var count: usize = 0;
-        var cur_pos: ?usize = null;
-        for (self.nodes.items, 0..) |_, idx| {
-            if (!self.isFocusCandidate(idx, modal)) continue;
-            if (self.focused_node == idx) cur_pos = count;
-            count += 1;
+        var order: std.ArrayList(usize) = .empty;
+        defer order.deinit(self.allocator);
+        for (self.roots.items) |root| {
+            if (self.nodes.items[root].owner != null) continue;
+            self.appendFocusOrder(root, modal, &order, 0) catch return null;
         }
-        if (count == 0) return null;
-
-        const next_pos: usize = if (cur_pos) |cp| blk: {
-            if (reverse) {
-                break :blk if (cp == 0) count - 1 else cp - 1;
-            } else {
-                break :blk (cp + 1) % count;
+        if (order.items.len == 0) return null;
+        // Positive `tab_index` values come first in ascending order; the rest keep visual order.
+        std.mem.sort(usize, order.items, self, struct {
+            fn lessThan(tree: *UiTree, a: usize, b: usize) bool {
+                return tabRank(tree.nodes.items[a].tab_index) < tabRank(tree.nodes.items[b].tab_index);
             }
-        } else (if (reverse) count - 1 else 0);
+        }.lessThan);
 
-        var pos: usize = 0;
-        for (self.nodes.items, 0..) |_, idx| {
-            if (!self.isFocusCandidate(idx, modal)) continue;
-            if (pos == next_pos) {
-                self.setFocus(idx, true);
-                return idx;
-            }
-            pos += 1;
+        const cur = if (self.focused_node) |f| std.mem.indexOfScalar(usize, order.items, f) else null;
+        const len = order.items.len;
+        const next = if (cur) |c| (if (reverse) (c + len - 1) % len else (c + 1) % len) else if (reverse) len - 1 else 0;
+        const idx = order.items[next];
+        self.setFocus(idx, true);
+        return idx;
+    }
+
+    fn tabRank(tab_index: i32) u32 {
+        return if (tab_index > 0) @intCast(tab_index) else std.math.maxInt(u32);
+    }
+
+    /// Appends focusable nodes in tree order, visiting popups right after their owner.
+    fn appendFocusOrder(self: *UiTree, idx: usize, modal: ?usize, out: *std.ArrayList(usize), depth: usize) !void {
+        if (depth > self.nodes.items.len) return;
+        const n = &self.nodes.items[idx];
+        if (!n.alive) return;
+        // A negative `tab_index` leaves the node focusable by pointer only.
+        if (n.tab_index >= 0 and self.isFocusCandidate(idx, modal)) try out.append(self.allocator, idx);
+        for (n.children.items) |c| try self.appendFocusOrder(c, modal, out, depth + 1);
+        for (self.roots.items) |root| {
+            const owner = self.nodes.items[root].owner orelse continue;
+            if (self.resolveId(owner) == idx) try self.appendFocusOrder(root, modal, out, depth + 1);
         }
-        return null;
     }
 
     /// Scrolls the nearest scrollable ancestor containing `(px, py)`.

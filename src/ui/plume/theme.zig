@@ -162,6 +162,12 @@ pub fn toneRef(tone: StatusTone, part: TonePart, level: SurfaceLevel) u32 {
     return (ref_tone << 24) | (a << 8) | @as(u32, @intCast(@backingInt(level)));
 }
 
+/// Surface level stored in a theme reference, or `null` for a literal colour.
+pub fn refLevel(value: u32) ?SurfaceLevel {
+    if (value == 0) return null;
+    return std.enums.fromInt(SurfaceLevel, @as(usize, value & 0xff));
+}
+
 /// Surface level for a widget that did not ask for one: one step above the nearest
 /// container surface, or `.higher` outside any container.
 pub fn inheritedLevel(tree: *const ui_core.UiTree, parent: ?usize) SurfaceLevel {

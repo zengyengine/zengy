@@ -415,22 +415,24 @@ pub fn progressBar(
 
 /// Updates `progressBar` fill width for determinate progress in `[0, 1]`.
 pub fn setProgress(tree: *ui_core.UiTree, pb: ProgressBarHandles, progress_0_1: f32) void {
-    const t_idx = tree.resolveId(pb.track) orelse return;
     const f_idx = tree.resolveId(pb.fill) orelse return;
     const p = std.math.clamp(progress_0_1, 0.0, 1.0);
-    const track_w = @max(@as(f32, 120.0), tree.nodes.items[t_idx].layout.width);
     tree.nodes.items[f_idx].style.left = 0;
-    tree.nodes.items[f_idx].style.width = track_w * p;
+    tree.nodes.items[f_idx].style.width_spec = .{ .percent = p * 100.0 };
+    tree.markLayoutDirty();
 }
 
 /// Updates `progressBar` in indeterminate marquee mode using `phase_0_1` in `[0, 1)`.
 pub fn setIndeterminateProgress(tree: *ui_core.UiTree, pb: ProgressBarHandles, phase_0_1: f32) void {
     const t_idx = tree.resolveId(pb.track) orelse return;
     const f_idx = tree.resolveId(pb.fill) orelse return;
-    const track_w = @max(@as(f32, 120.0), tree.nodes.items[t_idx].layout.width);
+    // Before the first layout the track width is unknown.
+    const laid_out = tree.nodes.items[t_idx].layout.width;
+    const track_w: f32 = if (laid_out > 0) laid_out else 120.0;
     const bar_w = track_w * 0.28;
     const travel = @max(@as(f32, 0.0), track_w - bar_w);
     tree.nodes.items[f_idx].style.left = @mod(phase_0_1, 1.0) * travel;
+    tree.nodes.items[f_idx].style.width_spec = null;
     tree.nodes.items[f_idx].style.width = bar_w;
 }
 

@@ -197,8 +197,21 @@ pub fn syncSlider(
     tree.nodes.items[r_idx].style.bg_color = th.color(if (active) .slider_bg_hover else .slider_bg, meta.level);
     tree.nodes.items[f_idx].style.bg_color = th.color(if (active) .slider_bar_hover else .slider_bar, meta.level);
 
-    var buf: [32]u8 = undefined;
-    const txt = std.fmt.bufPrint(&buf, "{d:.2}", .{sl.value}) catch "0.00";
+    var buf: [64]u8 = undefined;
+    const txt = switch (meta.precision) {
+        0 => std.fmt.bufPrint(&buf, "{d:.0}", .{sl.value}),
+        1 => std.fmt.bufPrint(&buf, "{d:.1}", .{sl.value}),
+        2 => std.fmt.bufPrint(&buf, "{d:.2}", .{sl.value}),
+        3 => std.fmt.bufPrint(&buf, "{d:.3}", .{sl.value}),
+        else => std.fmt.bufPrint(&buf, "{d:.4}", .{sl.value}),
+    } catch std.fmt.bufPrint(&buf, "{e}", .{sl.value}) catch "";
+    if (tree.nodes.items[r_idx].disabled) {
+        tree.nodes.items[r_idx].style.bg_color = th.color(.slider_bg, meta.level);
+        tree.nodes.items[f_idx].style.bg_color = th.color(.button_bg_disabled, meta.level);
+        tree.nodes.items[l_idx].style.text_color = th.color(.button_text_disabled, meta.level);
+        tree.setNodeText(l_idx, txt) catch {};
+        return;
+    }
     tree.setNodeText(l_idx, txt) catch {};
 }
 
@@ -369,13 +382,14 @@ pub fn numberInput(
 pub fn syncTextInput(tree: *ui_core.UiTree, th: *const theme.UiTheme, node_id: ui_core.UiNodeId) void {
     const idx = tree.resolveId(node_id) orelse return;
     const n = &tree.nodes.items[idx];
-    n.style.bg_color = th.color(if (n.hovered) .field_bg_hover else .field_bg, .higher);
+    const level = theme.refLevel(n.style.bg_ref) orelse .higher;
+    n.style.bg_color = th.color(if (n.hovered) .field_bg_hover else .field_bg, level);
     n.style.border_color = if (n.focused)
-        th.color(.focus_ring, .higher)
+        th.color(.focus_ring, level)
     else if (n.hovered)
-        ui_widgets.color.lighter(th.color(.field_border, .higher), 0.25)
+        ui_widgets.color.lighter(th.color(.field_border, level), 0.25)
     else
-        th.color(.field_border, .higher);
+        th.color(.field_border, level);
 }
 
 /// Synchronizes a `NumberInput` display string and editing/hover highlight.

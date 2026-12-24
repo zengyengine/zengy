@@ -31,5 +31,12 @@ existing nodes, and that popups had no relation to the widget that opened them.
 - `ButtonProps.level`, `TextInputProps.level`, `SliderProps.level`, toggle and accordion properties
   are optional (`null` by default). Code that read these fields must handle `null`.
 - `ToastEntry` and `menu_item`/`menu_trigger` behaviors gained fields with defaults.
+- `table`, `toggleGroup`, `tabStrip`, `breadcrumb` and `commandPalette` return `TooMany*` errors
+  instead of silently dropping entries (limits: 128 rows, 16 columns/items, 64 commands).
+- `syncCommandPalette` takes a mutable `WidgetManager`: `Enter` emits `.activate` for the
+  highlighted command.
+- Tab traversal follows visual tree order; positive `tab_index` values come first and negative ones
+  are skipped.
+- Drag steps of `numberInput` follow `step` even below `0.1`.
 
 Existing `sync*` calls remain valid and idempotent.

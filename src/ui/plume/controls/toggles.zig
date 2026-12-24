@@ -375,11 +375,9 @@ pub fn syncToggleStyle(
             tree.nodes.items[b_idx].style.border_widths = if (!root.disabled and root.hovered) .{ 2, 2, 2, 2 } else .{ 1, 1, 1, 1 };
             tree.nodes.items[m_idx].style.left = if (root.checked) w * 0.5 else 2.0;
             tree.nodes.items[m_idx].style.bg_color = if (root.disabled)
-                .{ .r = 0.50, .g = 0.51, .b = 0.53, .a = 0.7 }
-            else if (root.hovered or root.checked)
-                .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 }
+                th.color(.button_text_disabled, meta.level)
             else
-                .{ .r = 0.76, .g = 0.76, .b = 0.78, .a = 1.0 };
+                th.color(.switch_slide, meta.level);
         },
         .disclosure => {
             if (tree.nodes.items[m_idx].paint_extra == .icon) {
@@ -550,8 +548,8 @@ pub fn accordion(
 /// Handles for a multi-select `ToggleGroup` segmented bar (up to 8 segments).
 pub const ToggleGroupHandles = struct {
     root: usize,
-    items: [8]?ui_core.UiNodeId = @splat(null),
-    active: [8]bool = @splat(false),
+    items: [16]?ui_core.UiNodeId = @splat(null),
+    active: [16]bool = @splat(false),
     count: usize = 0,
     level: theme.SurfaceLevel = .higher,
 };
@@ -567,6 +565,7 @@ pub fn toggleGroup(
     tag: []const u8,
     level: theme.SurfaceLevel,
 ) !ToggleGroupHandles {
+    if (labels.len > 16) return error.TooManyItems;
     const root = try tree.createNode(parent, .{
         .id = "",
         .kind = .panel,
@@ -583,7 +582,7 @@ pub fn toggleGroup(
         },
     });
     var handles = ToggleGroupHandles{ .root = root, .level = level };
-    const n = @min(labels.len, 8);
+    const n = labels.len;
     handles.count = n;
     for (0..n) |i| {
         const on = if (i < initial_active.len) initial_active[i] else false;

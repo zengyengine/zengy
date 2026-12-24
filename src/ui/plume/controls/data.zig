@@ -27,13 +27,18 @@ pub const TableOptions = struct {
     level: theme.SurfaceLevel = .base,
 };
 
+/// Columns a `table` can hold.
+pub const max_columns = 16;
+/// Rows a `table` can hold; larger data sets belong in a virtualized list.
+pub const max_rows = 128;
+
 /// Handles for a sortable, scrollable, customizable `Table` / `DataGrid` (up to 8 columns, 32 rows).
 pub const TableHandles = struct {
     root: usize,
     scroll_idx: usize,
-    header_btns: [8]?ui_core.UiNodeId = @splat(null),
-    row_nodes: [32]?ui_core.UiNodeId = @splat(null),
-    cell_nodes: [32][8]?ui_core.UiNodeId = @splat(@as([8]?ui_core.UiNodeId, @splat(null))),
+    header_btns: [max_columns]?ui_core.UiNodeId = @splat(null),
+    row_nodes: [max_rows]?ui_core.UiNodeId = @splat(null),
+    cell_nodes: [max_rows][max_columns]?ui_core.UiNodeId = @splat(@as([max_columns]?ui_core.UiNodeId, @splat(null))),
     col_count: usize = 0,
     row_count: usize = 0,
     sort_col: ?usize = null,
@@ -53,6 +58,8 @@ pub fn table(
     opts: TableOptions,
     tag: []const u8,
 ) !TableHandles {
+    if (columns.len > max_columns) return error.TooManyColumns;
+    if (rows.len > max_rows) return error.TooManyRows;
     const level = opts.level;
     const hdr_lvl: theme.SurfaceLevel = if (level == .base) .higher else .highest;
     const root = try tree.createNode(parent, .{
@@ -90,8 +97,8 @@ pub fn table(
     var handles = TableHandles{
         .root = root,
         .scroll_idx = 0,
-        .col_count = @min(columns.len, 8),
-        .row_count = @min(rows.len, 32),
+        .col_count = columns.len,
+        .row_count = rows.len,
         .opts = opts,
     };
     for (0..handles.col_count) |ci| {
@@ -275,7 +282,7 @@ pub fn syncTable(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManager, th
                             if (sel == j) tbl.selected_row = j + 1 else if (sel == j + 1) tbl.selected_row = j;
                         }
                         std.mem.swap(?ui_core.UiNodeId, &tbl.row_nodes[j], &tbl.row_nodes[j + 1]);
-                        std.mem.swap([8]?ui_core.UiNodeId, &tbl.cell_nodes[j], &tbl.cell_nodes[j + 1]);
+                        std.mem.swap([max_columns]?ui_core.UiNodeId, &tbl.cell_nodes[j], &tbl.cell_nodes[j + 1]);
                         std.mem.swap(usize, &children.items[j], &children.items[j + 1]);
                     }
                 }

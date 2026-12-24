@@ -55,7 +55,7 @@ pub fn menubarMenu(
 /// Handles for a clickable `Breadcrumb` trail (`Assets > Characters > Hero.gltf`).
 pub const BreadcrumbHandles = struct {
     root: usize,
-    items: [12]?ui_core.UiNodeId = @splat(null),
+    items: [16]?ui_core.UiNodeId = @splat(null),
     count: usize = 0,
 };
 
@@ -69,6 +69,7 @@ pub fn breadcrumb(
     tag: []const u8,
     level: theme.SurfaceLevel,
 ) !BreadcrumbHandles {
+    if (segments.len > 16) return error.TooManyItems;
     const root = try tree.createNode(parent, .{
         .id = "",
         .kind = .panel,
@@ -82,7 +83,7 @@ pub fn breadcrumb(
         },
     });
     var handles = BreadcrumbHandles{ .root = root };
-    const n = @min(segments.len, 12);
+    const n = segments.len;
     handles.count = n;
     for (0..n) |i| {
         if (i > 0) {
@@ -128,11 +129,14 @@ pub const CommandEntry = struct {
 pub const CommandPaletteHandles = struct {
     backdrop: ui_core.UiNodeId,
     search_input: ui_core.UiNodeId,
-    row_nodes: [24]?ui_core.UiNodeId = @splat(null),
-    btn_nodes: [24]?ui_core.UiNodeId = @splat(null),
+    row_nodes: [64]?ui_core.UiNodeId = @splat(null),
+    btn_nodes: [64]?ui_core.UiNodeId = @splat(null),
     count: usize = 0,
     dismiss_on_outside: bool = true,
     open: bool = false,
+    /// Position of the keyboard highlight among the visible commands.
+    highlighted: usize = 0,
+    was_open: bool = false,
 };
 
 /// Creates a centered `CommandPalette` modal (`Ctrl+K` to toggle, real-time fuzzy filter, `Esc` to close).
@@ -143,6 +147,7 @@ pub fn commandPalette(
     entries: []const CommandEntry,
     visible: bool,
 ) !CommandPaletteHandles {
+    if (entries.len > 64) return error.TooManyItems;
     const backdrop_idx = try tree.createNode(null, .{
         .id = "",
         .kind = .panel,
@@ -199,7 +204,7 @@ pub fn commandPalette(
         .search_input = search_id,
         .open = visible,
     };
-    const n = @min(entries.len, 24);
+    const n = entries.len;
     handles.count = n;
     for (0..n) |i| {
         const e = entries[i];
@@ -252,15 +257,19 @@ pub fn commandPalette(
 /// Handles `Ctrl+K` toggle, `Esc` dismiss, and real-time fuzzy filtering on `CommandPalette`.
 pub fn syncCommandPalette(
     tree: *ui_core.UiTree,
-    mgr: *const ui_widgets.WidgetManager,
+    mgr: *ui_widgets.WidgetManager,
     input: *const window.InputService,
     th: *const theme.UiTheme,
     cp: *CommandPaletteHandles,
 ) void {
     if (input.modifiers.ctrl and input.wasKeyPressed(window.KeyCode.a + 10)) { // 'K' = 4 + 10 = 14
         cp.open = !cp.open;
-        if (cp.open) {
-            if (tree.resolveId(cp.search_input)) |si| tree.setFocus(si, false);
+    }
+    if (cp.open and !cp.was_open) {
+        cp.highlighted = 0;
+        if (tree.resolveId(cp.search_input)) |si| {
+            tree.setNodeText(si, "") catch {};
+            tree.setFocus(si, false);
         }
     }
     if (cp.open and input.wasKeyPressed(window.KeyCode.escape)) cp.open = false;
@@ -274,6 +283,30 @@ pub fn syncCommandPalette(
 
     if (cp.open) {
         const query = if (tree.resolveId(cp.search_input)) |si| tree.nodes.items[si].text else "";
+        var matches: [64]usize = undefined;
+        var match_count: usize = 0;
+        for (0..cp.count) |i| {
+            const bid = cp.btn_nodes[i] orelse continue;
+            const bi = tree.resolveId(bid) orelse continue;
+            if (!fuzzyMatch(tree.nodes.items[bi].text, query)) continue;
+            matches[match_count] = i;
+            match_count += 1;
+        }
+        if (match_count > 0) {
+            if (input.wasKeyPressed(window.KeyCode.down)) cp.highlighted = (cp.highlighted + 1) % match_count;
+            if (input.wasKeyPressed(window.KeyCode.up)) cp.highlighted = (cp.highlighted + match_count - 1) % match_count;
+            cp.highlighted = @min(cp.highlighted, match_count - 1);
+        }
+        const active: ?usize = if (match_count > 0) matches[cp.highlighted] else null;
+        // `Enter` in the search field runs the highlighted command, reported like a click.
+        const searching = tree.focused_node != null and tree.focused_node == tree.resolveId(cp.search_input);
+        if (searching and input.wasKeyPressed(window.KeyCode.enter)) {
+            if (active) |i| {
+                const bid = cp.btn_nodes[i].?;
+                const tag = if (mgr.findByNode(bid)) |b| b.tag else "";
+                mgr.event_queue.push(.{ .node = bid, .tag = tag, .payload = .{ .activate = {} } }) catch {};
+            }
+        }
         for (0..cp.count) |i| {
             if (cp.row_nodes[i]) |rid| {
                 if (tree.resolveId(rid)) |ri| {
@@ -285,7 +318,7 @@ pub fn syncCommandPalette(
                     tree.nodes.items[ri].style.visible = vis;
                     if (cp.btn_nodes[i]) |bid| {
                         if (tree.resolveId(bid)) |bi| {
-                            tree.nodes.items[ri].style.bg_color = if (tree.nodes.items[bi].hovered)
+                            tree.nodes.items[ri].style.bg_color = if (tree.nodes.items[bi].hovered or active == i)
                                 th.color(.item_hover, .floating)
                             else
                                 .{ .r = 0, .g = 0, .b = 0, .a = 0 };
@@ -305,6 +338,7 @@ pub fn syncCommandPalette(
     }
 
     if (tree.resolveId(cp.backdrop)) |bi| tree.nodes.items[bi].style.visible = cp.open;
+    cp.was_open = cp.open;
 }
 
 fn fuzzyMatch(haystack: []const u8, query: []const u8) bool {

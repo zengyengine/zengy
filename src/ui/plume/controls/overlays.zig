@@ -270,15 +270,16 @@ pub fn listRow(
 
 /// Synchronizes list row selection, hover highlight, and hover border.
 pub fn syncListRow(tree: *ui_core.UiTree, th: *const theme.UiTheme, row_id: ui_core.UiNodeId) void {
+    const level = theme.inheritedLevel(tree, tree.resolveId(row_id));
     const idx = tree.resolveId(row_id) orelse return;
     const n = &tree.nodes.items[idx];
     n.style.bg_color = if (n.selected)
-        th.color(.item_selected, .higher)
+        th.color(.item_selected, level)
     else if (n.hovered)
-        th.color(.item_hover, .higher)
+        th.color(.item_hover, level)
     else
         .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-    n.style.border_color = if (n.hovered) th.color(.field_border, .higher) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    n.style.border_color = if (n.hovered) th.color(.field_border, level) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
     n.style.border_widths = if (n.hovered) .{ 1, 1, 1, 1 } else .{ 0, 0, 0, 0 };
 }
 

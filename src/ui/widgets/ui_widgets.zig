@@ -46,6 +46,8 @@ pub const BehaviorKind = union(enum) {
         thumb_node: ?ui_core.UiNodeId = null,
         auto_update: bool = true,
         dragging: bool = false,
+        /// Value when the current pointer drag began, recorded for undo.
+        drag_start: f64 = 0,
     },
     number_input: struct {
         value: events.NumericValue = .{ .f32 = 0 },
@@ -1037,6 +1039,7 @@ pub const WidgetManager = struct {
                 try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .payload = .{ .expanded = next } });
             },
             .slider => |*sl| {
+                sl.drag_start = sl.value;
                 sl.dragging = true;
                 tree.pointer_capture_node = idx;
                 try self.updateSliderFromPointer(tree, b.node, b.tag, sl, idx, input.mouse_x, input.mouse_y, false);
@@ -1102,10 +1105,12 @@ pub const WidgetManager = struct {
                         var ni = &ni_b.behavior.number_input;
                         const delta_unit: f64 = switch (ni.value) {
                             .i32, .i64 => 1.0,
-                            .f32, .f64 => @max(ni.step, 0.1),
+                            .f32, .f64 => if (ni.step > 0) ni.step else 0.1,
                         };
+                        const prev = ni.value;
                         const next_f = ni.range.clamp(ni.value.asF64() + @as(f64, @floatFromInt(st_b.dir)) * delta_unit);
                         ni.value = events.NumericValue.fromF64(ni.value, next_f);
+                        self.undo_history.push(.{ .widget_numeric = .{ .node = st_b.target_input, .prev = prev, .next = ni.value } });
                         try self.event_queue.push(.{
                             .node = st_b.target_input,
                             .tag = ni_b.tag,
@@ -1187,7 +1192,7 @@ pub const WidgetManager = struct {
                     const mult: f64 = if (input.modifiers.shift) 0.1 else if (input.modifiers.ctrl) 5.0 else 1.0;
                     const base_step: f64 = switch (ni.value) {
                         .i32, .i64 => @max(ni.step, 0.5),
-                        .f32, .f64 => @max(ni.step, 0.1),
+                        .f32, .f64 => if (ni.step > 0) ni.step else 0.1,
                     };
                     const delta = @as(f64, input.mouse_delta_x) * base_step * mult;
                     ni.drag_val = ni.range.clamp(ni.drag_val + delta);
@@ -1258,6 +1263,9 @@ pub const WidgetManager = struct {
             .slider => |*sl| {
                 if (sl.dragging) {
                     sl.dragging = false;
+                    if (sl.value != sl.drag_start) {
+                        self.undo_history.push(.{ .widget_numeric = .{ .node = b.node, .prev = .{ .f64 = sl.drag_start }, .next = .{ .f64 = sl.value } } });
+                    }
                     try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .is_final = true, .payload = .{ .value_f64 = sl.value } });
                 }
             },
@@ -1813,6 +1821,9 @@ pub const WidgetManager = struct {
                 if (self.findByNode(wn.node)) |b| {
                     if (b.behavior == .number_input) {
                         b.behavior.number_input.value = val;
+                        try self.event_queue.push(.{ .node = wn.node, .tag = b.tag, .is_final = true, .payload = .{ .value_numeric = val } });
+                    } else if (b.behavior == .slider) {
+                        b.behavior.slider.value = val.asF64();
                         try self.event_queue.push(.{ .node = wn.node, .tag = b.tag, .is_final = true, .payload = .{ .value_numeric = val } });
                     }
                 }

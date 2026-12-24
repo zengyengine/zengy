@@ -11,7 +11,7 @@ const button = @import("button.zig");
 /// Handles for a horizontal `tabStrip` (`Wheel | RGB | HSL`, etc.).
 pub const TabStripHandles = struct {
     root: ui_core.UiNodeId,
-    tab_buttons: [8]?button.ButtonStyleMeta = @splat(null),
+    tab_buttons: [16]?button.ButtonStyleMeta = @splat(null),
     count: usize = 0,
     active_idx: usize = 0,
 };
@@ -27,6 +27,7 @@ pub fn tabStrip(
     tag_prefix: []const u8,
     level: theme.SurfaceLevel,
 ) !TabStripHandles {
+    if (labels.len > 16) return error.TooManyItems;
     const root_idx = try tree.createNode(parent, .{
         .id = "",
         .kind = .panel,
@@ -46,7 +47,7 @@ pub fn tabStrip(
         .active_idx = active_idx,
     };
 
-    const n = @min(labels.len, handles.tab_buttons.len);
+    const n = labels.len;
     for (0..n) |i| {
         const corners: rounded.RoundedCorners = if (n == 1)
             .all
@@ -356,10 +357,11 @@ pub fn treeItemEx(
 
 /// Synchronizes hover highlight, disclosure chevron icon, and optional visibility eye toggle on a `treeItem` row.
 pub fn syncTreeRow(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *const theme.UiTheme, node_id: ui_core.UiNodeId) void {
+    const level = theme.inheritedLevel(tree, tree.resolveId(node_id));
     const idx = tree.resolveId(node_id) orelse return;
     const n = &tree.nodes.items[idx];
     if (n.kind != .panel or n.children.items.len == 0) return;
-    n.style.bg_color = if (n.hovered) th.color(.item_hover, .higher) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    n.style.bg_color = if (n.hovered) th.color(.item_hover, level) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
     const chev_idx = n.children.items[0];
     if (chev_idx < tree.nodes.items.len and tree.nodes.items[chev_idx].paint_extra == .icon) {
         if (mgr.findByNode(node_id)) |b| {
@@ -379,7 +381,7 @@ pub fn syncTreeRow(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *c
                     if (tree.nodes.items[eye_idx].paint_extra == .icon) {
                         tree.nodes.items[eye_idx].paint_extra.icon.kind = if (self_vis) .eye else .eye_off;
                         tree.nodes.items[eye_idx].paint_extra.icon.color = if (eff_vis)
-                            th.color(.text_main, .higher)
+                            th.color(.text_main, level)
                         else
                             .{ .r = 0.42, .g = 0.44, .b = 0.48, .a = if (parent_hidden) 0.45 else 0.7 };
                     }
@@ -390,7 +392,7 @@ pub fn syncTreeRow(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *c
                     }
                     if (lbl_idx < tree.nodes.items.len) {
                         tree.nodes.items[lbl_idx].style.text_color = if (eff_vis)
-                            th.color(.text_main, .higher)
+                            th.color(.text_main, level)
                         else
                             .{ .r = 0.45, .g = 0.46, .b = 0.50, .a = 0.65 };
                     }
