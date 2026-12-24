@@ -335,3 +335,39 @@ test "closing a dialog restores focus, tooltips follow keyboard focus and roles 
     try testing.expectEqual(@as(usize, 1), switches);
     _ = sw;
 }
+
+test "text fields select by keyboard and pointer, jump words and replace the selection" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const tx = try ui_plume.controls.inputs.textInput(f.tree, f.mgr, f.th, null, .{ .text = "move the entity" });
+    f.tree.layoutTree(800, 600);
+    f.focus(tx);
+
+    f.input.injectModifiers(.{ .ctrl = true, .shift = true });
+    try f.press(window.KeyCode.left);
+    f.input.injectModifiers(.{});
+    try testing.expectEqualDeep(ui_core.UiTree.TextRange{ .start = 9, .end = 15 }, f.tree.selectionRange().?);
+    try f.press(window.KeyCode.backspace);
+    try testing.expectEqualStrings("move the ", f.node(tx).text);
+
+    f.input.injectModifiers(.{ .ctrl = true });
+    try f.press(window.KeyCode.backspace);
+    f.input.injectModifiers(.{});
+    try testing.expectEqualStrings("move ", f.node(tx).text);
+
+    // Drag from before the first glyph to past the last one selects everything.
+    const r = f.node(tx).layout;
+    f.input.beginFrame();
+    f.input.injectMouseMove(r.x + 1, r.y + r.height / 2);
+    f.input.injectMouseButton(.left, true);
+    try f.frame();
+    try testing.expectEqual(@as(usize, 0), f.tree.text_cursor);
+    f.input.beginFrame();
+    f.input.injectMouseMove(r.x + r.width - 1, r.y + r.height / 2);
+    try f.frame();
+    try testing.expectEqualDeep(ui_core.UiTree.TextRange{ .start = 0, .end = 5 }, f.tree.selectionRange().?);
+    f.input.beginFrame();
+    f.input.injectMouseButton(.left, false);
+    try f.frame();
+}

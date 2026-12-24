@@ -1138,7 +1138,12 @@ pub const WidgetManager = struct {
                 try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .payload = .{ .activate = {} } });
             },
             .text_input => |*ti| {
-                ti.edit.clearSelection(tree, idx);
+                ti.edit.clearPreedit();
+                if (tree.focused_node == idx) {
+                    // `setFocus` left the caret at the end; place it under the pointer.
+                    tree.setTextCursor(tree.textOffsetAt(idx, input.mouse_x, input.mouse_y), input.modifiers.shift);
+                    tree.pointer_capture_node = idx;
+                }
             },
             else => {},
         }
@@ -1194,6 +1199,9 @@ pub const WidgetManager = struct {
         if (tree.nodes.items[idx].disabled) return;
 
         switch (b.behavior) {
+            .text_input => {
+                if (tree.focused_node == idx) tree.setTextCursor(tree.textOffsetAt(idx, input.mouse_x, input.mouse_y), true);
+            },
             .slider => |*sl| {
                 if (sl.dragging) {
                     try self.updateSliderFromPointer(tree, b.node, b.tag, sl, idx, input.mouse_x, input.mouse_y, false);

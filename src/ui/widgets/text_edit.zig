@@ -1,7 +1,7 @@
 //! Shared Text Editing Context (`TextEditState`) & Extensible Editor `UndoHistory` (`official.ui.widgets`).
 //!
 //! Centralizes keyboard shortcuts (`Ctrl+A/C/X/V/Z/Y`, `Ctrl+Shift+Z`, arrows, `Home/End`,
-//! `Backspace/Delete`) for every text-editable widget and provides an open, community-extensible
+//! `Backspace/Delete`, `Shift` selection and `Ctrl` word motion) for every text-editable widget and provides an open, community-extensible
 //! command history (`UndoHistory`) that connects UI widgets with future editor actions.
 
 const std = @import("std");
@@ -27,7 +27,6 @@ pub const TextEditState = struct {
     preedit_start: i32 = -1,
     /// Platform-supplied codepoint selection length, or -1 when unspecified.
     preedit_selection_len: i32 = -1,
-    all_selected: bool = false,
     undo_buf: [16][128]u8 = @splat(@splat(0)),
     undo_lens: [16]u8 = @splat(0),
     undo_count: u8 = 0,
@@ -35,10 +34,10 @@ pub const TextEditState = struct {
     redo_lens: [16]u8 = @splat(0),
     redo_count: u8 = 0,
 
-    /// Clears `all_selected` and any active inline preedit on pointer click or external reset.
+    /// Clears the selection and any active inline preedit on pointer click or external reset.
     pub fn clearSelection(self: *TextEditState, tree: *ui_core.UiTree, idx: usize) void {
         self.clearPreedit();
-        self.all_selected = false;
+        if (tree.focused_node == idx) tree.clearTextSelection();
         if (idx < tree.nodes.items.len) tree.nodes.items[idx].selected = false;
         if (tree.focused_node == idx) tree.clearPreedit();
     }
@@ -108,6 +107,38 @@ pub const TextEditState = struct {
         return text[0..ui_core.UiTree.utf8Floor(text, end)];
     }
 
+    fn copy(tree: *ui_core.UiTree, win_svc: ?*window.WindowService, allocator: std.mem.Allocator) !void {
+        const ws = win_svc orelse return;
+        const selected = try tree.copySelection(allocator) orelse return;
+        defer allocator.free(selected);
+        ws.setClipboardText(selected) catch {};
+    }
+
+    fn startsWord(text: []const u8, cursor: usize, typed: []const u8) bool {
+        const pos = @min(cursor, text.len);
+        if (pos == 0 or typed[0] == ' ') return true;
+        return text[pos - 1] == ' ' or text[pos - 1] == '\n';
+    }
+
+    fn beginMove(tree: *ui_core.UiTree, extend: bool) void {
+        if (!extend) {
+            tree.clearTextSelection();
+        } else if (tree.selection_anchor == null) {
+            tree.selection_anchor = tree.text_cursor;
+        }
+    }
+
+    fn endMove(tree: *ui_core.UiTree) void {
+        const idx = tree.focused_node orelse return;
+        tree.nodes.items[idx].selected = tree.selectionRange() != null;
+    }
+
+    fn moveExtending(tree: *ui_core.UiTree, extend: bool, delta: isize) void {
+        beginMove(tree, extend);
+        tree.moveTextCursor(delta);
+        endMove(tree);
+    }
+
     /// Processes all standard editing, clipboard, undo/redo, and cursor-navigation shortcuts.
     pub fn processInput(
         self: *TextEditState,
@@ -127,13 +158,14 @@ pub const TextEditState = struct {
         if (composing and input.last_text_len == 0) return out;
         const mod = input.modifiers;
 
-        if (mod.ctrl and input.wasKeyPressed(window.KeyCode.a)) {
-            self.all_selected = tree.nodes.items[idx].text.len > 0;
-            tree.nodes.items[idx].selected = self.all_selected;
+        // `AltGr` reports as `Ctrl+Alt` and types characters; it is not a shortcut.
+        const shortcut = mod.ctrl and !mod.alt;
+        if (shortcut and input.wasKeyPressed(window.KeyCode.a)) {
+            _ = tree.selectAll();
             return out;
         }
 
-        if (mod.ctrl and !mod.shift and input.wasKeyPressed(window.KeyCode.z)) {
+        if (shortcut and !mod.shift and input.wasKeyPressed(window.KeyCode.z)) {
             if (self.undo_count > 0) {
                 pushSnap(&self.redo_buf, &self.redo_lens, &self.redo_count, tree.nodes.items[idx].text);
                 self.undo_count -= 1;
@@ -147,7 +179,7 @@ pub const TextEditState = struct {
             return out;
         }
 
-        if (mod.ctrl and (input.wasKeyPressed(window.KeyCode.y) or (mod.shift and input.wasKeyPressed(window.KeyCode.z)))) {
+        if (shortcut and (input.wasKeyPressed(window.KeyCode.y) or (mod.shift and input.wasKeyPressed(window.KeyCode.z)))) {
             if (self.redo_count > 0) {
                 pushSnap(&self.undo_buf, &self.undo_lens, &self.undo_count, tree.nodes.items[idx].text);
                 self.redo_count -= 1;
@@ -163,35 +195,26 @@ pub const TextEditState = struct {
 
         // Masked (password) fields never reach the clipboard.
         const masked = tree.nodes.items[idx].mask_char != null;
-        if (mod.ctrl and input.wasKeyPressed(window.KeyCode.c)) {
-            if (!masked) {
-                if (win_svc) |ws| ws.setClipboardText(tree.nodes.items[idx].text) catch {};
-            }
+        if (shortcut and input.wasKeyPressed(window.KeyCode.c)) {
+            if (!masked) try copy(tree, win_svc, allocator);
             return out;
         }
 
-        if (mod.ctrl and input.wasKeyPressed(window.KeyCode.x)) {
+        if (shortcut and input.wasKeyPressed(window.KeyCode.x)) {
             // Cut removes only what is selected; without a selection it is a no-op.
-            if (masked or !self.all_selected) return out;
+            if (masked or tree.selectionRange() == null) return out;
             self.pushUndo(tree.nodes.items[idx].text);
-            if (win_svc) |ws| ws.setClipboardText(tree.nodes.items[idx].text) catch {};
-            if (tree.nodes.items[idx].text.len > 0) {
-                try tree.setNodeText(idx, "");
-                out.changed = true;
-            }
-            self.clearSelection(tree, idx);
+            try copy(tree, win_svc, allocator);
+            if (try tree.deleteSelection()) out.changed = true;
             return out;
         }
 
-        if (mod.ctrl and input.wasKeyPressed(window.KeyCode.v)) {
+        if (shortcut and input.wasKeyPressed(window.KeyCode.v)) {
             if (win_svc) |ws| {
                 if (ws.getClipboardText(allocator) catch null) |ct| {
                     defer allocator.free(ct);
                     self.pushUndo(tree.nodes.items[idx].text);
-                    if (self.all_selected) {
-                        try tree.setNodeText(idx, "");
-                        self.clearSelection(tree, idx);
-                    }
+                    if (try tree.deleteSelection()) out.changed = true;
                     const room = max_len -| tree.nodes.items[idx].text.len;
                     const clipped = clipPaste(ct, room, multiline);
                     if (try tree.handleTextInput(clipped)) out.changed = true;
@@ -200,46 +223,56 @@ pub const TextEditState = struct {
             return out;
         }
 
-        if (!mod.ctrl and input.last_text_len > 0) {
+        if (!shortcut and input.last_text_len > 0) {
             const txt = input.last_text[0..input.last_text_len];
-            self.pushUndo(tree.nodes.items[idx].text);
-            if (self.all_selected) {
-                try tree.setNodeText(idx, "");
-                self.clearSelection(tree, idx);
+            // One undo step covers a typed word, not every key.
+            if (tree.selectionRange() != null or startsWord(tree.nodes.items[idx].text, tree.text_cursor, txt)) {
+                self.pushUndo(tree.nodes.items[idx].text);
             }
+            if (try tree.deleteSelection()) out.changed = true;
             const typed = clipPaste(txt, max_len -| tree.nodes.items[idx].text.len, true);
             if (typed.len > 0) {
                 if (try tree.handleTextInput(typed)) out.changed = true;
             }
         }
 
+        // `Shift` extends the selection; `Ctrl` moves by word.
+        const extend = mod.shift;
         if (input.wasKeyPressed(window.KeyCode.left)) {
-            self.clearSelection(tree, idx);
-            tree.moveTextCursor(-1);
+            if (shortcut) {
+                tree.setTextCursor(tree.wordBoundary(false), extend);
+            } else if (!extend and tree.selectionRange() != null) {
+                tree.setTextCursor(tree.selectionRange().?.start, false);
+            } else moveExtending(tree, extend, -1);
         } else if (input.wasKeyPressed(window.KeyCode.right)) {
-            self.clearSelection(tree, idx);
-            tree.moveTextCursor(1);
+            if (shortcut) {
+                tree.setTextCursor(tree.wordBoundary(true), extend);
+            } else if (!extend and tree.selectionRange() != null) {
+                tree.setTextCursor(tree.selectionRange().?.end, false);
+            } else moveExtending(tree, extend, 1);
         } else if (input.wasKeyPressed(window.KeyCode.home)) {
-            self.clearSelection(tree, idx);
+            beginMove(tree, extend);
             tree.moveTextCursorLineEdge(false);
+            endMove(tree);
         } else if (input.wasKeyPressed(window.KeyCode.end)) {
-            self.clearSelection(tree, idx);
+            beginMove(tree, extend);
             tree.moveTextCursorLineEdge(true);
+            endMove(tree);
         } else if (multiline and input.wasKeyPressed(window.KeyCode.up)) {
-            self.clearSelection(tree, idx);
+            beginMove(tree, extend);
             tree.moveTextCursorVertical(-1);
+            endMove(tree);
         } else if (multiline and input.wasKeyPressed(window.KeyCode.down)) {
-            self.clearSelection(tree, idx);
+            beginMove(tree, extend);
             tree.moveTextCursorVertical(1);
+            endMove(tree);
         }
 
         if (input.wasKeyPressed(window.KeyCode.backspace) or input.wasKeyPressed(window.KeyCode.delete)) {
+            const backwards = input.wasKeyPressed(window.KeyCode.backspace);
             self.pushUndo(tree.nodes.items[idx].text);
-            if (self.all_selected) {
-                try tree.setNodeText(idx, "");
-                self.clearSelection(tree, idx);
-                out.changed = true;
-            } else if (input.wasKeyPressed(window.KeyCode.backspace)) {
+            if (shortcut and tree.selectionRange() == null) tree.setTextCursor(tree.wordBoundary(!backwards), true);
+            if (backwards) {
                 if (try tree.handleBackspace()) out.changed = true;
             } else if (try tree.handleDelete()) {
                 out.changed = true;

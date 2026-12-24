@@ -567,6 +567,8 @@ pub const UiTree = struct {
     /// Duration of the current frame in seconds; advances caret blinking (set by the widget runtime).
     frame_dt_s: f32 = 1.0 / 60.0,
     text_cursor: usize = 0,
+    /// Other end of the focused textbox selection, or `null` when nothing is selected.
+    selection_anchor: ?usize = null,
     /// Active uncommitted IME composition rendered inline on the focused `.textbox`.
     preedit: TextPreedit = .{},
     measure_text_fn: ?TextMeasureFn = null,
@@ -1933,6 +1935,7 @@ pub const UiTree = struct {
                 if (self.focused_node != idx) {
                     self.caret_phase = 0.0;
                     self.text_cursor = self.nodes.items[idx].text.len;
+                    self.selection_anchor = null;
                     self.clearPreedit();
                 }
                 self.focused_node = idx;
@@ -2185,6 +2188,7 @@ pub const UiTree = struct {
         self.markLayoutDirty();
         if (self.focused_node == idx) {
             self.text_cursor = @min(self.text_cursor, new_text.len);
+            self.clearTextSelection();
         }
     }
 
@@ -2221,6 +2225,7 @@ pub const UiTree = struct {
         const node = &self.nodes.items[idx];
         if (node.kind != .textbox or node.disabled or input_text.len == 0) return false;
         if (!std.unicode.utf8ValidateSlice(input_text)) return false;
+        _ = try self.deleteSelection();
 
         const pos = utf8Floor(node.text, self.text_cursor);
         const next = try std.mem.concat(self.allocator, u8, &.{ node.text[0..pos], input_text, node.text[pos..] });
@@ -2237,6 +2242,7 @@ pub const UiTree = struct {
         const idx = self.focused_node orelse return false;
         if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return false;
         const node = &self.nodes.items[idx];
+        if (node.kind == .textbox and !node.disabled and try self.deleteSelection()) return true;
         const pos = utf8Floor(node.text, self.text_cursor);
         if (node.kind != .textbox or node.disabled or pos == 0) return false;
 
@@ -2255,6 +2261,7 @@ pub const UiTree = struct {
         const idx = self.focused_node orelse return false;
         if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return false;
         const node = &self.nodes.items[idx];
+        if (node.kind == .textbox and !node.disabled and try self.deleteSelection()) return true;
         const pos = utf8Floor(node.text, self.text_cursor);
         if (node.kind != .textbox or node.disabled or pos >= node.text.len) return false;
 
@@ -2323,23 +2330,140 @@ pub const UiTree = struct {
         return self.preedit.slice();
     }
 
-    /// Selects all text in the currently focused `.textbox` node.
-    pub fn selectAll(self: *UiTree) bool {
-        const idx = self.focused_node orelse return false;
-        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return false;
-        if (self.nodes.items[idx].kind != .textbox or self.nodes.items[idx].disabled) return false;
-        self.nodes.items[idx].selected = true;
-        self.text_cursor = self.nodes.items[idx].text.len;
+    /// Byte range of the focused textbox selection.
+    pub const TextRange = struct { start: usize, end: usize };
+
+    fn focusedTextbox(self: *const UiTree) ?usize {
+        const idx = self.focused_node orelse return null;
+        if (idx >= self.nodes.items.len) return null;
+        const node = &self.nodes.items[idx];
+        if (!node.alive or node.kind != .textbox or node.disabled) return null;
+        return idx;
+    }
+
+    /// Returns the selected range of the focused textbox, or `null` when empty.
+    pub fn selectionRange(self: *const UiTree) ?TextRange {
+        const idx = self.focusedTextbox() orelse return null;
+        const text = self.nodes.items[idx].text;
+        const anchor = utf8Floor(text, self.selection_anchor orelse return null);
+        const cursor = utf8Floor(text, self.text_cursor);
+        if (anchor == cursor) return null;
+        return .{ .start = @min(anchor, cursor), .end = @max(anchor, cursor) };
+    }
+
+    /// Places the caret at byte offset `pos`; `extend` keeps the other end of the selection.
+    pub fn setTextCursor(self: *UiTree, pos: usize, extend: bool) void {
+        const idx = self.focusedTextbox() orelse return;
+        if (extend) {
+            if (self.selection_anchor == null) self.selection_anchor = self.text_cursor;
+        } else {
+            self.selection_anchor = null;
+        }
+        self.text_cursor = utf8Floor(self.nodes.items[idx].text, pos);
+        self.nodes.items[idx].selected = self.selectionRange() != null;
+        self.caret_phase = 0.0;
+        self.markPaintDirty();
+    }
+
+    /// Collapses the selection without moving the caret.
+    pub fn clearTextSelection(self: *UiTree) void {
+        self.selection_anchor = null;
+        const idx = self.focused_node orelse return;
+        if (idx < self.nodes.items.len and self.nodes.items[idx].kind == .textbox) self.nodes.items[idx].selected = false;
+    }
+
+    /// Removes the selected text. Returns false when nothing was selected.
+    pub fn deleteSelection(self: *UiTree) !bool {
+        const range = self.selectionRange() orelse return false;
+        const node = &self.nodes.items[self.focused_node.?];
+        const next = try std.mem.concat(self.allocator, u8, &.{ node.text[0..range.start], node.text[range.end..] });
+        self.allocator.free(node.text);
+        node.text = next;
+        node.selected = false;
+        self.text_cursor = range.start;
+        self.selection_anchor = null;
+        self.caret_phase = 0.0;
+        self.clearPreedit();
+        self.markLayoutDirty();
         return true;
     }
 
-    /// Returns a newly allocated copy of the focused `.textbox` text when selected, or `null`.
+    /// Selects all text in the currently focused `.textbox` node.
+    pub fn selectAll(self: *UiTree) bool {
+        const idx = self.focusedTextbox() orelse return false;
+        self.selection_anchor = 0;
+        self.text_cursor = self.nodes.items[idx].text.len;
+        self.nodes.items[idx].selected = self.text_cursor > 0;
+        self.markPaintDirty();
+        return true;
+    }
+
+    /// Returns a newly allocated copy of the focused textbox selection, or `null`.
     pub fn copySelection(self: *const UiTree, allocator: std.mem.Allocator) !?[]u8 {
-        const idx = self.focused_node orelse return null;
-        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return null;
+        const range = self.selectionRange() orelse return null;
+        return try allocator.dupe(u8, self.nodes.items[self.focused_node.?].text[range.start..range.end]);
+    }
+
+    fn isWordByte(byte: u8) bool {
+        // Bytes of multi-byte UTF-8 sequences count as letters.
+        return std.ascii.isAlphanumeric(byte) or byte == '_' or byte >= 0x80;
+    }
+
+    /// Byte offset of the previous (`forward == false`) or next word boundary from the caret.
+    pub fn wordBoundary(self: *const UiTree, forward: bool) usize {
+        const idx = self.focusedTextbox() orelse return 0;
+        const text = self.nodes.items[idx].text;
+        var pos = utf8Floor(text, self.text_cursor);
+        if (forward) {
+            while (pos < text.len and isWordByte(text[pos])) pos += 1;
+            while (pos < text.len and !isWordByte(text[pos])) pos += 1;
+        } else {
+            while (pos > 0 and !isWordByte(text[pos - 1])) pos -= 1;
+            while (pos > 0 and isWordByte(text[pos - 1])) pos -= 1;
+        }
+        return pos;
+    }
+
+    /// Byte offset in textbox `idx` nearest to the window position `(x, y)`.
+    pub fn textOffsetAt(self: *const UiTree, idx: usize, x: f32, y: f32) usize {
         const node = &self.nodes.items[idx];
-        if (node.kind != .textbox or !node.selected or node.text.len == 0) return null;
-        return try allocator.dupe(u8, node.text);
+        const scale: f32 = if (self.ui_scale > 0) self.ui_scale else 1;
+        const font_scale = self.resolveFontScale(node.style);
+        const font = self.resolveFontId(node.style);
+        const pad = node.style.resolvedPadding();
+        const width = @max(0, (node.layout.width - pad.left - pad.right) * scale);
+        const height = @max(0, (node.layout.height - pad.top - pad.bottom) * scale);
+        const line_height = 8 * font_scale;
+        const step = line_height * 1.25;
+        const lines = std.mem.count(u8, node.text, "\n");
+        const total = line_height + @as(f32, @floatFromInt(lines)) * step;
+        const top = (node.layout.y + pad.top) * scale + (if (lines > 0) -@max(0, total - height) else @max(0, (height - total) * 0.5));
+
+        var line_start: usize = 0;
+        var line_index: usize = 0;
+        const wanted: usize = @intFromFloat(std.math.clamp((y - top) / @max(step, 1), 0, @as(f32, @floatFromInt(lines))));
+        while (line_index < wanted) : (line_index += 1) {
+            line_start = (std.mem.indexOfScalarPos(u8, node.text, line_start, '\n') orelse break) + 1;
+        }
+        const line_end = std.mem.indexOfScalarPos(u8, node.text, line_start, '\n') orelse node.text.len;
+        const line = node.text[line_start..line_end];
+
+        const line_width = self.measureDisplayWidth(font, line, node.mask_char, font_scale);
+        const origin = (node.layout.x + pad.left) * scale + switch (node.style.text_align) {
+            .left => 0,
+            .center => @max(0, (width - line_width) * 0.5),
+            .right => @max(0, width - line_width),
+        };
+        var pos: usize = 0;
+        var before: f32 = 0;
+        while (pos < line.len) {
+            const next = utf8Next(line, pos);
+            const after = self.measureDisplayWidth(font, line[0..next], node.mask_char, font_scale);
+            if (x - origin < (before + after) * 0.5) break;
+            before = after;
+            pos = next;
+        }
+        return line_start + pos;
     }
 
     /// Moves `text_cursor` by `delta` code points (`< 0` left, `> 0` right) on the focused `.textbox`.
@@ -2990,11 +3114,19 @@ pub const UiTree = struct {
                 node.layout.y * ui_s + pad_txt_top + @max(@as(f32, 0.0), (inner_h_txt - total_txt_h) * 0.5);
 
             if (node.kind == .textbox and node.selected and node.text.len > 0 and !has_preedit) {
+                const all = TextRange{ .start = 0, .end = node.text.len };
+                const range = if (self.focused_node == idx) self.selectionRange() orelse all else all;
                 var line_it = std.mem.splitScalar(u8, node.text, '\n');
                 var li: usize = 0;
+                var line_start: usize = 0;
                 while (line_it.next()) |line_str| : (li += 1) {
-                    if (line_str.len == 0) continue;
+                    defer line_start += line_str.len + 1;
+                    const from = @max(range.start, line_start);
+                    const to = @min(range.end, line_start + line_str.len);
+                    if (from >= to) continue;
                     const lw = self.measureDisplayWidth(effective_font_id, line_str, node.mask_char, s_txt);
+                    const x0 = self.measureDisplayWidth(effective_font_id, line_str[0 .. from - line_start], node.mask_char, s_txt);
+                    const x1 = self.measureDisplayWidth(effective_font_id, line_str[0 .. to - line_start], node.mask_char, s_txt);
                     const sel_x = switch (node.style.text_align) {
                         .left => draw_rect.x + pad_txt_left,
                         .center => draw_rect.x + pad_txt_left + @max(@as(f32, 0.0), (inner_w_txt - lw) * 0.5),
@@ -3003,9 +3135,9 @@ pub const UiTree = struct {
                     const ly = base_tx_y + @as(f32, @floatFromInt(li)) * line_step_txt;
                     try out_cmds.append(allocator, .{
                         .rect = .{
-                            .x = sel_x,
+                            .x = sel_x + @min(x0, inner_w_txt),
                             .y = ly,
-                            .width = @min(lw + 2.0, inner_w_txt),
+                            .width = @max(@as(f32, 0.0), @min(x1 + 2.0, inner_w_txt) - x0),
                             .height = line_h_txt,
                             .color = .{ .r = 0.18, .g = 0.45, .b = 0.85, .a = 0.45 },
                         },
