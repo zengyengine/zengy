@@ -25,6 +25,7 @@ pub const controls = struct {
     pub const tooling = @import("controls/tooling.zig");
     pub const navigation = @import("controls/navigation.zig");
     pub const data = @import("controls/data.zig");
+    pub const layout = @import("controls/layout.zig");
 };
 
 pub const UiTheme = theme.UiTheme;

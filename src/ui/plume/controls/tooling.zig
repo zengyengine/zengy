@@ -166,7 +166,7 @@ pub const TreeItemOptions = struct {
 
 /// Creates a `treeView` container.
 pub fn treeView(tree: *ui_core.UiTree, th: *const theme.UiTheme, parent: ?usize, level: theme.SurfaceLevel) !usize {
-    return tree.createNode(parent, .{
+    const root = try tree.createNode(parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -181,6 +181,8 @@ pub fn treeView(tree: *ui_core.UiTree, th: *const theme.UiTheme, parent: ?usize,
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
+    tree.nodes.items[root].role = .tree;
+    return root;
 }
 
 /// Creates a hierarchical `treeItem` with disclosure toggle and indented `children_box`.
@@ -344,6 +346,7 @@ pub fn treeItemEx(
         ch.items[0] = ch.items[1];
         ch.items[1] = tmp;
     }
+    tree.nodes.items[row].role = .tree_item;
     try sync.bind(mgr, th, tree.idOf(row).?, .tree_row);
     return .{
         .row = row,
@@ -361,7 +364,7 @@ pub fn syncTreeRow(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *c
     const idx = tree.resolveId(node_id) orelse return;
     const n = &tree.nodes.items[idx];
     if (n.kind != .panel or n.children.items.len == 0) return;
-    n.style.bg_color = if (n.hovered) th.color(.item_hover, level) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    n.style.bg_color = if (n.selected) th.color(.item_selected, level) else if (n.hovered) th.color(.item_hover, level) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
     const chev_idx = n.children.items[0];
     if (chev_idx < tree.nodes.items.len and tree.nodes.items[chev_idx].paint_extra == .icon) {
         if (mgr.findByNode(node_id)) |b| {

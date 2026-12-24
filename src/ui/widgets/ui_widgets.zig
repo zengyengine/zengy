@@ -100,12 +100,17 @@ pub const BehaviorKind = union(enum) {
         menubar_group: u32 = 0,
         /// Last option chosen from a select-style popup.
         selected_index: ?usize = null,
+        /// Parent popup when this trigger opens a submenu.
+        submenu_of: ?ui_core.UiNodeId = null,
     },
     menu_item: struct {
         popup_node: ui_core.UiNodeId,
         select_trigger: ?ui_core.UiNodeId = null,
         /// Position of this option; reported when `select_trigger` is set.
         index: usize = 0,
+        /// Checkable items toggle `UiNode.checked`; radio items share a non-zero group.
+        check: enum { none, checkbox, radio } = .none,
+        radio_group: u32 = 0,
     },
     tooltip: struct {
         target_node: ui_core.UiNodeId,
@@ -155,6 +160,24 @@ pub const BehaviorKind = union(enum) {
     tabs: struct {
         active_tab: usize = 0,
         auto_update: bool = true,
+        /// Container shared by the tabs of one strip; activating a tab deselects the others.
+        list: ?ui_core.UiNodeId = null,
+        /// Content shown while this tab is selected.
+        panel: ?ui_core.UiNodeId = null,
+    },
+    /// Divider that resizes the panes on both sides when dragged or moved with the arrows.
+    split_handle: struct {
+        before: ui_core.UiNodeId,
+        after: ui_core.UiNodeId,
+        /// Panes are stacked top to bottom instead of side by side.
+        stacked: bool = false,
+        min_px: f32 = 64,
+        grab: f32 = 0,
+    },
+    /// Title bar that moves `target` (a floating panel or dialog) by dragging.
+    move_handle: struct {
+        target: ui_core.UiNodeId,
+        grab: [2]f32 = .{ 0, 0 },
     },
 };
 
@@ -244,6 +267,12 @@ pub const WidgetManager = struct {
             .run = Wrapper.call,
             .destroy = Wrapper.destroy,
         });
+    }
+
+    /// Returns the state registered with `addSync` for `node`, for a module to update it.
+    pub fn syncState(self: *WidgetManager, comptime T: type, node: ?ui_core.UiNodeId) ?*T {
+        const i = self.hook_index.get(.{ .node = node, .type_key = @intFromPtr(syncTypeKey(T)) }) orelse return null;
+        return @ptrCast(@alignCast(self.hooks.items[i].state));
     }
 
     /// Removes every hook registered with state type `T`. A module calls this before the
@@ -1041,6 +1070,9 @@ pub const WidgetManager = struct {
                 }
             },
             .disclosure => |*disc| {
+                try self.selectTreeRow(tree, idx, input.modifiers);
+                // Modified clicks only change the selection.
+                if ((input.modifiers.ctrl or input.modifiers.shift) and tree.nodes.items[idx].role == .tree_item) return;
                 const next = !disc.expanded;
                 if (disc.auto_update) {
                     disc.expanded = next;
@@ -1093,6 +1125,17 @@ pub const WidgetManager = struct {
                 }
             },
             .menu_item => try self.chooseMenuItem(tree, b),
+            .split_handle => |*sh| {
+                const r = tree.nodes.items[idx].layout;
+                sh.grab = if (sh.stacked) input.mouse_y - r.y else input.mouse_x - r.x;
+                tree.pointer_capture_node = idx;
+            },
+            .move_handle => |*mh| {
+                const target = tree.resolveId(mh.target) orelse return;
+                const r = tree.nodes.items[target].layout;
+                mh.grab = .{ input.mouse_x - r.x, input.mouse_y - r.y };
+                tree.pointer_capture_node = idx;
+            },
             .color_plane => |*cp| {
                 cp.dragging = true;
                 tree.pointer_capture_node = idx;
@@ -1133,9 +1176,9 @@ pub const WidgetManager = struct {
                     }
                 }
             },
-            .tabs => |*tb| {
-                _ = tb;
+            .tabs => {
                 try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .payload = .{ .activate = {} } });
+                try self.selectTab(tree, b.node);
             },
             .text_input => |*ti| {
                 ti.edit.clearPreedit();
@@ -1159,6 +1202,146 @@ pub const WidgetManager = struct {
         if (tree.resolveId(popup)) |pi| tree.nodes.items[pi].style.visible = next;
     }
 
+    /// Selects the tab bound to `node` within its list and shows only its panel.
+    pub fn selectTab(self: *WidgetManager, tree: *ui_core.UiTree, node: ui_core.UiNodeId) !void {
+        const b = self.findByNode(node) orelse return;
+        if (b.behavior != .tabs) return;
+        const list = b.behavior.tabs.list;
+        const index = b.behavior.tabs.active_tab;
+        if (b.behavior.tabs.auto_update) {
+            for (self.bindings.items) |other| {
+                if (other.behavior != .tabs) continue;
+                const same = if (list) |l| other.behavior.tabs.list != null and std.meta.eql(other.behavior.tabs.list.?, l) else std.meta.eql(other.node, node);
+                if (!same) continue;
+                const on = std.meta.eql(other.node, node);
+                if (tree.resolveId(other.node)) |i| tree.nodes.items[i].selected = on;
+                if (other.behavior.tabs.panel) |panel| {
+                    if (tree.resolveId(panel)) |pi| tree.nodes.items[pi].style.visible = on;
+                }
+            }
+            tree.markLayoutDirty();
+        }
+        try self.event_queue.push(.{ .node = list orelse node, .tag = b.tag, .payload = .{ .value_index = index } });
+    }
+
+    /// Closes `popup` and every popup it was opened from.
+    fn closeMenuChain(self: *WidgetManager, tree: *ui_core.UiTree, popup: ui_core.UiNodeId) void {
+        var current: ?ui_core.UiNodeId = popup;
+        var guard: usize = 0;
+        while (current) |id| : (guard += 1) {
+            if (guard > 16) return;
+            const pop_b = self.findByNode(id) orelse return;
+            if (pop_b.behavior != .popover) return;
+            pop_b.behavior.popover.open = false;
+            if (tree.resolveId(id)) |pi| tree.nodes.items[pi].style.visible = false;
+            const anchor = self.findByNode(pop_b.behavior.popover.anchor) orelse return;
+            current = if (anchor.behavior == .menu_trigger) anchor.behavior.menu_trigger.submenu_of else null;
+        }
+    }
+
+    fn resizeSplit(self: *WidgetManager, tree: *ui_core.UiTree, b: *WidgetBinding, delta: f32) !void {
+        const sh = b.behavior.split_handle;
+        const before = tree.resolveId(sh.before) orelse return;
+        const after = tree.resolveId(sh.after) orelse return;
+        const a = tree.nodes.items[before].layout;
+        const c = tree.nodes.items[after].layout;
+        const size_a = if (sh.stacked) a.height else a.width;
+        const size_b = if (sh.stacked) c.height else c.width;
+        const total = size_a + size_b;
+        if (total <= 0) return;
+        const min = @min(sh.min_px, total * 0.5);
+        const next = std.math.clamp(size_a + delta, min, total - min);
+        // Both panes grow from the same free space, so weights in pixels keep the sizes.
+        if (sh.stacked) {
+            tree.nodes.items[before].style.height_spec = .{ .grow = next };
+            tree.nodes.items[after].style.height_spec = .{ .grow = total - next };
+        } else {
+            tree.nodes.items[before].style.width_spec = .{ .grow = next };
+            tree.nodes.items[after].style.width_spec = .{ .grow = total - next };
+        }
+        tree.markLayoutDirty();
+        try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .payload = .{ .value_f64 = next / total } });
+    }
+
+    fn moveTarget(tree: *ui_core.UiTree, target: ui_core.UiNodeId, x: f32, y: f32) void {
+        const idx = tree.resolveId(target) orelse return;
+        const node = &tree.nodes.items[idx];
+        const origin = if (node.parent) |p| tree.nodes.items[p].layout else ui_core.Rect{ .x = 0, .y = 0, .width = 0, .height = 0 };
+        // A panel that was placed by its parent's layout keeps its size once it floats.
+        if (node.style.position != .absolute) {
+            node.style.width = node.layout.width;
+            node.style.height = node.layout.height;
+            node.style.position = .absolute;
+        }
+        node.style.left = x - origin.x;
+        node.style.top = y - origin.y;
+        tree.markLayoutDirty();
+    }
+
+    /// Applies a click on a row of a tree view: replace, `Ctrl` toggle or `Shift` range.
+    fn selectTreeRow(self: *WidgetManager, tree: *ui_core.UiTree, row: usize, mods: window.KeyModifiers) !void {
+        const root = treeRootOf(tree, row) orelse return;
+        var anchor: ?usize = null;
+        for (self.bindings.items, 0..) |b, i| {
+            if (b.behavior != .disclosure) continue;
+            const idx = tree.resolveId(b.node) orelse continue;
+            if (idx == row) continue;
+            if (treeRootOf(tree, idx) == root and tree.nodes.items[idx].selected and anchor == null) anchor = i;
+        }
+        var in_range = false;
+        for (self.bindings.items, 0..) |b, i| {
+            if (b.behavior != .disclosure) continue;
+            const idx = tree.resolveId(b.node) orelse continue;
+            if (treeRootOf(tree, idx) != root) continue;
+            const node = &tree.nodes.items[idx];
+            if (mods.ctrl) {
+                if (idx == row) node.selected = !node.selected;
+            } else if (mods.shift and anchor != null) {
+                const edge = i == anchor.? or idx == row;
+                const inside = in_range or edge;
+                node.selected = inside and tree.isEffectivelyVisible(idx);
+                if (edge and anchor.? != i or edge and idx != row) in_range = !in_range;
+            } else {
+                node.selected = idx == row;
+            }
+        }
+        try self.event_queue.push(.{ .node = tree.idOf(root).?, .payload = .{ .value_index = row } });
+    }
+
+    fn treeRootOf(tree: *const ui_core.UiTree, idx: usize) ?usize {
+        var cur: ?usize = idx;
+        while (cur) |i| : (cur = tree.nodes.items[i].parent) {
+            if (tree.nodes.items[i].role == .tree) return i;
+        }
+        return null;
+    }
+
+    fn focusTreeRow(self: *WidgetManager, tree: *ui_core.UiTree, current: usize, move: Move, mods: window.KeyModifiers) !void {
+        const root = treeRootOf(tree, current) orelse return;
+        var first: ?usize = null;
+        var last: ?usize = null;
+        var previous: ?usize = null;
+        var following: ?usize = null;
+        var seen = false;
+        // Bindings are created in row order, which for a tree view is top to bottom.
+        for (self.bindings.items) |b| {
+            if (b.behavior != .disclosure) continue;
+            const idx = tree.resolveId(b.node) orelse continue;
+            if (treeRootOf(tree, idx) != root or !tree.isEffectivelyVisible(idx)) continue;
+            if (first == null) first = idx;
+            if (idx == current) seen = true else if (!seen) previous = idx else if (following == null) following = idx;
+            last = idx;
+        }
+        const target = switch (move) {
+            .first => first,
+            .last => last,
+            .next => following,
+            .previous => previous,
+        } orelse return;
+        tree.setFocus(target, true);
+        if (!mods.ctrl) try self.selectTreeRow(tree, target, .{ .shift = mods.shift });
+    }
+
     fn chooseMenuItem(self: *WidgetManager, tree: *ui_core.UiTree, b: *const WidgetBinding) !void {
         const mi = b.behavior.menu_item;
         const idx = tree.resolveId(b.node) orelse return;
@@ -1171,12 +1354,19 @@ pub const WidgetManager = struct {
             }
             try self.event_queue.push(.{ .node = st_id, .tag = b.tag, .payload = .{ .value_index = mi.index } });
         }
-        try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .payload = .{ .activate = {} } });
-        const pop_b = self.findByNode(mi.popup_node) orelse return;
-        if (pop_b.behavior == .popover) {
-            pop_b.behavior.popover.open = false;
-            if (tree.resolveId(mi.popup_node)) |pi| tree.nodes.items[pi].style.visible = false;
+        switch (mi.check) {
+            .none => {},
+            .checkbox => tree.nodes.items[idx].checked = !tree.nodes.items[idx].checked,
+            .radio => for (self.bindings.items) |other| {
+                if (other.behavior != .menu_item or other.behavior.menu_item.radio_group != mi.radio_group) continue;
+                if (tree.resolveId(other.node)) |oi| tree.nodes.items[oi].checked = oi == idx;
+            },
         }
+        if (mi.check != .none) {
+            try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .payload = .{ .value_bool = tree.nodes.items[idx].checked } });
+        }
+        try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .payload = .{ .activate = {} } });
+        self.closeMenuChain(tree, mi.popup_node);
     }
 
     fn activationPressed(input: *const window.InputService) bool {
@@ -1199,6 +1389,12 @@ pub const WidgetManager = struct {
         if (tree.nodes.items[idx].disabled) return;
 
         switch (b.behavior) {
+            .split_handle => |sh| {
+                const r = tree.nodes.items[idx].layout;
+                const delta = if (sh.stacked) input.mouse_y - r.y - sh.grab else input.mouse_x - r.x - sh.grab;
+                if (delta != 0) try self.resizeSplit(tree, b, delta);
+            },
+            .move_handle => |mh| moveTarget(tree, mh.target, input.mouse_x - mh.grab[0], input.mouse_y - mh.grab[1]),
             .text_input => {
                 if (tree.focused_node == idx) tree.setTextCursor(tree.textOffsetAt(idx, input.mouse_x, input.mouse_y), true);
             },
@@ -1482,13 +1678,19 @@ pub const WidgetManager = struct {
     /// Widgets that arrow keys move between.
     const Group = union(enum) {
         radio: u32,
+        tabs: ui_core.UiNodeId,
         menu: ui_core.UiNodeId,
         list: ui_core.UiNodeId,
 
         fn contains(group: Group, behavior: BehaviorKind) bool {
             return switch (group) {
                 .radio => |id| behavior == .radio and behavior.radio.group_id == id,
-                .menu => |popup| behavior == .menu_item and std.meta.eql(behavior.menu_item.popup_node, popup),
+                .tabs => |list| behavior == .tabs and behavior.tabs.list != null and std.meta.eql(behavior.tabs.list.?, list),
+                .menu => |popup| switch (behavior) {
+                    .menu_item => |mi| std.meta.eql(mi.popup_node, popup),
+                    .menu_trigger => |mt| mt.submenu_of != null and std.meta.eql(mt.submenu_of.?, popup),
+                    else => false,
+                },
                 .list => |box| behavior == .list_item and std.meta.eql(behavior.list_item.listbox_node, box),
             };
         }
@@ -1543,6 +1745,30 @@ pub const WidgetManager = struct {
         if (pop_b.behavior != .popover) return;
         if (!pop_b.behavior.popover.open) self.toggleMenu(tree, trigger, group, popup);
         _ = self.focusInGroup(tree, .{ .menu = popup }, null, move);
+    }
+
+    /// `Left` inside a submenu closes it and returns to its trigger.
+    fn closeSubmenu(self: *WidgetManager, tree: *ui_core.UiTree, popup: ui_core.UiNodeId) void {
+        const pop_b = self.findByNode(popup) orelse return;
+        if (pop_b.behavior != .popover) return;
+        const anchor = self.findByNode(pop_b.behavior.popover.anchor) orelse return;
+        if (anchor.behavior != .menu_trigger or anchor.behavior.menu_trigger.submenu_of == null) return;
+        pop_b.behavior.popover.open = false;
+        if (tree.resolveId(popup)) |pi| tree.nodes.items[pi].style.visible = false;
+        if (tree.resolveId(anchor.node)) |ai| tree.setFocus(ai, true);
+    }
+
+    /// Focuses the next item of `popup` whose label starts with `letter`.
+    fn typeAhead(self: *WidgetManager, tree: *ui_core.UiTree, popup: ui_core.UiNodeId, current: ui_core.UiNodeId, letter: u8) void {
+        var candidate = current;
+        var remaining = self.bindings.items.len;
+        while (remaining > 0) : (remaining -= 1) {
+            candidate = self.focusInGroup(tree, .{ .menu = popup }, candidate, .next) orelse return;
+            const idx = tree.resolveId(candidate) orelse return;
+            const text = tree.nodes.items[idx].text;
+            if (text.len > 0 and std.ascii.toLower(text[0]) == std.ascii.toLower(letter)) return;
+            if (std.meta.eql(candidate, current)) return;
+        }
     }
 
     /// Opens the context menu of the focused node from the keyboard.
@@ -1608,7 +1834,7 @@ pub const WidgetManager = struct {
                 .list_item => .list_item,
                 .menu_item => .menu_item,
                 .tabs => .tab,
-                .popover, .tooltip => .none,
+                .popover, .tooltip, .split_handle, .move_handle => .none,
             };
         }
     }
@@ -1645,7 +1871,13 @@ pub const WidgetManager = struct {
                 }
             },
             .menu_trigger => |mt| {
-                if (activationPressed(input)) {
+                if (mt.submenu_of) |parent_popup| {
+                    if (activationPressed(input) or input.wasKeyPressed(window.KeyCode.right)) {
+                        self.enterMenu(tree, fid, 0, mt.popup_node, .first);
+                    } else if (moveKey(input, false)) |move| {
+                        _ = self.focusInGroup(tree, .{ .menu = parent_popup }, fid, move);
+                    }
+                } else if (activationPressed(input)) {
                     self.toggleMenu(tree, fid, mt.menubar_group, mt.popup_node);
                 } else if (input.wasKeyPressed(window.KeyCode.down)) {
                     self.enterMenu(tree, fid, mt.menubar_group, mt.popup_node, .first);
@@ -1658,6 +1890,10 @@ pub const WidgetManager = struct {
                     try self.chooseMenuItem(tree, b);
                 } else if (moveKey(input, false)) |move| {
                     _ = self.focusInGroup(tree, .{ .menu = mi.popup_node }, fid, move);
+                } else if (input.wasKeyPressed(window.KeyCode.left)) {
+                    self.closeSubmenu(tree, mi.popup_node);
+                } else if (input.last_text_len > 0) {
+                    self.typeAhead(tree, mi.popup_node, fid, input.last_text[0]);
                 }
             },
             .list_item => |li| {
@@ -1667,6 +1903,24 @@ pub const WidgetManager = struct {
                         try self.selectListItem(tree, self.findByNode(target).?.behavior.list_item);
                     }
                 }
+            },
+            .tabs => |tb| {
+                if (activationPressed(input)) try self.selectTab(tree, fid);
+                const move: ?Move = if (input.wasKeyPressed(window.KeyCode.right))
+                    .next
+                else if (input.wasKeyPressed(window.KeyCode.left))
+                    .previous
+                else
+                    null;
+                if (move != null and tb.list != null) {
+                    if (self.focusInGroup(tree, .{ .tabs = tb.list.? }, fid, move.?)) |target| try self.selectTab(tree, target);
+                }
+            },
+            .split_handle => |sh| {
+                const back = if (sh.stacked) window.KeyCode.up else window.KeyCode.left;
+                const forward = if (sh.stacked) window.KeyCode.down else window.KeyCode.right;
+                if (input.wasKeyPressed(back)) try self.resizeSplit(tree, self.findByNode(fid).?, -16);
+                if (input.wasKeyPressed(forward)) try self.resizeSplit(tree, self.findByNode(fid).?, 16);
             },
             .color_plane => |*cp| {
                 const step: f32 = if (input.modifiers.shift) 0.1 else 0.02;
@@ -1706,6 +1960,7 @@ pub const WidgetManager = struct {
                 }
             },
             .disclosure => |*dc| {
+                if (moveKey(input, false)) |move| try self.focusTreeRow(tree, idx, move, input.modifiers);
                 const toggle_req = input.wasKeyPressed(window.KeyCode.enter) or input.wasKeyPressed(window.KeyCode.space);
                 const expand_req = input.wasKeyPressed(window.KeyCode.right) and !dc.expanded;
                 const collapse_req = input.wasKeyPressed(window.KeyCode.left) and dc.expanded;
@@ -1835,7 +2090,13 @@ pub const WidgetManager = struct {
 
             var px: f32 = if (pop.anchor_point) |pt| pt[0] else anchor_r.x;
             var py: f32 = if (pop.anchor_point) |pt| pt[1] else anchor_r.y + anchor_r.height + pop.placement.gap;
-            if (pop.anchor_point == null) {
+            if (pop.anchor_point == null and (pop.placement.side == .right or pop.placement.side == .left)) {
+                const right_x = anchor_r.x + anchor_r.width + pop.placement.gap;
+                const left_x = anchor_r.x - pop_r.width - pop.placement.gap;
+                const fits_right = right_x + pop_r.width + pop.window_margin <= vw;
+                px = if (pop.placement.side == .right) (if (fits_right) right_x else left_x) else (if (left_x >= pop.window_margin) left_x else right_x);
+                py = anchor_r.y;
+            } else if (pop.anchor_point == null) {
                 if (pop.placement.side == .top or (py + pop_r.height + pop.window_margin > vh and anchor_r.y - pop_r.height - pop.placement.gap >= pop.window_margin)) {
                     py = anchor_r.y - pop_r.height - pop.placement.gap;
                 }

@@ -1,0 +1,529 @@
+//! Editor layout and navigation controls: split panes, tab views, scroll areas, virtualized
+//! lists, extended menus and movable dialogs.
+
+const std = @import("std");
+const graphics = @import("graphics");
+const ui_core = @import("ui_core");
+const ui_widgets = @import("ui_widgets");
+const theme = @import("../theme.zig");
+const sync = @import("../sync.zig");
+const rounded = @import("../rounded_corners.zig");
+const button = @import("button.zig");
+const overlays = @import("overlays.zig");
+const inputs = @import("inputs.zig");
+
+const transparent = graphics.Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
+
+/// Direction in which a `splitPane` divides its space.
+pub const SplitOrientation = enum {
+    /// Panes side by side with a vertical divider.
+    horizontal,
+    /// Panes stacked with a horizontal divider.
+    vertical,
+};
+
+/// Configuration of `splitPane`.
+pub const SplitPaneProps = struct {
+    orientation: SplitOrientation = .horizontal,
+    /// Initial share of the first pane, between 0 and 1.
+    ratio: f32 = 0.5,
+    /// Smallest size either pane can be dragged to.
+    min_px: f32 = 64,
+    tag: []const u8 = "",
+};
+
+/// Nodes of a `splitPane`. Nest split panes for more than two regions.
+pub const SplitPaneHandles = struct {
+    root: usize,
+    first: usize,
+    divider: ui_core.UiNodeId,
+    second: usize,
+};
+
+fn region(tree: *ui_core.UiTree, parent: usize, stacked: bool, weight: f32) !usize {
+    return tree.createNode(parent, .{
+        .id = "",
+        .kind = .panel,
+        .style = .{
+            .direction = .column,
+            .width_spec = .{ .grow = if (stacked) 1.0 else weight },
+            .height_spec = if (stacked) .{ .grow = weight } else null,
+            .padding = 4,
+            .gap = 4,
+            .bg_color = transparent,
+        },
+    });
+}
+
+/// Creates two resizable panes. The divider drags with the pointer and moves with the arrow keys,
+/// and emits `.value_f64` with the first pane's share.
+pub fn splitPane(
+    tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
+    th: *const theme.UiTheme,
+    parent: ?usize,
+    props: SplitPaneProps,
+) !SplitPaneHandles {
+    const stacked = props.orientation == .vertical;
+    const ratio = std.math.clamp(props.ratio, 0.05, 0.95);
+    const root = try tree.createNode(parent, .{
+        .id = "",
+        .kind = .panel,
+        .style = .{
+            .direction = if (stacked) .column else .row,
+            .width_spec = .{ .grow = 1.0 },
+            .height_spec = .{ .grow = 1.0 },
+            .padding = 0,
+            .gap = 0,
+            .bg_color = transparent,
+        },
+    });
+    const first = try region(tree, root, stacked, ratio * 100);
+    const divider = try tree.createNode(root, .{
+        .id = "",
+        .kind = .custom,
+        .focusable = true,
+        .cursor = if (stacked) .ns_resize else .ew_resize,
+        .style = .{
+            .width = if (stacked) null else 4,
+            .height = if (stacked) 4 else null,
+            .width_spec = if (stacked) .{ .percent = 100 } else null,
+            .height_spec = if (stacked) null else .{ .percent = 100 },
+            .min_height = 4,
+            .padding = 0,
+            .bg_color = th.color(.pane_header_divider, .base),
+            .bg_ref = theme.ref(.pane_header_divider, .base),
+        },
+    });
+    const second = try region(tree, root, stacked, (1 - ratio) * 100);
+    const divider_id = tree.idOf(divider).?;
+    _ = try mgr.attach(divider_id, props.tag, .{ .split_handle = .{
+        .before = tree.idOf(first).?,
+        .after = tree.idOf(second).?,
+        .stacked = stacked,
+        .min_px = props.min_px,
+    } });
+    return .{ .root = root, .first = first, .divider = divider_id, .second = second };
+}
+
+/// Maximum number of tabs of a `tabView`.
+pub const max_tabs = 16;
+
+/// Nodes of a `tabView`; fill `panels[i]` with the content of tab `i`.
+pub const TabViewHandles = struct {
+    root: usize,
+    list: ui_core.UiNodeId,
+    tabs: [max_tabs]ui_core.UiNodeId = undefined,
+    panels: [max_tabs]usize = undefined,
+    count: usize = 0,
+
+    /// Index of the selected tab.
+    pub fn activeIndex(self: *const TabViewHandles, tree: *const ui_core.UiTree) usize {
+        for (self.tabs[0..self.count], 0..) |id, i| {
+            const idx = tree.resolveId(id) orelse continue;
+            if (tree.nodes.items[idx].selected) return i;
+        }
+        return 0;
+    }
+};
+
+/// Creates a tab strip with one content panel per tab. Selection follows clicks, `Enter`, `Space`
+/// and the left and right arrows, and is reported as `.value_index` on `list`.
+pub fn tabView(
+    tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
+    th: *const theme.UiTheme,
+    parent: ?usize,
+    labels: []const []const u8,
+    active: usize,
+    tag: []const u8,
+    level: theme.SurfaceLevel,
+) !TabViewHandles {
+    if (labels.len > max_tabs) return error.TooManyItems;
+    const root = try tree.createNode(parent, .{
+        .id = "",
+        .kind = .panel,
+        .style = .{
+            .direction = .column,
+            .width_spec = .{ .grow = 1.0 },
+            .padding = 0,
+            .gap = 0,
+            .bg_color = th.color(.pane_body_bg, level),
+            .bg_ref = theme.ref(.pane_body_bg, level),
+        },
+    });
+    const strip = try tree.createNode(root, .{
+        .id = "",
+        .kind = .panel,
+        .style = .{
+            .direction = .row,
+            .padding = 0,
+            .gap = 1,
+            .min_height = theme.Metrics.row_height,
+            .bg_color = th.color(.tab_strip_bg, level),
+            .bg_ref = theme.ref(.tab_strip_bg, level),
+        },
+    });
+    tree.nodes.items[strip].role = .tab_list;
+    var handles = TabViewHandles{ .root = root, .list = tree.idOf(strip).? };
+    for (labels, 0..) |label, i| {
+        const meta = try button.button(tree, mgr, th, strip, .{ .label = label, .level = level, .tag = tag });
+        const panel = try tree.createNode(root, .{
+            .id = "",
+            .kind = .panel,
+            .style = .{
+                .direction = .column,
+                .width_spec = .{ .grow = 1.0 },
+                .padding = 8,
+                .gap = 6,
+                .visible = i == active,
+                .bg_color = transparent,
+            },
+        });
+        const idx = tree.resolveId(meta.node).?;
+        tree.nodes.items[idx].selected = i == active;
+        _ = try mgr.attach(meta.node, tag, .{ .tabs = .{ .active_tab = i, .list = handles.list, .panel = tree.idOf(panel).? } });
+        try sync.bind(mgr, th, meta.node, .{ .tab = meta });
+        handles.tabs[i] = meta.node;
+        handles.panels[i] = panel;
+        handles.count += 1;
+    }
+    return handles;
+}
+
+/// Creates a vertically scrolling region with a draggable scrollbar. Add children to `content`.
+pub fn scrollArea(
+    tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
+    th: *const theme.UiTheme,
+    parent: ?usize,
+    height_px: f32,
+    level: theme.SurfaceLevel,
+) !struct { root: usize, content: usize, scrollbar: ui_core.UiNodeId } {
+    const root = try tree.createNode(parent, .{
+        .id = "",
+        .kind = .panel,
+        .style = .{
+            .direction = .row,
+            .width_spec = .{ .grow = 1.0 },
+            .height = height_px,
+            .padding = 0,
+            .gap = 2,
+            .bg_color = transparent,
+        },
+    });
+    const content = try tree.createNode(root, .{
+        .id = "",
+        .kind = .panel,
+        .scrollable = true,
+        .style = .{
+            .direction = .column,
+            .width_spec = .{ .grow = 1.0 },
+            .height = height_px,
+            .padding = 0,
+            .gap = 2,
+            .bg_color = transparent,
+        },
+    });
+    const track = try tree.createNode(root, .{
+        .id = "",
+        .kind = .custom,
+        .style = .{
+            .width = 8,
+            .height = height_px,
+            .padding = 0,
+            .bg_color = th.color(.slider_bg, level),
+            .bg_ref = theme.ref(.slider_bg, level),
+            .corner_radii = rounded.RoundedCorners.all.toRadii(3),
+        },
+    });
+    const thumb = try tree.createNode(track, .{
+        .id = "",
+        .kind = .custom,
+        .style = .{
+            .position = .absolute,
+            .left = 0,
+            .top = 0,
+            .width = 8,
+            .height = 24,
+            .min_height = 16,
+            .padding = 0,
+            .bg_color = th.color(.slider_bar, level),
+            .bg_ref = theme.ref(.slider_bar, level),
+            .corner_radii = rounded.RoundedCorners.all.toRadii(3),
+        },
+    });
+    const track_id = tree.idOf(track).?;
+    _ = try mgr.attach(track_id, "", .{ .scrollbar = .{ .target_scroll = tree.idOf(content).?, .thumb_node = tree.idOf(thumb).? } });
+    return .{ .root = root, .content = content, .scrollbar = track_id };
+}
+
+/// Writes the content of row `index` into the label node `row`.
+pub const RowFn = *const fn (context: ?*anyopaque, tree: *ui_core.UiTree, row: usize, index: usize) void;
+
+/// Configuration of `virtualList`.
+pub const VirtualListProps = struct {
+    count: usize,
+    row_height: f32 = 22,
+    height: f32 = 200,
+    level: theme.SurfaceLevel = .higher,
+    context: ?*anyopaque = null,
+    fill: RowFn,
+};
+
+/// Handle of a `virtualList`.
+pub const VirtualList = struct {
+    node: ui_core.UiNodeId,
+
+    /// Changes the number of items and refreshes the visible rows.
+    pub fn setCount(self: VirtualList, mgr: *ui_widgets.WidgetManager, count: usize) void {
+        const state = mgr.syncState(VirtualState, self.node) orelse return;
+        state.count = count;
+        state.dirty = true;
+    }
+
+    /// Rewrites the visible rows after the underlying data changed.
+    pub fn refresh(self: VirtualList, mgr: *ui_widgets.WidgetManager) void {
+        const state = mgr.syncState(VirtualState, self.node) orelse return;
+        state.dirty = true;
+    }
+};
+
+const max_pool = 64;
+
+const VirtualState = struct {
+    props: VirtualListProps,
+    count: usize,
+    pool: usize,
+    first: usize = 0,
+    dirty: bool = true,
+
+    fn run(self: *VirtualState, ctx: *const ui_widgets.SyncContext, node: ?ui_core.UiNodeId) void {
+        const idx = ctx.tree.resolveId(node.?) orelse return;
+        const list = &ctx.tree.nodes.items[idx];
+        const max_first = self.count -| (self.pool -| 1);
+        const first = @min(max_first, @as(usize, @intFromFloat(@max(0, list.scroll_y / self.props.row_height))));
+        if (!self.dirty and first == self.first) return;
+        self.first = first;
+        self.dirty = false;
+        const children = list.children.items;
+        if (children.len != self.pool + 2) return;
+        const shown = @min(self.pool, self.count - first);
+        const above = @as(f32, @floatFromInt(first)) * self.props.row_height;
+        const below = @as(f32, @floatFromInt(self.count - first - shown)) * self.props.row_height;
+        ctx.tree.nodes.items[children[0]].style.height = above;
+        ctx.tree.nodes.items[children[self.pool + 1]].style.height = below;
+        for (0..self.pool) |i| {
+            const row_idx = ctx.tree.nodes.items[idx].children.items[1 + i];
+            ctx.tree.nodes.items[row_idx].style.visible = i < shown;
+            if (i < shown) self.props.fill(self.props.context, ctx.tree, row_idx, first + i);
+        }
+        ctx.tree.markLayoutDirty();
+    }
+};
+
+/// Creates a scrolling list that only materializes the rows in view, for large data sets.
+pub fn virtualList(
+    tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
+    th: *const theme.UiTheme,
+    parent: ?usize,
+    props: VirtualListProps,
+) !VirtualList {
+    const list = try tree.createNode(parent, .{
+        .id = "",
+        .kind = .panel,
+        .scrollable = true,
+        .style = .{
+            .direction = .column,
+            .width_spec = .{ .grow = 1.0 },
+            .height = props.height,
+            .padding = 0,
+            .gap = 0,
+            .bg_color = th.color(.pane_body_bg, props.level),
+            .bg_ref = theme.ref(.pane_body_bg, props.level),
+        },
+    });
+    tree.nodes.items[list].role = .list;
+    const pool = @min(max_pool, @as(usize, @intFromFloat(@ceil(props.height / @max(1, props.row_height)))) + 2);
+    for (0..pool + 2) |i| {
+        const spacer = i == 0 or i == pool + 1;
+        _ = try tree.createNode(list, .{
+            .id = "",
+            .kind = if (spacer) .panel else .label,
+            .style = .{
+                .height = if (spacer) 0 else props.row_height,
+                .min_height = 0,
+                .padding = 0,
+                .padding_edges = if (spacer) null else ui_core.Edges.xy(6, 0),
+                .font_scale = theme.Metrics.font_small,
+                .bg_color = transparent,
+                .text_color = th.color(.text_main, props.level),
+                .text_ref = theme.ref(.text_main, props.level),
+            },
+        });
+    }
+    const id = tree.idOf(list).?;
+    try mgr.addSync(VirtualState, id, .{ .props = props, .count = props.count, .pool = pool }, VirtualState.run);
+    return .{ .node = id };
+}
+
+/// Appearance and behavior of an extended menu entry.
+pub const MenuItemProps = struct {
+    label: []const u8,
+    tag: []const u8 = "",
+    /// Accelerator shown at the right edge, such as `Ctrl+S`. The application handles the key.
+    shortcut: []const u8 = "",
+    disabled: bool = false,
+    kind: enum { action, checkbox, radio } = .action,
+    checked: bool = false,
+    /// Radio items with the same non-zero group are exclusive.
+    radio_group: u32 = 0,
+};
+
+const MarkSync = struct {
+    mark: ui_core.UiNodeId,
+
+    fn run(self: *MarkSync, ctx: *const ui_widgets.SyncContext, node: ?ui_core.UiNodeId) void {
+        const idx = ctx.tree.resolveId(node.?) orelse return;
+        const mark = ctx.tree.resolveId(self.mark) orelse return;
+        ctx.tree.nodes.items[mark].style.visible = ctx.tree.nodes.items[idx].checked;
+    }
+};
+
+/// Appends a menu entry that can be disabled, checkable or show a shortcut.
+pub fn menuItemEx(
+    tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
+    th: *const theme.UiTheme,
+    mh: overlays.MenuHandles,
+    props: MenuItemProps,
+) !ui_core.UiNodeId {
+    const id = try overlays.menuItem(tree, mgr, th, mh, props.label, props.tag);
+    const idx = tree.resolveId(id).?;
+    tree.nodes.items[idx].disabled = props.disabled;
+    tree.nodes.items[idx].checked = props.checked;
+    if (props.disabled) {
+        tree.nodes.items[idx].style.text_color = th.color(.button_text_disabled, .floating);
+        tree.nodes.items[idx].style.text_ref = theme.ref(.button_text_disabled, .floating);
+    }
+    const item = &mgr.findByNode(id).?.behavior.menu_item;
+    item.check = switch (props.kind) {
+        .action => .none,
+        .checkbox => .checkbox,
+        .radio => .radio,
+    };
+    item.radio_group = props.radio_group;
+    if (props.kind != .action) {
+        const mark = try tree.createNode(idx, .{
+            .id = "",
+            .kind = .custom,
+            .pickable = false,
+            .style = .{ .position = .absolute, .right = 8, .top = 5, .width = 12, .height = 12, .min_height = 12, .padding = 0, .visible = props.checked, .bg_color = transparent, .icon_ref = theme.ref(.text_accent, .floating) },
+            .paint_extra = .{ .icon = .{ .kind = .check, .size = 11, .color = th.color(.text_accent, .floating) } },
+        });
+        try mgr.addSync(MarkSync, id, .{ .mark = tree.idOf(mark).? }, MarkSync.run);
+    }
+    if (props.shortcut.len > 0) {
+        _ = try tree.createNode(idx, .{
+            .id = "",
+            .kind = .label,
+            .pickable = false,
+            .text = props.shortcut,
+            .style = .{ .position = .absolute, .right = if (props.kind == .action) 8 else 26, .top = 5, .padding = 0, .min_height = 14, .font_scale = theme.Metrics.font_small, .bg_color = transparent, .text_color = th.color(.text_dim, .floating), .text_ref = theme.ref(.text_dim, .floating) },
+        });
+    }
+    return id;
+}
+
+/// Appends a horizontal separator to a menu.
+pub fn menuSeparator(tree: *ui_core.UiTree, th: *const theme.UiTheme, mh: overlays.MenuHandles) !void {
+    _ = try tree.createNode(mh.popup_idx, .{
+        .id = "",
+        .kind = .custom,
+        .pickable = false,
+        .style = .{ .height = 1, .min_height = 1, .width_spec = .{ .percent = 100 }, .padding = 0, .bg_color = th.color(.menu_border, .floating), .bg_ref = theme.ref(.menu_border, .floating) },
+    });
+}
+
+/// Appends an entry that opens a nested menu to the side. Add items to the returned handles.
+pub fn subMenu(
+    tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
+    th: *const theme.UiTheme,
+    mh: overlays.MenuHandles,
+    label: []const u8,
+) !overlays.MenuHandles {
+    const child = try overlays.menu(tree, mgr, th, mh.popup_idx, label, .floating);
+    mgr.findByNode(child.trigger.node).?.behavior.menu_trigger.submenu_of = mh.popup;
+    mgr.findByNode(child.popup).?.behavior.popover.placement.side = .right;
+    const trigger = tree.resolveId(child.trigger.node).?;
+    for (tree.nodes.items[trigger].children.items) |c| {
+        if (tree.nodes.items[c].paint_extra == .icon) tree.nodes.items[c].paint_extra.icon.kind = .chevron_right;
+    }
+    return child;
+}
+
+/// Lets the user drag `dialog` around by its title bar.
+pub fn makeMovable(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, dialog: overlays.DialogHandles) !void {
+    const panel = tree.resolveId(dialog.panel) orelse return error.InvalidNode;
+    if (tree.nodes.items[panel].children.items.len == 0) return error.InvalidNode;
+    const header = tree.idOf(tree.nodes.items[panel].children.items[0]).?;
+    tree.nodes.items[tree.resolveId(header).?].cursor = .pointer;
+    _ = try mgr.attach(header, "", .{ .move_handle = .{ .target = dialog.panel } });
+}
+
+/// Nodes of a `searchInput`.
+pub const SearchInputHandles = struct {
+    root: usize,
+    input: ui_core.UiNodeId,
+    clear: ui_core.UiNodeId,
+};
+
+const ClearSync = struct {
+    input: ui_core.UiNodeId,
+
+    fn run(self: *ClearSync, ctx: *const ui_widgets.SyncContext, node: ?ui_core.UiNodeId) void {
+        const idx = ctx.tree.resolveId(node.?) orelse return;
+        const input = ctx.tree.resolveId(self.input) orelse return;
+        if (ctx.manager.activated(node.?)) {
+            ctx.tree.setNodeText(input, "") catch return;
+            ctx.tree.setFocus(input, false);
+            if (ctx.manager.findByNode(self.input)) |b| {
+                ctx.manager.event_queue.push(.{ .node = self.input, .tag = b.tag, .payload = .{ .text_changed = {} } }) catch {};
+            }
+        }
+        ctx.tree.nodes.items[idx].style.visible = ctx.tree.nodes.items[input].text.len > 0;
+    }
+};
+
+/// Creates a text field with a search icon and a button that clears it.
+pub fn searchInput(
+    tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
+    th: *const theme.UiTheme,
+    parent: ?usize,
+    placeholder: []const u8,
+    tag: []const u8,
+    level: theme.SurfaceLevel,
+) !SearchInputHandles {
+    const root = try tree.createNode(parent, .{
+        .id = "",
+        .kind = .panel,
+        .style = .{ .direction = .row, .align_items = .center, .padding = 0, .gap = 4, .bg_color = transparent },
+    });
+    _ = try tree.createNode(root, .{
+        .id = "",
+        .kind = .custom,
+        .pickable = false,
+        .style = .{ .width = 14, .height = 14, .min_height = 14, .padding = 0, .bg_color = transparent, .icon_ref = theme.ref(.text_dim, level) },
+        .paint_extra = .{ .icon = .{ .kind = .search, .size = 13, .color = th.color(.text_dim, level) } },
+    });
+    const field = try inputs.textInput(tree, mgr, th, root, .{ .placeholder = placeholder, .tag = tag, .level = level, .width_spec = .{ .grow = 1.0 } });
+    const clear = try button.button(tree, mgr, th, root, .{ .icon = .close_x, .variant = .plain, .level = level });
+    const clear_idx = tree.resolveId(clear.node).?;
+    tree.nodes.items[clear_idx].style.width = theme.Metrics.row_height;
+    tree.nodes.items[clear_idx].style.visible = false;
+    try mgr.addSync(ClearSync, clear.node, .{ .input = field }, ClearSync.run);
+    return .{ .root = root, .input = field, .clear = clear.node };
+}

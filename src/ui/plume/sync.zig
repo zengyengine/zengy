@@ -13,6 +13,7 @@ const tooling = @import("controls/tooling.zig");
 /// What to restyle on a node.
 pub const Kind = union(enum) {
     button: button.ButtonStyleMeta,
+    tab: button.ButtonStyleMeta,
     toggle: toggles.ToggleVisualMeta,
     slider: inputs.SliderVisualMeta,
     range_slider: inputs.RangeSliderHandles,
@@ -31,6 +32,12 @@ const NodeSync = struct {
         const id = node orelse return;
         switch (self.kind) {
             .button => |meta| button.syncButtonStyle(ctx.tree, self.th, meta),
+            .tab => |meta| {
+                var styled = meta;
+                const idx = ctx.tree.resolveId(meta.node) orelse return;
+                styled.variant = button.ButtonVariant.selected(ctx.tree.nodes.items[idx].selected);
+                button.syncButtonStyle(ctx.tree, self.th, styled);
+            },
             .toggle => |meta| toggles.syncToggleStyle(ctx.tree, self.th, meta),
             .slider => |meta| inputs.syncSlider(ctx.tree, ctx.manager, self.th, meta),
             .range_slider => |handles| inputs.syncRangeSlider(ctx.tree, ctx.manager, handles),

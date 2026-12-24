@@ -34,9 +34,19 @@ restores focus. `UiNode.role` (`ui_core.SemanticRole`) is filled by widgets, and
 snapshot reports `expanded` and the tooltip `description`. Plume is an editor UI kit, so gamepad
 navigation is out of scope.
 
+## Editing and layout behaviors
+
+Textboxes support pointer caret placement, drag and `Shift` selection and `Ctrl` word motion; copy
+and cut act on the selection only. Headless behaviors `split_handle`, `move_handle` and an extended
+`tabs` back the Plume split pane, tab view and movable dialog. Menus gain check and radio items,
+submenus and type-ahead; tree views select single rows, toggles and ranges. `controls.layout`
+adds these together with scroll areas, search fields and a virtualized list.
+
 ## Breaking changes
 
 - `SemanticRole` has new values and `SemanticNode` new fields; exhaustive switches must handle them.
+- `TextEditState.all_selected` is removed; use `UiTree.selectionRange`.
+- `BehaviorKind` has new variants; exhaustive switches must handle them.
 - `syncNumberInput` takes the theme as its third argument.
 - `ButtonProps.level`, `TextInputProps.level`, `SliderProps.level`, toggle and accordion properties
   are optional (`null` by default). Code that read these fields must handle `null`.

@@ -371,3 +371,106 @@ test "text fields select by keyboard and pointer, jump words and replace the sel
     f.input.injectMouseButton(.left, false);
     try f.frame();
 }
+
+const layout = ui_plume.controls.layout;
+
+test "split panes resize by dragging and tabs switch their panels" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 400, .height = 300, .direction = .column, .padding = 0, .gap = 0 } });
+    const split = try layout.splitPane(f.tree, f.mgr, f.th, root, .{ .min_px = 50 });
+    const tabs = try layout.tabView(f.tree, f.mgr, f.th, split.first, &.{ "One", "Two" }, 0, "t", .base);
+    f.tree.layoutTree(800, 600);
+    const before = f.tree.nodes.items[split.first].layout.width;
+
+    const r = f.node(split.divider).layout;
+    f.input.beginFrame();
+    f.input.injectMouseMove(r.x + 2, r.y + 10);
+    f.input.injectMouseButton(.left, true);
+    try f.frame();
+    f.input.beginFrame();
+    f.input.injectMouseMove(r.x + 62, r.y + 10);
+    try f.frame();
+    f.input.beginFrame();
+    f.input.injectMouseButton(.left, false);
+    try f.frame();
+    try testing.expectApproxEqAbs(before + 60, f.tree.nodes.items[split.first].layout.width, 2);
+
+    try f.click(tabs.tabs[1]);
+    try testing.expectEqual(@as(usize, 1), tabs.activeIndex(f.tree));
+    try testing.expect(f.tree.nodes.items[tabs.panels[1]].style.visible);
+    try testing.expect(!f.tree.nodes.items[tabs.panels[0]].style.visible);
+    f.focus(tabs.tabs[1]);
+    try f.press(window.KeyCode.left);
+    try testing.expectEqual(@as(usize, 0), tabs.activeIndex(f.tree));
+}
+
+fn fillRow(_: ?*anyopaque, tree: *ui_core.UiTree, row: usize, index: usize) void {
+    var buf: [32]u8 = undefined;
+    tree.setNodeText(row, std.fmt.bufPrint(&buf, "item {d}", .{index}) catch return) catch {};
+}
+
+test "virtual lists materialize only visible rows" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const list = try layout.virtualList(f.tree, f.mgr, f.th, null, .{ .count = 100_000, .row_height = 20, .height = 100, .fill = fillRow });
+    f.tree.layoutTree(800, 600);
+    f.input.beginFrame();
+    try f.frame();
+    const idx = f.tree.resolveId(list.node).?;
+    try testing.expect(f.tree.nodes.items[idx].children.items.len < 16);
+    f.tree.nodes.items[idx].scroll_y = 20 * 5000;
+    f.tree.layoutTree(800, 600);
+    f.input.beginFrame();
+    try f.frame();
+    const first_row = f.tree.nodes.items[idx].children.items[1];
+    try testing.expectEqualStrings("item 5000", f.tree.nodes.items[first_row].text);
+    list.setCount(f.mgr, 3);
+    f.input.beginFrame();
+    try f.frame();
+    try testing.expectEqualStrings("item 0", f.tree.nodes.items[first_row].text);
+}
+
+test "menus support check items, submenus and type-ahead; trees select ranges" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel });
+    const mh = try ui_plume.controls.overlays.menu(f.tree, f.mgr, f.th, root, "View", .higher);
+    const grid = try layout.menuItemEx(f.tree, f.mgr, f.th, mh, .{ .label = "Grid", .kind = .checkbox, .shortcut = "G" });
+    const sub = try layout.subMenu(f.tree, f.mgr, f.th, mh, "More");
+    const deep = try ui_plume.controls.overlays.menuItem(f.tree, f.mgr, f.th, sub, "Deep", "deep");
+    f.tree.layoutTree(800, 600);
+    f.focus(mh.trigger.node);
+    try f.press(window.KeyCode.down);
+    try testing.expect(f.node(grid).focused);
+    try f.press(window.KeyCode.down);
+    try testing.expect(f.node(sub.trigger.node).focused);
+    try f.press(window.KeyCode.right);
+    try testing.expect(f.node(deep).focused);
+    try f.press(window.KeyCode.left);
+    try testing.expect(f.node(sub.trigger.node).focused);
+    f.focus(grid);
+    try f.press(window.KeyCode.enter);
+    try testing.expect(f.node(grid).checked);
+    try testing.expect(!f.mgr.findByNode(mh.popup).?.behavior.popover.open);
+
+    const view = try ui_plume.controls.tooling.treeView(f.tree, f.th, root, .base);
+    var rows: [3]ui_core.UiNodeId = undefined;
+    for (&rows) |*row| {
+        const item = try ui_plume.controls.tooling.treeItem(f.tree, f.mgr, f.th, view, "n", false, "n", .base);
+        row.* = f.tree.idOf(item.row).?;
+    }
+    f.tree.layoutTree(800, 600);
+    try f.click(rows[0]);
+    f.input.injectModifiers(.{ .shift = true });
+    try f.click(rows[2]);
+    f.input.injectModifiers(.{});
+    for (rows) |row| try testing.expect(f.node(row).selected);
+    f.focus(rows[2]);
+    try f.press(window.KeyCode.home);
+    try testing.expect(f.node(rows[0]).focused and f.node(rows[0]).selected);
+    try testing.expect(!f.node(rows[2]).selected);
+}
