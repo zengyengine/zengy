@@ -38,6 +38,11 @@ pub const ExternalRenderPlugin = struct {
             .execute = recordDraw,
         });
 
+        // World-space geometry goes through a draw provider instead of a graph pass: the engine
+        // sorts and batches it in its transparent phase.
+        try prism.registerPluginDrawProvider(app, .{ .name = "community.draws", .ctx = state, .queue = queueDraws });
+        try prism.registerPluginShader(app, "community.shader", "// compiled by a real device");
+
         // A failed graph validation must not leave a ghost hook behind.
         const rejected: prism.PluginGpuPassDescriptor = .{
             .name = "community.invalid.pass",
@@ -72,4 +77,13 @@ fn recordDraw(raw: ?*anyopaque, ctx: *prism.RenderExtensionContext) anyerror!voi
     });
     try ctx.frame.recorder.draw(6, 8, 0, 0);
     try ctx.frame.recorder.endRenderPass();
+}
+
+fn queueDraws(raw: ?*anyopaque, draws: *prism.DrawQueueContext) anyerror!void {
+    const state: *Probe = @ptrCast(@alignCast(raw.?));
+    state.add('q');
+    try draws.collector.add(.{
+        .pipeline = .{ .index = 1, .generation = 1 },
+        .draw = .{ .vertices = .{ .vertex_count = 6 } },
+    });
 }

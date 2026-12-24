@@ -42,6 +42,7 @@ const dev_tools = @import("dev_tools");
 const prism = @import("prism");
 const fog_of_war = @import("fog_of_war");
 const vfx_lab = @import("vfx_lab");
+const effects_gallery = @import("effects_gallery");
 const helios = @import("helios");
 const testing_sdk = @import("testing_sdk");
 const capture_mod = testing_sdk.render_regression;
@@ -1493,10 +1494,34 @@ pub fn main(init: std.process.Init) !void {
         try app.addPlugin(vfx_lab.EnergyVfxPlugin);
     }
 
+    // Also opt-in: the four independent gallery effects, lifted to the showcase's eye height.
+    const gallery = std.mem.eql(u8, init.environ_map.get("ZENGY_VISUAL_GALLERY") orelse "0", "1");
+    const gallery_beams = [_]effects_gallery.Beam{
+        .{ .from = .{ -5, 1.1, 2 }, .to = .{ 5, 1.5, 1 } },
+        .{ .from = .{ -5, 0.6, 2.5 }, .to = .{ 5, 0.8, 1.8 }, .color = .{ 0.4, 2.8, 0.5 } },
+    };
+    if (gallery) {
+        try app.resources.insert(effects_gallery.Trail, effects_gallery.Trail.init(allocator));
+        app.resources.get(effects_gallery.Trail).?.center = .{ 0, 3.2, 0 };
+        try app.resources.insert(effects_gallery.Emitters, effects_gallery.Emitters.init(allocator));
+        try app.resources.insert(effects_gallery.Beams, effects_gallery.Beams.init(allocator));
+        app.resources.get(effects_gallery.Beams).?.beams = &gallery_beams;
+        try app.resources.insert(effects_gallery.Shockwave, effects_gallery.Shockwave.init(allocator));
+        app.resources.get(effects_gallery.Shockwave).?.center = .{ 0, 1.8, 0 };
+        try app.addPlugin(effects_gallery.TrailPlugin);
+        try app.addPlugin(effects_gallery.EmitterPlugin);
+        try app.addPlugin(effects_gallery.BeamPlugin);
+        try app.addPlugin(effects_gallery.ShockwavePlugin);
+    }
+
     try app.addSystem(.{ .name = "prism_showcase.update", .stage = .update, .run = updatePrismShowcase });
     try app.addSystem(.{ .name = "prism_showcase.overlay", .stage = .render_extract, .run = renderOverlay });
 
     try app.initialize();
+    if (gallery) {
+        const emitter = try app.world.spawn();
+        try app.world.set(emitter, effects_gallery.Emitter, .{ .origin = .{ 3, 0.3, 3 } });
+    }
 
     const g_entry = try app.services.getService("engine.graphics.device", 1);
     const gfx: *graphics.GraphicsDeviceService = @ptrCast(@alignCast(@constCast(g_entry.api_ptr)));

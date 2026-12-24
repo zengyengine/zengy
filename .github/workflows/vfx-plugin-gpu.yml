@@ -6,7 +6,7 @@ on:
     paths:
       - 'src/renderer/**'
       - 'build/**'
-      - 'examples/plugins/vfx-lab/**'
+      - 'examples/plugins/**'
       - 'examples/visual-prism/**'
       - '.github/workflows/vfx-plugin-gpu.yml'
   workflow_dispatch:
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   vfx-lavapipe:
-    name: External VFX compute to HDR (Lavapipe)
+    name: External VFX and effect gallery (Lavapipe)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -59,5 +59,15 @@ jobs:
           export VK_ICD_FILENAMES="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
           export SDL_VIDEODRIVER=x11 ZENGY_REQUIRE_GPU=1 ZENGY_WGPU_BACKEND=vulkan
           xvfb-run -a zig build test-vfx-lab-gpu --search-prefix /opt/sdl3 \
+            -Dwgpu-root="$PWD/.deps/wgpu-native" -Doptimize=ReleaseSafe \
+            -Dzengy-profile=desktop --summary all
+      - name: Exercise the public-API effect gallery with pixel assertions
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="/opt/sdl3/lib:$PWD/.deps/wgpu-native/lib"
+          export VK_ICD_FILENAMES="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
+          export SDL_VIDEODRIVER=x11 ZENGY_REQUIRE_GPU=1 ZENGY_WGPU_BACKEND=vulkan
+          xvfb-run -a zig build test-effects-gallery-gpu --search-prefix /opt/sdl3 \
             -Dwgpu-root="$PWD/.deps/wgpu-native" -Doptimize=ReleaseSafe \
             -Dzengy-profile=desktop --summary all

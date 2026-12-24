@@ -121,6 +121,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     vfx_lab_mod.addImport("engine", engine_mod);
     vfx_lab_mod.addImport("graphics", graphics_mod);
     vfx_lab_mod.addImport("prism", prism_mod);
+    const effects_gallery_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/effects-gallery/plugin.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    effects_gallery_mod.addImport("engine", engine_mod);
+    effects_gallery_mod.addImport("graphics", graphics_mod);
+    effects_gallery_mod.addImport("prism", prism_mod);
 
     const advanced_navigation_tests = addHeadlessPluginExample(
         b,
@@ -618,10 +626,41 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         vfx_gpu_test_step.dependOn(&b.addRunArtifact(vfx_gpu_tests).step);
     }
     gpu_test_step.dependOn(vfx_gpu_test_step);
+    const gallery_gpu_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/effects-gallery/gpu_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    gallery_gpu_test_mod.addImport("engine", engine_mod);
+    gallery_gpu_test_mod.addImport("graphics", graphics_mod);
+    gallery_gpu_test_mod.addImport("prism", prism_mod);
+    gallery_gpu_test_mod.addImport("wgpu_gpu", wgpu_gpu_mod);
+    gallery_gpu_test_mod.addImport("gpu_3d", gpu_3d_mod);
+    gallery_gpu_test_mod.addImport("render_3d", render_3d_mod);
+    gallery_gpu_test_mod.addImport("effects_gallery", effects_gallery_mod);
+    const gallery_gpu_tests = b.addTest(.{ .root_module = gallery_gpu_test_mod });
+    const gallery_gpu_test_step = b.step("test-effects-gallery-gpu", "Validate the public-API effect gallery pixels on a real GPU");
+    if (target.result.os.tag == .windows) {
+        const install_gallery_gpu_tests = b.addInstallArtifact(gallery_gpu_tests, .{ .dest_sub_path = "effects-gallery-gpu-tests.exe" });
+        const run_gallery_gpu_tests = b.addSystemCommand(&.{"zig-out/bin/effects-gallery-gpu-tests.exe"});
+        run_gallery_gpu_tests.setCwd(b.path("."));
+        run_gallery_gpu_tests.step.dependOn(&install_gallery_gpu_tests.step);
+        run_gallery_gpu_tests.step.dependOn(&wgpu_dll.step);
+        if (b.lazyDependency("sdl3_win64", .{})) |sdl3_win64| {
+            const install_sdl = b.addInstallBinFile(sdl3_win64.path("SDL3.dll"), "SDL3.dll");
+            run_gallery_gpu_tests.step.dependOn(&install_sdl.step);
+        }
+        gallery_gpu_test_step.dependOn(&run_gallery_gpu_tests.step);
+    } else {
+        gallery_gpu_test_step.dependOn(&b.addRunArtifact(gallery_gpu_tests).step);
+    }
+    gpu_test_step.dependOn(gallery_gpu_test_step);
     // Compile the full GPU integration test in the normal WGPU example build.
     // Hosted Windows runners may not have a working native GPU adapter, but
     // compiler/type errors in the test fixture must still fail CI.
     wgpu_examples_step.dependOn(&vfx_gpu_tests.step);
+    wgpu_examples_step.dependOn(&gallery_gpu_tests.step);
 
 
     const visual_wgpu_mod = b.createModule(.{
@@ -1297,6 +1336,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     visual_prism_mod.addImport("prism", prism_mod);
     visual_prism_mod.addImport("fog_of_war", fog_of_war_mod);
     visual_prism_mod.addImport("vfx_lab", vfx_lab_mod);
+    visual_prism_mod.addImport("effects_gallery", effects_gallery_mod);
     visual_prism_mod.addImport("helios", helios_mod);
 
     const visual_prism_exe = b.addExecutable(.{
@@ -1314,6 +1354,11 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     run_visual_vfx.setEnvironmentVariable("ZENGY_VISUAL_VFX", "1");
     const run_visual_vfx_step = b.step("run-visual-vfx", "View the GPU compute and instanced HDR energy trail plugin");
     run_visual_vfx_step.dependOn(&run_visual_vfx.step);
+
+    const run_visual_gallery = addVisualRun(b, target, visual_prism_exe, wgpu_missing);
+    run_visual_gallery.setEnvironmentVariable("ZENGY_VISUAL_GALLERY", "1");
+    const run_visual_gallery_step = b.step("run-visual-gallery", "View the ribbon, emitter, beam and shockwave example plugins");
+    run_visual_gallery_step.dependOn(&run_visual_gallery.step);
 
     // Builds and installs only the examples already running on wgpu (plus runtime DLLs), without the SDL GPU ones.
     for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_pbr_exe, visual_city_exe, visual_prism_exe, visual_custom_mat_exe }) |exe| {
