@@ -562,3 +562,46 @@ test "curve and gradient editors add and drag points; drag and drop delivers pay
     try testing.expectEqual(@as(u64, 42), drop.payload.item_id);
     try testing.expectEqualDeep(dst.node, drop.target);
 }
+
+test "dock panels split by dragging a tab and merge back" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 600, .height = 400, .direction = .column, .padding = 0, .gap = 0 } });
+    var dock: ui_plume.controls.dock.Dock = undefined;
+    try dock.init(f.tree, f.mgr, f.th, root);
+    const scene = try dock.addPanel("Scene");
+    const props = try dock.addPanel("Properties");
+    f.tree.layoutTree(800, 600);
+    f.input.beginFrame();
+    try f.frame();
+    try testing.expectEqual(@as(usize, 1), dock.groupCount());
+
+    // Drag the second tab to the right edge of the group.
+    const tab = f.node(dock.panels[props.panel].tab.?).layout;
+    const view = f.node(dock.views[dock.groupOf(props.panel).?].?).layout;
+    f.input.beginFrame();
+    f.input.injectMouseMove(tab.x + 4, tab.y + 4);
+    f.input.injectMouseButton(.left, true);
+    try f.frame();
+    f.input.beginFrame();
+    f.input.injectMouseMove(view.x + view.width - 10, view.y + view.height / 2);
+    try f.frame();
+    f.input.beginFrame();
+    f.input.injectMouseButton(.left, false);
+    try f.frame();
+    try testing.expectEqual(@as(usize, 2), dock.groupCount());
+    const a = f.tree.nodes.items[scene.content].layout;
+    const b = f.tree.nodes.items[props.content].layout;
+    try testing.expect(b.x > a.x + 100);
+
+    try dock.move(props.panel, scene.panel, .center);
+    f.input.beginFrame();
+    try f.frame();
+    try testing.expectEqual(@as(usize, 1), dock.groupCount());
+    try testing.expectEqual(dock.groupOf(scene.panel).?, dock.groupOf(props.panel).?);
+    for (0..3) |_| {
+        f.input.beginFrame();
+        try f.frame();
+    }
+}

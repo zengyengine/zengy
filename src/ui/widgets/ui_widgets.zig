@@ -233,8 +233,8 @@ pub const WidgetManager = struct {
     /// Keeps `value` and calls `run` at the end of every widget frame while `node` is alive.
     /// This is how styling libraries and third-party widgets stay synchronized without the
     /// application calling them. Registering the same type on the same node replaces the value.
-    /// A `null` node registers a frame hook that runs before all node hooks. `run` must not
-    /// register further hooks.
+    /// A `null` node registers a frame hook that runs before all node hooks. `run` may register
+    /// further hooks but must not call `removeSync`.
     pub fn addSync(
         self: *WidgetManager,
         comptime T: type,
@@ -311,10 +311,15 @@ pub const WidgetManager = struct {
 
     fn runSyncHooks(self: *WidgetManager, tree: *ui_core.UiTree, input: *const window.InputService, dt_ms: f32) void {
         const ctx = SyncContext{ .tree = tree, .manager = self, .input = input, .dt_ms = dt_ms };
-        for (self.hooks.items) |hook| {
+        // Indices, not slices: a hook may build widgets and so register further hooks, which
+        // first run on the next frame.
+        const count = self.hooks.items.len;
+        for (0..count) |i| {
+            const hook = self.hooks.items[i];
             if (hook.node == null) hook.run(hook.state, &ctx, null);
         }
-        for (self.hooks.items) |hook| {
+        for (0..count) |i| {
+            const hook = self.hooks.items[i];
             const node = hook.node orelse continue;
             if (tree.resolveId(node) != null) hook.run(hook.state, &ctx, node);
         }

@@ -42,6 +42,14 @@ and cut act on the selection only. Headless behaviors `split_handle`, `move_hand
 submenus and type-ahead; tree views select single rows, toggles and ranges. `controls.layout`
 adds these together with scroll areas, search fields and a virtualized list.
 
+## Editor widgets
+
+`controls.editor` adds vector and rotation helpers, enum selectors, property rows, a filtered
+console, an asset grid, curve and gradient editors and drag and drop. `controls.dock` adds a
+docking layout. Models with application data (`LogModel`, `Curve`, `Gradient`, `DragAndDrop`,
+`Dock`) are owned by the application and must outlive their widgets. Sync hooks may now register
+further hooks, which first run on the following frame.
+
 ## Breaking changes
 
 - `SemanticRole` has new values and `SemanticNode` new fields; exhaustive switches must handle them.

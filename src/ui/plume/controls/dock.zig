@@ -1,0 +1,325 @@
+//! Docking layout for editor panels: tab groups arranged in a tree of splits, rearranged by
+//! dragging a tab onto another group.
+
+const std = @import("std");
+const ui_core = @import("ui_core");
+const ui_widgets = @import("ui_widgets");
+const window = @import("window");
+const theme = @import("../theme.zig");
+const sync = @import("../sync.zig");
+const button = @import("button.zig");
+const layout = @import("layout.zig");
+
+/// Where a dragged panel lands relative to the target group.
+pub const Zone = enum {
+    /// Joins the group as a tab.
+    center,
+    left,
+    right,
+    top,
+    bottom,
+};
+
+/// Docking layout owned by the application. It must keep a stable address after `init` and
+/// outlive the widget manager's hooks.
+pub const Dock = struct {
+    pub const max_panels = 16;
+    const max_nodes = 2 * max_panels - 1;
+    const drag_threshold = 8.0;
+
+    const Group = struct { items: [max_panels]u8 = undefined, count: u8 = 0, active: u8 = 0 };
+    const Split = struct { stacked: bool, ratio: f32, a: u8, b: u8 };
+    const Node = union(enum) { free, group: Group, split: Split };
+    const Panel = struct { title: []const u8 = "", content: ui_core.UiNodeId = undefined, tab: ?ui_core.UiNodeId = null };
+
+    tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
+    th: *const theme.UiTheme,
+    /// Container filled by the dock.
+    host: ui_core.UiNodeId,
+    stash: ui_core.UiNodeId,
+    frame: ?ui_core.UiNodeId = null,
+    panels: [max_panels]Panel = @splat(.{}),
+    panel_count: u8 = 0,
+    nodes: [max_nodes]Node = @splat(.free),
+    /// Built widgets of each model node: a group's container or a split's divider.
+    views: [max_nodes]?ui_core.UiNodeId = @splat(null),
+    lists: [max_nodes]?ui_core.UiNodeId = @splat(null),
+    root: u8 = 0,
+    dirty: bool = true,
+    drag_panel: ?u8 = null,
+    drag_start: [2]f32 = .{ 0, 0 },
+
+    const Hook = struct {
+        dock: *Dock,
+
+        fn run(self: *Hook, ctx: *const ui_widgets.SyncContext, _: ?ui_core.UiNodeId) void {
+            self.dock.update(ctx) catch |err| std.log.scoped(.ui_plume).warn("dock update failed: {t}", .{err});
+        }
+    };
+
+    /// Creates an empty dock filling `parent` and connects it to the widget frame.
+    pub fn init(
+        self: *Dock,
+        tree: *ui_core.UiTree,
+        mgr: *ui_widgets.WidgetManager,
+        th: *const theme.UiTheme,
+        parent: ?usize,
+    ) !void {
+        const host = try tree.createNode(parent, .{
+            .id = "",
+            .kind = .panel,
+            .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .height_spec = .{ .grow = 1.0 }, .padding = 0, .gap = 0 },
+        });
+        const stash = try tree.createNode(host, .{ .id = "", .kind = .panel, .style = .{ .visible = false } });
+        self.* = .{ .tree = tree, .mgr = mgr, .th = th, .host = tree.idOf(host).?, .stash = tree.idOf(stash).? };
+        self.nodes[0] = .{ .group = .{} };
+        try mgr.addSync(Hook, self.host, .{ .dock = self }, Hook.run);
+    }
+
+    /// Adds a panel as a tab of the first group and returns the node to fill with its content.
+    /// `title` must outlive the dock. Returns the panel number used by `move`.
+    pub fn addPanel(self: *Dock, title: []const u8) !struct { panel: u8, content: usize } {
+        if (self.panel_count >= max_panels) return error.TooManyItems;
+        const content = try self.tree.createNode(self.tree.resolveId(self.stash).?, .{
+            .id = "",
+            .kind = .panel,
+            .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .padding = 6, .gap = 4 },
+        });
+        const panel = self.panel_count;
+        self.panels[panel] = .{ .title = title, .content = self.tree.idOf(content).? };
+        self.panel_count += 1;
+        const group = &self.nodes[self.firstGroup(self.root)].group;
+        group.items[group.count] = panel;
+        group.count += 1;
+        self.dirty = true;
+        return .{ .panel = panel, .content = content };
+    }
+
+    /// Model node of the group holding `panel`.
+    pub fn groupOf(self: *const Dock, panel: u8) ?u8 {
+        for (self.nodes, 0..) |node, i| {
+            if (node != .group) continue;
+            if (std.mem.indexOfScalar(u8, node.group.items[0..node.group.count], panel) != null) return @intCast(i);
+        }
+        return null;
+    }
+
+    /// Number of tab groups currently shown.
+    pub fn groupCount(self: *const Dock) usize {
+        var n: usize = 0;
+        for (self.nodes) |node| {
+            if (node == .group) n += 1;
+        }
+        return n;
+    }
+
+    fn firstGroup(self: *const Dock, from: u8) u8 {
+        var i = from;
+        while (self.nodes[i] == .split) i = self.nodes[i].split.a;
+        return i;
+    }
+
+    fn freeNode(self: *const Dock, skip: ?u8) ?u8 {
+        for (self.nodes, 0..) |node, i| {
+            if (node == .free and (skip == null or skip.? != i)) return @intCast(i);
+        }
+        return null;
+    }
+
+    fn parentOf(self: *const Dock, child: u8) ?u8 {
+        for (self.nodes, 0..) |node, i| {
+            if (node == .split and (node.split.a == child or node.split.b == child)) return @intCast(i);
+        }
+        return null;
+    }
+
+    /// Moves `panel` to the group holding `target`, as a tab or as a new region on one side.
+    pub fn move(self: *Dock, panel: u8, target: u8, zone: Zone) !void {
+        var source = self.groupOf(panel) orelse return error.UnknownPanel;
+        var dest = self.groupOf(target) orelse return error.UnknownPanel;
+        // A lone panel cannot split away from itself.
+        if (source == dest and (zone == .center or self.nodes[source].group.count == 1)) return;
+
+        const group = &self.nodes[source].group;
+        const at = std.mem.indexOfScalar(u8, group.items[0..group.count], panel).?;
+        std.mem.copyForwards(u8, group.items[at .. group.count - 1], group.items[at + 1 .. group.count]);
+        group.count -= 1;
+        group.active = @min(group.active, group.count -| 1);
+
+        if (group.count == 0) {
+            // The sibling takes the place of the parent split.
+            const parent = self.parentOf(source).?;
+            const split = self.nodes[parent].split;
+            const sibling = if (split.a == source) split.b else split.a;
+            self.nodes[parent] = self.nodes[sibling];
+            self.nodes[sibling] = .free;
+            self.nodes[source] = .free;
+            if (dest == sibling) dest = parent;
+            source = parent;
+        }
+
+        if (zone == .center) {
+            const into = &self.nodes[dest].group;
+            into.items[into.count] = panel;
+            into.active = into.count;
+            into.count += 1;
+        } else {
+            const kept = self.freeNode(null) orelse return error.TooManyItems;
+            const added = self.freeNode(kept) orelse return error.TooManyItems;
+            self.nodes[kept] = self.nodes[dest];
+            var fresh = Group{ .count = 1 };
+            fresh.items[0] = panel;
+            self.nodes[added] = .{ .group = fresh };
+            const before = zone == .left or zone == .top;
+            self.nodes[dest] = .{ .split = .{
+                .stacked = zone == .top or zone == .bottom,
+                .ratio = 0.5,
+                .a = if (before) added else kept,
+                .b = if (before) kept else added,
+            } };
+        }
+        self.dirty = true;
+    }
+
+    /// Rebuilds the widgets after the model changed. Runs automatically every widget frame.
+    pub fn rebuild(self: *Dock) !void {
+        if (!self.dirty) return;
+        const tree = self.tree;
+        const stash = tree.resolveId(self.stash) orelse return error.InvalidNode;
+        const host = tree.resolveId(self.host) orelse return error.InvalidNode;
+        for (self.panels[0..self.panel_count]) |*panel| {
+            panel.tab = null;
+            if (tree.resolveId(panel.content)) |c| try tree.reparent(c, stash);
+        }
+        if (self.frame) |frame| {
+            if (tree.resolveId(frame)) |f| tree.removeSubtree(f);
+        }
+        self.views = @splat(null);
+        self.lists = @splat(null);
+        const frame = try tree.createNode(host, .{
+            .id = "",
+            .kind = .panel,
+            .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .height_spec = .{ .grow = 1.0 }, .padding = 0, .gap = 0 },
+        });
+        self.frame = tree.idOf(frame).?;
+        try self.build(self.root, frame);
+        self.dirty = false;
+        tree.markLayoutDirty();
+    }
+
+    fn build(self: *Dock, index: u8, parent: usize) !void {
+        const tree = self.tree;
+        switch (self.nodes[index]) {
+            .free => {},
+            .split => |split| {
+                const handles = try layout.splitPane(tree, self.mgr, self.th, parent, .{
+                    .orientation = if (split.stacked) .vertical else .horizontal,
+                    .ratio = split.ratio,
+                });
+                self.views[index] = handles.divider;
+                try self.build(split.a, handles.first);
+                try self.build(split.b, handles.second);
+            },
+            .group => |group| {
+                const root = try tree.createNode(parent, .{
+                    .id = "",
+                    .kind = .panel,
+                    .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .height_spec = .{ .grow = 1.0 }, .padding = 0, .gap = 0, .bg_color = self.th.color(.pane_body_bg, .base), .bg_ref = theme.ref(.pane_body_bg, .base) },
+                });
+                self.views[index] = tree.idOf(root).?;
+                const strip = try tree.createNode(root, .{
+                    .id = "",
+                    .kind = .panel,
+                    .style = .{ .direction = .row, .padding = 0, .gap = 1, .min_height = theme.Metrics.row_height, .bg_color = self.th.color(.tab_strip_bg, .base), .bg_ref = theme.ref(.tab_strip_bg, .base) },
+                });
+                tree.nodes.items[strip].role = .tab_list;
+                const list = tree.idOf(strip).?;
+                self.lists[index] = list;
+                const body = try tree.createNode(root, .{
+                    .id = "",
+                    .kind = .panel,
+                    .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .height_spec = .{ .grow = 1.0 }, .padding = 0, .gap = 0 },
+                });
+                for (group.items[0..group.count], 0..) |p, i| {
+                    const panel = &self.panels[p];
+                    const meta = try button.button(tree, self.mgr, self.th, strip, .{ .label = panel.title, .level = .base });
+                    tree.nodes.items[tree.resolveId(meta.node).?].selected = i == group.active;
+                    _ = try self.mgr.attach(meta.node, "", .{ .tabs = .{ .active_tab = i, .list = list } });
+                    try sync.bind(self.mgr, self.th, meta.node, .{ .tab = meta });
+                    panel.tab = meta.node;
+                    if (i == group.active) {
+                        if (tree.resolveId(panel.content)) |c| try tree.reparent(c, body);
+                    }
+                }
+            },
+        }
+    }
+
+    fn zoneAt(rect: ui_core.Rect, x: f32, y: f32) Zone {
+        const fx = (x - rect.x) / @max(1, rect.width);
+        const fy = (y - rect.y) / @max(1, rect.height);
+        if (fx < 0.25) return .left;
+        if (fx > 0.75) return .right;
+        if (fy > 0.75) return .bottom;
+        // The tab strip itself means "add as a tab", so the top zone starts below it.
+        if (fy < 0.3 and y - rect.y > theme.Metrics.row_height) return .top;
+        return .center;
+    }
+
+    fn update(self: *Dock, ctx: *const ui_widgets.SyncContext) !void {
+        const tree = self.tree;
+        const input = ctx.input;
+        for (self.mgr.eventsSlice()) |ev| {
+            for (&self.nodes, 0..) |*node, i| switch (node.*) {
+                .split => |*split| {
+                    if (ev.payload == .value_f64 and self.views[i] != null and std.meta.eql(ev.node, self.views[i].?)) {
+                        split.ratio = @floatCast(ev.payload.value_f64);
+                    }
+                },
+                .group => |*group| {
+                    if (ev.payload == .value_index and self.lists[i] != null and std.meta.eql(ev.node, self.lists[i].?)) {
+                        group.active = @intCast(ev.payload.value_index);
+                        self.dirty = true;
+                    }
+                },
+                .free => {},
+            };
+        }
+
+        if (input.wasMouseClicked(.left)) {
+            self.drag_panel = null;
+            if (tree.hitTest(input.mouse_x, input.mouse_y)) |hit| {
+                for (self.panels[0..self.panel_count], 0..) |panel, p| {
+                    const tab = tree.resolveId(panel.tab orelse continue) orelse continue;
+                    if (!tree.isInSubtree(hit, tab)) continue;
+                    self.drag_panel = @intCast(p);
+                    self.drag_start = .{ input.mouse_x, input.mouse_y };
+                }
+            }
+        } else if (self.drag_panel) |panel| {
+            if (input.wasKeyPressed(window.KeyCode.escape)) {
+                self.drag_panel = null;
+            } else if (!input.isMouseDown(.left)) {
+                self.drag_panel = null;
+                if (std.math.hypot(input.mouse_x - self.drag_start[0], input.mouse_y - self.drag_start[1]) >= drag_threshold) {
+                    try self.drop(panel, input.mouse_x, input.mouse_y);
+                }
+            }
+        }
+        try self.rebuild();
+    }
+
+    fn drop(self: *Dock, panel: u8, x: f32, y: f32) !void {
+        const hit = self.tree.hitTest(x, y) orelse return;
+        for (self.nodes, 0..) |node, i| {
+            if (node != .group or node.group.count == 0) continue;
+            const view = self.tree.resolveId(self.views[i] orelse continue) orelse continue;
+            if (!self.tree.isInSubtree(hit, view)) continue;
+            var target = node.group.items[0];
+            // Dropping on its own group splits against one of the other tabs.
+            if (target == panel and node.group.count > 1) target = node.group.items[1];
+            return self.move(panel, target, zoneAt(self.tree.nodes.items[view].layout, x, y));
+        }
+    }
+};
