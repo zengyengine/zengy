@@ -71,14 +71,13 @@ pub const Atlases = struct {
     }
 };
 
-/// Maximum nested clip rectangles; deeper pushes are ignored (same limit as the legacy backend).
-pub const max_clip_depth = 32;
-
 pub const Batcher = struct {
     allocator: std.mem.Allocator,
     vertices: std.ArrayList(Vertex) = .empty,
     batches: std.ArrayList(Batch) = .empty,
     text_scratch: std.ArrayList(text.TextQuad) = .empty,
+    /// Active nested clips, outermost first; grows with the deepest nesting seen and keeps its capacity.
+    clip_stack: std.ArrayList(ScissorRect) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Batcher {
         return .{ .allocator = allocator };
@@ -88,6 +87,7 @@ pub const Batcher = struct {
         self.vertices.deinit(self.allocator);
         self.batches.deinit(self.allocator);
         self.text_scratch.deinit(self.allocator);
+        self.clip_stack.deinit(self.allocator);
     }
 
     /// Drops the previous frame while keeping capacity, so steady-state frames do not allocate.
@@ -142,8 +142,7 @@ pub const Batcher = struct {
     ) !void {
         self.reset();
         const dpi = if (dpi_scale > 0) dpi_scale else 1.0;
-        var clip_stack: [max_clip_depth]ScissorRect = undefined;
-        var clip_depth: usize = 0;
+        self.clip_stack.clearRetainingCapacity();
         var active: ?ScissorRect = null;
 
         if (triangles.len >= 3) {
@@ -162,26 +161,22 @@ pub const Batcher = struct {
         for (commands) |cmd| switch (cmd) {
             .clear => {},
             .clip_rect => |maybe| {
-                clip_depth = 0;
+                self.clip_stack.clearRetainingCapacity();
                 if (maybe) |r| {
                     const sc = toScissor(r, dpi);
-                    clip_stack[0] = sc;
-                    clip_depth = 1;
+                    try self.clip_stack.append(self.allocator, sc);
                     active = sc;
                 } else active = null;
             },
             .clip_push => |r| {
                 const sc = toScissor(r, dpi);
                 const next = if (active) |prev| intersect(prev, sc) else sc;
-                if (clip_depth < clip_stack.len) {
-                    clip_stack[clip_depth] = next;
-                    clip_depth += 1;
-                }
+                try self.clip_stack.append(self.allocator, next);
                 active = next;
             },
             .clip_pop => {
-                if (clip_depth > 0) clip_depth -= 1;
-                active = if (clip_depth > 0) clip_stack[clip_depth - 1] else null;
+                _ = self.clip_stack.pop();
+                active = self.clip_stack.getLastOrNull();
             },
             .rect => |r| {
                 const first = self.mark();
@@ -461,6 +456,36 @@ test "scissor clamping rejects empty and out-of-bounds regions" {
     const r = clampScissor(.{ .x = -5, .y = -5, .w = 20, .h = 20 }, 100, 100).?;
     try testing.expectEqual(@as(i32, 0), r.x);
     try testing.expectEqual(@as(u32, 15), r.w);
+}
+
+test "clips nested past the initial stack capacity restore every level on pop" {
+    var font: text.TtfAtlas = undefined;
+    var icons: text.IconAtlas = undefined;
+    const atlases = try testAtlases(&font, &icons);
+    defer font.deinit();
+    defer icons.deinit();
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+
+    // Level `i` clips to x >= i. After the innermost rect, each pop must expose exactly the enclosing clip.
+    const depth = 40;
+    const dot: graphics.DrawCommand = .{ .rect = .{ .x = 0, .y = 0, .width = 100, .height = 10, .color = .{ .r = 1, .g = 1, .b = 1 } } };
+    var commands: [3 * depth + 1]graphics.DrawCommand = undefined;
+    for (0..depth) |i| {
+        commands[i] = .{ .clip_push = .{ .x = @floatFromInt(i), .y = 0, .width = 100, .height = 10 } };
+        commands[depth + 2 * i] = dot;
+        commands[depth + 2 * i + 1] = .clip_pop;
+    }
+    commands[3 * depth] = dot;
+
+    for (0..2) |_| {
+        try b.build(&commands, &.{}, &.{}, 1.0, atlases);
+        try testing.expectEqual(@as(usize, depth + 1), b.batches.items.len);
+        for (b.batches.items[0..depth], 0..) |batch, popped| {
+            try testing.expectEqual(@as(i32, @intCast(depth - 1 - popped)), batch.scissor.?.x);
+        }
+        try testing.expect(b.batches.items[depth].scissor == null);
+    }
 }
 
 test "scissor conversion keeps the far edge of negative clips and survives huge, infinite and NaN values" {
