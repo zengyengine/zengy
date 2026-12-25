@@ -13,7 +13,9 @@ const dev_tools = @import("dev_tools");
 const prism = @import("prism");
 
 pub const renderer = @import("renderer.zig");
-pub const image_decode = @import("image_decode.zig");
+pub const image_decode = graphics.image_decode;
+pub const hdr_decode = @import("hdr_decode.zig");
+pub const image_encode = graphics.image_encode;
 pub const pbr_gpu = @import("pbr/gpu.zig");
 pub const pbr_renderer = @import("pbr/renderer.zig");
 pub const PbrRenderer = pbr_renderer.PbrRenderer;
@@ -168,7 +170,7 @@ pub const GltfGpuAdapter = struct {
             return 0;
         };
 
-        const decoded = image_decode.decodeImage(self.graphics_svc.textures.allocator, bytes) catch |err| {
+        const decoded = hdr_decode.decodeImageForUpload(self.graphics_svc.textures.allocator, bytes) catch |err| {
             std.log.warn(
                 "Failed to decode glTF image (name={s}, mime={s}, uri={s}, color_space={s}): {s}",
                 .{
@@ -402,6 +404,8 @@ pub fn queueMeshDraw(app: *engine.App, mesh: MeshHandle, mvp: [16]f32, color: [4
 test "public API compiles" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(image_decode);
+    std.testing.refAllDecls(hdr_decode);
+    std.testing.refAllDecls(image_encode);
     std.testing.refAllDecls(renderer);
     // Force analysis of the PBR GPU graph so type errors surface even before the renderer uses it.
     std.testing.refAllDecls(pbr_gpu);

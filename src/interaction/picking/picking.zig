@@ -269,6 +269,9 @@ pub const PointerDown = struct {
     position: [2]f32,
     hit_world: [3]f32,
     hit_normal: [3]f32,
+    /// 1 for a single press, 2 for a double press, and so on. A press counts as a repeat when it lands on the
+    /// same entity within `PickingService.multi_click_seconds` and `multi_click_radius` of the previous press.
+    click_count: u8 = 1,
 };
 
 /// Pointer release event emitted when the primary button is released.
@@ -585,6 +588,17 @@ pub const PickingService = struct {
     hovered: ?PickHit = null,
     pressed: ?PickHit = null,
     auto_focus_on_press: bool = true,
+    /// Seconds on the caller's clock. `pickingUpdateSystem` advances it by the frame time; set it directly in tests.
+    now_seconds: f64 = 0,
+    /// Largest gap between presses that still counts as a multi-click.
+    multi_click_seconds: f64 = 0.4,
+    /// Largest distance in pixels between presses that still counts as a multi-click.
+    multi_click_radius: f32 = 4.0,
+    /// Click count of the last press, or 0 after a press on empty space.
+    click_count: u8 = 0,
+    last_press_entity: ?engine.EntityHandle = null,
+    last_press_time: f64 = 0,
+    last_press_position: [2]f32 = .{ 0, 0 },
 
     /// Initializes `PickingService` with built-in UI, 2D, and 3D backends.
     pub fn init(allocator: std.mem.Allocator) !PickingService {
@@ -640,6 +654,25 @@ pub const PickingService = struct {
             if (hit.focus_policy == .block) return hit;
         }
         return hits.items[0];
+    }
+
+    /// Counts this press against the previous one and records it. Presses on a different entity, too far away,
+    /// or after `multi_click_seconds` start again at 1.
+    fn nextClickCount(self: *PickingService, entity: engine.EntityHandle, pointer_pos: [2]f32) u8 {
+        const same_entity = sameEntity(self.last_press_entity, entity);
+        const in_time = std.math.isFinite(self.now_seconds) and self.now_seconds - self.last_press_time <= self.multi_click_seconds;
+        const dx = pointer_pos[0] - self.last_press_position[0];
+        const dy = pointer_pos[1] - self.last_press_position[1];
+        const in_radius = dx * dx + dy * dy <= self.multi_click_radius * self.multi_click_radius;
+        const clicks: u8 = if (same_entity and in_time and in_radius and self.click_count > 0 and self.click_count < 255)
+            self.click_count + 1
+        else
+            1;
+        self.click_count = clicks;
+        self.last_press_entity = entity;
+        self.last_press_time = self.now_seconds;
+        self.last_press_position = pointer_pos;
+        return clicks;
     }
 
     /// Runs hit-testing, updates hover/press/drag & `InputFocus`, and emits pointer events.
@@ -698,18 +731,23 @@ pub const PickingService = struct {
         if (just_pressed) {
             if (top) |cur| {
                 self.pressed = cur;
+                const clicks = self.nextClickCount(cur.entity, pointer_pos);
                 const ev = PointerDown{
                     .entity = cur.entity,
                     .backend_kind = cur.backend_kind,
                     .position = pointer_pos,
                     .hit_world = cur.hit_world,
                     .hit_normal = cur.hit_normal,
+                    .click_count = clicks,
                 };
                 try events.post(.{
                     .name = "picking.pointer_down",
                     .payload = std.mem.asBytes(&ev),
                     .entity_handle = @bitCast(ev.entity),
                 });
+            } else {
+                self.click_count = 0;
+                self.last_press_entity = null;
             }
         }
 
@@ -755,6 +793,7 @@ pub const PickingService = struct {
 
 fn pickingUpdateSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(PickingService) orelse return;
+    if (std.math.isFinite(ctx.dt) and ctx.dt > 0) svc.now_seconds += @as(f64, ctx.dt);
     const mouse = ctx.resources.get(input.MouseInput) orelse return;
     const motion = ctx.resources.get(input.AccumulatedMouseMotion) orelse return;
 

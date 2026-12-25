@@ -51,6 +51,78 @@ pub const ArrowStyle = enum {
     diamond,
 };
 
+/// Parameter `s` of the point on the axis line `origin + s * dir` that is closest to the pointer ray
+/// `ray_origin + t * ray_dir`. Returns null when the two lines are parallel or a direction is degenerate, so a
+/// drag along a view-aligned axis does nothing instead of producing a huge value.
+pub fn closestAxisParameter(axis_origin: [3]f32, axis_dir: [3]f32, ray_origin: [3]f32, ray_dir: [3]f32) ?f32 {
+    const a = dot3(axis_dir, axis_dir);
+    const c = dot3(ray_dir, ray_dir);
+    if (!(a > 1e-12) or !(c > 1e-12)) return null;
+    const b = dot3(axis_dir, ray_dir);
+    const w = .{ axis_origin[0] - ray_origin[0], axis_origin[1] - ray_origin[1], axis_origin[2] - ray_origin[2] };
+    const d = dot3(axis_dir, w);
+    const e = dot3(ray_dir, w);
+    const denom = a * c - b * b;
+    // Relative test: parallel lines leave a denominator near zero compared with the lengths involved.
+    if (@abs(denom) <= 1e-9 * a * c) return null;
+    const s = (b * e - c * d) / denom;
+    return if (std.math.isFinite(s)) s else null;
+}
+
+/// Signed distance the object moves along `axis_dir` when the pointer ray moves from `start` to `now`, measured
+/// on the axis through `axis_origin`. Null when either ray is parallel to the axis.
+pub fn axisDragDelta(axis_origin: [3]f32, axis_dir: [3]f32, start: [2][3]f32, now: [2][3]f32) ?f32 {
+    // normalize3 falls back to +Y for a zero vector, which would turn a degenerate axis into a real one.
+    const len2 = dot3(axis_dir, axis_dir);
+    if (!(len2 > 1e-12)) return null;
+    const inv = 1.0 / @sqrt(len2);
+    const unit = [3]f32{ axis_dir[0] * inv, axis_dir[1] * inv, axis_dir[2] * inv };
+    const s0 = closestAxisParameter(axis_origin, unit, start[0], start[1]) orelse return null;
+    const s1 = closestAxisParameter(axis_origin, unit, now[0], now[1]) orelse return null;
+    return s1 - s0;
+}
+
+/// `axisDragDelta` for pointers in viewport coordinates, unprojected through `cam`. Null when either pointer
+/// cannot be unprojected or the pointer rays are parallel to the axis, for example when the axis points at the camera.
+pub fn axisDragFromViewport(cam: camera.Camera, axis_origin: [3]f32, axis_dir: [3]f32, start_px: [2]f32, now_px: [2]f32) ?f32 {
+    const r0 = cam.viewportToWorld(start_px) orelse return null;
+    const r1 = cam.viewportToWorld(now_px) orelse return null;
+    return axisDragDelta(axis_origin, axis_dir, .{ r0.origin, r0.direction }, .{ r1.origin, r1.direction });
+}
+
+/// Drag state for one axis handle. The host calls `begin` on press, `update` on each pointer move with the active
+/// camera, and `end` on release. `update` returns the object's new coordinate along the unit axis, measured from
+/// `origin`, so the host sets its position to `origin + coordinate * unit_axis`.
+pub const AxisDrag = struct {
+    origin: [3]f32 = .{ 0, 0, 0 },
+    axis: [3]f32 = .{ 1, 0, 0 },
+    start_px: [2]f32 = .{ 0, 0 },
+    start_coordinate: f32 = 0,
+    active: bool = false,
+
+    /// Starts a drag at `pointer_px`. `coordinate` is the object's current position along the unit axis.
+    pub fn begin(self: *AxisDrag, origin: [3]f32, axis: [3]f32, pointer_px: [2]f32, coordinate: f32) void {
+        self.origin = origin;
+        self.axis = axis;
+        self.start_px = pointer_px;
+        self.start_coordinate = if (std.math.isFinite(coordinate)) coordinate else 0;
+        self.active = true;
+    }
+
+    /// The object's new coordinate for `pointer_px`. Null when no drag is active, or when the pointer cannot be
+    /// unprojected or its ray is parallel to the axis, in which case the host keeps the last good position.
+    pub fn update(self: *const AxisDrag, cam: camera.Camera, pointer_px: [2]f32) ?f32 {
+        if (!self.active) return null;
+        const delta = axisDragFromViewport(cam, self.origin, self.axis, self.start_px, pointer_px) orelse return null;
+        return self.start_coordinate + delta;
+    }
+
+    /// Ends the drag. Later `update` calls return null until `begin` runs again.
+    pub fn end(self: *AxisDrag) void {
+        self.active = false;
+    }
+};
+
 /// Editor transform gizmo mode (`translate`, `rotate`, `scale`).
 pub const TransformGizmoMode = enum {
     translate,
@@ -925,6 +997,38 @@ pub const GizmoService = struct {
         }
     }
 
+    /// Draws a ground grid on the XZ plane that follows `center`, snapped to `spacing` so the lines do not slide as
+    /// the camera moves. Each line fades linearly with its distance from `center` and is not emitted once its alpha
+    /// reaches zero, so the grid spans `half_cells * spacing` on each side and costs less far from the camera.
+    /// `half_cells` is capped at 256 per side.
+    pub fn infiniteGrid(self: *GizmoService, center: [3]f32, spacing: f32, half_cells: u32, fade_distance: f32, color: [4]f32) void {
+        if (!std.math.isFinite(spacing) or spacing <= 0) return;
+        if (!std.math.isFinite(fade_distance) or fade_distance <= 0) return;
+        if (!std.math.isFinite(center[0]) or !std.math.isFinite(center[1]) or !std.math.isFinite(center[2])) return;
+        const cells: i32 = @intCast(@min(half_cells, 256));
+        const span = @as(f32, @floatFromInt(cells)) * spacing;
+        const origin_x = @floor(center[0] / spacing) * spacing;
+        const origin_z = @floor(center[2] / spacing) * spacing;
+
+        var i: i32 = -cells;
+        while (i <= cells) : (i += 1) {
+            const offset = @as(f32, @floatFromInt(i)) * spacing;
+            // Lines parallel to Z at a fixed x, then lines parallel to X at a fixed z.
+            const x = origin_x + offset;
+            const fade_x = 1.0 - @abs(x - center[0]) / fade_distance;
+            if (fade_x > 0) {
+                const col = [4]f32{ color[0], color[1], color[2], color[3] * fade_x };
+                self.line(.{ x, center[1], origin_z - span }, .{ x, center[1], origin_z + span }, col);
+            }
+            const z = origin_z + offset;
+            const fade_z = 1.0 - @abs(z - center[2]) / fade_distance;
+            if (fade_z > 0) {
+                const col = [4]f32{ color[0], color[1], color[2], color[3] * fade_z };
+                self.line(.{ origin_x - span, center[1], z }, .{ origin_x + span, center[1], z }, col);
+            }
+        }
+    }
+
     /// Draws an XZ ground grid centered at `center`.
     pub fn grid(self: *GizmoService, center: [3]f32, cell_count: [2]u32, spacing: [2]f32, color: [4]f32) void {
         const nx = @max(cell_count[0], 1);
@@ -1012,6 +1116,10 @@ fn inverse4(m: [16]f32) ?[16]f32 {
         out[col * 4 + row] = @floatCast(a[row][4 + col]);
     };
     return out;
+}
+
+fn dot3(a: [3]f32, b: [3]f32) f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
 fn normalize3(v: [3]f32) [3]f32 {

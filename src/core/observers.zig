@@ -22,6 +22,12 @@ pub fn ObserverFn(comptime T: type) type {
     return *const fn (context: *ObserverContext, event: *const T) anyerror!void;
 }
 
+/// Optional gate checked before an observer callback. Returning false skips that observer for this trigger.
+/// It sees the same runtime handles as the callback, so it can read resources.
+pub fn ObserverCondition(comptime T: type) type {
+    return *const fn (runtime: ObserverRuntimeContext, event: *const T) bool;
+}
+
 /// Runtime handles borrowed by observers triggered inside a scheduled system.
 pub const ObserverRuntimeContext = struct {
     world: ?*world_mod.World = null,
@@ -100,7 +106,7 @@ const ObserverRecord = struct {
     type_id: ObserverTypeId,
     type_name: []const u8,
     state: *anyopaque,
-    invoke: *const fn (*anyopaque, *ObserverRegistry, ObserverId, *const anyopaque, ObserverRuntimeContext) anyerror!void,
+    invoke: *const fn (*anyopaque, *ObserverRegistry, ObserverId, *const anyopaque, ObserverRuntimeContext) anyerror!bool,
     destroy: *const fn (std.mem.Allocator, *anyopaque) void,
     pending_remove: bool = false,
 };
@@ -108,18 +114,23 @@ const ObserverRecord = struct {
 fn ObserverState(comptime T: type) type {
     return struct {
         callback: ObserverFn(T),
+        condition: ?ObserverCondition(T),
         owner_id: u64,
         user_data: ?*anyopaque,
 
+        /// Returns true when the callback ran, so `trigger` counts only observers that were invoked.
         fn invoke(
             raw: *anyopaque,
             registry: *ObserverRegistry,
             observer_id: ObserverId,
             raw_event: *const anyopaque,
             runtime: ObserverRuntimeContext,
-        ) anyerror!void {
+        ) anyerror!bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const event: *const T = @ptrCast(@alignCast(raw_event));
+            if (self.condition) |condition| {
+                if (!condition(runtime, event)) return false;
+            }
             var context = ObserverContext{
                 .registry = registry,
                 .observer_id = observer_id,
@@ -128,6 +139,7 @@ fn ObserverState(comptime T: type) type {
                 .runtime = runtime,
             };
             try self.callback(&context, event);
+            return true;
         }
 
         fn destroy(allocator: std.mem.Allocator, raw: *anyopaque) void {
@@ -168,6 +180,18 @@ pub const ObserverRegistry = struct {
         callback: ObserverFn(T),
         user_data: ?*anyopaque,
     ) !ObserverId {
+        return self.subscribeWhen(T, owner_id, null, callback, user_data);
+    }
+
+    /// Like `subscribe`, but the callback runs only when `condition` returns true for the trigger.
+    pub fn subscribeWhen(
+        self: *ObserverRegistry,
+        comptime T: type,
+        owner_id: u64,
+        condition: ?ObserverCondition(T),
+        callback: ObserverFn(T),
+        user_data: ?*anyopaque,
+    ) !ObserverId {
         if (self.closing) return error.ObserverRegistryClosed;
         const type_name = @typeName(T);
         const type_id = typeId(T);
@@ -196,7 +220,7 @@ pub const ObserverRegistry = struct {
 
         const state = try self.allocator.create(ObserverState(T));
         errdefer self.allocator.destroy(state);
-        state.* = .{ .callback = callback, .owner_id = owner_id, .user_data = user_data };
+        state.* = .{ .callback = callback, .condition = condition, .owner_id = owner_id, .user_data = user_data };
         self.records.appendAssumeCapacity(.{
             .id = id,
             .owner_id = owner_id,
@@ -293,8 +317,7 @@ pub const ObserverRegistry = struct {
             const record = self.records.items[record_index];
             if (record.pending_remove) continue;
             if (!std.mem.eql(u8, record.type_name, type_name)) return error.ObserverTypeIdCollision;
-            try record.invoke(record.state, self, record.id, event, runtime);
-            called += 1;
+            if (try record.invoke(record.state, self, record.id, event, runtime)) called += 1;
         }
         return called;
     }

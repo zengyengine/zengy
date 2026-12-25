@@ -8,6 +8,9 @@
 const std = @import("std");
 const engine = @import("engine");
 
+/// Rolling FPS and frame-time statistics for an on-screen overlay (defined in frame_stats.zig).
+pub const FrameStats = @import("frame_stats.zig").FrameStats;
+
 /// Owner ID used when registering `official.dev_tools` services.
 pub const MODULE_OWNER_ID: u64 = 2042;
 

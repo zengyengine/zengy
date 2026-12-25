@@ -157,3 +157,63 @@ test "CameraRig prefers presentation pose, smooths follow, clamps bounds, zooms,
     try std.testing.expect(rig.target == null);
     app.shutdown();
 }
+
+test "PanCamera drag moves along the camera plane without rotating and zoom scales the pan" {
+    var pose = camera.CameraPose{ .position = .{ 0, 0, 0 }, .forward = .{ 0, 0, -1 }, .up = .{ 0, 1, 0 } };
+    var pan = camera.PanCamera{ .speed = 0.01 };
+
+    // Dragging the scene right moves the camera left; dragging down moves it up. Forward is unchanged.
+    pan.applyInput(&pose, .{ 100, 0 }, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, -1), pose.position[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), pose.position[2], 1e-5);
+    pan.applyInput(&pose, .{ 0, 50 }, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), pose.position[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, -1), pose.position[0], 1e-5);
+    try std.testing.expectEqual([3]f32{ 0, 0, -1 }, pose.forward);
+
+    // One wheel notch zooms by scroll_factor, and the next drag uses the new scale.
+    pan.applyInput(&pose, .{ 0, 0 }, 1);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.1), pan.zoom, 1e-5);
+    pan.applyInput(&pose, .{ 100, 0 }, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.1), pose.position[0], 1e-4);
+
+    // Zoom stays inside its bounds and ignores non-finite values.
+    pan.applyInput(&pose, .{ 0, 0 }, 1000);
+    try std.testing.expectApproxEqAbs(pan.max_zoom, pan.zoom, 1e-5);
+    pan.applyInput(&pose, .{ std.math.nan(f32), 0 }, std.math.nan(f32));
+    try std.testing.expectApproxEqAbs(pan.max_zoom, pan.zoom, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.1), pose.position[0], 1e-4);
+}
+
+test "PanCamera pans along the screen axes of a camera that looks straight down" {
+    // Screen right is +X and screen up is -Z for this pose, as `viewFromWorld` builds it from `up`.
+    var pose = camera.CameraPose{ .position = .{ 0, 10, 0 }, .forward = .{ 0, -1, 0 }, .up = .{ 0, 0, -1 } };
+    var pan = camera.PanCamera{ .speed = 0.01 };
+    pan.applyInput(&pose, .{ 100, 0 }, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, -1), pose.position[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), pose.position[2], 1e-5);
+    pan.applyInput(&pose, .{ 0, 100 }, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, -1), pose.position[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, -1), pose.position[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 10), pose.position[1], 1e-5);
+}
+
+test "PanCamera system ignores frames without mouse resources and disabled controllers" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerModule(camera.module());
+    try app.initialize();
+
+    const cam_e = try app.world.spawn();
+    try app.world.set(cam_e, camera.CameraPose, .{ .position = .{ 1, 2, 3 }, .forward = .{ 0, 0, -1 }, .up = .{ 0, 1, 0 } });
+    try app.world.set(cam_e, camera.PanCamera, .{});
+    try app.tick(1.0 / 60.0);
+    const pose = app.world.get(cam_e, camera.CameraPose).?;
+    try std.testing.expectEqual([3]f32{ 1, 2, 3 }, pose.position);
+
+    app.world.get(cam_e, camera.PanCamera).?.enabled = false;
+    try app.tick(1.0 / 60.0);
+    try std.testing.expectEqual([3]f32{ 1, 2, 3 }, pose.position);
+    app.shutdown();
+}

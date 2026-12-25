@@ -3647,3 +3647,38 @@ test "despawning a visible owner forgets its pending references and a hidden own
     world.destroyEntities();
     try testing.expectEqual(@as(usize, 0), world.pending_entity_references.items.len);
 }
+
+test "DelayedCommands applies each buffer on its frame, in schedule order, and keeps the rest queued" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    var queue = engine.DelayedCommands.init(testing.allocator);
+    defer queue.deinit();
+
+    const target = try app.world.spawn();
+    var late = engine.CommandBuffer.init(testing.allocator);
+    try late.set(target, Position, .{ .x = 2 });
+    try queue.schedule(2, late); // the queue owns `late` from here on
+    var soon = engine.CommandBuffer.init(testing.allocator);
+    try soon.set(target, Velocity, .{ .x = 1 });
+    try queue.schedule(0, soon);
+    try testing.expectEqual(@as(usize, 2), queue.pendingCount());
+
+    // Zero delay applies on the next call; a delay of two applies on the second call.
+    try queue.advance(&app.world, &app.events);
+    try testing.expect(app.world.has(target, Velocity));
+    try testing.expect(!app.world.has(target, Position));
+    try testing.expectEqual(@as(usize, 1), queue.pendingCount());
+
+    try queue.advance(&app.world, &app.events);
+    try testing.expectEqual(@as(f32, 2), app.world.get(target, Position).?.x);
+    try testing.expectEqual(@as(usize, 0), queue.pendingCount());
+}
+
+test "DelayedCommands with nothing queued is a no-op" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    var queue = engine.DelayedCommands.init(testing.allocator);
+    defer queue.deinit();
+    try queue.advance(&app.world, &app.events);
+    try testing.expectEqual(@as(usize, 0), queue.pendingCount());
+}

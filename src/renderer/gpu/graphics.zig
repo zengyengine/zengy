@@ -47,6 +47,12 @@ pub const DrawCommand = draw.DrawCommand;
 
 /// Frame renderer extension point (defined in frame.zig).
 pub const frame = @import("frame.zig");
+/// PNG and baseline JPEG decoding to RGBA8 (defined in image_decode.zig).
+pub const image_decode = @import("image_decode.zig");
+/// PNG encoding of RGBA8 pixels (defined in image_encode.zig).
+pub const image_encode = @import("image_encode.zig");
+/// Capture of the presented frame to a PNG (defined in screenshot.zig).
+pub const screenshot = @import("screenshot.zig");
 
 /// Shared GPU texture store (defined in textures.zig).
 pub const textures = @import("textures.zig");

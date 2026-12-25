@@ -3,6 +3,9 @@
 const std = @import("std");
 const engine = @import("engine");
 
+/// Typed window, audio and layout preferences to store through `Store.saveSettings`.
+pub const user_settings = @import("user_settings.zig");
+
 /// Stable 128-bit identifier for content, regions, resource codecs, and spawned instances.
 pub const StableId = u128;
 
@@ -1825,4 +1828,11 @@ test "save decoding rejects corruption, unsupported versions, and bounded-size v
     try testing.expectError(error.UnsupportedSaveVersion, decodeSave(testing.allocator, unsupported, 1024));
     const oversized: [2048]u8 = @splat(0);
     try testing.expectError(error.SaveSizeLimitExceeded, encodeSave(testing.allocator, 1, .{ .metadata = .{ .game_version = "1", .saved_at_unix_ms = 0 }, .world_payload = &oversized }, 1024));
+}
+
+test "user settings are reachable through the public persistence module" {
+    const bytes = try user_settings.encode(std.testing.allocator, .{});
+    defer std.testing.allocator.free(bytes);
+    const settings = try user_settings.decode(std.testing.allocator, bytes);
+    try std.testing.expectEqual(user_settings.CURRENT_VERSION, settings.version);
 }

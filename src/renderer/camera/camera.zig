@@ -476,6 +476,40 @@ pub const FreeCameraState = struct {
     initialized: bool = false,
 };
 
+/// Pan controller: dragging with `pan_button` moves the camera in its own right and up directions, and the scroll
+/// wheel scales the pan speed. The view direction never changes, which suits top-down and side views where
+/// `FreeCamera` would rotate the scene under the user.
+pub const PanCamera = struct {
+    pan_button: ?input.MouseButton = .middle,
+    /// World units moved per screen pixel of drag at zoom 1.
+    speed: f32 = 0.02,
+    scroll_factor: f32 = 0.1,
+    min_zoom: f32 = 0.1,
+    max_zoom: f32 = 10.0,
+    zoom: f32 = 1.0,
+    enabled: bool = true,
+
+    /// Applies one frame of drag (in pixels, y grows downwards) and scroll input to `pose`.
+    /// Non-finite input is ignored, so a bad device value cannot move the camera out of range.
+    pub fn applyInput(self: *PanCamera, pose: *CameraPose, drag: [2]f32, scroll_y: f32) void {
+        if (std.math.isFinite(scroll_y) and @abs(scroll_y) > 0.001) {
+            self.zoom = std.math.clamp(self.zoom * (1.0 + scroll_y * self.scroll_factor), @min(self.min_zoom, self.max_zoom), @max(self.min_zoom, self.max_zoom));
+        }
+        if (!std.math.isFinite(drag[0]) or !std.math.isFinite(drag[1])) return;
+        if (drag[0] == 0 and drag[1] == 0) return;
+
+        const forward = vec3Normalize(pose.forward);
+        // Same basis as `viewFromWorld`, so the drag follows the screen axes even when the camera looks straight down.
+        const right = vec3Normalize(vec3Cross(forward, pose.up));
+        const up = vec3Cross(right, forward);
+        const scale = self.speed * self.zoom;
+        // Dragging the scene right moves the camera left; dragging down moves the camera up.
+        inline for (0..3) |axis| {
+            pose.position[axis] += (-drag[0] * right[axis] + drag[1] * up[axis]) * scale;
+        }
+    }
+};
+
 /// Follow camera configuration and runtime state for a camera entity. The target's
 /// presentation transform is preferred when active; gameplay remains authoritative
 /// on its own transform. Region bounds constrain the camera position in world space.
@@ -653,6 +687,30 @@ pub fn freeCameraSystem(
     }
 }
 
+/// `.update` system driving `CameraPose` from `PanCamera` and mouse resources. Missing input resources end the
+/// frame quietly, as `freeCameraSystem` does.
+pub fn panCameraSystem(
+    ctx: *engine.SystemContext,
+    mouse_input: engine.system_params.OptionalRes(input.MouseInput),
+    motion_input: engine.system_params.OptionalRes(input.AccumulatedMouseMotion),
+    scroll_input: engine.system_params.OptionalRes(input.AccumulatedMouseScroll),
+    query: *engine.system_params.Query(.{ .write = .{ PanCamera, CameraPose } }),
+) !void {
+    _ = ctx;
+    const mouse = mouse_input.get() orelse return;
+    const motion = motion_input.get() orelse return;
+    const scroll = scroll_input.get() orelse return;
+
+    while (query.next()) |row| {
+        const cfg = row.write(PanCamera);
+        if (!cfg.enabled) continue;
+        const pose = row.write(CameraPose);
+        const dragging = if (cfg.pan_button) |btn| mouse.pressed(btn) else false;
+        const drag: [2]f32 = if (dragging) motion.delta() else .{ 0, 0 };
+        cfg.applyInput(pose, drag, scroll.delta()[1]);
+    }
+}
+
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     errdefer stopModule(raw_app);
@@ -672,6 +730,10 @@ fn buildModule(raw_app: *anyopaque) !void {
     // Registered on the scheduler directly, as before, so the system keeps its core owner.
     try app.scheduler.addSystem(engine.system_params.descriptor(freeCameraSystem, .{
         .name = "camera.free_controller",
+        .stage = .update,
+    }));
+    try app.scheduler.addSystem(engine.system_params.descriptor(panCameraSystem, .{
+        .name = "camera.pan_controller",
         .stage = .update,
     }));
     const has_scene = app.scheduler.hasSystem("scene.propagate_local_3d");

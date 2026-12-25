@@ -423,6 +423,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/gpu.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/frame.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/extension_resources.zig", target, optimize, false, &.{}, null);
+    // Zig only collects tests from the root module, so files that live inside `graphics` need their own roots here.
+    addModuleTest(b, rendering_tests_step, "src/renderer/gpu/image_decode.zig", target, optimize, false, &.{}, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/gpu/image_encode.zig", target, optimize, false, &.{}, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/gpu/screenshot.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/tests/graphics_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "window", .mod = window_mod },
@@ -742,6 +746,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "shapes", .mod = shapes_mod },
     }, null);
 
+    addModuleTest(b, test_step, "src/diagnostics/frame_stats.zig", target, optimize, false, &.{}, null);
+
     addModuleTest(b, test_step, "src/diagnostics/tests/dev_tools_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "dev_tools", .mod = dev_tools_mod },
@@ -830,6 +836,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, serialization_tests_step, "src/serialization/persistence.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
+
+    addModuleTest(b, serialization_tests_step, "src/serialization/user_settings.zig", target, optimize, false, &.{}, null);
 
     addModuleTest(b, physics_tests_step, "src/navigation/navigation.zig", target, optimize, false, &.{}, null);
 
