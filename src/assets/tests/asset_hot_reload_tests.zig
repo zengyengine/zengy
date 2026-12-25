@@ -160,3 +160,105 @@ test "a retained sub-asset that the new source no longer provides stays until it
     try testing.expectEqual(@as(?anyerror, null), svc.getReloadError(root));
     try testing.expect(svc.getSubAsset(root, "Part") == null);
 }
+
+/// Loader for `.set` sources that counts its runs. `dep:<uri>` loads a dependency, `BAD` fails, `OOM` runs out of memory.
+const CountingLoader = struct {
+    var runs: usize = 0;
+
+    fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+        runs += 1;
+        if (std.mem.eql(u8, source, "BAD")) return error.InvalidSet;
+        if (std.mem.eql(u8, source, "OOM")) return error.OutOfMemory;
+        if (std.mem.startsWith(u8, source, "tex:")) {
+            return ctx.setPrimaryTyped(Texture, "test/texture", .{ .width = @intCast(source.len) });
+        }
+        if (std.mem.startsWith(u8, source, "dep:")) {
+            _ = try ctx.loadTypedDependency(Mesh, source["dep:".len..]);
+        }
+        return ctx.setPrimaryTyped(Mesh, "test/mesh", .{ .vertices = @intCast(source.len) });
+    }
+
+    const vtable = assets.AssetLoaderVTable{ .load = load };
+};
+
+const set_uri = "memory://scene.set";
+const set_path = "scene.set";
+
+/// Polls often and expects no applied reload. Returns how many times the `.set` loader ran.
+fn pollWithoutChange(svc: *assets.AssetService) !usize {
+    const before = CountingLoader.runs;
+    for (0..20) |_| try testing.expectEqual(@as(usize, 0), try svc.pollHotReload());
+    return CountingLoader.runs - before;
+}
+
+test "a failed reload runs again only after its source, a dependency, a retain or a loader changes" {
+    var mem = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem.deinit();
+    try mem.put(set_path, "set-v1");
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try configure(&svc, &mem);
+    try svc.registerLoader(.{ .id = "set", .extension = ".set", .vtable = &CountingLoader.vtable });
+    const root = try svc.loadUri(set_uri);
+
+    try mem.put(set_path, "BAD");
+    try testing.expectEqual(@as(usize, 1), try pollWithoutChange(&svc));
+    try testing.expectEqual(@as(?anyerror, error.InvalidSet), svc.getReloadError(root));
+    // Another bad edit is another attempt, and a good one applies at once.
+    try mem.put(set_path, "BAD");
+    try testing.expectEqual(@as(usize, 1), try pollWithoutChange(&svc));
+    try mem.put(set_path, "set-v2");
+    try testing.expectEqual(@as(usize, 1), try svc.pollHotReload());
+    try testing.expectEqual(@as(usize, 0), try pollWithoutChange(&svc));
+
+    // A dependency that does not exist yet, then exists but does not load, then loads.
+    try mem.put(set_path, "dep:memory://late.mesh");
+    try testing.expectEqual(@as(usize, 1), try pollWithoutChange(&svc));
+    try mem.put("late.mesh", "BAD");
+    try testing.expectEqual(@as(usize, 1), try pollWithoutChange(&svc));
+    try mem.put("late.mesh", "late");
+    try testing.expectEqual(@as(usize, 1), try svc.pollHotReload());
+    try testing.expectEqual(@as(?anyerror, null), svc.getReloadError(root));
+
+    // A dependency that is loaded with the wrong payload type and is then reloaded with the right one.
+    try mem.put("wrong.mesh", "tex:wide");
+    try mem.put(set_path, "dep:memory://wrong.mesh");
+    // The first attempt loads the dependency, which is a change, so the second attempt is the last one.
+    try testing.expectEqual(@as(usize, 2), try pollWithoutChange(&svc));
+    try mem.put("wrong.mesh", "mesh");
+    _ = try svc.pollHotReload();
+    _ = try svc.pollHotReload();
+    try testing.expectEqual(@as(?anyerror, null), svc.getReloadError(root));
+
+    // A refusal because of a retain is tried again when the retain goes away.
+    try svc.retain(root);
+    try mem.put(set_path, "tex:wide");
+    try testing.expectEqual(@as(usize, 1), try pollWithoutChange(&svc));
+    try testing.expectEqual(@as(?anyerror, error.AssetTypeChangedWhileRetained), svc.getReloadError(root));
+    svc.release(root);
+    try testing.expectEqual(@as(usize, 1), try svc.pollHotReload());
+
+    // Running out of memory says nothing about the source, so every poll tries again.
+    try mem.put(set_path, "OOM");
+    try testing.expectEqual(@as(usize, 20), try pollWithoutChange(&svc));
+
+    // A new loader can accept what the old one refused.
+    try mem.put(set_path, "BAD");
+    try testing.expectEqual(@as(usize, 1), try pollWithoutChange(&svc));
+    const Accepting = struct {
+        fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+            return ctx.setPrimaryTyped(Texture, "test/texture", .{ .width = @intCast(source.len) });
+        }
+        const vtable = assets.AssetLoaderVTable{ .load = load };
+    };
+    try svc.registerLoader(.{ .id = "set-next", .extension = ".set", .priority = 1000, .vtable = &Accepting.vtable });
+    try testing.expectEqual(@as(usize, 1), try svc.pollHotReload());
+    try testing.expectEqual(@as(?anyerror, null), svc.getReloadError(root));
+
+    // An asset can be unloaded while its last reload has failed.
+    try mem.put(mesh_path, "mesh");
+    _ = try svc.loadUri(mesh_uri);
+    try mem.put(mesh_path, "BAD");
+    _ = try svc.pollHotReload();
+    try testing.expect(try svc.unload(try svc.loadUri(mesh_uri)));
+}
