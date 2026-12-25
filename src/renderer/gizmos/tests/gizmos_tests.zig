@@ -226,3 +226,24 @@ test "infinite grid snaps to the camera cell, fades with distance, and skips ful
     svc.infiniteGrid(.{ 0, 0, 0 }, 1.0, 4, std.math.nan(f32), .{ 1, 1, 1, 1 });
     try std.testing.expectEqual(@as(usize, 0), svc.depth_vertices.items.len);
 }
+
+test "axis drag maps pointer rays to a signed distance along the axis" {
+    const origin = [3]f32{ 0, 0, 0 };
+    const x_axis = [3]f32{ 1, 0, 0 };
+    // A camera at z = 10 looks down -z. Its rays through x = 1 and x = 3 on the z = 0 plane hit the axis at
+    // those points.
+    const start = [2][3]f32{ .{ 0, 0, 10 }, .{ 1, 0, -10 } };
+    const now = [2][3]f32{ .{ 0, 0, 10 }, .{ 3, 0, -10 } };
+    const s0 = gizmos.closestAxisParameter(origin, x_axis, start[0], start[1]).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 1), s0, 1e-4);
+    const delta = gizmos.axisDragDelta(origin, x_axis, start, now).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 2), delta, 1e-4);
+
+    // A non-unit axis gives the same distance along the same line.
+    const delta_scaled = gizmos.axisDragDelta(origin, .{ 4, 0, 0 }, start, now).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 2), delta_scaled, 1e-4);
+
+    // A ray parallel to the axis, or a degenerate axis, gives no answer instead of a number.
+    try std.testing.expect(gizmos.axisDragDelta(origin, x_axis, start, .{ .{ 0, 1, 0 }, .{ 1, 0, 0 } }) == null);
+    try std.testing.expect(gizmos.axisDragDelta(origin, .{ 0, 0, 0 }, start, now) == null);
+}

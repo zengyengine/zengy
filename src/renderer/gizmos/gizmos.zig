@@ -52,6 +52,37 @@ pub const ArrowStyle = enum {
 };
 
 /// Editor transform gizmo mode (`translate`, `rotate`, `scale`).
+/// Parameter `s` of the point on the axis line `origin + s * dir` that is closest to the pointer ray
+/// `ray_origin + t * ray_dir`. Returns null when the two lines are parallel or a direction is degenerate, so a
+/// drag along a view-aligned axis does nothing instead of producing a huge value.
+pub fn closestAxisParameter(axis_origin: [3]f32, axis_dir: [3]f32, ray_origin: [3]f32, ray_dir: [3]f32) ?f32 {
+    const a = dot3(axis_dir, axis_dir);
+    const c = dot3(ray_dir, ray_dir);
+    if (!(a > 1e-12) or !(c > 1e-12)) return null;
+    const b = dot3(axis_dir, ray_dir);
+    const w = .{ axis_origin[0] - ray_origin[0], axis_origin[1] - ray_origin[1], axis_origin[2] - ray_origin[2] };
+    const d = dot3(axis_dir, w);
+    const e = dot3(ray_dir, w);
+    const denom = a * c - b * b;
+    // Relative test: parallel lines leave a denominator near zero compared with the lengths involved.
+    if (@abs(denom) <= 1e-9 * a * c) return null;
+    const s = (b * e - c * d) / denom;
+    return if (std.math.isFinite(s)) s else null;
+}
+
+/// Signed distance the object moves along `axis_dir` when the pointer ray moves from `start` to `now`, measured
+/// on the axis through `axis_origin`. Null when either ray is parallel to the axis.
+pub fn axisDragDelta(axis_origin: [3]f32, axis_dir: [3]f32, start: [2][3]f32, now: [2][3]f32) ?f32 {
+    // normalize3 falls back to +Y for a zero vector, which would turn a degenerate axis into a real one.
+    const len2 = dot3(axis_dir, axis_dir);
+    if (!(len2 > 1e-12)) return null;
+    const inv = 1.0 / @sqrt(len2);
+    const unit = [3]f32{ axis_dir[0] * inv, axis_dir[1] * inv, axis_dir[2] * inv };
+    const s0 = closestAxisParameter(axis_origin, unit, start[0], start[1]) orelse return null;
+    const s1 = closestAxisParameter(axis_origin, unit, now[0], now[1]) orelse return null;
+    return s1 - s0;
+}
+
 pub const TransformGizmoMode = enum {
     translate,
     rotate,
@@ -1044,6 +1075,10 @@ fn inverse4(m: [16]f32) ?[16]f32 {
         out[col * 4 + row] = @floatCast(a[row][4 + col]);
     };
     return out;
+}
+
+fn dot3(a: [3]f32, b: [3]f32) f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
 fn normalize3(v: [3]f32) [3]f32 {
