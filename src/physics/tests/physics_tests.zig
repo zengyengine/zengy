@@ -2189,3 +2189,125 @@ test "A02: the typed physics step drives the backend exactly as the raw step doe
     try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 60.0), typed.last_dt, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), typed.pos_x, 0.01);
 }
+
+fn boxCollider(half_x: f32) physics.Collider {
+    return .{ .shape = .{ .box = .{ .half_x = half_x, .half_y = 0.5, .half_z = 0.5 } } };
+}
+
+fn spawnBoxBody(world: *engine.World, x: f32) !engine.EntityHandle {
+    const e = try world.spawn();
+    try world.set(e, LocalTransform3D, .{ .translation = .{ x, 2, 0 } });
+    try world.set(e, physics.RigidBody, .{ .body_type = .dynamic });
+    try world.set(e, physics.Collider, boxCollider(0.5));
+    return e;
+}
+
+test "collider rebuild keeps disabled and sleeping state, pending forces and joints" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.sleeping = true;
+    mock.caps.joints = true;
+    mock.caps.multiple_colliders = false;
+    var vtable = MockBackend.vtable().*;
+    vtable.create_collider = null;
+    vtable.destroy_collider = null;
+    vtable.update_collider = null;
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    svc.config.gravity = .{ 0, 0, 0 };
+    try svc.registerBackend(701, &vtable, &mock);
+    defer svc.unregisterBackend(701) catch {};
+    const world = &app.world;
+
+    const disabled = try spawnBoxBody(world, 0);
+    try world.set(disabled, physics.BodyEnabled, .{ .enabled = false });
+    const asleep = try spawnBoxBody(world, 10);
+    try world.set(asleep, physics.Sleeping, .{ .sleeping = true });
+    const asleep_untracked = try spawnBoxBody(world, 20);
+    const pushed = try spawnBoxBody(world, 30);
+    const partner = try spawnBoxBody(world, 40);
+    const joint = try world.spawn();
+    try world.set(joint, physics.Joint, .{ .body_a = pushed, .body_b = partner, .kind = .{ .hinge = .{} } });
+    const broken_joint = try world.spawn();
+    try world.set(broken_joint, physics.Joint, .{ .body_a = partner, .body_b = pushed, .kind = .{ .hinge = .{} } });
+    for (0..3) |_| try app.tickFixed();
+    try svc.sleepEntity(asleep_untracked);
+    mock.joints.getPtr(svc.jointIdFor(broken_joint).?).?.broken = true;
+    try std.testing.expect(!(try svc.getBodyState(disabled)).?.is_enabled);
+    try std.testing.expect((try svc.isEntitySleeping(asleep)).?);
+
+    // Queued before the rebuild that happens later in the same tick.
+    try svc.applyForceInternal(svc.entity_to_body.get(pushed).?, .{ 600, 0, 0 }, .{ 0, 0, 0 });
+    const old_ids = [_]u64{ svc.entity_to_body.get(disabled).?, svc.entity_to_body.get(pushed).? };
+    for ([_]engine.EntityHandle{ disabled, asleep, asleep_untracked, pushed }) |e| {
+        try world.set(e, physics.Collider, boxCollider(1.0));
+    }
+    try app.tickFixed();
+
+    // The bodies really were rebuilt.
+    try std.testing.expect(svc.entity_to_body.get(disabled).? != old_ids[0]);
+    try std.testing.expect(svc.entity_to_body.get(pushed).? != old_ids[1]);
+
+    try std.testing.expect(!(try svc.getBodyState(disabled)).?.is_enabled);
+    try std.testing.expect((try svc.isEntitySleeping(asleep)).?);
+    try std.testing.expect(world.getConst(asleep, physics.Sleeping).?.sleeping);
+    try std.testing.expect((try svc.isEntitySleeping(asleep_untracked)).?);
+    try std.testing.expect((try svc.getBodyState(pushed)).?.velocity.linear[0] > 1.0);
+
+    // The joint is attached to the new body and its component names the live handle.
+    const joint_state = mock.joints.get(svc.jointIdFor(joint).?).?;
+    try std.testing.expectEqual(svc.entity_to_body.get(pushed).?, joint_state.body_a);
+    try std.testing.expectEqual(svc.entity_to_body.get(partner).?, joint_state.body_b);
+    try std.testing.expect(!try svc.isJointBroken(world.getConst(joint, physics.PhysicsJointHandle).?.*));
+
+    // A broken joint is not brought back by a collider edit, only by an edit of the joint itself.
+    for (0..3) |_| try app.tickFixed();
+    try std.testing.expect(svc.jointIdFor(broken_joint) == null);
+    try std.testing.expectEqual(@as(usize, 1), mock.joints.count());
+    world.get(broken_joint, physics.Joint).?.body_a = partner;
+    try world.set(broken_joint, physics.Joint, world.getConst(broken_joint, physics.Joint).?.*);
+    try app.tickFixed();
+    try std.testing.expect(svc.jointIdFor(broken_joint) != null);
+
+    // The state can still be changed after a rebuild.
+    try world.set(disabled, physics.BodyEnabled, .{ .enabled = true });
+    try world.set(asleep, physics.Sleeping, .{ .sleeping = false });
+    try app.tickFixed();
+    try std.testing.expect((try svc.getBodyState(disabled)).?.is_enabled);
+    try std.testing.expect(!(try svc.isEntitySleeping(asleep)).?);
+}
+
+test "collider rebuild retries a refused disable or sleep" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.sleeping = true;
+    mock.caps.multiple_colliders = false;
+    var vtable = MockBackend.vtable().*;
+    vtable.create_collider = null;
+    vtable.destroy_collider = null;
+    vtable.update_collider = null;
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(701, &vtable, &mock);
+    defer svc.unregisterBackend(701) catch {};
+
+    const e = try spawnBoxBody(&app.world, 0);
+    try app.world.set(e, physics.BodyEnabled, .{ .enabled = false });
+    try app.world.set(e, physics.Sleeping, .{ .sleeping = true });
+    for (0..3) |_| try app.tickFixed();
+
+    mock.fail_next_set_body_enabled = true;
+    mock.fail_next_sleep = true;
+    try app.world.set(e, physics.Collider, boxCollider(1.0));
+    for (0..2) |_| try app.tickFixed();
+    try std.testing.expect(!mock.fail_next_set_body_enabled and !mock.fail_next_sleep);
+    try std.testing.expect(!(try svc.getBodyState(e)).?.is_enabled);
+    try std.testing.expect((try svc.isEntitySleeping(e)).?);
+}

@@ -57,6 +57,8 @@ pub const FailureReason = enum {
     invalid_hierarchy_or_scale,
     invalid_descriptor,
     backend_failure,
+    /// The joint had already broken when one of its bodies was rebuilt, so it is not created again.
+    joint_broken,
 };
 
 /// Record tracking why an entity or joint failed creation/sync in `epoch`.
@@ -858,8 +860,16 @@ pub const PhysicsService = struct {
 
     /// Transactional body replacement: creates the new backend body BEFORE destroying `old_body_id`,
     /// preserving the original body if backend creation fails.
+    ///
+    /// Forces, torques and point forces queued for this tick move to the new body. Joints of the old body are destroyed:
+    /// `physicsSyncInSystem` creates them again on the new body in the same tick, except those that had already broken,
+    /// which stay recorded in `failed_joints` until their `Joint` changes. The caller reapplies velocity, sleep and
+    /// enabled state.
     pub fn replaceBodyInternal(self: *PhysicsService, old_body_id: u64, desc: interface.BodyDesc) !components.PhysicsBodyHandle {
         try validation.validateBodyDesc(desc);
+        try self.failed_joints.ensureUnusedCapacity(self.allocator, self.joint_bodies.count());
+        try self.pending_forces.ensureUnusedCapacity(self.allocator, 1);
+        try self.pending_torques.ensureUnusedCapacity(self.allocator, 1);
         if (desc.initial_collider) |ic| try self.validateShapeIfAsset(ic.shape);
         if (!self.live_bodies.contains(old_body_id)) return error.InvalidBodyHandle;
 
@@ -900,10 +910,30 @@ pub const PhysicsService = struct {
         }
 
         // New body is fully created and registered; now retire the old body safely.
+        if (self.pending_forces.fetchRemove(old_body_id)) |kv| self.pending_forces.putAssumeCapacity(new_id, kv.value);
+        if (self.pending_torques.fetchRemove(old_body_id)) |kv| self.pending_torques.putAssumeCapacity(new_id, kv.value);
+        for (self.pending_point_forces.items) |*pf| {
+            if (pf.body_id == old_body_id) pf.body_id = new_id;
+        }
+        self.retireBrokenJointsOf(old_body_id);
         self.destroyBodyInternal(old_body_id);
         self.entity_to_body.putAssumeCapacity(desc.entity, new_id);
 
         return .{ .id = new_id, .generation = gen, .epoch = self.backend_epoch };
+    }
+
+    /// Destroys the broken joints of `body_id` and records them in `failed_joints`, which must have room for them.
+    fn retireBrokenJointsOf(self: *PhysicsService, body_id: u64) void {
+        var it = self.joint_bodies.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.body_a != body_id and entry.value_ptr.body_b != body_id) continue;
+            const joint_id = entry.key_ptr.*;
+            if (!((self.isJointBrokenInternal(joint_id) catch null) orelse false)) continue;
+            const entity = self.live_joints.get(joint_id) orelse continue;
+            // Removing the current entry does not move the others, so the iteration stays valid.
+            self.destroyJointForEntity(entity);
+            self.failed_joints.putAssumeCapacity(entity, .{ .epoch = self.backend_epoch, .reason = .joint_broken });
+        }
     }
 
     /// O(k) internal body + child-collider + attached-joint cleanup.
