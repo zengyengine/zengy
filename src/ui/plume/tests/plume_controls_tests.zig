@@ -405,3 +405,65 @@ test "vertical tabs stack, answer the up and down arrows, and can be reordered" 
     const b = f.node(strip.tab_buttons[1].?.node).layout;
     try testing.expect(b.y >= a.y + a.height and a.width == b.width and a.width > 100);
 }
+
+test "a held arrow keeps stepping a number and a list, and a held Enter does not repeat" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try page(&f);
+    const input = try c.inputs.numberInput(f.tree, f.mgr, f.th, root, .{ .value = .{ .f64 = 0 }, .step = 1 });
+    try idle(&f, 2);
+    f.focus(input);
+    try f.hold(Key.up, 4);
+    try testing.expectEqual(@as(f64, 5), number(&f, input));
+    f.input.injectModifiers(.{ .ctrl = true });
+    try f.hold(Key.z, 2);
+    f.input.injectModifiers(.{});
+    try testing.expectEqual(@as(f64, 2), number(&f, input));
+
+    const list = f.tree.idOf(try f.tree.createNode(root, .{ .id = "list", .kind = .panel })).?;
+    _ = try f.mgr.attach(list, "list", .{ .listbox = .{} });
+    var rows: [5]ui_core.UiNodeId = undefined;
+    for (&rows, 0..) |*row, i| {
+        const node = try f.tree.createNode(f.tree.resolveId(list).?, .{ .id = "row", .kind = .button, .focusable = true, .style = .{ .width = 80, .height = 20 } });
+        row.* = f.tree.idOf(node).?;
+        _ = try f.mgr.attach(row.*, "row", .{ .list_item = .{ .listbox_node = list, .index = i } });
+    }
+    f.focus(rows[0]);
+    try f.hold(Key.down, 2);
+    try testing.expectEqual(f.tree.resolveId(rows[3]), f.tree.focused_node);
+
+    const wheel = f.tree.idOf(try f.tree.createNode(root, .{ .id = "wheel", .kind = .panel, .focusable = true })).?;
+    _ = try f.mgr.attach(wheel, "wheel", .{ .color_wheel = .{ .hue_deg = 0 } });
+    f.focus(wheel);
+    try f.hold(Key.right, 3);
+    try testing.expectEqual(@as(f32, 20), f.mgr.findByNode(wheel).?.behavior.color_wheel.hue_deg);
+
+    const button = f.tree.idOf(try f.tree.createNode(root, .{ .id = "button", .kind = .button, .focusable = true })).?;
+    _ = try f.mgr.attach(button, "button", .{ .button = .{} });
+    f.focus(button);
+    f.input.beginFrame();
+    f.input.injectKey(Key.enter, true);
+    try f.frame();
+    try testing.expectEqual(@as(usize, 1), f.mgr.eventsSlice().len);
+    f.input.beginFrame();
+    f.input.injectKeyRepeat(Key.enter);
+    try f.frame();
+    try testing.expectEqual(@as(usize, 0), f.mgr.eventsSlice().len);
+}
+
+test "held arrows move through the command palette" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var palette = try c.navigation.commandPalette(f.tree, f.mgr, f.th, &.{ .{ .label = "One" }, .{ .label = "Two" }, .{ .label = "Three" } }, true);
+    palette.open = true;
+    c.navigation.syncCommandPalette(f.tree, f.mgr, f.input, f.th, &palette);
+    f.input.beginFrame();
+    f.input.injectKey(Key.down, true);
+    c.navigation.syncCommandPalette(f.tree, f.mgr, f.input, f.th, &palette);
+    f.input.beginFrame();
+    f.input.injectKeyRepeat(Key.down);
+    c.navigation.syncCommandPalette(f.tree, f.mgr, f.input, f.th, &palette);
+    try testing.expectEqual(@as(usize, 2), palette.highlighted);
+}

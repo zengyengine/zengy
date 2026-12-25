@@ -141,3 +141,25 @@ test "FramePacer holds the average rate of a cap and does not catch up a hitch" 
     try testing.expectEqual(@as(u64, 0), pacer.endFrame(500_000_000, limits));
     try testing.expectEqual(@as(u64, 9_000_000), pacer.endFrame(501_000_000, limits));
 }
+
+test "InputService reports key auto-repeat apart from the press edge" {
+    var input: window.InputService = .{};
+    const key = window.KeyCode.backspace;
+    input.beginFrame();
+    input.injectKeyRepeat(key);
+    try testing.expect(!input.wasKeyPressedOrRepeated(key));
+    input.injectKey(key, true);
+    try testing.expect(input.wasKeyPressed(key) and input.wasKeyPressedOrRepeated(key));
+
+    input.beginFrame();
+    try testing.expect(!input.wasKeyPressedOrRepeated(key));
+    input.injectKeyRepeat(key);
+    try testing.expect(!input.wasKeyPressed(key));
+    try testing.expect(input.wasKeyPressedOrRepeated(key));
+    try testing.expectEqual(@as(usize, 0), input.inputTransitions().len);
+
+    input.beginFrame();
+    input.releaseAll();
+    input.injectKeyRepeat(key);
+    try testing.expect(!input.wasKeyPressedOrRepeated(key));
+}

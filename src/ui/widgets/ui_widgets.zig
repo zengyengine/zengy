@@ -470,6 +470,16 @@ pub const WidgetManager = struct {
         win_svc: ?*window.WindowService = null,
     };
 
+    /// Whether widgets act again on auto-repeat of `code`: moving, deleting and undo/redo.
+    fn keyRepeats(code: u8, mods: window.KeyModifiers) bool {
+        const Key = window.KeyCode;
+        return switch (code) {
+            Key.left, Key.right, Key.up, Key.down, Key.home, Key.end, Key.backspace, Key.delete => true,
+            Key.z, Key.y => mods.isShortcut(),
+            else => false,
+        };
+    }
+
     /// Converts a `window.InputService` state into a backend-neutral `UiInputSnapshot`.
     pub fn snapshotFromInput(input: *const window.InputService) ui_core.runtime.UiRuntime.UiInputSnapshot {
         var mods: u8 = 0;
@@ -502,6 +512,18 @@ pub const WidgetManager = struct {
                 }
             }
         }
+        // A repeat only fills a frame without a press, and never for activation keys, so a handler that acts on
+        // `key_down` does not run again while its key is held.
+        var key_repeat = false;
+        if (key_down_code == 0) {
+            for (input.keys_repeated, 0..) |repeated, idx| {
+                if (repeated and keyRepeats(@intCast(idx), input.modifiers)) {
+                    key_down_code = @intCast(idx);
+                    key_repeat = true;
+                    break;
+                }
+            }
+        }
         if (key_up_code == 0) {
             for (input.keys_released, 0..) |released, idx| {
                 if (released and idx != 0) {
@@ -524,6 +546,7 @@ pub const WidgetManager = struct {
             .middle_released = input.wasMouseReleased(.middle),
             .wheel_dy = input.scroll_y,
             .key_down_code = key_down_code,
+            .key_repeat = key_repeat,
             .key_up_code = key_up_code,
             .tab_pressed = input.wasKeyPressed(window.KeyCode.tab),
             .escape_pressed = input.wasKeyPressed(window.KeyCode.escape),
@@ -708,9 +731,9 @@ pub const WidgetManager = struct {
         }
 
         if (!self.last_edit_consumed_undo and input.modifiers.isShortcut()) {
-            if (!input.modifiers.shift and input.wasKeyPressed(window.KeyCode.z)) {
+            if (!input.modifiers.shift and input.wasKeyPressedOrRepeated(window.KeyCode.z)) {
                 try self.applyGlobalUndo(&rt.tree);
-            } else if (input.wasKeyPressed(window.KeyCode.y) or (input.modifiers.shift and input.wasKeyPressed(window.KeyCode.z))) {
+            } else if (input.wasKeyPressedOrRepeated(window.KeyCode.y) or (input.modifiers.shift and input.wasKeyPressedOrRepeated(window.KeyCode.z))) {
                 try self.applyGlobalRedo(&rt.tree);
             }
         }
@@ -893,9 +916,9 @@ pub const WidgetManager = struct {
 
         // Global editor/widget Undo (Ctrl+Z) and Redo (Ctrl+Y / Ctrl+Shift+Z) when not consumed by active text edit.
         if (!self.last_edit_consumed_undo and input.modifiers.isShortcut()) {
-            if (!input.modifiers.shift and input.wasKeyPressed(window.KeyCode.z)) {
+            if (!input.modifiers.shift and input.wasKeyPressedOrRepeated(window.KeyCode.z)) {
                 try self.applyGlobalUndo(tree);
-            } else if (input.wasKeyPressed(window.KeyCode.y) or (input.modifiers.shift and input.wasKeyPressed(window.KeyCode.z))) {
+            } else if (input.wasKeyPressedOrRepeated(window.KeyCode.y) or (input.modifiers.shift and input.wasKeyPressedOrRepeated(window.KeyCode.z))) {
                 try self.applyGlobalRedo(tree);
             }
         }
@@ -1840,12 +1863,12 @@ pub const WidgetManager = struct {
     const Move = enum { previous, next, first, last };
 
     fn moveKey(input: *const window.InputService, horizontal_too: bool) ?Move {
-        if (input.wasKeyPressed(window.KeyCode.down)) return .next;
-        if (input.wasKeyPressed(window.KeyCode.up)) return .previous;
-        if (horizontal_too and input.wasKeyPressed(window.KeyCode.right)) return .next;
-        if (horizontal_too and input.wasKeyPressed(window.KeyCode.left)) return .previous;
-        if (input.wasKeyPressed(window.KeyCode.home)) return .first;
-        if (input.wasKeyPressed(window.KeyCode.end)) return .last;
+        if (input.wasKeyPressedOrRepeated(window.KeyCode.down)) return .next;
+        if (input.wasKeyPressedOrRepeated(window.KeyCode.up)) return .previous;
+        if (horizontal_too and input.wasKeyPressedOrRepeated(window.KeyCode.right)) return .next;
+        if (horizontal_too and input.wasKeyPressedOrRepeated(window.KeyCode.left)) return .previous;
+        if (input.wasKeyPressedOrRepeated(window.KeyCode.home)) return .first;
+        if (input.wasKeyPressedOrRepeated(window.KeyCode.end)) return .last;
         return null;
     }
 
@@ -2065,9 +2088,9 @@ pub const WidgetManager = struct {
             },
             .tabs => |tb| {
                 if (activationPressed(input)) try self.selectTab(tree, fid);
-                const move: ?Move = if (input.wasKeyPressed(if (tb.vertical) window.KeyCode.down else window.KeyCode.right))
+                const move: ?Move = if (input.wasKeyPressedOrRepeated(if (tb.vertical) window.KeyCode.down else window.KeyCode.right))
                     .next
-                else if (input.wasKeyPressed(if (tb.vertical) window.KeyCode.up else window.KeyCode.left))
+                else if (input.wasKeyPressedOrRepeated(if (tb.vertical) window.KeyCode.up else window.KeyCode.left))
                     .previous
                 else
                     null;
@@ -2078,10 +2101,10 @@ pub const WidgetManager = struct {
             .resize_handle => |rh| {
                 var dw: f32 = 0;
                 var dh: f32 = 0;
-                if (input.wasKeyPressed(window.KeyCode.right)) dw += 16;
-                if (input.wasKeyPressed(window.KeyCode.left)) dw -= 16;
-                if (input.wasKeyPressed(window.KeyCode.down)) dh += 16;
-                if (input.wasKeyPressed(window.KeyCode.up)) dh -= 16;
+                if (input.wasKeyPressedOrRepeated(window.KeyCode.right)) dw += 16;
+                if (input.wasKeyPressedOrRepeated(window.KeyCode.left)) dw -= 16;
+                if (input.wasKeyPressedOrRepeated(window.KeyCode.down)) dh += 16;
+                if (input.wasKeyPressedOrRepeated(window.KeyCode.up)) dh -= 16;
                 if (dw != 0 or dh != 0) {
                     const target = tree.resolveId(rh.target) orelse return;
                     const r = tree.nodes.items[target].layout;
@@ -2091,17 +2114,17 @@ pub const WidgetManager = struct {
             .split_handle => |sh| {
                 const back = if (sh.stacked) window.KeyCode.up else window.KeyCode.left;
                 const forward = if (sh.stacked) window.KeyCode.down else window.KeyCode.right;
-                if (input.wasKeyPressed(back)) try self.resizeSplit(tree, self.findByNode(fid).?, -16);
-                if (input.wasKeyPressed(forward)) try self.resizeSplit(tree, self.findByNode(fid).?, 16);
+                if (input.wasKeyPressedOrRepeated(back)) try self.resizeSplit(tree, self.findByNode(fid).?, -16);
+                if (input.wasKeyPressedOrRepeated(forward)) try self.resizeSplit(tree, self.findByNode(fid).?, 16);
             },
             .color_plane => |*cp| {
                 const step: f32 = if (input.modifiers.shift) 0.1 else 0.02;
                 var dx: f32 = 0;
                 var dy: f32 = 0;
-                if (input.wasKeyPressed(window.KeyCode.right)) dx += step;
-                if (input.wasKeyPressed(window.KeyCode.left)) dx -= step;
-                if (input.wasKeyPressed(window.KeyCode.up)) dy += step;
-                if (input.wasKeyPressed(window.KeyCode.down)) dy -= step;
+                if (input.wasKeyPressedOrRepeated(window.KeyCode.right)) dx += step;
+                if (input.wasKeyPressedOrRepeated(window.KeyCode.left)) dx -= step;
+                if (input.wasKeyPressedOrRepeated(window.KeyCode.up)) dy += step;
+                if (input.wasKeyPressedOrRepeated(window.KeyCode.down)) dy -= step;
                 if (dx != 0 or dy != 0) {
                     cp.x_val = std.math.clamp(cp.x_val + dx, 0.0, 1.0);
                     cp.y_val = std.math.clamp(cp.y_val + dy, 0.0, 1.0);
@@ -2110,8 +2133,8 @@ pub const WidgetManager = struct {
             },
             .color_wheel => |*cw| {
                 var turn: f32 = 0;
-                if (input.wasKeyPressed(window.KeyCode.right)) turn += 5;
-                if (input.wasKeyPressed(window.KeyCode.left)) turn -= 5;
+                if (input.wasKeyPressedOrRepeated(window.KeyCode.right)) turn += 5;
+                if (input.wasKeyPressedOrRepeated(window.KeyCode.left)) turn -= 5;
                 if (turn != 0) {
                     cw.hue_deg = @mod(cw.hue_deg + turn, 360.0);
                     if (tree.nodes.items[idx].paint_extra == .color_wheel) {
@@ -2149,9 +2172,9 @@ pub const WidgetManager = struct {
                 }
             },
             .slider => |*sl| {
-                const dir: f64 = if (input.wasKeyPressed(window.KeyCode.right) or input.wasKeyPressed(window.KeyCode.up))
+                const dir: f64 = if (input.wasKeyPressedOrRepeated(window.KeyCode.right) or input.wasKeyPressedOrRepeated(window.KeyCode.up))
                     1.0
-                else if (input.wasKeyPressed(window.KeyCode.left) or input.wasKeyPressed(window.KeyCode.down))
+                else if (input.wasKeyPressedOrRepeated(window.KeyCode.left) or input.wasKeyPressedOrRepeated(window.KeyCode.down))
                     -1.0
                 else
                     0.0;
@@ -2164,7 +2187,7 @@ pub const WidgetManager = struct {
                 }
             },
             .range_slider => |*rs| {
-                const dir: f64 = if (input.wasKeyPressed(window.KeyCode.right)) 1.0 else if (input.wasKeyPressed(window.KeyCode.left)) -1.0 else 0.0;
+                const dir: f64 = if (input.wasKeyPressedOrRepeated(window.KeyCode.right)) 1.0 else if (input.wasKeyPressedOrRepeated(window.KeyCode.left)) -1.0 else 0.0;
                 if (dir != 0.0) {
                     const span = @max(@as(f64, 1e-6), rs.range.max - rs.range.min);
                     const delta = if (rs.step > 0.0) rs.step else span * 0.05;
@@ -2214,8 +2237,8 @@ pub const WidgetManager = struct {
                         return;
                     }
                     var count: f64 = 0;
-                    if (input.wasKeyPressed(window.KeyCode.up) or input.wasKeyPressed(window.KeyCode.right)) count += 1;
-                    if (input.wasKeyPressed(window.KeyCode.down) or input.wasKeyPressed(window.KeyCode.left)) count -= 1;
+                    if (input.wasKeyPressedOrRepeated(window.KeyCode.up) or input.wasKeyPressedOrRepeated(window.KeyCode.right)) count += 1;
+                    if (input.wasKeyPressedOrRepeated(window.KeyCode.down) or input.wasKeyPressedOrRepeated(window.KeyCode.left)) count -= 1;
                     if (count != 0) try self.stepNumber(self.findByNode(fid).?, if (input.modifiers.shift) count * 10 else count);
                 }
             },

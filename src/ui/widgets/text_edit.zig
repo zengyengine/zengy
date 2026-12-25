@@ -142,7 +142,8 @@ pub const TextEditState = struct {
         endMove(tree);
     }
 
-    /// Processes all standard editing, clipboard, undo/redo, and cursor-navigation shortcuts.
+    /// Processes all standard editing, clipboard, undo/redo, and cursor-navigation shortcuts. Cursor movement,
+    /// deletion and undo/redo follow keyboard auto-repeat; the other shortcuts, `Enter` and `Escape` need a new press.
     pub fn processInput(
         self: *TextEditState,
         tree: *ui_core.UiTree,
@@ -167,7 +168,7 @@ pub const TextEditState = struct {
             return out;
         }
 
-        if (shortcut and !mod.shift and input.wasKeyPressed(window.KeyCode.z)) {
+        if (shortcut and !mod.shift and input.wasKeyPressedOrRepeated(window.KeyCode.z)) {
             if (self.undo_count > 0) {
                 pushSnap(&self.redo_buf, &self.redo_lens, &self.redo_count, tree.nodes.items[idx].text);
                 self.undo_count -= 1;
@@ -178,11 +179,14 @@ pub const TextEditState = struct {
                 self.clearSelection(tree, idx);
                 out.changed = true;
                 out.consumed_undo_redo = true;
+            } else if (!input.wasKeyPressed(window.KeyCode.z)) {
+                // A held shortcut stops at the end of this field's history; only a new press reaches the global one.
+                out.consumed_undo_redo = true;
             }
             return out;
         }
 
-        if (shortcut and (input.wasKeyPressed(window.KeyCode.y) or (mod.shift and input.wasKeyPressed(window.KeyCode.z)))) {
+        if (shortcut and (input.wasKeyPressedOrRepeated(window.KeyCode.y) or (mod.shift and input.wasKeyPressedOrRepeated(window.KeyCode.z)))) {
             if (self.redo_count > 0) {
                 pushSnap(&self.undo_buf, &self.undo_lens, &self.undo_count, tree.nodes.items[idx].text);
                 self.redo_count -= 1;
@@ -192,6 +196,8 @@ pub const TextEditState = struct {
                 tree.text_cursor = rlen;
                 self.clearSelection(tree, idx);
                 out.changed = true;
+                out.consumed_undo_redo = true;
+            } else if (!input.wasKeyPressed(window.KeyCode.y) and !input.wasKeyPressed(window.KeyCode.z)) {
                 out.consumed_undo_redo = true;
             }
             return out;
@@ -244,38 +250,38 @@ pub const TextEditState = struct {
 
         // `Shift` extends the selection; `Ctrl` moves by word.
         const extend = mod.shift;
-        if (input.wasKeyPressed(window.KeyCode.left)) {
+        if (input.wasKeyPressedOrRepeated(window.KeyCode.left)) {
             if (shortcut) {
                 tree.setTextCursor(tree.wordBoundary(false), extend);
             } else if (!extend and tree.selectionRange() != null) {
                 tree.setTextCursor(tree.selectionRange().?.start, false);
             } else moveExtending(tree, extend, -1);
-        } else if (input.wasKeyPressed(window.KeyCode.right)) {
+        } else if (input.wasKeyPressedOrRepeated(window.KeyCode.right)) {
             if (shortcut) {
                 tree.setTextCursor(tree.wordBoundary(true), extend);
             } else if (!extend and tree.selectionRange() != null) {
                 tree.setTextCursor(tree.selectionRange().?.end, false);
             } else moveExtending(tree, extend, 1);
-        } else if (input.wasKeyPressed(window.KeyCode.home)) {
+        } else if (input.wasKeyPressedOrRepeated(window.KeyCode.home)) {
             beginMove(tree, extend);
             tree.moveTextCursorLineEdge(false);
             endMove(tree);
-        } else if (input.wasKeyPressed(window.KeyCode.end)) {
+        } else if (input.wasKeyPressedOrRepeated(window.KeyCode.end)) {
             beginMove(tree, extend);
             tree.moveTextCursorLineEdge(true);
             endMove(tree);
-        } else if (multiline and input.wasKeyPressed(window.KeyCode.up)) {
+        } else if (multiline and input.wasKeyPressedOrRepeated(window.KeyCode.up)) {
             beginMove(tree, extend);
             tree.moveTextCursorVertical(-1);
             endMove(tree);
-        } else if (multiline and input.wasKeyPressed(window.KeyCode.down)) {
+        } else if (multiline and input.wasKeyPressedOrRepeated(window.KeyCode.down)) {
             beginMove(tree, extend);
             tree.moveTextCursorVertical(1);
             endMove(tree);
         }
 
-        if (input.wasKeyPressed(window.KeyCode.backspace) or input.wasKeyPressed(window.KeyCode.delete)) {
-            const backwards = input.wasKeyPressed(window.KeyCode.backspace);
+        if (input.wasKeyPressedOrRepeated(window.KeyCode.backspace) or input.wasKeyPressedOrRepeated(window.KeyCode.delete)) {
+            const backwards = input.wasKeyPressedOrRepeated(window.KeyCode.backspace);
             self.pushUndo(tree.nodes.items[idx].text);
             if (shortcut and tree.selectionRange() == null) tree.setTextCursor(tree.wordBoundary(!backwards), true);
             if (backwards) {

@@ -63,6 +63,19 @@ pub const Fixture = struct {
         f.input.injectKey(code, false);
     }
 
+    /// Holds `code` for one press frame and `repeats` auto-repeat frames, then releases it.
+    pub fn hold(f: *Fixture, code: u8, repeats: usize) !void {
+        f.input.beginFrame();
+        f.input.injectKey(code, true);
+        try f.frame();
+        for (0..repeats) |_| {
+            f.input.beginFrame();
+            f.input.injectKeyRepeat(code);
+            try f.frame();
+        }
+        f.input.injectKey(code, false);
+    }
+
     pub fn focus(f: *Fixture, id: ui_core.UiNodeId) void {
         f.tree.setFocus(f.tree.resolveId(id).?, true);
     }

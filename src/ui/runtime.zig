@@ -57,6 +57,8 @@ pub const UiRuntime = struct {
         wheel_dx: f32 = 0,
         wheel_dy: f32 = 0,
         key_down_code: u16 = 0,
+        /// True when `key_down_code` is the auto-repeat of a held key.
+        key_repeat: bool = false,
         key_up_code: u16 = 0,
         tab_pressed: bool = false,
         escape_pressed: bool = false,
@@ -598,6 +600,7 @@ pub const UiRuntime = struct {
                     .target = .{ .index = 0, .generation = 0 },
                     .current_target = .{ .index = 0, .generation = 0 },
                     .key_code = inp.key_down_code,
+                    .key_repeat = inp.key_repeat,
                     .modifiers = inp.modifiers,
                     .timestamp_s = inp.timestamp_s,
                 };

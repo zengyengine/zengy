@@ -291,8 +291,8 @@ pub fn syncCommandPalette(
             match_count += 1;
         }
         if (match_count > 0) {
-            if (input.wasKeyPressed(window.KeyCode.down)) cp.highlighted = (cp.highlighted + 1) % match_count;
-            if (input.wasKeyPressed(window.KeyCode.up)) cp.highlighted = (cp.highlighted + match_count - 1) % match_count;
+            if (input.wasKeyPressedOrRepeated(window.KeyCode.down)) cp.highlighted = (cp.highlighted + 1) % match_count;
+            if (input.wasKeyPressedOrRepeated(window.KeyCode.up)) cp.highlighted = (cp.highlighted + match_count - 1) % match_count;
             cp.highlighted = @min(cp.highlighted, match_count - 1);
         }
         const active: ?usize = if (match_count > 0) matches[cp.highlighted] else null;

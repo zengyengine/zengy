@@ -304,3 +304,27 @@ test "input recording restores gamepad state without replacing the active backen
     try std.testing.expect(!destination_gamepads.replay_active);
     try std.testing.expect(destination_gamepads.backend != null);
 }
+
+test "input recording replays key auto-repeat without a press edge" {
+    var source: window.InputService = .{};
+    const key = @backingInt(input.KeyCode.backspace);
+    source.injectKey(key, true);
+    var recording = input.InputRecording.init(std.testing.allocator, &source);
+    defer recording.deinit();
+    source.beginFrame();
+    source.injectKeyRepeat(key);
+    source.injectKey(key, false);
+    try recording.recordFrame(&source, 0.01);
+    source.beginFrame();
+    try recording.recordFrame(&source, 0.01);
+
+    var target: window.InputService = .{};
+    const keys: input.KeyInput = .{ .input = &target };
+    var playback = recording.playback();
+    try std.testing.expect(playback.step(&target) != null);
+    try std.testing.expect(keys.justPressedOrRepeated(.backspace));
+    try std.testing.expect(!keys.justPressed(.backspace));
+    try std.testing.expect(!keys.pressed(.backspace));
+    try std.testing.expect(playback.step(&target) != null);
+    try std.testing.expect(!keys.justPressedOrRepeated(.backspace));
+}

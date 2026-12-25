@@ -322,8 +322,11 @@ pub fn pollEvents(app: *engine.App) void {
             },
             c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP => {
                 syncModifiers(state, ev.key.mod);
-                if (ev.key.repeat) continue;
                 const key = mapScancode(ev.key.scancode) orelse continue;
+                if (ev.key.repeat) {
+                    state.input_svc.injectKeyRepeat(key);
+                    continue;
+                }
                 state.input_svc.injectKey(key, ev.key.down);
                 if (state.close_on_escape and ev.key.down and ev.key.scancode == c.SDL_SCANCODE_ESCAPE) {
                     _ = state.window_svc.requestClose(state.handle);
@@ -512,4 +515,28 @@ test "runVisualLoop follows max_fps and waits when nothing presents" {
         try std.testing.expect(elapsed_ms >= case.min_ms);
         try std.testing.expect(elapsed_ms <= case.max_ms);
     }
+}
+
+test "key auto-repeat is not a press and stops when the window loses focus" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try initTestApp(&app, .{ .close_on_escape = true });
+    const service = window.inputService(&app).?;
+
+    try pushTestKey(c.SDL_SCANCODE_BACKSPACE, true, false);
+    pollEvents(&app);
+    try std.testing.expect(service.wasKeyPressed(window.KeyCode.backspace));
+
+    try pushTestKey(c.SDL_SCANCODE_BACKSPACE, true, true);
+    pollEvents(&app);
+    try std.testing.expect(!service.wasKeyPressed(window.KeyCode.backspace));
+    try std.testing.expect(service.wasKeyPressedOrRepeated(window.KeyCode.backspace));
+
+    var ev: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
+    ev.type = c.SDL_EVENT_WINDOW_FOCUS_LOST;
+    try std.testing.expect(c.SDL_PushEvent(&ev));
+    try pushTestKey(c.SDL_SCANCODE_BACKSPACE, true, true);
+    pollEvents(&app);
+    try std.testing.expect(!service.isKeyDown(window.KeyCode.backspace));
+    try std.testing.expect(!service.wasKeyPressedOrRepeated(window.KeyCode.backspace));
 }

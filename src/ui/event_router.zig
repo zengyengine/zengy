@@ -60,6 +60,8 @@ pub const UiEvent = struct {
     wheel_dy: f32 = 0,
     /// Platform-neutral key code for key events.
     key_code: u16 = 0,
+    /// True when a `.key_down` comes from the keyboard's auto-repeat of a held key, not from a new press.
+    key_repeat: bool = false,
     /// Bitmask of active modifier keys.
     modifiers: u8 = 0,
     /// UTF-8 text payload for `.text_input` events.

@@ -3,6 +3,13 @@
 Changes to the SDL3 window, input and audio providers that applications can observe.
 Their tests run with `zig build test-sdl3`, which needs the SDL3 library but no display, sound card or controller.
 
+## Keyboard auto-repeat
+
+`InputService.wasKeyPressed` still reports only the press of a key. `wasKeyPressedOrRepeated` also reports the platform's
+auto-repeat while the key is held. Text fields, lists, menus, trees, sliders and number inputs use it to move, delete,
+step and undo; activation and toggles never repeat. `UiEvent.key_repeat` tells a repeated `.key_down` from a new press.
+A custom window provider forwards repeats with `InputService.injectKeyRepeat`.
+
 ## Migration
 
 - Escape no longer closes the window. An application receives it like any other key, so closing a dialog or menu with
