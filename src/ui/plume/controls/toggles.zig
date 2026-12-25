@@ -351,7 +351,7 @@ pub fn syncToggleStyle(
 
     switch (meta.kind) {
         .checkbox => {
-            tree.nodes.items[m_idx].style.visible = root.checked;
+            tree.setVisibility(m_idx, root.checked);
             const bg = th.color(
                 if (root.disabled) .checkbox_bg_disabled else if (root.checked) .checkbox_bg_checked else .checkbox_bg,
                 meta.level,
@@ -361,7 +361,7 @@ pub fn syncToggleStyle(
             tree.nodes.items[b_idx].style.border_widths = if (!root.disabled and root.hovered) .{ 2, 2, 2, 2 } else .{ 1, 1, 1, 1 };
         },
         .radio => {
-            tree.nodes.items[m_idx].style.visible = root.checked;
+            tree.setVisibility(m_idx, root.checked);
             const rb = th.color(if (root.checked) .radio_mark else .radio_border, meta.level);
             tree.nodes.items[b_idx].style.border_color = if (!root.disabled and root.hovered) color_math.lighter(rb, 0.25) else rb;
             tree.nodes.items[b_idx].style.border_widths = if (!root.disabled and root.hovered) .{ 2, 2, 2, 2 } else .{ 1, 1, 1, 1 };

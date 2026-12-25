@@ -370,7 +370,7 @@ fn syncHueSaturationPlane(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager,
 /// HSL saturation is a linear blend between mid grey and the pure hue, so the overlay is exact.
 fn setSaturationOverlay(tree: *ui_core.UiTree, plane_idx: usize, visible: bool) void {
     for (tree.nodes.items[plane_idx].children.items) |c| {
-        if (tree.nodes.items[c].user_tag == saturation_overlay_tag) tree.nodes.items[c].style.visible = visible;
+        if (tree.nodes.items[c].user_tag == saturation_overlay_tag) tree.setVisibility(c, visible);
     }
 }
 
@@ -593,12 +593,12 @@ pub fn colorInput(
 
     const wheel_id = try colorWheel(tree, mgr, popup_idx, 180, initial_color, tag);
     if (tree.resolveId(wheel_id)) |wi| {
-        tree.nodes.items[wi].style.visible = (settings.mode == .wheel);
+        tree.setVisibility(wi, settings.mode == .wheel);
     }
 
     const plane_id = try colorPlane(tree, mgr, popup_idx, 180, initial_color.b, tag);
     if (tree.resolveId(plane_id)) |pi| {
-        tree.nodes.items[pi].style.visible = (settings.mode != .wheel);
+        tree.setVisibility(pi, settings.mode != .wheel);
     }
 
     const hsla = color_math.srgbaToHsla(initial_color);
@@ -708,8 +708,8 @@ pub fn syncColorInput(
                     };
                     ci.settings.mode = ci.mode;
                     tooling.setActiveTab(tree, th, &ci.mode_tabs, ti);
-                    if (tree.resolveId(ci.wheel)) |wi| tree.nodes.items[wi].style.visible = (ci.mode == .wheel);
-                    if (tree.resolveId(ci.plane)) |pi| tree.nodes.items[pi].style.visible = (ci.mode != .wheel);
+                    if (tree.resolveId(ci.wheel)) |wi| tree.setVisibility(wi, ci.mode == .wheel);
+                    if (tree.resolveId(ci.plane)) |pi| tree.setVisibility(pi, ci.mode != .wheel);
                 }
             }
         }

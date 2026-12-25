@@ -317,7 +317,7 @@ pub fn syncCommandPalette(
                     else
                         "";
                     const vis = fuzzyMatch(label, query);
-                    tree.nodes.items[ri].style.visible = vis;
+                    tree.setVisibility(ri, vis);
                     if (cp.btn_nodes[i]) |bid| {
                         if (tree.resolveId(bid)) |bi| {
                             tree.nodes.items[ri].style.bg_color = if (tree.nodes.items[bi].hovered or active == i)
@@ -339,7 +339,7 @@ pub fn syncCommandPalette(
         }
     }
 
-    if (tree.resolveId(cp.backdrop)) |bi| tree.nodes.items[bi].style.visible = cp.open;
+    if (tree.resolveId(cp.backdrop)) |bi| tree.setVisibility(bi, cp.open);
     cp.was_open = cp.open;
 }
 

@@ -509,7 +509,7 @@ const VirtualState = struct {
         ctx.tree.nodes.items[children[self.pool + 1]].style.height = below;
         for (0..self.pool) |i| {
             const row_idx = ctx.tree.nodes.items[idx].children.items[1 + i];
-            ctx.tree.nodes.items[row_idx].style.visible = i < shown;
+            ctx.tree.setVisibility(row_idx, i < shown);
             if (i < shown) self.props.fill(self.props.context, ctx.tree, row_idx, first + i);
         }
         ctx.tree.markLayoutDirty();
@@ -581,7 +581,7 @@ const MarkSync = struct {
     fn run(self: *MarkSync, ctx: *const ui_widgets.SyncContext, node: ?ui_core.UiNodeId) void {
         const idx = ctx.tree.resolveId(node.?) orelse return;
         const mark = ctx.tree.resolveId(self.mark) orelse return;
-        ctx.tree.nodes.items[mark].style.visible = ctx.tree.nodes.items[idx].checked;
+        ctx.tree.setVisibility(mark, ctx.tree.nodes.items[idx].checked);
     }
 };
 
@@ -692,7 +692,7 @@ const ClearSync = struct {
                 ctx.manager.event_queue.push(.{ .node = self.input, .tag = b.tag, .payload = .{ .text_changed = {} } }) catch {};
             }
         }
-        ctx.tree.nodes.items[idx].style.visible = ctx.tree.nodes.items[input].text.len > 0;
+        ctx.tree.setVisibility(idx, ctx.tree.nodes.items[input].text.len > 0);
     }
 };
 
@@ -722,7 +722,7 @@ pub fn searchInput(
     const clear = try button.button(tree, mgr, th, root, .{ .icon = .close_x, .variant = .plain, .level = level });
     const clear_idx = tree.resolveId(clear.node).?;
     tree.nodes.items[clear_idx].style.width = theme.Metrics.row_height;
-    tree.nodes.items[clear_idx].style.visible = false;
+    tree.setVisibility(clear_idx, false);
     try mgr.addSync(ClearSync, clear.node, .{ .input = field }, ClearSync.run);
     return .{ .root = root, .input = field, .clear = clear.node };
 }

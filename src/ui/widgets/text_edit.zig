@@ -33,6 +33,8 @@ pub const TextEditState = struct {
     redo_buf: [16][128]u8 = @splat(@splat(0)),
     redo_lens: [16]u8 = @splat(0),
     redo_count: u8 = 0,
+    /// Caret after the last typed character while typing continues one undo step. Null after any other edit.
+    typing_caret: ?usize = null,
 
     /// Clears the selection and any active inline preedit on pointer click or external reset.
     pub fn clearSelection(self: *TextEditState, tree: *ui_core.UiTree, idx: usize) void {
@@ -95,6 +97,7 @@ pub const TextEditState = struct {
     pub fn pushUndo(self: *TextEditState, txt: []const u8) void {
         pushSnap(&self.undo_buf, &self.undo_lens, &self.undo_count, txt);
         self.redo_count = 0;
+        self.typing_caret = null;
     }
 
     /// Clips clipboard text to what fits in `room` bytes without splitting a UTF-8 code point;
@@ -168,6 +171,7 @@ pub const TextEditState = struct {
             if (self.undo_count > 0) {
                 pushSnap(&self.redo_buf, &self.redo_lens, &self.redo_count, tree.nodes.items[idx].text);
                 self.undo_count -= 1;
+                self.typing_caret = null;
                 const ulen = self.undo_lens[self.undo_count];
                 try tree.setNodeText(idx, self.undo_buf[self.undo_count][0..ulen]);
                 tree.text_cursor = ulen;
@@ -182,6 +186,7 @@ pub const TextEditState = struct {
             if (self.redo_count > 0) {
                 pushSnap(&self.undo_buf, &self.undo_lens, &self.undo_count, tree.nodes.items[idx].text);
                 self.redo_count -= 1;
+                self.typing_caret = null;
                 const rlen = self.redo_lens[self.redo_count];
                 try tree.setNodeText(idx, self.redo_buf[self.redo_count][0..rlen]);
                 tree.text_cursor = rlen;
@@ -224,8 +229,9 @@ pub const TextEditState = struct {
 
         if (!shortcut and input.last_text_len > 0) {
             const txt = input.last_text[0..input.last_text_len];
-            // One undo step covers a typed word, not every key.
-            if (tree.selectionRange() != null or startsWord(tree.nodes.items[idx].text, tree.text_cursor, txt)) {
+            // One undo step covers a typed word, not every key. Moving the caret or another edit starts a new step.
+            const continues = self.typing_caret != null and self.typing_caret.? == tree.text_cursor;
+            if (!continues or tree.selectionRange() != null or startsWord(tree.nodes.items[idx].text, tree.text_cursor, txt)) {
                 self.pushUndo(tree.nodes.items[idx].text);
             }
             if (try tree.deleteSelection()) out.changed = true;
@@ -233,6 +239,7 @@ pub const TextEditState = struct {
             if (typed.len > 0) {
                 if (try tree.handleTextInput(typed)) out.changed = true;
             }
+            self.typing_caret = tree.text_cursor;
         }
 
         // `Shift` extends the selection; `Ctrl` moves by word.

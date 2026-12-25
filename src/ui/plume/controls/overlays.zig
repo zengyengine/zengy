@@ -714,7 +714,7 @@ pub fn syncAlertDialog(
         }
     }
     if (tree.resolveId(ad.dialog.backdrop)) |bi| {
-        tree.nodes.items[bi].style.visible = ad.open;
+        tree.setVisibility(bi, ad.open);
     }
     return confirmed;
 }
@@ -873,6 +873,7 @@ pub fn syncSheetWithDt(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManag
         }
     }
     const speed: f32 = 6.5;
+    const previous_t = sh.anim_t;
     if (sh.open) {
         sh.anim_t = @min(1.0, sh.anim_t + dt_s * speed);
     } else {
@@ -881,9 +882,10 @@ pub fn syncSheetWithDt(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManag
     const inv = 1.0 - sh.anim_t;
     const eased = 1.0 - inv * inv * inv;
     const vis = sh.open or sh.anim_t > 0.001;
+    if (sh.anim_t != previous_t) tree.markLayoutDirty();
 
     if (tree.resolveId(sh.backdrop)) |bi| {
-        tree.nodes.items[bi].style.visible = vis;
+        tree.setVisibility(bi, vis);
         tree.nodes.items[bi].style.bg_color.a = 0.45 * eased;
     }
     if (tree.resolveId(sh.panel)) |pi| {

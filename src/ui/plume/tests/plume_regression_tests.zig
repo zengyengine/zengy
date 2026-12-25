@@ -850,3 +850,218 @@ test "typing after a held click keeps every character" {
     }
     try testing.expectEqualStrings("hi", f.node(field).text);
 }
+
+fn regressionRoot(f: *Fixture) !usize {
+    return f.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 600, .height = 500, .direction = .column, .padding = 0, .gap = 0 } });
+}
+
+fn typeText(f: *Fixture, text: []const u8) !void {
+    for (text) |byte| {
+        f.input.beginFrame();
+        f.input.injectText(&.{byte});
+        try f.frame();
+    }
+    try idle(f, 1);
+}
+
+fn idle(f: *Fixture, frames: usize) !void {
+    for (0..frames) |_| {
+        f.input.beginFrame();
+        try f.frame();
+    }
+}
+
+fn pressWith(f: *Fixture, modifiers: window.KeyModifiers, code: u8) !void {
+    f.input.injectModifiers(modifiers);
+    try f.press(code);
+    f.input.injectModifiers(.{});
+}
+
+fn countEvents(f: *Fixture, node: ui_core.UiNodeId, comptime payload: anytype) usize {
+    var n: usize = 0;
+    for (f.mgr.eventsSlice()) |ev| {
+        if (ev.payload == payload and std.meta.eql(ev.node, node)) n += 1;
+    }
+    return n;
+}
+
+test "typing after undo or a caret move starts a new undo step" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const field = try ui_plume.controls.inputs.textInput(f.tree, f.mgr, f.th, try regressionRoot(&f), .{ .text = "" });
+    f.tree.layoutTree(800, 600);
+    try f.click(field);
+    try typeText(&f, "hello");
+    try f.press(window.KeyCode.backspace);
+    try pressWith(&f, .{ .ctrl = true }, window.KeyCode.z);
+    try testing.expectEqualStrings("hello", f.node(field).text);
+    try typeText(&f, "xy");
+    // The new text replaced the redo branch.
+    try pressWith(&f, .{ .ctrl = true }, window.KeyCode.y);
+    try testing.expectEqualStrings("helloxy", f.node(field).text);
+    try pressWith(&f, .{ .ctrl = true }, window.KeyCode.z);
+    try testing.expectEqualStrings("hello", f.node(field).text);
+    try pressWith(&f, .{ .ctrl = true }, window.KeyCode.y);
+    try testing.expectEqualStrings("helloxy", f.node(field).text);
+
+    try f.press(window.KeyCode.left);
+    try typeText(&f, "-");
+    try testing.expectEqualStrings("hellox-y", f.node(field).text);
+    try pressWith(&f, .{ .ctrl = true }, window.KeyCode.z);
+    try testing.expectEqualStrings("helloxy", f.node(field).text);
+}
+
+test "idle widgets do not ask for a layout" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try regressionRoot(&f);
+    const slider = try ui_plume.controls.inputs.slider(f.tree, f.mgr, f.th, root, .{ .value = 0.25, .min = 0, .max = 1 });
+    _ = try ui_plume.controls.button.button(f.tree, f.mgr, f.th, root, .{ .label = "b" });
+    _ = try ui_plume.controls.inputs.numberInput(f.tree, f.mgr, f.th, root, .{});
+    _ = try layout.searchInput(f.tree, f.mgr, f.th, root, "find", "s", .base);
+    _ = try editor.numberProperty(f.tree, f.mgr, f.th, root, "Mass", 4, 1, "mass", .higher);
+    try idle(&f, 4);
+    f.tree.dirty.layout = false;
+    f.input.beginFrame();
+    try f.mgr.processFrame(f.tree, f.input, null, 800, 600);
+    try testing.expect(!f.tree.dirty.layout);
+    // A new value moves the bar even when its rounded label stays the same.
+    f.mgr.findByNode(slider.root).?.behavior.slider.value = 0.2501;
+    try f.mgr.processFrame(f.tree, f.input, null, 800, 600);
+    try testing.expect(f.tree.dirty.layout);
+}
+
+test "the search clear button is laid out when it appears" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const rt = f.app.resources.get(ui_core.runtime.UiRuntime).?;
+    const root = try rt.tree.createNode(null, .{ .id = "r", .kind = .panel, .style = .{ .width = 600, .height = 500, .direction = .column } });
+    const search = try layout.searchInput(&rt.tree, f.mgr, f.th, root, "find", "s", .base);
+    for (0..6) |i| {
+        f.input.beginFrame();
+        if (i == 3) {
+            rt.tree.setFocus(rt.tree.resolveId(search.input).?, true);
+            f.input.injectText("q");
+        }
+        _ = try f.mgr.processFrameWithRuntime(rt, f.input, null, 16, 800, 600, 1);
+    }
+    const node = &rt.tree.nodes.items[rt.tree.resolveId(search.clear).?];
+    try testing.expect(node.style.visible and node.layout.width > 0 and node.layout.height > 0);
+}
+
+test "a table sorts cells that read nan as text" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const rows = [_][]const []const u8{ &.{"NaN"}, &.{"2"}, &.{"nan"}, &.{"10"}, &.{"-1"} };
+    var table = try ui_plume.controls.data.table(f.tree, f.mgr, f.th, try regressionRoot(&f), &.{.{ .header = "v" }}, &rows, .{}, "t");
+    f.tree.layoutTree(800, 600);
+    try f.click(table.header_btns[0].?);
+    ui_plume.controls.data.syncTable(f.tree, f.mgr, f.th, &table);
+    var numbers: [3][]const u8 = undefined;
+    var n: usize = 0;
+    for (0..5) |row| {
+        const text = f.node(table.cell_nodes[row][0].?).text;
+        if (std.ascii.eqlIgnoreCase(text, "nan")) continue;
+        numbers[n] = text;
+        n += 1;
+    }
+    try testing.expectEqualStrings("-1", numbers[0]);
+    try testing.expectEqualStrings("2", numbers[1]);
+    try testing.expectEqualStrings("10", numbers[2]);
+}
+
+test "shift with the arrows grows and shrinks a tree selection from its first row" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const view = try ui_plume.controls.tooling.treeView(f.tree, f.th, try regressionRoot(&f), .base);
+    var rows: [5]ui_core.UiNodeId = undefined;
+    for (&rows) |*row| row.* = f.tree.idOf((try ui_plume.controls.tooling.treeItem(f.tree, f.mgr, f.th, view, "n", false, "n", .base)).row).?;
+    f.tree.layoutTree(800, 600);
+    try f.click(rows[3]);
+    for ([_]struct { u8, [5]bool }{
+        .{ window.KeyCode.up, .{ false, false, true, true, false } },
+        .{ window.KeyCode.up, .{ false, true, true, true, false } },
+        .{ window.KeyCode.down, .{ false, false, true, true, false } },
+        .{ window.KeyCode.down, .{ false, false, false, true, false } },
+        .{ window.KeyCode.down, .{ false, false, false, true, true } },
+    }) |step| {
+        try pressWith(&f, .{ .shift = true }, step[0]);
+        for (rows, step[1]) |row, selected| try testing.expectEqual(selected, f.node(row).selected);
+    }
+}
+
+test "undoing a slider reports the same payload as moving it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const slider = try ui_plume.controls.inputs.slider(f.tree, f.mgr, f.th, try regressionRoot(&f), .{ .value = 0.2, .min = 0, .max = 1 });
+    f.tree.layoutTree(800, 600);
+    try f.click(slider.root);
+    try testing.expect(f.mgr.findByNode(slider.root).?.behavior.slider.value != 0.2);
+    f.input.beginFrame();
+    f.input.injectModifiers(.{ .ctrl = true });
+    f.input.injectKey(window.KeyCode.z, true);
+    try f.frame();
+    try testing.expectEqual(@as(f64, 0.2), f.mgr.findByNode(slider.root).?.behavior.slider.value);
+    try testing.expect(countEvents(&f, slider.root, .value_f64) > 0);
+    try testing.expectEqual(@as(usize, 0), countEvents(&f, slider.root, .value_numeric));
+}
+
+test "an asset opens on the second click or Enter, not on the first click" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var tiles: [2]ui_core.UiNodeId = undefined;
+    _ = try editor.assetGrid(f.tree, f.mgr, f.th, try regressionRoot(&f), &.{ .{ .label = "a" }, .{ .label = "b" } }, 2, "asset", .base, &tiles);
+    f.tree.layoutTree(800, 600);
+    const r = f.node(tiles[1]).layout;
+    for ([_]usize{ 0, 1 }) |expected| {
+        f.input.beginFrame();
+        f.input.injectMouseMove(r.x + 5, r.y + 5);
+        f.input.injectMouseButton(.left, true);
+        try f.frame();
+        try testing.expectEqual(expected, countEvents(&f, tiles[1], .activate));
+        try testing.expect(f.node(tiles[1]).selected);
+        f.input.beginFrame();
+        f.input.injectMouseButton(.left, false);
+        try f.frame();
+        try testing.expectEqual(@as(usize, 0), countEvents(&f, tiles[1], .activate));
+    }
+    f.focus(tiles[1]);
+    f.input.beginFrame();
+    f.input.injectKey(window.KeyCode.enter, true);
+    try f.frame();
+    try testing.expectEqual(@as(usize, 1), countEvents(&f, tiles[1], .activate));
+}
+
+test "closing a dock tab keeps the visible panel and arrows keep working" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var dock: ui_plume.controls.dock.Dock = undefined;
+    try dock.init(f.tree, f.mgr, f.th, try regressionRoot(&f));
+    var panels: [4]u8 = undefined;
+    for (&panels) |*panel| panel.* = (try dock.addPanel("P")).panel;
+    try dock.activate(panels[0]);
+    try idle(&f, 2);
+    const group = &dock.nodes[dock.groupOf(panels[0]).?].group;
+    f.focus(dock.panels[panels[0]].tab.?);
+    for ([_]usize{ 1, 2, 3 }) |expected| {
+        try f.press(window.KeyCode.right);
+        try idle(&f, 1);
+        try testing.expectEqual(expected, group.active);
+        try testing.expect(f.node(dock.panels[panels[expected]].tab.?).focused);
+    }
+    try dock.activate(panels[2]);
+    try dock.close(panels[0]);
+    try testing.expectEqual(panels[2], group.items[group.active]);
+    try dock.close(panels[3]);
+    try testing.expectEqual(panels[2], group.items[group.active]);
+    try dock.close(panels[2]);
+    try testing.expectEqual(panels[1], group.items[group.active]);
+}

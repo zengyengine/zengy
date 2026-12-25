@@ -186,6 +186,8 @@ pub const Dock = struct {
         const at = std.mem.indexOfScalar(u8, group.items[0..group.count], panel).?;
         std.mem.copyForwards(u8, group.items[at .. group.count - 1], group.items[at + 1 .. group.count]);
         group.count -= 1;
+        // The visible panel stays visible when a tab before it goes away.
+        if (at < group.active) group.active -= 1;
         group.active = @min(group.active, group.count -| 1);
         if (group.count > 0) return null;
         // The last group stays, empty; otherwise the sibling takes the place of the parent split.
@@ -238,7 +240,13 @@ pub const Dock = struct {
         const tree = self.tree;
         const stash = tree.resolveId(self.stash) orelse return error.InvalidNode;
         const host = tree.resolveId(self.host) orelse return error.InvalidNode;
-        for (self.panels[0..self.panel_count]) |*panel| {
+        // Tabs are built again, so a focused one passes its focus on. Arrow keys depend on it.
+        var focused_panel: ?usize = null;
+        const focus_visible = tree.focus_visible;
+        for (self.panels[0..self.panel_count], 0..) |*panel, p| {
+            if (panel.tab) |tab| {
+                if (tree.focused_node != null and tree.resolveId(tab) == tree.focused_node) focused_panel = p;
+            }
             panel.tab = null;
             panel.close_button = null;
             if (tree.resolveId(panel.content)) |c| try tree.reparent(c, stash);
@@ -255,6 +263,9 @@ pub const Dock = struct {
         });
         self.frame = tree.idOf(frame).?;
         try self.build(self.root, frame);
+        if (focused_panel) |p| {
+            if (self.panels[p].tab) |tab| tree.setFocus(tree.resolveId(tab).?, focus_visible);
+        }
         self.dirty = false;
         tree.markLayoutDirty();
     }

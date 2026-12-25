@@ -191,7 +191,11 @@ pub fn syncSlider(
 
     const span = @max(@as(f64, 1e-6), sl.range.max - sl.range.min);
     const frac: f32 = @floatCast(std.math.clamp((sl.value - sl.range.min) / span, 0.0, 1.0));
-    tree.nodes.items[f_idx].style.width_spec = .{ .percent = frac * 100.0 };
+    const width: ui_core.SizeSpec = .{ .percent = frac * 100.0 };
+    if (!std.meta.eql(tree.nodes.items[f_idx].style.width_spec, width)) {
+        tree.nodes.items[f_idx].style.width_spec = width;
+        tree.markLayoutDirty();
+    }
 
     const active = tree.nodes.items[r_idx].hovered or sl.dragging;
     tree.nodes.items[r_idx].style.bg_color = th.color(if (active) .slider_bg_hover else .slider_bg, meta.level);
@@ -411,7 +415,7 @@ pub fn syncNumberInput(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th
     const show_arrows = is_hovered and ni.mode == .idle;
     for (tree.nodes.items[idx].children.items) |c_idx| {
         if (c_idx < tree.nodes.items.len) {
-            tree.nodes.items[c_idx].style.visible = show_arrows;
+            tree.setVisibility(c_idx, show_arrows);
             if (tree.nodes.items[c_idx].paint_extra == .icon) {
                 tree.nodes.items[c_idx].paint_extra.icon.color = if (tree.nodes.items[c_idx].hovered)
                     th.color(.text_main, .higher)
@@ -750,7 +754,7 @@ pub fn syncCombobox(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManager,
         if (cb.option_nodes[i]) |oid| {
             if (tree.resolveId(oid)) |oi| {
                 const txt = tree.nodes.items[oi].text;
-                tree.nodes.items[oi].style.visible = containsInsensitive(txt, query);
+                tree.setVisibility(oi, containsInsensitive(txt, query));
                 const hov = tree.nodes.items[oi].hovered or tree.nodes.items[oi].focused;
                 tree.nodes.items[oi].style.bg_color = if (hov) th.color(.item_hover, .floating) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
             }

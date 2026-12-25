@@ -323,8 +323,8 @@ pub fn syncTable(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManager, th
 
 /// Compares cell texts so digit runs order by value ("2" before "10").
 fn naturalOrder(a: []const u8, b: []const u8) std.math.Order {
-    const fa = std.fmt.parseFloat(f64, a) catch null;
-    const fb = std.fmt.parseFloat(f64, b) catch null;
+    const fa = cellNumber(a);
+    const fb = cellNumber(b);
     if (fa != null and fb != null) return std.math.order(fa.?, fb.?);
     var i: usize = 0;
     var j: usize = 0;
@@ -350,6 +350,12 @@ fn naturalOrder(a: []const u8, b: []const u8) std.math.Order {
         j += 1;
     }
     return std.math.order(a.len - i, b.len - j);
+}
+
+/// Number in a cell, or null for other text. "nan" is text, because NaN has no place in an order.
+fn cellNumber(text: []const u8) ?f64 {
+    const value = std.fmt.parseFloat(f64, text) catch return null;
+    return if (std.math.isNan(value)) null else value;
 }
 
 fn cellText(tree: *const ui_core.UiTree, maybe_id: ?ui_core.UiNodeId) []const u8 {

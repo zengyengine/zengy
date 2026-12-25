@@ -36,6 +36,8 @@ pub const BehaviorKind = union(enum) {
         expanded: bool = false,
         target_body: ?ui_core.UiNodeId = null,
         auto_update: bool = true,
+        /// Row where a `Shift` range starts in a tree view.
+        range_anchor: bool = false,
     },
     slider: struct {
         value: f64 = 0,
@@ -166,6 +168,8 @@ pub const BehaviorKind = union(enum) {
         auto_update: bool = true,
         /// Container shared by the tabs of one strip; activating a tab deselects the others.
         list: ?ui_core.UiNodeId = null,
+        /// Emits `.activate` for every press on the tab, besides the selection event.
+        activate_on_press: bool = true,
         /// Content shown while this tab is selected.
         panel: ?ui_core.UiNodeId = null,
     },
@@ -1203,8 +1207,8 @@ pub const WidgetManager = struct {
                     }
                 }
             },
-            .tabs => {
-                try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .payload = .{ .activate = {} } });
+            .tabs => |tb| {
+                if (tb.activate_on_press) try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .payload = .{ .activate = {} } });
                 try self.selectTab(tree, b.node);
             },
             .text_input => |*ti| {
@@ -1326,25 +1330,32 @@ pub const WidgetManager = struct {
         tree.markLayoutDirty();
     }
 
-    /// Applies a click on a row of a tree view: replace, `Ctrl` toggle or `Shift` range.
+    /// Applies a click on a row of a tree view: replace, `Ctrl` toggle or `Shift` range. The range starts at the last
+    /// row chosen without `Shift`, or at the first selected row when that one is no longer selected.
     fn selectTreeRow(self: *WidgetManager, tree: *ui_core.UiTree, row: usize, mods: window.KeyModifiers) !void {
         const root = treeRootOf(tree, row) orelse return;
         var anchor: ?usize = null;
         for (self.bindings.items, 0..) |b, i| {
             if (b.behavior != .disclosure) continue;
             const idx = tree.resolveId(b.node) orelse continue;
-            if (idx == row) continue;
-            if (treeRootOf(tree, idx) == root and tree.nodes.items[idx].selected and anchor == null) anchor = i;
+            if (treeRootOf(tree, idx) != root or !tree.nodes.items[idx].selected) continue;
+            if (b.behavior.disclosure.range_anchor) {
+                anchor = i;
+                break;
+            }
+            if (idx != row and anchor == null) anchor = i;
         }
+        const extending = mods.shift and !mods.ctrl and anchor != null;
         var in_range = false;
-        for (self.bindings.items, 0..) |b, i| {
+        for (self.bindings.items, 0..) |*b, i| {
             if (b.behavior != .disclosure) continue;
             const idx = tree.resolveId(b.node) orelse continue;
             if (treeRootOf(tree, idx) != root) continue;
+            b.behavior.disclosure.range_anchor = if (extending) i == anchor.? else idx == row;
             const node = &tree.nodes.items[idx];
             if (mods.ctrl) {
                 if (idx == row) node.selected = !node.selected;
-            } else if (mods.shift and anchor != null) {
+            } else if (extending) {
                 const edge = i == anchor.? or idx == row;
                 const inside = in_range or edge;
                 node.selected = inside and tree.isEffectivelyVisible(idx);
@@ -1568,7 +1579,7 @@ pub const WidgetManager = struct {
                 if (sl.dragging) {
                     sl.dragging = false;
                     if (sl.value != sl.drag_start) {
-                        self.undo_history.push(.{ .widget_numeric = .{ .node = b.node, .prev = .{ .f64 = sl.drag_start }, .next = .{ .f64 = sl.value } } });
+                        self.undo_history.push(.{ .widget_f64 = .{ .node = b.node, .prev = sl.drag_start, .next = sl.value } });
                     }
                     try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .is_final = true, .payload = .{ .value_f64 = sl.value } });
                 }
@@ -2421,7 +2432,7 @@ pub const WidgetManager = struct {
                         try self.event_queue.push(.{ .node = wn.node, .tag = b.tag, .is_final = true, .payload = .{ .value_numeric = val } });
                     } else if (b.behavior == .slider) {
                         b.behavior.slider.value = val.asF64();
-                        try self.event_queue.push(.{ .node = wn.node, .tag = b.tag, .is_final = true, .payload = .{ .value_numeric = val } });
+                        try self.event_queue.push(.{ .node = wn.node, .tag = b.tag, .is_final = true, .payload = .{ .value_f64 = val.asF64() } });
                     }
                 }
             },

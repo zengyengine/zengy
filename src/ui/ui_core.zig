@@ -2186,10 +2186,13 @@ pub const UiTree = struct {
     /// Replaces the text string owned by node `idx`.
     pub fn setNodeText(self: *UiTree, idx: usize, new_text: []const u8) !void {
         if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return error.InvalidNode;
-        const copy = try self.allocator.dupe(u8, new_text);
-        self.allocator.free(self.nodes.items[idx].text);
-        self.nodes.items[idx].text = copy;
-        self.markLayoutDirty();
+        // Widgets write their text every frame, so equal text must not cost a layout.
+        if (!std.mem.eql(u8, self.nodes.items[idx].text, new_text)) {
+            const copy = try self.allocator.dupe(u8, new_text);
+            self.allocator.free(self.nodes.items[idx].text);
+            self.nodes.items[idx].text = copy;
+            self.markLayoutDirty();
+        }
         if (self.focused_node == idx) {
             self.text_cursor = @min(self.text_cursor, new_text.len);
             self.clearTextSelection();

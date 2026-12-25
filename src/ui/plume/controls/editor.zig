@@ -204,7 +204,7 @@ pub fn propertyRow(
     const reset = try button.button(tree, mgr, th, root, .{ .label = "R", .variant = .plain, .level = level });
     const idx = tree.resolveId(reset.node).?;
     tree.nodes.items[idx].style.width = theme.Metrics.row_height;
-    tree.nodes.items[idx].style.visible = false;
+    tree.setVisibility(idx, false);
     return .{ .root = root, .value = value, .reset = reset.node };
 }
 
@@ -223,7 +223,7 @@ const ResetSync = struct {
             ctx.manager.undo_history.push(.{ .widget_numeric = .{ .node = self.input, .prev = current, .next = next } });
             ctx.manager.event_queue.push(.{ .node = self.input, .tag = b.tag, .payload = .{ .value_numeric = next } }) catch {};
         }
-        ctx.tree.nodes.items[idx].style.visible = b.behavior.number_input.value.asF64() != self.default;
+        ctx.tree.setVisibility(idx, b.behavior.number_input.value.asF64() != self.default);
     }
 };
 
@@ -241,7 +241,7 @@ pub fn numberProperty(
 ) !struct { row: PropertyRow, input: ui_core.UiNodeId } {
     const prop = try propertyRow(tree, mgr, th, parent, name, level);
     const input = try inputs.numberInput(tree, mgr, th, prop.value, .{ .value = .{ .f32 = value }, .tag = tag, .level = level });
-    tree.nodes.items[tree.resolveId(prop.reset).?].style.visible = value != default;
+    tree.setVisibility(tree.resolveId(prop.reset).?, value != default);
     try mgr.addSync(ResetSync, prop.reset, .{ .input = input, .default = default }, ResetSync.run);
     return .{ .row = prop, .input = input };
 }
@@ -433,7 +433,7 @@ pub fn assetGrid(
             .style = .{ .padding = 0, .min_height = 14, .font_scale = theme.Metrics.font_small, .bg_color = transparent, .text_align = .center, .text_overflow = .ellipsis, .width_spec = .{ .percent = 100 }, .text_color = th.color(.text_main, level), .text_ref = theme.ref(.text_main, level) },
         });
         const id = tree.idOf(tile).?;
-        _ = try mgr.attach(id, tag, .{ .tabs = .{ .active_tab = i, .list = root_id } });
+        _ = try mgr.attach(id, tag, .{ .tabs = .{ .active_tab = i, .list = root_id, .activate_on_press = false } });
         try mgr.addSync(TileSync, id, .{ .th = th, .level = level }, TileSync.run);
         tiles[i] = id;
     }
@@ -448,13 +448,12 @@ const TileSync = struct {
     fn run(self: *TileSync, ctx: *const ui_widgets.SyncContext, node: ?ui_core.UiNodeId) void {
         const idx = ctx.tree.resolveId(node.?) orelse return;
         const n = &ctx.tree.nodes.items[idx];
-        // Activating a tile that was already selected opens it.
-        var activations: usize = 0;
-        for (ctx.manager.eventsSlice()) |ev| {
-            if (ev.payload == .activate and std.meta.eql(ev.node, node.?)) activations += 1;
-        }
-        if (activations == 1 and self.was_selected) {
-            ctx.manager.event_queue.push(.{ .node = node.?, .payload = .{ .activate = {} } }) catch {};
+        // The first click selects a tile; using it again opens it.
+        const clicked = n.hovered and ctx.input.wasMouseClicked(.left);
+        const entered = ctx.tree.focused_node == idx and ctx.input.wasKeyPressed(window.KeyCode.enter);
+        if (self.was_selected and !n.disabled and (clicked or entered)) {
+            const tag = if (ctx.manager.findByNode(node.?)) |b| b.tag else "";
+            ctx.manager.event_queue.push(.{ .node = node.?, .tag = tag, .payload = .{ .activate = {} } }) catch {};
         }
         self.was_selected = n.selected;
         n.style.bg_color = if (n.selected)
