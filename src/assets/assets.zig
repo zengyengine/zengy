@@ -753,6 +753,15 @@ fn hasLabel(normalized_uri: []const u8) bool {
 }
 
 /// Optional asset registry, source/loader/importer/processor resolver, and artifact cache.
+fn writeFileAtomic(io: std.Io, path: []const u8, bytes: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
+    var atomic_file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+    defer atomic_file.deinit(io);
+    try atomic_file.file.writeStreamingAll(io, bytes);
+    try atomic_file.file.sync(io);
+    try atomic_file.replace(io);
+}
+
 pub const AssetService = struct {
     allocator: std.mem.Allocator,
     importers: std.ArrayList(ImporterDescriptor),
@@ -3540,6 +3549,22 @@ pub const AssetService = struct {
     /// decodes typed payloads via any registered `AssetCodec`, and commits into `AssetService`.
     /// Errors: `UnsupportedSubAssetLabel` for a `#label` URI (a cooked file is one whole asset), and the
     /// `CookedAsset.loadCooked` errors. A URI that is already loaded returns its handle without reading the bytes.
+    /// Cooks the asset behind `handle` and writes the bytes to `path` atomically, creating parent folders. Use it
+    /// to keep an asset that a loader generated at run time, so a later run can load it with `loadCookedFile`.
+    pub fn saveCookedFile(self: *const AssetService, io: std.Io, handle: AssetHandle, path: []const u8) !void {
+        const bytes = try self.cookAsset(self.allocator, handle);
+        defer self.allocator.free(bytes);
+        try writeFileAtomic(io, path, bytes);
+    }
+
+    /// Reads cooked bytes written by `saveCookedFile` and registers them under `uri`. Files larger than `max_bytes`
+    /// are refused. A missing file is an error, not an empty asset.
+    pub fn loadCookedFile(self: *AssetService, io: std.Io, uri: []const u8, path: []const u8, max_bytes: usize) !AssetHandle {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(max_bytes));
+        defer self.allocator.free(bytes);
+        return self.loadCookedBytes(uri, bytes);
+    }
+
     pub fn loadCookedBytes(self: *AssetService, uri: []const u8, cooked_bytes: []const u8) !AssetHandle {
         return self.loadCookedBytesInternal(uri, cooked_bytes, null);
     }
