@@ -1059,12 +1059,190 @@ test "SSR temporal history key invalidates when camera identity changes" {
     data.camera_key = 202;
     try backend.beginPbrFrame(backend.ctx, &data);
     std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    // The new camera takes over the renderer; its history starts over under its own key.
+    try std.testing.expectEqual(@as(usize, 0), f.renderer.view_renderers.items.len);
+    try std.testing.expectEqual(@as(u64, 202), f.renderer.frame_data.camera_key);
+    try std.testing.expect(f.renderer.screen.?.history_valid);
+    try std.testing.expect(f.renderer.screen.?.history_key != first_key);
+}
+
+fn renderViewsOnce(f: *Fixture, views: []const pbr.ExtractedPbrFrame, mesh: ?u64) ![]u8 {
+    const backend = f.renderer.vtable();
+    for (views) |*view| {
+        try backend.beginPbrFrame(backend.ctx, view);
+        if (mesh) |m| try backend.submitLitMesh(backend.ctx, m, m, math3d.Mat4.identity().m, view.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+        try backend.endPbrFrame(backend.ctx);
+    }
+    return f.renderFrame(96, 96, .rgba8_unorm);
+}
+
+test "replacing the main camera reuses its renderer with fresh history" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
+    service.views.default_settings.anti_aliasing = .taa;
+    var prism_backend = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
+    defer prism_backend.deinit();
+    service.setBackend(prism_backend.vtable());
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+
+    var shadow_sun = sun;
+    shadow_sun[0].shadows_enabled = true;
+    var old = sceneFrame(.{ 0, 2.5, 6.0 }, 1.0);
+    old.camera_key = 101;
+    old.directional_lights = &shadow_sun;
+    old.post_process.quality.shadows.static_cache = true;
+    old.post_process.auto_exposure.enabled = true;
+    old.dt = 0.1;
+    var new = old;
+    new = sceneFrame(.{ 3, 4, 2 }, 1.0);
+    new.camera_key = 202;
+    new.directional_lights = &shadow_sun;
+    new.post_process = old.post_process;
+    new.dt = old.dt;
+
+    for (0..3) |_| std.testing.allocator.free(try renderViewsOnce(f, &.{old}, @bitCast(mesh)));
+    const gpu_objects = f.renderer.gpu.?;
+    const old_view = f.renderer.prism_view.?;
+    const textures = f.device.textures.count();
+    const buffers = f.device.buffers.count();
+
+    std.testing.allocator.free(try renderViewsOnce(f, &.{new}, @bitCast(mesh)));
+    try std.testing.expectEqual(@as(usize, 0), f.renderer.view_renderers.items.len);
+    try std.testing.expectEqual(@as(?u64, 202), f.renderer.primary_camera_key);
+    try std.testing.expectEqual(gpu_objects, f.renderer.gpu.?);
+    try std.testing.expect(f.device.textures.count() <= textures);
+    try std.testing.expect(f.device.buffers.count() <= buffers);
+    // The new camera has its own Prism view, and its first frame saw no history of the old one.
+    try std.testing.expect(!std.meta.eql(old_view, f.renderer.prism_view.?));
+    try std.testing.expectEqual(@as(usize, 1), service.views.activeCount());
+    try std.testing.expectEqual(@as(f32, 0), (try readMotionVectorStats(f)).max_motion);
+    try std.testing.expectEqual(@as(u64, 202), f.renderer.previous_camera_key);
+
+    // Going back and forth neither creates renderers nor grows GPU memory.
+    for (0..4) |i| std.testing.allocator.free(try renderViewsOnce(f, &.{if (i % 2 == 0) old else new}, @bitCast(mesh)));
+    try std.testing.expectEqual(gpu_objects, f.renderer.gpu.?);
+    try std.testing.expect(f.device.textures.count() <= textures);
+}
+
+test "a replaced main camera leaves no trace in exposure, shadows or pixels" {
+    // Exposure and shadow history of a bright scene must not reach the camera that takes the renderer over.
+    var shadow_sun = sun;
+    shadow_sun[0].shadows_enabled = true;
+    var bright = sceneFrame(.{ 0, 1, 5 }, 1.0);
+    bright.camera_key = 101;
+    bright.directional_lights = &shadow_sun;
+    bright.post_process.bloom.enabled = false;
+    bright.post_process.auto_exposure.enabled = true;
+    bright.post_process.quality.shadows.static_cache = true;
+    bright.sky.kind = .solid_color;
+    bright.sky.solid_color = .{ 8, 8, 8 };
+    bright.dt = 0.01;
+    var dim = sceneFrame(.{ 4, 5, 1 }, 1.0);
+    dim.camera_key = 202;
+    dim.directional_lights = &shadow_sun;
+    dim.post_process = bright.post_process;
+    dim.sky = bright.sky;
+    dim.sky.solid_color = .{ 0.02, 0.02, 0.02 };
+    dim.dt = bright.dt;
+
+    var pixels: [2][]u8 = undefined;
+    var exposure: [2]f32 = undefined;
+    for ([_]usize{ 0, 1 }) |i| {
+        var f = try Fixture.init(std.testing.allocator);
+        defer f.deinit();
+        var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+        defer cube.deinit();
+        const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+        // The second run renders the bright camera first; the first run is the reference.
+        if (i == 1) for (0..4) |_| std.testing.allocator.free(try renderViewsOnce(f, &.{bright}, @bitCast(mesh)));
+        pixels[i] = try renderViewsOnce(f, &.{dim}, @bitCast(mesh));
+        errdefer std.testing.allocator.free(pixels[i]);
+        try std.testing.expectEqual(@as(usize, 0), f.renderer.view_renderers.items.len);
+        exposure[i] = try readExposure(f);
+    }
+    defer for (pixels) |p| std.testing.allocator.free(p);
+    try std.testing.expectApproxEqAbs(exposure[0], exposure[1], 0.05);
+    var difference: u64 = 0;
+    for (pixels[0], pixels[1]) |a, b| difference += @abs(@as(i32, a) - b);
+    std.debug.print("\n[pbr] camera replacement: exposure {d:.3}/{d:.3}, mean pixel difference {d:.3}\n", .{ exposure[0], exposure[1], @as(f64, @floatFromInt(difference)) / @as(f64, @floatFromInt(pixels[0].len)) });
+    try std.testing.expect(difference < pixels[0].len);
+}
+
+test "multi-view cameras keep their renderers across submission order and short absences" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    // Full-target cameras with solid skies: the last one submitted is the one visible.
+    var views: [3]pbr.ExtractedPbrFrame = undefined;
+    for (&views, 0..) |*view, i| {
+        view.* = sceneFrame(.{ 0, 1, 5 }, 1.0);
+        view.camera_key = 101 + 101 * i;
+        view.post_process.bloom.enabled = false;
+        view.post_process.tonemap_mode = .neutral;
+        view.sky.kind = .solid_color;
+        view.sky.solid_color = @splat(0.05);
+        view.sky.solid_color[i] = 0.8;
+    }
+    const a = views[0];
+    const b = views[1];
+    const c = views[2];
+
+    std.testing.allocator.free(try renderViewsOnce(f, &.{ a, b }, null));
+    const main_gpu = f.renderer.gpu.?;
+    const child = f.renderer.view_renderers.items[0];
+    // Submitting the second camera first must not make it take over the renderer of the first.
+    const reordered = try renderViewsOnce(f, &.{ b, a }, null);
+    defer std.testing.allocator.free(reordered);
+    try std.testing.expectEqual(@as(?u64, 101), f.renderer.primary_camera_key);
+    try std.testing.expectEqual(main_gpu, f.renderer.gpu.?);
+    try std.testing.expectEqual(child, f.renderer.view_renderers.items[0]);
+    try std.testing.expectEqual(@as(u64, 202), child.frame_data.camera_key);
+    const top = px(reordered, 96, 48, 10);
+    try std.testing.expect(top[0] > top[1]);
+
+    // A short absence of the main camera changes nothing for either camera.
+    for (0..10) |_| std.testing.allocator.free(try renderViewsOnce(f, &.{b}, null));
+    std.testing.allocator.free(try renderViewsOnce(f, &.{ a, b }, null));
+    try std.testing.expectEqual(main_gpu, f.renderer.gpu.?);
+    try std.testing.expectEqual(child, f.renderer.view_renderers.items[0]);
+
+    // A main camera that stays away gives its GPU memory back while the other camera keeps its own.
+    const textures = f.device.textures.count();
+    const child_gpu = child.gpu.?;
+    for (0..130) |_| std.testing.allocator.free(try renderViewsOnce(f, &.{b}, null));
+    try std.testing.expect(f.renderer.gpu == null);
+    try std.testing.expect(f.device.textures.count() < textures);
+    try std.testing.expectEqual(child, f.renderer.view_renderers.items[0]);
+    try std.testing.expectEqual(child_gpu, child.gpu.?);
+
+    // The next new camera takes the freed renderer, and draws in submission order.
+    const with_new = try renderViewsOnce(f, &.{ b, c }, null);
+    defer std.testing.allocator.free(with_new);
+    try std.testing.expectEqual(@as(?u64, 303), f.renderer.primary_camera_key);
     try std.testing.expectEqual(@as(usize, 1), f.renderer.view_renderers.items.len);
-    const second_view = f.renderer.view_renderers.items[0];
-    try std.testing.expectEqual(@as(u64, 202), second_view.frame_data.camera_key);
-    try std.testing.expect(second_view.screen.?.history_valid);
-    try std.testing.expect(second_view.screen.?.history_key != first_key);
-    try std.testing.expectEqual(first_key, f.renderer.screen.?.history_key);
+    const new_top = px(with_new, 96, 48, 10);
+    try std.testing.expect(new_top[2] > new_top[0] and new_top[2] > new_top[1]);
+
+    // A camera left alone in the primary renderer still honours an offset viewport.
+    var right_half = c;
+    right_half.viewport_origin = .{ 48, 0 };
+    right_half.viewport_size = .{ 48, 96 };
+    const half = try renderViewsOnce(f, &.{right_half}, null);
+    defer std.testing.allocator.free(half);
+    try std.testing.expectEqual(@as(usize, 0), f.renderer.view_renderers.items.len);
+    try std.testing.expectEqual([4]u8{ 255, 0, 255, 255 }, px(half, 96, 20, 10));
+    const inside = px(half, 96, 70, 10);
+    try std.testing.expect(inside[2] > inside[0] and inside[2] > inside[1]);
 }
 
 const TimingCollector = struct {
