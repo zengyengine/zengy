@@ -819,28 +819,47 @@ fn parseConditionOp(s: []const u8) !state_machine_mod.ConditionOp {
     return error.InvalidAnimCtrlJson;
 }
 
-fn resolveClipRef(obj: std.json.ObjectMap, svc: ?*const AnimationService) !u64 {
-    if (obj.get("clip_id")) |cv| {
-        return switch (cv) {
-            .integer => try jsonAsU64(cv),
-            .string => |s| if (svc) |service|
-                service.findClipByName(s) orelse error.InvalidAnimCtrlJson
-            else
-                error.InvalidAnimCtrlJson,
-            else => error.InvalidAnimCtrlJson,
-        };
+/// Clip named by an `.animctrl` document, waiting for its registered ID. `target` points into the parsed asset.
+const PendingClipRef = struct {
+    name: []const u8,
+    target: *u64,
+};
+
+/// Placeholder of a clip ID that is still a `PendingClipRef`. JSON integers never reach this value.
+const UNRESOLVED_CLIP_ID: u64 = std.math.maxInt(u64);
+
+/// Parsed `.animctrl` document. All memory belongs to the allocator passed to `parseAnimCtrlJson`.
+const ParsedController = struct {
+    asset: assets_mod.AnimationControllerAsset,
+    pending_clips: []const PendingClipRef,
+};
+
+/// Stores the integer clip ID of `obj` in `target`, or records its clip name in `pending`.
+fn readClipRef(
+    alloc: std.mem.Allocator,
+    pending: *std.ArrayList(PendingClipRef),
+    obj: std.json.ObjectMap,
+    target: *u64,
+) !void {
+    const value = obj.get("clip_id") orelse obj.get("clip_uri") orelse return error.InvalidAnimCtrlJson;
+    if (value == .integer and obj.get("clip_id") != null) {
+        target.* = try jsonAsU64(value);
+        return;
     }
-    if (obj.get("clip_uri")) |uv| {
-        const uri = try jsonAsString(uv);
-        if (svc) |service| {
-            return service.findClipByName(uri) orelse error.InvalidAnimCtrlJson;
-        }
-        return error.InvalidAnimCtrlJson;
-    }
-    return error.InvalidAnimCtrlJson;
+    target.* = UNRESOLVED_CLIP_ID;
+    try pending.append(alloc, .{ .name = try jsonAsString(value), .target = target });
 }
 
-fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const AnimationService) !assets_mod.AnimationControllerAsset {
+/// Replaces every pending clip name with the ID registered in `svc`. Owner thread only: it reads the clip table.
+/// Errors: `InvalidAnimCtrlJson` when a name is not registered.
+fn resolvePendingClips(svc: *const AnimationService, pending: []const PendingClipRef) error{InvalidAnimCtrlJson}!void {
+    for (pending) |ref| ref.target.* = svc.findClipByName(ref.name) orelse return error.InvalidAnimCtrlJson;
+}
+
+/// Parses an `.animctrl` document without touching any service, so it may run on a worker thread. Clip names stay in
+/// `pending_clips` until `resolvePendingClips` runs. Memory is not freed on error, so `alloc` must be an arena.
+fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8) !ParsedController {
+    var pending: std.ArrayList(PendingClipRef) = .empty;
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, source, .{});
     if (parsed.value != .object) return error.InvalidAnimCtrlJson;
     const root = parsed.value.object;
@@ -897,8 +916,9 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
                     const sobj = sitem.object;
                     samples[si] = .{
                         .position = try jsonAsF32(sobj.get("position") orelse return error.InvalidAnimCtrlJson),
-                        .clip_id = try resolveClipRef(sobj, svc),
+                        .clip_id = 0,
                     };
+                    try readClipRef(alloc, &pending, sobj, &samples[si].clip_id);
                 }
             }
             bs1_list[i] = .{ .id = id, .name = bname, .param_x_id = px, .samples = samples };
@@ -926,8 +946,9 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
                     samples[si] = .{
                         .x = try jsonAsF32(sobj.get("x") orelse return error.InvalidAnimCtrlJson),
                         .y = try jsonAsF32(sobj.get("y") orelse return error.InvalidAnimCtrlJson),
-                        .clip_id = try resolveClipRef(sobj, svc),
+                        .clip_id = 0,
                     };
+                    try readClipRef(alloc, &pending, sobj, &samples[si].clip_id);
                 }
             }
             bs2_list[i] = .{ .id = id, .name = bname, .param_x_id = px, .param_y_id = py, .samples = samples };
@@ -956,7 +977,7 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
                     const speed = if (sobj.get("speed")) |spv| try jsonAsF32(spv) else 1.0;
 
                     const kind: state_machine_mod.StateKind = if (sobj.get("clip_id") != null or sobj.get("clip_uri") != null)
-                        .{ .clip = try resolveClipRef(sobj, svc) }
+                        .{ .clip = 0 }
                     else if (sobj.get("blend_space_1d")) |bsv|
                         .{ .blend_space_1d = try jsonAsU32(bsv) }
                     else if (sobj.get("blend_space_2d")) |bsv2|
@@ -971,6 +992,7 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
                         .looping = looping,
                         .speed = speed,
                     };
+                    if (kind == .clip) try readClipRef(alloc, &pending, sobj, &states[si].kind.clip);
                 }
             }
 
@@ -1062,21 +1084,27 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
     }
 
     return .{
-        .name = name,
-        .version = version,
-        .parameters = params,
-        .state_machines = sm_list,
-        .blend_spaces_1d = bs1_list,
-        .blend_spaces_2d = bs2_list,
+        .asset = .{
+            .name = name,
+            .version = version,
+            .parameters = params,
+            .state_machines = sm_list,
+            .blend_spaces_1d = bs1_list,
+            .blend_spaces_2d = bs2_list,
+        },
+        .pending_clips = pending.items,
     };
 }
 
-/// Self-contained `.animctrl` asset payload staged on worker threads and registered with
-/// `AnimationService` on the host thread during `AssetService` commit.
+/// Self-contained `.animctrl` asset payload staged on worker threads. Its clip names are resolved and the controller is
+/// registered with `AnimationService` on the host thread during `AssetService` commit, so a clip only has to be
+/// registered by then.
 pub const LoadedControllerAsset = struct {
     arena: std.heap.ArenaAllocator,
     asset: assets_mod.AnimationControllerAsset,
     anim_svc: *AnimationService,
+    /// Clip names still to be resolved. Empty after a successful commit.
+    pending_clips: []const PendingClipRef = &.{},
     controller_id: u64 = 0,
     registered: bool = false,
 
@@ -1092,6 +1120,10 @@ pub const LoadedControllerAsset = struct {
 
 /// Registers asset loaders for `.animctrl` controllers and `.zanim` graph assets with `AssetsMod.AssetService`
 /// without introducing a compile-time dependency from `animation` on `assets`.
+///
+/// The loaders may run on worker threads: they only parse. Clip names, node types and declared pins are checked against
+/// `anim_svc` when the asset commits on the owner thread. An unknown name fails that commit, so the error comes from
+/// `loadUri`, `AssetRequest.complete` or the reload call, and no controller or asset version is published.
 pub fn registerWithAssetService(
     comptime AssetsMod: type,
     asset_svc: *AssetsMod.AssetService,
@@ -1111,24 +1143,36 @@ pub fn registerWithAssetService(
             var arena = std.heap.ArenaAllocator.init(load_ctx.allocator);
             errdefer arena.deinit();
 
-            const asset = try parseAnimCtrlJson(arena.allocator(), source, svc);
-            try asset.validate();
+            const parsed = try parseAnimCtrlJson(arena.allocator(), source);
+            try parsed.asset.validate();
 
             try load_ctx.setPrimaryTyped(LoadedControllerAsset, "animation.controller", .{
                 .arena = arena,
-                .asset = asset,
+                .asset = parsed.asset,
                 .anim_svc = svc,
+                .pending_clips = parsed.pending_clips,
             });
             load_ctx.setOnCommitRemap(onCommitRemapFn, svc);
         }
 
         fn loadGraphFn(load_ctx: *AssetsMod.AssetLoadContext, source: []const u8) anyerror!void {
             const svc: *AnimationService = @ptrCast(@alignCast(load_ctx.loader_context orelse return error.MissingLoaderContext));
-            var parsed = try graph_format.read(load_ctx.allocator, &svc.graph_nodes, source, null);
+            var parsed = try graph_format.parse(load_ctx.allocator, source, null);
             var transferred = false;
             errdefer if (!transferred) parsed.deinit();
             try load_ctx.setPrimaryTyped(graph_asset_mod.AnimationGraphAsset, "animation.graph", parsed);
             transferred = true;
+            load_ctx.setOnCommitRemap(onCommitGraphFn, svc);
+        }
+
+        fn onCommitGraphFn(
+            user_data: ?*anyopaque,
+            primary_typed_value: ?*anyopaque,
+            _: AssetsMod.loader.HandleRemapTable,
+        ) anyerror!void {
+            const svc: *AnimationService = @ptrCast(@alignCast(user_data orelse return error.MissingAnimationService));
+            const asset: *graph_asset_mod.AnimationGraphAsset = @ptrCast(@alignCast(primary_typed_value orelse return error.MissingGraphPayload));
+            try graph_format.validate(svc.allocator, &svc.graph_nodes, asset);
         }
 
         fn onCommitRemapFn(
@@ -1138,6 +1182,8 @@ pub fn registerWithAssetService(
         ) anyerror!void {
             const svc: *AnimationService = @ptrCast(@alignCast(user_data orelse return error.MissingAnimationService));
             const payload: *LoadedControllerAsset = @ptrCast(@alignCast(primary_typed_value orelse return error.MissingControllerPayload));
+            try resolvePendingClips(svc, payload.pending_clips);
+            payload.pending_clips = &.{};
             const ctrl_id = try svc.registerController(payload.asset);
             payload.controller_id = ctrl_id;
             payload.registered = true;
@@ -2682,7 +2728,7 @@ test "syncRuntimeBones detects parent hierarchy changes" {
     try std.testing.expectEqual(@as(usize, 0), rt.binding.topo_order.items[1]);
 }
 
-test "parseAnimCtrlJson resolves clip_uri and string clip_id via AnimationService" {
+test "parsed .animctrl clip names resolve via AnimationService" {
     const alloc = std.testing.allocator;
     var svc = AnimationService.init(alloc);
     defer svc.deinit();
@@ -2718,7 +2764,9 @@ test "parseAnimCtrlJson resolves clip_uri and string clip_id via AnimationServic
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const asset = try parseAnimCtrlJson(arena.allocator(), json_src, &svc);
+    const parsed = try parseAnimCtrlJson(arena.allocator(), json_src);
+    try resolvePendingClips(&svc, parsed.pending_clips);
+    const asset = parsed.asset;
     try std.testing.expectEqual(walk_id, asset.blend_spaces_1d[0].samples[0].clip_id);
     try std.testing.expectEqual(run_id, asset.blend_spaces_1d[0].samples[1].clip_id);
     try std.testing.expectEqual(walk_id, asset.state_machines[0].states[0].kind.clip);

@@ -46,6 +46,10 @@
 //! edges, cycles, duplicate names, parameter validators) is delegated to `compiler.compileGraph`. Once the
 //! syntax is valid, a document is accepted exactly when its graph compiles. Neither function resolves or loads
 //! a clip URI; that happens at instance time (A05).
+//!
+//! `parse` followed by `validate` splits `read` in two, so a worker thread can parse without reading a registry that
+//! the owner thread may be changing. The pair accepts and rejects the same documents as `read`. For a document with
+//! several errors it may report a different one, because it checks all of the syntax before any pin.
 
 const std = @import("std");
 const graph = @import("graph.zig");
@@ -54,6 +58,7 @@ const compiler = @import("compiler.zig");
 const node_registry = @import("node_registry.zig");
 
 const AnimationGraphAsset = asset_mod.AnimationGraphAsset;
+const DeclaredPin = asset_mod.DeclaredPin;
 const Node = asset_mod.Node;
 const Param = asset_mod.Param;
 const Edge = asset_mod.Edge;
@@ -177,6 +182,54 @@ pub fn read(
     bytes: []const u8,
     diagnostics: ?*ReadDiagnostics,
 ) ReadError!AnimationGraphAsset {
+    var asset = try parseDocument(allocator, registry, bytes, diagnostics);
+    errdefer asset.deinit();
+    var plan = try compiler.compileGraph(allocator, registry, &asset, null);
+    plan.deinit();
+    return asset;
+}
+
+/// Decodes a document without a registry: only syntax, identifiers, clip URI syntax and size limits are checked. The
+/// returned asset keeps its pin records in `declared_pins` and must pass `validate` before it is used. It reads no
+/// shared state, so it may run on any thread. Ownership and diagnostics are those of `read`.
+/// Errors: the text errors of `ReadError`, but no pin mismatch and no compile error.
+pub fn parse(allocator: std.mem.Allocator, bytes: []const u8, diagnostics: ?*ReadDiagnostics) ReadError!AnimationGraphAsset {
+    return parseDocument(allocator, null, bytes, diagnostics);
+}
+
+/// Checks an asset returned by `parse` against `registry`: first the declared pins, then `compiler.compileGraph`.
+/// Success clears `declared_pins`; on error the asset is unchanged and stays owned by the caller. `allocator` is used
+/// for temporary memory only. Call it on the thread that owns `registry`.
+/// Errors: `DeclaredPinMismatch`, `DeclaredPinTypeMismatch` and `compiler.CompileError`.
+pub fn validate(
+    allocator: std.mem.Allocator,
+    registry: *const node_registry.NodeRegistry,
+    asset: *AnimationGraphAsset,
+) (error{ DeclaredPinMismatch, DeclaredPinTypeMismatch } || compiler.CompileError)!void {
+    if (asset.declared_pins) |pins| {
+        var next: usize = 0;
+        for (asset.nodes, 0..) |node, node_index| {
+            const first = next;
+            while (next < pins.len and pins[next].node == node_index) next += 1;
+            const desc = registry.get(registry.find(node.type_id) orelse continue);
+            for (pins[first..next], 0..) |pin, position| {
+                try checkPin(desc, position, pin.output, pin.name, pin.pin_type);
+            }
+            if (next - first != pinCount(desc)) return error.DeclaredPinMismatch;
+        }
+    }
+    var plan = try compiler.compileGraph(allocator, registry, asset, null);
+    plan.deinit();
+    asset.declared_pins = null;
+}
+
+/// Parses `bytes`. With a registry each pin is checked as it is read; without one the pins are recorded in the asset.
+fn parseDocument(
+    allocator: std.mem.Allocator,
+    registry: ?*const node_registry.NodeRegistry,
+    bytes: []const u8,
+    diagnostics: ?*ReadDiagnostics,
+) ReadError!AnimationGraphAsset {
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
 
@@ -201,9 +254,6 @@ pub fn read(
         }
         return err;
     };
-
-    var plan = try compiler.compileGraph(allocator, registry, &asset, null);
-    plan.deinit();
     return asset;
 }
 
@@ -242,6 +292,19 @@ fn pinAt(desc: *const NodeDescriptor, index: usize) ?PinSignature {
     if (index != desc.inputs.len) return null;
     const pin = desc.output orelse return null;
     return .{ .output = true, .name = pin.name, .pin_type = pin.pin_type };
+}
+
+/// Checks one pin record against the pin `desc` has at `position` in text order.
+fn checkPin(
+    desc: *const NodeDescriptor,
+    position: usize,
+    output: bool,
+    name: []const u8,
+    pin_type: graph.PinType,
+) error{ DeclaredPinMismatch, DeclaredPinTypeMismatch }!void {
+    const expected = pinAt(desc, position) orelse return error.DeclaredPinMismatch;
+    if (expected.output != output or !std.mem.eql(u8, expected.name, name)) return error.DeclaredPinMismatch;
+    if (expected.pin_type != pin_type) return error.DeclaredPinTypeMismatch;
 }
 
 /// Number of pins `desc` declares: its inputs plus one for an output.
@@ -292,9 +355,9 @@ const Phase = enum { header, revision, nodes, edges, output, end };
 const ParsedNode = struct {
     name: []const u8,
     type_id: []const u8,
-    /// Registry index of the node's type, or `null` when the type is not registered. Pins are checked only
-    /// when this is set; the compiler reports the unregistered type.
-    desc: ?u32,
+    /// Descriptor of the node's type, or `null` when the type is not registered or there is no registry. Pins are
+    /// checked only when this is set; the compiler reports the unregistered type.
+    desc: ?*const NodeDescriptor,
     /// Line of the `node` record, reported when one of its pins is missing.
     line: u32,
     /// Pin records read for this node so far. Each one must match `pinAt` at this position.
@@ -307,7 +370,8 @@ const ParsedNode = struct {
 const Parser = struct {
     scratch: std.mem.Allocator,
     out: std.mem.Allocator,
-    registry: *const node_registry.NodeRegistry,
+    /// `null` records the pins in the asset instead of checking them.
+    registry: ?*const node_registry.NodeRegistry,
     bytes: []const u8,
     /// Byte offset of the next unread line.
     pos: usize = 0,
@@ -318,6 +382,7 @@ const Parser = struct {
         var nodes: std.ArrayList(ParsedNode) = .empty;
         var params: std.ArrayList(Param) = .empty;
         var edges: std.ArrayList(Edge) = .empty;
+        var pins: std.ArrayList(DeclaredPin) = .empty;
         var output: []const u8 = "";
         var revision: u64 = 1;
         var phase: Phase = .header;
@@ -347,7 +412,10 @@ const Parser = struct {
                 try nodes.append(self.scratch, .{
                     .name = name,
                     .type_id = type_id,
-                    .desc = self.registry.find(type_id),
+                    .desc = if (self.registry) |registry|
+                        (if (registry.find(type_id)) |index| registry.get(index) else null)
+                    else
+                        null,
                     .line = self.line,
                     .first_param = params.items.len,
                     .param_count = 0,
@@ -368,10 +436,14 @@ const Parser = struct {
                 if (!graph.isValidIdentifier(name)) return error.InvalidIdentifier;
                 const pin_type = std.meta.stringToEnum(graph.PinType, try word(&it)) orelse return error.UnknownPinType;
                 try expectEnd(&it);
-                if (current.desc) |index| {
-                    const expected = pinAt(self.registry.get(index), current.pins_seen) orelse return error.DeclaredPinMismatch;
-                    if (expected.output != is_output or !std.mem.eql(u8, expected.name, name)) return error.DeclaredPinMismatch;
-                    if (expected.pin_type != pin_type) return error.DeclaredPinTypeMismatch;
+                if (current.desc) |desc| try checkPin(desc, current.pins_seen, is_output, name, pin_type);
+                if (self.registry == null) {
+                    try pins.append(self.scratch, .{
+                        .node = @intCast(nodes.items.len - 1),
+                        .output = is_output,
+                        .name = try self.out.dupe(u8, name),
+                        .pin_type = pin_type,
+                    });
                 }
                 current.pins_seen += 1;
             } else if (std.mem.eql(u8, keyword, "param")) {
@@ -424,6 +496,7 @@ const Parser = struct {
         asset.edges = try self.out.dupe(Edge, edges.items);
         asset.output = output;
         asset.revision = revision;
+        if (self.registry == null) asset.declared_pins = try self.out.dupe(DeclaredPin, pins.items);
     }
 
     /// Checks that the last node read declares every pin of its registered descriptor. Called when that node's
@@ -432,8 +505,8 @@ const Parser = struct {
     fn checkNodePins(self: *Parser, nodes: []const ParsedNode) ReadError!void {
         if (nodes.len == 0) return;
         const last = nodes[nodes.len - 1];
-        const index = last.desc orelse return;
-        if (last.pins_seen != pinCount(self.registry.get(index))) {
+        const desc = last.desc orelse return;
+        if (last.pins_seen != pinCount(desc)) {
             self.line = last.line;
             return error.DeclaredPinMismatch;
         }
