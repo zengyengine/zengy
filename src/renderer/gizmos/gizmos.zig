@@ -925,6 +925,38 @@ pub const GizmoService = struct {
         }
     }
 
+    /// Draws a ground grid on the XZ plane that follows `center`, snapped to `spacing` so the lines do not slide as
+    /// the camera moves. Each line fades linearly with its distance from `center` and is not emitted once its alpha
+    /// reaches zero, so the grid spans `half_cells * spacing` on each side and costs less far from the camera.
+    /// `half_cells` is capped at 256 per side.
+    pub fn infiniteGrid(self: *GizmoService, center: [3]f32, spacing: f32, half_cells: u32, fade_distance: f32, color: [4]f32) void {
+        if (!std.math.isFinite(spacing) or spacing <= 0) return;
+        if (!std.math.isFinite(fade_distance) or fade_distance <= 0) return;
+        if (!std.math.isFinite(center[0]) or !std.math.isFinite(center[1]) or !std.math.isFinite(center[2])) return;
+        const cells: i32 = @intCast(@min(half_cells, 256));
+        const span = @as(f32, @floatFromInt(cells)) * spacing;
+        const origin_x = @floor(center[0] / spacing) * spacing;
+        const origin_z = @floor(center[2] / spacing) * spacing;
+
+        var i: i32 = -cells;
+        while (i <= cells) : (i += 1) {
+            const offset = @as(f32, @floatFromInt(i)) * spacing;
+            // Lines parallel to Z at a fixed x, then lines parallel to X at a fixed z.
+            const x = origin_x + offset;
+            const fade_x = 1.0 - @abs(x - center[0]) / fade_distance;
+            if (fade_x > 0) {
+                const col = [4]f32{ color[0], color[1], color[2], color[3] * fade_x };
+                self.line(.{ x, center[1], origin_z - span }, .{ x, center[1], origin_z + span }, col);
+            }
+            const z = origin_z + offset;
+            const fade_z = 1.0 - @abs(z - center[2]) / fade_distance;
+            if (fade_z > 0) {
+                const col = [4]f32{ color[0], color[1], color[2], color[3] * fade_z };
+                self.line(.{ origin_x - span, center[1], z }, .{ origin_x + span, center[1], z }, col);
+            }
+        }
+    }
+
     /// Draws an XZ ground grid centered at `center`.
     pub fn grid(self: *GizmoService, center: [3]f32, cell_count: [2]u32, spacing: [2]f32, color: [4]f32) void {
         const nx = @max(cell_count[0], 1);

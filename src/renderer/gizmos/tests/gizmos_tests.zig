@@ -195,3 +195,34 @@ test "gizmo text faces the camera, aligns and wraps lines" {
     try expectNear(.{ -2, -3, 0 }, svc.depth_vertices.items[0].pos);
     try expectNear(.{ 2, -9, 0 }, svc.depth_vertices.items[3].pos);
 }
+
+test "infinite grid snaps to the camera cell, fades with distance, and skips fully faded lines" {
+    var svc = gizmos.GizmoService.init(std.testing.allocator);
+    defer svc.deinit();
+
+    // Centre at x = 0.4, z = -0.2 with unit spacing: origin snaps to (0, -1). With 4 cells per side and a fade of
+    // 3 units, the lines at x in {-2..3} and z in {-3..2} survive: 6 + 6 = 12 lines, 24 vertices.
+    svc.infiniteGrid(.{ 0.4, 0, -0.2 }, 1.0, 4, 3.0, .{ 1, 1, 1, 1 });
+    try std.testing.expectEqual(@as(usize, 24), svc.depth_vertices.items.len);
+
+    // The brightest line is the z = 0 line, 0.2 units from the centre: alpha 1 - 0.2 / 3.
+    var max_alpha: f32 = 0;
+    for (svc.depth_vertices.items) |v| {
+        try std.testing.expect(v.color[3] > 0 and v.color[3] <= 1);
+        max_alpha = @max(max_alpha, v.color[3]);
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 - 0.2 / 3.0), max_alpha, 1e-4);
+
+    // Every line stays on the snapped grid: x and z coordinates are whole numbers.
+    for (svc.depth_vertices.items) |v| {
+        const on_x = @abs(v.pos[0] - @round(v.pos[0])) < 1e-4;
+        const on_z = @abs(v.pos[2] - @round(v.pos[2])) < 1e-4;
+        try std.testing.expect(on_x or on_z);
+    }
+
+    // Bad parameters draw nothing.
+    svc.depth_vertices.clearRetainingCapacity();
+    svc.infiniteGrid(.{ 0, 0, 0 }, 0, 4, 3.0, .{ 1, 1, 1, 1 });
+    svc.infiniteGrid(.{ 0, 0, 0 }, 1.0, 4, std.math.nan(f32), .{ 1, 1, 1, 1 });
+    try std.testing.expectEqual(@as(usize, 0), svc.depth_vertices.items.len);
+}
