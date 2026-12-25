@@ -32,10 +32,11 @@ pub const WindowConfig = struct {
     /// Whether pressing Escape requests a close, as a small demo wants. Off by default: applications use Escape
     /// for menus and dialogs, and quit through `requestClose` or `App.quit`.
     close_on_escape: bool = false,
+    /// Frame rate limit of `runVisualLoop`, or null to follow the display. The limit applies on top of vsync, so
+    /// one above the refresh rate has no effect while a renderer presents. Must be positive and finite.
+    max_fps: ?f32 = null,
 };
 
-/// Target frame time used by `runVisualLoop` (60 Hz) to avoid spinning a CPU core.
-const TARGET_FRAME_NS: u64 = 16_666_667;
 /// Upper bound for a single frame's dt, so a stall (drag, breakpoint) does not explode physics.
 const MAX_FRAME_DT: f64 = 0.25;
 
@@ -49,6 +50,9 @@ const SdlState = struct {
     dpi_scale: f32,
     owns_sdl: bool,
     close_on_escape: bool,
+    max_fps: ?f32,
+    /// Refresh rate of the window's display; 0 when unknown.
+    refresh_hz: f32,
     applied_text_input_area: ?window.TextInputArea = null,
     applied_cursor: window.CursorShape = .default,
     cursors: [std.enums.values(window.CursorShape).len]?*c.SDL_Cursor = @splat(null),
@@ -125,6 +129,8 @@ fn buildModule(raw_app: *anyopaque) !void {
         .dpi_scale = c.SDL_GetWindowDisplayScale(sdl_window),
         .owns_sdl = owns_sdl,
         .close_on_escape = cfg.close_on_escape,
+        .max_fps = cfg.max_fps,
+        .refresh_hz = displayRefreshHz(sdl_window),
     });
 
     // Resource insertion commits ownership to SdlState. From here on a failed
@@ -245,6 +251,11 @@ fn refreshPixelSize(state: *SdlState) void {
     state.dpi_scale = c.SDL_GetWindowDisplayScale(state.sdl_window);
 }
 
+fn displayRefreshHz(sdl_window: *c.SDL_Window) f32 {
+    const mode = c.SDL_GetCurrentDisplayMode(c.SDL_GetDisplayForWindow(sdl_window)) orelse return 0;
+    return mode.*.refresh_rate;
+}
+
 /// Returns an opaque pointer to the underlying `SDL_Window` for sibling native backends
 /// (such as `official.graphics.wgpu`) without leaking SDL types into public engine contracts.
 pub fn sdlWindowOpaque(app: *engine.App) ?*anyopaque {
@@ -302,6 +313,9 @@ pub fn pollEvents(app: *engine.App) void {
             },
             c.SDL_EVENT_WINDOW_MINIMIZED => {
                 refreshPixelSize(state);
+            },
+            c.SDL_EVENT_WINDOW_DISPLAY_CHANGED, c.SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED => {
+                state.refresh_hz = displayRefreshHz(state.sdl_window);
             },
             c.SDL_EVENT_WINDOW_FOCUS_LOST => {
                 state.input_svc.releaseAll();
@@ -388,11 +402,15 @@ pub fn closeRequested(app: *engine.App) bool {
 
 /// Runs the visual application loop: initialize, then poll -> tick -> pace, until the window
 /// is closed or `app.quit()` is called. Shuts the app down before returning.
+///
+/// A renderer that presents with vsync paces the loop at the refresh rate of the display. `WindowConfig.max_fps`
+/// limits it further. When nothing blocks, for example without a renderer or while the window is occluded, the loop
+/// waits on its own instead of using a whole CPU core; see `window.frame_pacing`.
 pub fn runVisualLoop(app: *engine.App) !void {
     try app.initialize();
 
-    const freq = c.SDL_GetPerformanceFrequency();
-    var last = c.SDL_GetPerformanceCounter();
+    var last = c.SDL_GetTicksNS();
+    var pacer: window.frame_pacing.FramePacer = .init(last);
 
     while (!app.should_quit and !closeRequested(app)) {
         pollEvents(app);
@@ -400,24 +418,26 @@ pub fn runVisualLoop(app: *engine.App) !void {
 
         if (isMinimized(app)) {
             c.SDL_Delay(50);
-            last = c.SDL_GetPerformanceCounter();
+            last = c.SDL_GetTicksNS();
+            pacer = .init(last);
             continue;
         }
 
-        const now = c.SDL_GetPerformanceCounter();
-        const dt_ns_raw = (now - last) * std.time.ns_per_s / freq;
+        const now = c.SDL_GetTicksNS();
+        const dt_ns = now - last;
         last = now;
-        const dt = @min(@as(f64, @floatFromInt(dt_ns_raw)) / std.time.ns_per_s, MAX_FRAME_DT);
+        const dt = @min(@as(f64, @floatFromInt(dt_ns)) / std.time.ns_per_s, MAX_FRAME_DT);
 
         try app.tick(dt);
         if (app.resources.get(SdlState)) |st| {
             applyRequestedCursor(st);
         }
 
-        // Frame pacing: sleep off the remaining budget so an idle window does not spin.
-        const frame_ns = (c.SDL_GetPerformanceCounter() - now) * std.time.ns_per_s / freq;
-        if (frame_ns < TARGET_FRAME_NS) {
-            c.SDL_Delay(@intCast((TARGET_FRAME_NS - frame_ns) / std.time.ns_per_ms));
+        const state = app.resources.get(SdlState) orelse break;
+        const wait_ns = pacer.endFrame(c.SDL_GetTicksNS(), .{ .max_fps = state.max_fps, .refresh_hz = state.refresh_hz });
+        // The precise delay spins for its last part, which only a rate that the application chose is worth.
+        if (wait_ns > 0) {
+            if (state.max_fps != null) c.SDL_DelayPrecise(wait_ns) else c.SDL_DelayNS(wait_ns);
         }
     }
 
@@ -464,5 +484,32 @@ test "Escape reaches the application and closes the window only when configured"
         pollEvents(&app);
         try std.testing.expect(window.inputService(&app).?.wasKeyPressed(window.KeyCode.escape));
         try std.testing.expectEqual(close_on_escape, closeRequested(&app));
+    }
+}
+
+test "runVisualLoop follows max_fps and waits when nothing presents" {
+    const CloseAfter = struct {
+        var frames: usize = 0;
+        fn run(ctx: *engine.SystemContext) !void {
+            frames += 1;
+            const state = ctx.resources.get(SdlState).?;
+            if (frames == 30) _ = state.window_svc.requestClose(state.handle);
+        }
+    };
+    for ([_]struct { max_fps: ?f32, min_ms: u64, max_ms: u64 }{
+        // The upper bound of the first case excludes a 60 Hz limit and leaves room for a busy machine.
+        .{ .max_fps = 200, .min_ms = 140, .max_ms = 400 },
+        .{ .max_fps = null, .min_ms = 100, .max_ms = 5000 },
+    }) |case| {
+        var app = engine.App.init(std.testing.allocator, .{});
+        defer app.deinit();
+        try app.scheduler.addSystem(.{ .name = "test.close", .stage = .update, .run = CloseAfter.run });
+        try initTestApp(&app, .{ .max_fps = case.max_fps });
+        CloseAfter.frames = 0;
+        const start = c.SDL_GetTicksNS();
+        try runVisualLoop(&app);
+        const elapsed_ms = (c.SDL_GetTicksNS() - start) / std.time.ns_per_ms;
+        try std.testing.expect(elapsed_ms >= case.min_ms);
+        try std.testing.expect(elapsed_ms <= case.max_ms);
     }
 }

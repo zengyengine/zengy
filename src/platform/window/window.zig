@@ -11,6 +11,9 @@
 const std = @import("std");
 const engine = @import("engine");
 
+/// Frame pacing decision used by window providers that own the application loop.
+pub const frame_pacing = @import("frame_pacing.zig");
+
 pub const MODULE_OWNER_ID: u64 = 2001;
 
 pub const WindowHandle = packed struct(u64) {
