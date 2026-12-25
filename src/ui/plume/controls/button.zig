@@ -5,6 +5,7 @@ const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
 const tokens = @import("../tokens.zig");
+const sync = @import("../sync.zig");
 const rounded = @import("../rounded_corners.zig");
 
 /// Visual variants for `PlumeButton`.
@@ -30,7 +31,8 @@ pub const ButtonProps = struct {
     activate_on_press: bool = false,
     width_spec: ?ui_core.SizeSpec = null,
     tag: []const u8 = "",
-    level: theme.SurfaceLevel = .higher,
+    /// `null` sits one level above the surrounding container surface.
+    level: ?theme.SurfaceLevel = null,
 };
 
 /// Metadata stored per button for dynamic theme synchronization.
@@ -48,6 +50,7 @@ pub fn button(
     parent: ?usize,
     props: ButtonProps,
 ) !ButtonStyleMeta {
+    const level = props.level orelse theme.inheritedLevel(tree, parent);
     const bg_tok: tokens.ThemeToken = switch (props.variant) {
         .normal, .tool => if (props.disabled) .button_bg_disabled else .button_bg,
         .primary => if (props.disabled) .button_primary_bg_disabled else .button_primary_bg,
@@ -62,7 +65,7 @@ pub fn button(
         .icon = .{
             .kind = ic,
             .size = 14.0,
-            .color = th.color(txt_tok, props.level),
+            .color = th.color(txt_tok, level),
         },
     } else .none;
 
@@ -89,8 +92,10 @@ pub fn button(
             .justify_content = .center,
             .text_align = .center,
             .font_scale = theme.Metrics.font_medium,
-            .bg_color = th.color(bg_tok, props.level),
-            .text_color = th.color(txt_tok, props.level),
+            .bg_color = th.color(bg_tok, level),
+            .bg_ref = theme.ref(bg_tok, level),
+            .text_color = th.color(txt_tok, level),
+            .text_ref = theme.ref(txt_tok, level),
             .corner_radii = props.corners.toRadii(theme.Metrics.corner_radius),
         },
     });
@@ -98,11 +103,13 @@ pub fn button(
     _ = try mgr.attach(nid, props.tag, .{
         .button = .{ .activate_on_press = props.activate_on_press },
     });
-    return .{
+    const meta: ButtonStyleMeta = .{
         .node = nid,
         .variant = props.variant,
-        .level = props.level,
+        .level = level,
     };
+    try sync.bind(mgr, th, tree, nid, .{ .button = meta });
+    return meta;
 }
 
 /// Synchronizes button colors with hover/pressed/disabled state.
@@ -143,6 +150,10 @@ pub fn syncButtonStyle(
         .primary => if (node.disabled) .button_primary_text_disabled else .button_primary_text,
     };
 
+    // The node remembers the variant and theme references so later frames agree with this call.
+    node.variant = @as(u8, @intCast(@backingInt(meta.variant))) + 1;
+    node.style.bg_ref = theme.ref(bg_tok, meta.level);
+    node.style.text_ref = theme.ref(txt_tok, meta.level);
     node.style.bg_color = th.color(bg_tok, meta.level);
     node.style.text_color = th.color(txt_tok, meta.level);
     if (node.paint_extra == .icon) {

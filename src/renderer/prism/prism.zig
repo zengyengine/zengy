@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const engine = @import("engine");
+const graphics = @import("graphics");
 
 pub const types = @import("core/types.zig");
 pub const pass_graph = @import("core/pass_graph.zig");
@@ -34,6 +35,31 @@ pub const baked_gi = @import("lighting/baked_gi.zig");
 pub const manifest = @import("resources/manifest.zig");
 pub const shader_catalog = @import("resources/shader_catalog.zig");
 pub const recording_backend = @import("resources/recording_backend.zig");
+/// Named shaders with cached pipelines, hot replacement and last-good fallback.
+pub const shader_registry = @import("core/shader_registry.zig");
+/// Execution of external passes in render graph order.
+pub const gpu_passes = extensions.gpu_passes;
+/// Render phases, draw items and batching.
+pub const draw_phase = extensions.draw_phase;
+
+/// Camera and target of the view an extension is recording.
+pub const ViewData = extensions.ViewData;
+/// Input of a per-tick preparation step.
+pub const PrepareContext = extensions.PrepareContext;
+/// Per-tick preparation step of a plugin.
+pub const PrepareStep = extensions.PrepareStep;
+/// Input of a draw provider.
+pub const DrawQueueContext = extensions.DrawQueueContext;
+/// Provider of external geometry for one render phase.
+pub const DrawProvider = extensions.DrawProvider;
+/// Notification that the renderer drops its GPU device.
+pub const DeviceReleaseHandler = extensions.DeviceReleaseHandler;
+/// Phase a draw provider records into.
+pub const RenderPhase = draw_phase.RenderPhase;
+/// One draw queued by a provider.
+pub const DrawItem = draw_phase.DrawItem;
+/// Named shader and pipeline cache.
+pub const ShaderRegistry = shader_registry.ShaderRegistry;
 
 pub const LightingMode = types.LightingMode;
 pub const AntiAliasingMode = types.AntiAliasingMode;
@@ -119,6 +145,21 @@ pub const PrismService = struct {
     backend: ?PrismBackendVTable = null,
     frame_epoch: u64 = 0,
     completed_epoch: u64 = 0,
+    /// App that owns the service; source of the clock and the extraction lanes. Null when constructed directly.
+    app: ?*engine.App = null,
+    /// Shaders registered by plugins.
+    shaders: shader_registry.ShaderRegistry,
+    /// Submission-safe destruction queue of extension GPU resources.
+    release: graphics.extension_resources.DeferredRelease,
+    /// Generation of the renderer's GPU device; see `releaseDevice`.
+    device_generation: u64 = 1,
+    collector: draw_phase.DrawCollector,
+    /// Counts of the last recorded phase, per `RenderPhase`.
+    phase_stats: [2]draw_phase.PhaseStats = @splat(.{}),
+    prepared_tick: ?u64 = null,
+    prepared_generation: u64 = 0,
+    prepared_elapsed: f64 = 0,
+    prepared_pending: bool = false,
 
     /// Opens a graph execution whose individual pass calls are issued immediately before recording each pass.
     pub fn beginGraphForView(self: *PrismService, view_id: RenderViewId, graph: *const PassGraph) !GraphExecution {
@@ -172,6 +213,9 @@ pub const PrismService = struct {
             .history = TemporalHistoryManager.init(allocator),
             .extensions = extensions.ExtensionRegistry.init(allocator),
             .retirement = RetirementQueue.init(allocator),
+            .shaders = shader_registry.ShaderRegistry.init(allocator),
+            .release = graphics.extension_resources.DeferredRelease.init(allocator),
+            .collector = draw_phase.DrawCollector.init(allocator),
         };
     }
 
@@ -181,6 +225,11 @@ pub const PrismService = struct {
         self.schedule_cache.deinit(self.allocator);
         _ = self.retirement.flushAll();
         self.retirement.deinit();
+        self.collector.deinit();
+        self.shaders.deinit();
+        // The renderer flushes while its device is alive; anything left belongs to a device we cannot reach.
+        self.release.abandon();
+        self.release.deinit();
         self.extensions.deinit();
         self.history.deinit();
         self.world.deinit();
@@ -222,6 +271,105 @@ pub const PrismService = struct {
     pub fn executeExtensions(self: *PrismService, context: *extensions.RenderExtensionContext) !usize {
         if (self.views.getView(context.view_id) == null) return error.InvalidRenderView;
         return self.extensions.executePoint(context);
+    }
+
+    /// Published lanes of the App's extraction schedule, or null before the first publication.
+    pub fn publishedLanes(self: *const PrismService) ?*const extract.ExtractRegistry {
+        const app = self.app orelse return null;
+        const state = app.resources.get(extract_schedule.ExtractState) orelse return null;
+        if (state.registry.published_epoch == 0) return null;
+        return &state.registry;
+    }
+
+    /// Returns the pipeline of a registered shader for `context`; see `ShaderRegistry.pipeline`.
+    pub fn pipeline(self: *PrismService, request: shader_registry.PipelineRequest, context: *const extensions.RenderExtensionContext) !shader_registry.Pipeline {
+        return self.shaders.pipeline(request, context.frame.device, self.device_generation, &self.release);
+    }
+
+    /// Called by the renderer before it records the views of one presented frame.
+    pub fn beginDeviceFrame(self: *PrismService, device: graphics.gpu.GpuDevice) void {
+        self.release.live = true;
+        self.release.poll(device);
+    }
+
+    /// Records the preparation steps when the simulation tick or the device generation changed.
+    /// Without an App every call counts as a new tick of 1/60 s.
+    pub fn runPrepare(self: *PrismService, device: graphics.gpu.GpuDevice, recorder: *graphics.gpu.CommandRecorder) !void {
+        if (self.extensions.prepare_steps.items.items.len == 0) return;
+        const time = if (self.app) |app| app.resources.get(engine.Time) else null;
+        const tick: u64 = if (time) |t| t.frame_count else (self.prepared_tick orelse 0) + 1;
+        const elapsed: f64 = if (time) |t| t.elapsed_s else self.prepared_elapsed + 1.0 / 60.0;
+        const fresh_device = self.prepared_generation != self.device_generation;
+        if (!fresh_device and self.prepared_tick == tick) return;
+        // Elapsed time already excludes pauses and applies the time scale, and covers skipped ticks.
+        const delta: f64 = if (self.prepared_tick == null or fresh_device) (if (time) |t| t.delta_s else 1.0 / 60.0) else @max(elapsed - self.prepared_elapsed, 0);
+        var context = extensions.PrepareContext{
+            .device = device,
+            .recorder = recorder,
+            .tick = tick,
+            .delta_seconds = @floatCast(delta),
+            .elapsed_seconds = elapsed,
+            .device_generation = self.device_generation,
+            .release = &self.release,
+            .lanes = self.publishedLanes(),
+        };
+        for (self.extensions.prepare_steps.items.items) |step| {
+            const mark = recorder.mark();
+            const failure: ?anyerror = blk: {
+                step.run(step.ctx, &context) catch |err| break :blk err;
+                if (recorder.open_render_pass or recorder.open_compute_pass) break :blk error.RenderHookPassLeftOpen;
+                break :blk null;
+            };
+            if (failure) |err| {
+                recorder.rollbackTo(mark);
+                if (step.failure == .abort_frame) return err;
+            }
+        }
+        self.prepared_tick = tick;
+        self.prepared_generation = self.device_generation;
+        self.prepared_elapsed = elapsed;
+        self.prepared_pending = true;
+    }
+
+    /// Records the fence of the deferred release queue after every view was recorded.
+    pub fn endDeviceFrame(self: *PrismService, device: graphics.gpu.GpuDevice, recorder: *graphics.gpu.CommandRecorder) void {
+        self.release.recordFence(device, recorder);
+    }
+
+    /// Reports whether the recorded frame reached the GPU. A lost preparation is recorded again.
+    pub fn deviceFrameResult(self: *PrismService, submitted: bool) void {
+        self.release.frameResult(submitted);
+        if (!submitted and self.prepared_pending) {
+            self.prepared_generation = 0;
+        }
+        self.prepared_pending = false;
+    }
+
+    /// Records the draw items of `phase` into the scene attachments of `context`. Records nothing when
+    /// no provider queued an item.
+    pub fn recordPhase(self: *PrismService, phase: draw_phase.RenderPhase, context: *extensions.RenderExtensionContext) !void {
+        self.phase_stats[@backingInt(phase)] = .{};
+        if (self.extensions.draw_providers.items.items.len == 0) return;
+        try self.extensions.collectDraws(phase, context, &self.collector);
+        if (self.collector.count() == 0) return;
+        const recorder = context.frame.recorder;
+        const colors = [_]graphics.gpu.ColorAttachment{try context.hdrColorAttachment()};
+        var depth: graphics.gpu.DepthAttachment = .{ .view = context.depth orelse return error.MissingExtensionResource, .depth_load = .load };
+        depth.read_only = phase == .transparent;
+        try recorder.beginRenderPass(.{ .label = if (phase == .transparent) "extension transparent" else "extension opaque", .color_attachments = &colors, .depth = depth });
+        self.phase_stats[@backingInt(phase)] = try self.collector.record(recorder);
+        try recorder.endRenderPass();
+    }
+
+    /// Drops everything tied to `device` while it is still valid, then starts a new device generation.
+    /// Called by the renderer when the device is replaced or the renderer is torn down.
+    pub fn releaseDevice(self: *PrismService, device: graphics.gpu.GpuDevice) void {
+        device.poll(true);
+        for (self.extensions.device_release_handlers.items.items) |handler| handler.release(handler.ctx, device);
+        self.shaders.releaseDevice(&self.release);
+        self.release.flush();
+        self.release.live = false;
+        self.device_generation += 1;
     }
 
     /// Compiles `graph` and executes its schedule for `view_id` through the active backend.
@@ -330,8 +478,143 @@ pub fn registerPluginHook(app: *engine.App, hook: RenderExtensionHook) !void {
     var owned = hook;
     owned.owner_id = owner_id;
     try service.extensions.registerHook(owned);
-    errdefer _ = service.extensions.unregisterByOwner(owner_id);
+    errdefer _ = service.extensions.unregisterHook(hook.id);
     // The App is the context, so the cleanup can find the service and log through the app diagnostics.
+    try app.registerPluginCleanup(app, cleanupPluginHooks);
+}
+
+/// One plugin GPU pass: a `RenderGraph` node plus the callback that records it. The graph's compiled
+/// order, including `after`, `before` and resource reads and writes, is the order of execution in the frame.
+pub const PluginGpuPassDescriptor = struct {
+    name: []const u8,
+    /// Shorthand placement between the built-in passes around one stage. Null places the pass only by
+    /// `after`, `before` and its resources.
+    point: ?RenderHookPoint = null,
+    /// Passes that must run first: built-in names (for example "Forward+") or earlier plugin passes.
+    after: []const []const u8 = &.{},
+    /// Passes that must run later.
+    before: []const []const u8 = &.{},
+    /// Named render graph resources this pass reads.
+    inputs: []const []const u8 = &.{},
+    /// Named render graph resources this pass writes.
+    outputs: []const []const u8 = &.{},
+    accesses: []const ExtensionResourceAccess = &.{},
+    failure: extensions.RenderHookFailurePolicy = .abort_frame,
+    ctx: ?*anyopaque = null,
+    execute: extensions.RenderHookFn,
+};
+
+const GpuPassAnchors = struct {
+    after: []const u8,
+    before: ?[]const u8,
+};
+
+fn anchorsForGpuPass(point: RenderHookPoint) GpuPassAnchors {
+    return switch (point) {
+        .before_opaque => .{ .after = "Sky", .before = "Forward+" },
+        .after_opaque => .{ .after = "Volumetric", .before = "Temporal Resolve" },
+        .before_bloom => .{ .after = "Auto Exposure", .before = "Bloom" },
+        .before_tonemap => .{ .after = "Bloom", .before = "PostFX" },
+        .after_tonemap => .{ .after = "PostFX", .before = null },
+    };
+}
+
+/// The graph validates and orders plugin passes; `gpu_passes.Registry` records them.
+fn graphOrderOnly(_: ?*anyopaque, _: *const extract.ExtractRegistry) anyerror!void {}
+
+/// Adds a GPU pass to the owner-scoped render graph. Call it from a plugin build hook. On error neither
+/// the graph node nor the callback is kept. Errors: `PrismNotRegistered`, `PassGraphNotAttached`,
+/// `DuplicateGpuPass` and every `RenderGraph.registerPass` error.
+pub fn registerPluginGpuPass(app: *engine.App, desc: PluginGpuPassDescriptor) !void {
+    const owner_id = try app.requirePluginRegistrationOwner();
+    const service = app.resources.get(PrismService) orelse return error.PrismNotRegistered;
+    if (service.extensions.passes == null) return error.PassGraphNotAttached;
+
+    var after: std.ArrayList([]const u8) = .empty;
+    defer after.deinit(app.allocator);
+    var before: std.ArrayList([]const u8) = .empty;
+    defer before.deinit(app.allocator);
+    try after.appendSlice(app.allocator, desc.after);
+    try before.appendSlice(app.allocator, desc.before);
+    if (desc.point) |point| {
+        const anchors = anchorsForGpuPass(point);
+        try after.append(app.allocator, anchors.after);
+        if (anchors.before) |name| try before.append(app.allocator, name);
+    }
+
+    try app.registerPluginCleanup(app, cleanupPluginHooks);
+    try service.extensions.gpu.register(app.allocator, .{
+        .name = desc.name,
+        .owner_id = owner_id,
+        .accesses = desc.accesses,
+        .failure = desc.failure,
+        .ctx = desc.ctx,
+        .execute = desc.execute,
+    });
+    errdefer _ = service.extensions.gpu.unregister(app.allocator, desc.name);
+    try service.extensions.registerPass(.{
+        .name = desc.name,
+        .owner_id = owner_id,
+        .scope = .view,
+        .after = after.items,
+        .before = before.items,
+        .inputs = desc.inputs,
+        .outputs = desc.outputs,
+        .failure = if (desc.failure == .skip_pass) .skip_pass else .abort_frame,
+        .execute = graphOrderOnly,
+    });
+}
+
+fn pluginService(app: *engine.App) !struct { service: *PrismService, owner_id: u64 } {
+    const owner_id = try app.requirePluginRegistrationOwner();
+    const service = app.resources.get(PrismService) orelse return error.PrismNotRegistered;
+    try app.registerPluginCleanup(app, cleanupPluginHooks);
+    return .{ .service = service, .owner_id = owner_id };
+}
+
+/// Adds a per-tick preparation step owned by the plugin being built.
+pub fn registerPluginPrepare(app: *engine.App, step: PrepareStep) !void {
+    const plugin = try pluginService(app);
+    var owned = step;
+    owned.owner_id = plugin.owner_id;
+    try plugin.service.extensions.addPrepareStep(owned);
+}
+
+/// Adds a draw provider owned by the plugin being built.
+pub fn registerPluginDrawProvider(app: *engine.App, provider: DrawProvider) !void {
+    const plugin = try pluginService(app);
+    var owned = provider;
+    owned.owner_id = plugin.owner_id;
+    try plugin.service.extensions.addDrawProvider(owned);
+}
+
+/// Adds a device release handler owned by the plugin being built.
+pub fn registerPluginDeviceRelease(app: *engine.App, handler: DeviceReleaseHandler) !void {
+    const plugin = try pluginService(app);
+    var owned = handler;
+    owned.owner_id = plugin.owner_id;
+    try plugin.service.extensions.addDeviceReleaseHandler(owned);
+}
+
+/// Registers WGSL under a stable name owned by the plugin being built. Names are global; prefix them
+/// with the plugin id.
+pub fn registerPluginShader(app: *engine.App, name: []const u8, wgsl: []const u8) !void {
+    const plugin = try pluginService(app);
+    try plugin.service.shaders.register(plugin.owner_id, name, wgsl);
+}
+
+/// Declares a named, owner-scoped logical render resource for external GPU
+/// passes. Device buffers/textures are allocated separately through \`GpuDevice\`
+/// or an extension resource scope; this declares only dependency ownership.
+pub fn registerPluginRenderResource(app: *engine.App, descriptor: render_resources.ResourceDesc) !void {
+    const owner_id = try app.requirePluginRegistrationOwner();
+    if (descriptor.kind != .transient) return error.InvalidPluginResourceKind;
+    const service = app.resources.get(PrismService) orelse return error.PrismNotRegistered;
+    const graph = service.extensions.passes orelse return error.PassGraphNotAttached;
+    var owned = descriptor;
+    owned.owner_id = owner_id;
+    try graph.declareResource(owned);
+    errdefer _ = graph.resources.removeName(owned.name);
     try app.registerPluginCleanup(app, cleanupPluginHooks);
 }
 
@@ -342,6 +625,7 @@ fn cleanupPluginHooks(context: *anyopaque, owner_id: u64) void {
     const app: *engine.App = @ptrCast(@alignCast(context));
     const service = app.resources.get(PrismService) orelse return;
     _ = service.extensions.unregisterByOwner(owner_id);
+    _ = service.shaders.unregisterByOwner(owner_id, &service.release);
     const graph = service.extensions.passes orelse return;
     extensions.teardownGraph(graph, owner_id, &app.diagnostics);
 }
@@ -488,6 +772,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     try app.resources.insert(PrismService, service);
     transferred = true;
     const svc = app.resources.get(PrismService).?;
+    svc.app = app;
     svc.extensions.attachPasses(&extract_state.graph);
     if (app.resources.get(RenderViewSettings)) |settings| {
         svc.views.default_settings = settings.*;

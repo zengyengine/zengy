@@ -230,6 +230,7 @@ pub const CursorHint = enum {
     ns_resize,
     grab,
     crosshair,
+    nwse_resize,
 };
 
 /// Dimensional sizing specification.
@@ -320,6 +321,14 @@ pub const FlexWrap = enum {
 
 /// Styling and layout configuration for a `UiNode`.
 pub const UiStyle = struct {
+    /// Opaque theme reference behind `bg_color`; `0` means a literal colour. See `UiTree.recolor`.
+    bg_ref: u32 = 0,
+    /// Opaque theme reference behind `text_color`.
+    text_ref: u32 = 0,
+    /// Opaque theme reference behind `border_color`.
+    border_ref: u32 = 0,
+    /// Opaque theme reference behind the node's vector icon colour.
+    icon_ref: u32 = 0,
     direction: FlexDirection = .column,
     width: ?f32 = null,
     height: ?f32 = null,
@@ -381,6 +390,9 @@ pub const UiStyle = struct {
     font_handle: ?fonts.FontHandle = null,
     font_size_px: ?f32 = null,
     text_align: TextAlign = .left,
+    /// In a row, size an `.auto` width label or button to its own text and padding even when it
+    /// has children, such as an absolutely positioned close button.
+    fit_text: bool = false,
     text_overflow: TextOverflow = .clip,
     text_shadow: ?ShadowSpec = null,
     shader_effect_id: u32 = 0,
@@ -455,6 +467,40 @@ pub const UiNodeDescriptor = struct {
     mask_char: ?u8 = null,
     on_render: ?CustomRenderFn = null,
     on_render_ctx: ?*anyopaque = null,
+    /// See `UiNode.surface`.
+    surface: u8 = 0,
+};
+
+/// Semantic accessibility role of a UI node.
+pub const SemanticRole = enum {
+    /// Derived from the node's kind.
+    none,
+    panel,
+    label,
+    button,
+    textbox,
+    list,
+    custom,
+    list_item,
+    checkbox,
+    radio,
+    switch_control,
+    slider,
+    spinbutton,
+    scrollbar,
+    menu,
+    menu_item,
+    tab_list,
+    tab,
+    dialog,
+    tooltip,
+    tree,
+    tree_item,
+    table,
+    row,
+    cell,
+    progress_bar,
+    combobox,
 };
 
 /// Retained node stored inside `UiTree`.
@@ -487,6 +533,14 @@ pub const UiNode = struct {
     pickable: bool = true,
     cursor: CursorHint = .default,
     tab_index: i32 = 0,
+    /// Logical owner of an out-of-layout root; see `UiTree.setOwner`.
+    owner: ?UiNodeId = null,
+    /// Widget-defined visual variant, interpreted by the styling library that created the node.
+    variant: u8 = 0,
+    /// Surface context published to descendants; `0` inherits from the parent.
+    surface: u8 = 0,
+    /// Accessibility role; widgets fill it, `.none` derives one from `kind`.
+    role: SemanticRole = .none,
     user_tag: u64 = 0,
     paint_extra: PaintExtra = .none,
     scroll_x: f32 = 0,
@@ -498,6 +552,8 @@ pub const UiNode = struct {
 /// Retained UI tree IR providing layout, hit testing, interaction state, and draw emission.
 pub const UiTree = struct {
     allocator: std.mem.Allocator,
+    /// Theme-wide focus ring colour that replaces each node's `focus_ring_color`.
+    focus_ring_override: ?graphics.Color = null,
     nodes: std.ArrayList(UiNode),
     roots: std.ArrayList(usize),
     id_index: std.StringHashMapUnmanaged(usize),
@@ -515,6 +571,8 @@ pub const UiTree = struct {
     /// Duration of the current frame in seconds; advances caret blinking (set by the widget runtime).
     frame_dt_s: f32 = 1.0 / 60.0,
     text_cursor: usize = 0,
+    /// Other end of the focused textbox selection, or `null` when nothing is selected.
+    selection_anchor: ?usize = null,
     /// Active uncommitted IME composition rendered inline on the focused `.textbox`.
     preedit: TextPreedit = .{},
     measure_text_fn: ?TextMeasureFn = null,
@@ -959,6 +1017,7 @@ pub const UiTree = struct {
             .cursor = desc.cursor,
             .tab_index = desc.tab_index,
             .user_tag = desc.user_tag,
+            .surface = desc.surface,
             .paint_extra = desc.paint_extra,
             .rich_text = desc.rich_text,
             .mask_char = desc.mask_char,
@@ -1017,6 +1076,7 @@ pub const UiTree = struct {
             }
         }
         self.destroySubtreeRecursive(idx);
+        self.sweepOrphanedRoots();
         self.markLayoutDirty();
     }
 
@@ -1104,6 +1164,7 @@ pub const UiTree = struct {
             const c_idx = self.nodes.items[parent_idx].children.pop().?;
             self.destroySubtreeRecursive(c_idx);
         }
+        self.sweepOrphanedRoots();
         self.markLayoutDirty();
     }
 
@@ -1169,6 +1230,13 @@ pub const UiTree = struct {
         const rx = style.left orelse if (style.right) |r| @max(0.0, vw - w - r) else anchored.x;
         const ry = style.top orelse if (style.bottom) |b| @max(0.0, vh - h_avail - b) else anchored.y;
         self.layoutNode(idx, rx, ry, vw, vh);
+        // An auto-height root anchored to the bottom only knows its height after layout.
+        if (style.top == null and resolveHeightSpec(style) == .auto) {
+            if (style.bottom) |b| {
+                const final_y = @max(0.0, vh - self.nodes.items[idx].layout.height - b);
+                if (final_y != ry) self.layoutNode(idx, rx, final_y, vw, vh);
+            }
+        }
     }
 
     fn resolveAnchorPos(anchor: Anchor, ox: f32, oy: f32, pw: f32, ph: f32, cw: f32, ch: f32) struct { x: f32, y: f32 } {
@@ -1211,7 +1279,7 @@ pub const UiTree = struct {
 
     fn estimateAutoRowChildWidth(self: *const UiTree, c_idx: usize, inner_w: f32) ?f32 {
         const c_node = &self.nodes.items[c_idx];
-        if (c_node.children.items.len != 0) return null;
+        if (c_node.children.items.len != 0 and !c_node.style.fit_text) return null;
         if (self.measure_hook) |mh| {
             if (self.idOf(c_idx)) |nid| {
                 if (mh(self.hook_ctx, self, nid, inner_w, std.math.inf(f32))) |measured| {
@@ -1717,6 +1785,13 @@ pub const UiTree = struct {
         const px = pt.x;
         const py = pt.y;
 
+        var oi = self.roots.items.len;
+        while (oi > 0) {
+            oi -= 1;
+            const root_idx = self.roots.items[oi];
+            if (!self.nodes.items[root_idx].style.visible or !self.isRaisedOverModal(root_idx)) continue;
+            if (self.hitTestNode(root_idx, px, py, false, .{})) |hit| return hit;
+        }
         if (self.hitTestPortalsInLayer(.modal, px, py)) |hit| return hit;
         var mi = self.roots.items.len;
         while (mi > 0) {
@@ -1864,6 +1939,7 @@ pub const UiTree = struct {
                 if (self.focused_node != idx) {
                     self.caret_phase = 0.0;
                     self.text_cursor = self.nodes.items[idx].text.len;
+                    self.selection_anchor = null;
                     self.clearPreedit();
                 }
                 self.focused_node = idx;
@@ -1899,6 +1975,89 @@ pub const UiTree = struct {
         return false;
     }
 
+    /// Re-resolves every themed colour. `resolve` receives each non-zero `*_ref` and returns
+    /// the current colour, or `null` to keep the stored one.
+    pub fn recolor(self: *UiTree, context: *const anyopaque, resolve: *const fn (context: *const anyopaque, ref: u32) ?graphics.Color) void {
+        for (self.nodes.items) |*n| {
+            if (!n.alive) continue;
+            if (n.style.bg_ref != 0) {
+                if (resolve(context, n.style.bg_ref)) |c| n.style.bg_color = c;
+            }
+            if (n.style.text_ref != 0) {
+                if (resolve(context, n.style.text_ref)) |c| n.style.text_color = c;
+            }
+            if (n.style.border_ref != 0) {
+                if (resolve(context, n.style.border_ref)) |c| n.style.border_color = c;
+            }
+            if (n.style.icon_ref != 0 and n.paint_extra == .icon) {
+                if (resolve(context, n.style.icon_ref)) |c| n.paint_extra.icon.color = c;
+            }
+        }
+        self.markPaintDirty();
+    }
+
+    /// Declares `owner_idx` as the logical owner of the root node `idx` (a popup, menu or tooltip
+    /// that lives outside its owner's layout). An owned root is destroyed with its owner, belongs
+    /// to the owner's modal focus scope, and is painted and hit-tested above the owner's modal.
+    /// Pass `null` to remove the relation.
+    pub fn setOwner(self: *UiTree, idx: usize, owner_idx: ?usize) void {
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
+        self.nodes.items[idx].owner = if (owner_idx) |o| self.idOf(o) else null;
+        self.markPaintDirty();
+    }
+
+    /// Returns the parent of `idx`, or its owner when `idx` is an owned root.
+    pub fn logicalParent(self: *const UiTree, idx: usize) ?usize {
+        if (idx >= self.nodes.items.len) return null;
+        const n = &self.nodes.items[idx];
+        if (n.parent) |p| return p;
+        if (n.owner) |o| return self.resolveId(o);
+        return null;
+    }
+
+    /// Like `isInSubtree`, but also follows ownership from popups back to their owners.
+    pub fn isInScope(self: *const UiTree, idx: usize, ancestor: usize) bool {
+        var cur: ?usize = idx;
+        var guard: usize = 0;
+        while (cur) |i| : (guard += 1) {
+            if (i == ancestor) return true;
+            if (guard > self.nodes.items.len) return false;
+            cur = self.logicalParent(i);
+        }
+        return false;
+    }
+
+    /// True when `idx` is an owned `.overlay` root whose owner chain reaches a visible modal.
+    fn isRaisedOverModal(self: *const UiTree, idx: usize) bool {
+        const n = &self.nodes.items[idx];
+        if (!n.alive or n.parent != null or n.owner == null or n.style.layer != .overlay) return false;
+        var cur: ?usize = self.logicalParent(idx);
+        var guard: usize = 0;
+        while (cur) |i| : (guard += 1) {
+            const c = &self.nodes.items[i];
+            if (c.parent == null and c.style.layer == .modal) return c.alive and c.style.visible;
+            if (guard > self.nodes.items.len) return false;
+            cur = self.logicalParent(i);
+        }
+        return false;
+    }
+
+    /// Destroys every owned root whose owner no longer exists.
+    fn sweepOrphanedRoots(self: *UiTree) void {
+        var i: usize = 0;
+        while (i < self.roots.items.len) {
+            const r = self.roots.items[i];
+            const owner = self.nodes.items[r].owner;
+            if (owner != null and self.resolveId(owner.?) == null) {
+                _ = self.roots.orderedRemove(i);
+                self.destroySubtreeRecursive(r);
+                i = 0; // Destroying may orphan further roots and reorder the list.
+                continue;
+            }
+            i += 1;
+        }
+    }
+
     /// Returns the topmost visible root in `UiLayer.modal` (the focus scope while a modal is open).
     pub fn activeModalRoot(self: *const UiTree) ?usize {
         var i = self.roots.items.len;
@@ -1916,7 +2075,7 @@ pub const UiTree = struct {
     fn isFocusCandidate(self: *const UiTree, idx: usize, modal: ?usize) bool {
         const n = &self.nodes.items[idx];
         if (!n.alive or n.disabled or !n.focusable or !self.isEffectivelyVisible(idx)) return false;
-        if (modal) |m| return self.isInSubtree(idx, m);
+        if (modal) |m| return self.isInScope(idx, m);
         return true;
     }
 
@@ -1927,7 +2086,7 @@ pub const UiTree = struct {
         const modal = self.activeModalRoot();
         if (modal) |m| {
             if (self.focused_node) |pf| {
-                if (pf < self.nodes.items.len and self.nodes.items[pf].alive and !self.isInSubtree(pf, m)) {
+                if (pf < self.nodes.items.len and self.nodes.items[pf].alive and !self.isInScope(pf, m)) {
                     self.modal_restore_focus = self.idOf(pf);
                 }
             }
@@ -1947,7 +2106,7 @@ pub const UiTree = struct {
 
         const f = self.focused_node orelse return;
         const valid = f < self.nodes.items.len and self.nodes.items[f].alive and
-            self.isEffectivelyVisible(f) and (modal == null or self.isInSubtree(f, modal.?));
+            self.isEffectivelyVisible(f) and (modal == null or self.isInScope(f, modal.?));
         if (!valid) self.setFocus(null, false);
     }
 
@@ -1968,33 +2127,44 @@ pub const UiTree = struct {
     /// is open focus is confined to it. Any number of focusable nodes is supported.
     pub fn focusNext(self: *UiTree, reverse: bool) ?usize {
         const modal = self.activeModalRoot();
-        var count: usize = 0;
-        var cur_pos: ?usize = null;
-        for (self.nodes.items, 0..) |_, idx| {
-            if (!self.isFocusCandidate(idx, modal)) continue;
-            if (self.focused_node == idx) cur_pos = count;
-            count += 1;
+        var order: std.ArrayList(usize) = .empty;
+        defer order.deinit(self.allocator);
+        for (self.roots.items) |root| {
+            if (self.nodes.items[root].owner != null) continue;
+            self.appendFocusOrder(root, modal, &order, 0) catch return null;
         }
-        if (count == 0) return null;
-
-        const next_pos: usize = if (cur_pos) |cp| blk: {
-            if (reverse) {
-                break :blk if (cp == 0) count - 1 else cp - 1;
-            } else {
-                break :blk (cp + 1) % count;
+        if (order.items.len == 0) return null;
+        // Positive `tab_index` values come first in ascending order; the rest keep visual order.
+        std.mem.sort(usize, order.items, self, struct {
+            fn lessThan(tree: *UiTree, a: usize, b: usize) bool {
+                return tabRank(tree.nodes.items[a].tab_index) < tabRank(tree.nodes.items[b].tab_index);
             }
-        } else (if (reverse) count - 1 else 0);
+        }.lessThan);
 
-        var pos: usize = 0;
-        for (self.nodes.items, 0..) |_, idx| {
-            if (!self.isFocusCandidate(idx, modal)) continue;
-            if (pos == next_pos) {
-                self.setFocus(idx, true);
-                return idx;
-            }
-            pos += 1;
+        const cur = if (self.focused_node) |f| std.mem.indexOfScalar(usize, order.items, f) else null;
+        const len = order.items.len;
+        const next = if (cur) |c| (if (reverse) (c + len - 1) % len else (c + 1) % len) else if (reverse) len - 1 else 0;
+        const idx = order.items[next];
+        self.setFocus(idx, true);
+        return idx;
+    }
+
+    fn tabRank(tab_index: i32) u32 {
+        return if (tab_index > 0) @intCast(tab_index) else std.math.maxInt(u32);
+    }
+
+    /// Appends focusable nodes in tree order, visiting popups right after their owner.
+    fn appendFocusOrder(self: *UiTree, idx: usize, modal: ?usize, out: *std.ArrayList(usize), depth: usize) !void {
+        if (depth > self.nodes.items.len) return;
+        const n = &self.nodes.items[idx];
+        if (!n.alive) return;
+        // A negative `tab_index` leaves the node focusable by pointer only.
+        if (n.tab_index >= 0 and self.isFocusCandidate(idx, modal)) try out.append(self.allocator, idx);
+        for (n.children.items) |c| try self.appendFocusOrder(c, modal, out, depth + 1);
+        for (self.roots.items) |root| {
+            const owner = self.nodes.items[root].owner orelse continue;
+            if (self.resolveId(owner) == idx) try self.appendFocusOrder(root, modal, out, depth + 1);
         }
-        return null;
     }
 
     /// Scrolls the nearest scrollable ancestor containing `(px, py)`.
@@ -2016,12 +2186,16 @@ pub const UiTree = struct {
     /// Replaces the text string owned by node `idx`.
     pub fn setNodeText(self: *UiTree, idx: usize, new_text: []const u8) !void {
         if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return error.InvalidNode;
-        const copy = try self.allocator.dupe(u8, new_text);
-        self.allocator.free(self.nodes.items[idx].text);
-        self.nodes.items[idx].text = copy;
-        self.markLayoutDirty();
+        // Widgets write their text every frame, so equal text must not cost a layout.
+        if (!std.mem.eql(u8, self.nodes.items[idx].text, new_text)) {
+            const copy = try self.allocator.dupe(u8, new_text);
+            self.allocator.free(self.nodes.items[idx].text);
+            self.nodes.items[idx].text = copy;
+            self.markLayoutDirty();
+        }
         if (self.focused_node == idx) {
             self.text_cursor = @min(self.text_cursor, new_text.len);
+            self.clearTextSelection();
         }
     }
 
@@ -2058,12 +2232,15 @@ pub const UiTree = struct {
         const node = &self.nodes.items[idx];
         if (node.kind != .textbox or node.disabled or input_text.len == 0) return false;
         if (!std.unicode.utf8ValidateSlice(input_text)) return false;
+        _ = try self.deleteSelection();
 
         const pos = utf8Floor(node.text, self.text_cursor);
         const next = try std.mem.concat(self.allocator, u8, &.{ node.text[0..pos], input_text, node.text[pos..] });
         self.allocator.free(node.text);
         node.text = next;
         self.text_cursor = pos + input_text.len;
+        // An anchor left by a click would turn the edit into a selection.
+        self.selection_anchor = null;
         self.caret_phase = 0.0;
         self.clearPreedit();
         return true;
@@ -2074,6 +2251,7 @@ pub const UiTree = struct {
         const idx = self.focused_node orelse return false;
         if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return false;
         const node = &self.nodes.items[idx];
+        if (node.kind == .textbox and !node.disabled and try self.deleteSelection()) return true;
         const pos = utf8Floor(node.text, self.text_cursor);
         if (node.kind != .textbox or node.disabled or pos == 0) return false;
 
@@ -2083,6 +2261,8 @@ pub const UiTree = struct {
         node.text = next;
         self.text_cursor = start;
         self.caret_phase = 0.0;
+        // An anchor left by a click would turn the edit into a selection.
+        self.selection_anchor = null;
         self.clearPreedit();
         return true;
     }
@@ -2092,6 +2272,7 @@ pub const UiTree = struct {
         const idx = self.focused_node orelse return false;
         if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return false;
         const node = &self.nodes.items[idx];
+        if (node.kind == .textbox and !node.disabled and try self.deleteSelection()) return true;
         const pos = utf8Floor(node.text, self.text_cursor);
         if (node.kind != .textbox or node.disabled or pos >= node.text.len) return false;
 
@@ -2101,6 +2282,8 @@ pub const UiTree = struct {
         node.text = next;
         self.text_cursor = pos;
         self.caret_phase = 0.0;
+        // An anchor left by a click would turn the edit into a selection.
+        self.selection_anchor = null;
         self.clearPreedit();
         return true;
     }
@@ -2160,23 +2343,156 @@ pub const UiTree = struct {
         return self.preedit.slice();
     }
 
-    /// Selects all text in the currently focused `.textbox` node.
-    pub fn selectAll(self: *UiTree) bool {
-        const idx = self.focused_node orelse return false;
-        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return false;
-        if (self.nodes.items[idx].kind != .textbox or self.nodes.items[idx].disabled) return false;
-        self.nodes.items[idx].selected = true;
-        self.text_cursor = self.nodes.items[idx].text.len;
+    /// Byte range of the focused textbox selection.
+    pub const TextRange = struct { start: usize, end: usize };
+
+    fn focusedTextbox(self: *const UiTree) ?usize {
+        const idx = self.focused_node orelse return null;
+        if (idx >= self.nodes.items.len) return null;
+        const node = &self.nodes.items[idx];
+        if (!node.alive or node.kind != .textbox or node.disabled) return null;
+        return idx;
+    }
+
+    /// Returns the selected range of the focused textbox, or `null` when empty.
+    pub fn selectionRange(self: *const UiTree) ?TextRange {
+        const idx = self.focusedTextbox() orelse return null;
+        const text = self.nodes.items[idx].text;
+        const anchor = utf8Floor(text, self.selection_anchor orelse return null);
+        const cursor = utf8Floor(text, self.text_cursor);
+        if (anchor == cursor) return null;
+        return .{ .start = @min(anchor, cursor), .end = @max(anchor, cursor) };
+    }
+
+    /// Places the caret at byte offset `pos`; `extend` keeps the other end of the selection.
+    pub fn setTextCursor(self: *UiTree, pos: usize, extend: bool) void {
+        const idx = self.focusedTextbox() orelse return;
+        if (extend) {
+            if (self.selection_anchor == null) self.selection_anchor = self.text_cursor;
+        } else {
+            self.selection_anchor = null;
+        }
+        self.text_cursor = utf8Floor(self.nodes.items[idx].text, pos);
+        self.nodes.items[idx].selected = self.selectionRange() != null;
+        self.caret_phase = 0.0;
+        self.markPaintDirty();
+    }
+
+    /// Collapses the selection without moving the caret.
+    pub fn clearTextSelection(self: *UiTree) void {
+        self.selection_anchor = null;
+        const idx = self.focused_node orelse return;
+        if (idx < self.nodes.items.len and self.nodes.items[idx].kind == .textbox) self.nodes.items[idx].selected = false;
+    }
+
+    /// Removes the selected text. Returns false when nothing was selected.
+    pub fn deleteSelection(self: *UiTree) !bool {
+        const range = self.selectionRange() orelse return false;
+        const node = &self.nodes.items[self.focused_node.?];
+        const next = try std.mem.concat(self.allocator, u8, &.{ node.text[0..range.start], node.text[range.end..] });
+        self.allocator.free(node.text);
+        node.text = next;
+        node.selected = false;
+        self.text_cursor = range.start;
+        self.selection_anchor = null;
+        self.caret_phase = 0.0;
+        self.clearPreedit();
+        self.markLayoutDirty();
         return true;
     }
 
-    /// Returns a newly allocated copy of the focused `.textbox` text when selected, or `null`.
+    /// Selects the word of the focused textbox around byte offset `pos`.
+    pub fn selectWordAt(self: *UiTree, pos: usize) void {
+        const idx = self.focusedTextbox() orelse return;
+        const text = self.nodes.items[idx].text;
+        var start = utf8Floor(text, pos);
+        if (start == text.len or !isWordByte(text[start])) {
+            // A click just after a word selects that word.
+            if (start > 0 and isWordByte(text[start - 1])) start -= 1 else return self.setTextCursor(start, false);
+        }
+        var end = start;
+        while (end < text.len and isWordByte(text[end])) end += 1;
+        while (start > 0 and isWordByte(text[start - 1])) start -= 1;
+        self.setTextCursor(start, false);
+        self.setTextCursor(end, true);
+    }
+
+    /// Selects all text in the currently focused `.textbox` node.
+    pub fn selectAll(self: *UiTree) bool {
+        const idx = self.focusedTextbox() orelse return false;
+        self.selection_anchor = 0;
+        self.text_cursor = self.nodes.items[idx].text.len;
+        self.nodes.items[idx].selected = self.text_cursor > 0;
+        self.markPaintDirty();
+        return true;
+    }
+
+    /// Returns a newly allocated copy of the focused textbox selection, or `null`.
     pub fn copySelection(self: *const UiTree, allocator: std.mem.Allocator) !?[]u8 {
-        const idx = self.focused_node orelse return null;
-        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return null;
+        const range = self.selectionRange() orelse return null;
+        return try allocator.dupe(u8, self.nodes.items[self.focused_node.?].text[range.start..range.end]);
+    }
+
+    fn isWordByte(byte: u8) bool {
+        // Bytes of multi-byte UTF-8 sequences count as letters.
+        return std.ascii.isAlphanumeric(byte) or byte == '_' or byte >= 0x80;
+    }
+
+    /// Byte offset of the previous (`forward == false`) or next word boundary from the caret.
+    pub fn wordBoundary(self: *const UiTree, forward: bool) usize {
+        const idx = self.focusedTextbox() orelse return 0;
+        const text = self.nodes.items[idx].text;
+        var pos = utf8Floor(text, self.text_cursor);
+        if (forward) {
+            while (pos < text.len and isWordByte(text[pos])) pos += 1;
+            while (pos < text.len and !isWordByte(text[pos])) pos += 1;
+        } else {
+            while (pos > 0 and !isWordByte(text[pos - 1])) pos -= 1;
+            while (pos > 0 and isWordByte(text[pos - 1])) pos -= 1;
+        }
+        return pos;
+    }
+
+    /// Byte offset in textbox `idx` nearest to the window position `(x, y)`.
+    pub fn textOffsetAt(self: *const UiTree, idx: usize, x: f32, y: f32) usize {
         const node = &self.nodes.items[idx];
-        if (node.kind != .textbox or !node.selected or node.text.len == 0) return null;
-        return try allocator.dupe(u8, node.text);
+        const scale: f32 = if (self.ui_scale > 0) self.ui_scale else 1;
+        const font_scale = self.resolveFontScale(node.style);
+        const font = self.resolveFontId(node.style);
+        const pad = node.style.resolvedPadding();
+        const width = @max(0, (node.layout.width - pad.left - pad.right) * scale);
+        const height = @max(0, (node.layout.height - pad.top - pad.bottom) * scale);
+        const line_height = 8 * font_scale;
+        const step = line_height * 1.25;
+        const lines = std.mem.count(u8, node.text, "\n");
+        const total = line_height + @as(f32, @floatFromInt(lines)) * step;
+        const top = (node.layout.y + pad.top) * scale + (if (lines > 0) -@max(0, total - height) else @max(0, (height - total) * 0.5));
+
+        var line_start: usize = 0;
+        var line_index: usize = 0;
+        const wanted: usize = @intFromFloat(std.math.clamp((y - top) / @max(step, 1), 0, @as(f32, @floatFromInt(lines))));
+        while (line_index < wanted) : (line_index += 1) {
+            line_start = (std.mem.indexOfScalarPos(u8, node.text, line_start, '\n') orelse break) + 1;
+        }
+        const line_end = std.mem.indexOfScalarPos(u8, node.text, line_start, '\n') orelse node.text.len;
+        const line = node.text[line_start..line_end];
+
+        const line_width = self.measureDisplayWidth(font, line, node.mask_char, font_scale);
+        const origin = (node.layout.x + pad.left) * scale + switch (node.style.text_align) {
+            .left => 0,
+            .center => @max(0, (width - line_width) * 0.5),
+            .right => @max(0, width - line_width),
+        };
+        var pos: usize = 0;
+        var before: f32 = 0;
+        while (pos < line.len) {
+            const next = utf8Next(line, pos);
+            const after = self.measureDisplayWidth(font, line[0..next], node.mask_char, font_scale);
+            if (x - origin < (before + after) * 0.5) break;
+            before = after;
+            pos = next;
+        }
+        return line_start + pos;
     }
 
     /// Moves `text_cursor` by `delta` code points (`< 0` left, `> 0` right) on the focused `.textbox`.
@@ -2432,6 +2748,7 @@ pub const UiTree = struct {
             for (self.roots.items) |root_idx| {
                 const root = &self.nodes.items[root_idx];
                 if (!root.alive or !root.style.visible or root.style.layer != layer) continue;
+                if (self.isRaisedOverModal(root_idx)) continue;
                 try self.paintNode(allocator, root_idx, base_ctx, out_cmds, &portals);
             }
         }
@@ -2478,6 +2795,19 @@ pub const UiTree = struct {
                 }
             }
             m_start = m_end;
+        }
+
+        // Popups owned by a modal (select menus, pickers) sit above it.
+        var raised_portals: std.ArrayList(PortalEntry) = .empty;
+        defer raised_portals.deinit(allocator);
+        for (self.roots.items) |root_idx| {
+            if (!self.nodes.items[root_idx].style.visible or !self.isRaisedOverModal(root_idx)) continue;
+            try self.paintNode(allocator, root_idx, base_ctx, out_cmds, &raised_portals);
+        }
+        var r_i: usize = 0;
+        while (r_i < raised_portals.items.len) : (r_i += 1) {
+            const p = raised_portals.items[r_i];
+            try self.paintNode(allocator, p.idx, p.ctx, out_cmds, &raised_portals);
         }
     }
 
@@ -2813,11 +3143,19 @@ pub const UiTree = struct {
                 node.layout.y * ui_s + pad_txt_top + @max(@as(f32, 0.0), (inner_h_txt - total_txt_h) * 0.5);
 
             if (node.kind == .textbox and node.selected and node.text.len > 0 and !has_preedit) {
+                const all = TextRange{ .start = 0, .end = node.text.len };
+                const range = if (self.focused_node == idx) self.selectionRange() orelse all else all;
                 var line_it = std.mem.splitScalar(u8, node.text, '\n');
                 var li: usize = 0;
+                var line_start: usize = 0;
                 while (line_it.next()) |line_str| : (li += 1) {
-                    if (line_str.len == 0) continue;
+                    defer line_start += line_str.len + 1;
+                    const from = @max(range.start, line_start);
+                    const to = @min(range.end, line_start + line_str.len);
+                    if (from >= to) continue;
                     const lw = self.measureDisplayWidth(effective_font_id, line_str, node.mask_char, s_txt);
+                    const x0 = self.measureDisplayWidth(effective_font_id, line_str[0 .. from - line_start], node.mask_char, s_txt);
+                    const x1 = self.measureDisplayWidth(effective_font_id, line_str[0 .. to - line_start], node.mask_char, s_txt);
                     const sel_x = switch (node.style.text_align) {
                         .left => draw_rect.x + pad_txt_left,
                         .center => draw_rect.x + pad_txt_left + @max(@as(f32, 0.0), (inner_w_txt - lw) * 0.5),
@@ -2826,9 +3164,9 @@ pub const UiTree = struct {
                     const ly = base_tx_y + @as(f32, @floatFromInt(li)) * line_step_txt;
                     try out_cmds.append(allocator, .{
                         .rect = .{
-                            .x = sel_x,
+                            .x = sel_x + @min(x0, inner_w_txt),
                             .y = ly,
-                            .width = @min(lw + 2.0, inner_w_txt),
+                            .width = @max(@as(f32, 0.0), @min(x1 + 2.0, inner_w_txt) - x0),
                             .height = line_h_txt,
                             .color = .{ .r = 0.18, .g = 0.45, .b = 0.85, .a = 0.45 },
                         },
@@ -3132,7 +3470,7 @@ pub const UiTree = struct {
                         .width = draw_rect.width + ring_off * 2.0,
                         .height = draw_rect.height + ring_off * 2.0,
                         .color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-                        .border_color = node.style.focus_ring_color,
+                        .border_color = self.focus_ring_override orelse node.style.focus_ring_color,
                         .border_widths = .{ ring_bw, ring_bw, ring_bw, ring_bw },
                         .corner_radii = scaled_radii,
                     },

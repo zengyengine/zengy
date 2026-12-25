@@ -790,6 +790,31 @@ fn flatDefault(comptime FieldT: type, comptime ft: core_reflection.FieldType, va
     };
 }
 
+/// Runtime copy of what the declaration says about one field.
+fn flatInfo(comptime T: type, comptime name: []const u8, comptime FieldT: type) core_reflection.FieldInfo {
+    const policy = policyOf(T, name);
+    const metadata = metadataOf(T, name);
+    return .{
+        .label = metadata.label,
+        .units = metadata.units,
+        .range = metadata.range,
+        .min = policy.min,
+        .max = policy.max,
+        .read_only = policy.read_only,
+        .editable = policy.editable,
+        .remote_visible = policy.script_visible,
+        .enum_values = if (@typeInfo(FieldT) == .@"enum") enumValues(FieldT) else &.{},
+    };
+}
+
+fn enumValues(comptime E: type) []const core_reflection.FieldInfo.EnumValue {
+    const values = std.enums.values(E);
+    var out: [values.len]core_reflection.FieldInfo.EnumValue = undefined;
+    for (values, &out) |value, *entry| entry.* = .{ .name = @tagName(value), .value = @backingInt(value) };
+    const final = out;
+    return &final;
+}
+
 fn flatFields(comptime T: type) [@typeInfo(T).@"struct".field_names.len]core_reflection.FieldDescriptor {
     if (@typeInfo(T) != .@"struct") @compileError("reflection: flat schemas describe structs; " ++ @typeName(T) ++ " is not a struct");
     const info = @typeInfo(T).@"struct";
@@ -812,6 +837,7 @@ fn flatFields(comptime T: type) [@typeInfo(T).@"struct".field_names.len]core_ref
             .offset = cursor,
             .default_value = if (attrs.defaultValue(FieldT)) |default_value| flatDefault(FieldT, ft, default_value) else null,
             .persisted = comptime isPersisted(policyOf(T, name)),
+            .metadata = comptime flatInfo(T, name, FieldT),
         };
         cursor += ft.byteSize();
     }

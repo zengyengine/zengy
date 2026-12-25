@@ -6,11 +6,14 @@
 //! - `GizmoArrowConfig`: `style` (`.chevron`, `.cone`, `.diamond`), `tip_length`, `double_ended`.
 //! - `pushConfig()` / `popConfig()` stack for per-group or per-call styling.
 //! - Depth-tested and X-ray (always-on-top) layers.
+//! - Named groups (`defineGroup`, `beginGroup`, `endGroup`) that can be switched, tinted and moved between layers.
+//! - World-space text from a built-in stroke font, facing the camera or oriented.
 //! Runs deterministically headless when no GPU backend is attached.
 
 const std = @import("std");
 const engine = @import("engine");
 const camera = @import("camera");
+const stroke_font = @import("stroke_font.zig");
 
 /// Module owner identifier for `official.gizmos`.
 pub const MODULE_OWNER_ID: u64 = 2040;
@@ -87,6 +90,45 @@ pub const GizmoSubmitParams = struct {
     view_proj: [16]f32,
     line_width: f32 = 2.0,
     depth_bias: f32 = 0.0,
+    /// Line widths of `depth_lines`, in order. The counts add up to its length. Empty: `line_width` applies to all.
+    depth_runs: []const GizmoLineRun = &.{},
+    /// Same as `depth_runs`, for `xray_lines`.
+    xray_runs: []const GizmoLineRun = &.{},
+};
+
+/// Consecutive line vertices drawn with one width.
+pub const GizmoLineRun = struct {
+    vertices: u32,
+    width: f32,
+};
+
+/// Layer that the lines of a group are drawn in.
+pub const GizmoGroupDepth = enum {
+    /// Each call decides: plain calls are depth-tested, `*Xray` calls are on top.
+    as_drawn,
+    /// Everything is depth-tested.
+    tested,
+    /// Everything is drawn on top of the scene.
+    always_on_top,
+};
+
+/// Settings that apply to everything drawn between `beginGroup` and `endGroup`. Solid shapes have no depth-tested
+/// layer, so `depth` only moves lines and text.
+pub const GizmoGroup = struct {
+    /// Replaces the service config inside the group. `config.enabled = false` hides the group.
+    config: GizmoConfig = .{},
+    depth: GizmoGroupDepth = .as_drawn,
+    /// Multiplied with every color.
+    tint: [4]f32 = .{ 1, 1, 1, 1 },
+};
+
+/// Placement of gizmo text.
+pub const GizmoTextOptions = struct {
+    /// World-space height of an upper case letter.
+    height: f32 = 0.2,
+    /// Which part of each line sits at the given position. Lines after `\n` continue below.
+    alignment: enum { left, center, right } = .center,
+    xray: bool = false,
 };
 
 /// Backend vtable implemented by concrete renderers (e.g. `official.render.3d.gpu`).
@@ -110,8 +152,29 @@ pub const GizmoService = struct {
     depth_vertices: std.ArrayList(GizmoVertex) = .empty,
     xray_vertices: std.ArrayList(GizmoVertex) = .empty,
     solid_xray_vertices: std.ArrayList(GizmoVertex) = .empty,
+    depth_runs: std.ArrayList(GizmoLineRun) = .empty,
+    xray_runs: std.ArrayList(GizmoLineRun) = .empty,
+    /// Text that faces the camera. It becomes lines during extraction, when the camera is known.
+    billboards: std.ArrayList(Billboard) = .empty,
+    billboard_text: std.ArrayList(u8) = .empty,
+    groups: std.StringArrayHashMapUnmanaged(GizmoGroup) = .empty,
+    group_stack: std.ArrayList(GroupScope) = .empty,
+    /// `beginGroup` calls that could not be stored, so that `endGroup` stays balanced.
+    unstored_groups: u32 = 0,
+    group_depth: GizmoGroupDepth = .as_drawn,
+    group_tint: [4]f32 = .{ 1, 1, 1, 1 },
     last_frame_depth_vertices: usize = 0,
     last_frame_xray_vertices: usize = 0,
+
+    const GroupScope = struct { config: GizmoConfig, depth: GizmoGroupDepth, tint: [4]f32 };
+    const Billboard = struct {
+        position: [3]f32,
+        color: [4]f32,
+        options: GizmoTextOptions,
+        width: f32,
+        start: usize,
+        len: usize,
+    };
 
     /// Initializes an empty `GizmoService`.
     pub fn init(allocator: std.mem.Allocator) GizmoService {
@@ -128,9 +191,98 @@ pub const GizmoService = struct {
         self.xray_vertices = .empty;
         self.solid_xray_vertices = .empty;
         self.config_stack = .empty;
+        self.depth_runs.deinit(self.allocator);
+        self.xray_runs.deinit(self.allocator);
+        self.billboards.deinit(self.allocator);
+        self.billboard_text.deinit(self.allocator);
+        for (self.groups.keys()) |name| self.allocator.free(name);
+        self.groups.deinit(self.allocator);
+        self.group_stack.deinit(self.allocator);
+        self.depth_runs = .empty;
+        self.xray_runs = .empty;
+        self.billboards = .empty;
+        self.billboard_text = .empty;
+        self.groups = .empty;
+        self.group_stack = .empty;
     }
 
-    /// Pushes the current `config` onto a stack and applies `next_config` for subsequent draws.
+    /// Creates the group `name`, or replaces its settings. The name is copied. Settings last until `removeGroup`.
+    pub fn defineGroup(self: *GizmoService, name: []const u8, settings: GizmoGroup) !void {
+        const entry = try self.groups.getOrPut(self.allocator, name);
+        if (!entry.found_existing) {
+            errdefer _ = self.groups.pop();
+            entry.key_ptr.* = try self.allocator.dupe(u8, name);
+        }
+        entry.value_ptr.* = settings;
+    }
+
+    /// Settings of a group for reading or changing, or null when it does not exist. The pointer is valid until the
+    /// next group is defined or removed.
+    pub fn group(self: *GizmoService, name: []const u8) ?*GizmoGroup {
+        return self.groups.getPtr(name);
+    }
+
+    /// Shows or hides a group. Returns false when it does not exist.
+    pub fn setGroupEnabled(self: *GizmoService, name: []const u8, enabled: bool) bool {
+        const settings = self.groups.getPtr(name) orelse return false;
+        settings.config.enabled = enabled;
+        return true;
+    }
+
+    /// Forgets a group. Lines already drawn this frame stay.
+    pub fn removeGroup(self: *GizmoService, name: []const u8) bool {
+        const removed = self.groups.fetchOrderedRemove(name) orelse return false;
+        self.allocator.free(removed.key);
+        return true;
+    }
+
+    /// Names of all groups in definition order, valid until the next group is defined or removed.
+    pub fn groupNames(self: *const GizmoService) []const []const u8 {
+        return self.groups.keys();
+    }
+
+    /// Draws everything up to the matching `endGroup` with the settings of `name`. A group nobody defined draws like
+    /// the surrounding code and is not created. Groups nest: an inner group stays hidden while an outer one is, and
+    /// tints multiply.
+    pub fn beginGroup(self: *GizmoService, name: []const u8) void {
+        self.group_stack.append(self.allocator, .{ .config = self.config, .depth = self.group_depth, .tint = self.group_tint }) catch {
+            self.unstored_groups += 1;
+            return;
+        };
+        const settings = self.groups.get(name) orelse return;
+        const visible = self.config.enabled;
+        self.config = settings.config;
+        self.config.enabled = visible and settings.config.enabled;
+        if (settings.depth != .as_drawn) self.group_depth = settings.depth;
+        for (&self.group_tint, settings.tint) |*channel, factor| channel.* *= factor;
+    }
+
+    /// Restores the settings from before the matching `beginGroup`.
+    pub fn endGroup(self: *GizmoService) void {
+        if (self.unstored_groups > 0) {
+            self.unstored_groups -= 1;
+            return;
+        }
+        const previous = self.group_stack.pop() orelse return;
+        self.config = previous.config;
+        self.group_depth = previous.depth;
+        self.group_tint = previous.tint;
+    }
+
+    fn tinted(self: *const GizmoService, color: [4]f32) [4]f32 {
+        const t = self.group_tint;
+        return .{ color[0] * t[0], color[1] * t[1], color[2] * t[2], color[3] * t[3] };
+    }
+
+    fn onTop(self: *const GizmoService, xray: bool) bool {
+        return switch (self.group_depth) {
+            .as_drawn => xray,
+            .tested => false,
+            .always_on_top => true,
+        };
+    }
+
+    /// Pushes the current `config`, line width included, onto a stack and applies `next_config` for subsequent draws.
     pub fn pushConfig(self: *GizmoService, next_config: GizmoConfig) void {
         self.config_stack.append(self.allocator, self.config) catch return;
         self.config = next_config;
@@ -160,9 +312,165 @@ pub const GizmoService = struct {
     }
 
     fn emitRawSegment(self: *GizmoService, start: [3]f32, end: [3]f32, color: [4]f32, xray: bool) void {
-        const list = if (xray) &self.xray_vertices else &self.depth_vertices;
-        list.append(self.allocator, .{ .pos = start, .color = color }) catch return;
-        list.append(self.allocator, .{ .pos = end, .color = color }) catch return;
+        if (!self.config.enabled) return;
+        self.appendSegment(start, end, self.tinted(color), self.onTop(xray), self.config.line.width);
+    }
+
+    /// Stores a segment as given. Vertices and runs grow together or not at all.
+    fn appendSegment(self: *GizmoService, start: [3]f32, end: [3]f32, color: [4]f32, on_top: bool, width: f32) void {
+        const list = if (on_top) &self.xray_vertices else &self.depth_vertices;
+        const runs = if (on_top) &self.xray_runs else &self.depth_runs;
+        list.ensureUnusedCapacity(self.allocator, 2) catch return;
+        if (runs.items.len > 0 and runs.items[runs.items.len - 1].width == width) {
+            runs.items[runs.items.len - 1].vertices += 2;
+        } else {
+            runs.append(self.allocator, .{ .vertices = 2, .width = width }) catch return;
+        }
+        list.appendAssumeCapacity(.{ .pos = start, .color = color });
+        list.appendAssumeCapacity(.{ .pos = end, .color = color });
+    }
+
+    /// Draws text that faces the camera, centered on `position`, `height` world units tall. See `textWith`.
+    pub fn text(self: *GizmoService, position: [3]f32, height: f32, color: [4]f32, string: []const u8) void {
+        self.textWith(position, color, string, .{ .height = height });
+    }
+
+    /// Draws text that faces the camera, as lines from a built-in stroke font. It covers printable ASCII, with lower
+    /// case as small capitals; other bytes appear as a box. `position` is on the baseline of the first line.
+    pub fn textWith(self: *GizmoService, position: [3]f32, color: [4]f32, string: []const u8, options: GizmoTextOptions) void {
+        if (!self.config.enabled or string.len == 0) return;
+        const start = self.billboard_text.items.len;
+        self.billboards.ensureUnusedCapacity(self.allocator, 1) catch return;
+        self.billboard_text.appendSlice(self.allocator, string) catch return;
+        var resolved = options;
+        resolved.xray = self.onTop(options.xray);
+        self.billboards.appendAssumeCapacity(.{
+            .position = position,
+            .color = self.tinted(self.layerColor(color, options.xray)),
+            .options = resolved,
+            .width = self.config.line.width,
+            .start = start,
+            .len = string.len,
+        });
+    }
+
+    /// Draws text in the plane spanned by the unit vectors `right` and `up`, for example on a wall or the floor.
+    pub fn textOriented(self: *GizmoService, position: [3]f32, right: [3]f32, up: [3]f32, color: [4]f32, string: []const u8, options: GizmoTextOptions) void {
+        if (!self.config.enabled) return;
+        const col = self.tinted(self.layerColor(color, options.xray));
+        self.layoutText(position, right, up, col, string, options, self.onTop(options.xray), self.config.line.width);
+    }
+
+    fn layerColor(self: *const GizmoService, color: [4]f32, xray: bool) [4]f32 {
+        return .{ color[0], color[1], color[2], if (xray) color[3] * self.config.xray_alpha else color[3] };
+    }
+
+    fn layoutText(self: *GizmoService, position: [3]f32, right: [3]f32, up: [3]f32, color: [4]f32, string: []const u8, options: GizmoTextOptions, on_top: bool, width: f32) void {
+        const unit = options.height / stroke_font.cap_height;
+        var baseline: f32 = 0;
+        var lines = std.mem.splitScalar(u8, string, '\n');
+        while (lines.next()) |row| : (baseline -= stroke_font.line_height) {
+            if (row.len == 0) continue;
+            // The last glyph has no trailing gap.
+            const extent = @as(f32, @floatFromInt(row.len)) * stroke_font.advance - 2;
+            var x: f32 = switch (options.alignment) {
+                .left => 0,
+                .center => -extent * 0.5,
+                .right => -extent,
+            };
+            for (row) |byte| {
+                const shape = stroke_font.glyph(byte);
+                var segments: stroke_font.Segments = .{ .strokes = shape.strokes };
+                while (segments.next()) |s| {
+                    const a = offset3(position, right, (x + s[0] * shape.scale) * unit, up, (baseline + s[1] * shape.scale) * unit);
+                    const b = offset3(position, right, (x + s[2] * shape.scale) * unit, up, (baseline + s[3] * shape.scale) * unit);
+                    self.appendSegment(a, b, color, on_top, width);
+                }
+                x += stroke_font.advance;
+            }
+        }
+    }
+
+    /// Turns the frame's camera-facing text into lines. Extraction calls it with the axes of the active camera.
+    pub fn expandBillboards(self: *GizmoService, camera_right: [3]f32, camera_up: [3]f32) void {
+        for (self.billboards.items) |item| {
+            const string = self.billboard_text.items[item.start..][0..item.len];
+            self.layoutText(item.position, camera_right, camera_up, item.color, string, item.options, item.options.xray, item.width);
+        }
+        self.billboards.clearRetainingCapacity();
+        self.billboard_text.clearRetainingCapacity();
+    }
+
+    /// Draws a wireframe capsule around the segment from `a` to `b`, the centers of its two half spheres.
+    pub fn capsule(self: *GizmoService, a: [3]f32, b: [3]f32, radius: f32, segments: u32, color: [4]f32) void {
+        const axis = if (dist3(a, b) < 1e-5) [3]f32{ 0, 1, 0 } else normalize3(.{ b[0] - a[0], b[1] - a[1], b[2] - a[2] });
+        const basis = planeBasis(axis);
+        self.tube(a, b, radius, segments, color);
+        const arc = @max(segments / 4, 3);
+        const down = scale3(axis, -1);
+        for ([_][3]f32{ basis[0], basis[1] }) |side| {
+            for ([_]f32{ 1, -1 }) |sign| {
+                self.quarterArc(b, scale3(side, sign), axis, radius, arc, color);
+                self.quarterArc(a, scale3(side, sign), down, radius, arc, color);
+            }
+        }
+    }
+
+    /// Draws a wireframe cylinder with its end caps centered at `a` and `b`.
+    pub fn cylinder(self: *GizmoService, a: [3]f32, b: [3]f32, radius: f32, segments: u32, color: [4]f32) void {
+        self.tube(a, b, radius, segments, color);
+    }
+
+    fn tube(self: *GizmoService, a: [3]f32, b: [3]f32, radius: f32, segments: u32, color: [4]f32) void {
+        const axis = if (dist3(a, b) < 1e-5) [3]f32{ 0, 1, 0 } else normalize3(.{ b[0] - a[0], b[1] - a[1], b[2] - a[2] });
+        const basis = planeBasis(axis);
+        self.circle(a, axis, radius, segments, color);
+        self.circle(b, axis, radius, segments, color);
+        for ([_][3]f32{ basis[0], basis[1] }) |side| {
+            for ([_]f32{ radius, -radius }) |distance| {
+                const offset = scale3(side, distance);
+                self.line(add3(a, offset), add3(b, offset), color);
+            }
+        }
+    }
+
+    /// Draws the edges of a frustum. Corners go around the near plane, then around the far plane in the same order.
+    pub fn frustumCorners(self: *GizmoService, corners: [8][3]f32, color: [4]f32) void {
+        for (0..4) |i| {
+            const next = (i + 1) % 4;
+            self.line(corners[i], corners[next], color);
+            self.line(corners[4 + i], corners[4 + next], color);
+            self.line(corners[i], corners[4 + i], color);
+        }
+    }
+
+    /// Draws the view volume of a camera from its column-major `clip_from_world` matrix, with clip depth from 0 to 1.
+    /// Works for perspective, orthographic and reversed depth. Returns false, drawing nothing, when the matrix has no
+    /// inverse or the volume has no finite far plane; use `frustumCorners` then.
+    pub fn frustum(self: *GizmoService, clip_from_world: [16]f32, color: [4]f32) bool {
+        const inverse = inverse4(clip_from_world) orelse return false;
+        const around = [4][2]f32{ .{ -1, -1 }, .{ 1, -1 }, .{ 1, 1 }, .{ -1, 1 } };
+        var corners: [8][3]f32 = undefined;
+        for (&corners, 0..) |*corner, i| {
+            const p = [4]f32{ around[i % 4][0], around[i % 4][1], if (i < 4) 0 else 1, 1 };
+            var out: [4]f32 = undefined;
+            for (&out, 0..) |*value, row| value.* = inverse[row] * p[0] + inverse[4 + row] * p[1] + inverse[8 + row] * p[2] + inverse[12 + row] * p[3];
+            if (@abs(out[3]) < 1e-9) return false;
+            corner.* = .{ out[0] / out[3], out[1] / out[3], out[2] / out[3] };
+            for (corner) |value| if (!std.math.isFinite(value)) return false;
+        }
+        self.frustumCorners(corners, color);
+        return true;
+    }
+
+    fn clearFrame(self: *GizmoService) void {
+        self.depth_vertices.clearRetainingCapacity();
+        self.xray_vertices.clearRetainingCapacity();
+        self.solid_xray_vertices.clearRetainingCapacity();
+        self.depth_runs.clearRetainingCapacity();
+        self.xray_runs.clearRetainingCapacity();
+        self.billboards.clearRetainingCapacity();
+        self.billboard_text.clearRetainingCapacity();
     }
 
     fn emitStyledSegment(self: *GizmoService, start: [3]f32, end: [3]f32, color: [4]f32, xray: bool) void {
@@ -415,7 +723,7 @@ pub const GizmoService = struct {
     /// Draws an X-ray solid filled cone at `tip` pointing along `dir`.
     pub fn coneSolidXray(self: *GizmoService, tip: [3]f32, dir: [3]f32, length: f32, radius: f32, segments: u32, color: [4]f32) void {
         if (!self.config.enabled) return;
-        const col = [4]f32{ color[0], color[1], color[2], color[3] * self.config.xray_alpha };
+        const col = self.tinted(self.layerColor(color, true));
         const d = normalize3(dir);
         const up: [3]f32 = if (@abs(d[1]) < 0.9) .{ 0, 1, 0 } else .{ 1, 0, 0 };
         const right = normalize3(cross3(d, up));
@@ -448,7 +756,7 @@ pub const GizmoService = struct {
     /// Draws an X-ray solid filled cuboid centered at `center` with full `size`.
     pub fn cuboidSolidXray(self: *GizmoService, center: [3]f32, size: [3]f32, color: [4]f32) void {
         if (!self.config.enabled) return;
-        const col = [4]f32{ color[0], color[1], color[2], color[3] * self.config.xray_alpha };
+        const col = self.tinted(self.layerColor(color, true));
         const hx = size[0] * 0.5;
         const hy = size[1] * 0.5;
         const hz = size[2] * 0.5;
@@ -658,6 +966,54 @@ fn cross3(a: [3]f32, b: [3]f32) [3]f32 {
     };
 }
 
+fn add3(a: [3]f32, b: [3]f32) [3]f32 {
+    return .{ a[0] + b[0], a[1] + b[1], a[2] + b[2] };
+}
+
+fn scale3(v: [3]f32, factor: f32) [3]f32 {
+    return .{ v[0] * factor, v[1] * factor, v[2] * factor };
+}
+
+fn offset3(origin: [3]f32, u: [3]f32, x: f32, v: [3]f32, y: f32) [3]f32 {
+    return add3(origin, add3(scale3(u, x), scale3(v, y)));
+}
+
+/// Two unit vectors perpendicular to the unit vector `axis` and to each other.
+fn planeBasis(axis: [3]f32) [2][3]f32 {
+    const ref: [3]f32 = if (@abs(axis[1]) < 0.9) .{ 0, 1, 0 } else .{ 1, 0, 0 };
+    const u = normalize3(cross3(axis, ref));
+    return .{ u, cross3(axis, u) };
+}
+
+/// Inverse of a column-major matrix by Gauss-Jordan elimination, or null when it is singular.
+fn inverse4(m: [16]f32) ?[16]f32 {
+    var a: [4][8]f64 = undefined;
+    for (0..4) |row| for (0..4) |col| {
+        a[row][col] = m[col * 4 + row];
+        a[row][4 + col] = if (row == col) 1 else 0;
+    };
+    for (0..4) |col| {
+        var pivot = col;
+        for (col + 1..4) |row| if (@abs(a[row][col]) > @abs(a[pivot][col])) {
+            pivot = row;
+        };
+        // Written so that NaN counts as singular.
+        if (!(@abs(a[pivot][col]) > 1e-12)) return null;
+        std.mem.swap([8]f64, &a[col], &a[pivot]);
+        const divisor = a[col][col];
+        for (&a[col]) |*value| value.* /= divisor;
+        for (0..4) |row| if (row != col) {
+            const factor = a[row][col];
+            for (&a[row], a[col]) |*value, base| value.* -= factor * base;
+        };
+    }
+    var out: [16]f32 = undefined;
+    for (0..4) |row| for (0..4) |col| {
+        out[col * 4 + row] = @floatCast(a[row][4 + col]);
+    };
+    return out;
+}
+
 fn normalize3(v: [3]f32) [3]f32 {
     const len = @sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     if (len < 1e-6) return .{ 0, 1, 0 };
@@ -669,24 +1025,28 @@ fn extractGizmosSystem(ctx: *engine.SystemContext) !void {
     defer {
         svc.last_frame_depth_vertices = svc.depth_vertices.items.len;
         svc.last_frame_xray_vertices = svc.xray_vertices.items.len + svc.solid_xray_vertices.items.len;
-        svc.depth_vertices.clearRetainingCapacity();
-        svc.xray_vertices.clearRetainingCapacity();
-        svc.solid_xray_vertices.clearRetainingCapacity();
+        svc.clearFrame();
     }
 
     if (!svc.config.enabled) return;
-    if (svc.depth_vertices.items.len == 0 and svc.xray_vertices.items.len == 0 and svc.solid_xray_vertices.items.len == 0) return;
+    if (svc.depth_vertices.items.len == 0 and svc.xray_vertices.items.len == 0 and
+        svc.solid_xray_vertices.items.len == 0 and svc.billboards.items.len == 0) return;
 
     const be = svc.backend orelse return;
     const cam_svc = ctx.resources.get(camera.CameraService) orelse return;
     const active = cam_svc.sortedActiveCameras();
     if (active.len == 0) return;
-    const vp = active[active.len - 1].computed.clip_from_world;
+    const computed = &active[active.len - 1].computed;
+    const vp = computed.clip_from_world;
+    const world_from_view = computed.world_from_view;
+    svc.expandBillboards(world_from_view[0..3].*, world_from_view[4..7].*);
 
     try be.submitGizmos(be.ctx, .{
         .view_proj = vp,
         .line_width = svc.config.line.width,
         .depth_bias = svc.config.depth_bias,
+        .depth_runs = svc.depth_runs.items,
+        .xray_runs = svc.xray_runs.items,
     }, svc.depth_vertices.items, svc.xray_vertices.items, svc.solid_xray_vertices.items);
 }
 

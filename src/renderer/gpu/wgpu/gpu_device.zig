@@ -1080,8 +1080,9 @@ fn beginRenderPass(self: *Device, encoder: c.WGPUCommandEncoder, desc: gpu.Rende
     native.colorAttachments = &colors;
     if (desc.depth) |d| {
         depth_native.view = (self.views.get(d.view) orelse return error.InvalidHandle).raw;
-        depth_native.depthLoadOp = loadOp(d.depth_load);
-        depth_native.depthStoreOp = storeOp(d.depth_store);
+        // WebGPU forbids load/store operations on a read-only attachment.
+        depth_native.depthLoadOp = if (d.read_only) c.WGPULoadOp_Undefined else loadOp(d.depth_load);
+        depth_native.depthStoreOp = if (d.read_only) c.WGPUStoreOp_Undefined else storeOp(d.depth_store);
         depth_native.depthClearValue = d.depth_clear;
         depth_native.depthReadOnly = @intFromBool(d.read_only);
         depth_native.stencilLoadOp = c.WGPULoadOp_Undefined;
@@ -1417,6 +1418,25 @@ fn nowNs(_: *anyopaque) u64 {
     return SDL_GetTicksNS();
 }
 
+fn resourceUsage(ctx: *anyopaque) gpu.ResourceUsage {
+    const self = dev(ctx);
+    var usage: gpu.ResourceUsage = .{
+        .buffers = self.buffers.live,
+        .textures = self.textures.live,
+        .render_pipelines = self.render_pipelines.live,
+        .compute_pipelines = self.compute_pipelines.live,
+        .bind_groups = self.bind_groups.live,
+    };
+    for (self.buffers.slots.items) |slot| if (slot.alive) {
+        usage.buffer_bytes += slot.value.size;
+    };
+    for (self.textures.slots.items) |slot| if (slot.alive) {
+        const t = slot.value;
+        usage.texture_bytes += gpu.textureByteSize(t.format, t.width, t.height, t.depth_or_layers, t.mip_levels, t.sample_count);
+    };
+    return usage;
+}
+
 pub const vtable: gpu.GpuDevice.VTable = .{
     .capabilities = getCapabilities,
     .create_buffer = createBuffer,
@@ -1449,4 +1469,5 @@ pub const vtable: gpu.GpuDevice.VTable = .{
     .cancel_readback = cancelReadback,
     .poll = poll,
     .now_ns = nowNs,
+    .resource_usage = resourceUsage,
 };

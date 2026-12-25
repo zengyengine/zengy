@@ -1,16 +1,18 @@
 //! Advanced Tooling Controls: Tabs, SplitPane & TreeView (`official.ui.plume`).
 
+const std = @import("std");
 const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const sync = @import("../sync.zig");
 const rounded = @import("../rounded_corners.zig");
 const button = @import("button.zig");
 
 /// Handles for a horizontal `tabStrip` (`Wheel | RGB | HSL`, etc.).
 pub const TabStripHandles = struct {
     root: ui_core.UiNodeId,
-    tab_buttons: [8]?button.ButtonStyleMeta = @splat(null),
+    tab_buttons: [16]?button.ButtonStyleMeta = @splat(null),
     count: usize = 0,
     active_idx: usize = 0,
 };
@@ -26,6 +28,7 @@ pub fn tabStrip(
     tag_prefix: []const u8,
     level: theme.SurfaceLevel,
 ) !TabStripHandles {
+    if (labels.len > 16) return error.TooManyItems;
     const root_idx = try tree.createNode(parent, .{
         .id = "",
         .kind = .panel,
@@ -35,6 +38,7 @@ pub fn tabStrip(
             .gap = 0,
             .min_height = theme.Metrics.row_height,
             .bg_color = th.color(.tab_strip_bg, level),
+            .bg_ref = theme.ref(.tab_strip_bg, level),
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
@@ -44,7 +48,7 @@ pub fn tabStrip(
         .active_idx = active_idx,
     };
 
-    const n = @min(labels.len, handles.tab_buttons.len);
+    const n = labels.len;
     for (0..n) |i| {
         const corners: rounded.RoundedCorners = if (n == 1)
             .all
@@ -62,8 +66,14 @@ pub fn tabStrip(
             .tag = tag_prefix,
             .level = level,
         });
+        // Selection follows clicks and the arrow keys and is reported as `.value_index` on `root`.
+        const meta = handles.tab_buttons[i].?;
+        tree.nodes.items[tree.resolveId(meta.node).?].selected = i == active_idx;
+        _ = try mgr.attach(meta.node, tag_prefix, .{ .tabs = .{ .active_tab = i, .list = handles.root } });
+        try sync.bind(mgr, th, tree, meta.node, .{ .tab = meta });
         handles.count += 1;
     }
+    tree.nodes.items[root_idx].role = .tab_list;
 
     return handles;
 }
@@ -79,14 +89,16 @@ pub fn setActiveTab(
     for (0..handles.count) |i| {
         if (handles.tab_buttons[i]) |*meta| {
             meta.variant = button.ButtonVariant.selected(i == new_active);
+            if (tree.resolveId(meta.node)) |idx| tree.nodes.items[idx].selected = i == new_active;
             button.syncButtonStyle(tree, th, meta.*);
         }
     }
 }
 
-/// Creates a 2-pane horizontal split container with a 4px divider handle.
+/// Creates a 2-pane horizontal split container with a draggable 4px divider handle.
 pub fn splitPaneHorizontal(
     tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
     th: *const theme.UiTheme,
     parent: ?usize,
     left_grow: f32,
@@ -122,6 +134,7 @@ pub fn splitPaneHorizontal(
             .min_height = 24,
             .padding = 0,
             .bg_color = th.color(.pane_header_divider, .base),
+            .bg_ref = theme.ref(.pane_header_divider, .base),
         },
     });
     const right = try tree.createNode(root, .{
@@ -135,6 +148,9 @@ pub fn splitPaneHorizontal(
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
     });
+    const divider = tree.idOf(handle).?;
+    tree.nodes.items[handle].focusable = true;
+    _ = try mgr.attach(divider, "", .{ .split_handle = .{ .before = tree.idOf(left).?, .after = tree.idOf(right).? } });
     return .{ .root = root, .left = left, .handle = handle, .right = right };
 }
 
@@ -162,7 +178,7 @@ pub const TreeItemOptions = struct {
 
 /// Creates a `treeView` container.
 pub fn treeView(tree: *ui_core.UiTree, th: *const theme.UiTheme, parent: ?usize, level: theme.SurfaceLevel) !usize {
-    return tree.createNode(parent, .{
+    const root = try tree.createNode(parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -170,11 +186,15 @@ pub fn treeView(tree: *ui_core.UiTree, th: *const theme.UiTheme, parent: ?usize,
             .padding = 4,
             .gap = 2,
             .bg_color = th.color(.pane_body_bg, level),
+            .bg_ref = theme.ref(.pane_body_bg, level),
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
+    tree.nodes.items[root].role = .tree;
+    return root;
 }
 
 /// Creates a hierarchical `treeItem` with disclosure toggle and indented `children_box`.
@@ -241,6 +261,7 @@ pub fn treeItemEx(
         .kind = .custom,
         .pickable = false,
         .style = .{
+            .icon_ref = theme.ref(.text_dim, opts.level),
             .width = 12,
             .height = 12,
             .min_height = 12,
@@ -286,6 +307,7 @@ pub fn treeItemEx(
             .font_scale = theme.Metrics.font_small,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(if (opts.visible_state) .text_main else .text_dim, opts.level),
+            .text_ref = theme.ref(if (opts.visible_state) .text_main else .text_dim, opts.level),
         },
     });
     var eye_id: ?ui_core.UiNodeId = null;
@@ -302,6 +324,7 @@ pub fn treeItemEx(
             .focusable = true,
             .cursor = .pointer,
             .style = .{
+                .icon_ref = theme.ref(if (opts.visible_state) .text_main else .text_dim, opts.level),
                 .width = 18,
                 .height = 18,
                 .min_height = 18,
@@ -337,6 +360,8 @@ pub fn treeItemEx(
         ch.items[0] = ch.items[1];
         ch.items[1] = tmp;
     }
+    tree.nodes.items[row].role = .tree_item;
+    try sync.bind(mgr, th, tree, tree.idOf(row).?, .tree_row);
     return .{
         .row = row,
         .chevron = tree.idOf(chev).?,
@@ -349,10 +374,11 @@ pub fn treeItemEx(
 
 /// Synchronizes hover highlight, disclosure chevron icon, and optional visibility eye toggle on a `treeItem` row.
 pub fn syncTreeRow(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *const theme.UiTheme, node_id: ui_core.UiNodeId) void {
+    const level = theme.inheritedLevel(tree, tree.resolveId(node_id));
     const idx = tree.resolveId(node_id) orelse return;
     const n = &tree.nodes.items[idx];
     if (n.kind != .panel or n.children.items.len == 0) return;
-    n.style.bg_color = if (n.hovered) th.color(.item_hover, .higher) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    n.style.bg_color = if (n.selected) th.color(.item_selected, level) else if (n.hovered) th.color(.item_hover, level) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
     const chev_idx = n.children.items[0];
     if (chev_idx < tree.nodes.items.len and tree.nodes.items[chev_idx].paint_extra == .icon) {
         if (mgr.findByNode(node_id)) |b| {
@@ -372,7 +398,7 @@ pub fn syncTreeRow(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *c
                     if (tree.nodes.items[eye_idx].paint_extra == .icon) {
                         tree.nodes.items[eye_idx].paint_extra.icon.kind = if (self_vis) .eye else .eye_off;
                         tree.nodes.items[eye_idx].paint_extra.icon.color = if (eff_vis)
-                            th.color(.text_main, .higher)
+                            th.color(.text_main, level)
                         else
                             .{ .r = 0.42, .g = 0.44, .b = 0.48, .a = if (parent_hidden) 0.45 else 0.7 };
                     }
@@ -383,7 +409,7 @@ pub fn syncTreeRow(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *c
                     }
                     if (lbl_idx < tree.nodes.items.len) {
                         tree.nodes.items[lbl_idx].style.text_color = if (eff_vis)
-                            th.color(.text_main, .higher)
+                            th.color(.text_main, level)
                         else
                             .{ .r = 0.45, .g = 0.46, .b = 0.50, .a = 0.65 };
                     }
@@ -417,7 +443,8 @@ fn hasHiddenAncestorTreeItem(tree: *const ui_core.UiTree, mgr: *ui_widgets.Widge
     return false;
 }
 
-/// Creates a docked tabbed panel container (`tabStrip` + body).
+/// Creates a docked tabbed panel container (`tabStrip` + one body per tab). `body` is the body of
+/// the initially active tab and `bodies[i]` the body shown while tab `i` is selected.
 pub fn dockPanel(
     tree: *ui_core.UiTree,
     mgr: *ui_widgets.WidgetManager,
@@ -427,7 +454,7 @@ pub fn dockPanel(
     active_tab: usize,
     tag_prefix: []const u8,
     level: theme.SurfaceLevel,
-) !struct { root: usize, tabs: TabStripHandles, body: usize } {
+) !struct { root: usize, tabs: TabStripHandles, body: usize, bodies: [16]usize } {
     const root = try tree.createNode(parent, .{
         .id = "",
         .kind = .panel,
@@ -436,27 +463,36 @@ pub fn dockPanel(
             .padding = 0,
             .gap = 0,
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
             .bg_color = th.color(.pane_body_bg, level),
+            .bg_ref = theme.ref(.pane_body_bg, level),
         },
     });
     const tabs = try tabStrip(tree, mgr, th, root, tab_titles, active_tab, tag_prefix, level);
-    const body = try tree.createNode(root, .{
-        .id = "",
-        .kind = .panel,
-        .style = .{
-            .direction = .column,
-            .width_spec = .{ .grow = 1.0 },
-            .padding = 8,
-            .gap = 6,
-            .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-        },
-    });
-    return .{ .root = root, .tabs = tabs, .body = body };
+    var bodies: [16]usize = @splat(0);
+    for (0..tabs.count) |t| {
+        bodies[t] = try tree.createNode(root, .{
+            .id = "",
+            .kind = .panel,
+            .style = .{
+                .direction = .column,
+                .width_spec = .{ .grow = 1.0 },
+                .padding = 8,
+                .gap = 6,
+                .visible = t == active_tab,
+                .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+            },
+        });
+        const binding = mgr.findByNode(tabs.tab_buttons[t].?.node).?;
+        binding.behavior.tabs.panel = tree.idOf(bodies[t]).?;
+    }
+    return .{ .root = root, .tabs = tabs, .body = bodies[@min(active_tab, tabs.count -| 1)], .bodies = bodies };
 }
 
-/// Creates a compact on-screen `virtualKeyboard` widget (QWERTY rows).
+/// Creates a compact on-screen `virtualKeyboard` widget. Its keys type into the text input that
+/// had focus last, which keeps focus and caret; `shift` applies to the next letter.
 pub fn virtualKeyboard(
     tree: *ui_core.UiTree,
     mgr: *ui_widgets.WidgetManager,
@@ -473,16 +509,22 @@ pub fn virtualKeyboard(
             .padding = 6,
             .gap = 4,
             .bg_color = th.color(.pane_header_bg, level),
+            .bg_ref = theme.ref(.pane_header_bg, level),
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
-    const rows = [3][]const []const u8{
+    const rows = [_][]const []const u8{
+        &.{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "0" },
         &.{ "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P" },
         &.{ "A", "S", "D", "F", "G", "H", "J", "K", "L" },
         &.{ "Z", "X", "C", "V", "B", "N", "M", "<-" },
+        &.{ ",", ".", "-", "_", "/", "@", ":", "(", ")", "'" },
+        &.{ "shift", "space" },
     };
+    var typing = KeyboardSync{};
     for (rows) |keys| {
         const r = try tree.createNode(root, .{
             .id = "",
@@ -490,13 +532,81 @@ pub fn virtualKeyboard(
             .style = .{ .direction = .row, .padding = 0, .gap = 3, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } },
         });
         for (keys) |k| {
-            _ = try button.button(tree, mgr, th, r, .{
+            const meta = try button.button(tree, mgr, th, r, .{
                 .label = k,
                 .width_spec = .{ .grow = 1.0 },
                 .tag = tag_prefix,
                 .level = level,
             });
+            // A focusable key would take focus away from the field being typed into.
+            tree.nodes.items[tree.resolveId(meta.node).?].focusable = false;
+            typing.keys[typing.count] = .{ .node = meta.node, .label = k };
+            typing.count += 1;
         }
     }
+    try mgr.addSync(KeyboardSync, tree.idOf(root).?, typing, KeyboardSync.run);
     return root;
 }
+
+const KeyboardSync = struct {
+    const Key = struct { node: ui_core.UiNodeId, label: []const u8 };
+
+    keys: [49]Key = undefined,
+    count: usize = 0,
+    target: ?ui_core.UiNodeId = null,
+    cursor: usize = 0,
+    anchor: ?usize = null,
+    shift: bool = false,
+
+    fn run(self: *KeyboardSync, ctx: *const ui_widgets.SyncContext, _: ?ui_core.UiNodeId) void {
+        const tree = ctx.tree;
+        if (tree.focused_node) |focused| {
+            const id = tree.idOf(focused).?;
+            if (ctx.manager.findByNode(id)) |b| {
+                if (b.behavior == .text_input) {
+                    self.target = id;
+                    self.cursor = tree.text_cursor;
+                    self.anchor = tree.selection_anchor;
+                }
+            }
+        }
+        for (self.keys[0..self.count]) |key| {
+            if (!ctx.manager.activated(key.node)) continue;
+            if (std.mem.eql(u8, key.label, "shift")) {
+                self.shift = !self.shift;
+                continue;
+            }
+            self.press(ctx, key.label) catch |err| std.log.scoped(.ui_plume).warn("virtual key failed: {t}", .{err});
+        }
+    }
+
+    fn press(self: *KeyboardSync, ctx: *const ui_widgets.SyncContext, label: []const u8) !void {
+        const tree = ctx.tree;
+        const id = self.target orelse return;
+        const idx = tree.resolveId(id) orelse return;
+        const b = ctx.manager.findByNode(id) orelse return;
+        if (b.behavior != .text_input or tree.nodes.items[idx].disabled or !tree.isEffectivelyVisible(idx)) return;
+        const field = &b.behavior.text_input;
+        if (tree.focused_node != idx) {
+            tree.setFocus(idx, false);
+            tree.text_cursor = @min(self.cursor, tree.nodes.items[idx].text.len);
+            tree.selection_anchor = self.anchor;
+        }
+        field.edit.pushUndo(tree.nodes.items[idx].text);
+        var changed = false;
+        if (std.mem.eql(u8, label, "<-")) {
+            changed = try tree.handleBackspace();
+        } else {
+            var typed = [1]u8{if (std.mem.eql(u8, label, "space")) ' ' else std.ascii.toLower(label[0])};
+            if (self.shift) typed[0] = std.ascii.toUpper(typed[0]);
+            self.shift = false;
+            if (field.numeric_only and !std.ascii.isDigit(typed[0]) and typed[0] != '.' and typed[0] != '-') return;
+            if (field.hex_only and !std.ascii.isHex(typed[0])) return;
+            changed = try tree.deleteSelection();
+            if (tree.nodes.items[idx].text.len < field.max_len) changed = try tree.handleTextInput(&typed) or changed;
+        }
+        self.cursor = tree.text_cursor;
+        self.anchor = tree.selection_anchor;
+        if (changed) try ctx.manager.event_queue.push(.{ .node = id, .tag = b.tag, .payload = .{ .text_changed = {} } });
+    }
+};

@@ -57,6 +57,7 @@ pub const CursorShape = enum {
     ns_resize,
     grab,
     crosshair,
+    nwse_resize,
 };
 
 /// Window-relative geometry used to place the platform IME candidate window.
@@ -77,6 +78,12 @@ pub const KeyModifiers = packed struct(u8) {
     alt: bool = false,
     super: bool = false,
     _pad: u4 = 0,
+
+    /// Whether these modifiers mean a `Ctrl` shortcut. `AltGr` reports as `Ctrl+Alt` on Windows
+    /// and types characters, so it is not one.
+    pub fn isShortcut(self: KeyModifiers) bool {
+        return self.ctrl and !self.alt;
+    }
 };
 
 /// Standard SDL-aligned physical scancode constants for cross-package UI navigation.
@@ -89,6 +96,9 @@ pub const KeyCode = struct {
     pub const z: u8 = 29;
     pub const enter: u8 = 40;
     pub const escape: u8 = 41;
+    pub const f10: u8 = 67;
+    /// The "context menu" key next to the right control key.
+    pub const menu: u8 = 101;
     pub const backspace: u8 = 42;
     pub const tab: u8 = 43;
     pub const space: u8 = 44;

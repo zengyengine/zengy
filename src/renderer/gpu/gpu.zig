@@ -151,6 +151,23 @@ pub const TextureFormat = enum {
     }
 };
 
+/// Storage a texture with these dimensions needs, over every mip level, layer and sample. Depth formats count
+/// their nominal size (4 bytes for `depth24_plus`, 5 for `depth24_plus_stencil8`).
+pub fn textureByteSize(format: TextureFormat, width: u32, height: u32, layers: u32, mip_levels: u32, samples: u32) u64 {
+    const texel: u64 = switch (format) {
+        .depth16_unorm => 2,
+        .depth24_plus, .depth32_float => 4,
+        .depth24_plus_stencil8 => 5,
+        else => format.bytesPerTexel(),
+    };
+    var texels: u64 = 0;
+    for (0..@min(mip_levels, 32)) |level| {
+        const shift: u5 = @intCast(level);
+        texels += @as(u64, @max(width >> shift, 1)) * @max(height >> shift, 1);
+    }
+    return texels * texel * @max(layers, 1) * @max(samples, 1);
+}
+
 pub const BufferUsage = packed struct {
     map_read: bool = false,
     map_write: bool = false,
@@ -769,6 +786,18 @@ pub const CommandRecorder = struct {
     }
 };
 
+/// Live resource counts of a device. Byte sizes are what the engine asked for; drivers may allocate more.
+pub const ResourceUsage = struct {
+    buffers: u32 = 0,
+    buffer_bytes: u64 = 0,
+    textures: u32 = 0,
+    /// Sum over every mip level, layer and sample.
+    texture_bytes: u64 = 0,
+    render_pipelines: u32 = 0,
+    compute_pipelines: u32 = 0,
+    bind_groups: u32 = 0,
+};
+
 /// Provider-implemented device. All methods are callable from the render thread only.
 pub const GpuDevice = struct {
     ctx: *anyopaque,
@@ -809,7 +838,16 @@ pub const GpuDevice = struct {
         poll: *const fn (ctx: *anyopaque, wait: bool) void,
         /// Monotonic clock in nanoseconds, used for deadlines. Providers without one leave it null.
         now_ns: ?*const fn (ctx: *anyopaque) u64 = null,
+        /// Counts live resources. Providers that do not track them leave it null.
+        resource_usage: ?*const fn (ctx: *anyopaque) ResourceUsage = null,
     };
+
+    /// Live resources of the device, or null when the provider does not count them. It may walk every resource, so
+    /// call it at a diagnostic rate, not per draw.
+    pub fn resourceUsage(self: GpuDevice) ?ResourceUsage {
+        const usage = self.vtable.resource_usage orelse return null;
+        return usage(self.ctx);
+    }
 
     pub fn capabilities(self: GpuDevice) *const Capabilities {
         return self.vtable.capabilities(self.ctx);

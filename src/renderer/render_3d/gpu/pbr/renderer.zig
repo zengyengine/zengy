@@ -747,7 +747,14 @@ pub const PbrRenderer = struct {
     /// Detaches Prism and destroys the renderer-owned view while its service is still alive.
     pub fn clearPrismService(self: *PbrRenderer, service: *prism.PrismService) void {
         if (self.prism_service != service) return;
-        for (self.view_renderers.items) |view_renderer| view_renderer.clearPrismService(service);
+        // Plugins drop their GPU handles while the device that created them is still reachable.
+        if (self.device) |device| service.releaseDevice(device);
+        self.detachPrismService(service);
+    }
+
+    fn detachPrismService(self: *PbrRenderer, service: *prism.PrismService) void {
+        if (self.prism_service != service) return;
+        for (self.view_renderers.items) |view_renderer| view_renderer.detachPrismService(service);
         if (self.prism_view) |view| {
             service.history.removeView(view);
             _ = service.views.destroyView(view);
@@ -774,25 +781,100 @@ pub const PbrRenderer = struct {
         };
     }
 
+    fn extensionContext(
+        self: *PbrRenderer,
+        input: *frame.FrameInput,
+        active: PrismFrame,
+        point: prism.RenderHookPoint,
+        scene: ?Target,
+        depth: ?gpu.TextureViewHandle,
+    ) prism.RenderExtensionContext {
+        const service = self.prism_service.?;
+        const extent = input.render_extent orelse .{ input.target.width, input.target.height };
+        return .{
+            .point = point,
+            .view_id = active.view_id,
+            .frame_epoch = active.epoch,
+            .frame = input,
+            .scene_color = if (scene) |target| target.view else null,
+            .scene_color_texture = if (scene) |target| target.texture else null,
+            .scene_color_format = if (scene != null) hdr_format else null,
+            .depth = depth,
+            .depth_format = if (depth != null) gpu_objects.depth_format else null,
+            .view = .{
+                .view_matrix = self.frame_data.view_matrix,
+                .proj_matrix = self.frame_data.proj_matrix,
+                .view_proj = self.frame_data.view_proj,
+                .camera_position = self.frame_data.camera_position,
+                .camera_forward = self.frame_data.camera_forward,
+                .width = extent[0],
+                .height = extent[1],
+            },
+            .device_generation = service.device_generation,
+            .release = &service.release,
+            .lanes = service.publishedLanes(),
+        };
+    }
+
     fn executePrismPoint(
         self: *PbrRenderer,
         input: *frame.FrameInput,
         prism_frame: ?PrismFrame,
         point: prism.RenderHookPoint,
-        scene_color: ?gpu.TextureViewHandle,
+        scene: ?Target,
         depth: ?gpu.TextureViewHandle,
     ) !void {
         const service = self.prism_service orelse return;
         const current = prism_frame orelse return;
-        var context = prism.RenderExtensionContext{
-            .point = point,
-            .view_id = current.view_id,
-            .frame_epoch = current.epoch,
-            .frame = input,
-            .scene_color = scene_color,
-            .depth = depth,
-        };
+        var context = self.extensionContext(input, current, point, scene, depth);
         _ = try service.executeExtensions(&context);
+    }
+
+    /// Records the external graph passes compiled ahead of the built-in pass `before` (all remaining
+    /// ones when null), with the attachments that exist at this position of the frame.
+    fn advancePrismGraph(
+        self: *PbrRenderer,
+        input: *frame.FrameInput,
+        prism_frame: ?PrismFrame,
+        cursor: *prism.gpu_passes.Cursor,
+        before: ?[]const u8,
+        point: prism.RenderHookPoint,
+        scene: ?Target,
+        depth: ?gpu.TextureViewHandle,
+    ) !void {
+        const service = self.prism_service orelse return;
+        const current = prism_frame orelse return;
+        if (service.extensions.gpu.count() == 0) return;
+        const graph = service.extensions.passes orelse return error.PassGraphNotAttached;
+        var context = self.extensionContext(input, current, point, scene, depth);
+        _ = try service.extensions.gpu.advance(graph, cursor, before, &context);
+    }
+
+    fn recordPrismPhase(
+        self: *PbrRenderer,
+        input: *frame.FrameInput,
+        prism_frame: ?PrismFrame,
+        phase: prism.RenderPhase,
+        scene: Target,
+        depth: gpu.TextureViewHandle,
+    ) !void {
+        const service = self.prism_service orelse return;
+        const current = prism_frame orelse return;
+        const point: prism.RenderHookPoint = if (phase == .transparent) .before_bloom else .after_opaque;
+        var context = self.extensionContext(input, current, point, scene, depth);
+        try service.recordPhase(phase, &context);
+    }
+
+    /// Runs `body` between the per-presented-frame extension work: retirement and preparation before the
+    /// views, the release fence after them.
+    fn renderViews(self: *PbrRenderer, input: *frame.FrameInput) !void {
+        const service = self.prism_service orelse return self.renderAllViews(input);
+        service.beginDeviceFrame(input.device);
+        var any_view = self.frame_active;
+        for (self.view_renderers.items) |view_renderer| any_view = any_view or view_renderer.frame_active;
+        if (any_view) try service.runPrepare(input.device, input.recorder);
+        try self.renderAllViews(input);
+        service.endDeviceFrame(input.device, input.recorder);
     }
 
     pub fn frameRenderer(self: *PbrRenderer) frame.FrameRenderer {
@@ -807,6 +889,7 @@ pub const PbrRenderer = struct {
 
     fn frameResultThunk(ctx: *anyopaque, submitted: bool) void {
         const self: *PbrRenderer = @ptrCast(@alignCast(ctx));
+        if (self.prism_service) |service| service.deviceFrameResult(submitted);
         if (self.view_renderers.items.len > 0) {
             frameResultForRenderer(self, submitted);
             for (self.view_renderers.items) |view_renderer| frameResultForRenderer(view_renderer, submitted);
@@ -943,6 +1026,7 @@ pub const PbrRenderer = struct {
         if (self.timing) |*t| t.abortRecorded();
         self.rendered_this_frame = false;
         self.base.pbr_rendered = false;
+        self.base.resetPbrDepth();
     }
 
     fn forgetTextureThunk(ctx: *anyopaque, _: gpu.GpuDevice, _: graphics.TextureId) void {
@@ -957,6 +1041,7 @@ pub const PbrRenderer = struct {
 
     fn releaseThunk(ctx: *anyopaque, device: gpu.GpuDevice) void {
         const self: *PbrRenderer = @ptrCast(@alignCast(ctx));
+        if (self.prism_service) |service| service.releaseDevice(device);
         for (self.view_renderers.items) |view_renderer| view_renderer.releaseGpu(device);
         self.releaseGpu(device);
     }
@@ -1039,7 +1124,7 @@ pub const PbrRenderer = struct {
                 index += 1;
                 continue;
             }
-            if (self.prism_service) |service| view_renderer.clearPrismService(service);
+            if (self.prism_service) |service| view_renderer.detachPrismService(service);
             _ = self.view_renderers.orderedRemove(index);
             view_renderer.deinit();
             self.allocator.destroy(view_renderer);
@@ -3592,6 +3677,12 @@ pub const PbrRenderer = struct {
 
     pub fn render(self: *PbrRenderer, input: *frame.FrameInput) !void {
         self.pruneInactiveViewRenderers();
+        // Release needs the device even when no view is active.
+        self.device = input.device;
+        return self.renderViews(input);
+    }
+
+    fn renderAllViews(self: *PbrRenderer, input: *frame.FrameInput) !void {
         if (self.view_renderers.items.len == 0) {
             self.rendering_view_renderer = self;
             defer self.rendering_view_renderer = null;
@@ -3654,6 +3745,7 @@ pub const PbrRenderer = struct {
         try self.syncShaderBuffers(device);
         try self.executeQueuedComputeDispatches(g, rec, input.textures);
         const prism_frame = try self.beginPrismFrame(input);
+        var graph_cursor: prism.gpu_passes.Cursor = if (self.prism_service) |service| service.extensions.gpu.begin() else .{ .execution = 0 };
         // Owns the access lists of `prism_graph`, so it is declared before the graph and outlives it.
         var prism_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer prism_arena.deinit();
@@ -3684,6 +3776,7 @@ pub const PbrRenderer = struct {
             0.0;
         const pre_gain = @exp2(pre_log2);
         const unjittered_projection = self.frame_data.proj_matrix;
+        const camera_view_proj = self.frame_data.view_proj;
         const projection_key = std.hash.Wyhash.hash(0, std.mem.asBytes(&unjittered_projection));
         var aa_mode = pp.anti_aliasing;
         var taa_enabled = false;
@@ -3981,6 +4074,8 @@ pub const PbrRenderer = struct {
             graph_execution = try self.prism_service.?.beginGraphForViewAtEpoch(active.view_id, &prism_graph.?, active.epoch);
         }
 
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Shadow", .before_opaque, null, null);
+
         // 1. Four-cascade directional shadow atlas (2x2 quadrants).
         var light_vps: [4]math3d.Mat4 = @splat(math3d.Mat4.identity());
         var cascade_splits: [4]f32 = .{ 10.0, 23.0, 52.0, 120.0 };
@@ -4063,6 +4158,8 @@ pub const PbrRenderer = struct {
             for (&self.dir_cascade_cache) |*k| k.invalidate();
             self.dir_atlas_valid = false;
         }
+
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Local Shadows", .before_opaque, null, null);
 
         // 1.2 Local shadow atlas (4x4 tiles) + clustered forward+ light/probe buffers.
         const cl_lights = self.cluster_lights;
@@ -4299,6 +4396,9 @@ pub const PbrRenderer = struct {
             };
         }
 
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Dynamic GI", .before_opaque, null, null);
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "SSAO", .before_opaque, null, null);
+
         // 1.5 Depth prepass + SSAO + contact shadows + bilateral blur.
         const reuse_depth = prepass_ran and pp.quality.reuse_depth_prepass;
         const ssao_t = self.ssao.?;
@@ -4356,6 +4456,8 @@ pub const PbrRenderer = struct {
             try rec.endRenderPass();
         }
 
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Sky", .before_opaque, null, if (prepass_ran) depth_view else null);
+
         // 2. Sky pass into the HDR target.
         {
             const sky = self.frame_data.sky;
@@ -4393,7 +4495,8 @@ pub const PbrRenderer = struct {
             try rec.endRenderPass();
         }
 
-        try self.executePrismPoint(input, prism_frame, .before_opaque, hdr.view, null);
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Forward+", .before_opaque, hdr, if (prepass_ran) depth_view else null);
+        try self.executePrismPoint(input, prism_frame, .before_opaque, hdr, null);
 
         // 3. PBR lit meshes into the HDR target.
         try self.litPass(input, g, hdr, depth_view, probe_view, reuse_depth, motion_needed, .{
@@ -4415,6 +4518,8 @@ pub const PbrRenderer = struct {
             .ssao_view = if (prepass_ran) blur_t.view else g.white.view,
         });
 
+        try self.recordPrismPhase(input, prism_frame, .opaque_geometry, hdr, depth_view);
+
         // 3.2 Screen-space transport replaces indirect lighting with traced reflections / diffuse bounces.
         var scene = hdr;
         var volumetric_recorded = false;
@@ -4423,6 +4528,7 @@ pub const PbrRenderer = struct {
             // remains later in the frame, after temporal effects, because its histogram must see the final scene.
             while (execution.nextPassKind()) |kind| {
                 if (kind == .auto_exposure) break;
+                try self.advancePrismGraph(input, prism_frame, &graph_cursor, if (kind == .screen_transport) "Screen Transport" else "Volumetric", .after_opaque, scene, depth_view);
                 switch (kind) {
                     .screen_transport => {
                         var context = ScreenTransportRecordContext{
@@ -4488,7 +4594,10 @@ pub const PbrRenderer = struct {
             self.vol_history_valid = false;
         }
 
-        try self.executePrismPoint(input, prism_frame, .after_opaque, scene.view, depth_view);
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Screen Transport", .after_opaque, scene, depth_view);
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Volumetric", .after_opaque, scene, depth_view);
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Temporal Resolve", .after_opaque, scene, depth_view);
+        try self.executePrismPoint(input, prism_frame, .after_opaque, scene, depth_view);
 
         if (taa_enabled) {
             const taa = try g.ensureTaa(ring.buffer);
@@ -4542,6 +4651,8 @@ pub const PbrRenderer = struct {
             self.taa_pending_pre_gain = pre_gain;
         }
 
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Motion Blur", .after_opaque, scene, depth_view);
+
         var post_scratch_write: usize = 0;
         if (motion_blur_enabled) {
             const effects = try g.ensurePostEffects(ring.buffer);
@@ -4573,6 +4684,7 @@ pub const PbrRenderer = struct {
             self.motion_blur_draw_count +%= 1;
             scene = target;
         }
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Depth of Field", .after_opaque, scene, depth_view);
         if (dof_enabled) {
             const effects = try g.ensurePostEffects(ring.buffer);
             const target = self.postfx_scratch[post_scratch_write].?;
@@ -4608,6 +4720,8 @@ pub const PbrRenderer = struct {
             scene = target;
         }
 
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Auto Exposure", .before_bloom, scene, depth_view);
+
         // 4. Automatic exposure: luminance histogram, then adaptation into the 1x1 exposure texture.
         if (pp.auto_exposure.enabled) {
             if (graph_execution) |*execution| {
@@ -4628,6 +4742,14 @@ pub const PbrRenderer = struct {
         } else {
             try self.autoExposure(input, g, scene, pre_log2);
         }
+
+        // Allow third-party HDR VFX after temporal effects but before the bloom threshold.
+        // This is the preferred point for emissive particles/ribbons that must glow.
+        // Transparent draw providers are scene content, so they land before every `.before_bloom`
+        // pass and hook: a distortion or composite pass at that point sees them.
+        try self.recordPrismPhase(input, prism_frame, .transparent, scene, depth_view);
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Bloom", .before_bloom, scene, depth_view);
+        try self.executePrismPoint(input, prism_frame, .before_bloom, scene, depth_view);
 
         // 5. Bloom: downsample chain, then additive upsample back to the first level.
         if (pp.bloom.enabled) {}
@@ -4670,7 +4792,8 @@ pub const PbrRenderer = struct {
             break :blk self.bloom[0].?.view;
         } else g.black.view;
 
-        try self.executePrismPoint(input, prism_frame, .before_tonemap, scene.view, depth_view);
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, "PostFX", .before_tonemap, scene, depth_view);
+        try self.executePrismPoint(input, prism_frame, .before_tonemap, scene, depth_view);
 
         input.offerCapture(.hdr, .{ .texture = scene.texture, .format = hdr_format, .width = scene.width, .height = scene.height });
         if (prepass_ran) input.offerCapture(.ssao, .{ .texture = blur_t.texture, .format = ao_format, .width = blur_t.width, .height = blur_t.height });
@@ -4712,6 +4835,7 @@ pub const PbrRenderer = struct {
             try rec.endRenderPass();
         }
 
+        try self.advancePrismGraph(input, prism_frame, &graph_cursor, null, .after_tonemap, null, null);
         try self.executePrismPoint(input, prism_frame, .after_tonemap, null, null);
 
         // Upload everything written this frame, now that recording is complete.
@@ -4729,6 +4853,7 @@ pub const PbrRenderer = struct {
         self.recordSubmissionFence(device, rec);
         self.rendered_this_frame = true;
         self.base.pbr_rendered = true;
+        self.base.offerPbrDepth(camera_view_proj, depth_view, tex_w == input.target.width and tex_h == input.target.height);
         if (self.timing) |*t| t.endFrame(rec, first_command) catch {
             t.abortRecorded();
         };
@@ -6031,6 +6156,7 @@ pub const PbrRenderer = struct {
                 try rec.setIndexBuffer(mesh.index_buffer, .uint32, 0, 0);
                 try rec.drawIndexed(mesh.index_count, entry.batch_len, 0, 0, entry.instance_offset);
                 self.submission_stats.recorded_draw_calls +|= 1;
+                self.submission_stats.submitted_triangles +|= @as(u64, mesh.index_count / 3) * entry.batch_len;
             }
         }
         try rec.endRenderPass();

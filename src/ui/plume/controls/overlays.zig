@@ -6,6 +6,7 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const sync = @import("../sync.zig");
 const rounded = @import("../rounded_corners.zig");
 const button = @import("button.zig");
 
@@ -36,6 +37,7 @@ pub fn menu(
         .kind = .custom,
         .pickable = false,
         .style = .{
+            .icon_ref = theme.ref(.button_text, level),
             .position = .absolute,
             .right = 8,
             .top = 6,
@@ -67,12 +69,16 @@ pub fn menu(
             .padding = 4,
             .gap = 2,
             .bg_color = th.color(.menu_bg, .floating),
+            .bg_ref = theme.ref(.menu_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
     const popup_id = tree.idOf(popup_idx).?;
+    tree.nodes.items[popup_idx].role = .menu;
+    tree.setOwner(popup_idx, tree.resolveId(trig.node));
 
     _ = try mgr.attach(trig.node, "", .{ .menu_trigger = .{ .popup_node = popup_id } });
     _ = try mgr.attach(popup_id, "", .{ .popover = .{ .anchor = trig.node } });
@@ -102,11 +108,13 @@ pub fn menuItem(
             .font_scale = theme.Metrics.font_medium,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_main, .floating),
+            .text_ref = theme.ref(.text_main, .floating),
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
     const nid = tree.idOf(idx).?;
     _ = try mgr.attach(nid, tag, .{ .menu_item = .{ .popup_node = mh.popup } });
+    try sync.bind(mgr, th, tree, tree.idOf(idx).?, .menu_item);
     return nid;
 }
 
@@ -148,7 +156,9 @@ pub fn listView(
             .padding = 0,
             .gap = 2,
             .bg_color = th.color(.pane_body_bg, level),
+            .bg_ref = theme.ref(.pane_body_bg, level),
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -180,6 +190,7 @@ pub fn listView(
             .min_height = height_px - 2,
             .padding = 0,
             .bg_color = th.color(.scrollbar_bg, level),
+            .bg_ref = theme.ref(.scrollbar_bg, level),
         },
     });
 
@@ -196,6 +207,7 @@ pub fn listView(
             .padding = 0,
             .corner_radii = rounded.RoundedCorners.all.toRadii(3.0),
             .bg_color = th.color(.scrollbar_thumb, level),
+            .bg_ref = theme.ref(.scrollbar_thumb, level),
         },
     });
 
@@ -245,6 +257,7 @@ pub fn listRow(
             .font_scale = theme.Metrics.font_medium,
             .bg_color = if (selected) th.color(.item_selected, .higher) else .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_main, .higher),
+            .text_ref = theme.ref(.text_main, .higher),
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
@@ -253,20 +266,22 @@ pub fn listRow(
     _ = try mgr.attach(nid, "", .{
         .list_item = .{ .listbox_node = lv.scroll_area, .index = index },
     });
+    try sync.bind(mgr, th, tree, tree.idOf(idx).?, .list_row);
     return nid;
 }
 
 /// Synchronizes list row selection, hover highlight, and hover border.
 pub fn syncListRow(tree: *ui_core.UiTree, th: *const theme.UiTheme, row_id: ui_core.UiNodeId) void {
+    const level = theme.inheritedLevel(tree, tree.resolveId(row_id));
     const idx = tree.resolveId(row_id) orelse return;
     const n = &tree.nodes.items[idx];
     n.style.bg_color = if (n.selected)
-        th.color(.item_selected, .higher)
+        th.color(.item_selected, level)
     else if (n.hovered)
-        th.color(.item_hover, .higher)
+        th.color(.item_hover, level)
     else
         .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-    n.style.border_color = if (n.hovered) th.color(.field_border, .higher) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    n.style.border_color = if (n.hovered) th.color(.field_border, level) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
     n.style.border_widths = if (n.hovered) .{ 1, 1, 1, 1 } else .{ 0, 0, 0, 0 };
 }
 
@@ -323,6 +338,7 @@ pub fn select(
                 .min_height = 154,
                 .padding = 0,
                 .bg_color = th.color(.scrollbar_bg, .floating),
+                .bg_ref = theme.ref(.scrollbar_bg, .floating),
                 .corner_radii = rounded.RoundedCorners.all.toRadii(4.0),
             },
         });
@@ -339,6 +355,7 @@ pub fn select(
                 .padding = 0,
                 .corner_radii = rounded.RoundedCorners.all.toRadii(3.0),
                 .bg_color = th.color(.scrollbar_thumb, .floating),
+                .bg_ref = theme.ref(.scrollbar_thumb, .floating),
             },
         });
         _ = try mgr.attach(tree.idOf(sb_idx).?, "", .{
@@ -359,15 +376,32 @@ pub fn select(
         .popup = mh.popup,
         .popup_idx = item_parent_idx,
     };
-    for (options) |opt| {
+    for (options, 0..) |opt, i| {
         const item_id = try menuItem(tree, mgr, th, item_mh, opt, tag_prefix);
         if (mgr.findByNode(item_id)) |ib| {
             if (ib.behavior == .menu_item) {
                 ib.behavior.menu_item.select_trigger = mh.trigger.node;
+                ib.behavior.menu_item.index = i;
             }
         }
     }
+    if (mgr.findByNode(mh.trigger.node)) |tb| {
+        if (tb.behavior == .menu_trigger and selected_idx < options.len) {
+            tb.behavior.menu_trigger.selected_index = selected_idx;
+        }
+    }
     return .{ .menu_handles = mh, .selected_idx = selected_idx };
+}
+
+/// Copies the option chosen by the user into `handles.selected_idx` and returns it. A choice also
+/// emits `.value_index` on the trigger node, tagged with the select's `tag_prefix`.
+pub fn syncSelect(mgr: *ui_widgets.WidgetManager, handles: *SelectHandles) usize {
+    if (mgr.findByNode(handles.menu_handles.trigger.node)) |tb| {
+        if (tb.behavior == .menu_trigger) {
+            if (tb.behavior.menu_trigger.selected_index) |i| handles.selected_idx = i;
+        }
+    }
+    return handles.selected_idx;
 }
 
 /// Handles for a modal `dialog` overlay.
@@ -388,6 +422,7 @@ pub fn dialog(
     visible: bool,
 ) !DialogHandles {
     const backdrop_idx = try tree.createNode(null, .{
+        .surface = @as(u8, @intCast(@backingInt(@as(theme.SurfaceLevel, .floating)))) + 1,
         .id = "",
         .kind = .panel,
         .style = .{
@@ -414,7 +449,9 @@ pub fn dialog(
             .padding = 0,
             .gap = 0,
             .bg_color = th.color(.pane_body_bg, .floating),
+            .bg_ref = theme.ref(.pane_body_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -428,6 +465,7 @@ pub fn dialog(
             .min_height = theme.Metrics.header_height,
             .padding_edges = ui_core.Edges.xy(10, 6),
             .bg_color = th.color(.pane_header_bg, .floating),
+            .bg_ref = theme.ref(.pane_header_bg, .floating),
             .corner_radii = rounded.RoundedCorners.top.toRadii(theme.Metrics.corner_radius),
         },
     });
@@ -442,6 +480,7 @@ pub fn dialog(
                 .font_scale = theme.Metrics.font_header,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, .floating),
+                .text_ref = theme.ref(.text_main, .floating),
             },
         });
     }
@@ -477,6 +516,7 @@ pub fn dialog(
         },
     });
 
+    tree.nodes.items[panel_idx].role = .dialog;
     return .{
         .backdrop = tree.idOf(backdrop_idx).?,
         .panel = tree.idOf(panel_idx).?,
@@ -504,7 +544,9 @@ pub fn tooltip(
             .visible = false,
             .padding_edges = ui_core.Edges.xy(8, 4),
             .bg_color = th.color(.menu_bg, .floating),
+            .bg_ref = theme.ref(.menu_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -520,9 +562,12 @@ pub fn tooltip(
             .font_scale = theme.Metrics.font_small,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_main, .floating),
+            .text_ref = theme.ref(.text_main, .floating),
         },
     });
     const popup_id = tree.idOf(popup_idx).?;
+    tree.nodes.items[popup_idx].role = .tooltip;
+    tree.setOwner(popup_idx, tree.resolveId(target_node));
     _ = try mgr.attach(popup_id, "", .{
         .tooltip = .{
             .target_node = target_node,
@@ -552,12 +597,16 @@ pub fn contextMenu(
             .padding = 4,
             .gap = 2,
             .bg_color = th.color(.menu_bg, .floating),
+            .bg_ref = theme.ref(.menu_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
     const popup_id = tree.idOf(popup_idx).?;
+    tree.nodes.items[popup_idx].role = .menu;
+    tree.setOwner(popup_idx, tree.resolveId(target_node));
     _ = try mgr.attach(popup_id, "", .{ .popover = .{ .anchor = target_node, .context_target = target_node } });
     return .{
         .trigger = .{ .node = target_node, .variant = .normal, .level = .floating },
@@ -599,6 +648,7 @@ pub fn alertDialog(
             .font_scale = theme.Metrics.font_medium,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_dim, .floating),
+            .text_ref = theme.ref(.text_dim, .floating),
         },
     });
     const cancel_meta = try button.button(tree, mgr, th, dlg.footer, .{
@@ -616,6 +666,7 @@ pub fn alertDialog(
     if (destructive) {
         if (tree.resolveId(confirm_meta.node)) |ci| {
             tree.nodes.items[ci].style.bg_color = .{ .r = 0.72, .g = 0.18, .b = 0.20, .a = 1.0 };
+            tree.nodes.items[ci].style.bg_ref = 0;
         }
     }
     return .{
@@ -643,7 +694,12 @@ pub fn syncAlertDialog(
                 }
             }
         }
-        if (input.wasKeyPressed(window.KeyCode.enter)) {
+        // A focused button handles `Enter` itself through its `.activate` event.
+        const button_focused = if (tree.focused_node) |f| blk: {
+            const fid = tree.idOf(f) orelse break :blk false;
+            break :blk std.meta.eql(fid, ad.confirm_btn) or std.meta.eql(fid, ad.cancel_btn);
+        } else false;
+        if (!button_focused and input.wasKeyPressed(window.KeyCode.enter)) {
             ad.open = false;
             confirmed = true;
         }
@@ -658,7 +714,7 @@ pub fn syncAlertDialog(
         }
     }
     if (tree.resolveId(ad.dialog.backdrop)) |bi| {
-        tree.nodes.items[bi].style.visible = ad.open;
+        tree.setVisibility(bi, ad.open);
     }
     return confirmed;
 }
@@ -695,6 +751,7 @@ pub fn sheet(
     tag: []const u8,
 ) !SheetHandles {
     const backdrop_idx = try tree.createNode(null, .{
+        .surface = @as(u8, @intCast(@backingInt(@as(theme.SurfaceLevel, .floating)))) + 1,
         .id = "",
         .kind = .panel,
         .style = .{
@@ -727,7 +784,9 @@ pub fn sheet(
             .padding = 0,
             .gap = 0,
             .bg_color = th.color(.pane_body_bg, .floating),
+            .bg_ref = theme.ref(.pane_body_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
         },
     });
@@ -741,6 +800,7 @@ pub fn sheet(
             .justify_content = .space_between,
             .align_items = .center,
             .bg_color = th.color(.pane_header_bg, .floating),
+            .bg_ref = theme.ref(.pane_header_bg, .floating),
         },
     });
     _ = try tree.createNode(hdr, .{
@@ -753,6 +813,7 @@ pub fn sheet(
             .font_scale = theme.Metrics.font_header,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_main, .floating),
+            .text_ref = theme.ref(.text_main, .floating),
         },
     });
     const close_meta = try button.button(tree, mgr, th, hdr, .{
@@ -774,6 +835,7 @@ pub fn sheet(
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
     });
+    tree.nodes.items[panel_idx].role = .dialog;
     return .{
         .backdrop = tree.idOf(backdrop_idx).?,
         .panel = tree.idOf(panel_idx).?,
@@ -811,6 +873,7 @@ pub fn syncSheetWithDt(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManag
         }
     }
     const speed: f32 = 6.5;
+    const previous_t = sh.anim_t;
     if (sh.open) {
         sh.anim_t = @min(1.0, sh.anim_t + dt_s * speed);
     } else {
@@ -819,9 +882,10 @@ pub fn syncSheetWithDt(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManag
     const inv = 1.0 - sh.anim_t;
     const eased = 1.0 - inv * inv * inv;
     const vis = sh.open or sh.anim_t > 0.001;
+    if (sh.anim_t != previous_t) tree.markLayoutDirty();
 
     if (tree.resolveId(sh.backdrop)) |bi| {
-        tree.nodes.items[bi].style.visible = vis;
+        tree.setVisibility(bi, vis);
         tree.nodes.items[bi].style.bg_color.a = 0.45 * eased;
     }
     if (tree.resolveId(sh.panel)) |pi| {
@@ -849,12 +913,15 @@ pub const ToastEntry = struct {
     action_btn: ?ui_core.UiNodeId = null,
     remaining_ms: f32 = 3500.0,
     alive: bool = false,
+    /// Push order, used to evict the oldest toast when the host is full.
+    sequence: u64 = 0,
 };
 
 /// Stackable `Toast` / `Sonner` notification host anchored in `UiLayer.overlay`.
 pub const ToastHost = struct {
     container: ui_core.UiNodeId,
     entries: [6]ToastEntry = @splat(.{}),
+    next_sequence: u64 = 0,
 
     /// Creates a bottom-right overlay `ToastHost`.
     pub fn init(tree: *ui_core.UiTree) !ToastHost {
@@ -906,6 +973,7 @@ pub const ToastHost = struct {
                 .padding_edges = ui_core.Edges.xy(10, 8),
                 .gap = 8,
                 .bg_color = th.color(.menu_bg, .floating),
+                .bg_ref = theme.ref(.menu_bg, .floating),
                 .border_color = border_col,
                 .border_widths = .{ 1, 1, 1, 3 },
                 .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
@@ -922,6 +990,7 @@ pub const ToastHost = struct {
                 .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, .floating),
+                .text_ref = theme.ref(.text_main, .floating),
             },
         });
         var act_id: ?ui_core.UiNodeId = null;
@@ -941,26 +1010,25 @@ pub const ToastHost = struct {
             .level = .floating,
         });
 
+        var target: *ToastEntry = &self.entries[0];
         for (&self.entries) |*slot| {
             if (!slot.alive) {
-                slot.* = .{
-                    .root = tree.idOf(card_idx).?,
-                    .close_btn = cls.node,
-                    .action_btn = act_id,
-                    .remaining_ms = duration_ms,
-                    .alive = true,
-                };
-                return;
+                target = slot;
+                break;
             }
+            if (slot.sequence < target.sequence) target = slot;
         }
-        // Evict slot 0 if full.
-        if (tree.resolveId(self.entries[0].root)) |old_idx| tree.nodes.items[old_idx].style.visible = false;
-        self.entries[0] = .{
+        if (target.alive) {
+            if (tree.resolveId(target.root)) |old_idx| tree.removeSubtree(old_idx);
+        }
+        self.next_sequence += 1;
+        target.* = .{
             .root = tree.idOf(card_idx).?,
             .close_btn = cls.node,
             .action_btn = act_id,
             .remaining_ms = duration_ms,
             .alive = true,
+            .sequence = self.next_sequence,
         };
     }
 
@@ -975,7 +1043,8 @@ pub const ToastHost = struct {
                 if (ev.payload == .activate and std.meta.eql(ev.node, slot.close_btn)) dismiss = true;
             }
             if (dismiss) {
-                if (tree.resolveId(slot.root)) |ri| tree.nodes.items[ri].style.visible = false;
+                // Widget bindings of the removed nodes are pruned on the next widget frame.
+                if (tree.resolveId(slot.root)) |ri| tree.removeSubtree(ri);
                 slot.alive = false;
             }
         }

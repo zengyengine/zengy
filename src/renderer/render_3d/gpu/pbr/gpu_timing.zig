@@ -1,15 +1,17 @@
 //! GPU pass timing through timestamp queries (when the adapter supports them).
 //!
-//! Passes are timed by post-processing the recorded command list: every render/compute pass whose label is
-//! known gets `begin`/`end` timestamp slots, so pass code stays free of profiling calls. Results are read back
+//! Passes are timed by post-processing the recorded command list: every labelled render/compute pass gets
+//! `begin`/`end` timestamp slots, so pass code stays free of profiling calls. Labels the engine does not know,
+//! such as those of plugin passes, are reported under their own label as `external`. Results are read back
 //! asynchronously with a three-slot ring and arrive two or three frames late; nothing here blocks the frame.
 const std = @import("std");
+const engine = @import("engine");
 const graphics = @import("graphics");
 
 const gpu = graphics.gpu;
 
 /// Pass groups reported to the profiler. A consumer maps them by name onto its own category enum.
-pub const Category = enum { shadow, ssao, volumetric, forward_plus, bloom, postfx, taa, motion_blur, depth_of_field, screen_transport };
+pub const Category = enum { shadow, ssao, volumetric, forward_plus, bloom, postfx, taa, motion_blur, depth_of_field, screen_transport, external };
 
 /// CPU-side submission counts for a completed PBR lit pass.
 pub const SubmissionStats = struct {
@@ -17,6 +19,8 @@ pub const SubmissionStats = struct {
     visible_objects: u32 = 0,
     /// Indexed draw calls recorded by the lit pass.
     recorded_draw_calls: u32 = 0,
+    /// Triangles submitted by the lit pass, counting every instance.
+    submitted_triangles: u64 = 0,
     /// Compatible opaque groups recorded with instancing.
     instanced_batches: u32 = 0,
     /// Objects submitted across instanced groups.
@@ -32,9 +36,30 @@ pub const Sink = struct {
     record: *const fn (ctx: *anyopaque, name: []const u8, category: Category, duration_ns: u64) void,
     end_frame: *const fn (ctx: *anyopaque, frame_ns: u64) void,
     submission: ?*const fn (ctx: *anyopaque, stats: SubmissionStats) void = null,
+    /// Receives every timed pass by its own label, between `begin_frame` and `end_frame`. `offset_ns` is the start
+    /// relative to the first timed pass of the same GPU frame. `label` is borrowed for the call.
+    pass: ?*const fn (ctx: *anyopaque, label: []const u8, category: Category, offset_ns: u64, duration_ns: u64) void = null,
 };
 
 const Span = struct { name: []const u8, category: Category };
+
+/// Copy of a pass label. The recorded label may be gone when the results arrive, for example after a plugin unload.
+const Label = struct {
+    bytes: [48]u8 = undefined,
+    len: u8 = 0,
+
+    fn init(text: []const u8) Label {
+        var self: Label = .{};
+        const n = engine.profiling.utf8Prefix(text, self.bytes.len);
+        @memcpy(self.bytes[0..n], text[0..n]);
+        self.len = @intCast(n);
+        return self;
+    }
+
+    fn slice(self: *const Label) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
 
 /// Maps a pass label to the profiler entry it is summed into.
 fn classify(label: []const u8) ?Span {
@@ -70,7 +95,7 @@ const Slot = struct {
     set: gpu.QuerySetHandle,
     resolve: gpu.BufferHandle,
     staging: gpu.BufferHandle,
-    spans: [max_spans]Span = undefined,
+    labels: [max_spans]Label = undefined,
     count: u32 = 0,
     frame_ns: u64 = 0,
     state: enum { idle, submitted, reading } = .idle,
@@ -169,14 +194,16 @@ pub const Timing = struct {
         var names: [max_spans]Span = undefined;
         var totals: [max_spans]u64 = @splat(0);
         var distinct: usize = 0;
+        var first: u64 = std.math.maxInt(u64);
+        for (0..slot.count) |i| first = @min(first, std.mem.readInt(u64, bytes[i * 16 ..][0..8], .little));
+        sink.begin_frame(sink.ctx);
         for (0..slot.count) |i| {
             const begin = std.mem.readInt(u64, bytes[i * 16 ..][0..8], .little);
             const end = std.mem.readInt(u64, bytes[i * 16 + 8 ..][0..8], .little);
-            if (end < begin) continue;
-            const elapsed = @as(f64, @floatFromInt(end - begin)) * self.period_ns;
-            if (!std.math.isFinite(elapsed) or elapsed < 0 or elapsed >= 18446744073709551616.0) continue;
-            const ns: u64 = @intFromFloat(elapsed);
-            const span = slot.spans[i];
+            const ns = self.ticksToNs(begin, end) orelse continue;
+            const label = slot.labels[i].slice();
+            const span = classify(label) orelse Span{ .name = label, .category = .external };
+            if (sink.pass) |report| report(sink.ctx, label, span.category, self.ticksToNs(first, begin) orelse 0, ns);
             var found: ?usize = null;
             for (names[0..distinct], 0..) |n, j| if (std.mem.eql(u8, n.name, span.name)) {
                 found = j;
@@ -189,9 +216,16 @@ pub const Timing = struct {
             };
             totals[index] +|= ns;
         }
-        sink.begin_frame(sink.ctx);
         for (names[0..distinct], totals[0..distinct]) |n, t| sink.record(sink.ctx, n.name, n.category, t);
         sink.end_frame(sink.ctx, frame_ns);
+    }
+
+    /// Duration between two raw timestamps, or null when the pair is not usable.
+    fn ticksToNs(self: *const Timing, begin: u64, end: u64) ?u64 {
+        if (end < begin) return null;
+        const elapsed = @as(f64, @floatFromInt(end - begin)) * self.period_ns;
+        if (!std.math.isFinite(elapsed) or elapsed < 0 or elapsed >= 18446744073709551616.0) return null;
+        return @intFromFloat(elapsed);
     }
 
     /// End of the renderer's recording: stamps the passes recorded since `first_command` and queues the resolve.
@@ -202,12 +236,13 @@ pub const Timing = struct {
         const slot = &self.slots[index];
         var count: u32 = 0;
         for (rec.commands.items[first_command..]) |*command| {
-            const label: ?[]const u8 = switch (command.*) {
+            const optional_label: ?[]const u8 = switch (command.*) {
                 .begin_render_pass => |d| d.label,
                 .begin_compute_pass => |d| d.label,
                 else => continue,
             };
-            const span = classify(label orelse continue) orelse continue;
+            const label = optional_label orelse continue;
+            if (label.len == 0) continue;
             if (count >= max_spans) {
                 self.dropped_spans +|= 1;
                 continue;
@@ -218,7 +253,7 @@ pub const Timing = struct {
                 .begin_compute_pass => |*d| d.timestamps = stamps,
                 else => unreachable,
             }
-            slot.spans[count] = span;
+            slot.labels[count] = .init(label);
             count += 1;
         }
         if (count == 0) return;

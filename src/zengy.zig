@@ -105,6 +105,8 @@ pub const diagnostics = struct {
     pub const logging = @import("log");
     /// Runtime development diagnostics.
     pub const tools = @import("dev_tools");
+    /// Optional plugin that records frames and publishes engine metrics.
+    pub const observability = @import("observability");
 };
 /// Serialization formats.
 pub const serialization = struct {

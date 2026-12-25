@@ -35,6 +35,7 @@ const ecs_filtered_query_bench = @import("ecs_filtered_query.zig");
 const component_hook_churn_bench = @import("component_hook_churn.zig");
 const cell_streaming_bench = @import("cell_streaming.zig");
 const prism_pass_graph_bench = @import("prism_pass_graph.zig");
+const prism_draw_phase_bench = @import("prism_draw_phase.zig");
 const workload = @import("workload.zig");
 
 const Position = struct { x: f32 = 0, y: f32 = 0 };
@@ -474,6 +475,9 @@ pub fn main(init: std.process.Init) !void {
     allocation_counts.reset();
     try prism_pass_graph_bench.run(measured_allocator, io, options);
     workload.printAllocationStats("Prism pass graph", &allocation_counts);
+    allocation_counts.reset();
+    try prism_draw_phase_bench.run(measured_allocator, io, options);
+    workload.printAllocationStats("Prism draw phase", &allocation_counts);
 }
 
 fn runPluginCompositionBenchmarks(allocator: std.mem.Allocator, io: std.Io) !void {

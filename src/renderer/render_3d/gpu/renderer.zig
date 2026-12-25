@@ -107,12 +107,21 @@ pub const Renderer3D = struct {
     depth: ?DepthTarget = null,
     /// The world pass drew this frame, so gizmo depth tests have a populated depth buffer to load.
     world_drawn: bool = false,
-    /// The PBR renderer already drew the frame; the unlit pass then only reports the shared depth buffer.
+    /// The PBR renderer already drew the frame, so the unlit pass is skipped.
     pbr_rendered: bool = false,
+    /// Depth that gizmos are tested against, set through `offerPbrDepth`. Null when there is none; gizmos are then
+    /// drawn without occlusion.
+    pbr_depth: ?gpu.TextureViewHandle = null,
+    /// `pbr_depth` was decided by the view that gizmos are projected with, so other views no longer change it.
+    pbr_depth_final: bool = false,
+    /// `pbr_depth` of the frame being drawn, taken over by the world pass for the gizmo pass.
+    gizmo_scene_depth: ?gpu.TextureViewHandle = null,
 
     gizmo_view_proj: [16]f32 = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 },
     gizmo_line_width: f32 = 2.0,
     gizmo_depth_bias: f32 = 0.0,
+    gizmo_depth_runs: std.ArrayList(gizmos.GizmoLineRun) = .empty,
+    gizmo_xray_runs: std.ArrayList(gizmos.GizmoLineRun) = .empty,
     gizmo_depth_verts: std.ArrayList(gizmos.GizmoVertex) = .empty,
     gizmo_xray_verts: std.ArrayList(gizmos.GizmoVertex) = .empty,
     gizmo_solid_verts: std.ArrayList(gizmos.GizmoVertex) = .empty,
@@ -129,6 +138,8 @@ pub const Renderer3D = struct {
         self.queued.deinit(self.allocator);
         self.uniform_scratch.deinit(self.allocator);
         self.texture_groups.deinit(self.allocator);
+        self.gizmo_depth_runs.deinit(self.allocator);
+        self.gizmo_xray_runs.deinit(self.allocator);
         self.gizmo_depth_verts.deinit(self.allocator);
         self.gizmo_xray_verts.deinit(self.allocator);
         self.gizmo_solid_verts.deinit(self.allocator);
@@ -295,6 +306,10 @@ pub const Renderer3D = struct {
         self.gizmo_depth_verts.clearRetainingCapacity();
         self.gizmo_xray_verts.clearRetainingCapacity();
         self.gizmo_solid_verts.clearRetainingCapacity();
+        self.gizmo_depth_runs.clearRetainingCapacity();
+        self.gizmo_xray_runs.clearRetainingCapacity();
+        try self.gizmo_depth_runs.appendSlice(self.allocator, params.depth_runs);
+        try self.gizmo_xray_runs.appendSlice(self.allocator, params.xray_runs);
         try self.gizmo_depth_verts.appendSlice(self.allocator, depth_lines);
         try self.gizmo_xray_verts.appendSlice(self.allocator, xray_lines);
         try self.gizmo_solid_verts.appendSlice(self.allocator, solid_tris);
@@ -438,13 +453,34 @@ pub const Renderer3D = struct {
 
     // ----------------------------------------------------------- world pass
 
+    /// Called for each PBR view after it is drawn. `view_proj` is the camera matrix without jitter. The view that
+    /// gizmos are projected with decides; without one, the first view that covers the target does. `covers_target` is
+    /// false for smaller views, whose depth cannot be used, because attachments of a pass must have the same size.
+    pub fn offerPbrDepth(self: *Renderer3D, view_proj: [16]f32, depth: gpu.TextureViewHandle, covers_target: bool) void {
+        const candidate: ?gpu.TextureViewHandle = if (covers_target) depth else null;
+        if (std.mem.eql(f32, &view_proj, &self.gizmo_view_proj)) {
+            self.pbr_depth = candidate;
+            self.pbr_depth_final = true;
+        } else if (!self.pbr_depth_final and self.pbr_depth == null) {
+            self.pbr_depth = candidate;
+        }
+    }
+
+    /// Forgets the depth of the last PBR frame.
+    pub fn resetPbrDepth(self: *Renderer3D) void {
+        self.pbr_depth = null;
+        self.pbr_depth_final = false;
+    }
+
     fn renderWorld(self: *Renderer3D, input: *frame.FrameInput) !void {
         defer self.queued.clearRetainingCapacity();
         self.world_drawn = false;
+        self.gizmo_scene_depth = null;
         if (self.pbr_rendered) {
-            // A PBR frame replaces the unlit pass (as before); gizmos still depth-test against its depth buffer.
+            // A PBR frame replaces the unlit pass. It has a depth buffer of its own, which gizmos test against.
             self.pbr_rendered = false;
-            self.world_drawn = true;
+            self.gizmo_scene_depth = self.pbr_depth;
+            self.resetPbrDepth();
             return;
         }
         if (self.queued.items.len == 0) return;
@@ -483,6 +519,24 @@ pub const Renderer3D = struct {
 
     // ---------------------------------------------------------- gizmo passes
 
+    fn widestGizmoLine(self: *const Renderer3D) f32 {
+        var widest: f32 = if (self.gizmo_depth_runs.items.len + self.gizmo_xray_runs.items.len == 0) self.gizmo_line_width else 0;
+        for (self.gizmo_depth_runs.items) |run| widest = @max(widest, run.width);
+        for (self.gizmo_xray_runs.items) |run| widest = @max(widest, run.width);
+        return widest;
+    }
+
+    /// Expands `lines` with the width of each run. Vertices past the last run use the frame's `line_width`.
+    fn expandGizmoLines(self: *Renderer3D, lines: []const gizmos.GizmoVertex, runs: []const gizmos.GizmoLineRun, depth_bias: f32, input: *const frame.FrameInput) !void {
+        var rest = lines;
+        for (runs) |run| {
+            const n = @min(run.vertices, rest.len);
+            try gizmo_lines.appendExpandedGizmoQuads(self.allocator, &self.gizmo_quad_verts, rest[0..n], self.gizmo_view_proj, input.target.width, input.target.height, @max(run.width, 1), depth_bias);
+            rest = rest[n..];
+        }
+        try gizmo_lines.appendExpandedGizmoQuads(self.allocator, &self.gizmo_quad_verts, rest, self.gizmo_view_proj, input.target.width, input.target.height, self.gizmo_line_width, depth_bias);
+    }
+
     fn renderGizmos(self: *Renderer3D, input: *frame.FrameInput) !void {
         const depth_n = self.gizmo_depth_verts.items.len;
         const xray_n = self.gizmo_xray_verts.items.len;
@@ -498,15 +552,15 @@ pub const Renderer3D = struct {
         try ensureGizmoPipelines(gs, input.target.color_format);
 
         // Thick lines are expanded to screen-space quads and drawn with an identity matrix.
-        const thick = self.gizmo_line_width > 1.25;
+        const thick = self.widestGizmoLine() > 1.25;
         var depth_slice: []const gizmos.GizmoVertex = self.gizmo_depth_verts.items;
         var xray_slice: []const gizmos.GizmoVertex = self.gizmo_xray_verts.items;
         var draw_vp = self.gizmo_view_proj;
         if (thick) {
             self.gizmo_quad_verts.clearRetainingCapacity();
-            try gizmo_lines.appendExpandedGizmoQuads(self.allocator, &self.gizmo_quad_verts, self.gizmo_depth_verts.items, self.gizmo_view_proj, input.target.width, input.target.height, self.gizmo_line_width, self.gizmo_depth_bias);
+            try self.expandGizmoLines(self.gizmo_depth_verts.items, self.gizmo_depth_runs.items, self.gizmo_depth_bias, input);
             const depth_quads = self.gizmo_quad_verts.items.len;
-            try gizmo_lines.appendExpandedGizmoQuads(self.allocator, &self.gizmo_quad_verts, self.gizmo_xray_verts.items, self.gizmo_view_proj, input.target.width, input.target.height, self.gizmo_line_width, 0.0);
+            try self.expandGizmoLines(self.gizmo_xray_verts.items, self.gizmo_xray_runs.items, 0.0, input);
             depth_slice = self.gizmo_quad_verts.items[0..depth_quads];
             xray_slice = self.gizmo_quad_verts.items[depth_quads..];
             draw_vp = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -534,7 +588,7 @@ pub const Renderer3D = struct {
         try gs.device.writeBuffer(gs.gizmo_uniform_buffer, 0, uniforms[0 .. slot * 2]);
 
         const rec = input.recorder;
-        const depth_view = try self.ensureDepth(input.device, input.target.width, input.target.height);
+        const depth_view = self.gizmo_scene_depth orelse try self.ensureDepth(input.device, input.target.width, input.target.height);
         const depth_count: u32 = @intCast(depth_slice.len);
         const xray_count: u32 = @intCast(xray_slice.len);
         const solid_count: u32 = @intCast(self.gizmo_solid_verts.items.len);
@@ -544,7 +598,7 @@ pub const Renderer3D = struct {
             const attachments = [_]gpu.ColorAttachment{input.colorAttachment()};
             try rec.beginRenderPass(.{ .label = "gizmos depth", .color_attachments = &attachments, .depth = .{
                 .view = depth_view,
-                .depth_load = if (self.world_drawn) .load else .clear,
+                .depth_load = if (self.world_drawn or self.gizmo_scene_depth != null) .load else .clear,
             } });
             try rec.setRenderPipeline(gs.gizmo_pipelines[if (thick) 2 else 0].?);
             try rec.setBindGroup(0, gs.gizmo_uniform_group, &.{0});

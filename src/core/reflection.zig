@@ -25,6 +25,8 @@ pub const patch = @import("reflection/patch.zig");
 pub const codec = @import("reflection/codec.zig");
 /// Canonical property paths (`inventory.items[0].amount`) with escaping and length and depth limits.
 pub const path = @import("reflection/path.zig");
+/// JSON form of reflected values, for tools and network protocols.
+pub const json = @import("reflection/json.zig");
 
 pub const FieldType = enum {
     bool_t,
@@ -95,6 +97,60 @@ pub const FieldDescriptor = struct {
     /// memory, and decoded components restore it to `default_value`. Native transient and
     /// `serialize = false` fields are registered this way.
     persisted: bool = true,
+    /// Presentation and edit rules, for tools. It is not part of the layout: registering the same fields with other
+    /// metadata returns the existing schema unchanged.
+    metadata: FieldInfo = .{},
+};
+
+/// Runtime form of a field's `native.FieldMetadata` and `native.FieldPolicy`. Schemas registered through the C ABI or
+/// scripting may leave it at its defaults. The registry copies the strings.
+pub const FieldInfo = struct {
+    /// Text that a UI shows instead of the field name.
+    label: ?[]const u8 = null,
+    /// Unit shown next to the value, such as `m/s`.
+    units: ?[]const u8 = null,
+    /// Display bounds. They never reject a value.
+    range: ?native.FieldMetadata.Range = null,
+    /// Inclusive bounds that `TypeRegistry.setFieldChecked` enforces.
+    min: ?f64 = null,
+    max: ?f64 = null,
+    /// `setFieldChecked` refuses fields that are read-only or not editable.
+    read_only: bool = false,
+    editable: bool = true,
+    /// False when the declaration does not mark the field `script_visible`. Remote tools must not show or change such
+    /// a field. Schemas without a native declaration have no visibility rules, so their fields stay visible.
+    remote_visible: bool = true,
+    /// Names of an `enum_u32_t` field's values. Empty when they are unknown.
+    enum_values: []const EnumValue = &.{},
+
+    pub const EnumValue = struct { name: []const u8, value: u32 };
+
+    fn clone(self: FieldInfo, allocator: std.mem.Allocator) !FieldInfo {
+        var copy = self;
+        copy.label = if (self.label) |text| try allocator.dupe(u8, text) else null;
+        errdefer if (copy.label) |text| allocator.free(text);
+        copy.units = if (self.units) |text| try allocator.dupe(u8, text) else null;
+        errdefer if (copy.units) |text| allocator.free(text);
+        const values = try allocator.alloc(EnumValue, self.enum_values.len);
+        var built: usize = 0;
+        errdefer {
+            for (values[0..built]) |entry| allocator.free(entry.name);
+            allocator.free(values);
+        }
+        for (self.enum_values) |entry| {
+            values[built] = .{ .name = try allocator.dupe(u8, entry.name), .value = entry.value };
+            built += 1;
+        }
+        copy.enum_values = values;
+        return copy;
+    }
+
+    fn deinit(self: FieldInfo, allocator: std.mem.Allocator) void {
+        if (self.label) |text| allocator.free(text);
+        if (self.units) |text| allocator.free(text);
+        for (self.enum_values) |entry| allocator.free(entry.name);
+        allocator.free(self.enum_values);
+    }
 };
 
 pub const SchemaId = u64;
@@ -522,6 +578,7 @@ pub const TypeRegistry = struct {
             self.allocator.free(schema.namespace);
             self.allocator.free(schema.name);
             for (schema.fields) |f| {
+                f.metadata.deinit(self.allocator);
                 self.allocator.free(f.name);
             }
             self.allocator.free(schema.fields);
@@ -619,6 +676,7 @@ pub const TypeRegistry = struct {
         var initialized_fields: usize = 0;
         errdefer {
             for (fields[0..initialized_fields]) |f| {
+                f.metadata.deinit(self.allocator);
                 self.allocator.free(f.name);
             }
         }
@@ -632,12 +690,14 @@ pub const TypeRegistry = struct {
             cursor = std.mem.alignForward(usize, cursor, f_align);
 
             const fname_copy = try self.allocator.dupe(u8, f.name);
+            errdefer self.allocator.free(fname_copy);
             fields[i] = .{
                 .name = fname_copy,
                 .field_type = f.field_type,
                 .offset = cursor,
                 .default_value = f.default_value,
                 .persisted = f.persisted,
+                .metadata = try f.metadata.clone(self.allocator),
             };
             initialized_fields += 1;
             cursor += f.field_type.byteSize();
@@ -776,7 +836,10 @@ pub const TypeRegistry = struct {
     fn freeSchemaEntry(self: *TypeRegistry, schema: ComponentSchema) void {
         self.allocator.free(schema.namespace);
         self.allocator.free(schema.name);
-        for (schema.fields) |f| self.allocator.free(f.name);
+        for (schema.fields) |f| {
+            f.metadata.deinit(self.allocator);
+            self.allocator.free(f.name);
+        }
         self.allocator.free(schema.fields);
     }
 
@@ -1124,6 +1187,42 @@ pub const TypeRegistry = struct {
             return;
         }
         return error.FieldNotFound;
+    }
+
+    /// `setField` for tools: also refuses fields that are read-only (`ReadOnlyField`) or not editable (`NotEditable`),
+    /// numbers outside `min` and `max` or not finite (`OutOfRange`), and unknown enum values (`UnknownVariant`).
+    /// `bytes` is unchanged on error.
+    pub fn setFieldChecked(schema: ComponentSchema, bytes: []u8, field_name: []const u8, value: FieldValue) !void {
+        const field = for (schema.fields) |*candidate| {
+            if (std.mem.eql(u8, candidate.name, field_name)) break candidate;
+        } else return error.FieldNotFound;
+        const rules = field.metadata;
+        if (rules.read_only) return error.ReadOnlyField;
+        if (!rules.editable) return error.NotEditable;
+        const number: ?f64 = switch (value) {
+            .i32_t => |v| @floatFromInt(v),
+            .i64_t => |v| @floatFromInt(v),
+            .u32_t => |v| @floatFromInt(v),
+            .u64_t => |v| @floatFromInt(v),
+            .f32_t => |v| v,
+            .f64_t => |v| v,
+            else => null,
+        };
+        if (number) |v| {
+            if (!std.math.isFinite(v)) return error.OutOfRange;
+            if (rules.min) |lo| if (v < lo) return error.OutOfRange;
+            if (rules.max) |hi| if (v > hi) return error.OutOfRange;
+        }
+        switch (value) {
+            inline .vec2_t, .vec3_t, .vec4_t => |v| for (v) |component| if (!std.math.isFinite(component)) return error.OutOfRange,
+            .enum_u32_t => |v| if (rules.enum_values.len > 0) {
+                for (rules.enum_values) |entry| {
+                    if (entry.value == v) break;
+                } else return error.UnknownVariant;
+            },
+            else => {},
+        }
+        try setField(schema, bytes, field_name, value);
     }
 
     pub fn getField(schema: ComponentSchema, bytes: []const u8, field_name: []const u8) !FieldValue {

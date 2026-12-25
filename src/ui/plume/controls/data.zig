@@ -27,13 +27,18 @@ pub const TableOptions = struct {
     level: theme.SurfaceLevel = .base,
 };
 
+/// Columns a `table` can hold.
+pub const max_columns = 16;
+/// Rows a `table` can hold; larger data sets belong in a virtualized list.
+pub const max_rows = 128;
+
 /// Handles for a sortable, scrollable, customizable `Table` / `DataGrid` (up to 8 columns, 32 rows).
 pub const TableHandles = struct {
     root: usize,
     scroll_idx: usize,
-    header_btns: [8]?ui_core.UiNodeId = @splat(null),
-    row_nodes: [32]?ui_core.UiNodeId = @splat(null),
-    cell_nodes: [32][8]?ui_core.UiNodeId = @splat(@as([8]?ui_core.UiNodeId, @splat(null))),
+    header_btns: [max_columns]?ui_core.UiNodeId = @splat(null),
+    row_nodes: [max_rows]?ui_core.UiNodeId = @splat(null),
+    cell_nodes: [max_rows][max_columns]?ui_core.UiNodeId = @splat(@as([max_columns]?ui_core.UiNodeId, @splat(null))),
     col_count: usize = 0,
     row_count: usize = 0,
     sort_col: ?usize = null,
@@ -53,6 +58,8 @@ pub fn table(
     opts: TableOptions,
     tag: []const u8,
 ) !TableHandles {
+    if (columns.len > max_columns) return error.TooManyColumns;
+    if (rows.len > max_rows) return error.TooManyRows;
     const level = opts.level;
     const hdr_lvl: theme.SurfaceLevel = if (level == .base) .higher else .highest;
     const root = try tree.createNode(parent, .{
@@ -63,7 +70,9 @@ pub fn table(
             .padding = 0,
             .gap = 0,
             .bg_color = th.color(.pane_body_bg, level),
+            .bg_ref = theme.ref(.pane_body_bg, level),
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -78,7 +87,9 @@ pub fn table(
             .gap = 6,
             .align_items = .center,
             .bg_color = th.color(.subpane_header_bg, hdr_lvl),
+            .bg_ref = theme.ref(.subpane_header_bg, hdr_lvl),
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 0, 0, 1, 0 },
         },
     });
@@ -86,8 +97,8 @@ pub fn table(
     var handles = TableHandles{
         .root = root,
         .scroll_idx = 0,
-        .col_count = @min(columns.len, 8),
-        .row_count = @min(rows.len, 32),
+        .col_count = columns.len,
+        .row_count = rows.len,
         .opts = opts,
     };
     for (0..handles.col_count) |ci| {
@@ -107,6 +118,7 @@ pub fn table(
                 .font_scale = theme.Metrics.font_small,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, hdr_lvl),
+                .text_ref = theme.ref(.text_main, hdr_lvl),
             },
         });
         const hid = tree.idOf(hb).?;
@@ -154,6 +166,7 @@ pub fn table(
                 .min_height = opts.body_height,
                 .padding = 0,
                 .bg_color = th.color(.scrollbar_bg, level),
+                .bg_ref = theme.ref(.scrollbar_bg, level),
             },
         });
         const thumb_idx = try tree.createNode(sb_idx, .{
@@ -169,6 +182,7 @@ pub fn table(
                 .padding = 0,
                 .corner_radii = rounded.RoundedCorners.all.toRadii(3.0),
                 .bg_color = th.color(.scrollbar_thumb, level),
+                .bg_ref = theme.ref(.scrollbar_thumb, level),
             },
         });
         _ = try mgr.attach(tree.idOf(sb_idx).?, "", .{
@@ -219,6 +233,7 @@ pub fn table(
                     .font_scale = theme.Metrics.font_small,
                     .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                     .text_color = th.color(.text_main, level),
+                    .text_ref = theme.ref(.text_main, level),
                 },
             });
             handles.cell_nodes[ri][ci] = tree.idOf(c_idx).?;
@@ -260,16 +275,20 @@ pub fn syncTable(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManager, th
                 while (j + 1 < tbl.row_count - i) : (j += 1) {
                     const a_txt = cellText(tree, tbl.cell_nodes[j][sort_c]);
                     const b_txt = cellText(tree, tbl.cell_nodes[j + 1][sort_c]);
-                    const ord = std.mem.order(u8, a_txt, b_txt);
+                    const ord = naturalOrder(a_txt, b_txt);
                     const swap = if (tbl.sort_asc) ord == .gt else ord == .lt;
                     if (swap) {
+                        if (tbl.selected_row) |sel| {
+                            if (sel == j) tbl.selected_row = j + 1 else if (sel == j + 1) tbl.selected_row = j;
+                        }
                         std.mem.swap(?ui_core.UiNodeId, &tbl.row_nodes[j], &tbl.row_nodes[j + 1]);
-                        std.mem.swap([8]?ui_core.UiNodeId, &tbl.cell_nodes[j], &tbl.cell_nodes[j + 1]);
+                        std.mem.swap([max_columns]?ui_core.UiNodeId, &tbl.cell_nodes[j], &tbl.cell_nodes[j + 1]);
                         std.mem.swap(usize, &children.items[j], &children.items[j + 1]);
                     }
                 }
             }
         }
+        tree.markLayoutDirty();
         for (0..tbl.col_count) |ci| {
             if (tbl.header_btns[ci]) |hid| {
                 if (tree.resolveId(hid)) |hi| {
@@ -300,6 +319,43 @@ pub fn syncTable(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManager, th
             }
         }
     }
+}
+
+/// Compares cell texts so digit runs order by value ("2" before "10").
+fn naturalOrder(a: []const u8, b: []const u8) std.math.Order {
+    const fa = cellNumber(a);
+    const fb = cellNumber(b);
+    if (fa != null and fb != null) return std.math.order(fa.?, fb.?);
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < a.len and j < b.len) {
+        if (std.ascii.isDigit(a[i]) and std.ascii.isDigit(b[j])) {
+            var ie = i;
+            while (ie < a.len and std.ascii.isDigit(a[ie])) ie += 1;
+            var je = j;
+            while (je < b.len and std.ascii.isDigit(b[je])) je += 1;
+            const na = std.mem.trimStart(u8, a[i..ie], "0");
+            const nb = std.mem.trimStart(u8, b[j..je], "0");
+            if (na.len != nb.len) return std.math.order(na.len, nb.len);
+            const ord = std.mem.order(u8, na, nb);
+            if (ord != .eq) return ord;
+            i = ie;
+            j = je;
+            continue;
+        }
+        const ca = std.ascii.toLower(a[i]);
+        const cb = std.ascii.toLower(b[j]);
+        if (ca != cb) return std.math.order(ca, cb);
+        i += 1;
+        j += 1;
+    }
+    return std.math.order(a.len - i, b.len - j);
+}
+
+/// Number in a cell, or null for other text. "nan" is text, because NaN has no place in an order.
+fn cellNumber(text: []const u8) ?f64 {
+    const value = std.fmt.parseFloat(f64, text) catch return null;
+    return if (std.math.isNan(value)) null else value;
 }
 
 fn cellText(tree: *const ui_core.UiTree, maybe_id: ?ui_core.UiNodeId) []const u8 {

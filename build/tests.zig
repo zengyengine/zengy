@@ -34,6 +34,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const gizmos_mod = mods.gizmos_mod;
     const shapes_mod = mods.shapes_mod;
     const dev_tools_mod = mods.dev_tools_mod;
+    const observability_mod = mods.observability_mod;
     const picking_mod = mods.picking_mod;
     const log_mod = mods.log_mod;
     const zaudio_pkg_mod = mods.zaudio_pkg_mod;
@@ -297,6 +298,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, core_tests_step, "src/core/tests/entity_clone_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
+    addModuleTest(b, core_tests_step, "src/core/tests/introspection_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
     addModuleTest(b, core_tests_step, "src/core/tests/schedule_inspect_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
@@ -412,6 +416,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // Backend-neutral GPU contract: handle pools, command recorder and format helpers.
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/gpu.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/frame.zig", target, optimize, false, &.{}, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/gpu/extension_resources.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/tests/graphics_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "window", .mod = window_mod },
@@ -486,6 +491,15 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "ui_widgets", .mod = ui_widgets_mod },
         .{ .name = "ui_plume", .mod = ui_plume_mod },
         .{ .name = "testing_sdk", .mod = testing_sdk_mod },
+    }, null);
+
+    addModuleTest(b, ui_tests_step, "src/ui/plume/tests/plume_regression_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "window", .mod = window_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
+        .{ .name = "ui_core", .mod = ui_core_mod },
+        .{ .name = "ui_widgets", .mod = ui_widgets_mod },
+        .{ .name = "ui_plume", .mod = ui_plume_mod },
     }, null);
 
     addModuleTest(b, scripting_tests_step, "src/scripting/tests/scripting_host_tests.zig", target, optimize, false, &.{
@@ -678,6 +692,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
     }, null);
 
+    // Has no dependencies, so its in-file test runs with the file as root.
+    addModuleTest(b, rendering_tests_step, "src/renderer/gizmos/stroke_font.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gizmos/tests/gizmos_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "camera", .mod = camera_mod },
@@ -707,6 +723,18 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, test_step, "src/diagnostics/tests/dev_tools_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "dev_tools", .mod = dev_tools_mod },
+    }, null);
+
+    // The observability example is a test root as well.
+    addModuleTest(b, test_step, "examples/observability/main.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "observability", .mod = observability_mod },
+    }, null);
+    addModuleTest(b, test_step, "src/diagnostics/tests/observability_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "dev_tools", .mod = dev_tools_mod },
+        .{ .name = "assets", .mod = assets_mod },
+        .{ .name = "observability", .mod = observability_mod },
     }, null);
 
     addModuleTest(b, rendering_tests_step, "src/interaction/picking/tests/picking_tests.zig", target, optimize, false, &.{
@@ -754,6 +782,16 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, rendering_tests_step, "src/renderer/prism/tests/render_pass_graph_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "prism", .mod = prism_mod },
+    }, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/prism/tests/render_extension_hooks_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "prism", .mod = prism_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
+    }, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/prism/tests/render_extension_graph_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "prism", .mod = prism_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
     }, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/material_layout.zig", target, optimize, false, &.{}, null);
 
@@ -807,6 +845,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         "src/renderer/render_3d/gpu/pbr/screen_transport.zig",
     }) |path| addModuleTest(b, rendering_tests_step, path, target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/gpu/pbr/gpu_timing.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
         .{ .name = "graphics", .mod = graphics_mod },
     }, null);
     addModuleTest(b, rendering_tests_step, "src/testing/render_regression.zig", target, optimize, false, &.{

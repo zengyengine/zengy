@@ -112,6 +112,24 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     fog_of_war_mod.addImport("graphics", graphics_mod);
     fog_of_war_mod.addImport("prism", prism_mod);
 
+    // GPU-first, standalone visual plugin: compute simulation + HDR instanced render.
+    const vfx_lab_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/vfx-lab/plugin.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    vfx_lab_mod.addImport("engine", engine_mod);
+    vfx_lab_mod.addImport("graphics", graphics_mod);
+    vfx_lab_mod.addImport("prism", prism_mod);
+    const effects_gallery_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/effects-gallery/plugin.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    effects_gallery_mod.addImport("engine", engine_mod);
+    effects_gallery_mod.addImport("graphics", graphics_mod);
+    effects_gallery_mod.addImport("prism", prism_mod);
+
     const advanced_navigation_tests = addHeadlessPluginExample(
         b,
         target,
@@ -175,6 +193,21 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_headless = b.addRunArtifact(headless_exe);
     const run_headless_step = b.step("run-headless", "Run the headless ECS example (1000 entities)");
     run_headless_step.dependOn(&run_headless.step);
+
+    // Metrics, profiling and inspection of a headless app.
+    const observability_example_mod = b.createModule(.{
+        .root_source_file = b.path("examples/observability/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    observability_example_mod.addImport("engine", engine_mod);
+    observability_example_mod.addImport("observability", mods.observability_mod);
+    const observability_exe = b.addExecutable(.{ .name = "observability", .root_module = observability_example_mod });
+    b.installArtifact(observability_exe);
+    const run_observability = b.addRunArtifact(observability_exe);
+    run_observability.addPassthruArgs();
+    const run_observability_step = b.step("run-observability", "Run the headless metrics and profiling example");
+    run_observability_step.dependOn(&run_observability.step);
 
     // Native reflection example (A01): declarations, validated patches and the versioned codec.
     const reflection_mod = b.createModule(.{
@@ -443,7 +476,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             b.getInstallStep().dependOn(&install_sdl3_dll.step);
         }
     }
-        const run_visual_hello = addVisualRun(b, target, visual_hello_exe, wgpu_missing);
+    const run_visual_hello = addVisualRun(b, target, visual_hello_exe, wgpu_missing);
     const run_visual_hello_step = b.step("run-visual-hello", "Open the native SDL3 hello window (D1)");
     run_visual_hello_step.dependOn(&run_visual_hello.step);
 
@@ -577,6 +610,72 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         fog_gpu_test_step.dependOn(&b.addRunArtifact(fog_gpu_tests).step);
     }
     gpu_test_step.dependOn(fog_gpu_test_step);
+    // Real-adapter integration test for external compute + HDR instancing.
+    const vfx_gpu_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/vfx-lab/gpu_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    vfx_gpu_test_mod.addImport("engine", engine_mod);
+    vfx_gpu_test_mod.addImport("graphics", graphics_mod);
+    vfx_gpu_test_mod.addImport("prism", prism_mod);
+    vfx_gpu_test_mod.addImport("wgpu_gpu", wgpu_gpu_mod);
+    vfx_gpu_test_mod.addImport("gpu_3d", gpu_3d_mod);
+    vfx_gpu_test_mod.addImport("render_3d", render_3d_mod);
+    vfx_gpu_test_mod.addImport("vfx_lab", vfx_lab_mod);
+    const vfx_gpu_tests = b.addTest(.{ .root_module = vfx_gpu_test_mod });
+    const vfx_gpu_test_step = b.step("test-vfx-lab-gpu", "Validate external compute-to-HDR instancing on a real GPU");
+    if (target.result.os.tag == .windows) {
+        const install_vfx_gpu_tests = b.addInstallArtifact(vfx_gpu_tests, .{ .dest_sub_path = "vfx-lab-gpu-tests.exe" });
+        const run_vfx_gpu_tests = b.addSystemCommand(&.{"zig-out/bin/vfx-lab-gpu-tests.exe"});
+        run_vfx_gpu_tests.setCwd(b.path("."));
+        run_vfx_gpu_tests.step.dependOn(&install_vfx_gpu_tests.step);
+        run_vfx_gpu_tests.step.dependOn(&wgpu_dll.step);
+        if (b.lazyDependency("sdl3_win64", .{})) |sdl3_win64| {
+            const install_sdl = b.addInstallBinFile(sdl3_win64.path("SDL3.dll"), "SDL3.dll");
+            run_vfx_gpu_tests.step.dependOn(&install_sdl.step);
+        }
+        vfx_gpu_test_step.dependOn(&run_vfx_gpu_tests.step);
+    } else {
+        vfx_gpu_test_step.dependOn(&b.addRunArtifact(vfx_gpu_tests).step);
+    }
+    gpu_test_step.dependOn(vfx_gpu_test_step);
+    const gallery_gpu_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/effects-gallery/gpu_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    gallery_gpu_test_mod.addImport("engine", engine_mod);
+    gallery_gpu_test_mod.addImport("graphics", graphics_mod);
+    gallery_gpu_test_mod.addImport("prism", prism_mod);
+    gallery_gpu_test_mod.addImport("wgpu_gpu", wgpu_gpu_mod);
+    gallery_gpu_test_mod.addImport("gpu_3d", gpu_3d_mod);
+    gallery_gpu_test_mod.addImport("render_3d", render_3d_mod);
+    gallery_gpu_test_mod.addImport("effects_gallery", effects_gallery_mod);
+    const gallery_gpu_tests = b.addTest(.{ .root_module = gallery_gpu_test_mod });
+    const gallery_gpu_test_step = b.step("test-effects-gallery-gpu", "Validate the public-API effect gallery pixels on a real GPU");
+    if (target.result.os.tag == .windows) {
+        const install_gallery_gpu_tests = b.addInstallArtifact(gallery_gpu_tests, .{ .dest_sub_path = "effects-gallery-gpu-tests.exe" });
+        const run_gallery_gpu_tests = b.addSystemCommand(&.{"zig-out/bin/effects-gallery-gpu-tests.exe"});
+        run_gallery_gpu_tests.setCwd(b.path("."));
+        run_gallery_gpu_tests.step.dependOn(&install_gallery_gpu_tests.step);
+        run_gallery_gpu_tests.step.dependOn(&wgpu_dll.step);
+        if (b.lazyDependency("sdl3_win64", .{})) |sdl3_win64| {
+            const install_sdl = b.addInstallBinFile(sdl3_win64.path("SDL3.dll"), "SDL3.dll");
+            run_gallery_gpu_tests.step.dependOn(&install_sdl.step);
+        }
+        gallery_gpu_test_step.dependOn(&run_gallery_gpu_tests.step);
+    } else {
+        gallery_gpu_test_step.dependOn(&b.addRunArtifact(gallery_gpu_tests).step);
+    }
+    gpu_test_step.dependOn(gallery_gpu_test_step);
+    // Compile the full GPU integration test in the normal WGPU example build.
+    // Hosted Windows runners may not have a working native GPU adapter, but
+    // compiler/type errors in the test fixture must still fail CI.
+    wgpu_examples_step.dependOn(&vfx_gpu_tests.step);
+    wgpu_examples_step.dependOn(&gallery_gpu_tests.step);
 
     const visual_wgpu_mod = b.createModule(.{
         .root_source_file = b.path("examples/visual-wgpu/main.zig"),
@@ -688,6 +787,34 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_visual_plume = addVisualRun(b, target, visual_plume_exe, wgpu_missing);
     const run_visual_plume_step = b.step("run-visual-plume", "Open the native SDL3 Plume Widget Gallery demo");
     run_visual_plume_step.dependOn(&run_visual_plume.step);
+
+    // Plume editor shell: docking and the editor widget set. Run with `zig build run-visual-plume-editor`.
+    const visual_plume_editor_mod = b.createModule(.{
+        .root_source_file = b.path("examples/visual-plume-editor/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    visual_plume_editor_mod.addImport("engine", engine_mod);
+    visual_plume_editor_mod.addImport("zengy", mods.zengy_mod);
+    visual_plume_editor_mod.addImport("window", window_mod);
+    visual_plume_editor_mod.addImport("window_sdl3", window_sdl3_mod);
+    visual_plume_editor_mod.addImport("graphics", graphics_mod);
+    visual_plume_editor_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
+    visual_plume_editor_mod.addImport("draw_2d", draw_2d_mod);
+    visual_plume_editor_mod.addImport("ui_core", ui_core_mod);
+    visual_plume_editor_mod.addImport("ui_widgets", ui_widgets_mod);
+    visual_plume_editor_mod.addImport("ui_plume", ui_plume_mod);
+
+    const visual_plume_editor_exe = b.addExecutable(.{
+        .name = "visual-plume-editor",
+        .root_module = visual_plume_editor_mod,
+    });
+    if (wgpu_missing) |fail| visual_plume_editor_exe.step.dependOn(&fail.step) else b.installArtifact(visual_plume_editor_exe);
+
+    const run_visual_plume_editor = addVisualRun(b, target, visual_plume_editor_exe, wgpu_missing);
+    const run_visual_plume_editor_step = b.step("run-visual-plume-editor", "Open the Plume editor widgets demo");
+    run_visual_plume_editor_step.dependOn(&run_visual_plume_editor.step);
 
     if (integrations) |ext| {
         // Visual UI hello (D4): UiTree, ui_markup, font atlas text, click, textbox & clipping. Run with `zig build run-visual-ui`.
@@ -1250,6 +1377,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     visual_prism_mod.addImport("dev_tools", dev_tools_mod);
     visual_prism_mod.addImport("prism", prism_mod);
     visual_prism_mod.addImport("fog_of_war", fog_of_war_mod);
+    visual_prism_mod.addImport("vfx_lab", vfx_lab_mod);
+    visual_prism_mod.addImport("effects_gallery", effects_gallery_mod);
     visual_prism_mod.addImport("helios", helios_mod);
 
     const visual_prism_exe = b.addExecutable(.{
@@ -1262,8 +1391,19 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_visual_prism_step = b.step("run-visual-prism", "Open the Visual Prism Stage 01+02 Showcase");
     run_visual_prism_step.dependOn(&run_visual_prism.step);
 
+    // Same existing world, optional GPU VFX plugin enabled for physical GPU visual review.
+    const run_visual_vfx = addVisualRun(b, target, visual_prism_exe, wgpu_missing);
+    run_visual_vfx.setEnvironmentVariable("ZENGY_VISUAL_VFX", "1");
+    const run_visual_vfx_step = b.step("run-visual-vfx", "View the GPU compute and instanced HDR energy trail plugin");
+    run_visual_vfx_step.dependOn(&run_visual_vfx.step);
+
+    const run_visual_gallery = addVisualRun(b, target, visual_prism_exe, wgpu_missing);
+    run_visual_gallery.setEnvironmentVariable("ZENGY_VISUAL_GALLERY", "1");
+    const run_visual_gallery_step = b.step("run-visual-gallery", "View the ribbon, emitter, beam and shockwave example plugins");
+    run_visual_gallery_step.dependOn(&run_visual_gallery.step);
+
     // Builds and installs only the examples already running on wgpu (plus runtime DLLs), without the SDL GPU ones.
-    for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_pbr_exe, visual_city_exe, visual_prism_exe, visual_custom_mat_exe }) |exe| {
+    for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_plume_editor_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_pbr_exe, visual_city_exe, visual_prism_exe, visual_custom_mat_exe }) |exe| {
         wgpu_examples_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
     if (wgpu_present and target.result.os.tag == .windows) {

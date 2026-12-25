@@ -14,6 +14,8 @@ const engine = @import("engine");
 
 /// Backend-neutral GPU resource, pipeline and command contract implemented by providers.
 pub const gpu = @import("gpu.zig");
+/// Per-plugin GPU resource scope with reverse-order destruction and explicit device loss.
+pub const extension_resources = @import("extension_resources.zig");
 
 /// Stable module owner identifier used when registering graphics services.
 pub const MODULE_OWNER_ID: u64 = 2002;
@@ -341,6 +343,35 @@ fn stopModule(raw_app: *anyopaque) void {
     app.scheduler.render_extract_enabled = false;
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
     _ = app.resources.remove(GraphicsDeviceService);
+}
+
+/// Publishes the live GPU resources of `service` as `gpu/*` metrics when the app has a `MetricsRegistry`.
+/// Device providers call it from their module start and call `MetricsRegistry.unregisterByOwner(owner_id)` in stop.
+pub fn attachMetrics(app: *engine.App, service: *GraphicsDeviceService, owner_id: u64) !void {
+    const registry = app.resources.get(engine.MetricsRegistry) orelse return;
+    try registry.addSource(.{ .context = service, .owner_id = owner_id, .min_interval_s = metrics_interval_s, .sample = sampleMetrics });
+}
+
+/// Providers count their live objects by visiting them, so `sampleMetrics` does not run each frame.
+const metrics_interval_s = 0.25;
+
+fn sampleMetrics(context: *anyopaque, registry: *engine.MetricsRegistry) void {
+    const service: *GraphicsDeviceService = @ptrCast(@alignCast(context));
+    const device = service.gpu_device orelse return;
+    const usage = device.resourceUsage() orelse return;
+    // Metrics registered at run time belong to the application, so they outlive a provider that is replaced.
+    const values = .{
+        .{ "gpu/buffers", .count, usage.buffers },
+        .{ "gpu/buffer_memory", .bytes, usage.buffer_bytes },
+        .{ "gpu/textures", .count, usage.textures },
+        .{ "gpu/texture_memory", .bytes, usage.texture_bytes },
+        .{ "gpu/render_pipelines", .count, usage.render_pipelines },
+        .{ "gpu/compute_pipelines", .count, usage.compute_pipelines },
+        .{ "gpu/bind_groups", .count, usage.bind_groups },
+    };
+    inline for (values) |entry| {
+        if (registry.getOrRegister(.{ .name = entry[0], .unit = entry[1] })) |id| registry.recordCount(id, entry[2]) else |_| {}
+    }
 }
 
 /// Returns the `official.graphics` `engine.Module` descriptor providing `"engine.graphics.device/1"`.

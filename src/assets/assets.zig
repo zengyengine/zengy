@@ -520,6 +520,8 @@ pub const AssetRequest = struct {
     owner_identity: ?OwnerTaskIdentity = null,
     secondary_owner_id: u64 = 0,
     pending_owned: bool = true,
+    /// Load clock at creation; see `AssetService.load_clock`.
+    started_ns: ?u64 = null,
 
     /// Returns the request state without waiting for worker completion.
     pub fn state(self: *const AssetRequest) AssetRequestState {
@@ -593,6 +595,7 @@ pub const AssetRequest = struct {
         try self.task.deinit();
         self.result_handle = handle;
         self.state_cache = .loaded;
+        self.service.finishLoadTiming(self.started_ns);
         return handle;
     }
 
@@ -729,6 +732,64 @@ pub const AssetService = struct {
     next_owner_generation: u64 = 1,
     hot_reload_cursor: usize = 0,
     owner_task_groups: std.AutoHashMapUnmanaged(u64, OwnerTaskGroup),
+    /// Clock used to time loads. Null, the default, measures nothing. The module sets it when the app has metrics.
+    load_clock: ?engine.profiling.Clock = null,
+    timed_loads: u64 = 0,
+    timed_load_ns: u64 = 0,
+    last_load_ns: u64 = 0,
+
+    /// Totals since creation. `load_ns` covers loads that finished while `load_clock` was set. A load includes the
+    /// dependencies it loads itself, and an asynchronous request includes the wait until `complete`.
+    pub const Statistics = struct {
+        live: usize,
+        ready: usize,
+        /// Imports and loads currently in flight.
+        pending: usize,
+        added: u64,
+        modified: u64,
+        removed: u64,
+        failed: u64,
+        timed_loads: u64,
+        load_ns: u64,
+        last_load_ns: u64,
+    };
+
+    /// Counts assets and lifecycle events. Walks every slot, so call it at a diagnostic rate.
+    pub fn statistics(self: *const AssetService) Statistics {
+        var live: usize = 0;
+        var ready: usize = 0;
+        for (self.assets.items) |*slot| {
+            if (!slot.alive) continue;
+            live += 1;
+            if (slot.load_state == .ready) ready += 1;
+        }
+        const emitted = &self.event_queue.emitted;
+        return .{
+            .live = live,
+            .ready = ready,
+            .pending = self.pending_imports.count(),
+            .added = emitted.get(.added),
+            .modified = emitted.get(.modified),
+            .removed = emitted.get(.removed),
+            .failed = emitted.get(.failed),
+            .timed_loads = self.timed_loads,
+            .load_ns = self.timed_load_ns,
+            .last_load_ns = self.last_load_ns,
+        };
+    }
+
+    fn loadClockNow(self: *const AssetService) ?u64 {
+        const clock = self.load_clock orelse return null;
+        return clock.now(clock.context);
+    }
+
+    fn finishLoadTiming(self: *AssetService, started_ns: ?u64) void {
+        const started = started_ns orelse return;
+        const now = self.loadClockNow() orelse return;
+        self.last_load_ns = now -| started;
+        self.timed_loads += 1;
+        self.timed_load_ns +|= self.last_load_ns;
+    }
 
     /// Initializes an empty `AssetService` and its source, loader, processor, and codec registries.
     pub fn init(allocator: std.mem.Allocator) AssetService {
@@ -1292,6 +1353,8 @@ pub const AssetService = struct {
             if (self.in_flight_uris.contains(base_uri)) {
                 return error.CyclicAssetDependency;
             }
+            const load_started = self.loadClockNow();
+            defer self.finishLoadTiming(load_started);
             const in_flight_key = try self.allocator.dupe(u8, base_uri);
             var in_flight_inserted = false;
             errdefer if (!in_flight_inserted) self.allocator.free(in_flight_key);
@@ -1795,6 +1858,7 @@ pub const AssetService = struct {
             .source_hash = std.hash.Wyhash.hash(0, raw_source),
             .task = task,
             .pending_token = token,
+            .started_ns = self.loadClockNow(),
             .owner_identity = owner_identity,
         };
     }
@@ -1918,6 +1982,7 @@ pub const AssetService = struct {
                 .source_hash = 0,
                 .task = task,
                 .pending_token = token,
+                .started_ns = self.loadClockNow(),
                 .owner_identity = owner_identity,
                 .secondary_owner_id = secondary_owner_id,
             };
@@ -1980,6 +2045,7 @@ pub const AssetService = struct {
             .source_hash = 0,
             .task = task,
             .pending_token = token,
+            .started_ns = self.loadClockNow(),
             .owner_identity = owner_identity,
             .secondary_owner_id = secondary_owner_id,
         };
@@ -3557,8 +3623,42 @@ fn buildModule(raw_app: *anyopaque) !void {
     });
 }
 
+fn startModule(raw_app: *anyopaque) !void {
+    const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    const registry = app.resources.get(engine.MetricsRegistry) orelse return;
+    const service = app.resources.get(AssetService).?;
+    try registry.addSource(.{ .context = service, .owner_id = MODULE_OWNER_ID, .min_interval_s = metrics_interval_s, .sample = sampleMetrics });
+    service.load_clock = .system;
+}
+
+/// `sampleMetrics` visits every asset slot, so it does not run each frame.
+const metrics_interval_s = 0.25;
+
+fn sampleMetrics(context: *anyopaque, registry: *engine.MetricsRegistry) void {
+    const service: *AssetService = @ptrCast(@alignCast(context));
+    const stats = service.statistics();
+    const publish = struct {
+        registry: *engine.MetricsRegistry,
+        fn put(self: @This(), name: []const u8, unit: engine.metrics.MetricUnit, value: f64) void {
+            // A metric that cannot be registered is skipped; measuring must not stop the frame.
+            const id = self.registry.getOrRegister(.{ .name = name, .unit = unit, .owner_id = MODULE_OWNER_ID }) catch return;
+            self.registry.record(id, value);
+        }
+    }{ .registry = registry };
+    publish.put("assets/live", .count, @floatFromInt(stats.live));
+    publish.put("assets/ready", .count, @floatFromInt(stats.ready));
+    publish.put("assets/pending", .count, @floatFromInt(stats.pending));
+    publish.put("assets/failures", .count, @floatFromInt(stats.failed));
+    publish.put("assets/last_load_time", .milliseconds, @as(f64, @floatFromInt(stats.last_load_ns)) / 1e6);
+    if (stats.timed_loads > 0) {
+        const total: f64 = @floatFromInt(stats.load_ns);
+        publish.put("assets/average_load_time", .milliseconds, total / @as(f64, @floatFromInt(stats.timed_loads)) / 1e6);
+    }
+}
+
 fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    if (app.resources.get(engine.MetricsRegistry)) |registry| _ = registry.unregisterByOwner(MODULE_OWNER_ID);
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
     _ = app.resources.remove(AssetService);
 }
@@ -3572,6 +3672,7 @@ pub fn module() engine.Module {
             .provides_capabilities = &.{"engine.assets/1"},
         },
         .build = buildModule,
+        .start = startModule,
         .stop = stopModule,
     };
 }

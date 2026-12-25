@@ -12,7 +12,7 @@ const engine = @import("engine");
 pub const MODULE_OWNER_ID: u64 = 2042;
 
 /// Maximum number of render passes recorded per frame.
-pub const MAX_PASSES: usize = 24;
+pub const MAX_PASSES: usize = 64;
 
 /// Number of recent frame durations retained in the rolling history buffer.
 pub const HISTORY_CAP: usize = 120;
@@ -32,6 +32,8 @@ pub const PassCategory = enum(u8) {
     motion_blur = 10,
     depth_of_field = 11,
     screen_transport = 12,
+    /// Passes without an engine category, such as those of plugins, reported under their own label.
+    external = 13,
 };
 
 /// Single pass timing entry for one frame.
@@ -67,6 +69,8 @@ pub const FrameSubmissionStats = struct {
     visible_objects: u32 = 0,
     /// Indexed draw calls recorded by the lit pass.
     recorded_draw_calls: u32 = 0,
+    /// Triangles submitted by the lit pass, counting every instance.
+    submitted_triangles: u64 = 0,
     /// Compatible opaque groups recorded with instancing.
     instanced_batches: u32 = 0,
     /// Objects submitted across instanced groups.
@@ -216,8 +220,65 @@ fn buildModule(raw_app: *anyopaque) !void {
     });
 }
 
+/// Publishes profiler results as metrics when the app has a `MetricsRegistry`.
+const MetricsPublisher = struct {
+    profiler: *const FrameProfilerService,
+    last_frame: u64 = 0,
+
+    fn sample(context: *anyopaque, registry: *engine.MetricsRegistry) void {
+        const self: *MetricsPublisher = @ptrCast(@alignCast(context));
+        const snapshot = &self.profiler.latest_snapshot;
+        // GPU results arrive late and not every frame; publishing one twice would distort the statistics.
+        if (snapshot.frame_index == self.last_frame) return;
+        self.last_frame = snapshot.frame_index;
+
+        var gpu_total: f64 = 0;
+        for (snapshot.passSlice()) |*pass| {
+            gpu_total += pass.duration_ms;
+            var buffer: [48]u8 = undefined;
+            publish(registry, passMetricName(&buffer, pass.nameSlice()), .milliseconds, pass.duration_ms);
+        }
+        publish(registry, "gpu/passes_time", .milliseconds, gpu_total);
+        const submission = self.profiler.submission;
+        publish(registry, "renderer/visible_objects", .count, @floatFromInt(submission.visible_objects));
+        publish(registry, "renderer/draw_calls", .count, @floatFromInt(submission.recorded_draw_calls));
+        publish(registry, "renderer/triangles", .count, @floatFromInt(submission.submitted_triangles));
+        publish(registry, "renderer/instanced_objects", .count, @floatFromInt(submission.instanced_objects));
+    }
+
+    fn publish(registry: *engine.MetricsRegistry, name: []const u8, unit: engine.metrics.MetricUnit, value: f64) void {
+        // A metric that cannot be registered is skipped; measuring must not stop the frame.
+        const id = registry.getOrRegister(.{ .name = name, .unit = unit, .owner_id = MODULE_OWNER_ID }) catch return;
+        registry.record(id, value);
+    }
+
+    /// `gpu/pass/<name>` in lower case, with every character that metric names reject replaced by `_`.
+    fn passMetricName(buffer: *[48]u8, pass_name: []const u8) []const u8 {
+        const prefix = "gpu/pass/";
+        @memcpy(buffer[0..prefix.len], prefix);
+        const n = @min(pass_name.len, buffer.len - prefix.len);
+        for (pass_name[0..n], buffer[prefix.len..][0..n]) |byte, *out| {
+            out.* = if (std.ascii.isAlphanumeric(byte) or byte == '+' or byte == '-' or byte == '.') std.ascii.toLower(byte) else '_';
+        }
+        return buffer[0 .. prefix.len + n];
+    }
+};
+
+fn startModule(raw_app: *anyopaque) !void {
+    const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    const registry = app.resources.get(engine.MetricsRegistry) orelse return;
+    try app.resources.insert(MetricsPublisher, .{ .profiler = app.resources.get(FrameProfilerService) orelse return });
+    try registry.addSource(.{
+        .context = app.resources.get(MetricsPublisher).?,
+        .owner_id = MODULE_OWNER_ID,
+        .sample = MetricsPublisher.sample,
+    });
+}
+
 fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    if (app.resources.get(engine.MetricsRegistry)) |registry| _ = registry.unregisterByOwner(MODULE_OWNER_ID);
+    _ = app.resources.remove(MetricsPublisher);
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
     _ = app.resources.remove(FrameProfilerService);
 }
@@ -232,6 +293,7 @@ pub fn module() engine.Module {
             .required_capabilities = &.{},
         },
         .build = buildModule,
+        .start = startModule,
         .stop = stopModule,
     };
 }

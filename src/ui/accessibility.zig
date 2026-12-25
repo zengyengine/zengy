@@ -4,22 +4,7 @@ const std = @import("std");
 const ui_core = @import("ui_core.zig");
 
 /// Semantic accessibility role of a UI node.
-pub const SemanticRole = enum {
-    /// No semantic role assigned.
-    none,
-    /// Generic container or panel.
-    panel,
-    /// Static text label.
-    label,
-    /// Interactive button.
-    button,
-    /// Editable text input field.
-    textbox,
-    /// Scrollable or virtualized list container.
-    list,
-    /// Custom application-defined widget.
-    custom,
-};
+pub const SemanticRole = ui_core.SemanticRole;
 
 /// Accessible snapshot entry for a single live node in `UiTree`.
 pub const SemanticNode = struct {
@@ -37,6 +22,10 @@ pub const SemanticNode = struct {
     checked: bool,
     /// Whether the node is in a selected state.
     selected: bool,
+    /// Whether an expandable node is open.
+    expanded: bool,
+    /// Text of the tooltip describing the node, if any.
+    description: []const u8,
 };
 
 /// Build a flat semantic accessibility snapshot of all live nodes in `tree`, appending entries to `out_nodes`.
@@ -47,7 +36,7 @@ pub fn buildSemanticSnapshot(
 ) !void {
     for (tree.nodes.items, 0..) |node, idx| {
         if (!node.alive) continue;
-        const role: SemanticRole = switch (node.kind) {
+        const role: SemanticRole = if (node.role != .none) node.role else switch (node.kind) {
             .panel => .panel,
             .label => .label,
             .button => .button,
@@ -67,6 +56,24 @@ pub fn buildSemanticSnapshot(
             .focused = node.focused,
             .checked = node.checked,
             .selected = node.selected,
+            .expanded = node.expanded,
+            .description = describedBy(tree, idx),
         });
     }
+}
+
+/// Text of the tooltip owned by `idx`.
+fn describedBy(tree: *const ui_core.UiTree, idx: usize) []const u8 {
+    for (tree.roots.items) |root| {
+        const popup = &tree.nodes.items[root];
+        if (!popup.alive or popup.role != .tooltip) continue;
+        const owner = popup.owner orelse continue;
+        if (tree.resolveId(owner) != idx) continue;
+        for (popup.children.items) |child| {
+            const text = tree.nodes.items[child].text;
+            if (text.len > 0) return text;
+        }
+        return popup.text;
+    }
+    return "";
 }

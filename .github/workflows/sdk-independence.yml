@@ -40,6 +40,12 @@ jobs:
           cd "$consumer"
           zig build test -Doptimize=ReleaseSafe --summary all
           zig build run -Doptimize=ReleaseSafe --summary all
+      - name: Validate an independent graphics plugin consumer
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/isolated-sdk/tests/integration/graphics-consumer"
+          zig build test -Doptimize=ReleaseSafe --summary all
       - name: Build an external project with its own scripting provider
         shell: bash
         run: |

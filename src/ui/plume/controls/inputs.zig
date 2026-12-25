@@ -4,6 +4,7 @@ const std = @import("std");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const sync = @import("../sync.zig");
 const tokens = @import("../tokens.zig");
 const rounded = @import("../rounded_corners.zig");
 
@@ -15,7 +16,8 @@ pub const TextInputProps = struct {
     disabled: bool = false,
     width_spec: ?ui_core.SizeSpec = null,
     tag: []const u8 = "",
-    level: theme.SurfaceLevel = .higher,
+    /// `null` sits one level above the surrounding container surface.
+    level: ?theme.SurfaceLevel = null,
 };
 
 /// Creates a themed single-line text input box.
@@ -26,6 +28,7 @@ pub fn textInput(
     parent: ?usize,
     props: TextInputProps,
 ) !ui_core.UiNodeId {
+    const level = props.level orelse theme.inheritedLevel(tree, parent);
     const idx = try tree.createNode(parent, .{
         .id = "",
         .kind = .textbox,
@@ -39,9 +42,12 @@ pub fn textInput(
             .min_height = theme.Metrics.row_height,
             .padding_edges = ui_core.Edges.xy(8, 4),
             .font_scale = theme.Metrics.font_compact,
-            .bg_color = th.color(.field_bg, props.level),
-            .text_color = th.color(.field_text, props.level),
-            .border_color = th.color(.field_border, props.level),
+            .bg_color = th.color(.field_bg, level),
+            .bg_ref = theme.ref(.field_bg, level),
+            .text_color = th.color(.field_text, level),
+            .text_ref = theme.ref(.field_text, level),
+            .border_color = th.color(.field_border, level),
+            .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -50,6 +56,8 @@ pub fn textInput(
     _ = try mgr.attach(nid, props.tag, .{
         .text_input = .{ .max_len = props.max_len },
     });
+    try sync.bind(mgr, th, tree, nid, .text_input);
+    try sync.bind(mgr, th, tree, nid, .text_input);
     return nid;
 }
 
@@ -63,7 +71,8 @@ pub const SliderProps = struct {
     disabled: bool = false,
     auto_update: bool = true,
     tag: []const u8 = "",
-    level: theme.SurfaceLevel = .higher,
+    /// `null` sits one level above the surrounding container surface.
+    level: ?theme.SurfaceLevel = null,
 };
 
 /// Visual handles for a `PlumeSlider`.
@@ -83,6 +92,7 @@ pub fn slider(
     parent: ?usize,
     props: SliderProps,
 ) !SliderVisualMeta {
+    const level = props.level orelse theme.inheritedLevel(tree, parent);
     const root_idx = try tree.createNode(parent, .{
         .id = "",
         .kind = .custom,
@@ -93,7 +103,8 @@ pub fn slider(
             .min_height = theme.Metrics.row_height,
             .padding = 0,
             .clip_children = true,
-            .bg_color = th.color(.slider_bg, props.level),
+            .bg_color = th.color(.slider_bg, level),
+            .bg_ref = theme.ref(.slider_bg, level),
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.slider_radius),
         },
     });
@@ -114,7 +125,8 @@ pub fn slider(
             .min_height = theme.Metrics.row_height,
             .padding = 0,
             .corner_radii = rounded.RoundedCorners.left.toRadii(theme.Metrics.slider_radius),
-            .bg_color = th.color(.slider_bar, props.level),
+            .bg_color = th.color(.slider_bar, level),
+            .bg_ref = theme.ref(.slider_bar, level),
         },
     });
 
@@ -137,7 +149,8 @@ pub fn slider(
             .text_align = .center,
             .font_scale = theme.Metrics.font_small,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-            .text_color = th.color(.slider_text, props.level),
+            .text_color = th.color(.slider_text, level),
+            .text_ref = theme.ref(.slider_text, level),
         },
     });
 
@@ -151,13 +164,15 @@ pub fn slider(
         },
     });
 
-    return .{
+    const meta: SliderVisualMeta = .{
         .root = root_id,
         .fill_bar = tree.idOf(fill_idx).?,
         .label = tree.idOf(lbl_idx).?,
         .precision = props.precision,
-        .level = props.level,
+        .level = level,
     };
+    try sync.bind(mgr, th, tree, meta.root, .{ .slider = meta });
+    return meta;
 }
 
 /// Synchronizes slider fill width and formatted label text with `WidgetManager` state.
@@ -176,14 +191,31 @@ pub fn syncSlider(
 
     const span = @max(@as(f64, 1e-6), sl.range.max - sl.range.min);
     const frac: f32 = @floatCast(std.math.clamp((sl.value - sl.range.min) / span, 0.0, 1.0));
-    tree.nodes.items[f_idx].style.width_spec = .{ .percent = frac * 100.0 };
+    const width: ui_core.SizeSpec = .{ .percent = frac * 100.0 };
+    if (!std.meta.eql(tree.nodes.items[f_idx].style.width_spec, width)) {
+        tree.nodes.items[f_idx].style.width_spec = width;
+        tree.markLayoutDirty();
+    }
 
     const active = tree.nodes.items[r_idx].hovered or sl.dragging;
     tree.nodes.items[r_idx].style.bg_color = th.color(if (active) .slider_bg_hover else .slider_bg, meta.level);
     tree.nodes.items[f_idx].style.bg_color = th.color(if (active) .slider_bar_hover else .slider_bar, meta.level);
 
-    var buf: [32]u8 = undefined;
-    const txt = std.fmt.bufPrint(&buf, "{d:.2}", .{sl.value}) catch "0.00";
+    var buf: [64]u8 = undefined;
+    const txt = switch (meta.precision) {
+        0 => std.fmt.bufPrint(&buf, "{d:.0}", .{sl.value}),
+        1 => std.fmt.bufPrint(&buf, "{d:.1}", .{sl.value}),
+        2 => std.fmt.bufPrint(&buf, "{d:.2}", .{sl.value}),
+        3 => std.fmt.bufPrint(&buf, "{d:.3}", .{sl.value}),
+        else => std.fmt.bufPrint(&buf, "{d:.4}", .{sl.value}),
+    } catch std.fmt.bufPrint(&buf, "{e}", .{sl.value}) catch "";
+    if (tree.nodes.items[r_idx].disabled) {
+        tree.nodes.items[r_idx].style.bg_color = th.color(.slider_bg, meta.level);
+        tree.nodes.items[f_idx].style.bg_color = th.color(.button_bg_disabled, meta.level);
+        tree.nodes.items[l_idx].style.text_color = th.color(.button_text_disabled, meta.level);
+        tree.setNodeText(l_idx, txt) catch {};
+        return;
+    }
     tree.setNodeText(l_idx, txt) catch {};
 }
 
@@ -209,6 +241,7 @@ pub fn numberInput(
     parent: ?usize,
     props: NumberInputProps,
 ) !ui_core.UiNodeId {
+    const level = props.level;
     const row_idx = try tree.createNode(parent, .{
         .id = "",
         .kind = .panel,
@@ -219,8 +252,10 @@ pub fn numberInput(
             .padding = 1,
             .gap = 0,
             .clip_children = true,
-            .bg_color = th.color(.field_bg, props.level),
-            .border_color = th.color(.field_border, props.level),
+            .bg_color = th.color(.field_bg, level),
+            .bg_ref = theme.ref(.field_bg, level),
+            .border_color = th.color(.field_border, level),
+            .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -235,7 +270,8 @@ pub fn numberInput(
                 .height = theme.Metrics.row_height - 2,
                 .min_height = theme.Metrics.row_height - 2,
                 .padding = 0,
-                .bg_color = th.color(sig_tok, props.level),
+                .bg_color = th.color(sig_tok, level),
+                .bg_ref = theme.ref(sig_tok, level),
             },
         });
     }
@@ -252,8 +288,10 @@ pub fn numberInput(
                 .padding_edges = ui_core.Edges.xy(4, 3),
                 .text_align = .center,
                 .font_scale = theme.Metrics.font_small,
-                .bg_color = th.color(.button_bg, props.level),
-                .text_color = th.color(.text_main, props.level),
+                .bg_color = th.color(.button_bg, level),
+                .bg_ref = theme.ref(.button_bg, level),
+                .text_color = th.color(.text_main, level),
+                .text_ref = theme.ref(.text_main, level),
             },
         });
     }
@@ -274,7 +312,8 @@ pub fn numberInput(
             .text_align = .center,
             .font_scale = theme.Metrics.font_compact,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-            .text_color = th.color(.field_text, props.level),
+            .text_color = th.color(.field_text, level),
+            .text_ref = theme.ref(.field_text, level),
         },
     });
 
@@ -286,6 +325,7 @@ pub fn numberInput(
         .kind = .custom,
         .cursor = .pointer,
         .style = .{
+            .icon_ref = theme.ref(.text_dim, level),
             .position = .absolute,
             .left = 2,
             .top = 4,
@@ -300,7 +340,7 @@ pub fn numberInput(
             .icon = .{
                 .kind = .chevron_left,
                 .size = 10,
-                .color = th.color(.text_dim, props.level),
+                .color = th.color(.text_dim, level),
             },
         },
     });
@@ -309,6 +349,7 @@ pub fn numberInput(
         .kind = .custom,
         .cursor = .pointer,
         .style = .{
+            .icon_ref = theme.ref(.text_dim, level),
             .position = .absolute,
             .right = 2,
             .top = 4,
@@ -323,7 +364,7 @@ pub fn numberInput(
             .icon = .{
                 .kind = .chevron_right,
                 .size = 10,
-                .color = th.color(.text_dim, props.level),
+                .color = th.color(.text_dim, level),
             },
         },
     });
@@ -338,6 +379,8 @@ pub fn numberInput(
     });
     _ = try mgr.attach(tree.idOf(dec_idx).?, "", .{ .number_stepper = .{ .target_input = val_id, .dir = -1 } });
     _ = try mgr.attach(tree.idOf(inc_idx).?, "", .{ .number_stepper = .{ .target_input = val_id, .dir = 1 } });
+    try sync.bind(mgr, th, tree, val_id, .number_input);
+    try sync.bind(mgr, th, tree, val_id, .number_input);
     return val_id;
 }
 
@@ -345,17 +388,18 @@ pub fn numberInput(
 pub fn syncTextInput(tree: *ui_core.UiTree, th: *const theme.UiTheme, node_id: ui_core.UiNodeId) void {
     const idx = tree.resolveId(node_id) orelse return;
     const n = &tree.nodes.items[idx];
-    n.style.bg_color = th.color(if (n.hovered) .field_bg_hover else .field_bg, .higher);
+    const level = theme.refLevel(n.style.bg_ref) orelse .higher;
+    n.style.bg_color = th.color(if (n.hovered) .field_bg_hover else .field_bg, level);
     n.style.border_color = if (n.focused)
-        th.color(.focus_ring, .higher)
+        th.color(.focus_ring, level)
     else if (n.hovered)
-        ui_widgets.color.lighter(th.color(.field_border, .higher), 0.25)
+        ui_widgets.color.lighter(th.color(.field_border, level), 0.25)
     else
-        th.color(.field_border, .higher);
+        th.color(.field_border, level);
 }
 
 /// Synchronizes a `NumberInput` display string and editing/hover highlight.
-pub fn syncNumberInput(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, node_id: ui_core.UiNodeId) void {
+pub fn syncNumberInput(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *const theme.UiTheme, node_id: ui_core.UiNodeId) void {
     const b = mgr.findByNode(node_id) orelse return;
     if (b.behavior != .number_input) return;
     const ni = b.behavior.number_input;
@@ -371,27 +415,25 @@ pub fn syncNumberInput(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, no
     const show_arrows = is_hovered and ni.mode == .idle;
     for (tree.nodes.items[idx].children.items) |c_idx| {
         if (c_idx < tree.nodes.items.len) {
-            tree.nodes.items[c_idx].style.visible = show_arrows;
+            tree.setVisibility(c_idx, show_arrows);
             if (tree.nodes.items[c_idx].paint_extra == .icon) {
                 tree.nodes.items[c_idx].paint_extra.icon.color = if (tree.nodes.items[c_idx].hovered)
-                    .{ .r = 0.95, .g = 0.95, .b = 0.97, .a = 1.0 }
+                    th.color(.text_main, .higher)
                 else
-                    .{ .r = 0.55, .g = 0.56, .b = 0.58, .a = 1.0 };
+                    th.color(.text_dim, .higher);
             }
         }
     }
     if (tree.nodes.items[idx].parent) |p_idx| {
         if (p_idx < tree.nodes.items.len) {
-            tree.nodes.items[p_idx].style.border_color = if (ni.mode == .editing)
-                .{ .r = 0.13, .g = 0.43, .b = 0.79, .a = 1.0 }
+            const box = &tree.nodes.items[p_idx].style;
+            box.border_color = if (ni.mode == .editing)
+                th.color(.focus_ring, .higher)
             else if (is_hovered)
-                .{ .r = 0.55, .g = 0.56, .b = 0.58, .a = 1.0 }
+                ui_widgets.color.lighter(th.color(.field_border, .higher), 0.25)
             else
-                .{ .r = 0.37, .g = 0.37, .b = 0.38, .a = 1.0 };
-            tree.nodes.items[p_idx].style.bg_color = if (is_hovered and ni.mode != .editing)
-                .{ .r = 0.25, .g = 0.26, .b = 0.29, .a = 1.0 }
-            else
-                .{ .r = 0.21, .g = 0.22, .b = 0.24, .a = 1.0 };
+                th.color(.field_border, .higher);
+            box.bg_color = th.color(if (is_hovered and ni.mode != .editing) .field_bg_hover else .field_bg, .higher);
         }
     }
     if (ni.mode == .editing) return;
@@ -408,6 +450,10 @@ fn formatNumeric(val: ui_widgets.events.NumericValue, precision: u8, buf: []u8) 
         .i64 => |v| std.fmt.bufPrint(buf, "{d}", .{v}) catch "0",
         .f32, .f64 => blk: {
             const f = val.asF64();
+            // Beyond this magnitude integers are not exact and `@intFromFloat` would trap.
+            if (!std.math.isFinite(f) or @abs(f) >= 1e15) {
+                break :blk std.fmt.bufPrint(buf, "{e}", .{f}) catch "0";
+            }
             if (@abs(f - @round(f)) < 1e-5) {
                 break :blk std.fmt.bufPrint(buf, "{d}", .{@as(i64, @intFromFloat(@round(f)))}) catch "0";
             }
@@ -497,8 +543,11 @@ pub fn textarea(
             .text_align = .left,
             .font_scale = theme.Metrics.font_medium,
             .bg_color = th.color(.field_bg, level),
+            .bg_ref = theme.ref(.field_bg, level),
             .text_color = th.color(.field_text, level),
+            .text_ref = theme.ref(.field_text, level),
             .border_color = th.color(.field_border, level),
+            .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -510,6 +559,8 @@ pub fn textarea(
             .multiline = true,
         },
     });
+    try sync.bind(mgr, th, tree, nid, .text_input);
+    try sync.bind(mgr, th, tree, nid, .text_input);
     return nid;
 }
 
@@ -573,8 +624,11 @@ pub fn comboboxEx(
             .text_align = .left,
             .font_scale = theme.Metrics.font_medium,
             .bg_color = th.color(.button_bg, level),
+            .bg_ref = theme.ref(.button_bg, level),
             .text_color = th.color(.button_text, level),
+            .text_ref = theme.ref(.button_text, level),
             .border_color = th.color(.field_border, level),
+            .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
@@ -609,12 +663,15 @@ pub fn comboboxEx(
             .padding = 4,
             .gap = 4,
             .bg_color = th.color(.menu_bg, .floating),
+            .bg_ref = theme.ref(.menu_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
     const popup_id = tree.idOf(popup_idx).?;
+    tree.setOwner(popup_idx, trig_idx);
     const search_id = try textInput(tree, mgr, th, popup_idx, .{
         .text = "",
         .placeholder = opts.search_placeholder,
@@ -677,6 +734,7 @@ pub fn comboboxEx(
                 .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, .floating),
+                .text_ref = theme.ref(.text_main, .floating),
             },
         });
         const oid = tree.idOf(opt_idx).?;
@@ -696,7 +754,7 @@ pub fn syncCombobox(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManager,
         if (cb.option_nodes[i]) |oid| {
             if (tree.resolveId(oid)) |oi| {
                 const txt = tree.nodes.items[oi].text;
-                tree.nodes.items[oi].style.visible = containsInsensitive(txt, query);
+                tree.setVisibility(oi, containsInsensitive(txt, query));
                 const hov = tree.nodes.items[oi].hovered or tree.nodes.items[oi].focused;
                 tree.nodes.items[oi].style.bg_color = if (hov) th.color(.item_hover, .floating) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
             }
@@ -760,6 +818,7 @@ pub fn rangeSlider(
             .min_height = h,
             .padding = 0,
             .bg_color = th.color(.slider_bg, level),
+            .bg_ref = theme.ref(.slider_bg, level),
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
     });
@@ -776,6 +835,7 @@ pub fn rangeSlider(
             .min_height = h,
             .padding = 0,
             .bg_color = th.color(.slider_bar, level),
+            .bg_ref = theme.ref(.slider_bar, level),
         },
     });
     const min_t = try tree.createNode(root_idx, .{
@@ -792,6 +852,7 @@ pub fn rangeSlider(
             .padding = 0,
             .bg_color = .{ .r = 0.92, .g = 0.93, .b = 0.95, .a = 1.0 },
             .border_color = th.color(.focus_ring, level),
+            .border_ref = theme.ref(.focus_ring, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(2.0),
         },
@@ -810,6 +871,7 @@ pub fn rangeSlider(
             .padding = 0,
             .bg_color = .{ .r = 0.92, .g = 0.93, .b = 0.95, .a = 1.0 },
             .border_color = th.color(.focus_ring, level),
+            .border_ref = theme.ref(.focus_ring, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(2.0),
         },
@@ -828,7 +890,9 @@ pub fn rangeSlider(
             .fill_node = fill_id,
         },
     });
-    return .{ .root = root_id, .fill = fill_id, .min_thumb = min_id, .max_thumb = max_id };
+    const meta: RangeSliderHandles = .{ .root = root_id, .fill = fill_id, .min_thumb = min_id, .max_thumb = max_id };
+    try sync.bind(mgr, th, tree, meta.root, .{ .range_slider = meta });
+    return meta;
 }
 
 /// Synchronizes `RangeSlider` fill bar and thumb positions.
@@ -876,8 +940,11 @@ pub fn keybindInput(
             .text_align = .center,
             .font_scale = theme.Metrics.font_small,
             .bg_color = th.color(.field_bg, level),
+            .bg_ref = theme.ref(.field_bg, level),
             .text_color = th.color(.text_accent, level),
+            .text_ref = theme.ref(.text_accent, level),
             .border_color = th.color(.field_border, level),
+            .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },

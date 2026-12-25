@@ -47,7 +47,7 @@ const SdlState = struct {
     owns_sdl: bool,
     applied_text_input_area: ?window.TextInputArea = null,
     applied_cursor: window.CursorShape = .default,
-    cursors: [7]?*c.SDL_Cursor = .{ null, null, null, null, null, null, null },
+    cursors: [std.enums.values(window.CursorShape).len]?*c.SDL_Cursor = @splat(null),
     relative_mouse: bool = false,
 };
 
@@ -201,6 +201,7 @@ fn applyRequestedCursor(state: *SdlState) void {
             .pointer => c.SDL_SYSTEM_CURSOR_POINTER,
             .text => c.SDL_SYSTEM_CURSOR_TEXT,
             .ew_resize => c.SDL_SYSTEM_CURSOR_EW_RESIZE,
+            .nwse_resize => c.SDL_SYSTEM_CURSOR_NWSE_RESIZE,
             .ns_resize => c.SDL_SYSTEM_CURSOR_NS_RESIZE,
             .grab => c.SDL_SYSTEM_CURSOR_MOVE,
             .crosshair => c.SDL_SYSTEM_CURSOR_CROSSHAIR,

@@ -30,6 +30,7 @@ const diagnostics_mod = @import("diagnostics.zig");
 const observers_mod = @import("observers.zig");
 const registry_mod = @import("schedule/registry.zig");
 const plan_mod = @import("schedule/plan.zig");
+const profiling_mod = @import("profiling.zig");
 
 /// Stable identifier of a schedule: a reserved stage or a custom schedule (see `schedule/registry.zig`).
 pub const ScheduleId = registry_mod.ScheduleId;
@@ -396,6 +397,9 @@ pub const Scheduler = struct {
     /// Per-run arrays and command buffers of `runParallelRun`, kept between runs so a parallel run
     /// allocates only while they grow. Lanes never run concurrently (`executing`), so one set suffices.
     parallel_scratch: ParallelScratch = .{},
+    /// Observer of schedule, system and command-flush runs; see `profiling.Probe`. `App` also reports its frames
+    /// through it. Change it only while no schedule runs. Sub apps have their own scheduler and probe.
+    probe: ?profiling_mod.Probe = null,
 
     const ParallelScratch = struct {
         ctxs: std.ArrayList(SystemContext) = .empty,
@@ -1220,12 +1224,20 @@ pub const Scheduler = struct {
         defer ctx.local_state = null;
         setDebugName(ctx, sys.name);
         defer setDebugName(ctx, "");
-        try sys.run(ctx);
+        try probedRun(self.probe, sys.name, sys.run, ctx);
         sys.last_run_tick = run_tick;
     }
 
-    fn runTask(run: SystemFn, c: *SystemContext, err: *?anyerror) void {
-        run(c) catch |e| {
+    /// Runs one system callback, reported to `probe` on the calling thread.
+    fn probedRun(probe: ?profiling_mod.Probe, name: []const u8, run: SystemFn, ctx: *SystemContext) !void {
+        const p = probe orelse return run(ctx);
+        const token = p.begin(p.context, .system, name);
+        defer p.end(p.context, .system, name, token);
+        return run(ctx);
+    }
+
+    fn runTask(probe: ?profiling_mod.Probe, name: []const u8, run: SystemFn, c: *SystemContext, err: *?anyerror) void {
+        probedRun(probe, name, run, c) catch |e| {
             err.* = e;
         };
     }
@@ -1321,7 +1333,7 @@ pub const Scheduler = struct {
         var group: std.Io.Group = .init;
         for (idxs, 0..) |sys_idx, k| {
             if (!active[k]) continue;
-            group.async(io, runTask, .{ systems[sys_idx].run, &ctxs[k], &errs[k] });
+            group.async(io, runTask, .{ self.probe, systems[sys_idx].name, systems[sys_idx].run, &ctxs[k], &errs[k] });
         }
         const awaited = group.await(io);
         @atomicStore(bool, &ctx.world.parallel_phase, false, .release);
@@ -1341,10 +1353,13 @@ pub const Scheduler = struct {
     /// Runs one lane once: rebuilds its order when dirty, runs its enabled systems (serially or on `io`),
     /// applies `ctx.commands`, advances world ticks and prunes stale removal records. Every stage and every
     /// custom schedule runs through here. Fails with `error.ReentrantScheduleRun` when another lane is running.
-    fn runLane(self: *Scheduler, lane: LaneRef, ctx: *SystemContext) !void {
+    fn runLane(self: *Scheduler, lane: LaneRef, name: []const u8, ctx: *SystemContext) !void {
         if (self.executing) return error.ReentrantScheduleRun;
         self.executing = true;
         defer self.executing = false;
+        const probe = self.probe;
+        const lane_token = if (probe) |p| p.begin(p.context, .schedule, name) else 0;
+        defer if (probe) |p| p.end(p.context, .schedule, name, lane_token);
 
         const was_dirty = lane.dirty.*;
         if (was_dirty) try self.buildLane(lane);
@@ -1365,7 +1380,13 @@ pub const Scheduler = struct {
         }
         // Give out-of-system writes and the command flush fresh ticks of their own.
         ctx.world.advanceTick();
-        try ctx.commands.apply(ctx.world, ctx.events);
+        {
+            // An empty flush is not reported: it would add a span per schedule that says nothing.
+            const flush = if (ctx.commands.pendingCount() == 0) null else probe;
+            const token = if (flush) |p| p.begin(p.context, .commands, name) else 0;
+            defer if (flush) |p| p.end(p.context, .commands, name, token);
+            try ctx.commands.apply(ctx.world, ctx.events);
+        }
         ctx.world.advanceTick();
         self.pruneRemovedRecords(ctx.world);
     }
@@ -1398,7 +1419,7 @@ pub const Scheduler = struct {
             advanceLane(self.stageLaneAt(@backingInt(stage)), ctx.world.tick);
             return;
         }
-        try self.runLane(self.stageLaneAt(@backingInt(stage)), ctx);
+        try self.runLane(self.stageLaneAt(@backingInt(stage)), @tagName(stage), ctx);
     }
 
     /// Runs the manual custom schedule `id` once with `ctx`. Fails with `UnknownSchedule` or `StaleScheduleId`
@@ -1408,7 +1429,7 @@ pub const Scheduler = struct {
         if (self.executing) return error.ReentrantScheduleRun;
         const index = try self.schedules.indexOf(id);
         if (self.schedules.records.items[index].execution != .manual) return error.AutomaticScheduleRunNotAllowed;
-        try self.runLane(self.customLaneAt(index), ctx);
+        try self.runLane(self.customLaneAt(index), self.schedules.records.items[index].name, ctx);
     }
 
     /// Runs each entry of a frame-plan slice in order: a stage through `runStage`, a custom schedule through its lane.
@@ -1418,7 +1439,7 @@ pub const Scheduler = struct {
                 try self.runStage(stage, ctx);
             } else {
                 const index = try self.schedules.indexOf(id);
-                try self.runLane(self.customLaneAt(index), ctx);
+                try self.runLane(self.customLaneAt(index), self.schedules.records.items[index].name, ctx);
             }
         }
     }

@@ -1,0 +1,10 @@
+.{
+    .name = .graphics_consumer,
+    .version = "0.1.0",
+    .fingerprint = 0x5e25962dfccea036,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zengy = .{ .path = "../../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}
