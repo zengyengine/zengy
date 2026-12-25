@@ -831,6 +831,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
     }, null);
 
+    addModuleTest(b, serialization_tests_step, "src/serialization/user_settings.zig", target, optimize, false, &.{}, null);
+
     addModuleTest(b, physics_tests_step, "src/navigation/navigation.zig", target, optimize, false, &.{}, null);
 
     addModuleTest(b, serialization_tests_step, "src/serialization/json/tests/json_tests.zig", target, optimize, true, &.{
