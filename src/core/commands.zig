@@ -435,3 +435,59 @@ pub const CommandBuffer = struct {
         prepared_events_pending = false;
     }
 };
+
+/// Command buffers that apply after a number of frames. Each entry owns its buffer until it applies or fails.
+/// `advance` runs once per frame, from a system or the caller, and applies ready entries in the order they were
+/// scheduled.
+pub const DelayedCommands = struct {
+    allocator: std.mem.Allocator,
+    entries: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct {
+        frames_left: u32,
+        buffer: CommandBuffer,
+    };
+
+    /// Initializes an empty queue whose entries are allocated from `allocator`.
+    pub fn init(allocator: std.mem.Allocator) DelayedCommands {
+        return .{ .allocator = allocator };
+    }
+
+    /// Releases every queued buffer that has not applied yet, then the queue itself.
+    pub fn deinit(self: *DelayedCommands) void {
+        for (self.entries.items) |*entry| entry.buffer.deinit();
+        self.entries.deinit(self.allocator);
+    }
+
+    /// Takes ownership of `buffer`. It applies on the `frames`-th call to `advance`. Zero and one both apply on
+    /// the next call. On failure the buffer is released and the queue is unchanged.
+    pub fn schedule(self: *DelayedCommands, frames: u32, buffer: CommandBuffer) !void {
+        var owned = buffer;
+        errdefer owned.deinit();
+        try self.entries.append(self.allocator, .{ .frames_left = frames, .buffer = owned });
+    }
+
+    /// Number of buffers still waiting to apply.
+    pub fn pendingCount(self: *const DelayedCommands) usize {
+        return self.entries.items.len;
+    }
+
+    /// Counts every entry down by one frame and applies those that reach zero. If an apply fails, that entry is
+    /// released and the error is returned; entries after it stay queued and apply on the next call.
+    pub fn advance(self: *DelayedCommands, world: *World, events: *EventBus) !void {
+        var i: usize = 0;
+        while (i < self.entries.items.len) {
+            const entry = &self.entries.items[i];
+            if (entry.frames_left > 0) {
+                entry.frames_left -= 1;
+                if (entry.frames_left > 0) {
+                    i += 1;
+                    continue;
+                }
+            }
+            var ready = self.entries.orderedRemove(i);
+            defer ready.buffer.deinit();
+            try ready.buffer.apply(world, events);
+        }
+    }
+};

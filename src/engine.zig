@@ -136,6 +136,7 @@ pub const Skeleton = animation.Skeleton;
 pub const Transform = animation.Transform;
 
 pub const CommandBuffer = commands.CommandBuffer;
+pub const DelayedCommands = commands.DelayedCommands;
 pub const EventBus = events.EventBus;
 pub const EventEnvelope = events.EventEnvelope;
 pub const ObserverRegistry = observers.ObserverRegistry;
