@@ -15,6 +15,7 @@ const prism = @import("prism");
 pub const renderer = @import("renderer.zig");
 pub const image_decode = @import("image_decode.zig");
 pub const hdr_decode = @import("hdr_decode.zig");
+pub const image_encode = @import("image_encode.zig");
 pub const pbr_gpu = @import("pbr/gpu.zig");
 pub const pbr_renderer = @import("pbr/renderer.zig");
 pub const PbrRenderer = pbr_renderer.PbrRenderer;
@@ -404,6 +405,7 @@ test "public API compiles" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(image_decode);
     std.testing.refAllDecls(hdr_decode);
+    std.testing.refAllDecls(image_encode);
     std.testing.refAllDecls(renderer);
     // Force analysis of the PBR GPU graph so type errors surface even before the renderer uses it.
     std.testing.refAllDecls(pbr_gpu);
