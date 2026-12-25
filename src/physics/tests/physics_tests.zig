@@ -2311,3 +2311,110 @@ test "collider rebuild retries a refused disable or sleep" {
     try std.testing.expect(!(try svc.getBodyState(e)).?.is_enabled);
     try std.testing.expect((try svc.isEntitySleeping(e)).?);
 }
+
+/// Floods the backend with contacts every fixed step and counts what consumers receive.
+const EventFlood = struct {
+    mock: *MockBackend,
+    a: engine.EntityHandle,
+    b: engine.EntityHandle,
+    contacts_per_step: usize,
+    tick_contacts: usize = 0,
+    collisions: usize = 0,
+    started: usize = 0,
+    forces: usize = 0,
+    game_events: usize = 0,
+
+    fn beforeStep(ctx: *engine.SystemContext) !void {
+        const self = ctx.resources.get(EventFlood).?;
+        for (0..self.contacts_per_step) |_| {
+            try self.mock.pending_events.append(self.mock.allocator, .{
+                .entity_a = self.a,
+                .entity_b = self.b,
+                .phase = .started,
+                .impulse = 1,
+                .has_impulse = true,
+            });
+        }
+    }
+
+    fn afterStep(ctx: *engine.SystemContext) !void {
+        ctx.resources.get(EventFlood).?.tick_contacts += ctx.resources.get(physics.PhysicsService).?.tickEvents().len;
+    }
+
+    fn postGameEvents(ctx: *engine.SystemContext) !void {
+        for (0..100) |_| try ctx.events.post(.{ .name = "game.event", .payload = "" });
+    }
+
+    fn count(comptime field: []const u8) fn (?*anyopaque, engine.EventEnvelope) void {
+        return struct {
+            fn on(user_data: ?*anyopaque, _: engine.EventEnvelope) void {
+                const self: *EventFlood = @ptrCast(@alignCast(user_data.?));
+                @field(self, field) += 1;
+            }
+        }.on;
+    }
+};
+
+test "a contact flood leaves room on the event bus and stays complete in tickEvents" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    const fixed_dt = 1.0 / 64.0;
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = fixed_dt });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.addSystem(.{ .name = "test.flood", .stage = .fixed_update, .before_sets = &.{physics.SetPrepare.name}, .run = EventFlood.beforeStep });
+    try app.addSystem(.{ .name = "test.read", .stage = .fixed_update, .sets = &.{physics.SetAfterStep.name}, .run = EventFlood.afterStep });
+    try app.addSystem(.{ .name = "test.game", .stage = .update, .run = EventFlood.postGameEvents });
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(701, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(701) catch {};
+
+    try app.resources.insert(EventFlood, .{
+        .mock = &mock,
+        .a = try app.world.spawn(),
+        .b = try app.world.spawn(),
+        .contacts_per_step = 300,
+    });
+    const flood = app.resources.get(EventFlood).?;
+    _ = try app.events.subscribe(1, "physics.collision", EventFlood.count("collisions"), flood);
+    _ = try app.events.subscribe(1, "physics.collision_started", EventFlood.count("started"), flood);
+    _ = try app.events.subscribe(1, "physics.contact_force", EventFlood.count("forces"), flood);
+    _ = try app.events.subscribe(1, "game.event", EventFlood.count("game_events"), flood);
+
+    // Three fixed steps share one bus drain.
+    try app.tick(3 * fixed_dt);
+    try std.testing.expectEqual(@as(usize, 100), flood.game_events);
+    try std.testing.expectEqual(@as(u64, 0), app.events.dropped_events);
+    // Consumers that need every contact read the per-step buffer.
+    try std.testing.expectEqual(@as(usize, 900), flood.tick_contacts);
+    // Physics used half of the 1024 slots; each contact posts its three events or none, and the rest is counted.
+    try std.testing.expectEqual(@as(usize, 512 / 3), flood.collisions);
+    try std.testing.expectEqual(flood.collisions, flood.started);
+    try std.testing.expectEqual(flood.collisions, flood.forces);
+    try std.testing.expectEqual(@as(u64, 3 * (900 - 512 / 3)), svc.dropped_bus_events);
+
+    // A sustained flood is logged once, and each frame gets its own budget.
+    const logs = app.diagnostics.total_logs;
+    try app.tick(fixed_dt);
+    try std.testing.expectEqual(@as(usize, 2 * (512 / 3)), flood.collisions);
+    try std.testing.expectEqual(logs, app.diagnostics.total_logs);
+
+    // Below the budget nothing is dropped.
+    const dropped = svc.dropped_bus_events;
+    flood.contacts_per_step = 50;
+    flood.collisions = 0;
+    try app.tick(3 * fixed_dt);
+    try std.testing.expectEqual(@as(usize, 150), flood.collisions);
+    try std.testing.expectEqual(dropped, svc.dropped_bus_events);
+
+    // The budget is configurable, and zero turns the bus events off.
+    svc.config.max_bus_events = 30;
+    flood.collisions = 0;
+    try app.tick(fixed_dt);
+    try std.testing.expectEqual(@as(usize, 10), flood.collisions);
+    svc.config.max_bus_events = 0;
+    try app.tick(fixed_dt);
+    try std.testing.expectEqual(@as(usize, 10), flood.collisions);
+    try std.testing.expectEqual(@as(usize, 50), svc.tickEvents().len);
+}

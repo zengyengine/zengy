@@ -830,14 +830,30 @@ fn entityEventsEnabled(world: *const engine.World, e: engine.EntityHandle) bool 
     return true;
 }
 
+/// Number of bus events `ev` expands to.
+fn busEventCount(ev: events.CollisionEvent) usize {
+    if (ev.kind != .contact) return 1;
+    return if (ev.has_impulse and !ev.is_sensor) 3 else 2;
+}
+
 /// Drains contact and sensor events from the backend into `svc.tick_events` (non-destructive)
 /// and posts them on `EventBus`, respecting `CollisionEventsEnabled` and bounding batch iterations.
+///
+/// Posting stops at the budget of `PhysicsConfig.max_bus_events` for the frame, so physics cannot fill the bus. The
+/// events of one record are posted together or not at all; those left out are counted in `svc.dropped_bus_events`.
 pub fn physicsEventsSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(physics_world.PhysicsService) orelse return;
     svc.tick_events.clearRetainingCapacity();
     svc.tick_events_overflowed = false;
     svc.dropped_tick_events = 0;
     if (!svc.hasBackend()) return;
+
+    // The scheduler drains the bus once per frame, after every fixed step of that frame.
+    const frame = if (ctx.resources.get(engine.Time)) |time| time.frame_count else svc.bus_budget.frame +% 1;
+    svc.bus_budget.beginStep(frame);
+    const bus_capacity = ctx.events.max_queue_len;
+    // At least one contact fits, even on a tiny bus.
+    const bus_limit: usize = @min(svc.config.max_bus_events orelse @max(bus_capacity / 2, 3), bus_capacity);
 
     var buf: [256]events.CollisionEvent = undefined;
     var batch: usize = 0;
@@ -856,6 +872,17 @@ pub fn physicsEventsSystem(ctx: *engine.SystemContext) !void {
                 continue;
             }
             try svc.tick_events.append(svc.allocator, ev);
+
+            const bus_events = busEventCount(ev);
+            if (!svc.bus_budget.take(bus_events, bus_limit)) {
+                svc.dropped_bus_events += bus_events;
+                // `max_bus_events = 0` asks for no events, so it is not worth a warning.
+                if (!svc.bus_budget.exceeded and !svc.bus_budget.was_exceeded and bus_limit != 0) {
+                    ctx.diagnostics.log(.warn, "physics", "EventBus budget for physics used up; remaining events are only in PhysicsService.tickEvents") catch {};
+                }
+                svc.bus_budget.exceeded = true;
+                continue;
+            }
 
             switch (ev.kind) {
                 .contact => {

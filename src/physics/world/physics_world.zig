@@ -67,6 +67,29 @@ pub const FailedEntityRecord = struct {
     reason: FailureReason,
 };
 
+/// Events posted on `EventBus` during the current frame, bounded by `PhysicsConfig.max_bus_events`.
+pub const BusBudget = struct {
+    /// `Time.frame_count` the counters belong to.
+    frame: u64 = 0,
+    used: usize = 0,
+    /// Whether this frame, and the last frame before it with a physics step, ran out of budget.
+    exceeded: bool = false,
+    was_exceeded: bool = false,
+
+    /// Starts new counters when `frame` is not the current one.
+    pub fn beginStep(self: *BusBudget, frame: u64) void {
+        if (frame == self.frame) return;
+        self.* = .{ .frame = frame, .was_exceeded = self.exceeded };
+    }
+
+    /// Reserves `count` events when they all fit in `limit`.
+    pub fn take(self: *BusBudget, count: usize, limit: usize) bool {
+        if (count > limit -| self.used) return false;
+        self.used += count;
+        return true;
+    }
+};
+
 /// Removes `key` from one of the `PhysicsService.pending_*` retry maps. Entity keys are never reused and Zig's hash
 /// map neither regrows nor reclaims the tombstone a removal leaves, so churn would end with no free slot and every
 /// missed lookup probing the whole table. These maps are empty whenever no backend operation is waiting for a
@@ -162,6 +185,10 @@ pub const PhysicsService = struct {
     tick_events: std.ArrayList(events.CollisionEvent) = .empty,
     tick_events_overflowed: bool = false,
     dropped_tick_events: usize = 0,
+    /// Events never posted on `EventBus` because the frame's budget (`PhysicsConfig.max_bus_events`) was used up, since
+    /// the service was created. The records themselves are still in `tickEvents` for the step that produced them.
+    dropped_bus_events: u64 = 0,
+    bus_budget: BusBudget = .{},
     /// Optional ECS world bound by `official.physics` so C-API setters stay synchronized with ECS state.
     world: ?*engine.World = null,
     /// Bumped whenever the backend changes or detaches; invalidates handles from the previous backend.
@@ -2180,6 +2207,10 @@ pub const PhysicsService = struct {
 
     /// Non-destructive view of physics events recorded during the latest fixed tick (`.fixed_update`).
     /// Frame-update consumers should subscribe to `EventBus` (`physics.collision`, `physics.sensor_entered`, etc.).
+    ///
+    /// The bus receives a bounded number of physics events per frame (`PhysicsConfig.max_bus_events`), so a consumer that
+    /// needs every contact must read this buffer in a `.fixed_update` system of `SetAfterStep`: the next fixed step
+    /// replaces it. `tick_events_overflowed` and `dropped_tick_events` tell when the buffer itself was incomplete.
     pub fn tickEvents(self: *const PhysicsService) []const events.CollisionEvent {
         return self.tick_events.items;
     }
