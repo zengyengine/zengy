@@ -3563,3 +3563,26 @@ test "spawn/despawn churn keeps free slots in the GUID index" {
     const map = &world.guid_to_entity;
     try testing.expect(freeHashMapSlots(map) * 2 >= map.capacity() - map.count());
 }
+
+test "setRaw accepts component bytes that live in the same pool" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    const tid = try world.registerDynamicComponent("game.Aliased", 64);
+    try world.enableChangeTrackingRaw(tid);
+    const pattern: [64]u8 = @splat(7);
+    const first = try world.spawn();
+    try world.setRaw(first, tid, &pattern);
+
+    // Enough inserts to move the dense storage several times while the source points into it.
+    for (0..300) |_| {
+        const copy = try world.spawn();
+        try world.setRaw(copy, tid, world.getRawConst(first, tid).?);
+        try testing.expectEqualSlices(u8, &pattern, world.getRawConst(copy, tid).?);
+        const prepared = try world.spawn();
+        try world.setRawPrepared(prepared, tid, world.getRawConst(copy, tid).?);
+        try testing.expectEqualSlices(u8, &pattern, world.getRawConst(prepared, tid).?);
+    }
+    // Replacing a component with its own bytes is a no-op copy.
+    try world.setRaw(first, tid, world.getRawConst(first, tid).?);
+    try testing.expectEqualSlices(u8, &pattern, world.getRawConst(first, tid).?);
+}

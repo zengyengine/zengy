@@ -330,6 +330,16 @@ const ComponentPool = struct {
         return self.dense_bytes.items[start .. start + self.elem_size];
     }
 
+    /// Position of `bytes` inside the dense storage, or null when it lives elsewhere.
+    fn offsetInStorage(self: *const ComponentPool, bytes: []const u8) ?usize {
+        const base = @intFromPtr(self.dense_bytes.items.ptr);
+        const start = @intFromPtr(bytes.ptr);
+        if (start < base or start - base >= self.dense_bytes.items.len) return null;
+        return start - base;
+    }
+
+    /// Stores `bytes` for `entity`. `bytes` may be a slice of this pool: growing the storage can move it, so an
+    /// insert finds the source again by position.
     fn setBytes(self: *ComponentPool, allocator: std.mem.Allocator, entity: EntityHandle, bytes: []const u8, tick: u64) !void {
         if (bytes.len != self.elem_size) return error.ComponentSizeMismatch;
         try self.ensureSparse(allocator, entity.index);
@@ -338,7 +348,7 @@ const ComponentPool = struct {
         if (existing != ABSENT_INDEX and self.dense_entities.items[existing].generation == entity.generation) {
             if (self.stride > 0) {
                 const start = @as(usize, existing) * self.stride;
-                @memcpy(self.dense_bytes.items[start .. start + self.elem_size], bytes);
+                @memmove(self.dense_bytes.items[start .. start + self.elem_size], bytes);
             }
             if (self.tracked) self.changed_ticks.items[existing] = tick;
             return;
@@ -355,9 +365,11 @@ const ComponentPool = struct {
         if (self.stride > 0) {
             const old_len = self.dense_bytes.items.len;
             const new_len = std.math.add(usize, old_len, self.stride) catch return error.ComponentSizeOverflow;
+            const aliased = self.offsetInStorage(bytes);
             try self.dense_bytes.resize(allocator, new_len);
+            const source = if (aliased) |offset| self.dense_bytes.items[offset..][0..self.elem_size] else bytes;
             @memset(self.dense_bytes.items[old_len..new_len], 0);
-            @memcpy(self.dense_bytes.items[old_len .. old_len + self.elem_size], bytes);
+            @memcpy(self.dense_bytes.items[old_len .. old_len + self.elem_size], source);
         }
 
         if (self.tracked) {
@@ -1536,7 +1548,8 @@ pub const World = struct {
     }
 
     /// Writes raw component bytes for `tid` on a live entity, routing through typed setters when
-    /// available to enforce required components and invoking lifecycle hooks.
+    /// available to enforce required components and invoking lifecycle hooks. `bytes` may come from `getRawConst`
+    /// on this World, even for the same component type.
     pub fn setRaw(self: *World, entity: EntityHandle, tid: ComponentTypeId, bytes: []const u8) !void {
         try self.checkMutable();
         if (!self.isAlive(entity)) return error.InvalidEntity;
