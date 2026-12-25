@@ -519,7 +519,8 @@ pub const Render3DService = struct {
         return self.extracted_draws.items.len;
     }
 
-    /// Configures the feature gate and capacity limits for production per-camera culling contracts.
+    /// Configures the feature gate and capacity limits for production per-camera culling contracts. Takes effect at
+    /// the next extraction; plans are only built when `CullingConfig.needsPlan` returns `true`.
     pub fn setCullingConfig(self: *Render3DService, config: culling_contracts.CullingConfig) void {
         self.culling_config = config;
     }
@@ -530,6 +531,8 @@ pub const Render3DService = struct {
     }
 
     /// Returns the isolated culling buffer owned by `camera_key`, or `null` if that camera has not extracted yet.
+    /// Its candidates, shadow casters, bins and draw lists stay empty unless `setCullingConfig` asked for a plan with
+    /// `enabled` or `plan_when_disabled`; the execution mode, fallback reason and `culled_camera_count` are always set.
     pub fn cameraCullingBuffer(self: *const Render3DService, camera_key: u64) ?*const culling_contracts.CameraCullingBuffer {
         return self.camera_culling_pool.getConst(camera_key);
     }
@@ -683,6 +686,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
         const camera_key: u64 = @bitCast(primary.entity);
         const cam_culling = try svc.camera_culling_pool.getOrCreate(camera_key);
         cam_culling.resetForFrame(svc.lod_frame_index, frustum.planes);
+        const record_culling_plan = svc.culling_config.needsPlan();
         const cam_world_pos = [3]f32{
             primary.computed.world_from_view[12],
             primary.computed.world_from_view[13],
@@ -839,31 +843,6 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             const double_sided: bool = (if (resolved_material) |rm| rm.double_sided else false) or pipeline_state.cull == .none;
             // Morph weights are per-entity vertex deformation like a skin: such draws cannot share an indirect bin.
             const skinning_mode: culling_contracts.SkinningMode = if (has_skin or morph_weights != null) .skinned_static_bounds else .none;
-            const is_custom_material = mat_type_id != 0 or spec_key_hash != 0 or
-                custom_vs_wgsl != null or custom_fs_wgsl != null or custom_uniforms != null;
-            const stable_id = culling_contracts.StableDrawId{
-                .camera_key = camera_key,
-                .entity_key = @bitCast(row.entity),
-                .submesh_index = 0,
-            };
-            const batch_key = culling_contracts.BatchKey{
-                .mesh_asset = resolved_mesh_asset,
-                .material_handle_bits = if (m.material_handle) |mh| @bitCast(mh) else 0,
-                .material_id = m.material_id,
-                .material_type_id = mat_type_id,
-                .spec_key_hash = spec_key_hash,
-                .alpha_mode = alpha_mode,
-                .pipeline_state = pipeline_state,
-                .skinning_mode = skinning_mode,
-                .layers = layers,
-                .double_sided = double_sided,
-                .material_params_hash = culling_contracts.hashMaterialAndTint(resolved_material, m.color),
-            };
-            const cdx = pos[0] - cam_world_pos[0];
-            const cdy = pos[1] - cam_world_pos[1];
-            const cdz = pos[2] - cam_world_pos[2];
-            const cam_dist_sq = cdx * cdx + cdy * cdy + cdz * cdz;
-
             var world_center: [3]f32 = pos;
             var world_radius: f32 = 0.0;
             var has_valid_bounds = false;
@@ -887,43 +866,69 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 in_camera_frustum = frustum.containsSphere(world_center, world_radius);
             }
 
-            const routing = culling_contracts.classifyDrawRouting(svc.culling_config, .{
-                .alpha_mode = alpha_mode,
-                .pipeline_state = pipeline_state,
-                .skinning_mode = skinning_mode,
-                .has_bounds = has_valid_bounds,
-                .is_custom_material = is_custom_material,
-            });
-            _ = try cam_culling.addCandidate(.{
-                .stable_id = stable_id,
-                .world_bound_center = world_center,
-                .world_bound_radius = if (has_valid_bounds) world_radius else 0.0,
-                .has_bounds = has_valid_bounds,
-                .batch_key = batch_key,
-                .routing = routing,
-                .camera_distance_sq = cam_dist_sq,
-                .layers = layers,
-                .alpha_mode = alpha_mode,
-                .casts_shadows = pipeline_state.casts_shadows,
-                .selected_lod = selected_lod,
-            });
-            if (pipeline_state.casts_shadows and !culling_contracts.isTransparentDraw(alpha_mode, pipeline_state)) {
-                try cam_culling.addShadowCaster(.{
-                    .stable_id = stable_id,
+            if (record_culling_plan) {
+                const is_custom_material = mat_type_id != 0 or spec_key_hash != 0 or
+                    custom_vs_wgsl != null or custom_fs_wgsl != null or custom_uniforms != null;
+                const stable_id = culling_contracts.StableDrawId{
+                    .camera_key = camera_key,
+                    .entity_key = @bitCast(row.entity),
+                    .submesh_index = 0,
+                };
+                const batch_key = culling_contracts.BatchKey{
                     .mesh_asset = resolved_mesh_asset,
-                    .model_matrix = model,
+                    .material_handle_bits = if (m.material_handle) |mh| @bitCast(mh) else 0,
+                    .material_id = m.material_id,
+                    .material_type_id = mat_type_id,
+                    .spec_key_hash = spec_key_hash,
+                    .alpha_mode = alpha_mode,
+                    .pipeline_state = pipeline_state,
+                    .skinning_mode = skinning_mode,
+                    .layers = layers,
+                    .double_sided = double_sided,
+                    .material_params_hash = culling_contracts.hashMaterialAndTint(resolved_material, m.color),
+                };
+                const cdx = pos[0] - cam_world_pos[0];
+                const cdy = pos[1] - cam_world_pos[1];
+                const cdz = pos[2] - cam_world_pos[2];
+                const cam_dist_sq = cdx * cdx + cdy * cdy + cdz * cdz;
+                const routing = culling_contracts.classifyDrawRouting(svc.culling_config, .{
+                    .alpha_mode = alpha_mode,
+                    .pipeline_state = pipeline_state,
+                    .skinning_mode = skinning_mode,
+                    .has_bounds = has_valid_bounds,
+                    .is_custom_material = is_custom_material,
+                });
+                _ = try cam_culling.addCandidate(.{
+                    .stable_id = stable_id,
                     .world_bound_center = world_center,
                     .world_bound_radius = if (has_valid_bounds) world_radius else 0.0,
                     .has_bounds = has_valid_bounds,
-                    .material_handle = m.material_handle,
-                    .material_type_id = mat_type_id,
-                    .material_revision = @truncate(shadow_spec_key_hash),
-                    .resolved_material = resolved_material,
-                    .alpha_mode = alpha_mode,
+                    .batch_key = batch_key,
+                    .routing = routing,
+                    .camera_distance_sq = cam_dist_sq,
                     .layers = layers,
-                    .skinning_mode = skinning_mode,
-                    .visible_to_main_camera = in_camera_frustum,
+                    .alpha_mode = alpha_mode,
+                    .casts_shadows = pipeline_state.casts_shadows,
+                    .selected_lod = selected_lod,
                 });
+                if (pipeline_state.casts_shadows and !culling_contracts.isTransparentDraw(alpha_mode, pipeline_state)) {
+                    try cam_culling.addShadowCaster(.{
+                        .stable_id = stable_id,
+                        .mesh_asset = resolved_mesh_asset,
+                        .model_matrix = model,
+                        .world_bound_center = world_center,
+                        .world_bound_radius = if (has_valid_bounds) world_radius else 0.0,
+                        .has_bounds = has_valid_bounds,
+                        .material_handle = m.material_handle,
+                        .material_type_id = mat_type_id,
+                        .material_revision = @truncate(shadow_spec_key_hash),
+                        .resolved_material = resolved_material,
+                        .alpha_mode = alpha_mode,
+                        .layers = layers,
+                        .skinning_mode = skinning_mode,
+                        .visible_to_main_camera = in_camera_frustum,
+                    });
+                }
             }
 
             if (bounds_radius > 0.0 and !in_camera_frustum) {
@@ -997,7 +1002,11 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 .morph_weights = morph_weights,
             });
         }
-        try cam_culling.buildPlan(svc.culling_config, svc.culling_capabilities);
+        if (record_culling_plan) {
+            try cam_culling.buildPlan(svc.culling_config, svc.culling_capabilities);
+        } else {
+            cam_culling.culled_camera_count = svc.culled_count;
+        }
 
         // Extract Directional, Point, and Spot lights.
         {
