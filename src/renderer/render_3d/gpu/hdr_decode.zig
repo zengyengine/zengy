@@ -24,6 +24,7 @@ pub const HdrImage = struct {
 
 pub const DecodeError = error{
     InvalidHdrHeader,
+    UnsupportedHdrFormat,
     UnsupportedHdrOrientation,
     InvalidHdrDimensions,
     TruncatedHdrData,
@@ -37,10 +38,11 @@ pub fn decodeHdr(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!Hd
     const first = try readLine(bytes, &pos);
     if (!std.mem.startsWith(u8, first, "#?")) return error.InvalidHdrHeader;
 
-    // Header lines run until an empty line. Only the format line is checked; gamma and exposure are not applied.
+    // Header lines run until an empty line. XYZ colour is refused; gamma and exposure lines are not applied.
     while (true) {
         const line = try readLine(bytes, &pos);
         if (line.len == 0) break;
+        if (std.mem.eql(u8, line, "FORMAT=32-bit_rle_xyze")) return error.UnsupportedHdrFormat;
     }
 
     const resolution = try readLine(bytes, &pos);
@@ -225,6 +227,11 @@ test "old repeat marker copies the previous pixel" {
     const img = try decodeHdr(a, bytes);
     defer img.deinit(a);
     for (0..4) |x| try std.testing.expectApproxEqAbs(@as(f32, 128), img.pixels[x * 3], 1e-4);
+}
+
+test "a Radiance file in XYZ colour is refused instead of decoding with wrong colours" {
+    const bytes = "#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 1 +X 1\n" ++ [_]u8{ 128, 128, 128, 129 };
+    try std.testing.expectError(error.UnsupportedHdrFormat, decodeHdr(std.testing.allocator, bytes));
 }
 
 test "malformed Radiance files are rejected" {
