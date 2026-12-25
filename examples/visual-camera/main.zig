@@ -140,7 +140,7 @@ fn updateDemoSystem(ctx: *engine.SystemContext) !void {
         try ctx.world.set(st.cam_entity, camera.Projection, .{ .orthographic = .{ .scaling_mode = .{ .fixed_vertical = 8.0 } } });
     }
 
-    // Use public AABB picking, then feed the top hit to game-owned interaction rules.
+    // Use public box picking, then feed the top hit to game-owned interaction rules.
     if (ctx.world.get(st.cam_entity, camera.Camera)) |cam| {
         const ray = cam.viewportToWorld(motion.position());
         const hit = if (ctx.resources.get(picking.PickingService)) |picker|

@@ -75,6 +75,59 @@ pub const Transform3D = struct {
     }
 };
 
+/// World transform an entity renders with, resolved from the transform components it carries.
+pub const RenderTransform = struct {
+    /// Component that supplied the transform.
+    pub const Source = enum { presentation, global, transform_3d };
+
+    /// Column-major world matrix.
+    model: math3d.Mat4,
+    /// World-space position, the translation of `model`.
+    position: [3]f32,
+    /// Largest per-axis scale, used to grow bounding radii.
+    max_scale: f32,
+    source: Source,
+
+    /// Picks an active `PresentationTransform3D`, else `GlobalTransform3D`, else `Transform3D`. Returns `null` when
+    /// none applies; such an entity is not rendered.
+    pub fn resolve(
+        presentation: ?*const scene.incremental.PresentationTransform3D,
+        global: ?*const scene.incremental.GlobalTransform3D,
+        transform: ?*const Transform3D,
+    ) ?RenderTransform {
+        if (presentation) |p| if (p.active) return fromMatrix(p.m, .presentation);
+        if (global) |g| return fromMatrix(g.m, .global);
+        const t = transform orelse return null;
+        return .{
+            .model = t.toModelMatrix(),
+            .position = t.position,
+            .max_scale = @max(@abs(t.scale[0]), @max(@abs(t.scale[1]), @abs(t.scale[2]))),
+            .source = .transform_3d,
+        };
+    }
+
+    /// Resolves the transform `entity` renders with from its components in `world`.
+    pub fn ofEntity(world: *const engine.World, entity: engine.EntityHandle) ?RenderTransform {
+        return resolve(
+            world.getConst(entity, scene.incremental.PresentationTransform3D),
+            world.getConst(entity, scene.incremental.GlobalTransform3D),
+            world.getConst(entity, Transform3D),
+        );
+    }
+
+    fn fromMatrix(m: [16]f32, source: Source) RenderTransform {
+        const sx = @sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+        const sy = @sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+        const sz = @sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+        return .{
+            .model = .{ .m = m },
+            .position = .{ m[12], m[13], m[14] },
+            .max_scale = @max(sx, @max(sy, sz)),
+            .source = source,
+        };
+    }
+};
+
 /// Reference to a mesh asset handle, material ID, tint color, and local bounding sphere (> 0 enables frustum culling).
 pub const MeshRef = struct {
     mesh_asset: u64,
@@ -644,42 +697,14 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
         while (mesh_q.next()) |row| {
             const m = row.read(MeshRef);
             const layers: u32 = if (row.optional(pbr.RenderLayers)) |rl| rl.mask else pbr.DEFAULT_LAYER;
-            var model: math3d.Mat4 = undefined;
-            var pos: [3]f32 = .{ 0, 0, 0 };
-            var max_scale: f32 = 1.0;
-
-            if (row.optional(scene.incremental.PresentationTransform3D)) |pt| {
-                if (pt.active) {
-                    model = .{ .m = pt.m };
-                    pos = .{ pt.m[12], pt.m[13], pt.m[14] };
-                    const sx = @sqrt(pt.m[0] * pt.m[0] + pt.m[1] * pt.m[1] + pt.m[2] * pt.m[2]);
-                    const sy = @sqrt(pt.m[4] * pt.m[4] + pt.m[5] * pt.m[5] + pt.m[6] * pt.m[6]);
-                    const sz = @sqrt(pt.m[8] * pt.m[8] + pt.m[9] * pt.m[9] + pt.m[10] * pt.m[10]);
-                    max_scale = @max(sx, @max(sy, sz));
-                } else if (row.optional(scene.incremental.GlobalTransform3D)) |gt| {
-                    model = .{ .m = gt.m };
-                    pos = .{ gt.m[12], gt.m[13], gt.m[14] };
-                    const sx = @sqrt(gt.m[0] * gt.m[0] + gt.m[1] * gt.m[1] + gt.m[2] * gt.m[2]);
-                    const sy = @sqrt(gt.m[4] * gt.m[4] + gt.m[5] * gt.m[5] + gt.m[6] * gt.m[6]);
-                    const sz = @sqrt(gt.m[8] * gt.m[8] + gt.m[9] * gt.m[9] + gt.m[10] * gt.m[10]);
-                    max_scale = @max(sx, @max(sy, sz));
-                } else if (row.optional(Transform3D)) |t| {
-                    model = t.toModelMatrix();
-                    pos = t.position;
-                    max_scale = @max(@abs(t.scale[0]), @max(@abs(t.scale[1]), @abs(t.scale[2])));
-                } else continue;
-            } else if (row.optional(scene.incremental.GlobalTransform3D)) |gt| {
-                model = .{ .m = gt.m };
-                pos = .{ gt.m[12], gt.m[13], gt.m[14] };
-                const sx = @sqrt(gt.m[0] * gt.m[0] + gt.m[1] * gt.m[1] + gt.m[2] * gt.m[2]);
-                const sy = @sqrt(gt.m[4] * gt.m[4] + gt.m[5] * gt.m[5] + gt.m[6] * gt.m[6]);
-                const sz = @sqrt(gt.m[8] * gt.m[8] + gt.m[9] * gt.m[9] + gt.m[10] * gt.m[10]);
-                max_scale = @max(sx, @max(sy, sz));
-            } else if (row.optional(Transform3D)) |t| {
-                model = t.toModelMatrix();
-                pos = t.position;
-                max_scale = @max(@abs(t.scale[0]), @max(@abs(t.scale[1]), @abs(t.scale[2])));
-            } else continue;
+            const transform = RenderTransform.resolve(
+                row.optional(scene.incremental.PresentationTransform3D),
+                row.optional(scene.incremental.GlobalTransform3D),
+                row.optional(Transform3D),
+            ) orelse continue;
+            const model = transform.model;
+            const pos = transform.position;
+            const max_scale = transform.max_scale;
 
             const has_skin = ctx.world.get(row.entity, scene.skin.JointMatrices) != null or
                 ctx.world.get(row.entity, scene.skin.SkinBinding) != null;
