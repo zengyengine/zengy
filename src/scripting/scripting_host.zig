@@ -236,6 +236,8 @@ const RegisteredRuntime = struct {
     bridge: *ScriptEngineBridge,
     generation: u32,
     active: bool,
+    /// True while `destroyRuntime` releases the scripts, so provider callbacks cannot start it again or load more.
+    destroying: bool = false,
 };
 
 const LoadedScript = struct {
@@ -259,6 +261,12 @@ const PendingReload = struct {
     options_schema: ?[]u8,
 };
 
+/// Owns the registered runtimes and their loaded scripts.
+///
+/// Provider callbacks may call back into the host: a running script can load, reload or unload scripts, register
+/// runtimes, or destroy its own runtime. The host therefore copies what it needs before each callback and finds the
+/// script and the runtime again afterwards. A provider whose runtime is destroyed by its own callback must not touch
+/// its state after that call returns.
 pub const ScriptingHost = struct {
     allocator: std.mem.Allocator,
     app: *engine.App,
@@ -285,11 +293,9 @@ pub const ScriptingHost = struct {
     }
 
     pub fn deinit(self: *ScriptingHost) void {
-        for (self.runtimes.items, 0..) |*rt, idx| {
-            if (rt.active) {
-                self.destroyRuntime(@intCast(idx));
-            }
-        }
+        // By index: a provider can register a runtime while another one is destroyed.
+        var idx: usize = 0;
+        while (idx < self.runtimes.items.len) : (idx += 1) self.destroyRuntime(@intCast(idx));
         self.runtimes.deinit(self.allocator);
         self.scripts.deinit(self.allocator);
         for (self.pending_reloads.items) |*pending| freePending(self.allocator, pending);
@@ -309,7 +315,9 @@ pub const ScriptingHost = struct {
             for (out.items) |item| self.freeRuntimeTypings(allocator, item);
             out.deinit(allocator);
         }
-        for (self.runtimes.items, 0..) |*rt, runtime_index| {
+        var runtime_index: usize = 0;
+        while (runtime_index < self.runtimes.items.len) : (runtime_index += 1) {
+            const rt = self.runtimes.items[runtime_index];
             if (!rt.active) continue;
             const generate = rt.vtable.generate_typings orelse continue;
             if (rt.vtable.free_typings == null) return error.MissingTypingsRelease;
@@ -425,24 +433,50 @@ pub const ScriptingHost = struct {
         return self.scripts.items.len - 1;
     }
 
-    pub fn loadScript(self: *ScriptingHost, runtime_idx: u16, source_name: []const u8, source: []const u8) !ScriptModuleHandle {
-        if (runtime_idx >= self.runtimes.items.len or !self.runtimes.items[runtime_idx].active) {
-            return error.InvalidRuntime;
-        }
+    /// Whether the runtime a call started on still exists. Provider callbacks can destroy it.
+    fn runtimeAlive(self: *const ScriptingHost, runtime_idx: u16, generation: u32) bool {
         const rt = &self.runtimes.items[runtime_idx];
+        return rt.active and rt.generation == generation;
+    }
+
+    /// Ends a provider call made under another owner. The bridge is freed with its runtime, so a destroyed runtime is
+    /// left alone.
+    fn restoreOwner(self: *const ScriptingHost, runtime_idx: u16, generation: u32, previous_owner: u64) void {
+        if (self.runtimeAlive(runtime_idx, generation)) self.runtimes.items[runtime_idx].bridge.active_owner = previous_owner;
+    }
+
+    /// Drops the subscriptions of `owner` and unloads one provider module under that owner. Subscriptions made while it
+    /// unloads are dropped too. Does nothing to a runtime that no longer exists.
+    fn releaseModule(self: *ScriptingHost, runtime_idx: u16, generation: u32, internal_id: u64, owner: u64) void {
+        // Dropping subscriptions can notify sinks, so the runtime is looked up after it.
+        self.dropSubscriptions(owner);
+        if (!self.runtimeAlive(runtime_idx, generation)) return;
+        const rt = self.runtimes.items[runtime_idx];
+        const previous_owner = rt.bridge.active_owner;
+        rt.bridge.active_owner = owner;
+        defer self.restoreOwner(runtime_idx, generation, previous_owner);
+        rt.vtable.unload(rt.state, internal_id);
+        self.dropSubscriptions(owner);
+    }
+
+    /// Loads `source` in a runtime and returns its handle. Fails with `error.InvalidRuntime` when the runtime does not
+    /// exist, or is destroyed while the script loads.
+    pub fn loadScript(self: *ScriptingHost, runtime_idx: u16, source_name: []const u8, source: []const u8) !ScriptModuleHandle {
+        if (runtime_idx >= self.runtimes.items.len) return error.InvalidRuntime;
+        // A copy: the provider can grow `runtimes` while it loads.
+        const rt = self.runtimes.items[runtime_idx];
+        if (!rt.active or rt.destroying) return error.InvalidRuntime;
         const owner = self.allocateOwner();
 
         const previous_owner = rt.bridge.active_owner;
         rt.bridge.active_owner = owner;
-        defer rt.bridge.active_owner = previous_owner;
+        defer self.restoreOwner(runtime_idx, rt.generation, previous_owner);
         const internal_id = rt.vtable.load(rt.state, source_name, source) catch |err| {
             self.dropSubscriptions(owner);
             return err;
         };
-        errdefer {
-            self.dropSubscriptions(owner);
-            rt.vtable.unload(rt.state, internal_id);
-        }
+        errdefer self.releaseModule(runtime_idx, rt.generation, internal_id, owner);
+        if (!self.runtimeAlive(runtime_idx, rt.generation)) return error.InvalidRuntime;
         const slot_idx = try self.slotFor(runtime_idx);
 
         const slot = &self.scripts.items[slot_idx];
@@ -460,6 +494,7 @@ pub const ScriptingHost = struct {
         return .{ .runtime_idx = runtime_idx, .module_idx = @intCast(slot_idx), .generation = slot.generation };
     }
 
+    /// The script `handle` names, or null when it is stale. The pointer is valid only until the next provider callback.
     fn liveScript(self: *ScriptingHost, handle: ScriptModuleHandle) ?*LoadedScript {
         if (handle.module_idx >= self.scripts.items.len) return null;
         const script = &self.scripts.items[handle.module_idx];
@@ -467,12 +502,15 @@ pub const ScriptingHost = struct {
         return script;
     }
 
+    /// Calls `fn_name` of a loaded script. With `ErrorPolicy.disable_script` a failure disables the module that failed:
+    /// a script that was unloaded or reloaded during the call is not affected.
     pub fn invokeScript(self: *ScriptingHost, handle: ScriptModuleHandle, fn_name: []const u8, arg: []const u8) ScriptResult {
         if (handle.module_idx >= self.scripts.items.len) {
             return .{ .ok = false, .error_message = "invalid script module handle" };
         }
-        const script = self.liveScript(handle) orelse return .{ .ok = false, .error_message = "stale script module handle" };
-        const rt = &self.runtimes.items[script.runtime_idx];
+        // Copies: the call can grow both lists.
+        const script = (self.liveScript(handle) orelse return .{ .ok = false, .error_message = "stale script module handle" }).*;
+        const rt = self.runtimes.items[script.runtime_idx];
         if (!rt.active or rt.generation != script.runtime_generation) {
             return .{ .ok = false, .error_message = "runtime destroyed" };
         }
@@ -480,94 +518,111 @@ pub const ScriptingHost = struct {
 
         const previous_owner = rt.bridge.active_owner;
         rt.bridge.active_owner = script.owner_id;
-        defer rt.bridge.active_owner = previous_owner;
+        defer self.restoreOwner(script.runtime_idx, rt.generation, previous_owner);
         const result = rt.vtable.invoke(rt.state, script.internal_id, fn_name, arg);
+        if (!self.runtimeAlive(script.runtime_idx, rt.generation)) {
+            // The message can belong to the destroyed runtime.
+            return .{
+                .ok = result.ok,
+                .missing_function = result.missing_function,
+                .error_message = if (result.ok) "" else "script failed and its runtime was destroyed during the call",
+            };
+        }
         if (!result.ok and !result.missing_function and self.error_policy == .disable_script) {
-            script.disabled = true;
-            self.dropSubscriptions(script.owner_id);
+            if (self.liveScript(handle)) |current| {
+                current.disabled = true;
+                self.dropSubscriptions(script.owner_id);
+            }
         }
         return result;
     }
 
+    /// Unloads a script and revokes its subscriptions. The handle is stale before the provider unloads the module, so
+    /// each module is released once. Returns false for a stale handle.
     pub fn unloadScript(self: *ScriptingHost, handle: ScriptModuleHandle) bool {
         const script = self.liveScript(handle) orelse return false;
-        const rt = &self.runtimes.items[script.runtime_idx];
-        if (rt.active) {
-            const previous_owner = rt.bridge.active_owner;
-            rt.bridge.active_owner = script.owner_id;
-            defer rt.bridge.active_owner = previous_owner;
-            self.dropSubscriptions(script.owner_id);
-            rt.vtable.unload(rt.state, script.internal_id);
-            self.dropSubscriptions(script.owner_id);
-        } else {
-            self.dropSubscriptions(script.owner_id);
-        }
+        self.retireScript(script);
+        return true;
+    }
+
+    /// Frees the slot, then releases the module that was in it. `script` is not valid after this call.
+    fn retireScript(self: *ScriptingHost, script: *LoadedScript) void {
+        const retired = script.*;
         script.active = false;
         script.generation +%= 1;
-        return true;
+        self.releaseModule(retired.runtime_idx, retired.runtime_generation, retired.internal_id, retired.owner_id);
     }
 
     /// Replaces a loaded script transactionally and immediately. Call at a scheduler boundary (or
     /// use `requestReload`). The new module is prepared and validated first; on any failure the
-    /// previous module, its subscriptions and its handle stay untouched.
+    /// previous module, its subscriptions and its handle stay untouched. If a provider callback unloads the script or
+    /// destroys its runtime meanwhile, the reload fails with stage `stale_handle`.
     pub fn reloadScript(self: *ScriptingHost, handle: ScriptModuleHandle, source_name: []const u8, source: []const u8, options: ReloadOptions) ReloadResult {
-        const old = self.liveScript(handle) orelse return .{ .failed = .{ .stage = .stale_handle, .message = "stale script module handle" } };
-        const rt = &self.runtimes.items[old.runtime_idx];
-        if (!rt.active or rt.generation != old.runtime_generation) return .{ .failed = .{ .stage = .stale_handle, .message = "runtime destroyed" } };
+        // Copies: every provider callback below can grow, unload or destroy the originals.
+        const old = (self.liveScript(handle) orelse return .{ .failed = .{ .stage = .stale_handle, .message = "stale script module handle" } }).*;
+        const rt = self.runtimes.items[old.runtime_idx];
+        if (!rt.active or rt.destroying or rt.generation != old.runtime_generation) return .{ .failed = .{ .stage = .stale_handle, .message = "runtime destroyed" } };
 
         const new_owner = self.allocateOwner();
         const previous_owner = rt.bridge.active_owner;
         rt.bridge.active_owner = new_owner;
-        defer rt.bridge.active_owner = previous_owner;
+        defer self.restoreOwner(old.runtime_idx, rt.generation, previous_owner);
 
         // 1. Prepare the new module. Subscriptions it makes while loading belong to `new_owner`.
         const new_id = rt.vtable.load(rt.state, source_name, source) catch {
             self.dropSubscriptions(new_owner);
             return .{ .failed = .{ .stage = .load, .message = "new module failed to load; previous module kept" } };
         };
+        const new: LoadedScript = .{
+            .runtime_idx = old.runtime_idx,
+            .internal_id = new_id,
+            .generation = old.generation +% 1,
+            .runtime_generation = old.runtime_generation,
+            .owner_id = new_owner,
+            .active = true,
+        };
+        if (self.liveScript(handle) == null) return self.abortReload(new, .stale_handle, unloaded_during_reload);
 
         // 2. Validate entry points before touching the live module.
         if (options.entry_points.len > 0) {
-            const has_function = rt.vtable.has_function orelse return self.abortReload(rt, new_id, new_owner, .unsupported, "provider cannot verify entry points");
+            const has_function = rt.vtable.has_function orelse return self.abortReload(new, .unsupported, "provider cannot verify entry points");
             for (options.entry_points) |name| {
-                if (!has_function(rt.state, new_id, name)) return self.abortReload(rt, new_id, new_owner, .entry_point, "required entry point is missing from the new module");
+                const found = has_function(rt.state, new_id, name);
+                if (self.liveScript(handle) == null) return self.abortReload(new, .stale_handle, unloaded_during_reload);
+                if (!found) return self.abortReload(new, .entry_point, "required entry point is missing from the new module");
             }
         }
 
         // 3. Carry explicitly declared state; a schema mismatch aborts the reload.
         if (options.state_schema) |schema| {
-            const exporter = rt.vtable.export_state orelse return self.abortReload(rt, new_id, new_owner, .unsupported, "provider cannot export script state");
-            const importer = rt.vtable.import_state orelse return self.abortReload(rt, new_id, new_owner, .unsupported, "provider cannot import script state");
+            const exporter = rt.vtable.export_state orelse return self.abortReload(new, .unsupported, "provider cannot export script state");
+            const importer = rt.vtable.import_state orelse return self.abortReload(new, .unsupported, "provider cannot import script state");
             rt.bridge.active_owner = old.owner_id;
             const maybe_bytes = exporter(rt.state, old.internal_id, self.allocator) catch
-                return self.abortReload(rt, new_id, new_owner, .state, "exporting the previous state failed");
+                return self.abortReload(new, .state, "exporting the previous state failed");
+            defer if (maybe_bytes) |bytes| self.allocator.free(bytes);
+            if (self.liveScript(handle) == null) return self.abortReload(new, .stale_handle, unloaded_during_reload);
             rt.bridge.active_owner = new_owner;
             if (maybe_bytes) |bytes| {
-                defer self.allocator.free(bytes);
                 importer(rt.state, new_id, schema, bytes) catch
-                    return self.abortReload(rt, new_id, new_owner, .state_schema, "state schema mismatch; previous module kept");
+                    return self.abortReload(new, .state_schema, "state schema mismatch; previous module kept");
+                if (self.liveScript(handle) == null) return self.abortReload(new, .stale_handle, unloaded_during_reload);
             }
         }
 
-        // 4. Swap: retire the old module and its subscriptions, then publish the new handle.
-        rt.bridge.active_owner = old.owner_id;
-        self.dropSubscriptions(old.owner_id);
-        rt.vtable.unload(rt.state, old.internal_id);
-        self.dropSubscriptions(old.owner_id);
-        old.generation +%= 1;
-        old.internal_id = new_id;
-        old.owner_id = new_owner;
-        old.disabled = false;
-        return .{ .ok = .{ .runtime_idx = handle.runtime_idx, .module_idx = handle.module_idx, .generation = old.generation } };
+        // 4. Swap: publish the new module in the slot, then retire the old one and its subscriptions.
+        self.scripts.items[handle.module_idx] = new;
+        self.releaseModule(old.runtime_idx, old.runtime_generation, old.internal_id, old.owner_id);
+        const new_handle: ScriptModuleHandle = .{ .runtime_idx = handle.runtime_idx, .module_idx = handle.module_idx, .generation = new.generation };
+        if (self.liveScript(new_handle) == null) return .{ .failed = .{ .stage = .stale_handle, .message = unloaded_during_reload } };
+        return .{ .ok = new_handle };
     }
 
-    fn abortReload(self: *ScriptingHost, rt: *RegisteredRuntime, new_id: u64, new_owner: u64, stage: ReloadStage, message: []const u8) ReloadResult {
-        const previous_owner = rt.bridge.active_owner;
-        rt.bridge.active_owner = new_owner;
-        defer rt.bridge.active_owner = previous_owner;
-        self.dropSubscriptions(new_owner);
-        rt.vtable.unload(rt.state, new_id);
-        self.dropSubscriptions(new_owner);
+    const unloaded_during_reload = "script unloaded or replaced while it was reloading";
+
+    /// Releases the unpublished module `new` and reports why the reload stopped.
+    fn abortReload(self: *ScriptingHost, new: LoadedScript, stage: ReloadStage, message: []const u8) ReloadResult {
+        self.releaseModule(new.runtime_idx, new.runtime_generation, new.internal_id, new.owner_id);
         return .{ .failed = .{ .stage = stage, .message = message } };
     }
 
@@ -628,31 +683,30 @@ pub const ScriptingHost = struct {
         return count;
     }
 
+    /// Unloads every script of a runtime, then destroys it. Loading into it fails from the start of this call, and a
+    /// nested call for the same runtime does nothing.
     pub fn destroyRuntime(self: *ScriptingHost, runtime_idx: u16) void {
         if (runtime_idx >= self.runtimes.items.len) return;
-        const rt = &self.runtimes.items[runtime_idx];
-        if (!rt.active) return;
+        if (!self.runtimes.items[runtime_idx].active or self.runtimes.items[runtime_idx].destroying) return;
+        self.runtimes.items[runtime_idx].destroying = true;
+        const rt = self.runtimes.items[runtime_idx];
 
         // Cancel runtime-owned subscriptions before the provider frees its script contexts.
         self.dropSubscriptions(rt.bridge.owner_id);
 
-        for (self.scripts.items) |*s| {
-            if (s.active and s.runtime_idx == runtime_idx) {
-                const previous_owner = rt.bridge.active_owner;
-                rt.bridge.active_owner = s.owner_id;
-                defer rt.bridge.active_owner = previous_owner;
-                self.dropSubscriptions(s.owner_id);
-                rt.vtable.unload(rt.state, s.internal_id);
-                self.dropSubscriptions(s.owner_id);
-                s.active = false;
-                s.generation +%= 1;
-            }
+        // By index: unloading can load scripts into other runtimes and grow the list.
+        var index: usize = 0;
+        while (index < self.scripts.items.len) : (index += 1) {
+            const script = &self.scripts.items[index];
+            if (script.active and script.runtime_idx == runtime_idx) self.retireScript(script);
         }
 
         rt.vtable.destroy(rt.state, self.allocator);
         self.allocator.destroy(rt.bridge);
-        rt.active = false;
-        rt.generation +%= 1;
+        const slot = &self.runtimes.items[runtime_idx];
+        slot.active = false;
+        slot.destroying = false;
+        slot.generation +%= 1;
     }
 };
 
