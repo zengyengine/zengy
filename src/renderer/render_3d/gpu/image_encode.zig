@@ -65,6 +65,20 @@ pub fn encodePngRgba8(allocator: std.mem.Allocator, width: u32, height: u32, pix
     return out.toOwnedSlice(allocator);
 }
 
+/// Encodes the image and writes it to `path`, creating parent directories and replacing any existing file
+/// atomically, so a reader never sees a partly written screenshot. Size errors are reported before anything is
+/// written.
+pub fn writePngRgba8(allocator: std.mem.Allocator, io: std.Io, path: []const u8, width: u32, height: u32, pixels: []const u8) !void {
+    const png = try encodePngRgba8(allocator, width, height, pixels);
+    defer allocator.free(png);
+    if (std.fs.path.dirname(path)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
+    var atomic_file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+    defer atomic_file.deinit(io);
+    try atomic_file.file.writeStreamingAll(io, png);
+    try atomic_file.file.sync(io);
+    try atomic_file.replace(io);
+}
+
 fn appendChunk(allocator: std.mem.Allocator, out: *std.ArrayList(u8), kind: *const [4]u8, data: []const u8) !void {
     var len_bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &len_bytes, @intCast(data.len), .big);
@@ -139,4 +153,23 @@ test "encoder refuses sizes that do not match the pixel buffer" {
     try std.testing.expectError(error.InvalidImageSize, encodePngRgba8(a, 2, 1, &pixels));
     try std.testing.expectError(error.InvalidImageSize, encodePngRgba8(a, 0, 1, &pixels));
     try std.testing.expectError(error.InvalidImageSize, encodePngRgba8(a, image_decode.MAX_IMAGE_DIM + 1, 1, &pixels));
+}
+
+test "writePngRgba8 writes a file that decodes to the same pixels and creates its folder" {
+    const a = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const path = try std.fs.path.join(a, &.{ ".zig-cache/tmp", &temp.sub_path, "shots", "frame.png" });
+    defer a.free(path);
+    const pixels = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    try writePngRgba8(a, std.testing.io, path, 2, 2, &pixels);
+
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(1 << 20));
+    defer a.free(bytes);
+    const decoded = try image_decode.decodePng(a, bytes);
+    defer decoded.deinit(a);
+    try std.testing.expectEqualSlices(u8, &pixels, decoded.pixels);
+
+    // A bad size is refused before the file is replaced.
+    try std.testing.expectError(error.InvalidImageSize, writePngRgba8(a, std.testing.io, path, 3, 2, &pixels));
 }
