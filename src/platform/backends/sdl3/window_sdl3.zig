@@ -29,6 +29,9 @@ pub const WindowConfig = struct {
     height: u32 = 720,
     resizable: bool = true,
     metal_view: bool = false,
+    /// Whether pressing Escape requests a close, as a small demo wants. Off by default: applications use Escape
+    /// for menus and dialogs, and quit through `requestClose` or `App.quit`.
+    close_on_escape: bool = false,
 };
 
 /// Target frame time used by `runVisualLoop` (60 Hz) to avoid spinning a CPU core.
@@ -45,6 +48,7 @@ const SdlState = struct {
     pixel_h: u32,
     dpi_scale: f32,
     owns_sdl: bool,
+    close_on_escape: bool,
     applied_text_input_area: ?window.TextInputArea = null,
     applied_cursor: window.CursorShape = .default,
     cursors: [std.enums.values(window.CursorShape).len]?*c.SDL_Cursor = @splat(null),
@@ -120,6 +124,7 @@ fn buildModule(raw_app: *anyopaque) !void {
         .pixel_h = cfg.height,
         .dpi_scale = c.SDL_GetWindowDisplayScale(sdl_window),
         .owns_sdl = owns_sdl,
+        .close_on_escape = cfg.close_on_escape,
     });
 
     // Resource insertion commits ownership to SdlState. From here on a failed
@@ -306,8 +311,7 @@ pub fn pollEvents(app: *engine.App) void {
                 if (ev.key.repeat) continue;
                 const key = mapScancode(ev.key.scancode) orelse continue;
                 state.input_svc.injectKey(key, ev.key.down);
-                // Escape closes the window, matching the D1 acceptance criteria.
-                if (ev.key.down and ev.key.scancode == c.SDL_SCANCODE_ESCAPE) {
+                if (state.close_on_escape and ev.key.down and ev.key.scancode == c.SDL_SCANCODE_ESCAPE) {
                     _ = state.window_svc.requestClose(state.handle);
                 }
             },
@@ -431,4 +435,34 @@ pub fn module() engine.Module {
         .rollback = stopModule,
         .stop = stopModule,
     };
+}
+
+/// Initializes `app` with a window on SDL's dummy video driver.
+fn initTestApp(app: *engine.App, config: WindowConfig) !void {
+    _ = c.SDL_SetHintWithPriority(c.SDL_HINT_VIDEO_DRIVER, "dummy", c.SDL_HINT_OVERRIDE);
+    try app.registerModule(module());
+    try app.resources.insert(WindowConfig, config);
+    try app.initialize();
+}
+
+fn pushTestKey(scancode: c.SDL_Scancode, down: bool, repeat: bool) !void {
+    var ev: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
+    ev.key.type = if (down) c.SDL_EVENT_KEY_DOWN else c.SDL_EVENT_KEY_UP;
+    ev.key.scancode = scancode;
+    ev.key.down = down;
+    ev.key.repeat = repeat;
+    try std.testing.expect(c.SDL_PushEvent(&ev));
+}
+
+test "Escape reaches the application and closes the window only when configured" {
+    for ([_]bool{ false, true }) |close_on_escape| {
+        var app = engine.App.init(std.testing.allocator, .{});
+        defer app.deinit();
+        try initTestApp(&app, if (close_on_escape) .{ .close_on_escape = true } else .{});
+
+        try pushTestKey(c.SDL_SCANCODE_ESCAPE, true, false);
+        pollEvents(&app);
+        try std.testing.expect(window.inputService(&app).?.wasKeyPressed(window.KeyCode.escape));
+        try std.testing.expectEqual(close_on_escape, closeRequested(&app));
+    }
 }
