@@ -194,10 +194,11 @@ pub const Store = struct {
         return .{ .handle = try pool.submitOwned(SaveReceipt, context, runSaveJob, .{ .class = .io }, SaveJobContext.deinit, null) };
     }
 
-    /// Loads the current committed generation, falling back to the previous committed pointer if needed.
+    /// Loads the current committed generation, falling back to the previous committed pointer if it is missing or
+    /// damaged. `error.OutOfMemory` and `error.Canceled` are returned and never cause a fallback.
     pub fn load(self: *Store, io: std.Io, slot_id: []const u8) !LoadedSave {
         try validateSlotId(slot_id);
-        const current = self.manifestPath(slot_id, "current.bin") catch return error.InvalidSlotId;
+        const current = try self.manifestPath(slot_id, "current.bin");
         defer self.allocator.free(current);
         const previous = try self.manifestPath(slot_id, "previous.bin");
         defer self.allocator.free(previous);
@@ -212,7 +213,7 @@ pub const Store = struct {
             defer self.allocator.free(bytes);
             const manifest = decodeManifest(bytes) catch null;
             if (manifest) |decoded| {
-                if (self.loadGeneration(io, slot_id, decoded.generation)) |loaded| return loaded else |_| {}
+                if (self.loadGeneration(io, slot_id, decoded.generation)) |loaded| return loaded else |err| try rethrowTransient(err);
             }
         }
 
@@ -227,7 +228,8 @@ pub const Store = struct {
         return loaded;
     }
 
-    /// Returns slot metadata for every valid current or recoverable previous generation.
+    /// Returns slot metadata for every valid current or recoverable previous generation. Damaged slots are left out.
+    /// Fails with `error.OutOfMemory` or `error.Canceled` instead of leaving out a valid slot.
     pub fn list(self: *Store, io: std.Io) !SlotList {
         var entries: std.ArrayList(SlotInfo) = .empty;
         errdefer {
@@ -246,7 +248,11 @@ pub const Store = struct {
         var iter = root.iterate();
         while (try iter.next(io)) |entry| {
             if (entry.kind != .directory or !isValidSlotId(entry.name)) continue;
-            var loaded = self.load(io, entry.name) catch continue;
+            var loaded = self.load(io, entry.name) catch |err| {
+                try rethrowTransient(err);
+                continue;
+            };
+            defer loaded.deinit();
             const id = try self.allocator.dupe(u8, entry.name);
             errdefer self.allocator.free(id);
             const version = try self.allocator.dupe(u8, loaded.game_version_owned);
@@ -257,7 +263,6 @@ pub const Store = struct {
                 .metadata = .{ .game_version = version, .saved_at_unix_ms = loaded.metadata.saved_at_unix_ms, .playtime_ms = loaded.metadata.playtime_ms, .schema_version = loaded.metadata.schema_version },
                 .game_version_owned = version,
             });
-            loaded.deinit();
         }
         return .{ .allocator = self.allocator, .items = try entries.toOwnedSlice(self.allocator) };
     }
@@ -917,6 +922,15 @@ fn injectFailpoint(fail_after: ?PublishStep, step: PublishStep) !void {
     if (fail_after == step) return error.SimulatedSaveInterruption;
 }
 
+/// Returns the errors that say nothing about the file being read. The others mean that it is missing or damaged.
+fn rethrowTransient(err: anyerror) error{ OutOfMemory, Canceled }!void {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => {},
+    }
+}
+
 fn readCommittedManifest(store: *Store, io: std.Io, slot_id: []const u8, path: []const u8) !?CommittedManifest {
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, store.allocator, .limited(64)) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -926,8 +940,10 @@ fn readCommittedManifest(store: *Store, io: std.Io, slot_id: []const u8, path: [
         store.allocator.free(bytes);
         return null;
     };
-    var loaded = store.loadGeneration(io, slot_id, manifest.generation) catch {
+    var loaded = store.loadGeneration(io, slot_id, manifest.generation) catch |err| {
         store.allocator.free(bytes);
+        // A valid generation taken for a damaged one would have its number, and so its file, reused.
+        try rethrowTransient(err);
         return null;
     };
     loaded.deinit();
@@ -1346,6 +1362,67 @@ test "failed or interrupted publication preserves the previous committed generat
     try testing.expect(recovered.recovered_previous_generation);
     try testing.expectEqual(@as(u64, 2), recovered.generation);
     try testing.expectEqualStrings("candidate-generation", recovered.world_payload);
+}
+
+fn listOnce(allocator: std.mem.Allocator, root: []const u8, expected: usize) !void {
+    var store = try Store.init(allocator, root, .{});
+    defer store.deinit();
+    var slots = try store.list(std.testing.io);
+    defer slots.deinit();
+    try std.testing.expectEqual(expected, slots.items.len);
+}
+
+fn loadOnce(allocator: std.mem.Allocator, root: []const u8, generation: u64) !void {
+    var store = try Store.init(allocator, root, .{});
+    defer store.deinit();
+    var loaded = try store.load(std.testing.io, "main");
+    defer loaded.deinit();
+    try std.testing.expectEqual(generation, loaded.generation);
+}
+
+test "running out of memory is reported and leaks nothing while listing, loading and saving" {
+    const testing = std.testing;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    const root = try std.fs.path.join(testing.allocator, &.{ ".zig-cache/tmp", &temp.sub_path, "oom-saves" });
+    defer testing.allocator.free(root);
+    var store = try Store.init(testing.allocator, root, .{});
+    defer store.deinit();
+    const document = SaveDocument{ .metadata = .{ .game_version = "1", .saved_at_unix_ms = 1 }, .world_payload = "world" };
+    _ = try store.create(testing.io, "main", document);
+    _ = try store.save(testing.io, "main", document);
+    _ = try store.create(testing.io, "second", document);
+
+    try testing.checkAllAllocationFailures(testing.allocator, listOnce, .{ root, @as(usize, 2) });
+    // Falling back to the older generation is for damaged files, not for a failed allocation.
+    try testing.checkAllAllocationFailures(testing.allocator, loadOnce, .{ root, @as(u64, 2) });
+}
+
+test "a save too large for the allocator is not mistaken for a damaged one" {
+    const testing = std.testing;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    const root = try std.fs.path.join(testing.allocator, &.{ ".zig-cache/tmp", &temp.sub_path, "large-save" });
+    defer testing.allocator.free(root);
+    var store = try Store.init(testing.allocator, root, .{});
+    defer store.deinit();
+    const large: [65536]u8 = @splat(1);
+    const metadata: SlotMetadata = .{ .game_version = "1", .saved_at_unix_ms = 1 };
+    _ = try store.create(testing.io, "main", .{ .metadata = metadata, .world_payload = "small" });
+    _ = try store.save(testing.io, "main", .{ .metadata = metadata, .world_payload = &large });
+
+    // The older, small generation fits in this allocator. The current one does not.
+    var storage: [16 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var limited = try Store.init(fixed.allocator(), root, .{});
+    defer limited.deinit();
+    try testing.expectError(error.OutOfMemory, limited.load(testing.io, "main"));
+    // Taking the current generation for damaged would make the next save overwrite its file.
+    try testing.expectError(error.OutOfMemory, limited.save(testing.io, "main", .{ .metadata = metadata, .world_payload = "new" }));
+    var loaded = try store.load(testing.io, "main");
+    defer loaded.deinit();
+    try testing.expectEqual(@as(u64, 2), loaded.generation);
+    try testing.expectEqualSlices(u8, &large, loaded.world_payload);
 }
 
 test "resource codecs capture in dependency order and rollback failed preparations" {
