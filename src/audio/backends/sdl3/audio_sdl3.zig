@@ -27,36 +27,39 @@ const ActivePlayback = struct {
     id: u64,
     source_id: u64,
     stream: *c.SDL_AudioStream,
-    loop: bool,
     paused: bool,
-    loop_feed: ?*LoopFeedState = null,
+    data: *VoiceData,
 };
 
 /// Stable callback userdata. SDL serializes its stream callback with stream
 /// destruction, so this allocation remains valid until `SDL_DestroyAudioStream` returns.
-const LoopFeedState = struct {
-    bytes: []const u8,
-    offset: usize = 0,
+const VoiceData = struct {
+    /// Used only by the stream callback once a stream has it.
+    feed: audio.voice_feed.VoiceFeed,
+    /// Set after the last block is queued and flushed.
+    ended: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
 };
 
-fn loopRefill(raw: ?*anyopaque, stream: ?*c.SDL_AudioStream, additional_amount: c_int, _: c_int) callconv(.c) void {
-    const feed: *LoopFeedState = @ptrCast(@alignCast(raw orelse return));
-    const target = stream orelse {
-        feed.failed.store(true, .release);
-        return;
-    };
-    if (additional_amount <= 0 or feed.bytes.len == 0) return;
+/// Queues the part of the source that the device needs now. SDL calls it from the audio thread for each block that
+/// it mixes, so a slow frame of the application does not starve the voice.
+fn refillStream(raw: ?*anyopaque, stream: ?*c.SDL_AudioStream, additional_amount: c_int, _: c_int) callconv(.c) void {
+    const voice: *VoiceData = @ptrCast(@alignCast(raw orelse return));
+    if (additional_amount <= 0 or voice.ended.load(.monotonic) or voice.failed.load(.monotonic)) return;
     var remaining: usize = @intCast(additional_amount);
-    while (remaining > 0) {
-        const count = @min(remaining, feed.bytes.len - feed.offset);
-        if (!c.SDL_PutAudioStreamData(target, feed.bytes.ptr + feed.offset, @intCast(count))) {
-            feed.failed.store(true, .release);
+    while (remaining > 0 and !voice.feed.atEnd()) {
+        const block = voice.feed.next(remaining);
+        if (block.len == 0) break;
+        if (!c.SDL_PutAudioStreamData(stream, block.ptr, @intCast(block.len))) {
+            voice.failed.store(true, .release);
             return;
         }
-        feed.offset += count;
-        remaining -= count;
-        if (feed.offset == feed.bytes.len) feed.offset = 0;
+        remaining -= block.len;
+    }
+    if (voice.feed.atEnd()) {
+        // Lets the resampler play the last frames, which it holds back while more data may follow.
+        _ = c.SDL_FlushAudioStream(stream);
+        voice.ended.store(true, .release);
     }
 }
 
@@ -72,7 +75,7 @@ const SdlAudioState = struct {
     pub fn deinit(self: *SdlAudioState) void {
         for (self.playbacks.items) |pb| {
             c.SDL_DestroyAudioStream(pb.stream);
-            if (pb.loop_feed) |feed| self.allocator.destroy(feed);
+            self.allocator.destroy(pb.data);
         }
         self.playbacks.deinit(self.allocator);
         self.playbacks = .empty;
@@ -158,13 +161,13 @@ const SdlAudioState = struct {
 
     fn unloadSource(raw: *anyopaque, backend_source_id: u64) void {
         const self: *SdlAudioState = @ptrCast(@alignCast(raw));
-        // Stop active voices for this source before freeing `src.data`, which loop callbacks read.
+        // Stop active voices for this source before freeing `src.data`, which stream callbacks read.
         var j: usize = 0;
         while (j < self.playbacks.items.len) {
             const pb = self.playbacks.items[j];
             if (pb.source_id == backend_source_id) {
                 c.SDL_DestroyAudioStream(pb.stream);
-                if (pb.loop_feed) |feed| self.allocator.destroy(feed);
+                self.allocator.destroy(pb.data);
                 _ = self.playbacks.swapRemove(j);
             } else {
                 j += 1;
@@ -188,31 +191,25 @@ const SdlAudioState = struct {
         if (self.device_id == 0) return error.AudioDeviceUnavailable;
         const src = self.findSource(backend_source_id) orelse return error.InvalidAudioSource;
 
-        // Provide an explicit destination spec before queuing data so `SDL_PutAudioStreamData`
-        // succeeds prior to `SDL_BindAudioStream` and when `settings.paused` starts unbound.
+        // Provide an explicit destination spec, because a voice that starts paused is not bound to the device yet.
         var dst_spec: c.SDL_AudioSpec = src.spec;
         _ = c.SDL_GetAudioDeviceFormat(self.device_id, &dst_spec, null);
         const stream = c.SDL_CreateAudioStream(&src.spec, &dst_spec) orelse return error.SdlAudioStreamFailed;
-        var loop_feed: ?*LoopFeedState = null;
+        const data = self.allocator.create(VoiceData) catch |err| {
+            c.SDL_DestroyAudioStream(stream);
+            return err;
+        };
         errdefer {
             c.SDL_DestroyAudioStream(stream);
-            if (loop_feed) |feed| self.allocator.destroy(feed);
+            self.allocator.destroy(data);
         }
-        if (settings.mode == .loop) {
-            const feed = try self.allocator.create(LoopFeedState);
-            feed.* = .{ .bytes = src.data[0..src.len] };
-            loop_feed = feed;
-            if (!c.SDL_SetAudioStreamGetCallback(stream, loopRefill, feed)) return error.SdlAudioStreamFailed;
-        }
+        const frame_size = @as(usize, c.SDL_AUDIO_BYTESIZE(src.spec.format)) * @as(usize, @intCast(src.spec.channels));
+        data.* = .{ .feed = .init(src.data[0..src.len], frame_size, settings.mode == .loop) };
+        if (data.feed.atEnd()) return error.InvalidAudioData;
+        if (!c.SDL_SetAudioStreamGetCallback(stream, refillStream, data)) return error.SdlAudioStreamFailed;
 
         _ = c.SDL_SetAudioStreamGain(stream, @max(0.0, settings.volume));
         _ = c.SDL_SetAudioStreamFrequencyRatio(stream, @max(0.05, settings.speed));
-        if (!c.SDL_PutAudioStreamData(stream, src.data, @intCast(src.len))) {
-            return error.SdlAudioStreamFailed;
-        }
-        if (settings.mode != .loop) {
-            _ = c.SDL_FlushAudioStream(stream);
-        }
         if (!settings.paused and !c.SDL_BindAudioStream(self.device_id, stream)) return error.SdlAudioBindFailed;
 
         const id = self.next_playback_id;
@@ -221,9 +218,8 @@ const SdlAudioState = struct {
             .id = id,
             .source_id = backend_source_id,
             .stream = stream,
-            .loop = settings.mode == .loop,
             .paused = settings.paused,
-            .loop_feed = loop_feed,
+            .data = data,
         });
         return id;
     }
@@ -233,7 +229,7 @@ const SdlAudioState = struct {
         for (self.playbacks.items, 0..) |pb, i| {
             if (pb.id == backend_playback_id) {
                 c.SDL_DestroyAudioStream(pb.stream);
-                if (pb.loop_feed) |feed| self.allocator.destroy(feed);
+                self.allocator.destroy(pb.data);
                 _ = self.playbacks.swapRemove(i);
                 return;
             }
@@ -269,13 +265,8 @@ const SdlAudioState = struct {
         const self: *SdlAudioState = @ptrCast(@alignCast(raw));
         const pb = self.findPlaybackMut(backend_playback_id) orelse return true;
         if (pb.paused) return false;
-        if (pb.loop_feed) |feed| {
-            if (feed.failed.load(.acquire)) return true;
-        }
-        const queued = c.SDL_GetAudioStreamQueued(pb.stream);
-        if (queued < 0) return true;
-        if (pb.loop) return false;
-        return queued <= 0;
+        if (pb.data.failed.load(.acquire)) return true;
+        return pb.data.ended.load(.acquire) and c.SDL_GetAudioStreamQueued(pb.stream) <= 0;
     }
 
     fn vtable(self: *SdlAudioState) audio.AudioBackendVTable {
@@ -337,4 +328,86 @@ pub fn module() engine.Module {
         .start = startSdl3Audio,
         .stop = stopSdl3Audio,
     };
+}
+
+const test_spec: c.SDL_AudioSpec = .{ .format = c.SDL_AUDIO_F32, .channels = 2, .freq = 48000 };
+
+/// Initializes `app` with the audio modules on the SDL audio driver `driver`.
+fn initTestApp(app: *engine.App, driver: [*:0]const u8) !*SdlAudioState {
+    _ = c.SDL_SetHintWithPriority(c.SDL_HINT_AUDIO_DRIVER, driver, c.SDL_HINT_OVERRIDE);
+    try app.registerModule(audio.module());
+    try app.registerModule(module());
+    try app.initialize();
+    return app.resources.get(SdlAudioState).?;
+}
+
+/// Loads `frames` stereo frames whose samples count up, so that a lost or repeated frame shows.
+fn loadTestRamp(svc: *audio.AudioService, frames: usize) !audio.AudioSourceHandle {
+    const samples = try std.testing.allocator.alloc(f32, frames * 2);
+    defer std.testing.allocator.free(samples);
+    for (samples, 0..) |*sample, i| sample.* = @as(f32, @floatFromInt(i)) / 16_777_216.0;
+    return svc.loadFromBytes(std.mem.sliceAsBytes(samples), .pcm_f32);
+}
+
+test "a voice queues bounded blocks of its source and plays every frame" {
+    const frames: usize = 48000 * 5;
+    for ([_]audio.PlaybackMode{ .once, .loop }) |mode| {
+        var app = engine.App.init(std.testing.allocator, .{});
+        defer app.deinit();
+        const st = try initTestApp(&app, "dummy");
+        const svc = app.resources.get(audio.AudioService).?;
+        const source = try loadTestRamp(svc, frames);
+        // Paused, so the voice is not bound to the device and the test pulls its data as the device would.
+        const voice = try svc.play(source, .{ .mode = mode, .paused = true });
+        const pb = &st.playbacks.items[0];
+        try std.testing.expect(c.SDL_SetAudioStreamFormat(pb.stream, null, &test_spec));
+        pb.paused = false;
+
+        try std.testing.expect(!svc.isFinished(voice));
+        var block: [2048]f32 = undefined;
+        var played: usize = 0;
+        const total: usize = if (mode == .loop) frames * 5 / 2 else frames;
+        while (played < total) {
+            const got = c.SDL_GetAudioStreamData(pb.stream, &block, @sizeOf(@TypeOf(block)));
+            try std.testing.expect(got > 0);
+            const samples = @as(usize, @intCast(got)) / @sizeOf(f32);
+            for (block[0..samples], played * 2..) |sample, i| {
+                try std.testing.expectEqual(@as(f32, @floatFromInt(i % (frames * 2))) / 16_777_216.0, sample);
+            }
+            played += samples / 2;
+            try std.testing.expect(c.SDL_GetAudioStreamQueued(pb.stream) <= 64 * 1024);
+        }
+        if (mode == .once) {
+            try std.testing.expectEqual(frames, played);
+            try std.testing.expect(c.SDL_GetAudioStreamData(pb.stream, &block, @sizeOf(@TypeOf(block))) <= 0);
+        }
+        try std.testing.expectEqual(mode == .once, svc.isFinished(voice));
+        svc.stop(voice);
+        try std.testing.expectEqual(@as(usize, 0), st.playbacks.items.len);
+    }
+}
+
+test "the device finishes a one-shot, keeps a loop and holds a paused voice" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    _ = try initTestApp(&app, "dummy");
+    const svc = app.resources.get(audio.AudioService).?;
+    const source = try loadTestRamp(svc, 4800);
+    const once = try svc.play(source, .{});
+    const loop = try svc.play(source, .{ .mode = .loop });
+    const paused = try svc.play(source, .{ .paused = true });
+    try std.testing.expect(!svc.isFinished(once));
+
+    // No service call feeds the voices, as in a frame that takes this long.
+    c.SDL_Delay(600);
+    try std.testing.expect(svc.isFinished(once));
+    try std.testing.expect(!svc.isFinished(loop));
+    try std.testing.expect(!svc.isFinished(paused));
+
+    svc.setPaused(paused, false);
+    var waited: u32 = 0;
+    while (!svc.isFinished(paused) and waited < 3000) : (waited += 10) c.SDL_Delay(10);
+    try std.testing.expect(svc.isFinished(paused));
+    try std.testing.expect(svc.unloadSource(source));
+    try std.testing.expect(svc.isFinished(loop));
 }

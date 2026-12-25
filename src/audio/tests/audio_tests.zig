@@ -384,3 +384,28 @@ test "watering two beds shares one source with independent spatial voices" {
     try testing.expect(service.unloadSource(source));
     try testing.expectEqual(@as(usize, 0), backend.active_sources);
 }
+
+const VoiceFeed = audio.voice_feed.VoiceFeed;
+
+test "VoiceFeed hands out whole frames in blocks and ends once" {
+    // Two bytes of an incomplete frame at the end.
+    var feed: VoiceFeed = .init("aaaabbbbccccdd", 4, false);
+    try testing.expectEqualStrings("aaaa", feed.next(7));
+    try testing.expectEqualStrings("", feed.next(3));
+    try testing.expect(!feed.atEnd());
+    try testing.expectEqualStrings("bbbbcccc", feed.next(100));
+    try testing.expect(feed.atEnd());
+    try testing.expectEqualStrings("", feed.next(100));
+
+    var empty: VoiceFeed = .init("dd", 4, true);
+    try testing.expect(empty.atEnd());
+    try testing.expectEqualStrings("", empty.next(100));
+}
+
+test "VoiceFeed loops without a gap at the seam" {
+    var feed: VoiceFeed = .init("aabbcc", 2, true);
+    try testing.expectEqualStrings("aabb", feed.next(4));
+    try testing.expectEqualStrings("cc", feed.next(4));
+    try testing.expect(!feed.atEnd());
+    try testing.expectEqualStrings("aabb", feed.next(4));
+}
