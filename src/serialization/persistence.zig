@@ -611,11 +611,13 @@ pub const AutosaveCoalescer = struct {
     }
 
     /// Starts at most one worker write and reports progress/completion while retaining only the newest pending autosave.
+    /// The call that submits a write never performs it; without background workers a later call does, as `AsyncSave.poll`.
     pub fn pump(self: *AutosaveCoalescer, pool: *engine.TaskPool, store: *const Store) !?SaveEvent {
         if (self.active) |*active| {
+            _ = active.handle.pump();
             const state = active.progress();
-            if (state == .queued or state == .running) return active.poll();
-            const completion = active.poll();
+            if (state == .queued or state == .running) return .{ .progress = state };
+            const completion = active.report();
             try active.deinit();
             self.active = null;
             return completion;
@@ -628,7 +630,7 @@ pub const AutosaveCoalescer = struct {
         self.pending.?.deinit(self.allocator);
         self.pending = null;
         self.active = .{ .handle = handle };
-        return self.active.?.poll();
+        return self.active.?.report();
     }
 
     /// Returns whether one coalesced snapshot is waiting to be submitted.
@@ -928,7 +930,7 @@ pub const AsyncSave = struct {
     handle: engine.TaskHandle(SaveReceipt),
     terminal_reported: bool = false,
 
-    /// Returns the current bounded-task state without blocking.
+    /// Returns the current bounded-task state without blocking or doing work; `poll` advances the save.
     pub fn progress(self: *const AsyncSave) SaveProgress {
         return switch (self.handle.state()) {
             .queued => .queued,
@@ -939,8 +941,16 @@ pub const AsyncSave = struct {
         };
     }
 
-    /// Returns progress while queued or running, one terminal outcome, then `null`.
+    /// Returns progress while queued or running, one terminal outcome, then `null`. When the task pool cannot run
+    /// work in the background, a call runs one queued task itself; see `engine.TaskPool.pump`.
     pub fn poll(self: *AsyncSave) ?SaveEvent {
+        if (self.terminal_reported) return null;
+        _ = self.handle.pump();
+        return self.report();
+    }
+
+    /// `poll` without running queued work.
+    fn report(self: *AsyncSave) ?SaveEvent {
         if (self.terminal_reported) return null;
         const state = self.progress();
         if (state == .queued or state == .running) return .{ .progress = state };
@@ -1720,6 +1730,37 @@ test "autosave snapshots are bounded, coalesced, copied, and cancellable" {
     try testing.expectEqual(@as(u64, 2), autosave.generation);
     const expected: [8]u8 = @splat(4);
     try testing.expectEqualSlices(u8, &expected, autosave.world_payload);
+}
+
+test "polled saves finish when the I/O implementation cannot start any worker" {
+    const testing = std.testing;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    const root = try std.fs.path.join(testing.allocator, &.{ ".zig-cache/tmp", &temp.sub_path, "polled-saves" });
+    defer testing.allocator.free(root);
+    var store = try Store.init(testing.allocator, root, .{});
+    defer store.deinit();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    var pool = try engine.TaskPool.init(testing.allocator, threaded.io(), .{ .worker_count = 1 });
+    defer pool.deinit();
+    try pool.startWorkers();
+    const document: SaveDocument = .{ .metadata = .{ .game_version = "1", .saved_at_unix_ms = 1 }, .world_payload = "polled" };
+
+    var save_job = try store.saveAsync(&pool, "manual", document);
+    try testing.expectEqual(SaveProgress.queued, save_job.progress());
+    try testing.expect(save_job.poll().? == .succeeded);
+    try testing.expectEqual(@as(?SaveEvent, null), save_job.poll());
+    try save_job.deinit();
+
+    var coalescer = AutosaveCoalescer.init(testing.allocator, 1024);
+    defer coalescer.deinit();
+    try coalescer.offer("autosave", document);
+    // The pump that submits the save does not run it; the next one does and reports the outcome.
+    const submitted = (try coalescer.pump(&pool, &store)).?;
+    try testing.expect(submitted == .progress and submitted.progress == .queued);
+    try testing.expect((try coalescer.pump(&pool, &store)).? == .succeeded);
+    try testing.expectEqual(@as(?SaveEvent, null), try coalescer.pump(&pool, &store));
 }
 
 test "load transaction preserves the active state when preparation fails" {

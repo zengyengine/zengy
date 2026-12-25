@@ -16,7 +16,7 @@ Zengy coordinates deterministic simulation, fixed-timestep physics, async backgr
 
 2. **Deterministic Single-Thread & Work-Stealing Batch Execution:**
    - Keep `parallelBatches()` conflict analysis strict: two systems may execute concurrently if and only if they belong to the same stage with no ordering edge, no thread-affinity constraint, and disjoint write sets against all other read/write sets.
-   - `TaskPool` (`src/core/tasks.zig`) guarantees deterministic manual execution when `worker_count = 0` (used in tests and headless lockstep fixtures) and forbids worker tasks from mutating `World` directly; task results return to ECS systems/commands on the main thread.
+   - `TaskPool` (`src/core/tasks.zig`) guarantees deterministic manual execution when `worker_count = 0` (used in tests and headless lockstep fixtures) and forbids worker tasks from mutating `World` directly; task results return to ECS systems/commands on the main thread. Submitting never runs a task on the submitting thread; when no worker can be started, tasks stay queued until an explicit `pump`, wait, group join, or shutdown runs them.
 
 3. **Scaled Independent Clocks (`Clock`, `ClockRegistry`) and State Machines (`StateMachine`):**
    - `src/core/time.zig` provides scaled/paused `Clock` instances and `ClockRegistry` for decoupling virtual simulation time from wall/real time.

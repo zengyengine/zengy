@@ -3,6 +3,13 @@
 //! Tasks receive a copied context value, a cooperative cancellation token, and the pool's `std.Io`.
 //! They must return their results to the caller; they must not mutate `World` from a worker. A pool with zero
 //! workers is a deterministic manual executor driven by `runOne` or `runPending`.
+//!
+//! Submitting never runs a task on the submitting thread. Workers are started with `std.Io.Group.concurrent`, up to
+//! `Config.worker_count` at a time, also on a machine with one processor. When the `std.Io` cannot start any worker
+//! (a single-threaded build, an exhausted `concurrent_limit`, a failed thread creation), tasks stay queued and run
+//! at an explicit point on the thread that reaches it: `TaskPool.pump`, `TaskHandle.pump`, `TaskHandle.wait`,
+//! `waitIdle`, `cancelAndWaitGroup` or `shutdown`. Every such point, and every submission, first tries again to start
+//! workers. Code that only polls `TaskHandle.state` must therefore also call `pump`.
 
 const std = @import("std");
 
@@ -20,6 +27,7 @@ pub const ShutdownMode = enum { drain, cancel_pending };
 
 /// Task pool creation options. `worker_count = 0` enables deterministic manual execution.
 pub const Config = struct {
+    /// Most tasks that run in the background at once. Fewer do when the `std.Io` cannot start that many.
     worker_count: usize = 0,
     queue_capacity: usize = 1024,
     /// Maximum queued, running, and completed tasks whose handles have not been released.
@@ -136,8 +144,18 @@ pub fn TaskHandle(comptime Result: type) type {
             };
         }
 
-        /// Blocks for this result, manually driving work when this is a zero-worker pool. A callback
-        /// cannot wait on itself, its group, or another task in its own worker pool.
+        /// Runs one queued task of the pool on the calling thread when no worker can, if this task is still queued.
+        /// Returns whether a task ran. Call it where a poll of this handle may do work; see `TaskPool.pump`.
+        pub fn pump(self: Self) bool {
+            const pool = self.base.pool;
+            pool.lock();
+            defer pool.unlock();
+            return self.base.state == .queued and pool.pumpLocked();
+        }
+
+        /// Blocks for this result, driving queued work on the calling thread when this is a zero-worker pool or
+        /// when no worker could be started. A callback cannot wait on itself, its group, or another task in its
+        /// own worker pool.
         pub fn wait(self: Self) anyerror!void {
             const pool = self.base.pool;
             if (current_task) |current| {
@@ -168,7 +186,7 @@ pub fn TaskHandle(comptime Result: type) type {
             }
             pool.lock();
             defer pool.unlock();
-            while (!isTerminal(self.base.state)) pool.condition.waitUncancelable(pool.io, &pool.mutex);
+            while (!isTerminal(self.base.state)) pool.pumpOrSleepLocked();
         }
 
         /// Releases a completed task and its stored result from the pool.
@@ -215,7 +233,6 @@ pub const TaskPool = struct {
     shutdown_error: ?anyerror = null,
     cancel_pending: bool = false,
     workers_started: bool = false,
-    dispatching: bool = false,
     in_flight: usize = 0,
     manual_in_flight: usize = 0,
 
@@ -241,8 +258,8 @@ pub const TaskPool = struct {
             return error.PoolShuttingDown;
         }
         self.workers_started = true;
+        self.dispatchLocked();
         self.unlock();
-        self.dispatchAvailable();
     }
 
     /// Waits for outstanding work and releases all task results and pool memory.
@@ -301,15 +318,15 @@ pub const TaskPool = struct {
         return self.in_flight;
     }
 
-    /// Waits until the pool has no queued, dispatched, or dispatching work. A zero-worker pool
-    /// drives queued tasks on the calling thread, like `TaskHandle.wait()`.
+    /// Waits until the pool has no queued or running work. Queued tasks are driven on the calling thread
+    /// in the same cases as in `TaskHandle.wait()`.
     pub fn waitIdle(self: *TaskPool) !void {
         if (current_task) |current| if (current.pool == self) return error.TaskPoolSelfWait;
         if (self.config.worker_count == 0 or !self.workers_started) {
             while (true) {
                 self.lock();
                 const queued = self.queue.items.len != 0;
-                const active = self.in_flight != 0 or self.manual_in_flight != 0 or self.dispatching;
+                const active = self.in_flight != 0 or self.manual_in_flight != 0;
                 self.unlock();
                 if (!queued and !active) return;
                 if (queued) {
@@ -321,9 +338,7 @@ pub const TaskPool = struct {
         }
         self.lock();
         defer self.unlock();
-        while (self.queue.items.len != 0 or self.in_flight != 0 or self.manual_in_flight != 0 or self.dispatching) {
-            self.condition.waitUncancelable(self.io, &self.mutex);
-        }
+        self.drainLocked();
     }
 
     /// Requests cancellation for every queued or running task in a group.
@@ -392,7 +407,17 @@ pub const TaskPool = struct {
         }
         self.condition.broadcast(self.io);
         if (self.config.worker_count > 0 and self.workers_started) {
-            while (self.groupActiveCountLocked(group) != 0) self.condition.waitUncancelable(self.io, &self.mutex);
+            // Queued members are cancelled, so finishing them here runs no callback. It also keeps a join made by a
+            // worker callback from waiting for tasks that only its own worker could reach.
+            while (self.groupActiveCountLocked(group) != 0) {
+                const position = for (self.queue.items, 0..) |task, position| {
+                    if (task.group_id == group.id) break position;
+                } else {
+                    self.condition.waitUncancelable(self.io, &self.mutex);
+                    continue;
+                };
+                self.runOnCallerLocked(self.removeQueuedLocked(position));
+            }
             self.releaseGroupSlotLocked(index);
             self.unlock();
             return count;
@@ -574,22 +599,52 @@ pub const TaskPool = struct {
         self.next_sequence += 1;
         self.condition.signal(self.io);
         const handle = TaskHandle(Result){ .base = &job.base };
+        self.dispatchLocked();
         self.unlock();
-        self.dispatchAvailable();
         return handle;
     }
 
-    /// Executes the next queued task on the calling thread, respecting priority/FIFO ordering.
+    /// Executes the next queued task on the calling thread, respecting priority/FIFO ordering. Fails with
+    /// `error.WorkersAlreadyStarted` once `startWorkers` was called; see `pump` for that case.
     pub fn runOne(self: *TaskPool) !bool {
         self.lock();
-        if (self.workers_started) {
-            self.unlock();
-            return error.WorkersAlreadyStarted;
-        }
-        const task = self.popNextLocked() orelse {
-            self.unlock();
-            return false;
-        };
+        defer self.unlock();
+        if (self.workers_started) return error.WorkersAlreadyStarted;
+        const task = self.popNextLocked() orelse return false;
+        self.runOnCallerLocked(task);
+        return true;
+    }
+
+    /// Runs the next queued task on the calling thread when the pool has started workers but its `std.Io` can run
+    /// none, and returns whether it did. Does nothing while a worker is active or can be started, nor on a pool that
+    /// is driven with `runOne`. Call it once per frame when tasks are only polled, so that they also finish without
+    /// concurrency.
+    pub fn pump(self: *TaskPool) bool {
+        self.lock();
+        defer self.unlock();
+        return self.pumpLocked();
+    }
+
+    fn pumpLocked(self: *TaskPool) bool {
+        self.dispatchLocked();
+        // An active worker empties the queue before it stops, so only a pool without one needs the caller.
+        if (!self.workers_started or self.in_flight != 0) return false;
+        const task = self.popNextLocked() orelse return false;
+        self.runOnCallerLocked(task);
+        return true;
+    }
+
+    /// One step of a blocking call on a pool with started workers: drives a task, or sleeps until the state changes.
+    fn pumpOrSleepLocked(self: *TaskPool) void {
+        if (!self.pumpLocked()) self.condition.waitUncancelable(self.io, &self.mutex);
+    }
+
+    fn drainLocked(self: *TaskPool) void {
+        while (self.queue.items.len != 0 or self.in_flight != 0 or self.manual_in_flight != 0) self.pumpOrSleepLocked();
+    }
+
+    /// Runs a task taken from the queue on the calling thread. Releases the lock during the callback.
+    fn runOnCallerLocked(self: *TaskPool, task: *TaskBase) void {
         const group_id = task.group_id;
         task.state = .running;
         self.manual_in_flight += 1;
@@ -599,8 +654,6 @@ pub const TaskPool = struct {
         self.manual_in_flight -= 1;
         self.finishGroupTaskLocked(group_id);
         self.condition.broadcast(self.io);
-        self.unlock();
-        return true;
     }
 
     /// Executes all currently queued tasks on the calling thread.
@@ -643,9 +696,9 @@ pub const TaskPool = struct {
             while (self.manual_in_flight != 0) self.condition.waitUncancelable(self.io, &self.mutex);
             self.unlock();
         } else {
-            self.dispatchAvailable();
+            // Nothing can be submitted any more, so no worker starts after this and the group can be awaited.
             self.lock();
-            while (self.dispatching) self.condition.waitUncancelable(self.io, &self.mutex);
+            self.drainLocked();
             self.unlock();
             self.workers.await(self.io) catch {
                 self.shutdown_error = error.WorkersCancelled;
@@ -654,64 +707,65 @@ pub const TaskPool = struct {
         }
     }
 
-    fn executeTask(self: *TaskPool, task: *TaskBase) void {
-        const group_id = task.group_id;
-        runTaskCallback(task);
-        self.lock();
-        std.debug.assert(self.in_flight > 0);
-        self.in_flight -= 1;
-        self.finishGroupTaskLocked(group_id);
-        self.condition.broadcast(self.io);
-        self.unlock();
-        self.dispatchAvailable();
+    /// Body of one worker: runs `first`, then queued tasks until none is left.
+    fn runWorker(self: *TaskPool, first: *TaskBase) void {
+        var task = first;
+        while (true) {
+            const group_id = task.group_id;
+            runTaskCallback(task);
+            self.lock();
+            defer self.unlock();
+            self.finishGroupTaskLocked(group_id);
+            self.condition.broadcast(self.io);
+            task = self.popNextLocked() orelse {
+                std.debug.assert(self.in_flight > 0);
+                self.in_flight -= 1;
+                return;
+            };
+            task.state = .running;
+        }
     }
 
-    fn dispatchAvailable(self: *TaskPool) void {
-        self.lock();
-        if (!self.workers_started or self.dispatching) {
-            self.unlock();
-            return;
-        }
-        self.dispatching = true;
-        self.unlock();
-
-        while (true) {
-            self.lock();
-            if (self.queue.items.len == 0 or self.in_flight >= self.config.worker_count) {
-                self.dispatching = false;
-                self.condition.broadcast(self.io);
-                self.unlock();
-                return;
-            }
-            const task = self.popNextLocked().?;
+    /// Starts workers for queued tasks. `Group.concurrent` never runs the worker on this thread, unlike
+    /// `Group.async`, so the lock can stay held; tasks it cannot start a worker for stay queued.
+    fn dispatchLocked(self: *TaskPool) void {
+        if (!self.workers_started) return;
+        while (self.queue.items.len != 0 and self.in_flight < self.config.worker_count) {
+            const task = self.queue.items[0];
+            self.workers.concurrent(self.io, runWorker, .{ self, task }) catch return;
+            _ = self.popNextLocked();
             task.state = .running;
             self.in_flight += 1;
-            self.unlock();
-            self.workers.async(self.io, executeTask, .{ self, task });
         }
     }
 
     fn popNextLocked(self: *TaskPool) ?*TaskBase {
         if (self.queue.items.len == 0) return null;
-        const first = self.queue.items[0];
+        return self.removeQueuedLocked(0);
+    }
+
+    /// Takes the task at a heap position out of the queue.
+    fn removeQueuedLocked(self: *TaskPool, position: usize) *TaskBase {
+        const removed = self.queue.items[position];
         const last = self.queue.pop().?;
-        if (self.queue.items.len > 0) {
-            self.queue.items[0] = last;
-            var index: usize = 0;
-            while (true) {
-                const left = index * 2 + 1;
-                if (left >= self.queue.items.len) break;
-                const right = left + 1;
-                var best = left;
-                if (right < self.queue.items.len and precedes(self.queue.items[right], self.queue.items[left])) {
-                    best = right;
-                }
-                if (!precedes(self.queue.items[best], self.queue.items[index])) break;
-                std.mem.swap(*TaskBase, &self.queue.items[index], &self.queue.items[best]);
-                index = best;
+        if (position == self.queue.items.len) return removed;
+        self.queue.items[position] = last;
+        var index = position;
+        while (true) {
+            const left = index * 2 + 1;
+            if (left >= self.queue.items.len) break;
+            const right = left + 1;
+            var best = left;
+            if (right < self.queue.items.len and precedes(self.queue.items[right], self.queue.items[left])) {
+                best = right;
             }
+            if (!precedes(self.queue.items[best], self.queue.items[index])) break;
+            std.mem.swap(*TaskBase, &self.queue.items[index], &self.queue.items[best]);
+            index = best;
         }
-        return first;
+        // Only a task taken from the middle can leave a replacement that precedes its parent.
+        if (index == position) self.siftUp(index);
+        return removed;
     }
 
     fn siftUp(self: *TaskPool, start: usize) void {

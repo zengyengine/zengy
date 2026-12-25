@@ -523,7 +523,8 @@ pub const AssetRequest = struct {
     /// Load clock at creation; see `AssetService.load_clock`.
     started_ns: ?u64 = null,
 
-    /// Returns the request state without waiting for worker completion.
+    /// Returns the request state without waiting for worker completion. It does no work: call `complete` to advance
+    /// the request, also on a machine where no worker can run.
     pub fn state(self: *const AssetRequest) AssetRequestState {
         if (self.state_cache) |cached_state| return cached_state;
         if (self.service.isRequestInvalidated(self.pending_token)) return .cancelled;
@@ -541,7 +542,14 @@ pub const AssetRequest = struct {
         return self.task.cancel();
     }
 
-    /// Commits a finished import or load into the asset cache; null means it is still loading.
+    /// Runs queued work on the calling thread when the task pool cannot run it in the background, and returns whether
+    /// it did. See `engine.TaskPool.pump`.
+    pub fn pump(self: *AssetRequest) bool {
+        if (self.state() != .loading) return false;
+        return self.task.pump();
+    }
+
+    /// Commits a finished import or load into the asset cache; null means it is still loading. Calls `pump` first.
     pub fn complete(self: *AssetRequest) !?AssetHandle {
         if (self.state_cache) |cached_state| {
             if (cached_state == .loaded) return self.result_handle;
@@ -552,6 +560,7 @@ pub const AssetRequest = struct {
             self.state_cache = .cancelled;
             return error.Canceled;
         }
+        _ = self.pump();
         const task_state = self.task.state();
         if (task_state == .queued or task_state == .running) return null;
         defer self.finishPending();

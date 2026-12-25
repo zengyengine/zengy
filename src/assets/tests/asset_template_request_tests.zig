@@ -579,3 +579,60 @@ test "a reference request with a label the loader does not produce fails at poll
     try testing.expectEqual(@as(?anyerror, error.SubAssetNotFound), request.failure());
     try testing.expectEqual(@as(usize, 0), table.liveCount());
 }
+
+/// Polls `request` as a frame loop does, for at most `frames` polls.
+fn pollFrames(request: anytype, frames: usize) @TypeOf(request.poll()) {
+    var state = request.poll();
+    for (1..frames) |_| {
+        if (state != .pending) break;
+        state = request.poll();
+    }
+    return state;
+}
+
+test "polled requests finish when the I/O implementation cannot start any worker" {
+    var mem = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem.deinit();
+    try mem.put("a.mesh", "aaaa");
+    try mem.put("b.tex", "bbbbbb");
+    try mem.put("c.mesh", "cc");
+    try mem.put("d.mesh", "d");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try configure(&svc, &mem);
+
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    var pool = try engine.TaskPool.init(testing.allocator, threaded.io(), .{ .worker_count = 1 });
+    defer pool.deinit();
+    try pool.startWorkers();
+    var table = assets.LeaseTable.init(testing.allocator);
+    defer _ = table.deinit(&svc);
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var scope = assets.EntityAssetBindings.init(testing.allocator, &world, &svc, &table, owner);
+    defer scope.deinit();
+    try scope.attach();
+
+    var tpl = try assets.AssetTemplate(Prop).init(testing.allocator, "crate", .{ .hp = 3 });
+    defer tpl.deinit();
+    try tpl.declareRef("mesh", .{ .uri = "memory://a.mesh" });
+    try tpl.declareRef("texture", .{ .uri = "memory://b.tex" });
+    var template = try assets.TemplateRequest(Prop).prepare(&scope, &pool, &tpl, .{}, .loaded);
+    defer template.deinit();
+    // One load per poll, so one frame never pays for the whole request.
+    try testing.expectEqual(assets.TemplateRequestState.pending, template.poll());
+    try testing.expectEqual(@as(usize, 1), template.leaseCount());
+    try testing.expectEqual(assets.TemplateRequestState.ready, pollFrames(&template, 4));
+
+    const refs = [_]assets.AssetRef(Mesh){assets.AssetRef(Mesh).init("memory://c.mesh")};
+    var references = try assets.ReferenceRequest(Mesh).prepare(&scope, &pool, &refs, .loaded);
+    defer references.deinit();
+    try testing.expectEqual(assets.ReferenceRequestState.ready, pollFrames(&references, 4));
+
+    var load = try svc.requestLoad(&pool, "memory://d.mesh");
+    defer load.deinit();
+    try testing.expectEqual(assets.AssetRequestState.loading, load.state());
+    try testing.expect((try load.complete()) != null);
+}
