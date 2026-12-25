@@ -26,9 +26,15 @@ pub const PickingBackendKind = enum(u8) {
     custom = 3,
 };
 
-/// Controls whether a hit stops propagation to lower-priority layers.
+/// Controls whether a hit stops the pointer or lets it reach what lies behind, in the same or a lower layer.
+///
+/// The pointer has one target at a time (see `PickingService.pickTop`), and only that target receives hover, focus
+/// and pointer events.
 pub const FocusPolicy = enum(u8) {
+    /// The hit takes the pointer and hides everything behind it.
     block = 0,
+    /// The hit yields to the first `block` hit behind it. It becomes the target only when nothing under the
+    /// pointer blocks and no other `pass` hit is in front of it.
     pass = 1,
 };
 
@@ -54,9 +60,15 @@ pub const InputFocus = struct {
     }
 };
 
-/// ECS component enabling 3D AABB raycast picking on an entity with `Transform3D`.
+/// ECS component enabling 3D raycast picking against a box that follows the entity.
+///
+/// The box uses the transform the entity renders with (`render_3d.RenderTransform`): an active
+/// `PresentationTransform3D`, else `GlobalTransform3D`, else `Transform3D`. It turns, scales and shears with that
+/// transform. An entity without any of them, or whose matrix is not finite, is never hit.
 pub const Pickable3D = struct {
+    /// Half size along each entity axis, multiplied by the entity's scale.
     half_extents: [3]f32 = .{ 0.5, 0.5, 0.5 },
+    /// Box center relative to the entity, along the entity's axes and in world units (not scaled).
     offset: [3]f32 = .{ 0, 0, 0 },
     enabled: bool = true,
     focus_policy: FocusPolicy = .block,
@@ -313,12 +325,127 @@ fn precedes(a: InteractionIntent, b: InteractionIntent) bool {
     return a.target.generation < b.target.generation;
 }
 
+fn cross3(a: [3]f32, b: [3]f32) [3]f32 {
+    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+}
+
+fn dot3(a: [3]f32, b: [3]f32) f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+/// World box as unit axes (columns), half sizes along them and a center. The axes are orthogonal unless the entity's
+/// matrix shears, in which case the box is a parallelepiped.
+const OrientedBox = struct {
+    axes: [3][3]f32,
+    half: [3]f32,
+    center: [3]f32,
+
+    /// Returns `null` when a transform value is not finite or the axes span no volume.
+    fn init(world: *const engine.World, entity: engine.EntityHandle, pickable: *const Pickable3D) ?OrientedBox {
+        const transform = render_3d.RenderTransform.ofEntity(world, entity) orelse return null;
+        for (transform.model.m) |v| if (!std.math.isFinite(v)) return null;
+
+        var out: OrientedBox = undefined;
+        if (transform.source == .transform_3d) {
+            // The component stores rotation and scale apart, so mirrored and zero scales leave the axes intact.
+            var rotation = world.getConst(entity, render_3d.Transform3D).?.*;
+            const scale = rotation.scale;
+            rotation.scale = .{ 1, 1, 1 };
+            const m = rotation.toModelMatrix().m;
+            inline for (0..3) |i| {
+                out.axes[i] = .{ m[i * 4], m[i * 4 + 1], m[i * 4 + 2] };
+                out.half[i] = pickable.half_extents[i] * @abs(scale[i]);
+            }
+        } else {
+            var flat: [3]bool = undefined;
+            var flat_count: usize = 0;
+            inline for (0..3) |i| {
+                const column = transform.model.m[i * 4 ..][0..3].*;
+                const scale = @sqrt(dot3(column, column));
+                flat[i] = !(scale > 1e-12);
+                flat_count += @intFromBool(flat[i]);
+                out.half[i] = pickable.half_extents[i] * scale;
+                out.axes[i] = if (flat[i]) .{ 0, 0, 0 } else .{ column[0] / scale, column[1] / scale, column[2] / scale };
+            }
+            completeAxes(&out.axes, flat, flat_count);
+        }
+        inline for (0..3) |i| {
+            out.center[i] = transform.position[i] + (out.axes[0][i] * pickable.offset[0] +
+                out.axes[1][i] * pickable.offset[1] + out.axes[2][i] * pickable.offset[2]);
+        }
+        return out;
+    }
+
+    /// Replaces the axes of zero-scaled columns with unit vectors perpendicular to the remaining ones, so a flattened
+    /// box is a plane and a doubly flattened one is a segment.
+    fn completeAxes(axes: *[3][3]f32, flat: [3]bool, flat_count: usize) void {
+        if (flat_count == 0) return;
+        if (flat_count == 3) {
+            axes.* = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+            return;
+        }
+        var missing: usize = 0;
+        while (!flat[missing]) missing += 1;
+        const next = (missing + 1) % 3;
+        const last = (missing + 2) % 3;
+        if (flat_count == 2) {
+            // Only one axis is known: take any perpendicular for the second, then finish as below.
+            const known: usize = if (flat[next]) last else next;
+            const k = axes[known];
+            const helper: [3]f32 = if (@abs(k[0]) < 0.9) .{ 1, 0, 0 } else .{ 0, 1, 0 };
+            axes[if (known == next) last else next] = unit3(cross3(k, helper));
+        }
+        axes[missing] = unit3(cross3(axes[next], axes[last]));
+    }
+
+    /// Entry point of the ray, with `t` in units of `dir` and the unit axis of the hit face in world space.
+    /// A ray that starts inside hits at `t = 0`.
+    fn intersect(self: *const OrientedBox, origin: [3]f32, dir: [3]f32) ?RayHit {
+        // Rows of the inverse axis matrix take world vectors to box coordinates without changing `t`.
+        const a = self.axes;
+        var rows = [3][3]f32{ cross3(a[1], a[2]), cross3(a[2], a[0]), cross3(a[0], a[1]) };
+        const det = dot3(a[0], rows[0]);
+        if (!(@abs(det) > 1e-6)) return null;
+        for (&rows) |*row| {
+            for (row) |*v| v.* /= det;
+        }
+        var o: [3]f32 = undefined;
+        var d: [3]f32 = undefined;
+        var min_b: [3]f32 = undefined;
+        var max_b: [3]f32 = undefined;
+        inline for (0..3) |i| {
+            o[i] = dot3(rows[i], origin);
+            d[i] = dot3(rows[i], dir);
+            const c = dot3(rows[i], self.center);
+            min_b[i] = c - self.half[i];
+            max_b[i] = c + self.half[i];
+        }
+        const hit = intersectRayAabbNormal(o, d, min_b, max_b) orelse return null;
+        // Plane normals follow the inverse transpose: the row of the hit axis.
+        var normal: [3]f32 = .{ 0, 0, 0 };
+        inline for (0..3) |i| {
+            if (hit.normal[i] != 0) {
+                const n = unit3(rows[i]);
+                normal = .{ n[0] * hit.normal[i], n[1] * hit.normal[i], n[2] * hit.normal[i] };
+            }
+        }
+        return .{ .t = hit.t, .normal = normal };
+    }
+};
+
+fn unit3(v: [3]f32) [3]f32 {
+    const len = @sqrt(dot3(v, v));
+    return if (len > 0) .{ v[0] / len, v[1] / len, v[2] / len } else v;
+}
+
+const RayHit = struct { t: f32, normal: [3]f32 };
+
 fn intersectRayAabbNormal(
     origin: [3]f32,
     dir: [3]f32,
     min_b: [3]f32,
     max_b: [3]f32,
-) ?struct { t: f32, normal: [3]f32 } {
+) ?RayHit {
     var tmin: f32 = 0.0;
     var tmax: f32 = 1e6;
     var hit_axis: usize = 0;
@@ -426,27 +553,14 @@ fn hitTest3D(
     const cam = world.get(active_cams[0].entity, camera.Camera) orelse return;
     const ray = cam.viewportToWorld(pointer_pos) orelse return;
 
-    var q = try world.query(.{ .read = .{ Pickable3D, render_3d.Transform3D } });
+    var q = try world.query(.{ .read = .{Pickable3D} });
     defer q.deinit();
     while (q.next()) |row| {
         const p3d = row.read(Pickable3D);
         if (!p3d.enabled) continue;
-        const tf = row.read(render_3d.Transform3D);
+        const box = OrientedBox.init(world, row.entity, p3d) orelse continue;
 
-        const c = [3]f32{
-            tf.position[0] + p3d.offset[0],
-            tf.position[1] + p3d.offset[1],
-            tf.position[2] + p3d.offset[2],
-        };
-        const h = [3]f32{
-            p3d.half_extents[0] * @abs(tf.scale[0]),
-            p3d.half_extents[1] * @abs(tf.scale[1]),
-            p3d.half_extents[2] * @abs(tf.scale[2]),
-        };
-        const min_b = [3]f32{ c[0] - h[0], c[1] - h[1], c[2] - h[2] };
-        const max_b = [3]f32{ c[0] + h[0], c[1] + h[1], c[2] + h[2] };
-
-        if (intersectRayAabbNormal(ray.origin, ray.direction, min_b, max_b)) |hit| {
+        if (box.intersect(ray.origin, ray.direction)) |hit| {
             try out_hits.append(allocator, .{
                 .entity = row.entity,
                 .backend_kind = .world_3d,
@@ -495,7 +609,10 @@ pub const PickingService = struct {
         try self.backends.append(self.allocator, backend);
     }
 
-    /// Evaluates all backends at `pointer_pos` and returns the highest-priority closest hit.
+    /// Evaluates all backends at `pointer_pos` and returns the pointer's target, or `null` when nothing is hit.
+    ///
+    /// Hits are ordered by priority (highest first), then depth (closest first), then entity handle. The target is
+    /// the first hit with `FocusPolicy.block`. When every hit has `FocusPolicy.pass`, it is the first hit.
     pub fn pickTop(
         self: *PickingService,
         world: *engine.World,
@@ -519,6 +636,9 @@ pub const PickingService = struct {
             }
         }.lessThan);
 
+        for (hits.items) |hit| {
+            if (hit.focus_policy == .block) return hit;
+        }
         return hits.items[0];
     }
 

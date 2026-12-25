@@ -4,9 +4,10 @@ const std = @import("std");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const skin = @import("../skin.zig");
+const style = @import("../style.zig");
 const sync = @import("../sync.zig");
 const tokens = @import("../tokens.zig");
-const rounded = @import("../rounded_corners.zig");
 
 /// Configuration properties for `textInput`.
 pub const TextInputProps = struct {
@@ -16,6 +17,10 @@ pub const TextInputProps = struct {
     disabled: bool = false,
     width_spec: ?ui_core.SizeSpec = null,
     tag: []const u8 = "",
+    /// Style class for the rules of `StyleSheet.setClass`.
+    class: []const u8 = "",
+    /// Look of this widget only.
+    style: ?*const style.PartStyle = null,
     /// `null` sits one level above the surrounding container surface.
     level: ?theme.SurfaceLevel = null,
 };
@@ -29,7 +34,7 @@ pub fn textInput(
     props: TextInputProps,
 ) !ui_core.UiNodeId {
     const level = props.level orelse theme.inheritedLevel(tree, parent);
-    const idx = try tree.createNode(parent, .{
+    const idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .textbox,
         .text = props.text,
@@ -39,9 +44,7 @@ pub fn textInput(
         .cursor = .text,
         .style = .{
             .width_spec = props.width_spec,
-            .min_height = theme.Metrics.row_height,
             .padding_edges = ui_core.Edges.xy(8, 4),
-            .font_scale = theme.Metrics.font_compact,
             .bg_color = th.color(.field_bg, level),
             .bg_ref = theme.ref(.field_bg, level),
             .text_color = th.color(.field_text, level),
@@ -49,17 +52,23 @@ pub fn textInput(
             .border_color = th.color(.field_border, level),
             .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .text_input, .min_height = .{ .metric = .row_height }, .font = .font_compact, .radius = .{ .metric = .corner_radius } });
     const nid = tree.idOf(idx).?;
     _ = try mgr.attach(nid, props.tag, .{
         .text_input = .{ .max_len = props.max_len },
     });
-    try sync.bind(mgr, th, tree, nid, .text_input);
+    try skin.dress(tree, idx, props.class, &.{.{ idx, props.style }});
     try sync.bind(mgr, th, tree, nid, .text_input);
     return nid;
 }
+
+/// Looks of the parts of a `slider`.
+pub const SliderStyle = struct {
+    track: ?*const style.PartStyle = null,
+    fill: ?*const style.PartStyle = null,
+    label: ?*const style.PartStyle = null,
+};
 
 /// Configuration properties for `slider`.
 pub const SliderProps = struct {
@@ -71,6 +80,10 @@ pub const SliderProps = struct {
     disabled: bool = false,
     auto_update: bool = true,
     tag: []const u8 = "",
+    /// Style class for the rules of `StyleSheet.setClass`.
+    class: []const u8 = "",
+    /// Look of this widget only.
+    style: SliderStyle = .{},
     /// `null` sits one level above the surrounding container surface.
     level: ?theme.SurfaceLevel = null,
 };
@@ -93,26 +106,24 @@ pub fn slider(
     props: SliderProps,
 ) !SliderVisualMeta {
     const level = props.level orelse theme.inheritedLevel(tree, parent);
-    const root_idx = try tree.createNode(parent, .{
+    const root_idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .custom,
         .focusable = true,
         .disabled = props.disabled,
         .cursor = .ew_resize,
         .style = .{
-            .min_height = theme.Metrics.row_height,
             .padding = 0,
             .clip_children = true,
             .bg_color = th.color(.slider_bg, level),
             .bg_ref = theme.ref(.slider_bg, level),
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.slider_radius),
         },
-    });
+    }, .{ .part = .slider_track, .min_height = .{ .metric = .row_height }, .radius = .{ .metric = .slider_radius } });
 
     const span = @max(@as(f64, 1e-6), props.max - props.min);
     const frac: f32 = @floatCast(std.math.clamp((props.value - props.min) / span, 0.0, 1.0));
 
-    const fill_idx = try tree.createNode(root_idx, .{
+    const fill_idx = try skin.create(tree, th, root_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
@@ -121,19 +132,16 @@ pub fn slider(
             .left = 0,
             .top = 0,
             .width_spec = .{ .percent = frac * 100.0 },
-            .height = theme.Metrics.row_height,
-            .min_height = theme.Metrics.row_height,
             .padding = 0,
-            .corner_radii = rounded.RoundedCorners.left.toRadii(theme.Metrics.slider_radius),
             .bg_color = th.color(.slider_bar, level),
             .bg_ref = theme.ref(.slider_bar, level),
         },
-    });
+    }, .{ .part = .slider_fill, .min_height = .{ .metric = .row_height }, .height = .{ .metric = .row_height }, .radius = .{ .metric = .slider_radius }, .corners = .left });
 
     var buf: [32]u8 = undefined;
     const val_str = std.fmt.bufPrint(&buf, "{d:.2}", .{props.value}) catch "0.00";
 
-    const lbl_idx = try tree.createNode(root_idx, .{
+    const lbl_idx = try skin.create(tree, th, root_idx, .{
         .id = "",
         .kind = .label,
         .pickable = false,
@@ -143,16 +151,13 @@ pub fn slider(
             .left = 0,
             .top = 0,
             .width_spec = .{ .percent = 100.0 },
-            .height = theme.Metrics.row_height,
-            .min_height = theme.Metrics.row_height,
             .padding = 0,
             .text_align = .center,
-            .font_scale = theme.Metrics.font_small,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.slider_text, level),
             .text_ref = theme.ref(.slider_text, level),
         },
-    });
+    }, .{ .part = .slider_label, .min_height = .{ .metric = .row_height }, .height = .{ .metric = .row_height }, .font = .font_small });
 
     const root_id = tree.idOf(root_idx).?;
     _ = try mgr.attach(root_id, props.tag, .{
@@ -171,6 +176,11 @@ pub fn slider(
         .precision = props.precision,
         .level = level,
     };
+    try skin.dress(tree, root_idx, props.class, &.{
+        .{ root_idx, props.style.track },
+        .{ fill_idx, props.style.fill },
+        .{ lbl_idx, props.style.label },
+    });
     try sync.bind(mgr, th, tree, meta.root, .{ .slider = meta });
     return meta;
 }
@@ -191,15 +201,39 @@ pub fn syncSlider(
 
     const span = @max(@as(f64, 1e-6), sl.range.max - sl.range.min);
     const frac: f32 = @floatCast(std.math.clamp((sl.value - sl.range.min) / span, 0.0, 1.0));
-    const width: ui_core.SizeSpec = .{ .percent = frac * 100.0 };
-    if (!std.meta.eql(tree.nodes.items[f_idx].style.width_spec, width)) {
-        tree.nodes.items[f_idx].style.width_spec = width;
-        tree.markLayoutDirty();
-    }
+    var s: skin.States = .of(&tree.nodes.items[r_idx]);
+    s.pressed = s.pressed or sl.dragging;
+    const height = tree.nodes.items[r_idx].layout.height;
+    const level = meta.level;
 
-    const active = tree.nodes.items[r_idx].hovered or sl.dragging;
-    tree.nodes.items[r_idx].style.bg_color = th.color(if (active) .slider_bg_hover else .slider_bg, meta.level);
-    tree.nodes.items[f_idx].style.bg_color = th.color(if (active) .slider_bar_hover else .slider_bar, meta.level);
+    const nodes = [_]usize{ r_idx, f_idx, l_idx };
+    const key = std.hash.int((@as(u64, @as(u32, @bitCast(frac))) << 32) | @as(u32, @bitCast(height)));
+    var same = true;
+    for (nodes) |i| same = same and skin.steady(tree, i, s, key);
+    if (!same) {
+        skin.open(tree, r_idx);
+        skin.open(tree, f_idx);
+        skin.open(tree, l_idx);
+        tree.nodes.items[f_idx].style.width_spec = .{ .percent = frac * 100.0 };
+        if (height > 0) {
+            for ([_]usize{ f_idx, l_idx }) |child| {
+                tree.nodes.items[child].style.height = height;
+                tree.nodes.items[child].style.min_height = height;
+            }
+        }
+        skin.paint(tree, r_idx, th, .bg, if (s.disabled) .slider_bg_disabled else if (s.pressed) .slider_bg_pressed else if (s.hovered) .slider_bg_hover else .slider_bg, level);
+        skin.paint(tree, f_idx, th, .bg, if (s.disabled) .slider_bar_disabled else if (s.pressed) .slider_bar_pressed else if (s.hovered) .slider_bar_hover else .slider_bar, level);
+        skin.paint(tree, l_idx, th, .text, if (s.disabled) .slider_text_disabled else if (s.pressed or s.hovered) .slider_text_hover else .slider_text, level);
+        if (s.disabled) {
+            skin.emphasize(tree, r_idx, &.{.bg});
+            skin.emphasize(tree, f_idx, &.{.bg});
+            skin.emphasize(tree, l_idx, &.{.text});
+        }
+        skin.close(tree, r_idx, s);
+        skin.close(tree, f_idx, s);
+        skin.close(tree, l_idx, s);
+        for (nodes) |i| skin.settle(tree, i, key);
+    }
 
     var buf: [64]u8 = undefined;
     const txt = switch (meta.precision) {
@@ -209,15 +243,17 @@ pub fn syncSlider(
         3 => std.fmt.bufPrint(&buf, "{d:.3}", .{sl.value}),
         else => std.fmt.bufPrint(&buf, "{d:.4}", .{sl.value}),
     } catch std.fmt.bufPrint(&buf, "{e}", .{sl.value}) catch "";
-    if (tree.nodes.items[r_idx].disabled) {
-        tree.nodes.items[r_idx].style.bg_color = th.color(.slider_bg, meta.level);
-        tree.nodes.items[f_idx].style.bg_color = th.color(.button_bg_disabled, meta.level);
-        tree.nodes.items[l_idx].style.text_color = th.color(.button_text_disabled, meta.level);
-        tree.setNodeText(l_idx, txt) catch {};
-        return;
-    }
     tree.setNodeText(l_idx, txt) catch {};
 }
+
+/// Looks of the parts of a `numberInput`.
+pub const NumberInputStyle = struct {
+    frame: ?*const style.PartStyle = null,
+    sigil: ?*const style.PartStyle = null,
+    label: ?*const style.PartStyle = null,
+    value: ?*const style.PartStyle = null,
+    stepper: ?*const style.PartStyle = null,
+};
 
 /// Configuration properties for `numberInput`.
 pub const NumberInputProps = struct {
@@ -225,12 +261,29 @@ pub const NumberInputProps = struct {
     min: f64 = -std.math.inf(f64),
     max: f64 = std.math.inf(f64),
     step: f64 = 0.05,
+    /// Decimal places shown, in display units.
     precision: u8 = 3,
+    /// Range for dragging, the arrow keys and the step buttons. Typing may go beyond it, up to
+    /// `min` and `max`.
+    soft_min: ?f64 = null,
+    soft_max: ?f64 = null,
+    /// Round dragged and stepped values to multiples of `step`.
+    snap_to_step: bool = false,
+    /// Continue at the other end when the value passes `min` or `max`.
+    wrap: bool = false,
+    /// Unit shown after the number. `min`, `max` and `step` stay in units of `value`.
+    units: ui_widgets.events.NumericUnits = .{},
+    disabled: bool = false,
     sigil_color: ?tokens.ThemeToken = null,
     axis_label: []const u8 = "",
     width_spec: ?ui_core.SizeSpec = null,
     tag: []const u8 = "",
-    level: theme.SurfaceLevel = .highest,
+    /// Style class for the rules of `StyleSheet.setClass`.
+    class: []const u8 = "",
+    /// Look of this widget only.
+    style: NumberInputStyle = .{},
+    /// `null` sits one level above the surrounding container surface.
+    level: ?theme.SurfaceLevel = null,
 };
 
 /// Creates a numeric input field supporting drag-scrubbing and click-to-edit.
@@ -241,14 +294,13 @@ pub fn numberInput(
     parent: ?usize,
     props: NumberInputProps,
 ) !ui_core.UiNodeId {
-    const level = props.level;
-    const row_idx = try tree.createNode(parent, .{
+    const level = props.level orelse theme.inheritedLevel(tree, parent);
+    const row_idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
             .direction = .row,
             .width_spec = props.width_spec,
-            .min_height = theme.Metrics.row_height,
             .padding = 1,
             .gap = 0,
             .clip_children = true,
@@ -257,72 +309,68 @@ pub fn numberInput(
             .border_color = th.color(.field_border, level),
             .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .number_frame, .min_height = .{ .metric = .row_height }, .radius = .{ .metric = .corner_radius } });
 
+    var sigil_idx: ?usize = null;
     if (props.sigil_color) |sig_tok| {
-        _ = try tree.createNode(row_idx, .{
+        sigil_idx = try skin.create(tree, th, row_idx, .{
             .id = "",
             .kind = .panel,
             .style = .{
                 .width = 4,
-                .height = theme.Metrics.row_height - 2,
-                .min_height = theme.Metrics.row_height - 2,
                 .padding = 0,
                 .bg_color = th.color(sig_tok, level),
                 .bg_ref = theme.ref(sig_tok, level),
             },
-        });
+        }, .{ .part = .number_sigil, .min_height = .{ .metric = .row_height, .add = -2 } });
     }
 
+    var label_idx: ?usize = null;
     if (props.axis_label.len > 0) {
-        _ = try tree.createNode(row_idx, .{
+        label_idx = try skin.create(tree, th, row_idx, .{
             .id = "",
             .kind = .label,
             .text = props.axis_label,
             .style = .{
                 .width = 20,
-                .height = theme.Metrics.row_height - 2,
-                .min_height = theme.Metrics.row_height - 2,
                 .padding_edges = ui_core.Edges.xy(4, 3),
                 .text_align = .center,
-                .font_scale = theme.Metrics.font_small,
                 .bg_color = th.color(.button_bg, level),
                 .bg_ref = theme.ref(.button_bg, level),
                 .text_color = th.color(.text_main, level),
                 .text_ref = theme.ref(.text_main, level),
             },
-        });
+        }, .{ .part = .number_label, .min_height = .{ .metric = .row_height, .add = -2 }, .font = .font_small });
     }
 
-    var buf: [32]u8 = undefined;
-    const val_str = formatNumeric(props.value, props.precision, &buf);
+    var buf: [96]u8 = undefined;
+    const val_str = formatNumeric(props.value, props.precision, props.units, &buf);
 
-    const val_idx = try tree.createNode(row_idx, .{
+    const val_idx = try skin.create(tree, th, row_idx, .{
         .id = "",
         .kind = .custom,
         .text = val_str,
         .focusable = true,
-        .cursor = .ew_resize,
+        .disabled = props.disabled,
+        .cursor = if (props.disabled) .default else .ew_resize,
         .style = .{
             .width_spec = .{ .grow = 1.0 },
-            .min_height = theme.Metrics.row_height - 2,
             .padding_edges = ui_core.Edges.xy(14, 3),
             .text_align = .center,
-            .font_scale = theme.Metrics.font_compact,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.field_text, level),
             .text_ref = theme.ref(.field_text, level),
         },
-    });
+    }, .{ .part = .number_value, .min_height = .{ .metric = .row_height, .add = -2 }, .font = .font_compact });
 
     const val_id = tree.idOf(val_idx).?;
 
     // Hover stepper buttons ('<' and '>') with pointer cursor.
-    const dec_idx = try tree.createNode(val_idx, .{
+    const dec_idx = try skin.create(tree, th, val_idx, .{
         .id = "",
         .kind = .custom,
+        .disabled = props.disabled,
         .cursor = .pointer,
         .style = .{
             .icon_ref = theme.ref(.text_dim, level),
@@ -343,10 +391,11 @@ pub fn numberInput(
                 .color = th.color(.text_dim, level),
             },
         },
-    });
-    const inc_idx = try tree.createNode(val_idx, .{
+    }, .{ .part = .number_stepper });
+    const inc_idx = try skin.create(tree, th, val_idx, .{
         .id = "",
         .kind = .custom,
+        .disabled = props.disabled,
         .cursor = .pointer,
         .style = .{
             .icon_ref = theme.ref(.text_dim, level),
@@ -367,7 +416,7 @@ pub fn numberInput(
                 .color = th.color(.text_dim, level),
             },
         },
-    });
+    }, .{ .part = .number_stepper });
 
     _ = try mgr.attach(val_id, props.tag, .{
         .number_input = .{
@@ -375,11 +424,25 @@ pub fn numberInput(
             .range = .{ .min = props.min, .max = props.max },
             .step = props.step,
             .precision = props.precision,
+            .soft_range = if (props.soft_min != null or props.soft_max != null)
+                .{ .min = props.soft_min orelse props.min, .max = props.soft_max orelse props.max }
+            else
+                null,
+            .snap_to_step = props.snap_to_step,
+            .wrap = props.wrap,
+            .units = props.units,
         },
     });
     _ = try mgr.attach(tree.idOf(dec_idx).?, "", .{ .number_stepper = .{ .target_input = val_id, .dir = -1 } });
     _ = try mgr.attach(tree.idOf(inc_idx).?, "", .{ .number_stepper = .{ .target_input = val_id, .dir = 1 } });
-    try sync.bind(mgr, th, tree, val_id, .number_input);
+    try skin.dress(tree, row_idx, props.class, &.{
+        .{ row_idx, props.style.frame },
+        .{ sigil_idx orelse row_idx, if (sigil_idx != null) props.style.sigil else null },
+        .{ label_idx orelse row_idx, if (label_idx != null) props.style.label else null },
+        .{ val_idx, props.style.value },
+        .{ dec_idx, props.style.stepper },
+        .{ inc_idx, props.style.stepper },
+    });
     try sync.bind(mgr, th, tree, val_id, .number_input);
     return val_id;
 }
@@ -387,84 +450,103 @@ pub fn numberInput(
 /// Synchronizes a `TextInput` hover and focus border highlight.
 pub fn syncTextInput(tree: *ui_core.UiTree, th: *const theme.UiTheme, node_id: ui_core.UiNodeId) void {
     const idx = tree.resolveId(node_id) orelse return;
-    const n = &tree.nodes.items[idx];
-    const level = theme.refLevel(n.style.bg_ref) orelse .higher;
-    n.style.bg_color = th.color(if (n.hovered) .field_bg_hover else .field_bg, level);
-    n.style.border_color = if (n.focused)
-        th.color(.focus_ring, level)
-    else if (n.hovered)
-        ui_widgets.color.lighter(th.color(.field_border, level), 0.25)
-    else
-        th.color(.field_border, level);
+    const s: skin.States = .of(&tree.nodes.items[idx]);
+    if (skin.steady(tree, idx, s, 4)) return;
+    const level = skin.levelOf(tree, idx);
+    skin.open(tree, idx);
+    skin.paint(tree, idx, th, .bg, if (s.disabled) .button_bg_disabled else if (s.hovered) .field_bg_hover else .field_bg, level);
+    skin.paint(tree, idx, th, .text, if (s.disabled) .field_text_disabled else .field_text, level);
+    skin.paint(tree, idx, th, .border, if (s.focused) .field_border_focus else if (s.hovered and !s.disabled) .field_border_hover else .field_border, level);
+    if (s.disabled) skin.emphasize(tree, idx, &.{ .bg, .text });
+    if (s.focused) skin.emphasizeFocus(tree, idx);
+    skin.close(tree, idx, s);
+    skin.settle(tree, idx, 4);
 }
 
 /// Synchronizes a `NumberInput` display string and editing/hover highlight.
 pub fn syncNumberInput(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *const theme.UiTheme, node_id: ui_core.UiNodeId) void {
     const b = mgr.findByNode(node_id) orelse return;
     if (b.behavior != .number_input) return;
-    const ni = b.behavior.number_input;
+    const ni = &b.behavior.number_input;
     const idx = tree.resolveId(node_id) orelse return;
-    var any_child_hover = false;
-    for (tree.nodes.items[idx].children.items) |c_idx| {
-        if (c_idx < tree.nodes.items.len and tree.nodes.items[c_idx].hovered) {
-            any_child_hover = true;
-            break;
+    const level = skin.levelOf(tree, idx);
+    const children = tree.nodes.items[idx].children.items;
+
+    var s: skin.States = .of(&tree.nodes.items[idx]);
+    for (children) |child| s.hovered = s.hovered or tree.nodes.items[child].hovered;
+    s.pressed = ni.mode == .dragging;
+    s.focused = ni.mode == .editing;
+    const hot = s.hovered and !s.disabled;
+
+    const height = tree.nodes.items[idx].layout.height;
+    for (children) |child| {
+        tree.setVisibility(child, hot and ni.mode == .idle);
+        const node = &tree.nodes.items[child];
+        node.disabled = s.disabled;
+        const own: skin.States = .{ .hovered = node.hovered, .pressed = node.pressed, .disabled = s.disabled };
+        if (!skin.steady(tree, child, own, 5)) {
+            skin.open(tree, child);
+            skin.paint(tree, child, th, .icon, if (own.hovered) .text_main else .text_dim, level);
+            skin.close(tree, child, own);
+            skin.settle(tree, child, 5);
         }
+        const top = @max(0, (height - (tree.nodes.items[child].style.height orelse 14)) * 0.5);
+        if (height > 0) setTop(tree, child, top);
     }
-    const is_hovered = tree.nodes.items[idx].hovered or any_child_hover;
-    const show_arrows = is_hovered and ni.mode == .idle;
-    for (tree.nodes.items[idx].children.items) |c_idx| {
-        if (c_idx < tree.nodes.items.len) {
-            tree.setVisibility(c_idx, show_arrows);
-            if (tree.nodes.items[c_idx].paint_extra == .icon) {
-                tree.nodes.items[c_idx].paint_extra.icon.color = if (tree.nodes.items[c_idx].hovered)
-                    th.color(.text_main, .higher)
-                else
-                    th.color(.text_dim, .higher);
-            }
+
+    if (!skin.steady(tree, idx, s, 5)) {
+        skin.open(tree, idx);
+        skin.paint(tree, idx, th, .text, if (s.disabled) .field_text_disabled else .field_text, level);
+        if (s.disabled) skin.emphasize(tree, idx, &.{.text});
+        skin.close(tree, idx, s);
+        skin.settle(tree, idx, 5);
+    }
+
+    if (tree.nodes.items[idx].parent) |frame| {
+        if (!skin.steady(tree, frame, s, 5)) {
+            skin.open(tree, frame);
+            skin.paint(tree, frame, th, .bg, if (s.disabled) .button_bg_disabled else if (hot and !s.focused) .field_bg_hover else .field_bg, level);
+            skin.paint(tree, frame, th, .border, if (s.focused) .field_border_focus else if (hot) .field_border_hover else .field_border, level);
+            if (s.disabled) skin.emphasize(tree, frame, &.{.bg});
+            if (s.focused) skin.emphasizeFocus(tree, frame);
+            skin.close(tree, frame, s);
+            skin.settle(tree, frame, 5);
         }
-    }
-    if (tree.nodes.items[idx].parent) |p_idx| {
-        if (p_idx < tree.nodes.items.len) {
-            const box = &tree.nodes.items[p_idx].style;
-            box.border_color = if (ni.mode == .editing)
-                th.color(.focus_ring, .higher)
-            else if (is_hovered)
-                ui_widgets.color.lighter(th.color(.field_border, .higher), 0.25)
-            else
-                th.color(.field_border, .higher);
-            box.bg_color = th.color(if (is_hovered and ni.mode != .editing) .field_bg_hover else .field_bg, .higher);
+        for (tree.nodes.items[frame].children.items) |part| {
+            if (part == idx) continue;
+            if (skin.steady(tree, part, s, 5)) continue;
+            skin.open(tree, part);
+            skin.close(tree, part, s);
+            skin.settle(tree, part, 5);
         }
     }
     if (ni.mode == .editing) return;
-    var buf: [32]u8 = undefined;
-    const txt = formatNumeric(ni.value, ni.precision, &buf);
+    var buf: [96]u8 = undefined;
+    const txt = formatNumeric(ni.value, ni.precision, ni.units, &buf);
     if (!std.mem.eql(u8, tree.nodes.items[idx].text, txt)) {
         tree.setNodeText(idx, txt) catch {};
     }
 }
 
-fn formatNumeric(val: ui_widgets.events.NumericValue, precision: u8, buf: []u8) []const u8 {
-    return switch (val) {
-        .i32 => |v| std.fmt.bufPrint(buf, "{d}", .{v}) catch "0",
-        .i64 => |v| std.fmt.bufPrint(buf, "{d}", .{v}) catch "0",
-        .f32, .f64 => blk: {
-            const f = val.asF64();
-            // Beyond this magnitude integers are not exact and `@intFromFloat` would trap.
-            if (!std.math.isFinite(f) or @abs(f) >= 1e15) {
-                break :blk std.fmt.bufPrint(buf, "{e}", .{f}) catch "0";
-            }
-            if (@abs(f - @round(f)) < 1e-5) {
-                break :blk std.fmt.bufPrint(buf, "{d}", .{@as(i64, @intFromFloat(@round(f)))}) catch "0";
-            }
-            if (precision <= 1) {
-                break :blk std.fmt.bufPrint(buf, "{d:.1}", .{f}) catch "0";
-            } else if (precision == 2) {
-                break :blk std.fmt.bufPrint(buf, "{d:.2}", .{f}) catch "0";
-            }
-            break :blk std.fmt.bufPrint(buf, "{d:.3}", .{f}) catch "0";
-        },
-    };
+/// Writes a value the way a numeric input shows it.
+fn formatNumeric(val: ui_widgets.events.NumericValue, precision: u8, units: ui_widgets.events.NumericUnits, buf: []u8) []const u8 {
+    const whole = val == .i32 or val == .i64;
+    if (whole and units.scale == 1) {
+        return switch (val) {
+            inline .i32, .i64 => |v| std.fmt.bufPrint(buf, "{d}{s}", .{ v, units.suffix }) catch "0",
+            else => unreachable,
+        };
+    }
+    const f = val.asF64() * units.scale;
+    // Beyond this magnitude integers are not exact and `@intFromFloat` would trap.
+    if (!std.math.isFinite(f) or @abs(f) >= 1e15) {
+        return std.fmt.bufPrint(buf, "{e}{s}", .{ f, units.suffix }) catch "0";
+    }
+    if (@abs(f - @round(f)) < 1e-5) {
+        return std.fmt.bufPrint(buf, "{d}{s}", .{ @as(i64, @intFromFloat(@round(f))), units.suffix }) catch "0";
+    }
+    const digits: usize = std.math.clamp(precision, 1, 12);
+    return std.fmt.bufPrint(buf, "{d:.[2]}{s}", .{ f, units.suffix, digits }) catch "0";
 }
 
 /// Creates a 3-component `X / Y / Z` property row with color-coded axis sigils.
@@ -479,17 +561,16 @@ pub fn vec3Input(
     tag_z: []const u8,
     level: theme.SurfaceLevel,
 ) ![3]ui_core.UiNodeId {
-    const row = try tree.createNode(parent, .{
+    const row = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
             .direction = .row,
             .padding = 0,
             .gap = 6,
-            .min_height = theme.Metrics.row_height,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{ .min_height = .{ .metric = .row_height } });
     const x_id = try numberInput(tree, mgr, th, row, .{
         .value = .{ .f32 = value[0] },
         .sigil_color = .axis_x,
@@ -529,7 +610,7 @@ pub fn textarea(
     tag: []const u8,
     level: theme.SurfaceLevel,
 ) !ui_core.UiNodeId {
-    const idx = try tree.createNode(parent, .{
+    const idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .textbox,
         .text = initial_text,
@@ -541,7 +622,6 @@ pub fn textarea(
             .min_height = height_px,
             .padding = 6,
             .text_align = .left,
-            .font_scale = theme.Metrics.font_medium,
             .bg_color = th.color(.field_bg, level),
             .bg_ref = theme.ref(.field_bg, level),
             .text_color = th.color(.field_text, level),
@@ -549,9 +629,8 @@ pub fn textarea(
             .border_color = th.color(.field_border, level),
             .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .textarea, .font = .font_medium, .radius = .{ .metric = .corner_radius } });
     const nid = tree.idOf(idx).?;
     _ = try mgr.attach(nid, tag, .{
         .text_input = .{
@@ -559,7 +638,6 @@ pub fn textarea(
             .multiline = true,
         },
     });
-    try sync.bind(mgr, th, tree, nid, .text_input);
     try sync.bind(mgr, th, tree, nid, .text_input);
     return nid;
 }
@@ -579,9 +657,21 @@ pub const ComboboxHandles = struct {
     pub const max_options: usize = 32;
 };
 
+/// Looks of the parts of a combobox.
+pub const ComboboxStyle = struct {
+    trigger: ?*const style.PartStyle = null,
+    popup: ?*const style.PartStyle = null,
+    search: ?*const style.PartStyle = null,
+    option: ?*const style.PartStyle = null,
+};
+
 /// Configuration options for `comboboxEx`.
 pub const ComboboxOptions = struct {
     search_placeholder: []const u8 = "Search...",
+    /// Style class for the rules of `StyleSheet.setClass`.
+    class: []const u8 = "",
+    /// Look of this combobox only.
+    style: ComboboxStyle = .{},
 };
 
 /// Creates a searchable `Combobox` (up to 32 options) with real-time case-insensitive filtering.
@@ -612,17 +702,15 @@ pub fn comboboxEx(
 ) !ComboboxHandles {
     if (options.len > ComboboxHandles.max_options) return error.TooManyOptions;
     const initial = if (selected_idx < options.len) options[selected_idx] else "Select...";
-    const trig_idx = try tree.createNode(parent, .{
+    const trig_idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .button,
         .text = initial,
         .focusable = true,
         .cursor = .pointer,
         .style = .{
-            .min_height = theme.Metrics.row_height,
             .padding_edges = ui_core.Edges.xy(8, 4),
             .text_align = .left,
-            .font_scale = theme.Metrics.font_medium,
             .bg_color = th.color(.button_bg, level),
             .bg_ref = theme.ref(.button_bg, level),
             .text_color = th.color(.button_text, level),
@@ -630,15 +718,15 @@ pub fn comboboxEx(
             .border_color = th.color(.field_border, level),
             .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .combobox, .min_height = .{ .metric = .row_height }, .font = .font_medium, .radius = .{ .metric = .corner_radius } });
     const trig_id = tree.idOf(trig_idx).?;
-    _ = try tree.createNode(trig_idx, .{
+    _ = try skin.create(tree, th, trig_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
         .style = .{
+            .icon_ref = theme.ref(.button_text, level),
             .position = .absolute,
             .right = 8,
             .top = 6,
@@ -649,9 +737,9 @@ pub fn comboboxEx(
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
         .paint_extra = .{ .icon = .{ .kind = .chevron_down, .size = 10, .color = th.color(.button_text, level) } },
-    });
+    }, .{ .part = .icon });
 
-    const popup_idx = try tree.createNode(null, .{
+    const popup_idx = try skin.create(tree, th, null, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -667,11 +755,10 @@ pub fn comboboxEx(
             .border_color = th.color(.menu_border, .floating),
             .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .combobox_popup, .radius = .{ .metric = .corner_radius } });
     const popup_id = tree.idOf(popup_idx).?;
-    tree.setOwner(popup_idx, trig_idx);
+    skin.setOwner(tree, popup_idx, trig_idx);
     const search_id = try textInput(tree, mgr, th, popup_idx, .{
         .text = "",
         .placeholder = opts.search_placeholder,
@@ -680,12 +767,13 @@ pub fn comboboxEx(
     });
     if (tree.resolveId(search_id)) |s_idx| {
         tree.nodes.items[s_idx].style.padding_edges = .{ .left = 8, .right = 24, .top = 4, .bottom = 4 };
-        const icon_col = th.color(.text_dim, .floating);
-        _ = try tree.createNode(s_idx, .{
+        skin.rebase(tree, s_idx);
+        _ = try skin.create(tree, th, s_idx, .{
             .id = "",
             .kind = .custom,
             .pickable = false,
             .style = .{
+                .icon_ref = theme.ref(.text_dim, .floating),
                 .position = .absolute,
                 .right = 7,
                 .top = 6,
@@ -695,10 +783,10 @@ pub fn comboboxEx(
                 .padding = 0,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             },
-            .paint_extra = .{ .icon = .{ .kind = .search, .size = 12, .color = .{ .r = icon_col.r, .g = icon_col.g, .b = icon_col.b, .a = 0.55 } } },
-        });
+            .paint_extra = .{ .icon = .{ .kind = .search, .size = 12, .color = th.color(.text_dim, .floating) } },
+        }, .{ .part = .icon });
     }
-    const list_idx = try tree.createNode(popup_idx, .{
+    const list_idx = try skin.create(tree, th, popup_idx, .{
         .id = "",
         .kind = .panel,
         .scrollable = true,
@@ -710,7 +798,7 @@ pub fn comboboxEx(
             .clip_children = true,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{});
 
     var handles = ComboboxHandles{
         .trigger = trig_id,
@@ -721,31 +809,48 @@ pub fn comboboxEx(
     const count = options.len;
     handles.option_count = count;
     for (0..count) |i| {
-        const opt_idx = try tree.createNode(list_idx, .{
+        const opt_idx = try skin.create(tree, th, list_idx, .{
             .id = "",
             .kind = .button,
             .text = options[i],
             .focusable = true,
             .cursor = .pointer,
             .style = .{
-                .min_height = theme.Metrics.row_height,
                 .padding_edges = ui_core.Edges.xy(8, 4),
                 .text_align = .left,
-                .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, .floating),
                 .text_ref = theme.ref(.text_main, .floating),
             },
-        });
+        }, .{ .part = .combobox_option, .min_height = .{ .metric = .row_height }, .font = .font_medium });
         const oid = tree.idOf(opt_idx).?;
         handles.option_nodes[i] = oid;
         _ = try mgr.attach(oid, tag, .{ .menu_item = .{ .popup_node = popup_id, .select_trigger = trig_id } });
+        if (opts.style.option) |option| try skin.setStyle(tree, oid, option.*);
     }
 
+    try skin.dress(tree, trig_idx, opts.class, &.{
+        .{ trig_idx, opts.style.trigger },
+        .{ popup_idx, opts.style.popup },
+        .{ tree.resolveId(search_id).?, opts.style.search },
+    });
+    try sync.bind(mgr, th, tree, trig_id, .{ .surface = .{
+        .level = level,
+        .bg = .button_bg,
+        .bg_hover = .button_bg_hover,
+        .bg_pressed = .button_bg_pressed,
+        .border = .field_border,
+        .border_hover = .field_border_hover,
+    } });
+    for (handles.option_nodes[0..count]) |option| {
+        try sync.bind(mgr, th, tree, option.?, .{ .surface = option_surface });
+    }
     _ = try mgr.attach(trig_id, tag, .{ .menu_trigger = .{ .popup_node = popup_id } });
     _ = try mgr.attach(popup_id, "", .{ .popover = .{ .anchor = trig_id, .match_anchor_width = true } });
     return handles;
 }
+
+const option_surface: sync.Surface = .{ .level = .floating, .bg_hover = .item_hover, .bg_selected = .item_selected };
 
 /// Filters `Combobox` options by `search_input` text and tracks selection index.
 pub fn syncCombobox(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManager, th: *const theme.UiTheme, cb: *ComboboxHandles) void {
@@ -755,8 +860,11 @@ pub fn syncCombobox(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManager,
             if (tree.resolveId(oid)) |oi| {
                 const txt = tree.nodes.items[oi].text;
                 tree.setVisibility(oi, containsInsensitive(txt, query));
-                const hov = tree.nodes.items[oi].hovered or tree.nodes.items[oi].focused;
-                tree.nodes.items[oi].style.bg_color = if (hov) th.color(.item_hover, .floating) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+                var s: skin.States = .of(&tree.nodes.items[oi]);
+                s.hovered = s.hovered or s.focused;
+                skin.open(tree, oi);
+                skin.paint(tree, oi, th, .bg, if (s.hovered) .item_hover else null, .floating);
+                skin.close(tree, oi, s);
             }
         }
     }
@@ -808,7 +916,7 @@ pub fn rangeSlider(
     level: theme.SurfaceLevel,
 ) !RangeSliderHandles {
     const h: f32 = 16.0;
-    const root_idx = try tree.createNode(parent, .{
+    const root_idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .custom,
         .focusable = true,
@@ -819,10 +927,9 @@ pub fn rangeSlider(
             .padding = 0,
             .bg_color = th.color(.slider_bg, level),
             .bg_ref = theme.ref(.slider_bg, level),
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
-    const fill_idx = try tree.createNode(root_idx, .{
+    }, .{ .part = .range_track, .radius = .{ .metric = .corner_radius } });
+    const fill_idx = try skin.create(tree, th, root_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
@@ -837,8 +944,8 @@ pub fn rangeSlider(
             .bg_color = th.color(.slider_bar, level),
             .bg_ref = theme.ref(.slider_bar, level),
         },
-    });
-    const min_t = try tree.createNode(root_idx, .{
+    }, .{ .part = .range_fill });
+    const min_t = try skin.create(tree, th, root_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
@@ -850,14 +957,14 @@ pub fn rangeSlider(
             .height = h - 2,
             .min_height = h - 2,
             .padding = 0,
-            .bg_color = .{ .r = 0.92, .g = 0.93, .b = 0.95, .a = 1.0 },
-            .border_color = th.color(.focus_ring, level),
-            .border_ref = theme.ref(.focus_ring, level),
+            .bg_color = th.color(.range_handle_bg, level),
+            .bg_ref = theme.ref(.range_handle_bg, level),
+            .border_color = th.color(.range_handle_border, level),
+            .border_ref = theme.ref(.range_handle_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(2.0),
         },
-    });
-    const max_t = try tree.createNode(root_idx, .{
+    }, .{ .part = .range_handle, .radius = .{ .metric = .detail_radius } });
+    const max_t = try skin.create(tree, th, root_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
@@ -869,13 +976,13 @@ pub fn rangeSlider(
             .height = h - 2,
             .min_height = h - 2,
             .padding = 0,
-            .bg_color = .{ .r = 0.92, .g = 0.93, .b = 0.95, .a = 1.0 },
-            .border_color = th.color(.focus_ring, level),
-            .border_ref = theme.ref(.focus_ring, level),
+            .bg_color = th.color(.range_handle_bg, level),
+            .bg_ref = theme.ref(.range_handle_bg, level),
+            .border_color = th.color(.range_handle_border, level),
+            .border_ref = theme.ref(.range_handle_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(2.0),
         },
-    });
+    }, .{ .part = .range_handle, .radius = .{ .metric = .detail_radius } });
     const root_id = tree.idOf(root_idx).?;
     const fill_id = tree.idOf(fill_idx).?;
     const min_id = tree.idOf(min_t).?;
@@ -912,10 +1019,42 @@ pub fn syncRangeSlider(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, rs
     const travel = @max(@as(f32, 0.0), w - 10.0);
     const x0 = t0 * travel;
     const x1 = t1 * travel;
-    tree.nodes.items[min_idx].style.left = x0;
-    tree.nodes.items[max_idx].style.left = x1;
-    tree.nodes.items[f_idx].style.left = x0 + 5.0;
+    const s: skin.States = .of(&tree.nodes.items[r_idx]);
+    const th = skin.inheritedTheme(tree, r_idx);
+    const level = skin.levelOf(tree, r_idx);
+    const height = tree.nodes.items[r_idx].layout.height;
+    for ([_]usize{ r_idx, f_idx, min_idx, max_idx }) |i| skin.open(tree, i);
+    setLeft(tree, min_idx, x0);
+    setLeft(tree, max_idx, x1);
+    setLeft(tree, f_idx, x0 + 5.0);
     tree.nodes.items[f_idx].style.width = @max(@as(f32, 0.0), x1 - x0);
+    if (height > 2) {
+        for ([_]usize{ f_idx, min_idx, max_idx }, [_]f32{ height, height - 2, height - 2 }) |i, h| {
+            tree.nodes.items[i].style.height = h;
+            tree.nodes.items[i].style.min_height = h;
+        }
+    }
+    if (th) |own| {
+        skin.paint(tree, r_idx, own, .bg, if (s.disabled) .slider_bg_disabled else if (s.pressed) .slider_bg_pressed else if (s.hovered) .slider_bg_hover else .slider_bg, level);
+        skin.paint(tree, f_idx, own, .bg, if (s.disabled) .slider_bar_disabled else if (s.pressed) .slider_bar_pressed else if (s.hovered) .slider_bar_hover else .slider_bar, level);
+    }
+    if (s.disabled) {
+        skin.emphasize(tree, r_idx, &.{.bg});
+        skin.emphasize(tree, f_idx, &.{.bg});
+    }
+    for ([_]usize{ r_idx, f_idx, min_idx, max_idx }) |i| skin.close(tree, i, s);
+}
+
+fn setTop(tree: *ui_core.UiTree, idx: usize, top: f32) void {
+    if (tree.nodes.items[idx].style.top == top) return;
+    tree.nodes.items[idx].style.top = top;
+    tree.markLayoutDirty();
+}
+
+fn setLeft(tree: *ui_core.UiTree, idx: usize, left: f32) void {
+    if (tree.nodes.items[idx].style.left == left) return;
+    tree.nodes.items[idx].style.left = left;
+    tree.markLayoutDirty();
 }
 
 /// Creates a `KeybindInput` button that captures a shortcut (`Press a key...` -> `Ctrl+Shift+P`).
@@ -928,17 +1067,15 @@ pub fn keybindInput(
     tag: []const u8,
     level: theme.SurfaceLevel,
 ) !ui_core.UiNodeId {
-    const idx = try tree.createNode(parent, .{
+    const idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .button,
         .text = initial_label,
         .focusable = true,
         .cursor = .pointer,
         .style = .{
-            .min_height = theme.Metrics.row_height,
             .padding_edges = ui_core.Edges.xy(10, 4),
             .text_align = .center,
-            .font_scale = theme.Metrics.font_small,
             .bg_color = th.color(.field_bg, level),
             .bg_ref = theme.ref(.field_bg, level),
             .text_color = th.color(.text_accent, level),
@@ -946,10 +1083,17 @@ pub fn keybindInput(
             .border_color = th.color(.field_border, level),
             .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .keybind, .min_height = .{ .metric = .row_height }, .font = .font_small, .radius = .{ .metric = .corner_radius } });
     const nid = tree.idOf(idx).?;
     _ = try mgr.attach(nid, tag, .{ .keybind_input = .{} });
+    try sync.bind(mgr, th, tree, nid, .{ .surface = .{
+        .level = level,
+        .bg = .field_bg,
+        .bg_hover = .field_bg_hover,
+        .border = .field_border,
+        .border_hover = .field_border_hover,
+        .focus_border = true,
+    } });
     return nid;
 }

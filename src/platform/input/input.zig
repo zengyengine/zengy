@@ -246,6 +246,13 @@ fn WindowButtonInput(comptime T: type) type {
             return self.input.wasMouseClicked(@fromBackingInt(@intCast(code(item))));
         }
 
+        /// Returns whether this input was pressed, or auto-repeated by the platform while held, since the provider's
+        /// last `beginFrame`. Mouse buttons do not repeat.
+        pub fn justPressedOrRepeated(self: *const Self, item: T) bool {
+            if (T == KeyCode) return self.input.wasKeyPressedOrRepeated(code(item));
+            return self.justPressed(item);
+        }
+
         /// Returns whether this input was released since the provider's last `beginFrame`.
         pub fn justReleased(self: *const Self, item: T) bool {
             if (T == KeyCode) return self.input.wasKeyReleased(code(item));
@@ -477,6 +484,7 @@ pub const InputRecording = struct {
     const RecordedFrame = struct {
         raw_delta_s: f32,
         transitions: []window.InputTransition,
+        repeated_keys: std.StaticBitSet(256),
         mouse_x: f32,
         mouse_y: f32,
         mouse_delta: [2]f32,
@@ -516,9 +524,12 @@ pub const InputRecording = struct {
     fn recordFrameInternal(self: *InputRecording, input_service: *const window.InputService, raw_delta_s: f32, gamepads: ?[MAX_GAMEPADS]GamepadState) !void {
         const transitions = try self.allocator.dupe(window.InputTransition, input_service.inputTransitions());
         errdefer self.allocator.free(transitions);
+        var repeated_keys: std.StaticBitSet(256) = .empty;
+        for (input_service.keys_repeated, 0..) |repeated, key| repeated_keys.setValue(key, repeated);
         try self.frames.append(self.allocator, .{
             .raw_delta_s = raw_delta_s,
             .transitions = transitions,
+            .repeated_keys = repeated_keys,
             .mouse_x = input_service.mouse_x,
             .mouse_y = input_service.mouse_y,
             .mouse_delta = .{ input_service.mouse_delta_x, input_service.mouse_delta_y },
@@ -581,6 +592,8 @@ pub const InputPlayback = struct {
             .key => |key| target.injectKey(key, transition.down),
             .mouse => |button| target.injectMouseButton(button, transition.down),
         };
+        // Written directly: a key that repeated and was released in the same frame is up by now.
+        for (&target.keys_repeated, 0..) |*repeated, key| repeated.* = frame.repeated_keys.isSet(key);
         target.injectMouseMove(frame.mouse_x, frame.mouse_y);
         target.mouse_delta_x = frame.mouse_delta[0];
         target.mouse_delta_y = frame.mouse_delta[1];

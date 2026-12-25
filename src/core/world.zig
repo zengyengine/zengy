@@ -330,6 +330,16 @@ const ComponentPool = struct {
         return self.dense_bytes.items[start .. start + self.elem_size];
     }
 
+    /// Position of `bytes` inside the dense storage, or null when it lives elsewhere.
+    fn offsetInStorage(self: *const ComponentPool, bytes: []const u8) ?usize {
+        const base = @intFromPtr(self.dense_bytes.items.ptr);
+        const start = @intFromPtr(bytes.ptr);
+        if (start < base or start - base >= self.dense_bytes.items.len) return null;
+        return start - base;
+    }
+
+    /// Stores `bytes` for `entity`. `bytes` may be a slice of this pool: growing the storage can move it, so an
+    /// insert finds the source again by position.
     fn setBytes(self: *ComponentPool, allocator: std.mem.Allocator, entity: EntityHandle, bytes: []const u8, tick: u64) !void {
         if (bytes.len != self.elem_size) return error.ComponentSizeMismatch;
         try self.ensureSparse(allocator, entity.index);
@@ -338,7 +348,7 @@ const ComponentPool = struct {
         if (existing != ABSENT_INDEX and self.dense_entities.items[existing].generation == entity.generation) {
             if (self.stride > 0) {
                 const start = @as(usize, existing) * self.stride;
-                @memcpy(self.dense_bytes.items[start .. start + self.elem_size], bytes);
+                @memmove(self.dense_bytes.items[start .. start + self.elem_size], bytes);
             }
             if (self.tracked) self.changed_ticks.items[existing] = tick;
             return;
@@ -355,9 +365,11 @@ const ComponentPool = struct {
         if (self.stride > 0) {
             const old_len = self.dense_bytes.items.len;
             const new_len = std.math.add(usize, old_len, self.stride) catch return error.ComponentSizeOverflow;
+            const aliased = self.offsetInStorage(bytes);
             try self.dense_bytes.resize(allocator, new_len);
+            const source = if (aliased) |offset| self.dense_bytes.items[offset..][0..self.elem_size] else bytes;
             @memset(self.dense_bytes.items[old_len..new_len], 0);
-            @memcpy(self.dense_bytes.items[old_len .. old_len + self.elem_size], bytes);
+            @memcpy(self.dense_bytes.items[old_len .. old_len + self.elem_size], source);
         }
 
         if (self.tracked) {
@@ -440,6 +452,9 @@ pub const World = struct {
     guid_tombstones: usize = 0,
     next_guid: u128,
     pending_entity_references: std.ArrayList(PendingEntityReference) = .empty,
+    /// Pending references dropped because their owner lost the component or the field does not fit in it
+    /// (see `resolvePendingEntityReferences`).
+    dropped_entity_references: u64 = 0,
     pools: std.AutoHashMapUnmanaged(ComponentTypeId, *ComponentPool),
     /// Pools in registration order; index == `ComponentPool.pool_index`.
     pool_list: std.ArrayList(*ComponentPool),
@@ -539,6 +554,7 @@ pub const World = struct {
         std.debug.assert(@atomicLoad(u32, &self.active_queries, .acquire) == 0);
         std.debug.assert(!@atomicLoad(bool, &self.parallel_phase, .acquire));
         std.debug.assert(self.despawn_observer_dispatch_depth == 0);
+        self.forgetPendingReferencesOfVisibleOwners();
         // Make each subsequent despawn allocation-free. This API is used for terminal cleanup
         // and cannot report allocation failure, so preserve the invariant or fail loudly.
         self.reserveDespawns(self.entity_count) catch {
@@ -1077,6 +1093,9 @@ pub const World = struct {
             word.* = 0;
         }
 
+        if (self.pending_entity_references.items.len != 0 and self.isVisible(entity)) {
+            self.forgetPendingReferencesOf(self.guids.items[entity.index]);
+        }
         self.removeGuidEntry(self.guids.items[entity.index]);
         self.alive_flags.items[entity.index] = false;
         self.visibility_gates.items[entity.index] = null;
@@ -1296,8 +1315,37 @@ pub const World = struct {
         try self.pending_entity_references.appendSlice(self.allocator, references);
     }
 
+    /// Drops the pending references owned by `owner_guid`, for an entity that is gone for good.
+    fn forgetPendingReferencesOf(self: *World, owner_guid: EntityGuid) void {
+        var write_index: usize = 0;
+        for (self.pending_entity_references.items) |reference| {
+            if (reference.owner_guid == owner_guid) continue;
+            self.pending_entity_references.items[write_index] = reference;
+            write_index += 1;
+        }
+        self.pending_entity_references.items.len = write_index;
+    }
+
+    /// Single-pass form of `forgetPendingReferencesOf` for a call that despawns every entity.
+    fn forgetPendingReferencesOfVisibleOwners(self: *World) void {
+        var write_index: usize = 0;
+        for (self.pending_entity_references.items) |reference| {
+            if (self.findByGuid(reference.owner_guid)) |owner| {
+                if (self.isVisible(owner)) continue;
+            }
+            self.pending_entity_references.items[write_index] = reference;
+            write_index += 1;
+        }
+        self.pending_entity_references.items.len = write_index;
+    }
+
     /// Resolves pending references whose owner and target GUIDs are now resident in this world.
     /// Unresolved links remain queued for later region loads. Returns the number of links resolved.
+    ///
+    /// A reference whose owner no longer has the component, or whose field does not fit in it, can never resolve. It is
+    /// dropped, counted in `dropped_entity_references` and reported once in the log, and the others still resolve.
+    /// Despawning a visible owner also drops its references. An owner despawned behind an inactive gate keeps them,
+    /// because an unloaded region can come back with the same GUIDs.
     pub fn resolvePendingEntityReferences(self: *World) !usize {
         return self.resolvePendingEntityReferencesForGate(null);
     }
@@ -1324,11 +1372,18 @@ pub const World = struct {
         const Resolution = struct { owner: EntityHandle, target: EntityHandle, reference: PendingEntityReference };
         var resolutions: std.ArrayList(Resolution) = .empty;
         defer resolutions.deinit(self.allocator);
+        var dropped: usize = 0;
         for (self.pending_entity_references.items) |reference| {
             const owner = by_guid.get(reference.owner_guid) orelse continue;
             const target = by_guid.get(reference.target_guid) orelse continue;
-            const raw = self.getRawConst(owner, reference.component_type_id) orelse return error.PendingReferenceOwnerComponentMissing;
-            if (reference.field_offset > raw.len or raw.len - reference.field_offset < @sizeOf(EntityHandle)) return error.PendingReferenceFieldOutOfBounds;
+            const raw = self.getRawConst(owner, reference.component_type_id) orelse {
+                dropped += 1;
+                continue;
+            };
+            if (reference.field_offset > raw.len or raw.len - reference.field_offset < @sizeOf(EntityHandle)) {
+                dropped += 1;
+                continue;
+            }
             try resolutions.append(self.allocator, .{ .owner = owner, .target = target, .reference = reference });
         }
 
@@ -1338,6 +1393,11 @@ pub const World = struct {
         }
 
         const resolved: usize = resolutions.items.len;
+        if (dropped != 0) {
+            self.dropped_entity_references += dropped;
+            std.log.warn("dropped {d} pending entity reference(s): the owner has no such component or field", .{dropped});
+        }
+        // Every reference with both ends resident was either resolved or dropped above.
         var write_index: usize = 0;
         for (self.pending_entity_references.items) |reference| {
             if (by_guid.contains(reference.owner_guid) and by_guid.contains(reference.target_guid)) continue;
@@ -1536,7 +1596,8 @@ pub const World = struct {
     }
 
     /// Writes raw component bytes for `tid` on a live entity, routing through typed setters when
-    /// available to enforce required components and invoking lifecycle hooks.
+    /// available to enforce required components and invoking lifecycle hooks. `bytes` may come from `getRawConst`
+    /// on this World, even for the same component type.
     pub fn setRaw(self: *World, entity: EntityHandle, tid: ComponentTypeId, bytes: []const u8) !void {
         try self.checkMutable();
         if (!self.isAlive(entity)) return error.InvalidEntity;
@@ -1712,6 +1773,7 @@ pub const World = struct {
         guids: std.ArrayList(EntityGuid) = .empty,
         next_guid: u128 = 1,
         pending_entity_references: std.ArrayList(PendingEntityReference) = .empty,
+        dropped_entity_references: u64 = 0,
         entity_count: usize = 0,
         /// One copy per pool, indexed by `ComponentPool.pool_index`.
         pools: std.ArrayList(PoolCopy) = .empty,
@@ -1769,6 +1831,7 @@ pub const World = struct {
             try copyItems(allocator, &self.guids, world.guids.items);
             self.next_guid = world.next_guid;
             try copyItems(allocator, &self.pending_entity_references, world.pending_entity_references.items);
+            self.dropped_entity_references = world.dropped_entity_references;
             self.entity_count = world.entity_count;
             try world.relations.captureState(allocator, &self.relation_sets);
 
@@ -1806,6 +1869,7 @@ pub const World = struct {
             world.rebuildGuidIndexAssumeCapacity();
             world.next_guid = self.next_guid;
             restoreItems(&world.pending_entity_references, self.pending_entity_references.items);
+            world.dropped_entity_references = self.dropped_entity_references;
             world.entity_count = self.entity_count;
             world.rebuildMembership();
         }

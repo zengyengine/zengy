@@ -48,8 +48,8 @@ pub const ClusterGridFactors = struct {
     pub fn sliceForDepth(self: ClusterGridFactors, positive_depth: f32) u32 {
         if (positive_depth <= self.z_near) return 0;
         const s = @floor(@log(positive_depth) * self.z_scale - self.z_bias);
-        const si: i32 = @intFromFloat(s);
-        return @intCast(std.math.clamp(si, 0, @as(i32, @intCast(CLUSTER_Z - 1))));
+        if (std.math.isNan(s)) return CLUSTER_Z - 1;
+        return @intFromFloat(std.math.clamp(s, 0.0, @as(f32, @floatFromInt(CLUSTER_Z - 1))));
     }
 };
 
@@ -450,4 +450,12 @@ test "buildClustersInto keeps the scratch owning live buffers when growing fails
     failing.fail_index = std.math.maxInt(usize);
     const view = try buildClustersInto(&scratch, allocator, identity, proj, near, far, &lights, &.{}, &.{});
     try std.testing.expectEqual(@as(u32, 0), view.dropped_refs);
+}
+
+test "sliceForDepth clamps infinite and NaN depths to the last slice" {
+    const factors = ClusterGridFactors.init(0.1, 100.0);
+    try std.testing.expectEqual(@as(u32, 0), factors.sliceForDepth(0.05));
+    try std.testing.expectEqual(@as(u32, CLUSTER_Z - 1), factors.sliceForDepth(std.math.floatMax(f32)));
+    try std.testing.expectEqual(@as(u32, CLUSTER_Z - 1), factors.sliceForDepth(std.math.inf(f32)));
+    try std.testing.expectEqual(@as(u32, CLUSTER_Z - 1), factors.sliceForDepth(std.math.nan(f32)));
 }

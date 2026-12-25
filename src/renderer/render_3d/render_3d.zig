@@ -75,6 +75,59 @@ pub const Transform3D = struct {
     }
 };
 
+/// World transform an entity renders with, resolved from the transform components it carries.
+pub const RenderTransform = struct {
+    /// Component that supplied the transform.
+    pub const Source = enum { presentation, global, transform_3d };
+
+    /// Column-major world matrix.
+    model: math3d.Mat4,
+    /// World-space position, the translation of `model`.
+    position: [3]f32,
+    /// Largest per-axis scale, used to grow bounding radii.
+    max_scale: f32,
+    source: Source,
+
+    /// Picks an active `PresentationTransform3D`, else `GlobalTransform3D`, else `Transform3D`. Returns `null` when
+    /// none applies; such an entity is not rendered.
+    pub fn resolve(
+        presentation: ?*const scene.incremental.PresentationTransform3D,
+        global: ?*const scene.incremental.GlobalTransform3D,
+        transform: ?*const Transform3D,
+    ) ?RenderTransform {
+        if (presentation) |p| if (p.active) return fromMatrix(p.m, .presentation);
+        if (global) |g| return fromMatrix(g.m, .global);
+        const t = transform orelse return null;
+        return .{
+            .model = t.toModelMatrix(),
+            .position = t.position,
+            .max_scale = @max(@abs(t.scale[0]), @max(@abs(t.scale[1]), @abs(t.scale[2]))),
+            .source = .transform_3d,
+        };
+    }
+
+    /// Resolves the transform `entity` renders with from its components in `world`.
+    pub fn ofEntity(world: *const engine.World, entity: engine.EntityHandle) ?RenderTransform {
+        return resolve(
+            world.getConst(entity, scene.incremental.PresentationTransform3D),
+            world.getConst(entity, scene.incremental.GlobalTransform3D),
+            world.getConst(entity, Transform3D),
+        );
+    }
+
+    fn fromMatrix(m: [16]f32, source: Source) RenderTransform {
+        const sx = @sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+        const sy = @sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+        const sz = @sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+        return .{
+            .model = .{ .m = m },
+            .position = .{ m[12], m[13], m[14] },
+            .max_scale = @max(sx, @max(sy, sz)),
+            .source = source,
+        };
+    }
+};
+
 /// Reference to a mesh asset handle, material ID, tint color, and local bounding sphere (> 0 enables frustum culling).
 pub const MeshRef = struct {
     mesh_asset: u64,
@@ -466,7 +519,8 @@ pub const Render3DService = struct {
         return self.extracted_draws.items.len;
     }
 
-    /// Configures the feature gate and capacity limits for production per-camera culling contracts.
+    /// Configures the feature gate and capacity limits for production per-camera culling contracts. Takes effect at
+    /// the next extraction; plans are only built when `CullingConfig.needsPlan` returns `true`.
     pub fn setCullingConfig(self: *Render3DService, config: culling_contracts.CullingConfig) void {
         self.culling_config = config;
     }
@@ -477,6 +531,8 @@ pub const Render3DService = struct {
     }
 
     /// Returns the isolated culling buffer owned by `camera_key`, or `null` if that camera has not extracted yet.
+    /// Its candidates, shadow casters, bins and draw lists stay empty unless `setCullingConfig` asked for a plan with
+    /// `enabled` or `plan_when_disabled`; the execution mode, fallback reason and `culled_camera_count` are always set.
     pub fn cameraCullingBuffer(self: *const Render3DService, camera_key: u64) ?*const culling_contracts.CameraCullingBuffer {
         return self.camera_culling_pool.getConst(camera_key);
     }
@@ -630,6 +686,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
         const camera_key: u64 = @bitCast(primary.entity);
         const cam_culling = try svc.camera_culling_pool.getOrCreate(camera_key);
         cam_culling.resetForFrame(svc.lod_frame_index, frustum.planes);
+        const record_culling_plan = svc.culling_config.needsPlan();
         const cam_world_pos = [3]f32{
             primary.computed.world_from_view[12],
             primary.computed.world_from_view[13],
@@ -644,42 +701,14 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
         while (mesh_q.next()) |row| {
             const m = row.read(MeshRef);
             const layers: u32 = if (row.optional(pbr.RenderLayers)) |rl| rl.mask else pbr.DEFAULT_LAYER;
-            var model: math3d.Mat4 = undefined;
-            var pos: [3]f32 = .{ 0, 0, 0 };
-            var max_scale: f32 = 1.0;
-
-            if (row.optional(scene.incremental.PresentationTransform3D)) |pt| {
-                if (pt.active) {
-                    model = .{ .m = pt.m };
-                    pos = .{ pt.m[12], pt.m[13], pt.m[14] };
-                    const sx = @sqrt(pt.m[0] * pt.m[0] + pt.m[1] * pt.m[1] + pt.m[2] * pt.m[2]);
-                    const sy = @sqrt(pt.m[4] * pt.m[4] + pt.m[5] * pt.m[5] + pt.m[6] * pt.m[6]);
-                    const sz = @sqrt(pt.m[8] * pt.m[8] + pt.m[9] * pt.m[9] + pt.m[10] * pt.m[10]);
-                    max_scale = @max(sx, @max(sy, sz));
-                } else if (row.optional(scene.incremental.GlobalTransform3D)) |gt| {
-                    model = .{ .m = gt.m };
-                    pos = .{ gt.m[12], gt.m[13], gt.m[14] };
-                    const sx = @sqrt(gt.m[0] * gt.m[0] + gt.m[1] * gt.m[1] + gt.m[2] * gt.m[2]);
-                    const sy = @sqrt(gt.m[4] * gt.m[4] + gt.m[5] * gt.m[5] + gt.m[6] * gt.m[6]);
-                    const sz = @sqrt(gt.m[8] * gt.m[8] + gt.m[9] * gt.m[9] + gt.m[10] * gt.m[10]);
-                    max_scale = @max(sx, @max(sy, sz));
-                } else if (row.optional(Transform3D)) |t| {
-                    model = t.toModelMatrix();
-                    pos = t.position;
-                    max_scale = @max(@abs(t.scale[0]), @max(@abs(t.scale[1]), @abs(t.scale[2])));
-                } else continue;
-            } else if (row.optional(scene.incremental.GlobalTransform3D)) |gt| {
-                model = .{ .m = gt.m };
-                pos = .{ gt.m[12], gt.m[13], gt.m[14] };
-                const sx = @sqrt(gt.m[0] * gt.m[0] + gt.m[1] * gt.m[1] + gt.m[2] * gt.m[2]);
-                const sy = @sqrt(gt.m[4] * gt.m[4] + gt.m[5] * gt.m[5] + gt.m[6] * gt.m[6]);
-                const sz = @sqrt(gt.m[8] * gt.m[8] + gt.m[9] * gt.m[9] + gt.m[10] * gt.m[10]);
-                max_scale = @max(sx, @max(sy, sz));
-            } else if (row.optional(Transform3D)) |t| {
-                model = t.toModelMatrix();
-                pos = t.position;
-                max_scale = @max(@abs(t.scale[0]), @max(@abs(t.scale[1]), @abs(t.scale[2])));
-            } else continue;
+            const transform = RenderTransform.resolve(
+                row.optional(scene.incremental.PresentationTransform3D),
+                row.optional(scene.incremental.GlobalTransform3D),
+                row.optional(Transform3D),
+            ) orelse continue;
+            const model = transform.model;
+            const pos = transform.position;
+            const max_scale = transform.max_scale;
 
             const has_skin = ctx.world.get(row.entity, scene.skin.JointMatrices) != null or
                 ctx.world.get(row.entity, scene.skin.SkinBinding) != null;
@@ -814,31 +843,6 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             const double_sided: bool = (if (resolved_material) |rm| rm.double_sided else false) or pipeline_state.cull == .none;
             // Morph weights are per-entity vertex deformation like a skin: such draws cannot share an indirect bin.
             const skinning_mode: culling_contracts.SkinningMode = if (has_skin or morph_weights != null) .skinned_static_bounds else .none;
-            const is_custom_material = mat_type_id != 0 or spec_key_hash != 0 or
-                custom_vs_wgsl != null or custom_fs_wgsl != null or custom_uniforms != null;
-            const stable_id = culling_contracts.StableDrawId{
-                .camera_key = camera_key,
-                .entity_key = @bitCast(row.entity),
-                .submesh_index = 0,
-            };
-            const batch_key = culling_contracts.BatchKey{
-                .mesh_asset = resolved_mesh_asset,
-                .material_handle_bits = if (m.material_handle) |mh| @bitCast(mh) else 0,
-                .material_id = m.material_id,
-                .material_type_id = mat_type_id,
-                .spec_key_hash = spec_key_hash,
-                .alpha_mode = alpha_mode,
-                .pipeline_state = pipeline_state,
-                .skinning_mode = skinning_mode,
-                .layers = layers,
-                .double_sided = double_sided,
-                .material_params_hash = culling_contracts.hashMaterialAndTint(resolved_material, m.color),
-            };
-            const cdx = pos[0] - cam_world_pos[0];
-            const cdy = pos[1] - cam_world_pos[1];
-            const cdz = pos[2] - cam_world_pos[2];
-            const cam_dist_sq = cdx * cdx + cdy * cdy + cdz * cdz;
-
             var world_center: [3]f32 = pos;
             var world_radius: f32 = 0.0;
             var has_valid_bounds = false;
@@ -862,43 +866,69 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 in_camera_frustum = frustum.containsSphere(world_center, world_radius);
             }
 
-            const routing = culling_contracts.classifyDrawRouting(svc.culling_config, .{
-                .alpha_mode = alpha_mode,
-                .pipeline_state = pipeline_state,
-                .skinning_mode = skinning_mode,
-                .has_bounds = has_valid_bounds,
-                .is_custom_material = is_custom_material,
-            });
-            _ = try cam_culling.addCandidate(.{
-                .stable_id = stable_id,
-                .world_bound_center = world_center,
-                .world_bound_radius = if (has_valid_bounds) world_radius else 0.0,
-                .has_bounds = has_valid_bounds,
-                .batch_key = batch_key,
-                .routing = routing,
-                .camera_distance_sq = cam_dist_sq,
-                .layers = layers,
-                .alpha_mode = alpha_mode,
-                .casts_shadows = pipeline_state.casts_shadows,
-                .selected_lod = selected_lod,
-            });
-            if (pipeline_state.casts_shadows and !culling_contracts.isTransparentDraw(alpha_mode, pipeline_state)) {
-                try cam_culling.addShadowCaster(.{
-                    .stable_id = stable_id,
+            if (record_culling_plan) {
+                const is_custom_material = mat_type_id != 0 or spec_key_hash != 0 or
+                    custom_vs_wgsl != null or custom_fs_wgsl != null or custom_uniforms != null;
+                const stable_id = culling_contracts.StableDrawId{
+                    .camera_key = camera_key,
+                    .entity_key = @bitCast(row.entity),
+                    .submesh_index = 0,
+                };
+                const batch_key = culling_contracts.BatchKey{
                     .mesh_asset = resolved_mesh_asset,
-                    .model_matrix = model,
+                    .material_handle_bits = if (m.material_handle) |mh| @bitCast(mh) else 0,
+                    .material_id = m.material_id,
+                    .material_type_id = mat_type_id,
+                    .spec_key_hash = spec_key_hash,
+                    .alpha_mode = alpha_mode,
+                    .pipeline_state = pipeline_state,
+                    .skinning_mode = skinning_mode,
+                    .layers = layers,
+                    .double_sided = double_sided,
+                    .material_params_hash = culling_contracts.hashMaterialAndTint(resolved_material, m.color),
+                };
+                const cdx = pos[0] - cam_world_pos[0];
+                const cdy = pos[1] - cam_world_pos[1];
+                const cdz = pos[2] - cam_world_pos[2];
+                const cam_dist_sq = cdx * cdx + cdy * cdy + cdz * cdz;
+                const routing = culling_contracts.classifyDrawRouting(svc.culling_config, .{
+                    .alpha_mode = alpha_mode,
+                    .pipeline_state = pipeline_state,
+                    .skinning_mode = skinning_mode,
+                    .has_bounds = has_valid_bounds,
+                    .is_custom_material = is_custom_material,
+                });
+                _ = try cam_culling.addCandidate(.{
+                    .stable_id = stable_id,
                     .world_bound_center = world_center,
                     .world_bound_radius = if (has_valid_bounds) world_radius else 0.0,
                     .has_bounds = has_valid_bounds,
-                    .material_handle = m.material_handle,
-                    .material_type_id = mat_type_id,
-                    .material_revision = @truncate(shadow_spec_key_hash),
-                    .resolved_material = resolved_material,
-                    .alpha_mode = alpha_mode,
+                    .batch_key = batch_key,
+                    .routing = routing,
+                    .camera_distance_sq = cam_dist_sq,
                     .layers = layers,
-                    .skinning_mode = skinning_mode,
-                    .visible_to_main_camera = in_camera_frustum,
+                    .alpha_mode = alpha_mode,
+                    .casts_shadows = pipeline_state.casts_shadows,
+                    .selected_lod = selected_lod,
                 });
+                if (pipeline_state.casts_shadows and !culling_contracts.isTransparentDraw(alpha_mode, pipeline_state)) {
+                    try cam_culling.addShadowCaster(.{
+                        .stable_id = stable_id,
+                        .mesh_asset = resolved_mesh_asset,
+                        .model_matrix = model,
+                        .world_bound_center = world_center,
+                        .world_bound_radius = if (has_valid_bounds) world_radius else 0.0,
+                        .has_bounds = has_valid_bounds,
+                        .material_handle = m.material_handle,
+                        .material_type_id = mat_type_id,
+                        .material_revision = @truncate(shadow_spec_key_hash),
+                        .resolved_material = resolved_material,
+                        .alpha_mode = alpha_mode,
+                        .layers = layers,
+                        .skinning_mode = skinning_mode,
+                        .visible_to_main_camera = in_camera_frustum,
+                    });
+                }
             }
 
             if (bounds_radius > 0.0 and !in_camera_frustum) {
@@ -972,7 +1002,11 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 .morph_weights = morph_weights,
             });
         }
-        try cam_culling.buildPlan(svc.culling_config, svc.culling_capabilities);
+        if (record_culling_plan) {
+            try cam_culling.buildPlan(svc.culling_config, svc.culling_capabilities);
+        } else {
+            cam_culling.culled_camera_count = svc.culled_count;
+        }
 
         // Extract Directional, Point, and Spot lights.
         {

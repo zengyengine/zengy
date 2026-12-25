@@ -247,6 +247,12 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "animation", .mod = animation_mod },
         .{ .name = "assets", .mod = assets_mod },
     }, null);
+    addModuleTest(b, animation_tests_step, "src/animation/tests/animation_module_audit_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = mods.scene_mod },
+        .{ .name = "animation", .mod = animation_mod },
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
     if (integrations) |ext| {
         addModuleTest(b, official_step, ext.character_dep.path("tests/character_tests.zig"), target, optimize, false, &.{
             .{ .name = "engine", .mod = engine_mod },
@@ -494,6 +500,22 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }, null);
 
     addModuleTest(b, ui_tests_step, "src/ui/plume/tests/plume_regression_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "window", .mod = window_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
+        .{ .name = "ui_core", .mod = ui_core_mod },
+        .{ .name = "ui_widgets", .mod = ui_widgets_mod },
+        .{ .name = "ui_plume", .mod = ui_plume_mod },
+    }, null);
+    addModuleTest(b, ui_tests_step, "src/ui/plume/tests/plume_style_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "window", .mod = window_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
+        .{ .name = "ui_core", .mod = ui_core_mod },
+        .{ .name = "ui_widgets", .mod = ui_widgets_mod },
+        .{ .name = "ui_plume", .mod = ui_plume_mod },
+    }, null);
+    addModuleTest(b, ui_tests_step, "src/ui/plume/tests/plume_controls_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "window", .mod = window_mod },
         .{ .name = "graphics", .mod = graphics_mod },
@@ -964,4 +986,27 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "zaudio", .mod = zaudio_pkg_mod },
         .{ .name = "audio_zaudio", .mod = audio_zaudio_mod },
     }, null);
+
+    // SDL3 provider tests. They need the SDL3 library but no display, sound card or controller, so they
+    // stay out of the headless `test` step.
+    const sdl3_tests_step = b.step("test-sdl3", "SDL3 window, input and audio providers on SDL's dummy drivers");
+    for ([_]struct { name: []const u8, mod: *std.Build.Module }{
+        .{ .name = "window-sdl3-tests", .mod = mods.window_sdl3_mod },
+        .{ .name = "input-sdl3-tests", .mod = mods.input_sdl3_mod },
+        .{ .name = "audio-sdl3-tests", .mod = mods.audio_sdl3_mod },
+    }) |suite| {
+        const suite_tests = b.addTest(.{ .name = suite.name, .root_module = suite.mod });
+        if (target.result.os.tag != .windows) {
+            sdl3_tests_step.dependOn(&b.addRunArtifact(suite_tests).step);
+            continue;
+        }
+        // The Windows loader needs SDL3.dll beside the executable, so run an installed copy.
+        const run = b.addSystemCommand(&.{b.fmt("zig-out/bin/{s}.exe", .{suite.name})});
+        run.setCwd(b.path("."));
+        run.step.dependOn(&b.addInstallArtifact(suite_tests, .{}).step);
+        if (b.lazyDependency("sdl3_win64", .{})) |sdl3| {
+            run.step.dependOn(&b.addInstallBinFile(sdl3.path("SDL3.dll"), "SDL3.dll").step);
+        }
+        sdl3_tests_step.dependOn(&run.step);
+    }
 }

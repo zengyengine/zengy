@@ -2,12 +2,11 @@
 
 const std = @import("std");
 const window = @import("window");
-const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const skin = @import("../skin.zig");
 const sync = @import("../sync.zig");
-const rounded = @import("../rounded_corners.zig");
 const button = @import("button.zig");
 
 /// Handles for a dropdown `menu` trigger + floating popup container.
@@ -32,7 +31,7 @@ pub fn menu(
         .level = level,
     });
     const trig_idx = tree.resolveId(trig.node).?;
-    _ = try tree.createNode(trig_idx, .{
+    _ = try skin.create(tree, th, trig_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
@@ -54,9 +53,9 @@ pub fn menu(
                 .color = th.color(.button_text, level),
             },
         },
-    });
+    }, .{ .part = .icon });
 
-    const popup_idx = try tree.createNode(null, .{
+    const popup_idx = try skin.create(tree, th, null, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -73,12 +72,11 @@ pub fn menu(
             .border_color = th.color(.menu_border, .floating),
             .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .menu_popup, .radius = .{ .metric = .corner_radius } });
     const popup_id = tree.idOf(popup_idx).?;
     tree.nodes.items[popup_idx].role = .menu;
-    tree.setOwner(popup_idx, tree.resolveId(trig.node));
+    skin.setOwner(tree, popup_idx, tree.resolveId(trig.node));
 
     _ = try mgr.attach(trig.node, "", .{ .menu_trigger = .{ .popup_node = popup_id } });
     _ = try mgr.attach(popup_id, "", .{ .popover = .{ .anchor = trig.node } });
@@ -95,23 +93,20 @@ pub fn menuItem(
     label: []const u8,
     tag: []const u8,
 ) !ui_core.UiNodeId {
-    const idx = try tree.createNode(mh.popup_idx, .{
+    const idx = try skin.create(tree, th, mh.popup_idx, .{
         .id = "",
         .kind = .button,
         .text = label,
         .focusable = true,
         .cursor = .pointer,
         .style = .{
-            .min_height = theme.Metrics.row_height,
             .padding_edges = ui_core.Edges.xy(10, 4),
             .text_align = .left,
-            .font_scale = theme.Metrics.font_medium,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_main, .floating),
             .text_ref = theme.ref(.text_main, .floating),
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .menu_item, .min_height = .{ .metric = .row_height }, .font = .font_medium, .radius = .{ .metric = .corner_radius } });
     const nid = tree.idOf(idx).?;
     _ = try mgr.attach(nid, tag, .{ .menu_item = .{ .popup_node = mh.popup } });
     try sync.bind(mgr, th, tree, tree.idOf(idx).?, .menu_item);
@@ -121,10 +116,22 @@ pub fn menuItem(
 /// Synchronizes menu item hover highlight and border.
 pub fn syncMenuItem(tree: *ui_core.UiTree, th: *const theme.UiTheme, node_id: ui_core.UiNodeId) void {
     const idx = tree.resolveId(node_id) orelse return;
-    const n = &tree.nodes.items[idx];
-    n.style.bg_color = if (n.hovered) th.color(.item_hover, .floating) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-    n.style.border_color = if (n.hovered) th.color(.menu_border, .floating) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-    n.style.border_widths = if (n.hovered) .{ 1, 1, 1, 1 } else .{ 0, 0, 0, 0 };
+    const s: skin.States = .of(&tree.nodes.items[idx]);
+    const hot = s.hovered and !s.disabled;
+    if (skin.steady(tree, idx, s, 2)) return;
+    skin.open(tree, idx);
+    skin.paint(tree, idx, th, .bg, if (hot) .item_hover else null, .floating);
+    skin.paint(tree, idx, th, .text, if (s.disabled) .item_text_disabled else .item_text, .floating);
+    skin.paint(tree, idx, th, .border, if (hot) .item_border_hover else null, .floating);
+    tree.nodes.items[idx].style.border_widths = @splat(if (hot) 1 else 0);
+    if (s.disabled) skin.emphasize(tree, idx, &.{.text});
+    skin.close(tree, idx, s);
+    skin.settle(tree, idx, 2);
+}
+
+/// Tokens of a draggable scroll thumb.
+pub fn scrollThumbSurface(level: theme.SurfaceLevel) sync.Surface {
+    return .{ .level = level, .bg = .scrollbar_thumb, .bg_hover = .scrollbar_thumb_hover, .bg_pressed = .scrollbar_thumb_pressed };
 }
 
 /// Handles for a scrollable `listView` and its vertical scrollbar.
@@ -146,7 +153,7 @@ pub fn listView(
     tag: []const u8,
     level: theme.SurfaceLevel,
 ) !ListViewHandles {
-    const root_idx = try tree.createNode(parent, .{
+    const root_idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -160,11 +167,10 @@ pub fn listView(
             .border_color = th.color(.group_border, level),
             .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .list, .radius = .{ .metric = .corner_radius } });
 
-    const scroll_idx = try tree.createNode(root_idx, .{
+    const scroll_idx = try skin.create(tree, th, root_idx, .{
         .id = "",
         .kind = .virtual_list,
         .scrollable = true,
@@ -178,38 +184,36 @@ pub fn listView(
             .clip_children = true,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{});
 
-    const sb_idx = try tree.createNode(root_idx, .{
+    const sb_idx = try skin.create(tree, th, root_idx, .{
         .id = "",
         .kind = .custom,
         .cursor = .pointer,
         .style = .{
-            .width = 8,
             .height = height_px - 2,
             .min_height = height_px - 2,
             .padding = 0,
             .bg_color = th.color(.scrollbar_bg, level),
             .bg_ref = theme.ref(.scrollbar_bg, level),
         },
-    });
+    }, .{ .part = .scroll_track, .width = .{ .metric = .scrollbar_width } });
 
-    const thumb_idx = try tree.createNode(sb_idx, .{
+    const thumb_idx = try skin.create(tree, th, sb_idx, .{
         .id = "",
         .kind = .custom,
         .style = .{
             .position = .absolute,
             .left = 1,
             .top = 0,
-            .width = 6,
+
             .height = 24,
             .min_height = 16,
             .padding = 0,
-            .corner_radii = rounded.RoundedCorners.all.toRadii(3.0),
             .bg_color = th.color(.scrollbar_thumb, level),
             .bg_ref = theme.ref(.scrollbar_thumb, level),
         },
-    });
+    }, .{ .part = .scroll_thumb, .width = .{ .metric = .scrollbar_width, .add = -2 }, .radius = .{ .metric = .detail_radius } });
 
     const root_id = tree.idOf(root_idx).?;
     const scroll_id = tree.idOf(scroll_idx).?;
@@ -225,6 +229,7 @@ pub fn listView(
         },
     });
 
+    try sync.bind(mgr, th, tree, thumb_id, .{ .surface = scrollThumbSurface(level) });
     return .{
         .root = root_id,
         .scroll_area = scroll_id,
@@ -244,23 +249,20 @@ pub fn listRow(
     label: []const u8,
     selected: bool,
 ) !ui_core.UiNodeId {
-    const idx = try tree.createNode(lv.scroll_idx, .{
+    const idx = try skin.create(tree, th, lv.scroll_idx, .{
         .id = "",
         .kind = .button,
         .text = label,
         .focusable = true,
         .cursor = .pointer,
         .style = .{
-            .min_height = theme.Metrics.row_height,
             .padding_edges = ui_core.Edges.xy(8, 4),
             .text_align = .left,
-            .font_scale = theme.Metrics.font_medium,
-            .bg_color = if (selected) th.color(.item_selected, .higher) else .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+            .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_main, .higher),
             .text_ref = theme.ref(.text_main, .higher),
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .list_row, .min_height = .{ .metric = .row_height }, .font = .font_medium, .radius = .{ .metric = .corner_radius } });
     tree.nodes.items[idx].selected = selected;
     const nid = tree.idOf(idx).?;
     _ = try mgr.attach(nid, "", .{
@@ -272,17 +274,17 @@ pub fn listRow(
 
 /// Synchronizes list row selection, hover highlight, and hover border.
 pub fn syncListRow(tree: *ui_core.UiTree, th: *const theme.UiTheme, row_id: ui_core.UiNodeId) void {
-    const level = theme.inheritedLevel(tree, tree.resolveId(row_id));
     const idx = tree.resolveId(row_id) orelse return;
-    const n = &tree.nodes.items[idx];
-    n.style.bg_color = if (n.selected)
-        th.color(.item_selected, level)
-    else if (n.hovered)
-        th.color(.item_hover, level)
-    else
-        .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-    n.style.border_color = if (n.hovered) th.color(.field_border, level) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-    n.style.border_widths = if (n.hovered) .{ 1, 1, 1, 1 } else .{ 0, 0, 0, 0 };
+    const level = theme.inheritedLevel(tree, idx);
+    const s: skin.States = .of(&tree.nodes.items[idx]);
+    if (skin.steady(tree, idx, s, 16 + @as(u64, @backingInt(level)))) return;
+    skin.open(tree, idx);
+    skin.paint(tree, idx, th, .bg, if (s.checked) .item_selected else if (s.hovered) .item_hover else null, level);
+    skin.paint(tree, idx, th, .border, if (s.hovered) .item_border_hover else null, level);
+    tree.nodes.items[idx].style.border_widths = @splat(if (s.hovered) 1 else 0);
+    if (s.checked) skin.emphasize(tree, idx, &.{.bg});
+    skin.close(tree, idx, s);
+    skin.settle(tree, idx, 16 + @as(u64, @backingInt(level)));
 }
 
 /// Handles for a `select` (ComboBox) control.
@@ -313,8 +315,9 @@ pub fn select(
         tree.nodes.items[mh.popup_idx].style.height = 160;
         tree.nodes.items[mh.popup_idx].style.padding = 2;
         tree.nodes.items[mh.popup_idx].style.gap = 2;
+        skin.rebase(tree, mh.popup_idx);
 
-        item_parent_idx = try tree.createNode(mh.popup_idx, .{
+        item_parent_idx = try skin.create(tree, th, mh.popup_idx, .{
             .id = "",
             .kind = .panel,
             .scrollable = true,
@@ -327,37 +330,35 @@ pub fn select(
                 .gap = 2,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             },
-        });
-        const sb_idx = try tree.createNode(mh.popup_idx, .{
+        }, .{});
+        const sb_idx = try skin.create(tree, th, mh.popup_idx, .{
             .id = "",
             .kind = .panel,
             .cursor = .pointer,
             .style = .{
-                .width = 8,
                 .height = 154,
                 .min_height = 154,
                 .padding = 0,
                 .bg_color = th.color(.scrollbar_bg, .floating),
                 .bg_ref = theme.ref(.scrollbar_bg, .floating),
-                .corner_radii = rounded.RoundedCorners.all.toRadii(4.0),
             },
-        });
-        const thumb_idx = try tree.createNode(sb_idx, .{
+        }, .{ .part = .scroll_track, .width = .{ .metric = .scrollbar_width }, .radius = .{ .metric = .badge_radius } });
+        const thumb_idx = try skin.create(tree, th, sb_idx, .{
             .id = "",
             .kind = .custom,
             .style = .{
                 .position = .absolute,
                 .left = 1,
                 .top = 0,
-                .width = 6,
+
                 .height = 24,
                 .min_height = 16,
                 .padding = 0,
-                .corner_radii = rounded.RoundedCorners.all.toRadii(3.0),
                 .bg_color = th.color(.scrollbar_thumb, .floating),
                 .bg_ref = theme.ref(.scrollbar_thumb, .floating),
             },
-        });
+        }, .{ .part = .scroll_thumb, .width = .{ .metric = .scrollbar_width, .add = -2 }, .radius = .{ .metric = .detail_radius } });
+        try sync.bind(mgr, th, tree, tree.idOf(thumb_idx).?, .{ .surface = scrollThumbSurface(.floating) });
         _ = try mgr.attach(tree.idOf(sb_idx).?, "", .{
             .scrollbar = .{
                 .target_scroll = tree.idOf(item_parent_idx).?,
@@ -421,7 +422,7 @@ pub fn dialog(
     height_px: f32,
     visible: bool,
 ) !DialogHandles {
-    const backdrop_idx = try tree.createNode(null, .{
+    const backdrop_idx = try skin.create(tree, th, null, .{
         .surface = @as(u8, @intCast(@backingInt(@as(theme.SurfaceLevel, .floating)))) + 1,
         .id = "",
         .kind = .panel,
@@ -435,11 +436,12 @@ pub fn dialog(
             .height_spec = .{ .percent = 100 },
             .align_items = .center,
             .justify_content = .center,
-            .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0.55 },
+            .bg_color = th.color(.scrim, .floating),
+            .bg_ref = theme.ref(.scrim, .floating),
         },
-    });
+    }, .{ .part = .dialog_scrim });
 
-    const panel_idx = try tree.createNode(backdrop_idx, .{
+    const panel_idx = try skin.create(tree, th, backdrop_idx, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -448,44 +450,40 @@ pub fn dialog(
             .height = height_px,
             .padding = 0,
             .gap = 0,
-            .bg_color = th.color(.pane_body_bg, .floating),
-            .bg_ref = theme.ref(.pane_body_bg, .floating),
-            .border_color = th.color(.menu_border, .floating),
-            .border_ref = theme.ref(.menu_border, .floating),
+            .bg_color = th.color(.dialog_bg, .floating),
+            .bg_ref = theme.ref(.dialog_bg, .floating),
+            .border_color = th.color(.dialog_border, .floating),
+            .border_ref = theme.ref(.dialog_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .dialog, .radius = .{ .metric = .corner_radius } });
 
-    const hdr = try tree.createNode(panel_idx, .{
+    const hdr = try skin.create(tree, th, panel_idx, .{
         .id = "",
         .kind = .panel,
         .style = .{
             .direction = .row,
-            .min_height = theme.Metrics.header_height,
             .padding_edges = ui_core.Edges.xy(10, 6),
-            .bg_color = th.color(.pane_header_bg, .floating),
-            .bg_ref = theme.ref(.pane_header_bg, .floating),
-            .corner_radii = rounded.RoundedCorners.top.toRadii(theme.Metrics.corner_radius),
+            .bg_color = th.color(.dialog_header_bg, .floating),
+            .bg_ref = theme.ref(.dialog_header_bg, .floating),
         },
-    });
+    }, .{ .part = .dialog_header, .min_height = .{ .metric = .header_height }, .radius = .{ .metric = .corner_radius }, .corners = .top });
     if (title.len > 0) {
-        _ = try tree.createNode(hdr, .{
+        _ = try skin.create(tree, th, hdr, .{
             .id = "",
             .kind = .label,
             .text = title,
             .style = .{
                 .padding = 0,
                 .min_height = 16,
-                .font_scale = theme.Metrics.font_header,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, .floating),
                 .text_ref = theme.ref(.text_main, .floating),
             },
-        });
+        }, .{ .part = .dialog_title, .font = .font_header });
     }
 
-    const body_idx = try tree.createNode(panel_idx, .{
+    const body_idx = try skin.create(tree, th, panel_idx, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -495,9 +493,9 @@ pub fn dialog(
             .gap = 6,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{ .part = .dialog_body });
 
-    const footer_idx = try tree.createNode(panel_idx, .{
+    const footer_idx = try skin.create(tree, th, panel_idx, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -514,7 +512,7 @@ pub fn dialog(
             .justify_content = .end,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{ .part = .dialog_footer });
 
     tree.nodes.items[panel_idx].role = .dialog;
     return .{
@@ -534,7 +532,7 @@ pub fn tooltip(
     text: []const u8,
     delay_ms: f32,
 ) !ui_core.UiNodeId {
-    const popup_idx = try tree.createNode(null, .{
+    const popup_idx = try skin.create(tree, th, null, .{
         .id = "",
         .kind = .panel,
         .pickable = false,
@@ -543,15 +541,14 @@ pub fn tooltip(
             .layer = .overlay,
             .visible = false,
             .padding_edges = ui_core.Edges.xy(8, 4),
-            .bg_color = th.color(.menu_bg, .floating),
-            .bg_ref = theme.ref(.menu_bg, .floating),
-            .border_color = th.color(.menu_border, .floating),
-            .border_ref = theme.ref(.menu_border, .floating),
+            .bg_color = th.color(.tooltip_bg, .floating),
+            .bg_ref = theme.ref(.tooltip_bg, .floating),
+            .border_color = th.color(.tooltip_border, .floating),
+            .border_ref = theme.ref(.tooltip_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
-    _ = try tree.createNode(popup_idx, .{
+    }, .{ .part = .tooltip, .radius = .{ .metric = .corner_radius } });
+    _ = try skin.create(tree, th, popup_idx, .{
         .id = "",
         .kind = .label,
         .pickable = false,
@@ -559,15 +556,14 @@ pub fn tooltip(
         .style = .{
             .padding = 0,
             .min_height = 14,
-            .font_scale = theme.Metrics.font_small,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-            .text_color = th.color(.text_main, .floating),
-            .text_ref = theme.ref(.text_main, .floating),
+            .text_color = th.color(.tooltip_text, .floating),
+            .text_ref = theme.ref(.tooltip_text, .floating),
         },
-    });
+    }, .{ .part = .tooltip_text, .font = .font_small });
     const popup_id = tree.idOf(popup_idx).?;
     tree.nodes.items[popup_idx].role = .tooltip;
-    tree.setOwner(popup_idx, tree.resolveId(target_node));
+    skin.setOwner(tree, popup_idx, tree.resolveId(target_node));
     _ = try mgr.attach(popup_id, "", .{
         .tooltip = .{
             .target_node = target_node,
@@ -584,7 +580,7 @@ pub fn contextMenu(
     th: *const theme.UiTheme,
     target_node: ui_core.UiNodeId,
 ) !MenuHandles {
-    const popup_idx = try tree.createNode(null, .{
+    const popup_idx = try skin.create(tree, th, null, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -601,12 +597,11 @@ pub fn contextMenu(
             .border_color = th.color(.menu_border, .floating),
             .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .menu_popup, .radius = .{ .metric = .corner_radius } });
     const popup_id = tree.idOf(popup_idx).?;
     tree.nodes.items[popup_idx].role = .menu;
-    tree.setOwner(popup_idx, tree.resolveId(target_node));
+    skin.setOwner(tree, popup_idx, tree.resolveId(target_node));
     _ = try mgr.attach(popup_id, "", .{ .popover = .{ .anchor = target_node, .context_target = target_node } });
     return .{
         .trigger = .{ .node = target_node, .variant = .normal, .level = .floating },
@@ -638,19 +633,18 @@ pub fn alertDialog(
     tag_prefix: []const u8,
 ) !AlertDialogHandles {
     const dlg = try dialog(tree, th, title, 300, 145, visible);
-    _ = try tree.createNode(dlg.body, .{
+    _ = try skin.create(tree, th, dlg.body, .{
         .id = "",
         .kind = .label,
         .text = message,
         .style = .{
             .padding = 0,
             .min_height = 16,
-            .font_scale = theme.Metrics.font_medium,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_dim, .floating),
             .text_ref = theme.ref(.text_dim, .floating),
         },
-    });
+    }, .{ .part = .dialog_body, .font = .font_medium });
     const cancel_meta = try button.button(tree, mgr, th, dlg.footer, .{
         .label = cancel_label,
         .variant = .normal,
@@ -659,16 +653,10 @@ pub fn alertDialog(
     });
     const confirm_meta = try button.button(tree, mgr, th, dlg.footer, .{
         .label = confirm_label,
-        .variant = .primary,
+        .variant = if (destructive) .danger else .primary,
         .tag = tag_prefix,
         .level = .floating,
     });
-    if (destructive) {
-        if (tree.resolveId(confirm_meta.node)) |ci| {
-            tree.nodes.items[ci].style.bg_color = .{ .r = 0.72, .g = 0.18, .b = 0.20, .a = 1.0 };
-            tree.nodes.items[ci].style.bg_ref = 0;
-        }
-    }
     return .{
         .dialog = dlg,
         .confirm_btn = confirm_meta.node,
@@ -750,7 +738,7 @@ pub fn sheet(
     visible: bool,
     tag: []const u8,
 ) !SheetHandles {
-    const backdrop_idx = try tree.createNode(null, .{
+    const backdrop_idx = try skin.create(tree, th, null, .{
         .surface = @as(u8, @intCast(@backingInt(@as(theme.SurfaceLevel, .floating)))) + 1,
         .id = "",
         .kind = .panel,
@@ -762,12 +750,13 @@ pub fn sheet(
             .top = 0,
             .width_spec = .{ .percent = 100 },
             .height_spec = .{ .percent = 100 },
-            .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = if (visible) 0.45 else 0.0 },
+            .bg_color = th.color(.scrim, .floating),
+            .bg_ref = theme.ref(.scrim, .floating),
         },
-    });
+    }, .{ .part = .dialog_scrim });
     const init_t: f32 = if (visible) 1.0 else 0.0;
     const offset = -size_px * (1.0 - init_t);
-    const panel_idx = try tree.createNode(backdrop_idx, .{
+    const panel_idx = try skin.create(tree, th, backdrop_idx, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -783,46 +772,44 @@ pub fn sheet(
             .height_spec = if (side == .bottom) .{ .auto = {} } else .{ .percent = 100 },
             .padding = 0,
             .gap = 0,
-            .bg_color = th.color(.pane_body_bg, .floating),
-            .bg_ref = theme.ref(.pane_body_bg, .floating),
-            .border_color = th.color(.menu_border, .floating),
-            .border_ref = theme.ref(.menu_border, .floating),
+            .bg_color = th.color(.dialog_bg, .floating),
+            .bg_ref = theme.ref(.dialog_bg, .floating),
+            .border_color = th.color(.dialog_border, .floating),
+            .border_ref = theme.ref(.dialog_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
         },
-    });
-    const hdr = try tree.createNode(panel_idx, .{
+    }, .{ .part = .sheet });
+    const hdr = try skin.create(tree, th, panel_idx, .{
         .id = "",
         .kind = .panel,
         .style = .{
             .direction = .row,
-            .min_height = theme.Metrics.header_height,
             .padding_edges = ui_core.Edges.xy(10, 6),
             .justify_content = .space_between,
             .align_items = .center,
-            .bg_color = th.color(.pane_header_bg, .floating),
-            .bg_ref = theme.ref(.pane_header_bg, .floating),
+            .bg_color = th.color(.dialog_header_bg, .floating),
+            .bg_ref = theme.ref(.dialog_header_bg, .floating),
         },
-    });
-    _ = try tree.createNode(hdr, .{
+    }, .{ .part = .dialog_header, .min_height = .{ .metric = .header_height } });
+    _ = try skin.create(tree, th, hdr, .{
         .id = "",
         .kind = .label,
         .text = title,
         .style = .{
             .padding = 0,
             .min_height = 16,
-            .font_scale = theme.Metrics.font_header,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(.text_main, .floating),
             .text_ref = theme.ref(.text_main, .floating),
         },
-    });
+    }, .{ .part = .dialog_title, .font = .font_header });
     const close_meta = try button.button(tree, mgr, th, hdr, .{
         .label = "X",
         .variant = .normal,
         .tag = tag,
         .level = .floating,
     });
-    const body = try tree.createNode(panel_idx, .{
+    const body = try skin.create(tree, th, panel_idx, .{
         .id = "",
         .kind = .panel,
         .scrollable = true,
@@ -834,7 +821,8 @@ pub fn sheet(
             .gap = 6,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{ .part = .dialog_body });
+    skin.setFade(tree, backdrop_idx, init_t);
     tree.nodes.items[panel_idx].role = .dialog;
     return .{
         .backdrop = tree.idOf(backdrop_idx).?,
@@ -886,7 +874,7 @@ pub fn syncSheetWithDt(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManag
 
     if (tree.resolveId(sh.backdrop)) |bi| {
         tree.setVisibility(bi, vis);
-        tree.nodes.items[bi].style.bg_color.a = 0.45 * eased;
+        skin.setFade(tree, bi, eased);
     }
     if (tree.resolveId(sh.panel)) |pi| {
         const offset = -sh.size_px * (1.0 - eased);
@@ -925,7 +913,7 @@ pub const ToastHost = struct {
 
     /// Creates a bottom-right overlay `ToastHost`.
     pub fn init(tree: *ui_core.UiTree) !ToastHost {
-        const idx = try tree.createNode(null, .{
+        const idx = try skin.createInherited(tree, null, .{
             .id = "",
             .kind = .panel,
             .pickable = false,
@@ -940,7 +928,7 @@ pub const ToastHost = struct {
                 .gap = 6,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             },
-        });
+        }, .{});
         return .{ .container = tree.idOf(idx).? };
     }
 
@@ -957,13 +945,13 @@ pub const ToastHost = struct {
         duration_ms: f32,
     ) !void {
         const cont_idx = tree.resolveId(self.container) orelse return;
-        const border_col: graphics.Color = switch (variant) {
-            .info => th.color(.focus_ring, .floating),
-            .success => .{ .r = 0.24, .g = 0.72, .b = 0.44, .a = 1.0 },
-            .warning => .{ .r = 0.88, .g = 0.62, .b = 0.16, .a = 1.0 },
-            .@"error" => .{ .r = 0.88, .g = 0.26, .b = 0.28, .a = 1.0 },
+        const border_ref = switch (variant) {
+            .info => theme.ref(.focus_ring, .floating),
+            .success => theme.semanticRef(.status_success, .floating),
+            .warning => theme.semanticRef(.status_warning, .floating),
+            .@"error" => theme.semanticRef(.status_danger, .floating),
         };
-        const card_idx = try tree.createNode(cont_idx, .{
+        const card_idx = try skin.create(tree, th, cont_idx, .{
             .id = "",
             .kind = .panel,
             .style = .{
@@ -974,12 +962,12 @@ pub const ToastHost = struct {
                 .gap = 8,
                 .bg_color = th.color(.menu_bg, .floating),
                 .bg_ref = theme.ref(.menu_bg, .floating),
-                .border_color = border_col,
+                .border_color = th.resolveRef(border_ref).?,
+                .border_ref = border_ref,
                 .border_widths = .{ 1, 1, 1, 3 },
-                .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
             },
-        });
-        _ = try tree.createNode(card_idx, .{
+        }, .{ .part = .toast, .radius = .{ .metric = .corner_radius } });
+        _ = try skin.create(tree, th, card_idx, .{
             .id = "",
             .kind = .label,
             .text = message,
@@ -987,12 +975,11 @@ pub const ToastHost = struct {
                 .width_spec = .{ .grow = 1.0 },
                 .padding = 0,
                 .min_height = 16,
-                .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, .floating),
                 .text_ref = theme.ref(.text_main, .floating),
             },
-        });
+        }, .{ .part = .toast_text, .font = .font_medium });
         var act_id: ?ui_core.UiNodeId = null;
         if (action_label) |al| {
             const act = try button.button(tree, mgr, th, card_idx, .{

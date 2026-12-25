@@ -71,14 +71,13 @@ pub const Atlases = struct {
     }
 };
 
-/// Maximum nested clip rectangles; deeper pushes are ignored (same limit as the legacy backend).
-pub const max_clip_depth = 32;
-
 pub const Batcher = struct {
     allocator: std.mem.Allocator,
     vertices: std.ArrayList(Vertex) = .empty,
     batches: std.ArrayList(Batch) = .empty,
     text_scratch: std.ArrayList(text.TextQuad) = .empty,
+    /// Active nested clips, outermost first; grows with the deepest nesting seen and keeps its capacity.
+    clip_stack: std.ArrayList(ScissorRect) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Batcher {
         return .{ .allocator = allocator };
@@ -88,6 +87,7 @@ pub const Batcher = struct {
         self.vertices.deinit(self.allocator);
         self.batches.deinit(self.allocator);
         self.text_scratch.deinit(self.allocator);
+        self.clip_stack.deinit(self.allocator);
     }
 
     /// Drops the previous frame while keeping capacity, so steady-state frames do not allocate.
@@ -142,8 +142,7 @@ pub const Batcher = struct {
     ) !void {
         self.reset();
         const dpi = if (dpi_scale > 0) dpi_scale else 1.0;
-        var clip_stack: [max_clip_depth]ScissorRect = undefined;
-        var clip_depth: usize = 0;
+        self.clip_stack.clearRetainingCapacity();
         var active: ?ScissorRect = null;
 
         if (triangles.len >= 3) {
@@ -162,26 +161,22 @@ pub const Batcher = struct {
         for (commands) |cmd| switch (cmd) {
             .clear => {},
             .clip_rect => |maybe| {
-                clip_depth = 0;
+                self.clip_stack.clearRetainingCapacity();
                 if (maybe) |r| {
                     const sc = toScissor(r, dpi);
-                    clip_stack[0] = sc;
-                    clip_depth = 1;
+                    try self.clip_stack.append(self.allocator, sc);
                     active = sc;
                 } else active = null;
             },
             .clip_push => |r| {
                 const sc = toScissor(r, dpi);
                 const next = if (active) |prev| intersect(prev, sc) else sc;
-                if (clip_depth < clip_stack.len) {
-                    clip_stack[clip_depth] = next;
-                    clip_depth += 1;
-                }
+                try self.clip_stack.append(self.allocator, next);
                 active = next;
             },
             .clip_pop => {
-                if (clip_depth > 0) clip_depth -= 1;
-                active = if (clip_depth > 0) clip_stack[clip_depth - 1] else null;
+                _ = self.clip_stack.pop();
+                active = self.clip_stack.getLastOrNull();
             },
             .rect => |r| {
                 const first = self.mark();
@@ -335,37 +330,46 @@ fn scale4(v: [4]f32, s: f32) [4]f32 {
     return .{ v[0] * s, v[1] * s, v[2] * s, v[3] * s };
 }
 
+/// Largest scissor coordinate magnitude. Far outside any render target, and small enough that the size of a
+/// rectangle spanning the whole range still fits `i32`.
+const max_scissor_coord: f64 = (1 << 30) - 1;
+
+const ScissorSpan = struct { start: i32, len: u32 };
+
+/// Converts one axis of a clip rectangle to whole pixels. The start may be negative, so a clip that begins
+/// outside the target keeps its far edge. Huge and infinite values saturate; NaN counts as zero.
+fn scissorSpan(start: f32, len: f32) ScissorSpan {
+    // Twice as wide as the start range, so an infinite length always reaches the far limit.
+    const finite_limit: f64 = 1 << 40;
+    const from = if (std.math.isNan(start)) 0.0 else @floor(std.math.clamp(@as(f64, start), -finite_limit, finite_limit));
+    const size = if (std.math.isNan(len)) 0.0 else @floor(std.math.clamp(@as(f64, len), 0.0, 2.0 * finite_limit));
+    const lo = std.math.clamp(from, -max_scissor_coord, max_scissor_coord);
+    const hi = std.math.clamp(from + size, -max_scissor_coord, max_scissor_coord);
+    return .{ .start = @intFromFloat(lo), .len = @intFromFloat(hi - lo) };
+}
+
 fn toScissor(r: graphics.ClipRect, dpi: f32) ScissorRect {
-    return .{
-        .x = @intFromFloat(@max(0.0, r.x * dpi)),
-        .y = @intFromFloat(@max(0.0, r.y * dpi)),
-        .w = @intFromFloat(@max(0.0, r.width * dpi)),
-        .h = @intFromFloat(@max(0.0, r.height * dpi)),
-    };
+    const h = scissorSpan(r.x * dpi, r.width * dpi);
+    const v = scissorSpan(r.y * dpi, r.height * dpi);
+    return .{ .x = h.start, .y = v.start, .w = h.len, .h = v.len };
 }
 
 fn intersect(a: ScissorRect, b: ScissorRect) ScissorRect {
-    const ax1 = a.x + @as(i32, @intCast(a.w));
-    const ay1 = a.y + @as(i32, @intCast(a.h));
-    const bx1 = b.x + @as(i32, @intCast(b.w));
-    const by1 = b.y + @as(i32, @intCast(b.h));
     const ix0 = @max(a.x, b.x);
     const iy0 = @max(a.y, b.y);
-    const ix1 = @max(ix0, @min(ax1, bx1));
-    const iy1 = @max(iy0, @min(ay1, by1));
+    const ix1 = @max(@as(i64, ix0), @min(@as(i64, a.x) + a.w, @as(i64, b.x) + b.w));
+    const iy1 = @max(@as(i64, iy0), @min(@as(i64, a.y) + a.h, @as(i64, b.y) + b.h));
     return .{ .x = ix0, .y = iy0, .w = @intCast(ix1 - ix0), .h = @intCast(iy1 - iy0) };
 }
 
 /// Clamps a scissor to the render target. Returns null when nothing remains visible.
 pub fn clampScissor(sc: ScissorRect, width: u32, height: u32) ?ScissorRect {
-    const max_w: i32 = @intCast(width);
-    const max_h: i32 = @intCast(height);
-    const x0 = std.math.clamp(sc.x, 0, max_w);
-    const y0 = std.math.clamp(sc.y, 0, max_h);
-    const x1 = std.math.clamp(sc.x + @as(i32, @intCast(sc.w)), 0, max_w);
-    const y1 = std.math.clamp(sc.y + @as(i32, @intCast(sc.h)), 0, max_h);
+    const x0 = std.math.clamp(@as(i64, sc.x), 0, @as(i64, width));
+    const y0 = std.math.clamp(@as(i64, sc.y), 0, @as(i64, height));
+    const x1 = std.math.clamp(@as(i64, sc.x) + sc.w, 0, @as(i64, width));
+    const y1 = std.math.clamp(@as(i64, sc.y) + sc.h, 0, @as(i64, height));
     if (x1 <= x0 or y1 <= y0) return null;
-    return .{ .x = x0, .y = y0, .w = @intCast(x1 - x0), .h = @intCast(y1 - y0) };
+    return .{ .x = @intCast(x0), .y = @intCast(y0), .w = @intCast(x1 - x0), .h = @intCast(y1 - y0) };
 }
 
 const testing = std.testing;
@@ -452,6 +456,69 @@ test "scissor clamping rejects empty and out-of-bounds regions" {
     const r = clampScissor(.{ .x = -5, .y = -5, .w = 20, .h = 20 }, 100, 100).?;
     try testing.expectEqual(@as(i32, 0), r.x);
     try testing.expectEqual(@as(u32, 15), r.w);
+}
+
+test "clips nested past the initial stack capacity restore every level on pop" {
+    var font: text.TtfAtlas = undefined;
+    var icons: text.IconAtlas = undefined;
+    const atlases = try testAtlases(&font, &icons);
+    defer font.deinit();
+    defer icons.deinit();
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+
+    // Level `i` clips to x >= i. After the innermost rect, each pop must expose exactly the enclosing clip.
+    const depth = 40;
+    const dot: graphics.DrawCommand = .{ .rect = .{ .x = 0, .y = 0, .width = 100, .height = 10, .color = .{ .r = 1, .g = 1, .b = 1 } } };
+    var commands: [3 * depth + 1]graphics.DrawCommand = undefined;
+    for (0..depth) |i| {
+        commands[i] = .{ .clip_push = .{ .x = @floatFromInt(i), .y = 0, .width = 100, .height = 10 } };
+        commands[depth + 2 * i] = dot;
+        commands[depth + 2 * i + 1] = .clip_pop;
+    }
+    commands[3 * depth] = dot;
+
+    for (0..2) |_| {
+        try b.build(&commands, &.{}, &.{}, 1.0, atlases);
+        try testing.expectEqual(@as(usize, depth + 1), b.batches.items.len);
+        for (b.batches.items[0..depth], 0..) |batch, popped| {
+            try testing.expectEqual(@as(i32, @intCast(depth - 1 - popped)), batch.scissor.?.x);
+        }
+        try testing.expect(b.batches.items[depth].scissor == null);
+    }
+}
+
+test "scissor conversion keeps the far edge of negative clips and survives huge, infinite and NaN values" {
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+    // A clip that starts left of and above the target keeps its right and bottom edges.
+    const partial = clampScissor(toScissor(.{ .x = -10, .y = -20, .width = 50, .height = 60 }, 1.0), 100, 100).?;
+    try testing.expectEqual(ScissorRect{ .x = 0, .y = 0, .w = 40, .h = 40 }, partial);
+
+    const full = ScissorRect{ .x = 0, .y = 0, .w = 100, .h = 100 };
+    for ([_]graphics.ClipRect{
+        .{ .x = -1e10, .y = -1e10, .width = 1e11, .height = 1e11 },
+        .{ .x = 0, .y = 0, .width = 1e10, .height = inf },
+        .{ .x = -inf, .y = -3e38, .width = inf, .height = 3.4e38 },
+        .{ .x = nan, .y = nan, .width = inf, .height = 1e30 },
+    }) |clip| {
+        const sc = toScissor(clip, 2.0);
+        try testing.expectEqual(full, clampScissor(sc, 100, 100).?);
+        try testing.expectEqual(full, clampScissor(intersect(sc, sc), 100, 100).?);
+        try testing.expectEqual(ScissorRect{ .x = 5, .y = 5, .w = 10, .h = 10 }, intersect(sc, .{ .x = 5, .y = 5, .w = 10, .h = 10 }));
+    }
+    // Clips far outside the target and clips without a usable size hide everything.
+    for ([_]graphics.ClipRect{
+        .{ .x = 1e10, .y = 0, .width = 1e10, .height = 10 },
+        .{ .x = inf, .y = 0, .width = inf, .height = 10 },
+        .{ .x = 0, .y = 0, .width = nan, .height = 10 },
+        .{ .x = 0, .y = 0, .width = -5, .height = 10 },
+    }) |clip| try testing.expect(clampScissor(toScissor(clip, 1.0), 100, 100) == null);
+
+    // Quads carry caller-built scissors, whose edges may not fit `i32`.
+    const max = ScissorRect{ .x = std.math.maxInt(i32) - 1, .y = 0, .w = std.math.maxInt(u32), .h = std.math.maxInt(u32) };
+    try testing.expect(clampScissor(max, 100, 100) == null);
+    try testing.expectEqual(@as(i32, std.math.maxInt(i32) - 1), intersect(max, max).x);
 }
 
 test "queued triangles draw first as a white batch" {

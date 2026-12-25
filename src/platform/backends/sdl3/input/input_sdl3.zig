@@ -27,13 +27,18 @@ const SdlGamepadState = struct {
     initialized_subsys: bool = false,
 
     fn closeAll(self: *SdlGamepadState) void {
-        for (&self.handles, &self.instance_ids) |*h, *id| {
-            if (h.*) |pad| {
-                c.SDL_CloseGamepad(pad);
-                h.* = null;
-            }
-            id.* = 0;
-        }
+        for (0..input.MAX_GAMEPADS) |slot| self.closeSlot(slot);
+    }
+
+    /// Closes the controller in `slot` and forgets what was sent to it, because the next one starts neutral.
+    fn closeSlot(self: *SdlGamepadState, slot: usize) void {
+        if (self.handles[slot]) |pad| c.SDL_CloseGamepad(pad);
+        self.handles[slot] = null;
+        self.instance_ids[slot] = 0;
+        self.left_effects[slot] = .off;
+        self.right_effects[slot] = .off;
+        self.last_low_rumble[slot] = 0;
+        self.last_high_rumble[slot] = 0;
     }
 };
 
@@ -56,9 +61,7 @@ fn syncPadHandles(st: *SdlGamepadState) void {
             }
         }
         if (!still_present) {
-            c.SDL_CloseGamepad(st.handles[slot].?);
-            st.handles[slot] = null;
-            st.instance_ids[slot] = 0;
+            st.closeSlot(slot);
         }
     }
 
@@ -324,4 +327,63 @@ pub fn module() engine.Module {
         .rollback = stopModule,
         .stop = stopModule,
     };
+}
+
+/// Virtual DualSense that counts the effects it receives.
+const TestDualSense = struct {
+    effects: usize = 0,
+
+    fn attach(self: *TestDualSense) !c.SDL_JoystickID {
+        var desc: c.SDL_VirtualJoystickDesc = std.mem.zeroes(c.SDL_VirtualJoystickDesc);
+        desc.version = @sizeOf(c.SDL_VirtualJoystickDesc);
+        desc.type = c.SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.vendor_id = 0x054c;
+        desc.product_id = 0x0ce6;
+        desc.naxes = c.SDL_GAMEPAD_AXIS_COUNT;
+        desc.nbuttons = c.SDL_GAMEPAD_BUTTON_COUNT;
+        desc.userdata = self;
+        desc.SendEffect = sendEffect;
+        const id = c.SDL_AttachVirtualJoystick(&desc);
+        try std.testing.expect(id != 0);
+        return id;
+    }
+
+    fn sendEffect(raw: ?*anyopaque, _: ?*const anyopaque, _: c_int) callconv(.c) bool {
+        const self: *TestDualSense = @ptrCast(@alignCast(raw.?));
+        self.effects += 1;
+        return true;
+    }
+};
+
+test "a reconnected controller receives the trigger effect it had before" {
+    try std.testing.expect(c.SDL_InitSubSystem(c.SDL_INIT_GAMEPAD));
+    defer c.SDL_QuitSubSystem(c.SDL_INIT_GAMEPAD);
+    var st: SdlGamepadState = .{};
+    defer st.closeAll();
+    var gamepads: input.Gamepads = .{};
+    var device: TestDualSense = .{};
+    const effect: haptics.AdaptiveTriggerEffect = .{ .feedback = .{ .start_position = 0.2, .strength = 0.8 } };
+
+    const first = try device.attach();
+    pollSdlGamepads(&st, &gamepads);
+    // A controller plugged into the test machine may take the first slot.
+    const slot = std.mem.indexOfScalar(u32, &st.instance_ids, first).?;
+    _ = sdlRumble(&st, slot, 1, 1, 100);
+    try std.testing.expect(sdlSetAdaptiveTrigger(&st, slot, .both, effect));
+    try std.testing.expectEqual(@as(usize, 1), device.effects);
+    // The same effect is not sent twice to the same controller.
+    try std.testing.expect(sdlSetAdaptiveTrigger(&st, slot, .both, effect));
+    try std.testing.expectEqual(@as(usize, 1), device.effects);
+
+    try std.testing.expect(c.SDL_DetachVirtualJoystick(first));
+    pollSdlGamepads(&st, &gamepads);
+    try std.testing.expect(!gamepads.slots[slot].connected);
+
+    const second = try device.attach();
+    defer _ = c.SDL_DetachVirtualJoystick(second);
+    pollSdlGamepads(&st, &gamepads);
+    try std.testing.expectEqual(second, st.instance_ids[slot]);
+    try std.testing.expect(sdlSetAdaptiveTrigger(&st, slot, .both, effect));
+    try std.testing.expectEqual(@as(usize, 2), device.effects);
+    try std.testing.expectEqual(@as(u8, 0), st.last_low_rumble[slot]);
 }

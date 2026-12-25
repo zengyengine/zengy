@@ -2189,3 +2189,232 @@ test "A02: the typed physics step drives the backend exactly as the raw step doe
     try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 60.0), typed.last_dt, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), typed.pos_x, 0.01);
 }
+
+fn boxCollider(half_x: f32) physics.Collider {
+    return .{ .shape = .{ .box = .{ .half_x = half_x, .half_y = 0.5, .half_z = 0.5 } } };
+}
+
+fn spawnBoxBody(world: *engine.World, x: f32) !engine.EntityHandle {
+    const e = try world.spawn();
+    try world.set(e, LocalTransform3D, .{ .translation = .{ x, 2, 0 } });
+    try world.set(e, physics.RigidBody, .{ .body_type = .dynamic });
+    try world.set(e, physics.Collider, boxCollider(0.5));
+    return e;
+}
+
+test "collider rebuild keeps disabled and sleeping state, pending forces and joints" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.sleeping = true;
+    mock.caps.joints = true;
+    mock.caps.multiple_colliders = false;
+    var vtable = MockBackend.vtable().*;
+    vtable.create_collider = null;
+    vtable.destroy_collider = null;
+    vtable.update_collider = null;
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    svc.config.gravity = .{ 0, 0, 0 };
+    try svc.registerBackend(701, &vtable, &mock);
+    defer svc.unregisterBackend(701) catch {};
+    const world = &app.world;
+
+    const disabled = try spawnBoxBody(world, 0);
+    try world.set(disabled, physics.BodyEnabled, .{ .enabled = false });
+    const asleep = try spawnBoxBody(world, 10);
+    try world.set(asleep, physics.Sleeping, .{ .sleeping = true });
+    const asleep_untracked = try spawnBoxBody(world, 20);
+    const pushed = try spawnBoxBody(world, 30);
+    const partner = try spawnBoxBody(world, 40);
+    const joint = try world.spawn();
+    try world.set(joint, physics.Joint, .{ .body_a = pushed, .body_b = partner, .kind = .{ .hinge = .{} } });
+    const broken_joint = try world.spawn();
+    try world.set(broken_joint, physics.Joint, .{ .body_a = partner, .body_b = pushed, .kind = .{ .hinge = .{} } });
+    for (0..3) |_| try app.tickFixed();
+    try svc.sleepEntity(asleep_untracked);
+    mock.joints.getPtr(svc.jointIdFor(broken_joint).?).?.broken = true;
+    try std.testing.expect(!(try svc.getBodyState(disabled)).?.is_enabled);
+    try std.testing.expect((try svc.isEntitySleeping(asleep)).?);
+
+    // Queued before the rebuild that happens later in the same tick.
+    try svc.applyForceInternal(svc.entity_to_body.get(pushed).?, .{ 600, 0, 0 }, .{ 0, 0, 0 });
+    const old_ids = [_]u64{ svc.entity_to_body.get(disabled).?, svc.entity_to_body.get(pushed).? };
+    for ([_]engine.EntityHandle{ disabled, asleep, asleep_untracked, pushed }) |e| {
+        try world.set(e, physics.Collider, boxCollider(1.0));
+    }
+    try app.tickFixed();
+
+    // The bodies really were rebuilt.
+    try std.testing.expect(svc.entity_to_body.get(disabled).? != old_ids[0]);
+    try std.testing.expect(svc.entity_to_body.get(pushed).? != old_ids[1]);
+
+    try std.testing.expect(!(try svc.getBodyState(disabled)).?.is_enabled);
+    try std.testing.expect((try svc.isEntitySleeping(asleep)).?);
+    try std.testing.expect(world.getConst(asleep, physics.Sleeping).?.sleeping);
+    try std.testing.expect((try svc.isEntitySleeping(asleep_untracked)).?);
+    try std.testing.expect((try svc.getBodyState(pushed)).?.velocity.linear[0] > 1.0);
+
+    // The joint is attached to the new body and its component names the live handle.
+    const joint_state = mock.joints.get(svc.jointIdFor(joint).?).?;
+    try std.testing.expectEqual(svc.entity_to_body.get(pushed).?, joint_state.body_a);
+    try std.testing.expectEqual(svc.entity_to_body.get(partner).?, joint_state.body_b);
+    try std.testing.expect(!try svc.isJointBroken(world.getConst(joint, physics.PhysicsJointHandle).?.*));
+
+    // A broken joint is not brought back by a collider edit, only by an edit of the joint itself.
+    for (0..3) |_| try app.tickFixed();
+    try std.testing.expect(svc.jointIdFor(broken_joint) == null);
+    try std.testing.expectEqual(@as(usize, 1), mock.joints.count());
+    world.get(broken_joint, physics.Joint).?.body_a = partner;
+    try world.set(broken_joint, physics.Joint, world.getConst(broken_joint, physics.Joint).?.*);
+    try app.tickFixed();
+    try std.testing.expect(svc.jointIdFor(broken_joint) != null);
+
+    // The state can still be changed after a rebuild.
+    try world.set(disabled, physics.BodyEnabled, .{ .enabled = true });
+    try world.set(asleep, physics.Sleeping, .{ .sleeping = false });
+    try app.tickFixed();
+    try std.testing.expect((try svc.getBodyState(disabled)).?.is_enabled);
+    try std.testing.expect(!(try svc.isEntitySleeping(asleep)).?);
+}
+
+test "collider rebuild retries a refused disable or sleep" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.sleeping = true;
+    mock.caps.multiple_colliders = false;
+    var vtable = MockBackend.vtable().*;
+    vtable.create_collider = null;
+    vtable.destroy_collider = null;
+    vtable.update_collider = null;
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(701, &vtable, &mock);
+    defer svc.unregisterBackend(701) catch {};
+
+    const e = try spawnBoxBody(&app.world, 0);
+    try app.world.set(e, physics.BodyEnabled, .{ .enabled = false });
+    try app.world.set(e, physics.Sleeping, .{ .sleeping = true });
+    for (0..3) |_| try app.tickFixed();
+
+    mock.fail_next_set_body_enabled = true;
+    mock.fail_next_sleep = true;
+    try app.world.set(e, physics.Collider, boxCollider(1.0));
+    for (0..2) |_| try app.tickFixed();
+    try std.testing.expect(!mock.fail_next_set_body_enabled and !mock.fail_next_sleep);
+    try std.testing.expect(!(try svc.getBodyState(e)).?.is_enabled);
+    try std.testing.expect((try svc.isEntitySleeping(e)).?);
+}
+
+/// Floods the backend with contacts every fixed step and counts what consumers receive.
+const EventFlood = struct {
+    mock: *MockBackend,
+    a: engine.EntityHandle,
+    b: engine.EntityHandle,
+    contacts_per_step: usize,
+    tick_contacts: usize = 0,
+    collisions: usize = 0,
+    started: usize = 0,
+    forces: usize = 0,
+    game_events: usize = 0,
+
+    fn beforeStep(ctx: *engine.SystemContext) !void {
+        const self = ctx.resources.get(EventFlood).?;
+        for (0..self.contacts_per_step) |_| {
+            try self.mock.pending_events.append(self.mock.allocator, .{
+                .entity_a = self.a,
+                .entity_b = self.b,
+                .phase = .started,
+                .impulse = 1,
+                .has_impulse = true,
+            });
+        }
+    }
+
+    fn afterStep(ctx: *engine.SystemContext) !void {
+        ctx.resources.get(EventFlood).?.tick_contacts += ctx.resources.get(physics.PhysicsService).?.tickEvents().len;
+    }
+
+    fn postGameEvents(ctx: *engine.SystemContext) !void {
+        for (0..100) |_| try ctx.events.post(.{ .name = "game.event", .payload = "" });
+    }
+
+    fn count(comptime field: []const u8) fn (?*anyopaque, engine.EventEnvelope) void {
+        return struct {
+            fn on(user_data: ?*anyopaque, _: engine.EventEnvelope) void {
+                const self: *EventFlood = @ptrCast(@alignCast(user_data.?));
+                @field(self, field) += 1;
+            }
+        }.on;
+    }
+};
+
+test "a contact flood leaves room on the event bus and stays complete in tickEvents" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    const fixed_dt = 1.0 / 64.0;
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = fixed_dt });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.addSystem(.{ .name = "test.flood", .stage = .fixed_update, .before_sets = &.{physics.SetPrepare.name}, .run = EventFlood.beforeStep });
+    try app.addSystem(.{ .name = "test.read", .stage = .fixed_update, .sets = &.{physics.SetAfterStep.name}, .run = EventFlood.afterStep });
+    try app.addSystem(.{ .name = "test.game", .stage = .update, .run = EventFlood.postGameEvents });
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(701, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(701) catch {};
+
+    try app.resources.insert(EventFlood, .{
+        .mock = &mock,
+        .a = try app.world.spawn(),
+        .b = try app.world.spawn(),
+        .contacts_per_step = 300,
+    });
+    const flood = app.resources.get(EventFlood).?;
+    _ = try app.events.subscribe(1, "physics.collision", EventFlood.count("collisions"), flood);
+    _ = try app.events.subscribe(1, "physics.collision_started", EventFlood.count("started"), flood);
+    _ = try app.events.subscribe(1, "physics.contact_force", EventFlood.count("forces"), flood);
+    _ = try app.events.subscribe(1, "game.event", EventFlood.count("game_events"), flood);
+
+    // Three fixed steps share one bus drain.
+    try app.tick(3 * fixed_dt);
+    try std.testing.expectEqual(@as(usize, 100), flood.game_events);
+    try std.testing.expectEqual(@as(u64, 0), app.events.dropped_events);
+    // Consumers that need every contact read the per-step buffer.
+    try std.testing.expectEqual(@as(usize, 900), flood.tick_contacts);
+    // Physics used half of the 1024 slots; each contact posts its three events or none, and the rest is counted.
+    try std.testing.expectEqual(@as(usize, 512 / 3), flood.collisions);
+    try std.testing.expectEqual(flood.collisions, flood.started);
+    try std.testing.expectEqual(flood.collisions, flood.forces);
+    try std.testing.expectEqual(@as(u64, 3 * (900 - 512 / 3)), svc.dropped_bus_events);
+
+    // A sustained flood is logged once, and each frame gets its own budget.
+    const logs = app.diagnostics.total_logs;
+    try app.tick(fixed_dt);
+    try std.testing.expectEqual(@as(usize, 2 * (512 / 3)), flood.collisions);
+    try std.testing.expectEqual(logs, app.diagnostics.total_logs);
+
+    // Below the budget nothing is dropped.
+    const dropped = svc.dropped_bus_events;
+    flood.contacts_per_step = 50;
+    flood.collisions = 0;
+    try app.tick(3 * fixed_dt);
+    try std.testing.expectEqual(@as(usize, 150), flood.collisions);
+    try std.testing.expectEqual(dropped, svc.dropped_bus_events);
+
+    // The budget is configurable, and zero turns the bus events off.
+    svc.config.max_bus_events = 30;
+    flood.collisions = 0;
+    try app.tick(fixed_dt);
+    try std.testing.expectEqual(@as(usize, 10), flood.collisions);
+    svc.config.max_bus_events = 0;
+    try app.tick(fixed_dt);
+    try std.testing.expectEqual(@as(usize, 10), flood.collisions);
+    try std.testing.expectEqual(@as(usize, 50), svc.tickEvents().len);
+}

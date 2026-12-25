@@ -20,4 +20,8 @@ pub const PhysicsConfig = struct {
     interpolation: bool = true,
     /// Allows bodies to enter sleep when inactive.
     sleeping: bool = true,
+    /// Maximum events physics posts on the `EventBus` per frame, that is between two drains, however many fixed steps the
+    /// frame runs. `null` means half of the bus capacity and `0` disables posting. The budget keeps a pile of contacts
+    /// from dropping the events of other systems; `PhysicsService.dropped_bus_events` counts what it left out.
+    max_bus_events: ?u32 = null,
 };

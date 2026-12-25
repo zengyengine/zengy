@@ -37,6 +37,16 @@ pub const Edge = struct {
     to_pin: []const u8,
 };
 
+/// Pin record of a parsed text document, kept until the pins are checked against a node registry.
+pub const DeclaredPin = struct {
+    /// Index of the node in `AnimationGraphAsset.nodes`.
+    node: u32,
+    /// `true` for the output pin, `false` for an input pin.
+    output: bool,
+    name: []const u8,
+    pin_type: graph.PinType,
+};
+
 /// Graph asset: nodes, edges, the output node and a revision counter.
 ///
 /// Owns every string and slice through `arena`; `deinit` frees them. Once built, the asset is not
@@ -52,6 +62,9 @@ pub const AnimationGraphAsset = struct {
     edges: []const Edge,
     /// Name of the node whose single input is the graph result.
     output: []const u8,
+    /// Pin records, in document order, of an asset read by `graph_format.parse` that `graph_format.validate` has not
+    /// checked yet. `null` for every other asset.
+    declared_pins: ?[]const DeclaredPin = null,
     /// Storage for every string and slice above.
     arena: std.heap.ArenaAllocator,
 

@@ -181,7 +181,7 @@ fn buildModule(raw_app: *anyopaque) !void {
         .sets = &.{sync.SetEvents.name},
         .before_sets = &.{sync.SetAfterStep.name},
         .stage = .fixed_update,
-        .reads = engine.access.components(.{components.CollisionEventsEnabled}),
+        .reads = accessPair(.{components.CollisionEventsEnabled}, .{engine.Time}),
         .writes = engine.access.resources(.{physics_world.PhysicsService}),
         .run = sync.physicsEventsSystem,
     });

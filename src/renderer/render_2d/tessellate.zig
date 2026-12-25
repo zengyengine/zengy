@@ -200,8 +200,11 @@ fn lerpColor(a: graphics.Color, b: graphics.Color, t: f32) graphics.Color {
     };
 }
 
+/// Most checkerboard cells along one axis: 8192 pixels at the largest regular cell size.
+const max_checker_cells: f32 = 1024.0;
+
 fn hueDegToRgb(hue_deg: f32) graphics.Color {
-    const h = @mod(hue_deg, 360.0) / 60.0;
+    const h = if (std.math.isFinite(hue_deg)) @mod(hue_deg, 360.0) / 60.0 else 0.0;
     const f = h - @floor(h);
     const sector: u32 = @intFromFloat(@floor(h));
     return switch (sector) {
@@ -432,7 +435,9 @@ pub fn appendGradientRectVertices(
             }
         },
         .checkerboard => {
-            const cell: f32 = @max(@as(f32, 4.0), @min(@as(f32, 8.0), h * 0.5));
+            if (!std.math.isFinite(w) or !std.math.isFinite(h)) return;
+            // Cells grow on oversized boards so the quad count stays bounded.
+            const cell: f32 = @max(@max(@as(f32, 4.0), @min(@as(f32, 8.0), h * 0.5)), @max(w, h) / max_checker_cells);
             const cols: usize = @intFromFloat(@ceil(w / cell));
             const rows: usize = @intFromFloat(@ceil(h / cell));
             for (0..rows) |ry| {
@@ -859,6 +864,33 @@ test "rounded rect, gradient, color wheel and every icon tessellate to finite tr
     }
     try testing.expect(list.items.len % 3 == 0);
     try testing.expect(allFinite(list.items));
+}
+
+test "non-finite hues and oversized checkerboards tessellate without overflowing" {
+    var list = std.ArrayList(Vertex2DTextured).empty;
+    defer list.deinit(std.testing.allocator);
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+    for ([_]f32{ nan, inf, -inf }) |hue| {
+        try std.testing.expectEqual(graphics.Color{ .r = 1, .g = 0, .b = 0, .a = 1 }, hueDegToRgb(hue));
+    }
+
+    const stops: [4]graphics.Color = @splat(.{ .r = 1, .g = 1, .b = 1 });
+    // Normal sizes keep their 4..8 pixel cells: 64 x 32 is 8 x 4 cells.
+    try appendGradientRectVertices(&list, std.testing.allocator, 0, 0, 64, 32, .checkerboard, stops, .{ 0, 0, 0, 0 });
+    try std.testing.expectEqual(@as(usize, 8 * 4 * 6), list.items.len);
+    list.clearRetainingCapacity();
+    // Oversized boards grow their cells instead of emitting billions of quads, and still span the rectangle.
+    try appendGradientRectVertices(&list, std.testing.allocator, 0, 0, 1e20, 8, .checkerboard, stops, .{ 0, 0, 0, 0 });
+    try std.testing.expect(list.items.len > 0 and list.items.len <= 1100 * 6);
+    var right: f32 = 0;
+    for (list.items) |v| right = @max(right, v.x);
+    try std.testing.expectApproxEqRel(@as(f32, 1e20), right, 1e-3);
+    list.clearRetainingCapacity();
+    for ([_][2]f32{ .{ inf, 8 }, .{ 8, inf }, .{ nan, 8 }, .{ 8, nan } }) |size| {
+        try appendGradientRectVertices(&list, std.testing.allocator, 0, 0, size[0], size[1], .checkerboard, stops, .{ 0, 0, 0, 0 });
+    }
+    try std.testing.expectEqual(@as(usize, 0), list.items.len);
 }
 
 test "invisible or tiny icons emit nothing" {

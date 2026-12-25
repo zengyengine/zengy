@@ -21,6 +21,7 @@ const save_magic = "ZENGYSAV";
 const manifest_magic = "ZENGYIDX";
 const settings_magic = "ZENGYSET";
 const checksum_size = @sizeOf(u64);
+const checksum_seed: u64 = 0x6a09e667f3bcc909;
 const max_slot_name_bytes = 64;
 const max_game_version_bytes = 256;
 const max_sections = 100_000;
@@ -194,10 +195,26 @@ pub const Store = struct {
         return .{ .handle = try pool.submitOwned(SaveReceipt, context, runSaveJob, .{ .class = .io }, SaveJobContext.deinit, null) };
     }
 
-    /// Loads the current committed generation, falling back to the previous committed pointer if needed.
+    /// Loads the current committed generation, falling back to the previous committed pointer if it is missing or
+    /// damaged. `error.OutOfMemory` and `error.Canceled` are returned and never cause a fallback.
     pub fn load(self: *Store, io: std.Io, slot_id: []const u8) !LoadedSave {
+        var committed = try self.readCommitted(io, slot_id, loadGeneration);
+        committed.value.recovered_previous_generation = committed.recovered_previous;
+        return committed.value;
+    }
+
+    fn Committed(comptime T: type) type {
+        return struct { value: T, recovered_previous: bool };
+    }
+
+    fn PayloadOf(comptime Function: type) type {
+        return @typeInfo(@typeInfo(Function).@"fn".return_type.?).error_union.payload;
+    }
+
+    /// Reads the generation the current manifest names with `read`, or the previous one when that fails.
+    fn readCommitted(self: *Store, io: std.Io, slot_id: []const u8, comptime read: anytype) !Committed(PayloadOf(@TypeOf(read))) {
         try validateSlotId(slot_id);
-        const current = self.manifestPath(slot_id, "current.bin") catch return error.InvalidSlotId;
+        const current = try self.manifestPath(slot_id, "current.bin");
         defer self.allocator.free(current);
         const previous = try self.manifestPath(slot_id, "previous.bin");
         defer self.allocator.free(previous);
@@ -212,7 +229,9 @@ pub const Store = struct {
             defer self.allocator.free(bytes);
             const manifest = decodeManifest(bytes) catch null;
             if (manifest) |decoded| {
-                if (self.loadGeneration(io, slot_id, decoded.generation)) |loaded| return loaded else |_| {}
+                if (read(self, io, slot_id, decoded.generation)) |value| {
+                    return .{ .value = value, .recovered_previous = false };
+                } else |err| try rethrowTransient(err);
             }
         }
 
@@ -222,12 +241,15 @@ pub const Store = struct {
         };
         defer self.allocator.free(previous_bytes);
         const manifest = try decodeManifest(previous_bytes);
-        var loaded = try self.loadGeneration(io, slot_id, manifest.generation);
-        loaded.recovered_previous_generation = true;
-        return loaded;
+        return .{ .value = try read(self, io, slot_id, manifest.generation), .recovered_previous = true };
     }
 
-    /// Returns slot metadata for every valid current or recoverable previous generation.
+    /// Returns slot metadata for every valid current or recoverable previous generation. Damaged slots are left out.
+    /// Fails with `error.OutOfMemory` or `error.Canceled` instead of leaving out a valid slot.
+    ///
+    /// Only the metadata is decoded and kept. Each file is still read once from end to end, in small chunks, because
+    /// its checksum covers all of it, so a damaged payload leaves the slot out. The section layout behind a correct
+    /// checksum is not checked here; `load` does that.
     pub fn list(self: *Store, io: std.Io) !SlotList {
         var entries: std.ArrayList(SlotInfo) = .empty;
         errdefer {
@@ -246,18 +268,21 @@ pub const Store = struct {
         var iter = root.iterate();
         while (try iter.next(io)) |entry| {
             if (entry.kind != .directory or !isValidSlotId(entry.name)) continue;
-            var loaded = self.load(io, entry.name) catch continue;
+            const committed = self.readCommitted(io, entry.name, readGenerationMetadata) catch |err| {
+                try rethrowTransient(err);
+                continue;
+            };
+            const header = &committed.value;
             const id = try self.allocator.dupe(u8, entry.name);
             errdefer self.allocator.free(id);
-            const version = try self.allocator.dupe(u8, loaded.game_version_owned);
+            const version = try self.allocator.dupe(u8, header.game_version[0..header.game_version_len]);
             errdefer self.allocator.free(version);
             try entries.append(self.allocator, .{
                 .id = id,
-                .generation = loaded.generation,
-                .metadata = .{ .game_version = version, .saved_at_unix_ms = loaded.metadata.saved_at_unix_ms, .playtime_ms = loaded.metadata.playtime_ms, .schema_version = loaded.metadata.schema_version },
+                .generation = header.generation,
+                .metadata = .{ .game_version = version, .saved_at_unix_ms = header.saved_at_unix_ms, .playtime_ms = header.playtime_ms, .schema_version = header.schema_version },
                 .game_version_owned = version,
             });
-            loaded.deinit();
         }
         return .{ .allocator = self.allocator, .items = try entries.toOwnedSlice(self.allocator) };
     }
@@ -389,6 +414,38 @@ pub const Store = struct {
             return error.GenerationMismatch;
         }
         return loaded;
+    }
+
+    /// Reads the metadata of one generation and checks the checksum of the whole file without keeping its payload.
+    fn readGenerationMetadata(self: *Store, io: std.Io, slot_id: []const u8, generation: u64) !GenerationMetadata {
+        const path = try self.generationPath(slot_id, generation);
+        defer self.allocator.free(path);
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer file.close(io);
+        const size = try file.length(io);
+        if (size > self.options.max_file_bytes) return error.SaveSizeLimitExceeded;
+        if (size < checksum_size) return error.PayloadTruncated;
+        const body_size = size - checksum_size;
+
+        var chunk: [16 * 1024]u8 = undefined;
+        comptime std.debug.assert(chunk.len >= max_save_header_bytes);
+        var hasher = std.hash.Wyhash.init(checksum_seed);
+        var header: ?GenerationMetadata = null;
+        var offset: u64 = 0;
+        while (offset < body_size) {
+            const part = chunk[0..@intCast(@min(chunk.len, body_size - offset))];
+            if (try file.readPositionalAll(io, part, offset) != part.len) return error.PayloadTruncated;
+            hasher.update(part);
+            // The first chunk always holds the complete header. Its fields are trusted once the checksum matches.
+            if (offset == 0) header = try decodeGenerationMetadata(part);
+            offset += part.len;
+        }
+        var stored: [checksum_size]u8 = undefined;
+        if (try file.readPositionalAll(io, &stored, body_size) != stored.len) return error.PayloadTruncated;
+        if (hasher.final() != std.mem.readInt(u64, &stored, .little)) return error.SaveChecksumMismatch;
+        const result = header orelse return error.PayloadTruncated;
+        if (result.generation != generation) return error.GenerationMismatch;
+        return result;
     }
 
     fn pruneGenerations(self: *Store, io: std.Io, slot_id: []const u8, current_generation: u64, previous_generation: ?u64) void {
@@ -554,11 +611,13 @@ pub const AutosaveCoalescer = struct {
     }
 
     /// Starts at most one worker write and reports progress/completion while retaining only the newest pending autosave.
+    /// The call that submits a write never performs it; without background workers a later call does, as `AsyncSave.poll`.
     pub fn pump(self: *AutosaveCoalescer, pool: *engine.TaskPool, store: *const Store) !?SaveEvent {
         if (self.active) |*active| {
+            _ = active.handle.pump();
             const state = active.progress();
-            if (state == .queued or state == .running) return active.poll();
-            const completion = active.poll();
+            if (state == .queued or state == .running) return .{ .progress = state };
+            const completion = active.report();
             try active.deinit();
             self.active = null;
             return completion;
@@ -571,7 +630,7 @@ pub const AutosaveCoalescer = struct {
         self.pending.?.deinit(self.allocator);
         self.pending = null;
         self.active = .{ .handle = handle };
-        return self.active.?.poll();
+        return self.active.?.report();
     }
 
     /// Returns whether one coalesced snapshot is waiting to be submitted.
@@ -871,7 +930,7 @@ pub const AsyncSave = struct {
     handle: engine.TaskHandle(SaveReceipt),
     terminal_reported: bool = false,
 
-    /// Returns the current bounded-task state without blocking.
+    /// Returns the current bounded-task state without blocking or doing work; `poll` advances the save.
     pub fn progress(self: *const AsyncSave) SaveProgress {
         return switch (self.handle.state()) {
             .queued => .queued,
@@ -882,8 +941,16 @@ pub const AsyncSave = struct {
         };
     }
 
-    /// Returns progress while queued or running, one terminal outcome, then `null`.
+    /// Returns progress while queued or running, one terminal outcome, then `null`. When the task pool cannot run
+    /// work in the background, a call runs one queued task itself; see `engine.TaskPool.pump`.
     pub fn poll(self: *AsyncSave) ?SaveEvent {
+        if (self.terminal_reported) return null;
+        _ = self.handle.pump();
+        return self.report();
+    }
+
+    /// `poll` without running queued work.
+    fn report(self: *AsyncSave) ?SaveEvent {
         if (self.terminal_reported) return null;
         const state = self.progress();
         if (state == .queued or state == .running) return .{ .progress = state };
@@ -911,10 +978,30 @@ pub const AsyncSave = struct {
 
 const Manifest = struct { generation: u64 };
 const CommittedManifest = struct { manifest: Manifest, bytes: []u8 };
+/// Fixed-size copy of the fields at the start of a save file.
+const GenerationMetadata = struct {
+    generation: u64,
+    schema_version: u32,
+    saved_at_unix_ms: u64,
+    playtime_ms: u64,
+    game_version: [max_game_version_bytes]u8,
+    game_version_len: usize,
+};
+/// Magic, format version, generation, schema version, two timestamps, and the sized game version.
+const max_save_header_bytes = save_magic.len + 4 + 8 + 4 + 8 + 8 + 8 + max_game_version_bytes;
 const PublishStep = enum { generation_published, previous_pointer_published, current_pointer_published };
 
 fn injectFailpoint(fail_after: ?PublishStep, step: PublishStep) !void {
     if (fail_after == step) return error.SimulatedSaveInterruption;
+}
+
+/// Returns the errors that say nothing about the file being read. The others mean that it is missing or damaged.
+fn rethrowTransient(err: anyerror) error{ OutOfMemory, Canceled }!void {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => {},
+    }
 }
 
 fn readCommittedManifest(store: *Store, io: std.Io, slot_id: []const u8, path: []const u8) !?CommittedManifest {
@@ -926,8 +1013,10 @@ fn readCommittedManifest(store: *Store, io: std.Io, slot_id: []const u8, path: [
         store.allocator.free(bytes);
         return null;
     };
-    var loaded = store.loadGeneration(io, slot_id, manifest.generation) catch {
+    var loaded = store.loadGeneration(io, slot_id, manifest.generation) catch |err| {
         store.allocator.free(bytes);
+        // A valid generation taken for a damaged one would have its number, and so its file, reused.
+        try rethrowTransient(err);
         return null;
     };
     loaded.deinit();
@@ -1023,6 +1112,41 @@ fn encodeSave(allocator: std.mem.Allocator, generation: u64, document: SaveDocum
     return bytes.toOwnedSlice(allocator);
 }
 
+const SaveHeader = struct { generation: u64, metadata: SlotMetadata };
+
+/// Reads the fields after the magic. The game version borrows from the reader's data.
+fn readSaveHeader(reader: *Reader) !SaveHeader {
+    if (try reader.readInt(u32) != format_version) return error.UnsupportedSaveVersion;
+    const generation = try reader.readInt(u64);
+    const schema_version = try reader.readInt(u32);
+    if (schema_version == 0) return error.InvalidSaveSchema;
+    const saved_at_unix_ms = try reader.readInt(u64);
+    const playtime_ms = try reader.readInt(u64);
+    const game_version = try reader.readSlice(max_game_version_bytes);
+    if (game_version.len == 0) return error.InvalidGameVersion;
+    return .{
+        .generation = generation,
+        .metadata = .{ .game_version = game_version, .saved_at_unix_ms = saved_at_unix_ms, .playtime_ms = playtime_ms, .schema_version = schema_version },
+    };
+}
+
+fn decodeGenerationMetadata(bytes: []const u8) !GenerationMetadata {
+    if (!std.mem.startsWith(u8, bytes, save_magic)) return error.InvalidSaveHeader;
+    var reader = Reader{ .data = bytes, .cursor = save_magic.len };
+    const header = try readSaveHeader(&reader);
+    const metadata = header.metadata;
+    var result: GenerationMetadata = .{
+        .generation = header.generation,
+        .schema_version = metadata.schema_version,
+        .saved_at_unix_ms = metadata.saved_at_unix_ms,
+        .playtime_ms = metadata.playtime_ms,
+        .game_version = undefined,
+        .game_version_len = metadata.game_version.len,
+    };
+    @memcpy(result.game_version[0..metadata.game_version.len], metadata.game_version);
+    return result;
+}
+
 fn decodeSave(allocator: std.mem.Allocator, bytes: []const u8, limit: usize) !LoadedSave {
     if (bytes.len > limit) return error.SaveSizeLimitExceeded;
     if (bytes.len < save_magic.len + 4 + 8 + checksum_size) return error.PayloadTruncated;
@@ -1030,15 +1154,9 @@ fn decodeSave(allocator: std.mem.Allocator, bytes: []const u8, limit: usize) !Lo
     const expected_checksum = readChecksum(bytes);
     if (hash(bytes[0 .. bytes.len - checksum_size]) != expected_checksum) return error.SaveChecksumMismatch;
     var reader = Reader{ .data = bytes[0 .. bytes.len - checksum_size], .cursor = save_magic.len };
-    if (try reader.readInt(u32) != format_version) return error.UnsupportedSaveVersion;
-    const generation = try reader.readInt(u64);
-    const schema_version = try reader.readInt(u32);
-    if (schema_version == 0) return error.InvalidSaveSchema;
-    const saved_at_unix_ms = try reader.readInt(u64);
-    const playtime_ms = try reader.readInt(u64);
-    const game_version = try reader.readBlob(allocator, max_game_version_bytes);
+    const header = try readSaveHeader(&reader);
+    const game_version = try allocator.dupe(u8, header.metadata.game_version);
     errdefer allocator.free(game_version);
-    if (game_version.len == 0) return error.InvalidGameVersion;
     const world_payload = try reader.readBlob(allocator, limit);
     errdefer allocator.free(world_payload);
 
@@ -1103,8 +1221,8 @@ fn decodeSave(allocator: std.mem.Allocator, bytes: []const u8, limit: usize) !Lo
     if (reader.cursor != reader.data.len) return error.TrailingSaveData;
     return .{
         .allocator = allocator,
-        .generation = generation,
-        .metadata = .{ .game_version = game_version, .saved_at_unix_ms = saved_at_unix_ms, .playtime_ms = playtime_ms, .schema_version = schema_version },
+        .generation = header.generation,
+        .metadata = .{ .game_version = game_version, .saved_at_unix_ms = header.metadata.saved_at_unix_ms, .playtime_ms = header.metadata.playtime_ms, .schema_version = header.metadata.schema_version },
         .game_version_owned = game_version,
         .world_payload = world_payload,
         .resources = resources,
@@ -1210,7 +1328,7 @@ fn appendSizedBytes(allocator: std.mem.Allocator, out: *std.ArrayList(u8), bytes
 }
 
 fn hash(bytes: []const u8) u64 {
-    return std.hash.Wyhash.hash(0x6a09e667f3bcc909, bytes);
+    return std.hash.Wyhash.hash(checksum_seed, bytes);
 }
 
 fn readChecksum(bytes: []const u8) u64 {
@@ -1229,13 +1347,18 @@ const Reader = struct {
     }
 
     fn readBlob(self: *Reader, allocator: std.mem.Allocator, limit: usize) ![]u8 {
+        return allocator.dupe(u8, try self.readSlice(limit));
+    }
+
+    /// Reads a length-prefixed value that borrows from `data`.
+    fn readSlice(self: *Reader, limit: usize) ![]const u8 {
         const length_u64 = try self.readInt(u64);
         const length = std.math.cast(usize, length_u64) orelse return error.SaveSizeLimitExceeded;
         if (length > limit) return error.SaveSizeLimitExceeded;
         if (self.cursor > self.data.len or self.data.len - self.cursor < length) return error.PayloadTruncated;
-        const blob = try allocator.dupe(u8, self.data[self.cursor .. self.cursor + length]);
+        const value = self.data[self.cursor .. self.cursor + length];
         self.cursor += length;
-        return blob;
+        return value;
     }
 
     fn readCount(self: *Reader) !usize {
@@ -1346,6 +1469,126 @@ test "failed or interrupted publication preserves the previous committed generat
     try testing.expect(recovered.recovered_previous_generation);
     try testing.expectEqual(@as(u64, 2), recovered.generation);
     try testing.expectEqualStrings("candidate-generation", recovered.world_payload);
+}
+
+fn listOnce(allocator: std.mem.Allocator, root: []const u8, expected: usize) !void {
+    var store = try Store.init(allocator, root, .{});
+    defer store.deinit();
+    var slots = try store.list(std.testing.io);
+    defer slots.deinit();
+    try std.testing.expectEqual(expected, slots.items.len);
+}
+
+fn loadOnce(allocator: std.mem.Allocator, root: []const u8, generation: u64) !void {
+    var store = try Store.init(allocator, root, .{});
+    defer store.deinit();
+    var loaded = try store.load(std.testing.io, "main");
+    defer loaded.deinit();
+    try std.testing.expectEqual(generation, loaded.generation);
+}
+
+test "running out of memory is reported and leaks nothing while listing, loading and saving" {
+    const testing = std.testing;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    const root = try std.fs.path.join(testing.allocator, &.{ ".zig-cache/tmp", &temp.sub_path, "oom-saves" });
+    defer testing.allocator.free(root);
+    var store = try Store.init(testing.allocator, root, .{});
+    defer store.deinit();
+    const document = SaveDocument{ .metadata = .{ .game_version = "1", .saved_at_unix_ms = 1 }, .world_payload = "world" };
+    _ = try store.create(testing.io, "main", document);
+    _ = try store.save(testing.io, "main", document);
+    _ = try store.create(testing.io, "second", document);
+
+    try testing.checkAllAllocationFailures(testing.allocator, listOnce, .{ root, @as(usize, 2) });
+    // Falling back to the older generation is for damaged files, not for a failed allocation.
+    try testing.checkAllAllocationFailures(testing.allocator, loadOnce, .{ root, @as(u64, 2) });
+}
+
+test "a save too large for the allocator is not mistaken for a damaged one" {
+    const testing = std.testing;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    const root = try std.fs.path.join(testing.allocator, &.{ ".zig-cache/tmp", &temp.sub_path, "large-save" });
+    defer testing.allocator.free(root);
+    var store = try Store.init(testing.allocator, root, .{});
+    defer store.deinit();
+    const large: [65536]u8 = @splat(1);
+    const metadata: SlotMetadata = .{ .game_version = "1", .saved_at_unix_ms = 1 };
+    _ = try store.create(testing.io, "main", .{ .metadata = metadata, .world_payload = "small" });
+    _ = try store.save(testing.io, "main", .{ .metadata = metadata, .world_payload = &large });
+
+    // The older, small generation fits in this allocator. The current one does not.
+    var storage: [16 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var limited = try Store.init(fixed.allocator(), root, .{});
+    defer limited.deinit();
+    try testing.expectError(error.OutOfMemory, limited.load(testing.io, "main"));
+    // Taking the current generation for damaged would make the next save overwrite its file.
+    try testing.expectError(error.OutOfMemory, limited.save(testing.io, "main", .{ .metadata = metadata, .world_payload = "new" }));
+    var loaded = try store.load(testing.io, "main");
+    defer loaded.deinit();
+    try testing.expectEqual(@as(u64, 2), loaded.generation);
+    try testing.expectEqualSlices(u8, &large, loaded.world_payload);
+}
+
+test "listing reads metadata in constant memory and still leaves out damaged saves" {
+    const testing = std.testing;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    const root = try std.fs.path.join(testing.allocator, &.{ ".zig-cache/tmp", &temp.sub_path, "list-saves" });
+    defer testing.allocator.free(root);
+    var store = try Store.init(testing.allocator, root, .{ .max_file_bytes = 512 * 1024 });
+    defer store.deinit();
+    // Sizes around the read chunk, so the checksum and the metadata cross chunk boundaries.
+    const large: [200_000]u8 = @splat(7);
+    const version: [max_game_version_bytes]u8 = @splat('v');
+    const metadata: SlotMetadata = .{ .game_version = &version, .saved_at_unix_ms = 11, .playtime_ms = 22, .schema_version = 3 };
+    for ([_]usize{ 0, 1, 16_000, 16_384, 200_000 }) |size| {
+        _ = try store.save(testing.io, "large", .{ .metadata = metadata, .world_payload = large[0..size] });
+        var storage: [8 * 1024]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&storage);
+        var limited = try Store.init(fixed.allocator(), root, .{});
+        defer limited.deinit();
+        var slots = try limited.list(testing.io);
+        defer slots.deinit();
+        try testing.expectEqual(@as(usize, 1), slots.items.len);
+        try testing.expectEqualStrings(&version, slots.items[0].metadata.game_version);
+        try testing.expectEqual(@as(u64, 11), slots.items[0].metadata.saved_at_unix_ms);
+        try testing.expectEqual(@as(u64, 22), slots.items[0].metadata.playtime_ms);
+        try testing.expectEqual(@as(u32, 3), slots.items[0].metadata.schema_version);
+    }
+
+    // One changed payload byte: the slot falls back to its previous generation, then disappears.
+    for ([_]u64{ 5, 4 }) |generation| {
+        const path = try store.generationPath("large", generation);
+        defer testing.allocator.free(path);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(512 * 1024));
+        defer testing.allocator.free(bytes);
+        bytes[bytes.len / 2] ^= 1;
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = bytes });
+        var slots = try store.list(testing.io);
+        defer slots.deinit();
+        if (generation == 5) {
+            try testing.expectEqual(@as(u64, 4), slots.items[0].generation);
+        } else try testing.expectEqual(@as(usize, 0), slots.items.len);
+    }
+
+    // Truncated and oversized files are damaged too.
+    _ = try store.create(testing.io, "other", .{ .metadata = metadata, .world_payload = &large });
+    var small_limit = try Store.init(testing.allocator, root, .{ .max_file_bytes = 1024 });
+    defer small_limit.deinit();
+    var none = try small_limit.list(testing.io);
+    defer none.deinit();
+    try testing.expectEqual(@as(usize, 0), none.items.len);
+    const other = try store.generationPath("other", 1);
+    defer testing.allocator.free(other);
+    for ([_][]const u8{ "", "ZENGYSAV", save_magic ++ "0123456789012345678901234567890123456789" }) |data| {
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = other, .data = data });
+        var slots = try store.list(testing.io);
+        defer slots.deinit();
+        try testing.expectEqual(@as(usize, 0), slots.items.len);
+    }
 }
 
 test "resource codecs capture in dependency order and rollback failed preparations" {
@@ -1487,6 +1730,37 @@ test "autosave snapshots are bounded, coalesced, copied, and cancellable" {
     try testing.expectEqual(@as(u64, 2), autosave.generation);
     const expected: [8]u8 = @splat(4);
     try testing.expectEqualSlices(u8, &expected, autosave.world_payload);
+}
+
+test "polled saves finish when the I/O implementation cannot start any worker" {
+    const testing = std.testing;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    const root = try std.fs.path.join(testing.allocator, &.{ ".zig-cache/tmp", &temp.sub_path, "polled-saves" });
+    defer testing.allocator.free(root);
+    var store = try Store.init(testing.allocator, root, .{});
+    defer store.deinit();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    var pool = try engine.TaskPool.init(testing.allocator, threaded.io(), .{ .worker_count = 1 });
+    defer pool.deinit();
+    try pool.startWorkers();
+    const document: SaveDocument = .{ .metadata = .{ .game_version = "1", .saved_at_unix_ms = 1 }, .world_payload = "polled" };
+
+    var save_job = try store.saveAsync(&pool, "manual", document);
+    try testing.expectEqual(SaveProgress.queued, save_job.progress());
+    try testing.expect(save_job.poll().? == .succeeded);
+    try testing.expectEqual(@as(?SaveEvent, null), save_job.poll());
+    try save_job.deinit();
+
+    var coalescer = AutosaveCoalescer.init(testing.allocator, 1024);
+    defer coalescer.deinit();
+    try coalescer.offer("autosave", document);
+    // The pump that submits the save does not run it; the next one does and reports the outcome.
+    const submitted = (try coalescer.pump(&pool, &store)).?;
+    try testing.expect(submitted == .progress and submitted.progress == .queued);
+    try testing.expect((try coalescer.pump(&pool, &store)).? == .succeeded);
+    try testing.expectEqual(@as(?SaveEvent, null), try coalescer.pump(&pool, &store));
 }
 
 test "load transaction preserves the active state when preparation fails" {

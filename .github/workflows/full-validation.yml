@@ -194,6 +194,7 @@ jobs:
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
           export SDL_VIDEODRIVER=x11 ZENGY_REQUIRE_GPU=1 ZENGY_WGPU_BACKEND=vulkan
           xvfb-run -a zig build test-wgpu-gpu --search-prefix /opt/sdl3 -Doptimize=ReleaseSafe -Dzengy-profile=desktop --summary all
+          zig build test-sdl3 --search-prefix /opt/sdl3 -Doptimize=ReleaseSafe -Dzengy-profile=desktop --summary all
       - name: Run each visual demo for 8s and check for leaks, panics, and errors
         run: |
           export LD_LIBRARY_PATH=/opt/sdl3/lib:$PWD/.deps/wgpu-native/lib

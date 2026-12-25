@@ -10,9 +10,13 @@ const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 
 pub const palette = @import("palette.zig");
+pub const style = @import("style.zig");
+pub const skin = @import("skin.zig");
+pub const svg = @import("svg.zig");
 pub const sync = @import("sync.zig");
 pub const tokens = @import("tokens.zig");
 pub const theme = @import("theme.zig");
+pub const theme_file = @import("theme_file.zig");
 pub const rounded_corners = @import("rounded_corners.zig");
 pub const containers = @import("containers.zig");
 pub const display = @import("display.zig");
@@ -31,6 +35,12 @@ pub const controls = struct {
 };
 
 pub const UiTheme = theme.UiTheme;
+pub const Part = style.Part;
+pub const Paint = style.Paint;
+pub const Patch = style.Patch;
+pub const PartStyle = style.PartStyle;
+pub const StyleSheet = style.StyleSheet;
+pub const ThemeWatcher = theme_file.ThemeWatcher;
 pub const SurfaceLevel = theme.SurfaceLevel;
 pub const RoundedCorners = rounded_corners.RoundedCorners;
 

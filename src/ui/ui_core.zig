@@ -259,6 +259,22 @@ pub const Edges = struct {
     }
 };
 
+/// Draws an icon that is not one of `graphics.IconKind`, such as one read from a file.
+pub const IconShape = struct {
+    /// Passed to `paint`. It must stay valid while a node shows the shape.
+    context: *anyopaque,
+    /// Draws into the square at `x`, `y` with sides of `size` in window pixels.
+    paint: *const fn (
+        context: *anyopaque,
+        x: f32,
+        y: f32,
+        size: f32,
+        color: graphics.Color,
+        out: *std.ArrayList(graphics.DrawCommand),
+        allocator: std.mem.Allocator,
+    ) anyerror!void,
+};
+
 /// Optional specialized visual payload rendered inside a node.
 pub const PaintExtra = union(enum) {
     none,
@@ -274,6 +290,8 @@ pub const PaintExtra = union(enum) {
         kind: graphics.IconKind,
         size: f32,
         color: graphics.Color,
+        /// Drawn instead of `kind`.
+        shape: ?IconShape = null,
     },
     image: struct {
         texture_id: u64,
@@ -365,6 +383,10 @@ pub const UiStyle = struct {
     text_color: graphics.Color = .{ .r = 0.90, .g = 0.92, .b = 0.94, .a = 1.0 },
     /// Optional text color used when the node is disabled.
     disabled_text_color: ?graphics.Color = null,
+    /// Text caret of a `.textbox`; `null` uses the text colour.
+    caret_color: ?graphics.Color = null,
+    /// Highlight behind selected text of a `.textbox`; `null` uses a translucent blue.
+    selection_color: ?graphics.Color = null,
     border_color: graphics.Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
     /// Optional border stroke color used when the node is hovered and enabled.
     hover_border_color: ?graphics.Color = null,
@@ -547,6 +569,14 @@ pub const UiNode = struct {
     scroll_y: f32 = 0,
     content_width: f32 = 0,
     content_height: f32 = 0,
+    /// Data that a styling library keeps for the node. The tree frees it with the node.
+    skin: ?NodeSkin = null,
+};
+
+/// Styling data owned by a node. `destroy` identifies the library that attached it.
+pub const NodeSkin = struct {
+    ptr: *anyopaque,
+    destroy: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator) void,
 };
 
 /// Retained UI tree IR providing layout, hit testing, interaction state, and draw emission.
@@ -914,6 +944,7 @@ pub const UiTree = struct {
                 self.allocator.free(node.id);
                 self.allocator.free(node.text);
                 self.allocator.free(node.action);
+                if (node.skin) |skin| skin.destroy(skin.ptr, self.allocator);
             }
             node.children.deinit(self.allocator);
         }
@@ -965,6 +996,8 @@ pub const UiTree = struct {
         node.id = &.{};
         node.text = &.{};
         node.action = &.{};
+        if (node.skin) |skin| skin.destroy(skin.ptr, self.allocator);
+        node.skin = null;
         node.alive = false;
         node.generation +%= 1;
         if (node.generation == 0) node.generation = 1; // 0 is reserved for "no handle"
@@ -3030,7 +3063,11 @@ pub const UiTree = struct {
                 },
                 .icon => |ic| {
                     const ic_size = ic.size * ui_s;
-                    try out_cmds.append(allocator, .{
+                    if (ic.shape) |shape| {
+                        const left = draw_rect.x + (draw_rect.width - ic_size) * 0.5;
+                        const top = draw_rect.y + (draw_rect.height - ic_size) * 0.5;
+                        try shape.paint(shape.context, left, top, ic_size, withOpacity(ic.color, eff_opacity), out_cmds, allocator);
+                    } else try out_cmds.append(allocator, .{
                         .icon = .{
                             .x = draw_rect.x + (draw_rect.width - ic_size) * 0.5,
                             .y = draw_rect.y + (draw_rect.height - ic_size) * 0.5,
@@ -3168,7 +3205,7 @@ pub const UiTree = struct {
                             .y = ly,
                             .width = @max(@as(f32, 0.0), @min(x1 + 2.0, inner_w_txt) - x0),
                             .height = line_h_txt,
-                            .color = .{ .r = 0.18, .g = 0.45, .b = 0.85, .a = 0.45 },
+                            .color = withOpacity(node.style.selection_color orelse .{ .r = 0.18, .g = 0.45, .b = 0.85, .a = 0.45 }, eff_opacity),
                         },
                     });
                 }
@@ -3451,7 +3488,7 @@ pub const UiTree = struct {
                         .y = caret_y,
                         .width = 1.5 * ui_s,
                         .height = eff_line_h,
-                        .color = node.style.text_color,
+                        .color = withOpacity(node.style.caret_color orelse node.style.text_color, eff_opacity),
                     },
                 });
             }

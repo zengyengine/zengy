@@ -956,3 +956,128 @@ test "functions without a phase list keep the default phase rules" {
         }
     }
 }
+
+/// Handlers that change the registry while it runs them.
+const RegistryMutation = struct {
+    const owner = 91;
+    const grown_owner = 92;
+    var decode_mode: enum { grow, unsubscribe } = .grow;
+    var registry: *api.ApiRegistry = undefined;
+    var subscription: api.SubscriptionHandle = 0;
+    var delivered: usize = 0;
+
+    const names = blk: {
+        @setEvalBranchQuota(200_000);
+        var out: [100][]const u8 = undefined;
+        for (&out, 0..) |*name, i| name.* = std.fmt.comptimePrint("fn_{d}", .{i});
+        break :blk out;
+    };
+
+    fn nop(_: *api.CallContext, _: []const api.Value) api.HandlerError!api.Value {
+        return .nil;
+    }
+    fn growRegistry(target: *api.ApiRegistry) void {
+        for (names) |name| {
+            target.register(grown_owner, .{ .functions = &.{.{ .namespace = "grown", .name = name, .handler = nop }} }) catch unreachable;
+        }
+    }
+    fn grow(ctx: *api.CallContext, _: []const api.Value) api.HandlerError!api.Value {
+        growRegistry(ctx.registry);
+        // The descriptor in the context must also survive the growth.
+        return .{ .string = ctx.function.name };
+    }
+    fn growAndFail(ctx: *api.CallContext, _: []const api.Value) api.HandlerError!api.Value {
+        growRegistry(ctx.registry);
+        return ctx.fail(.handler_failed, "failed on purpose", .{});
+    }
+    fn leave(ctx: *api.CallContext, _: []const api.Value) api.HandlerError!api.Value {
+        _ = ctx.registry.unregisterByOwner(owner);
+        return ctx.fail(.handler_failed, "failed on purpose", .{});
+    }
+    fn leaveWithWrongResult(ctx: *api.CallContext, _: []const api.Value) api.HandlerError!api.Value {
+        _ = ctx.registry.unregisterByOwner(owner);
+        return .{ .int = 1 };
+    }
+    fn leaveWithError(ctx: *api.CallContext, _: []const api.Value) api.HandlerError!api.Value {
+        _ = ctx.registry.unregisterByOwner(owner);
+        return error.CallFailed;
+    }
+    fn decode(_: std.mem.Allocator, _: []const u8, _: u64) anyerror!api.Value {
+        switch (decode_mode) {
+            .grow => growRegistry(registry),
+            .unsubscribe => _ = registry.unsubscribe(subscription),
+        }
+        return .{ .int = 5 };
+    }
+    fn sink(_: ?*anyopaque, _: u64, value: api.Value) void {
+        delivered += @intCast(value.int);
+    }
+    fn pendingSink(raw: ?*anyopaque, _: api.PendingTicket, outcome: api.CallOutcome) void {
+        const matches: *bool = @ptrCast(@alignCast(raw.?));
+        matches.* = std.mem.eql(u8, outcome.err.function, "base.leave");
+    }
+
+    const batch: api.Batch = .{
+        .functions = &.{
+            .{ .namespace = "base", .name = "grow", .returns = .string, .handler = grow },
+            .{ .namespace = "base", .name = "grow_and_fail", .handler = growAndFail },
+            .{ .namespace = "base", .name = "leave", .handler = leave },
+            .{ .namespace = "base", .name = "leave_wrong_result", .returns = .string, .handler = leaveWithWrongResult },
+            .{ .namespace = "base", .name = "leave_error", .handler = leaveWithError },
+        },
+        .events = &.{.{ .namespace = "base", .name = "decoded", .payload = .int, .decode = decode }},
+    };
+};
+
+test "a handler can register and unregister functions while it runs" {
+    const Mutation = RegistryMutation;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    var registry = api.ApiRegistry.init(testing.allocator, &app);
+    defer registry.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    for ([_][]const u8{ "base.grow_and_fail", "base.leave", "base.leave_wrong_result", "base.leave_error" }) |name| {
+        try registry.register(Mutation.owner, Mutation.batch);
+        const outcome = registry.call(arena.allocator(), .{}, api.stableId(name), &.{});
+        try testing.expectEqualStrings(name, outcome.err.function);
+        _ = registry.unregisterByOwner(Mutation.owner);
+        _ = registry.unregisterByOwner(Mutation.grown_owner);
+    }
+
+    try registry.register(Mutation.owner, Mutation.batch);
+    const outcome = registry.call(arena.allocator(), .{}, api.stableId("base.grow"), &.{});
+    try testing.expectEqualStrings("grow", outcome.ok.string);
+    _ = registry.unregisterByOwner(Mutation.grown_owner);
+
+    var matches = false;
+    _ = try registry.enqueueCall(1, api.stableId("base.leave"), &.{}, Mutation.pendingSink, &matches);
+    try testing.expectEqual(@as(usize, 1), registry.drainPendingCalls(.{}));
+    try testing.expect(matches);
+}
+
+test "an event decoder can change the registry and its own subscription" {
+    const Mutation = RegistryMutation;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.initialize();
+    var registry = api.ApiRegistry.init(testing.allocator, &app);
+    defer registry.deinit();
+    try registry.register(Mutation.owner, Mutation.batch);
+    Mutation.registry = &registry;
+    Mutation.delivered = 0;
+    Mutation.subscription = try registry.subscribe(3, "base.decoded", Mutation.sink, null);
+
+    Mutation.decode_mode = .grow;
+    try app.commands.emit(.{ .name = "base.decoded", .payload = "" });
+    try app.tick(0.016);
+    try testing.expectEqual(@as(usize, 5), Mutation.delivered);
+
+    // A subscription dropped while its payload is decoded gets nothing: its user data may be gone.
+    Mutation.decode_mode = .unsubscribe;
+    try app.commands.emit(.{ .name = "base.decoded", .payload = "" });
+    try app.tick(0.016);
+    try testing.expectEqual(@as(usize, 5), Mutation.delivered);
+    try testing.expectEqual(@as(usize, 0), registry.subscriptionCount());
+}

@@ -5,6 +5,8 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("theme.zig");
+const tokens = @import("tokens.zig");
+const skin = @import("skin.zig");
 const rounded = @import("rounded_corners.zig");
 
 /// Text emphasis variants for `label`.
@@ -24,24 +26,23 @@ pub fn label(
     text: []const u8,
     tone: LabelTone,
 ) !usize {
-    const col = switch (tone) {
-        .main, .small => th.color(.text_main, level),
-        .dim => th.color(.text_dim, level),
-        .accent => th.color(.text_accent, level),
+    const token: tokens.ThemeToken = switch (tone) {
+        .main, .small => .text_main,
+        .dim => .text_dim,
+        .accent => .text_accent,
     };
-    const scale: f32 = if (tone == .small) theme.Metrics.font_small else theme.Metrics.font_medium;
-    return tree.createNode(parent, .{
+    return skin.create(tree, th, parent, .{
         .id = "",
         .kind = .label,
         .text = text,
         .style = .{
             .padding = 0,
             .min_height = 16,
-            .font_scale = scale,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-            .text_color = col,
+            .text_color = th.color(token, level),
+            .text_ref = theme.ref(token, level),
         },
-    });
+    }, .{ .part = .label, .font = if (tone == .small) .font_small else .font_medium });
 }
 
 /// Creates a themed geometric vector icon node.
@@ -53,10 +54,11 @@ pub fn icon(
     kind: graphics.IconKind,
     size_px: f32,
 ) !usize {
-    return tree.createNode(parent, .{
+    return skin.create(tree, th, parent, .{
         .id = "",
         .kind = .custom,
         .style = .{
+            .icon_ref = theme.ref(.text_main, level),
             .width = size_px,
             .height = size_px,
             .min_height = size_px,
@@ -70,7 +72,30 @@ pub fn icon(
                 .color = th.color(.text_main, level),
             },
         },
-    });
+    }, .{ .part = .icon });
+}
+
+/// Shows `shape` instead of the built-in icon of `node`: an `icon`, an icon button, or the icon part
+/// of another widget. `null` returns to the built-in one.
+pub fn setIconShape(tree: *ui_core.UiTree, node: ui_core.UiNodeId, shape: ?ui_core.IconShape) !void {
+    const idx = tree.resolveId(node) orelse return error.InvalidNode;
+    if (tree.nodes.items[idx].paint_extra != .icon) return error.NodeHasNoIcon;
+    tree.nodes.items[idx].paint_extra.icon.shape = shape;
+    tree.markPaintDirty();
+}
+
+/// Creates a themed icon from a shape, such as `svg.Icon.shape`.
+pub fn shapeIcon(
+    tree: *ui_core.UiTree,
+    parent: ?usize,
+    th: *const theme.UiTheme,
+    level: theme.SurfaceLevel,
+    shape: ui_core.IconShape,
+    size_px: f32,
+) !usize {
+    const idx = try icon(tree, parent, th, level, .file, size_px);
+    try setIconShape(tree, tree.idOf(idx).?, shape);
+    return idx;
 }
 
 /// Visual tone for `badge`, `chip`, and `alert`.
@@ -107,7 +132,7 @@ pub fn badge(
 ) !usize {
     const cols = toneColors(th, level, tone);
     const est_w = @as(f32, @floatFromInt(text.len)) * 7.5 + 16.0;
-    const pill = try tree.createNode(parent, .{
+    const pill = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -122,10 +147,9 @@ pub fn badge(
             .border_color = cols.border,
             .border_ref = cols.border_ref,
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(4.0),
         },
-    });
-    _ = try tree.createNode(pill, .{
+    }, .{ .part = .badge, .radius = .{ .metric = .badge_radius } });
+    _ = try skin.create(tree, th, pill, .{
         .id = "",
         .kind = .label,
         .pickable = false,
@@ -134,12 +158,11 @@ pub fn badge(
             .padding = 0,
             .min_height = 14,
             .text_align = .center,
-            .font_scale = theme.Metrics.font_small,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = cols.fg,
             .text_ref = cols.fg_ref,
         },
-    });
+    }, .{ .part = .badge_text, .font = .font_small });
     return pill;
 }
 
@@ -162,7 +185,7 @@ pub fn chip(
 ) !ChipHandles {
     const cols = toneColors(th, level, tone);
     const est_w = @as(f32, @floatFromInt(text.len)) * 7.5 + 32.0;
-    const root = try tree.createNode(parent, .{
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -177,10 +200,9 @@ pub fn chip(
             .border_color = cols.border,
             .border_ref = cols.border_ref,
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(4.0),
         },
-    });
-    _ = try tree.createNode(root, .{
+    }, .{ .part = .chip, .radius = .{ .metric = .badge_radius } });
+    _ = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .label,
         .pickable = false,
@@ -188,18 +210,18 @@ pub fn chip(
         .style = .{
             .padding = 0,
             .min_height = 14,
-            .font_scale = theme.Metrics.font_small,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = cols.fg,
             .text_ref = cols.fg_ref,
         },
-    });
-    const x_idx = try tree.createNode(root, .{
+    }, .{ .part = .chip_text, .font = .font_small });
+    const x_idx = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .button,
         .focusable = true,
         .cursor = .pointer,
         .style = .{
+            .icon_ref = cols.fg_ref,
             .width = 14,
             .height = 14,
             .min_height = 14,
@@ -207,7 +229,7 @@ pub fn chip(
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
         .paint_extra = .{ .icon = .{ .kind = .close_x, .size = 11, .color = cols.fg } },
-    });
+    }, .{ .part = .button_plain });
     const x_id = tree.idOf(x_idx).?;
     _ = try mgr.attach(x_id, tag, .{ .button = .{} });
     return .{ .root = root, .close_btn = x_id };
@@ -224,7 +246,7 @@ pub fn alert(
     description: []const u8,
 ) !usize {
     const cols = toneColors(th, level, tone);
-    const box = try tree.createNode(parent, .{
+    const box = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -237,19 +259,19 @@ pub fn alert(
             .border_color = cols.border,
             .border_ref = cols.border_ref,
             .border_widths = .{ 1, 1, 1, 3 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .alert, .radius = .{ .metric = .corner_radius } });
     const icon_kind: graphics.IconKind = switch (tone) {
         .success => .check_circle,
         .warning, .danger => .alert_triangle,
         .neutral, .accent => .info,
     };
-    _ = try tree.createNode(box, .{
+    _ = try skin.create(tree, th, box, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
         .style = .{
+            .icon_ref = cols.fg_ref,
             .width = 14,
             .height = 14,
             .min_height = 14,
@@ -257,8 +279,8 @@ pub fn alert(
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
         .paint_extra = .{ .icon = .{ .kind = icon_kind, .size = 12, .color = cols.fg } },
-    });
-    const col = try tree.createNode(box, .{
+    }, .{ .part = .alert_icon });
+    const col = try skin.create(tree, th, box, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -268,34 +290,32 @@ pub fn alert(
             .gap = 2,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
-    _ = try tree.createNode(col, .{
+    }, .{});
+    _ = try skin.create(tree, th, col, .{
         .id = "",
         .kind = .label,
         .text = title,
         .style = .{
             .padding = 0,
             .min_height = 16,
-            .font_scale = theme.Metrics.font_medium,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = cols.fg,
             .text_ref = cols.fg_ref,
         },
-    });
+    }, .{ .part = .alert_title, .font = .font_medium });
     if (description.len > 0) {
-        _ = try tree.createNode(col, .{
+        _ = try skin.create(tree, th, col, .{
             .id = "",
             .kind = .label,
             .text = description,
             .style = .{
                 .padding = 0,
                 .min_height = 14,
-                .font_scale = theme.Metrics.font_small,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_dim, level),
                 .text_ref = theme.ref(.text_dim, level),
             },
-        });
+        }, .{ .part = .alert_text, .font = .font_small });
     }
     return box;
 }
@@ -309,32 +329,35 @@ pub fn separator(
     orientation: ui_widgets.events.ControlOrientation,
     opt_label: ?[]const u8,
 ) !usize {
-    const line_col = th.color(.field_border, level);
+    const line_col = th.color(.separator, level);
+    const line_ref = theme.ref(.separator, level);
     if (orientation == .vertical) {
-        return tree.createNode(parent, .{
+        return skin.create(tree, th, parent, .{
             .id = "",
             .kind = .panel,
             .style = .{
                 .width = 1,
                 .min_height = 16,
                 .padding = 0,
+                .bg_ref = line_ref,
                 .bg_color = line_col,
             },
-        });
+        }, .{ .part = .separator });
     }
     if (opt_label == null or opt_label.?.len == 0) {
-        return tree.createNode(parent, .{
+        return skin.create(tree, th, parent, .{
             .id = "",
             .kind = .panel,
             .style = .{
                 .height = 1,
                 .min_height = 1,
                 .padding = 0,
+                .bg_ref = line_ref,
                 .bg_color = line_col,
             },
-        });
+        }, .{ .part = .separator });
     }
-    const row = try tree.createNode(parent, .{
+    const row = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -345,18 +368,18 @@ pub fn separator(
             .min_height = 16,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
-    _ = try tree.createNode(row, .{
+    }, .{});
+    _ = try skin.create(tree, th, row, .{
         .id = "",
         .kind = .panel,
-        .style = .{ .width_spec = .{ .grow = 1.0 }, .height = 1, .min_height = 1, .padding = 0, .bg_color = line_col },
-    });
+        .style = .{ .width_spec = .{ .grow = 1.0 }, .height = 1, .min_height = 1, .padding = 0, .bg_ref = line_ref, .bg_color = line_col },
+    }, .{ .part = .separator });
     _ = try label(tree, row, th, level, opt_label.?, .dim);
-    _ = try tree.createNode(row, .{
+    _ = try skin.create(tree, th, row, .{
         .id = "",
         .kind = .panel,
-        .style = .{ .width_spec = .{ .grow = 1.0 }, .height = 1, .min_height = 1, .padding = 0, .bg_color = line_col },
-    });
+        .style = .{ .width_spec = .{ .grow = 1.0 }, .height = 1, .min_height = 1, .padding = 0, .bg_ref = line_ref, .bg_color = line_col },
+    }, .{ .part = .separator });
     return row;
 }
 
@@ -374,7 +397,7 @@ pub fn progressBar(
     level: theme.SurfaceLevel,
     progress_0_1: f32,
 ) !ProgressBarHandles {
-    const track = try tree.createNode(parent, .{
+    const track = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -386,10 +409,9 @@ pub fn progressBar(
             .border_color = th.color(.field_border, level),
             .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
-    const fill = try tree.createNode(track, .{
+    }, .{ .part = .progress_track, .radius = .{ .metric = .corner_radius } });
+    const fill = try skin.create(tree, th, track, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -402,9 +424,8 @@ pub fn progressBar(
             .padding = 0,
             .bg_color = th.color(.slider_bar, level),
             .bg_ref = theme.ref(.slider_bar, level),
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .progress_fill, .radius = .{ .metric = .corner_radius } });
     tree.nodes.items[track].role = .progress_bar;
     const pb = ProgressBarHandles{
         .track = tree.idOf(track).?,
@@ -452,7 +473,7 @@ pub fn spinner(
     level: theme.SurfaceLevel,
     size_px: f32,
 ) !SpinnerHandles {
-    const track = try tree.createNode(parent, .{
+    const track = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -466,9 +487,9 @@ pub fn spinner(
             .border_widths = .{ 2, 2, 2, 2 },
             .corner_radii = rounded.RoundedCorners.all.toRadii(size_px * 0.5),
         },
-    });
+    }, .{ .part = .spinner_track });
     const dot_sz = @max(@as(f32, 4.0), size_px * 0.28);
-    const dot = try tree.createNode(track, .{
+    const dot = try skin.create(tree, th, track, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -483,7 +504,7 @@ pub fn spinner(
             .bg_ref = theme.ref(.focus_ring, level),
             .corner_radii = rounded.RoundedCorners.all.toRadii(dot_sz * 0.5),
         },
-    });
+    }, .{ .part = .spinner_dot });
     return .{ .track = tree.idOf(track).?, .dot = tree.idOf(dot).?, .size_px = size_px };
 }
 

@@ -276,7 +276,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             const recovered = switch (rec.reason) {
                 .waiting_for_collider => ctx.world.has(e, components.Collider),
                 .invalid_hierarchy_or_scale, .invalid_descriptor => body_dirty.contains(e) or collider_dirty.contains(e) or pose_dirty.contains(e),
-                .backend_failure => false,
+                .backend_failure, .joint_broken => false,
             };
             if (!recovered and rec.epoch == svc.backend_epoch and ctx.world.has(e, components.PhysicsBodyHandle)) continue;
             _ = svc.failed_entities.remove(e);
@@ -401,6 +401,10 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 if (ctx.world.getConst(e, components.Velocity)) |latest| velocity_to_push = latest.*;
             }
 
+            // State of a rebuilt body that its new body does not start with.
+            var restore_sleep = false;
+            var restore_disabled = false;
+
             // For backends without separate colliders (e.g. Jolt), rebuild the body transactionally
             // when collider or collider-material/layer/sensor components change or are removed.
             if (!separate_colliders and collider_dirty.contains(e)) {
@@ -411,6 +415,14 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                     };
                     const saved_vel = svc.getBodyVelocityInternal(body_id) orelse
                         (if (ctx.world.getConst(e, components.Velocity)) |v| v.* else components.Velocity{});
+                    const was_asleep = (svc.isSleepingInternal(body_id) catch null) orelse
+                        (if (ctx.world.getConst(e, components.Sleeping)) |slp| slp.sleeping else false);
+                    const was_disabled = if (ctx.world.getConst(e, components.BodyEnabled)) |be|
+                        !be.enabled
+                    else if (svc.getBodyStateInternal(body_id) catch null) |state|
+                        !state.is_enabled
+                    else
+                        false;
                     const mass_props = if (ctx.world.getConst(e, components.MassProperties)) |m| m.* else components.MassProperties{};
                     const grav_scale = if (ctx.world.getConst(e, components.GravityScale)) |g| g.* else components.GravityScale{};
                     const locked_axes = normalizeLockedAxes(rb.*, if (ctx.world.getConst(e, components.LockedAxes)) |l| l.* else components.LockedAxes{});
@@ -432,6 +444,8 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                         physics_world.forgetPending(&svc.pending_collider_retries, e);
                         try ctx.commands.set(e, components.PhysicsBodyHandle, new_handle);
                         if (velocity_to_push == null) velocity_to_push = saved_vel;
+                        restore_sleep = was_asleep;
+                        restore_disabled = was_disabled;
                     } else |err| {
                         if (isTransientRetryError(err)) {
                             try svc.pending_collider_retries.put(svc.allocator, e, {});
@@ -482,8 +496,12 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
 
             if (velocity_to_push) |velocity| try pushVelocity(ctx, svc, e, body_id, velocity);
 
-            if (sleeping_dirty.contains(e) and svc.getCapabilities().sleeping) {
-                const should_sleep = if (ctx.world.getConst(e, components.Sleeping)) |slp|
+            // After the velocity, because pushing it may wake the body.
+            const sleep_edited = sleeping_dirty.contains(e);
+            if ((sleep_edited or restore_sleep) and svc.getCapabilities().sleeping) {
+                const should_sleep = if (!sleep_edited)
+                    true
+                else if (ctx.world.getConst(e, components.Sleeping)) |slp|
                     slp.sleeping
                 else
                     rb.start_asleep;
@@ -494,18 +512,20 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 if (result) |_| {
                     try setBodyRetry(svc, e, retry_body_sleep, false);
                 } else |err| {
-                    const retry = isTransientRetryError(err);
+                    // A retry reads the component, so without one there is nothing to retry from.
+                    const retry = isTransientRetryError(err) and (sleep_edited or ctx.world.has(e, components.Sleeping));
                     try setBodyRetry(svc, e, retry_body_sleep, retry);
                     ctx.diagnostics.log(.warn, "physics", if (retry) "sleep state update failed; queuing retry" else "sleep state update failed with permanent error") catch {};
                 }
             }
 
-            if (enabled_dirty.contains(e)) {
-                const enabled = if (ctx.world.getConst(e, components.BodyEnabled)) |be| be.enabled else true;
+            const enabled_edited = enabled_dirty.contains(e);
+            if (enabled_edited or restore_disabled) {
+                const enabled = if (!enabled_edited) false else if (ctx.world.getConst(e, components.BodyEnabled)) |be| be.enabled else true;
                 if (svc.setBodyEnabledInternal(body_id, enabled)) |_| {
                     try setBodyRetry(svc, e, retry_body_enabled, false);
                 } else |err| {
-                    const retry = isTransientRetryError(err);
+                    const retry = isTransientRetryError(err) and (enabled_edited or ctx.world.has(e, components.BodyEnabled));
                     try setBodyRetry(svc, e, retry_body_enabled, retry);
                     ctx.diagnostics.log(.warn, "physics", if (retry) "setBodyEnabled failed; queuing retry" else "setBodyEnabled failed with permanent error") catch {};
                 }
@@ -810,14 +830,30 @@ fn entityEventsEnabled(world: *const engine.World, e: engine.EntityHandle) bool 
     return true;
 }
 
+/// Number of bus events `ev` expands to.
+fn busEventCount(ev: events.CollisionEvent) usize {
+    if (ev.kind != .contact) return 1;
+    return if (ev.has_impulse and !ev.is_sensor) 3 else 2;
+}
+
 /// Drains contact and sensor events from the backend into `svc.tick_events` (non-destructive)
 /// and posts them on `EventBus`, respecting `CollisionEventsEnabled` and bounding batch iterations.
+///
+/// Posting stops at the budget of `PhysicsConfig.max_bus_events` for the frame, so physics cannot fill the bus. The
+/// events of one record are posted together or not at all; those left out are counted in `svc.dropped_bus_events`.
 pub fn physicsEventsSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(physics_world.PhysicsService) orelse return;
     svc.tick_events.clearRetainingCapacity();
     svc.tick_events_overflowed = false;
     svc.dropped_tick_events = 0;
     if (!svc.hasBackend()) return;
+
+    // The scheduler drains the bus once per frame, after every fixed step of that frame.
+    const frame = if (ctx.resources.get(engine.Time)) |time| time.frame_count else svc.bus_budget.frame +% 1;
+    svc.bus_budget.beginStep(frame);
+    const bus_capacity = ctx.events.max_queue_len;
+    // At least one contact fits, even on a tiny bus.
+    const bus_limit: usize = @min(svc.config.max_bus_events orelse @max(bus_capacity / 2, 3), bus_capacity);
 
     var buf: [256]events.CollisionEvent = undefined;
     var batch: usize = 0;
@@ -836,6 +872,17 @@ pub fn physicsEventsSystem(ctx: *engine.SystemContext) !void {
                 continue;
             }
             try svc.tick_events.append(svc.allocator, ev);
+
+            const bus_events = busEventCount(ev);
+            if (!svc.bus_budget.take(bus_events, bus_limit)) {
+                svc.dropped_bus_events += bus_events;
+                // `max_bus_events = 0` asks for no events, so it is not worth a warning.
+                if (!svc.bus_budget.exceeded and !svc.bus_budget.was_exceeded and bus_limit != 0) {
+                    ctx.diagnostics.log(.warn, "physics", "EventBus budget for physics used up; remaining events are only in PhysicsService.tickEvents") catch {};
+                }
+                svc.bus_budget.exceeded = true;
+                continue;
+            }
 
             switch (ev.kind) {
                 .contact => {

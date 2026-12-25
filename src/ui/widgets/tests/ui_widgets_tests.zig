@@ -604,3 +604,94 @@ test "WidgetManager.processFrameWithRuntime forwards key_down, suppresses pointe
     _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16.0, 400, 300, 1.0);
     try testing.expectEqualStrings("a", rt.tree.nodes.items[tb].text);
 }
+
+test "held editing keys repeat in a text field through both frame paths" {
+    const Key = window.KeyCode;
+    for ([_]bool{ false, true }) |with_runtime| {
+        var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
+        defer rt.deinit();
+        var mgr = ui_widgets.WidgetManager.init(testing.allocator);
+        defer mgr.deinit();
+        var input = window.InputService{};
+        const field = try rt.tree.createNode(null, .{ .id = "field", .kind = .textbox, .focusable = true, .style = .{ .width = 180, .height = 32 } });
+        _ = try mgr.attach(rt.tree.idOf(field).?, "field", .{ .text_input = .{} });
+        try rt.tree.setNodeText(field, "abcdef");
+        rt.tree.setFocus(field, true);
+        rt.tree.text_cursor = 6;
+
+        const Hold = struct {
+            fn frame(m: *ui_widgets.WidgetManager, r: *ui_core.runtime.UiRuntime, in: *window.InputService, runtime: bool) !void {
+                if (runtime) {
+                    _ = try m.processFrameWithRuntime(r, in, null, 16, 400, 300, 1);
+                } else {
+                    try m.processFrame(&r.tree, in, null, 400, 300);
+                }
+            }
+
+            fn key(m: *ui_widgets.WidgetManager, r: *ui_core.runtime.UiRuntime, in: *window.InputService, runtime: bool, code: u8, repeats: usize) !void {
+                in.beginFrame();
+                in.injectKey(code, true);
+                try frame(m, r, in, runtime);
+                for (0..repeats) |_| {
+                    in.beginFrame();
+                    in.injectKeyRepeat(code);
+                    try frame(m, r, in, runtime);
+                }
+                in.injectKey(code, false);
+            }
+        };
+
+        try Hold.key(&mgr, &rt, &input, with_runtime, Key.backspace, 1);
+        try testing.expectEqualStrings("abcd", rt.tree.nodes.items[field].text);
+        try Hold.key(&mgr, &rt, &input, with_runtime, Key.left, 2);
+        try testing.expectEqual(@as(usize, 1), rt.tree.text_cursor);
+        try Hold.key(&mgr, &rt, &input, with_runtime, Key.delete, 1);
+        try testing.expectEqualStrings("ad", rt.tree.nodes.items[field].text);
+
+        // A held undo stops at the oldest edit of the field and leaves the global history alone.
+        const Global = struct {
+            fn undo(raw: ?*anyopaque) void {
+                const count: *usize = @ptrCast(@alignCast(raw.?));
+                count.* += 1;
+            }
+        };
+        var undone: usize = 0;
+        mgr.undo_history.pushCustom("edit", Global.undo, Global.undo, &undone);
+        input.injectModifiers(.{ .ctrl = true });
+        try Hold.key(&mgr, &rt, &input, with_runtime, Key.z, 8);
+        try testing.expectEqualStrings("abcdef", rt.tree.nodes.items[field].text);
+        try testing.expectEqual(@as(usize, 0), undone);
+        try Hold.key(&mgr, &rt, &input, with_runtime, Key.y, 1);
+        try testing.expectEqualStrings("abcd", rt.tree.nodes.items[field].text);
+    }
+}
+
+test "UiRuntime reports a repeated navigation key as a repeat and never repeats activation keys" {
+    var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
+    defer rt.deinit();
+    var mgr = ui_widgets.WidgetManager.init(testing.allocator);
+    defer mgr.deinit();
+    var input = window.InputService{};
+    const node = try rt.tree.createNode(null, .{ .id = "node", .kind = .button, .focusable = true, .style = .{ .width = 80, .height = 24 } });
+    rt.tree.setFocus(node, true);
+    const Seen = struct { downs: usize = 0, repeats: usize = 0 };
+    var seen: Seen = .{};
+    try rt.events.on(rt.tree.idOf(node).?, .key_down, false, struct {
+        fn call(raw: ?*anyopaque, ev: *ui_core.event_router.UiEvent) void {
+            const s: *Seen = @ptrCast(@alignCast(raw.?));
+            s.downs += 1;
+            if (ev.key_repeat) s.repeats += 1;
+        }
+    }.call, &seen);
+    for ([_]u8{ window.KeyCode.down, window.KeyCode.enter, window.KeyCode.space, window.KeyCode.z }) |code| {
+        input.beginFrame();
+        input.injectKey(code, true);
+        _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16, 400, 300, 1);
+        input.beginFrame();
+        input.injectKeyRepeat(code);
+        _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16, 400, 300, 1);
+        input.injectKey(code, false);
+    }
+    try testing.expectEqual(@as(usize, 5), seen.downs);
+    try testing.expectEqual(@as(usize, 1), seen.repeats);
+}

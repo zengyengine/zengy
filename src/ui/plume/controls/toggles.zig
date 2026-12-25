@@ -5,10 +5,9 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const skin = @import("../skin.zig");
+const style = @import("../style.zig");
 const sync = @import("../sync.zig");
-const rounded = @import("../rounded_corners.zig");
-
-const color_math = ui_widgets.color;
 
 /// Handles for synchronizing a Checkbox or Radio visual state.
 pub const ToggleVisualMeta = struct {
@@ -19,6 +18,14 @@ pub const ToggleVisualMeta = struct {
     kind: enum { checkbox, radio, toggle_switch, disclosure },
 };
 
+/// Looks of the parts of a `checkbox` or `radio`.
+pub const ToggleStyle = struct {
+    row: ?*const style.PartStyle = null,
+    box: ?*const style.PartStyle = null,
+    mark: ?*const style.PartStyle = null,
+    label: ?*const style.PartStyle = null,
+};
+
 /// Configuration properties for `checkbox`.
 pub const CheckboxProps = struct {
     label: []const u8 = "",
@@ -27,6 +34,10 @@ pub const CheckboxProps = struct {
     disabled: bool = false,
     auto_update: bool = true,
     tag: []const u8 = "",
+    /// Style class for the rules of `StyleSheet.setClass`.
+    class: []const u8 = "",
+    /// Look of this widget only.
+    style: ToggleStyle = .{},
     /// `null` sits one level above the surrounding container surface.
     level: ?theme.SurfaceLevel = null,
 };
@@ -40,7 +51,7 @@ pub fn checkbox(
     props: CheckboxProps,
 ) !ToggleVisualMeta {
     const level = props.level orelse theme.inheritedLevel(tree, parent);
-    const root_idx = try tree.createNode(parent, .{
+    const root_idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .focusable = true,
@@ -48,37 +59,33 @@ pub fn checkbox(
         .cursor = if (props.disabled) .default else .pointer,
         .style = .{
             .direction = .row,
-            .min_height = theme.Metrics.row_height,
             .padding = 0,
             .gap = 6,
             .align_items = .center,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{ .part = .checkbox, .min_height = .{ .metric = .row_height } });
     tree.nodes.items[root_idx].checked = props.checked;
 
-    const sz = theme.Metrics.checkbox_size;
-    const box_idx = try tree.createNode(root_idx, .{
+    const size: skin.Size = .{ .metric = .checkbox_size };
+    const box_idx = try skin.create(tree, th, root_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
         .style = .{
-            .width = sz,
-            .height = sz,
-            .min_height = sz,
             .padding = 0,
             .align_items = .center,
             .justify_content = .center,
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
             .bg_color = th.color(if (props.checked) .checkbox_bg_checked else .checkbox_bg, level),
             .bg_ref = theme.ref(if (props.checked) .checkbox_bg_checked else .checkbox_bg, level),
             .border_color = th.color(.checkbox_border, level),
             .border_ref = theme.ref(.checkbox_border, level),
         },
-    });
+    }, .{ .part = .checkbox_box, .width = size, .height = size, .min_height = size, .radius = .{ .metric = .corner_radius } });
 
-    const mark_idx = try tree.createNode(box_idx, .{
+    const mark_size: skin.Size = .{ .metric = .checkbox_size, .add = -6 };
+    const mark_idx = try skin.create(tree, th, box_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
@@ -87,9 +94,6 @@ pub fn checkbox(
             .position = .absolute,
             .left = 3,
             .top = 3,
-            .width = 12,
-            .height = 12,
-            .min_height = 12,
             .padding = 0,
             .visible = props.checked,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
@@ -101,10 +105,11 @@ pub fn checkbox(
                 .color = th.color(.checkbox_mark, level),
             },
         },
-    });
+    }, .{ .part = .checkbox_mark, .width = mark_size, .height = mark_size, .min_height = mark_size, .icon_size = mark_size });
 
+    var label_idx = root_idx;
     if (props.label.len > 0) {
-        _ = try tree.createNode(root_idx, .{
+        label_idx = try skin.create(tree, th, root_idx, .{
             .id = "",
             .kind = .label,
             .pickable = false,
@@ -112,12 +117,11 @@ pub fn checkbox(
             .style = .{
                 .padding = 0,
                 .min_height = 16,
-                .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-                .text_color = th.color(if (props.disabled) .button_text_disabled else .checkbox_text, level),
-                .text_ref = theme.ref(if (props.disabled) .button_text_disabled else .checkbox_text, level),
+                .text_color = th.color(if (props.disabled) .checkbox_text_disabled else .checkbox_text, level),
+                .text_ref = theme.ref(if (props.disabled) .checkbox_text_disabled else .checkbox_text, level),
             },
-        });
+        }, .{ .part = .checkbox_label, .font = .font_medium });
     }
 
     const root_id = tree.idOf(root_idx).?;
@@ -136,6 +140,12 @@ pub fn checkbox(
         .level = level,
         .kind = .checkbox,
     };
+    try skin.dress(tree, root_idx, props.class, &.{
+        .{ root_idx, props.style.row },
+        .{ box_idx, props.style.box },
+        .{ mark_idx, props.style.mark },
+        .{ label_idx, if (props.label.len > 0) props.style.label else null },
+    });
     try sync.bind(mgr, th, tree, meta.root, .{ .toggle = meta });
     return meta;
 }
@@ -149,6 +159,10 @@ pub const RadioProps = struct {
     disabled: bool = false,
     auto_update: bool = true,
     tag: []const u8 = "",
+    /// Style class for the rules of `StyleSheet.setClass`.
+    class: []const u8 = "",
+    /// Look of this widget only.
+    style: ToggleStyle = .{},
     /// `null` sits one level above the surrounding container surface.
     level: ?theme.SurfaceLevel = null,
 };
@@ -162,7 +176,7 @@ pub fn radio(
     props: RadioProps,
 ) !ToggleVisualMeta {
     const level = props.level orelse theme.inheritedLevel(tree, parent);
-    const root_idx = try tree.createNode(parent, .{
+    const root_idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .focusable = true,
@@ -170,52 +184,45 @@ pub fn radio(
         .cursor = if (props.disabled) .default else .pointer,
         .style = .{
             .direction = .row,
-            .min_height = theme.Metrics.row_height,
             .padding = 0,
             .gap = 6,
             .align_items = .center,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{ .part = .radio, .min_height = .{ .metric = .row_height } });
     tree.nodes.items[root_idx].checked = props.checked;
 
-    const sz = theme.Metrics.radio_size;
-    const box_idx = try tree.createNode(root_idx, .{
+    const size: skin.Size = .{ .metric = .radio_size };
+    const box_idx = try skin.create(tree, th, root_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
         .style = .{
-            .width = sz,
-            .height = sz,
-            .min_height = sz,
             .padding = 4,
             .border_widths = .{ 2, 2, 2, 2 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(sz * 0.5),
             .bg_color = th.color(.radio_bg, level),
             .bg_ref = theme.ref(.radio_bg, level),
             .border_color = th.color(if (props.checked) .radio_mark else .radio_border, level),
             .border_ref = theme.ref(if (props.checked) .radio_mark else .radio_border, level),
         },
-    });
+    }, .{ .part = .radio_box, .width = size, .height = size, .min_height = size, .radius = .{ .metric = .radio_size, .scale = 0.5 } });
 
-    const mark_idx = try tree.createNode(box_idx, .{
+    const mark_size: skin.Size = .{ .metric = .radio_size, .add = -8 };
+    const mark_idx = try skin.create(tree, th, box_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
         .style = .{
-            .width = 10,
-            .height = 10,
-            .min_height = 10,
             .padding = 0,
             .visible = props.checked,
-            .corner_radii = rounded.RoundedCorners.all.toRadii(5.0),
             .bg_color = th.color(.radio_mark, level),
             .bg_ref = theme.ref(.radio_mark, level),
         },
-    });
+    }, .{ .part = .radio_mark, .width = mark_size, .height = mark_size, .min_height = mark_size, .radius = .{ .metric = .radio_size, .scale = 0.5, .add = -4 } });
 
+    var label_idx = root_idx;
     if (props.label.len > 0) {
-        _ = try tree.createNode(root_idx, .{
+        label_idx = try skin.create(tree, th, root_idx, .{
             .id = "",
             .kind = .label,
             .pickable = false,
@@ -223,12 +230,11 @@ pub fn radio(
             .style = .{
                 .padding = 0,
                 .min_height = 16,
-                .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-                .text_color = th.color(if (props.disabled) .button_text_disabled else .checkbox_text, level),
-                .text_ref = theme.ref(if (props.disabled) .button_text_disabled else .checkbox_text, level),
+                .text_color = th.color(if (props.disabled) .checkbox_text_disabled else .checkbox_text, level),
+                .text_ref = theme.ref(if (props.disabled) .checkbox_text_disabled else .checkbox_text, level),
             },
-        });
+        }, .{ .part = .radio_label, .font = .font_medium });
     }
 
     const root_id = tree.idOf(root_idx).?;
@@ -248,9 +254,21 @@ pub fn radio(
         .level = level,
         .kind = .radio,
     };
+    try skin.dress(tree, root_idx, props.class, &.{
+        .{ root_idx, props.style.row },
+        .{ box_idx, props.style.box },
+        .{ mark_idx, props.style.mark },
+        .{ label_idx, if (props.label.len > 0) props.style.label else null },
+    });
     try sync.bind(mgr, th, tree, meta.root, .{ .toggle = meta });
     return meta;
 }
+
+/// Looks of the parts of a `toggleSwitch`.
+pub const SwitchStyle = struct {
+    track: ?*const style.PartStyle = null,
+    knob: ?*const style.PartStyle = null,
+};
 
 /// Configuration properties for `toggleSwitch`.
 pub const ToggleSwitchProps = struct {
@@ -259,6 +277,10 @@ pub const ToggleSwitchProps = struct {
     disabled: bool = false,
     auto_update: bool = true,
     tag: []const u8 = "",
+    /// Style class for the rules of `StyleSheet.setClass`.
+    class: []const u8 = "",
+    /// Look of this widget only.
+    style: SwitchStyle = .{},
     /// `null` sits one level above the surrounding container surface.
     level: ?theme.SurfaceLevel = null,
 };
@@ -272,31 +294,25 @@ pub fn toggleSwitch(
     props: ToggleSwitchProps,
 ) !ToggleVisualMeta {
     const level = props.level orelse theme.inheritedLevel(tree, parent);
-    const w = theme.Metrics.toggle_width;
-    const h = theme.Metrics.toggle_height;
-    const root_idx = try tree.createNode(parent, .{
+    const w = th.metrics.toggle_width;
+    const root_idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .custom,
         .focusable = true,
         .disabled = props.disabled,
         .cursor = if (props.disabled) .default else .pointer,
         .style = .{
-            .width = w,
-            .height = h,
-            .min_height = h,
             .padding = 0,
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
             .bg_color = th.color(if (props.checked) .switch_bg_checked else .switch_bg, level),
             .bg_ref = theme.ref(if (props.checked) .switch_bg_checked else .switch_bg, level),
             .border_color = th.color(.switch_border, level),
             .border_ref = theme.ref(.switch_border, level),
         },
-    });
+    }, .{ .part = .switch_track, .width = .{ .metric = .toggle_width }, .height = .{ .metric = .toggle_height }, .min_height = .{ .metric = .toggle_height }, .radius = .{ .metric = .corner_radius } });
     tree.nodes.items[root_idx].checked = props.checked;
 
-    const slide_w = w * 0.5 - 2.0;
-    const slide_idx = try tree.createNode(root_idx, .{
+    const slide_idx = try skin.create(tree, th, root_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
@@ -304,15 +320,11 @@ pub fn toggleSwitch(
             .position = .absolute,
             .left = if (props.checked) w * 0.5 else 2.0,
             .top = 2.0,
-            .width = slide_w,
-            .height = h - 4.0,
-            .min_height = h - 4.0,
             .padding = 0,
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
             .bg_color = th.color(.switch_slide, level),
             .bg_ref = theme.ref(.switch_slide, level),
         },
-    });
+    }, .{ .part = .switch_knob, .width = .{ .metric = .toggle_width, .scale = 0.5, .add = -2 }, .height = .{ .metric = .toggle_height, .add = -4 }, .min_height = .{ .metric = .toggle_height, .add = -4 }, .radius = .{ .metric = .corner_radius } });
 
     tree.nodes.items[root_idx].role = .switch_control;
     const root_id = tree.idOf(root_idx).?;
@@ -331,6 +343,7 @@ pub fn toggleSwitch(
         .level = level,
         .kind = .toggle_switch,
     };
+    try skin.dress(tree, root_idx, props.class, &.{ .{ root_idx, props.style.track }, .{ slide_idx, props.style.knob } });
     try sync.bind(mgr, th, tree, meta.root, .{ .toggle = meta });
     return meta;
 }
@@ -344,56 +357,125 @@ pub fn syncToggleStyle(
     const r_idx = tree.resolveId(meta.root) orelse return;
     const b_idx = tree.resolveId(meta.box) orelse return;
     const m_idx = tree.resolveId(meta.mark) orelse return;
-    const root = tree.nodes.items[r_idx];
+    var s: skin.States = .of(&tree.nodes.items[r_idx]);
+    if (meta.kind == .disclosure) s.checked = tree.nodes.items[r_idx].expanded;
+    const hot = s.hovered and !s.disabled;
+    const level = meta.level;
 
-    const base_border = th.color(.checkbox_border, meta.level);
-    const hover_border = color_math.lighter(base_border, 0.28);
+    if (b_idx != r_idx) {
+        if (!skin.steady(tree, r_idx, s, 6)) {
+            skin.open(tree, r_idx);
+            skin.close(tree, r_idx, s);
+            skin.settle(tree, r_idx, 6);
+        }
+    }
+    // The mark is placed from the measured size of the box.
+    const track = tree.nodes.items[b_idx].layout;
+    const key = std.hash.int((@as(u64, @as(u32, @bitCast(track.width))) << 32) | @as(u32, @bitCast(track.height)));
+    if (!skin.steady(tree, b_idx, s, key) or !skin.steady(tree, m_idx, s, key)) {
+        skin.open(tree, b_idx);
+        skin.open(tree, m_idx);
+        switch (meta.kind) {
+            .checkbox => {
+                tree.setVisibility(m_idx, s.checked);
+                skin.paint(tree, b_idx, th, .bg, if (s.disabled)
+                    .checkbox_bg_disabled
+                else if (s.checked)
+                    (if (hot) .checkbox_bg_checked_hover else .checkbox_bg_checked)
+                else if (hot) .checkbox_bg_hover else .checkbox_bg, level);
+                skin.paint(tree, b_idx, th, .border, if (hot) .checkbox_border_hover else .checkbox_border, level);
+                tree.nodes.items[b_idx].style.border_widths = @splat(if (hot) 2 else 1);
+                fitInside(tree, b_idx, m_idx, 6);
+            },
+            .radio => {
+                tree.setVisibility(m_idx, s.checked);
+                skin.paint(tree, b_idx, th, .border, if (s.checked)
+                    (if (hot) .radio_mark_hover else .radio_mark)
+                else if (hot) .radio_border_hover else .radio_border, level);
+                tree.nodes.items[b_idx].style.border_widths = @splat(if (hot) 2 else 1);
+            },
+            .toggle_switch => {
+                skin.paint(tree, b_idx, th, .bg, if (s.disabled)
+                    .switch_bg_disabled
+                else if (s.checked)
+                    (if (hot) .switch_bg_checked_hover else .switch_bg_checked)
+                else if (hot) .switch_bg_hover else .switch_bg, level);
+                skin.paint(tree, b_idx, th, .border, if (hot) .switch_border_hover else .switch_border, level);
+                tree.nodes.items[b_idx].style.border_widths = @splat(if (hot) 2 else 1);
+                skin.paint(tree, m_idx, th, .bg, if (s.disabled) .switch_slide_disabled else .switch_slide, level);
+                const metrics = if (skin.of(tree, b_idx)) |own| &own.th.metrics else &th.metrics;
+                const w = if (track.width > 0) track.width else metrics.toggle_width;
+                const h = if (track.height > 0) track.height else metrics.toggle_height;
+                const knob = &tree.nodes.items[m_idx].style;
+                knob.width = @max(0, w * 0.5 - 2);
+                knob.height = @max(0, h - 4);
+                knob.min_height = @max(0, h - 4);
+                const left = if (s.checked) w * 0.5 else 2;
+                if (knob.left != left) {
+                    knob.left = left;
+                    tree.markLayoutDirty();
+                }
+            },
+            .disclosure => {
+                const node = &tree.nodes.items[m_idx];
+                const kind: graphics.IconKind = if (s.checked) .chevron_down else .chevron_right;
+                if (node.paint_extra == .icon and node.paint_extra.icon.kind != kind) {
+                    node.paint_extra.icon.kind = kind;
+                    tree.markPaintDirty();
+                }
+            },
+        }
+        if (meta.kind != .disclosure and (s.checked or s.disabled)) skin.emphasize(tree, b_idx, &.{ .bg, .border });
+        if (s.disabled) skin.emphasize(tree, m_idx, &.{.bg});
+        skin.close(tree, b_idx, s);
+        skin.close(tree, m_idx, s);
+        skin.settle(tree, b_idx, key);
+        skin.settle(tree, m_idx, key);
+    }
 
-    switch (meta.kind) {
-        .checkbox => {
-            tree.setVisibility(m_idx, root.checked);
-            const bg = th.color(
-                if (root.disabled) .checkbox_bg_disabled else if (root.checked) .checkbox_bg_checked else .checkbox_bg,
-                meta.level,
-            );
-            tree.nodes.items[b_idx].style.bg_color = if (!root.disabled and root.hovered) color_math.lighter(bg, 0.08) else bg;
-            tree.nodes.items[b_idx].style.border_color = if (!root.disabled and root.hovered) hover_border else base_border;
-            tree.nodes.items[b_idx].style.border_widths = if (!root.disabled and root.hovered) .{ 2, 2, 2, 2 } else .{ 1, 1, 1, 1 };
-        },
-        .radio => {
-            tree.setVisibility(m_idx, root.checked);
-            const rb = th.color(if (root.checked) .radio_mark else .radio_border, meta.level);
-            tree.nodes.items[b_idx].style.border_color = if (!root.disabled and root.hovered) color_math.lighter(rb, 0.25) else rb;
-            tree.nodes.items[b_idx].style.border_widths = if (!root.disabled and root.hovered) .{ 2, 2, 2, 2 } else .{ 1, 1, 1, 1 };
-        },
-        .toggle_switch => {
-            const w = theme.Metrics.toggle_width;
-            const bg = th.color(
-                if (root.disabled) .checkbox_bg_disabled else if (root.checked) .switch_bg_checked else .switch_bg,
-                meta.level,
-            );
-            tree.nodes.items[b_idx].style.bg_color = if (!root.disabled and root.hovered) color_math.lighter(bg, 0.08) else bg;
-            tree.nodes.items[b_idx].style.border_color = if (!root.disabled and root.hovered) hover_border else base_border;
-            tree.nodes.items[b_idx].style.border_widths = if (!root.disabled and root.hovered) .{ 2, 2, 2, 2 } else .{ 1, 1, 1, 1 };
-            tree.nodes.items[m_idx].style.left = if (root.checked) w * 0.5 else 2.0;
-            tree.nodes.items[m_idx].style.bg_color = if (root.disabled)
-                th.color(.button_text_disabled, meta.level)
-            else
-                th.color(.switch_slide, meta.level);
-        },
-        .disclosure => {
-            if (tree.nodes.items[m_idx].paint_extra == .icon) {
-                tree.nodes.items[m_idx].paint_extra.icon.kind = if (root.expanded) .chevron_down else .chevron_right;
-            }
-        },
+    for (0..tree.nodes.items[r_idx].children.items.len) |i| {
+        const child = tree.nodes.items[r_idx].children.items[i];
+        if (tree.nodes.items[child].kind != .label) continue;
+        if (skin.steady(tree, child, s, 6)) continue;
+        skin.open(tree, child);
+        if (meta.kind != .disclosure) {
+            skin.paint(tree, child, th, .text, if (s.disabled) .checkbox_text_disabled else .checkbox_text, level);
+            if (s.disabled) skin.emphasize(tree, child, &.{.text});
+        }
+        skin.close(tree, child, s);
+        skin.settle(tree, child, 6);
     }
 }
+
+/// Keeps a square mark `margin` smaller than the box around it, once the box has a size.
+fn fitInside(tree: *ui_core.UiTree, box: usize, mark: usize, margin: f32) void {
+    const size = @min(tree.nodes.items[box].layout.width, tree.nodes.items[box].layout.height) - margin;
+    if (size <= 0) return;
+    const node = &tree.nodes.items[mark];
+    node.style.width = size;
+    node.style.height = size;
+    node.style.min_height = size;
+    if (node.paint_extra == .icon) node.paint_extra.icon.size = size;
+}
+
+/// Looks of the parts of an `accordion`.
+pub const AccordionStyle = struct {
+    frame: ?*const style.PartStyle = null,
+    header: ?*const style.PartStyle = null,
+    icon: ?*const style.PartStyle = null,
+    title: ?*const style.PartStyle = null,
+    body: ?*const style.PartStyle = null,
+};
 
 /// Configuration properties for `disclosureToggle` and `accordion`.
 pub const AccordionProps = struct {
     title: []const u8 = "",
     expanded: bool = true,
     tag: []const u8 = "",
+    /// Style class for the rules of `StyleSheet.setClass`.
+    class: []const u8 = "",
+    /// Look of this widget only.
+    style: AccordionStyle = .{},
     /// `null` sits one level above the surrounding container surface.
     level: ?theme.SurfaceLevel = null,
 };
@@ -416,25 +498,23 @@ pub fn disclosureToggle(
     tag: []const u8,
     level: theme.SurfaceLevel,
 ) !ToggleVisualMeta {
-    const root_idx = try tree.createNode(parent, .{
+    const root_idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .focusable = true,
         .cursor = .pointer,
         .style = .{
             .direction = .row,
-            .min_height = theme.Metrics.row_height,
             .padding_edges = ui_core.Edges.xy(6, 4),
             .gap = 6,
             .align_items = .center,
             .bg_color = th.color(.subpane_header_bg, level),
             .bg_ref = theme.ref(.subpane_header_bg, level),
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .disclosure, .min_height = .{ .metric = .row_height }, .radius = .{ .metric = .corner_radius } });
     tree.nodes.items[root_idx].expanded = expanded;
 
-    const icon_idx = try tree.createNode(root_idx, .{
+    const icon_idx = try skin.create(tree, th, root_idx, .{
         .id = "",
         .kind = .custom,
         .style = .{
@@ -452,22 +532,21 @@ pub fn disclosureToggle(
                 .color = th.color(.text_main, level),
             },
         },
-    });
+    }, .{ .part = .disclosure_icon });
 
     if (label_text.len > 0) {
-        _ = try tree.createNode(root_idx, .{
+        _ = try skin.create(tree, th, root_idx, .{
             .id = "",
             .kind = .label,
             .text = label_text,
             .style = .{
                 .padding = 0,
                 .min_height = 16,
-                .font_scale = theme.Metrics.font_medium,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, level),
                 .text_ref = theme.ref(.text_main, level),
             },
-        });
+        }, .{ .part = .disclosure_label, .font = .font_medium });
     }
 
     const root_id = tree.idOf(root_idx).?;
@@ -498,7 +577,7 @@ pub fn accordion(
     props: AccordionProps,
 ) !AccordionHandles {
     const level = props.level orelse theme.inheritedLevel(tree, parent);
-    const outer = try tree.createNode(parent, .{
+    const outer = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -508,13 +587,12 @@ pub fn accordion(
             .border_color = th.color(.group_border, level),
             .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
             .bg_color = th.color(.group_bg, level),
             .bg_ref = theme.ref(.group_bg, level),
         },
-    });
+    }, .{ .part = .accordion, .radius = .{ .metric = .corner_radius } });
 
-    const body = try tree.createNode(outer, .{
+    const body = try skin.create(tree, th, outer, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -524,7 +602,7 @@ pub fn accordion(
             .visible = props.expanded,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{ .part = .accordion_body });
 
     // Insert disclosure header before body by creating it and swapping child order.
     const meta = try disclosureToggle(
@@ -545,6 +623,16 @@ pub fn accordion(
         children.items[1] = tmp;
     }
 
+    const header = tree.resolveId(meta.root).?;
+    const mark = tree.resolveId(meta.mark).?;
+    const title = if (props.title.len > 0) tree.nodes.items[header].children.items[1] else header;
+    try skin.dress(tree, outer, props.class, &.{
+        .{ outer, props.style.frame },
+        .{ header, props.style.header },
+        .{ mark, props.style.icon },
+        .{ title, if (props.title.len > 0) props.style.title else null },
+        .{ body, props.style.body },
+    });
     return .{ .meta = meta, .body = body };
 }
 
@@ -569,7 +657,7 @@ pub fn toggleGroup(
     level: theme.SurfaceLevel,
 ) !ToggleGroupHandles {
     if (labels.len > 16) return error.TooManyItems;
-    const root = try tree.createNode(parent, .{
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -581,26 +669,23 @@ pub fn toggleGroup(
             .border_color = th.color(.field_border, level),
             .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .toggle_group, .radius = .{ .metric = .corner_radius } });
     var handles = ToggleGroupHandles{ .root = root, .level = level };
     const n = labels.len;
     handles.count = n;
     for (0..n) |i| {
         const on = if (i < initial_active.len) initial_active[i] else false;
         handles.active[i] = on;
-        const seg = try tree.createNode(root, .{
+        const seg = try skin.create(tree, th, root, .{
             .id = "",
             .kind = .button,
             .text = labels[i],
             .focusable = true,
             .cursor = .pointer,
             .style = .{
-                .min_height = theme.Metrics.row_height - 2,
                 .padding_edges = ui_core.Edges.xy(8, 3),
                 .text_align = .center,
-                .font_scale = theme.Metrics.font_small,
                 .bg_color = th.color(if (on) .button_primary_bg else .button_bg, level),
                 .bg_ref = theme.ref(if (on) .button_primary_bg else .button_bg, level),
                 .text_color = th.color(if (on) .button_primary_text else .button_text, level),
@@ -608,9 +693,8 @@ pub fn toggleGroup(
                 .border_color = th.color(if (on) .focus_ring else .field_border, level),
                 .border_ref = theme.ref(if (on) .focus_ring else .field_border, level),
                 .border_widths = .{ 1, 1, 1, 1 },
-                .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
             },
-        });
+        }, .{ .part = .toggle_item, .min_height = .{ .metric = .row_height, .add = -2 }, .font = .font_small, .radius = .{ .metric = .corner_radius } });
         tree.nodes.items[seg].selected = on;
         const sid = tree.idOf(seg).?;
         handles.items[i] = sid;
@@ -637,23 +721,17 @@ pub fn syncToggleGroup(
         }
     }
     for (0..tg.count) |i| {
-        if (tg.items[i]) |sid| {
-            if (tree.resolveId(sid)) |idx| {
-                const on = tg.active[i];
-                const hov = tree.nodes.items[idx].hovered;
-                tree.nodes.items[idx].selected = on;
-                tree.nodes.items[idx].style.bg_color = if (on)
-                    th.color(if (hov) .button_primary_bg_hover else .button_primary_bg, tg.level)
-                else
-                    th.color(if (hov) .button_bg_hover else .button_bg, tg.level);
-                tree.nodes.items[idx].style.text_color = th.color(if (on) .button_primary_text else .button_text, tg.level);
-                tree.nodes.items[idx].style.border_color = if (on)
-                    th.color(.focus_ring, tg.level)
-                else if (hov)
-                    color_math.lighter(th.color(.field_border, tg.level), 0.25)
-                else
-                    th.color(.field_border, tg.level);
-            }
-        }
+        const idx = tree.resolveId(tg.items[i] orelse continue) orelse continue;
+        const on = tg.active[i];
+        tree.nodes.items[idx].selected = on;
+        const s: skin.States = .of(&tree.nodes.items[idx]);
+        skin.open(tree, idx);
+        skin.paint(tree, idx, th, .bg, if (on)
+            (if (s.hovered) .button_primary_bg_hover else .button_primary_bg)
+        else if (s.hovered) .button_bg_hover else .button_bg, tg.level);
+        skin.paint(tree, idx, th, .text, if (on) .button_primary_text else .button_text, tg.level);
+        skin.paint(tree, idx, th, .border, if (on) .focus_ring else if (s.hovered) .field_border_hover else .field_border, tg.level);
+        if (on) skin.emphasize(tree, idx, &.{ .bg, .text, .border });
+        skin.close(tree, idx, s);
     }
 }

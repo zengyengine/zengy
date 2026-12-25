@@ -125,7 +125,15 @@ pub const PbrRenderer = struct {
     prism_graph_last_pass: ?prism.PassKind = null,
     view_renderers: std.ArrayList(*PbrRenderer) = .empty,
     active_view_renderer: ?*PbrRenderer = null,
+    /// Camera drawn by this renderer itself; null until the first frame and after an idle release. Every other
+    /// active camera has an entry in `view_renderers`.
     primary_camera_key: ?u64 = null,
+    /// Consecutive frames in which other cameras rendered and the primary camera did not.
+    primary_idle_frames: u32 = 0,
+    /// Submissions begun so far on the owner; stamps `submission_order` of each view.
+    submission_count: u64 = 0,
+    /// Position of this view's latest submission. Views draw in this order, which is the camera order.
+    submission_order: u64 = 0,
     rendering_view_renderer: ?*PbrRenderer = null,
 
     // Fullscreen pass uniform bind groups over the ring.
@@ -755,11 +763,7 @@ pub const PbrRenderer = struct {
     fn detachPrismService(self: *PbrRenderer, service: *prism.PrismService) void {
         if (self.prism_service != service) return;
         for (self.view_renderers.items) |view_renderer| view_renderer.detachPrismService(service);
-        if (self.prism_view) |view| {
-            service.history.removeView(view);
-            _ = service.views.destroyView(view);
-        }
-        self.prism_view = null;
+        self.releasePrismView();
         self.prism_service = null;
     }
 
@@ -1096,14 +1100,16 @@ pub const PbrRenderer = struct {
     }
 
     fn getViewRenderer(self: *PbrRenderer, camera_key: u64) !*PbrRenderer {
+        if (self.primary_camera_key == camera_key) return self;
+        for (self.view_renderers.items) |view_renderer| {
+            if (view_renderer.frame_data.camera_key == camera_key) return view_renderer;
+        }
         if (self.primary_camera_key == null) {
             self.primary_camera_key = camera_key;
             return self;
         }
-        if (self.primary_camera_key.? == camera_key) return self;
-        for (self.view_renderers.items) |view_renderer| {
-            if (view_renderer.frame_data.camera_key == camera_key) return view_renderer;
-        }
+        // The primary camera may still submit later in this frame, so whether this one replaces it is only known
+        // when the frame renders (see `reclaimIdlePrimary`).
         const view_renderer = try self.allocator.create(PbrRenderer);
         errdefer self.allocator.destroy(view_renderer);
         view_renderer.* = try PbrRenderer.init(self.allocator, self.base);
@@ -1124,17 +1130,106 @@ pub const PbrRenderer = struct {
                 index += 1;
                 continue;
             }
-            if (self.prism_service) |service| view_renderer.detachPrismService(service);
-            _ = self.view_renderers.orderedRemove(index);
-            view_renderer.deinit();
-            self.allocator.destroy(view_renderer);
+            self.destroyViewRenderer(index);
         }
+    }
+
+    fn destroyViewRenderer(self: *PbrRenderer, index: usize) void {
+        const view_renderer = self.view_renderers.orderedRemove(index);
+        if (self.active_view_renderer == view_renderer) self.active_view_renderer = null;
+        if (self.prism_service) |service| view_renderer.detachPrismService(service);
+        view_renderer.deinit();
+        self.allocator.destroy(view_renderer);
+    }
+
+    /// Frames the primary camera may miss while others render before its GPU resources are released.
+    const primary_idle_release_frames = 120;
+
+    /// Puts the primary renderer to use when its camera is gone. Runs once every camera of the frame has submitted,
+    /// after pruning, so all remaining child views are active.
+    ///
+    /// A camera that appeared this frame takes the renderer over at once: it has no GPU state yet, and reuses the
+    /// primary's pipelines, targets and environment maps. Cameras that already have a renderer keep it; the primary
+    /// then waits through short absences and finally releases its GPU memory until a new camera needs it.
+    fn reclaimIdlePrimary(self: *PbrRenderer, device: gpu.GpuDevice) !void {
+        if (self.frame_active or self.view_renderers.items.len == 0) {
+            self.primary_idle_frames = 0;
+            return;
+        }
+        for (self.view_renderers.items, 0..) |view_renderer, index| {
+            if (view_renderer.gpu == null) return self.adoptSubmission(index);
+        }
+        if (self.primary_camera_key == null) return;
+        self.primary_idle_frames += 1;
+        if (self.primary_idle_frames < primary_idle_release_frames) return;
+        self.resetCameraState();
+        self.releaseGpu(device);
+        self.primary_camera_key = null;
+        self.primary_idle_frames = 0;
+    }
+
+    /// Per-frame submission state written between `beginPbrFrame` and `endPbrFrame`. Its slices point into its own
+    /// lists or at caller memory, so moving all of it together keeps them valid.
+    const submission_fields = [_][]const u8{
+        "queued_draws",
+        "shadow_casters",
+        "draw_custom_data",
+        "shadow_caster_custom_data",
+        "draw_custom_bindings_pool",
+        "draw_custom_resources_pool",
+        "morph_weight_data",
+        "dir_lights_copy",
+        "point_lights_copy",
+        "spot_lights_copy",
+        "rect_lights_copy",
+        "reflection_probes_copy",
+        "frame_data",
+        "frame_active",
+        "submission_order",
+    };
+
+    /// Moves the submission of child view `index`, which never rendered, into this idle renderer and drops the child.
+    fn adoptSubmission(self: *PbrRenderer, index: usize) !void {
+        const view_renderer = self.view_renderers.items[index];
+        // Both renderers share one allocator, so the dispatches change owner by moving.
+        try self.queued_compute_dispatches.appendSlice(self.allocator, view_renderer.queued_compute_dispatches.items);
+        view_renderer.queued_compute_dispatches.clearRetainingCapacity();
+        self.resetCameraState();
+        inline for (submission_fields) |name| {
+            std.mem.swap(@FieldType(PbrRenderer, name), &@field(self, name), &@field(view_renderer, name));
+        }
+        self.primary_camera_key = self.frame_data.camera_key;
+        self.primary_idle_frames = 0;
+        self.destroyViewRenderer(index);
+    }
+
+    /// Forgets everything accumulated for the previous camera: temporal histories, shadow caches, volumetric light
+    /// slots and the Prism view. Pipelines, targets and environment maps do not depend on the camera and stay.
+    fn resetCameraState(self: *PbrRenderer) void {
+        self.invalidateRecordedFrame();
+        self.model_history.clearRetainingCapacity();
+        self.joint_history.clearRetainingCapacity();
+        self.morph_history.clearRetainingCapacity();
+        self.vol_sp_fader.reset();
+        self.vol_pt_fader.reset();
+        self.releasePrismView();
+    }
+
+    fn releasePrismView(self: *PbrRenderer) void {
+        const service = self.prism_service orelse return;
+        if (self.prism_view) |view| {
+            service.history.removeView(view);
+            _ = service.views.destroyView(view);
+        }
+        self.prism_view = null;
     }
 
     fn beginPbrFrame(raw: *anyopaque, data: *const pbr.ExtractedPbrFrame) anyerror!void {
         const owner: *PbrRenderer = @ptrCast(@alignCast(raw));
         const self = try owner.getViewRenderer(data.camera_key);
         owner.active_view_renderer = self;
+        owner.submission_count += 1;
+        self.submission_order = owner.submission_count;
         try self.beginPbrFrameDirect(data);
     }
 
@@ -3677,33 +3772,34 @@ pub const PbrRenderer = struct {
 
     pub fn render(self: *PbrRenderer, input: *frame.FrameInput) !void {
         self.pruneInactiveViewRenderers();
+        try self.reclaimIdlePrimary(input.device);
         // Release needs the device even when no view is active.
         self.device = input.device;
         return self.renderViews(input);
     }
 
+    /// Returns the active view submitted first after `last_order`, so later cameras draw over earlier ones.
+    fn nextSubmittedView(self: *PbrRenderer, last_order: u64) ?*PbrRenderer {
+        var next: ?*PbrRenderer = if (self.frame_active and self.submission_order > last_order) self else null;
+        for (self.view_renderers.items) |view_renderer| {
+            if (!view_renderer.frame_active or view_renderer.submission_order <= last_order) continue;
+            if (next == null or view_renderer.submission_order < next.?.submission_order) next = view_renderer;
+        }
+        return next;
+    }
+
     fn renderAllViews(self: *PbrRenderer, input: *frame.FrameInput) !void {
-        if (self.view_renderers.items.len == 0) {
+        const origin = self.frame_data.viewport_origin;
+        // A lone camera fills the target, unless its viewport is offset inside it.
+        if (self.view_renderers.items.len == 0 and (input.output_viewport != null or (origin[0] == 0 and origin[1] == 0))) {
             self.rendering_view_renderer = self;
             defer self.rendering_view_renderer = null;
             return self.renderView(input);
         }
         defer self.rendering_view_renderer = null;
-        if (self.frame_active) {
-            self.rendering_view_renderer = self;
-            var primary_input = input.*;
-            const extent = if (primary_input.output_viewport == null and self.frame_data.viewport_origin[0] == 0 and self.frame_data.viewport_origin[1] == 0)
-                [2]u32{ input.target.width, input.target.height }
-            else
-                self.frame_data.viewport_size;
-            primary_input.render_extent = extent;
-            primary_input.output_viewport = .{ .x = self.frame_data.viewport_origin[0], .y = self.frame_data.viewport_origin[1], .width = extent[0], .height = extent[1] };
-            try self.renderView(&primary_input);
-            input.color_target_used = primary_input.color_target_used;
-            if (primary_input.captured) |captured| input.captured = captured;
-        }
-        for (self.view_renderers.items) |view_renderer| {
-            if (!view_renderer.frame_active) continue;
+        var last_order: u64 = 0;
+        while (self.nextSubmittedView(last_order)) |view_renderer| {
+            last_order = view_renderer.submission_order;
             const viewport = if (input.output_viewport == null and
                 view_renderer.frame_data.viewport_origin[0] == 0 and
                 view_renderer.frame_data.viewport_origin[1] == 0)

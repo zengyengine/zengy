@@ -33,4 +33,4 @@ Resolve their actual revisions from the consumer lockfile before reading these s
 
 ## Working procedure and verification
 
-Read interfaces and capabilities before choosing methods. Check units, collision masks, body lifetime, fixed-step synchronization, event ordering and query filters. Use mock tests and validate actual Jolt separately. Physics core must remain independent of backends.
+Read interfaces and capabilities before choosing methods. Check units, collision masks, body lifetime, fixed-step synchronization, event ordering and query filters. Use mock tests and validate actual Jolt separately. Physics core must remain independent of backends. Physics posts at most `PhysicsConfig.max_bus_events` events per frame on the `EventBus` (half of its capacity by default); a system that needs every contact reads `PhysicsService.tickEvents` in `physics.after_step` on each fixed step.
