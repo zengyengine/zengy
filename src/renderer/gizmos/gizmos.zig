@@ -91,6 +91,39 @@ pub fn axisDragFromViewport(cam: camera.Camera, axis_origin: [3]f32, axis_dir: [
     return axisDragDelta(axis_origin, axis_dir, .{ r0.origin, r0.direction }, .{ r1.origin, r1.direction });
 }
 
+/// Drag state for one axis handle. The host calls `begin` on press, `update` on each pointer move with the active
+/// camera, and `end` on release. `update` returns the object's new coordinate along the unit axis, measured from
+/// `origin`, so the host sets its position to `origin + coordinate * unit_axis`.
+pub const AxisDrag = struct {
+    origin: [3]f32 = .{ 0, 0, 0 },
+    axis: [3]f32 = .{ 1, 0, 0 },
+    start_px: [2]f32 = .{ 0, 0 },
+    start_coordinate: f32 = 0,
+    active: bool = false,
+
+    /// Starts a drag at `pointer_px`. `coordinate` is the object's current position along the unit axis.
+    pub fn begin(self: *AxisDrag, origin: [3]f32, axis: [3]f32, pointer_px: [2]f32, coordinate: f32) void {
+        self.origin = origin;
+        self.axis = axis;
+        self.start_px = pointer_px;
+        self.start_coordinate = if (std.math.isFinite(coordinate)) coordinate else 0;
+        self.active = true;
+    }
+
+    /// The object's new coordinate for `pointer_px`. Null when no drag is active, or when the pointer cannot be
+    /// unprojected or its ray is parallel to the axis, in which case the host keeps the last good position.
+    pub fn update(self: *const AxisDrag, cam: camera.Camera, pointer_px: [2]f32) ?f32 {
+        if (!self.active) return null;
+        const delta = axisDragFromViewport(cam, self.origin, self.axis, self.start_px, pointer_px) orelse return null;
+        return self.start_coordinate + delta;
+    }
+
+    /// Ends the drag. Later `update` calls return null until `begin` runs again.
+    pub fn end(self: *AxisDrag) void {
+        self.active = false;
+    }
+};
+
 pub const TransformGizmoMode = enum {
     translate,
     rotate,

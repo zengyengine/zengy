@@ -274,3 +274,34 @@ test "axis drag through a camera moves along the axis in the direction of the po
     // An axis that points at the camera is parallel to the centre ray, so the drag has no answer.
     try std.testing.expect(gizmos.axisDragFromViewport(cam, .{ 0, 0, 0 }, .{ 0, 0, 1 }, center, right) == null);
 }
+
+test "AxisDrag keeps the start coordinate, follows the pointer, and stops after end" {
+    const allocator = std.testing.allocator;
+    var app = engine.App.init(allocator, .{});
+    defer app.deinit();
+    try app.registerModule(camera.module());
+    try app.initialize();
+
+    const cam_e = try app.world.spawn();
+    try app.world.set(cam_e, camera.Camera, .{ .order = 0, .viewport = .{ .physical_size = .{ 800, 600 } } });
+    try app.world.set(cam_e, camera.Projection, .{ .perspective = .{ .fov_rad = std.math.pi / 3.0, .near = 0.1, .far = 100.0 } });
+    try app.world.set(cam_e, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+    try app.tick(1.0 / 60.0);
+    const cam = app.world.get(cam_e, camera.Camera).?.*;
+
+    var drag = gizmos.AxisDrag{};
+    const center = [2]f32{ 400, 300 };
+    try std.testing.expectEqual(@as(?f32, null), drag.update(cam, center));
+
+    // The object sits at x = 2 when the drag starts, so no movement keeps it there.
+    drag.begin(.{ 0, 0, 0 }, .{ 1, 0, 0 }, center, 2.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 2), drag.update(cam, center).?, 1e-4);
+
+    // Dragging right moves the coordinate up. The drag stays relative to the start, not to the last frame.
+    const moved = drag.update(cam, .{ 450, 300 }).?;
+    try std.testing.expect(moved > 2.0);
+    try std.testing.expectApproxEqAbs(moved, drag.update(cam, .{ 450, 300 }).?, 1e-6);
+
+    drag.end();
+    try std.testing.expectEqual(@as(?f32, null), drag.update(cam, .{ 450, 300 }));
+}
