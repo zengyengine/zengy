@@ -1413,8 +1413,9 @@ pub const TypeRegistry = struct {
             entry.value_ptr.* = existing;
         }
         errdefer {
-            for (spawned_entities.items) |entity| _ = world.despawn(entity) catch {};
+            // Truncate first: a despawn can drop references, so the original count only holds before it.
             world.pending_entity_references.items.len = original_pending_count;
+            for (spawned_entities.items) |entity| _ = world.despawn(entity) catch {};
         }
 
         // Pass 1: allocate all entities and build persistent identity maps.

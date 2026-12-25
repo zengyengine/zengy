@@ -3586,3 +3586,64 @@ test "setRaw accepts component bytes that live in the same pool" {
     try world.setRaw(first, tid, world.getRawConst(first, tid).?);
     try testing.expectEqualSlices(u8, &pattern, world.getRawConst(first, tid).?);
 }
+
+const PendingLink = struct { to: engine.EntityHandle = .{ .index = 0, .generation = 0 } };
+
+fn pendingLinkRef(world: *const engine.World, owner: engine.EntityHandle, target: engine.EntityHandle, type_id: engine.ComponentTypeId, offset: usize) engine.World.PendingEntityReference {
+    return .{ .owner_guid = world.getGuid(owner).?, .target_guid = world.getGuid(target).?, .component_type_id = type_id, .field_offset = offset };
+}
+
+test "an invalid pending reference is dropped and does not block the others" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    const tid = try world.registerComponent(PendingLink);
+    const bare = try world.spawn();
+    const owner = try world.spawn();
+    const target = try world.spawn();
+    try world.set(owner, PendingLink, .{});
+    try world.appendPendingEntityReferences(&.{
+        pendingLinkRef(&world, bare, target, tid, 0),
+        pendingLinkRef(&world, owner, target, tid, @sizeOf(PendingLink)),
+        pendingLinkRef(&world, owner, target, tid, 0),
+    });
+
+    try testing.expectEqual(@as(usize, 1), try world.resolvePendingEntityReferences());
+    try testing.expectEqual(target, world.getConst(owner, PendingLink).?.to);
+    try testing.expectEqual(@as(usize, 0), world.pending_entity_references.items.len);
+    try testing.expectEqual(@as(u64, 2), world.dropped_entity_references);
+}
+
+test "despawning a visible owner forgets its pending references and a hidden owner keeps them" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    const tid = try world.registerComponent(PendingLink);
+    var gate: engine.VisibilityGate = .{};
+    const dead = try world.spawn();
+    const streamed = try world.spawnGated(&gate);
+    gate.setActive(true);
+    const target = try world.spawn();
+    const target_guid = world.getGuid(target).?;
+    const streamed_guid = world.getGuid(streamed).?;
+    try world.appendPendingEntityReferences(&.{
+        pendingLinkRef(&world, dead, target, tid, 0),
+        pendingLinkRef(&world, streamed, target, tid, 0),
+    });
+
+    _ = try world.despawn(dead);
+    try testing.expectEqual(@as(usize, 1), world.pending_entity_references.items.len);
+    // A region hides its entities before it unloads them, and they come back with the same GUID.
+    gate.setActive(false);
+    _ = try world.despawn(streamed);
+    try testing.expectEqual(target_guid, world.pendingEntityReference(streamed_guid, tid, 0).?);
+
+    const returned = try world.spawnGated(&gate);
+    gate.setActive(true);
+    try world.set(returned, PendingLink, .{});
+    try world.restoreGuids(&.{.{ .entity = returned, .guid = streamed_guid }}, null);
+    try testing.expectEqual(@as(usize, 1), try world.resolvePendingEntityReferences());
+    try testing.expectEqual(target, world.getConst(returned, PendingLink).?.to);
+
+    try world.appendPendingEntityReferences(&.{pendingLinkRef(&world, returned, target, tid, 0)});
+    world.destroyEntities();
+    try testing.expectEqual(@as(usize, 0), world.pending_entity_references.items.len);
+}
