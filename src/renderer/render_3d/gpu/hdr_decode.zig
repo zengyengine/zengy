@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const image_decode = @import("image_decode.zig");
+const image_encode = @import("image_encode.zig");
 
 /// Linear RGB float image decoded from a Radiance file, row 0 at the top.
 pub const HdrImage = struct {
@@ -238,4 +239,68 @@ test "malformed Radiance files are rejected" {
     try bytes.appendSlice(a, "#?RGBE\n\n-Y 1 +X 8\n");
     try bytes.appendSlice(a, &.{ 2, 2, 0, 8, 128 + 16, 9 });
     try std.testing.expectError(error.InvalidHdrScanline, decodeHdr(a, bytes.items));
+}
+
+/// Maps a linear HDR image to RGBA8 for the texture upload path, which has no float textures yet. Each channel
+/// goes through Reinhard `v / (1 + v)` and then gamma 1/2.2, and alpha is 255. Non-finite and negative inputs
+/// map to 0. Tone mapping is lossy, so an environment map that needs its radiance kept must wait for float uploads.
+pub fn toneMapRgba8(allocator: std.mem.Allocator, hdr: HdrImage) !image_decode.DecodedImage {
+    const count = @as(usize, hdr.width) * hdr.height;
+    const pixels = try allocator.alloc(u8, count * 4);
+    errdefer allocator.free(pixels);
+    for (0..count) |i| {
+        for (0..3) |c| {
+            const v = hdr.pixels[i * 3 + c];
+            const linear = if (std.math.isFinite(v) and v > 0) v / (1.0 + v) else 0.0;
+            const encoded = std.math.pow(f32, linear, 1.0 / 2.2);
+            pixels[i * 4 + c] = @intFromFloat(@round(std.math.clamp(encoded, 0.0, 1.0) * 255.0));
+        }
+        pixels[i * 4 + 3] = 255;
+    }
+    return .{ .width = hdr.width, .height = hdr.height, .pixels = pixels };
+}
+
+/// Decodes any image the texture loader accepts. Radiance HDR files (`#?` signature) are tone-mapped to RGBA8 with
+/// `toneMapRgba8`. Every other format goes to `image_decode.decodeImage`.
+pub fn decodeImageForUpload(allocator: std.mem.Allocator, bytes: []const u8) !image_decode.DecodedImage {
+    if (std.mem.startsWith(u8, bytes, "#?")) {
+        const hdr = try decodeHdr(allocator, bytes);
+        defer hdr.deinit(allocator);
+        return toneMapRgba8(allocator, hdr);
+    }
+    return image_decode.decodeImage(allocator, bytes);
+}
+
+test "tone mapping gives zero for black, mid grey for radiance one, and near white for bright values" {
+    const a = std.testing.allocator;
+    const hdr = HdrImage{
+        .width = 3,
+        .height = 1,
+        .pixels = @constCast(&[_]f32{ 0, 0, 0, 1, 1, 1, 1000, 1000, 1000 }),
+    };
+    const rgba = try toneMapRgba8(a, .{ .width = hdr.width, .height = hdr.height, .pixels = hdr.pixels });
+    defer rgba.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, rgba.pixels[0..4]);
+    // v = 1 maps to 0.5 linear, which is about 186 after gamma 1/2.2.
+    try std.testing.expectApproxEqAbs(@as(f32, 186), @as(f32, @floatFromInt(rgba.pixels[4])), 1.0);
+    // 1000 maps to 0.999 linear: the red channel of the third pixel saturates.
+    try std.testing.expectEqual(@as(u8, 255), rgba.pixels[8]);
+}
+
+test "decodeImageForUpload converts a Radiance file and still decodes PNG through image_decode" {
+    const a = std.testing.allocator;
+    const px = [_][4]u8{ .{ 128, 0, 0, 136 }, .{ 0, 0, 0, 0 } };
+    const bytes = try encodeFlat(a, 2, 1, &px);
+    defer a.free(bytes);
+    const rgba = try decodeImageForUpload(a, bytes);
+    defer rgba.deinit(a);
+    try std.testing.expectEqual(@as(u32, 2), rgba.width);
+    try std.testing.expectEqual(@as(u8, 255), rgba.pixels[3]);
+    try std.testing.expectEqual(@as(u8, 0), rgba.pixels[4]);
+
+    const png = try image_encode.encodePngRgba8(a, 1, 1, &.{ 9, 8, 7, 255 });
+    defer a.free(png);
+    const from_png = try decodeImageForUpload(a, png);
+    defer from_png.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 9, 8, 7, 255 }, from_png.pixels);
 }

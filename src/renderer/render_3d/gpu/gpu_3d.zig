@@ -170,7 +170,7 @@ pub const GltfGpuAdapter = struct {
             return 0;
         };
 
-        const decoded = image_decode.decodeImage(self.graphics_svc.textures.allocator, bytes) catch |err| {
+        const decoded = hdr_decode.decodeImageForUpload(self.graphics_svc.textures.allocator, bytes) catch |err| {
             std.log.warn(
                 "Failed to decode glTF image (name={s}, mime={s}, uri={s}, color_space={s}): {s}",
                 .{
