@@ -247,3 +247,30 @@ test "axis drag maps pointer rays to a signed distance along the axis" {
     try std.testing.expect(gizmos.axisDragDelta(origin, x_axis, start, .{ .{ 0, 1, 0 }, .{ 1, 0, 0 } }) == null);
     try std.testing.expect(gizmos.axisDragDelta(origin, .{ 0, 0, 0 }, start, now) == null);
 }
+
+test "axis drag through a camera moves along the axis in the direction of the pointer" {
+    const allocator = std.testing.allocator;
+    var app = engine.App.init(allocator, .{});
+    defer app.deinit();
+    try app.registerModule(camera.module());
+    try app.initialize();
+
+    const cam_e = try app.world.spawn();
+    try app.world.set(cam_e, camera.Camera, .{ .order = 0, .viewport = .{ .physical_size = .{ 800, 600 } } });
+    try app.world.set(cam_e, camera.Projection, .{ .perspective = .{ .fov_rad = std.math.pi / 3.0, .near = 0.1, .far = 100.0 } });
+    try app.world.set(cam_e, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+    try app.tick(1.0 / 60.0);
+    const cam = app.world.get(cam_e, camera.Camera).?.*;
+
+    const center = [2]f32{ 400, 300 };
+    const right = [2]f32{ 450, 300 };
+    // The camera looks down -z, so +x is to the right on screen: a drag right moves the object along +x.
+    const forward = gizmos.axisDragFromViewport(cam, .{ 0, 0, 0 }, .{ 1, 0, 0 }, center, right).?;
+    try std.testing.expect(forward > 0);
+    const back = gizmos.axisDragFromViewport(cam, .{ 0, 0, 0 }, .{ 1, 0, 0 }, right, center).?;
+    try std.testing.expectApproxEqAbs(-forward, back, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), gizmos.axisDragFromViewport(cam, .{ 0, 0, 0 }, .{ 1, 0, 0 }, center, center).?, 1e-5);
+
+    // An axis that points at the camera is parallel to the centre ray, so the drag has no answer.
+    try std.testing.expect(gizmos.axisDragFromViewport(cam, .{ 0, 0, 0 }, .{ 0, 0, 1 }, center, right) == null);
+}

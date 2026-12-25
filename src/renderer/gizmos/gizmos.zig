@@ -83,6 +83,14 @@ pub fn axisDragDelta(axis_origin: [3]f32, axis_dir: [3]f32, start: [2][3]f32, no
     return s1 - s0;
 }
 
+/// `axisDragDelta` for pointers in viewport coordinates, unprojected through `cam`. Null when either pointer
+/// cannot be unprojected or the pointer rays are parallel to the axis, for example when the axis points at the camera.
+pub fn axisDragFromViewport(cam: camera.Camera, axis_origin: [3]f32, axis_dir: [3]f32, start_px: [2]f32, now_px: [2]f32) ?f32 {
+    const r0 = cam.viewportToWorld(start_px) orelse return null;
+    const r1 = cam.viewportToWorld(now_px) orelse return null;
+    return axisDragDelta(axis_origin, axis_dir, .{ r0.origin, r0.direction }, .{ r1.origin, r1.direction });
+}
+
 pub const TransformGizmoMode = enum {
     translate,
     rotate,
