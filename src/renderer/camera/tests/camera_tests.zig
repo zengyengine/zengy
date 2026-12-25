@@ -185,6 +185,19 @@ test "PanCamera drag moves along the camera plane without rotating and zoom scal
     try std.testing.expectApproxEqAbs(@as(f32, -2.1), pose.position[0], 1e-4);
 }
 
+test "PanCamera pans along the screen axes of a camera that looks straight down" {
+    // Screen right is +X and screen up is -Z for this pose, as `viewFromWorld` builds it from `up`.
+    var pose = camera.CameraPose{ .position = .{ 0, 10, 0 }, .forward = .{ 0, -1, 0 }, .up = .{ 0, 0, -1 } };
+    var pan = camera.PanCamera{ .speed = 0.01 };
+    pan.applyInput(&pose, .{ 100, 0 }, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, -1), pose.position[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), pose.position[2], 1e-5);
+    pan.applyInput(&pose, .{ 0, 100 }, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, -1), pose.position[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, -1), pose.position[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 10), pose.position[1], 1e-5);
+}
+
 test "PanCamera system ignores frames without mouse resources and disabled controllers" {
     var app = engine.App.init(std.testing.allocator, .{});
     defer app.deinit();

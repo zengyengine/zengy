@@ -499,7 +499,8 @@ pub const PanCamera = struct {
         if (drag[0] == 0 and drag[1] == 0) return;
 
         const forward = vec3Normalize(pose.forward);
-        const right = vec3Normalize(vec3Cross(forward, .{ 0, 1, 0 }));
+        // Same basis as `viewFromWorld`, so the drag follows the screen axes even when the camera looks straight down.
+        const right = vec3Normalize(vec3Cross(forward, pose.up));
         const up = vec3Cross(right, forward);
         const scale = self.speed * self.zoom;
         // Dragging the scene right moves the camera left; dragging down moves the camera up.
