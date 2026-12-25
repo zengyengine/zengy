@@ -4,6 +4,8 @@ const std = @import("std");
 const engine = @import("engine");
 const animation = @import("animation");
 const assets = @import("assets");
+const scene = @import("scene");
+const LocalTransform3D = scene.incremental.LocalTransform3D;
 
 const testing = std.testing;
 const builtins = animation.graph_builtins;
@@ -202,4 +204,107 @@ test "a .zanim whose declared pins do not match the registered node fails every 
     try f.memory.put("pins.zanim", broken);
     try testing.expectError(error.DeclaredPinMismatch, f.assetService().reloadUri("memory://pins.zanim"));
     try testing.expectEqual(@as(usize, 2), f.assetService().getTyped(animation.AnimationGraphAsset, handle).?.nodes.len);
+}
+
+const pass_node_id = "test.skeleton_pass";
+const fail_node_id = "test.skeleton_fail";
+var fail_node_active = true;
+
+fn skeletonPass(ctx: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+    const source = ctx.pose_source orelse return error.MissingPoseSource;
+    const out = ctx.skeleton_out orelse return error.MissingPoseSource;
+    @memcpy(out, source.poses[0..source.bone_count]);
+    return .{ .skeleton_pose = out };
+}
+
+fn skeletonFail(ctx: *const animation.node_registry.NodeContext) animation.node_registry.NodeError!?animation.graph.PinValue {
+    if (fail_node_active) return error.InvalidParamValue;
+    return skeletonPass(ctx);
+}
+
+/// Builds a skeleton graph whose single source is the node type `source_id`.
+fn makeSkeletonGraph(asset_svc: *assets.AssetService, source_id: []const u8) !animation.GraphInstance {
+    var registry = animation.NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+    try builtins.registerBuiltins(&registry);
+    _ = try registry.register(.{ .id = pass_node_id, .output = .{ .name = "out", .pin_type = .skeleton_pose }, .evaluate = skeletonPass });
+    _ = try registry.register(.{ .id = fail_node_id, .output = .{ .name = "out", .pin_type = .skeleton_pose }, .evaluate = skeletonFail });
+    var b = animation.GraphBuilder.init(testing.allocator);
+    defer b.deinit();
+    try b.addNode("source", source_id, &.{});
+    try b.addNode("result", builtins.SKELETON_OUTPUT_ID, &.{});
+    try b.connect("source", "out", "result", "in");
+    try b.setOutput("result");
+    var asset = b.finish();
+    defer asset.deinit();
+    return animation.GraphInstance.init(testing.allocator, asset_svc, 77, try animation.compileGraph(testing.allocator, &registry, &asset, null));
+}
+
+/// Registers a one-state controller whose clip moves `target` from x = 0 to x = 1 in one second.
+fn makeController(f: *Fixture, target: animation.TargetId) !u64 {
+    var clip = try animation.AnimationClip.init(testing.allocator, 1.0, "move");
+    try clip.addVec3Track(target, .translation, &.{ 0.0, 1.0 }, &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 } }, .linear);
+    const clip_id = try f.service().registerClip(clip);
+    const states = [_]animation.AnimationState{.{ .id = 1, .name = "move", .kind = .{ .clip = clip_id } }};
+    const machines = [_]animation.AnimationStateMachine{.{ .states = &states, .initial_state_id = 1 }};
+    return f.service().registerController(.{ .name = "move", .state_machines = &machines });
+}
+
+const Rig = struct { animator: engine.EntityHandle, bone: engine.EntityHandle };
+
+fn spawnRig(f: *Fixture, controller: u64, target: animation.TargetId) !Rig {
+    const world = &f.app.world;
+    const rig: Rig = .{ .animator = try world.spawn(), .bone = try world.spawn() };
+    try world.set(rig.animator, animation.Animator, .{ .controller_id = controller });
+    try world.set(rig.bone, LocalTransform3D, .{});
+    try world.set(rig.bone, animation.AnimationTarget, .{ .id = target, .player = rig.animator });
+    return rig;
+}
+
+test "an Animator with a broken graph is skipped and every other Animator keeps running" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const world = &f.app.world;
+    const target = animation.targetIdFromName("Root");
+    const controller = try makeController(&f, target);
+    var rigs: [5]Rig = undefined;
+    for (&rigs) |*rig| rig.* = try spawnRig(&f, controller, target);
+
+    fail_node_active = true;
+    var good = try makeSkeletonGraph(f.assetService(), pass_node_id);
+    const good_handle = try f.service().assignGraphInstance(world, rigs[0].animator, &good);
+    try f.app.tick(0.25);
+    world.get(rigs[1].animator, animation.Animator).?.graph_handle = 777; // Unknown.
+    world.get(rigs[2].animator, animation.Animator).?.graph_handle = good_handle; // Bound to rig 0.
+    var bad = try makeSkeletonGraph(f.assetService(), fail_node_id);
+    _ = try f.service().assignGraphInstance(world, rigs[3].animator, &bad);
+
+    try f.app.tick(0.25);
+    const logs = f.app.diagnostics.total_logs;
+    try f.app.tick(0.25);
+
+    // The broken ones keep the pose of their controller; the bound graph still advances once per frame.
+    for (rigs) |rig| {
+        try testing.expectApproxEqAbs(@as(f32, 0.75), world.getConst(rig.bone, LocalTransform3D).?.translation[0], 1e-4);
+    }
+    try testing.expectEqual(@as(f64, 0.75), f.service().graphTime(good_handle).?);
+    // Each failure is logged once, not once per frame.
+    try testing.expectEqual(logs, f.app.diagnostics.total_logs);
+
+    const svc = f.service();
+    try testing.expectEqual(error.UnknownGraphHandle, svc.graphFailure(rigs[1].animator).?.err);
+    try testing.expectEqual(error.GraphHandleAlreadyBound, svc.graphFailure(rigs[2].animator).?.err);
+    try testing.expectEqual(error.InvalidParamValue, svc.graphFailure(rigs[3].animator).?.err);
+    try testing.expect(svc.graphFailure(rigs[0].animator) == null);
+    try testing.expect(svc.graphFailure(rigs[4].animator) == null);
+
+    // The state clears when the graph recovers, and a flapping graph is still logged once.
+    fail_node_active = false;
+    try f.app.tick(0);
+    try testing.expect(svc.graphFailure(rigs[3].animator) == null);
+    fail_node_active = true;
+    try f.app.tick(0);
+    try testing.expect(svc.graphFailure(rigs[3].animator) != null);
+    try testing.expectEqual(logs, f.app.diagnostics.total_logs);
 }

@@ -119,6 +119,8 @@ pub const AnimationControllerAsset = assets.AnimationControllerAsset;
 pub const Animator = assets.Animator;
 /// Stable handle of a per-Animator graph instance registered with `AnimationService`.
 pub const GraphHandle = systems.GraphHandle;
+/// Why an Animator's graph was skipped; returned by `AnimationService.graphFailure`.
+pub const GraphFailure = systems.GraphFailure;
 
 // Extensible animation graph framework (A08): graph asset, registry, compiler, evaluator and instance.
 /// Shared pin, parameter and limit types of the animation graph framework.

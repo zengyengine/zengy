@@ -185,7 +185,8 @@ pub const Animator = struct {
 
     controller_id: u64 = 0,
     /// Optional handle of a per-Animator `GraphInstance` registered in `AnimationService`.
-    /// The instance is evaluated once after the controller pose is composed and before Animator apply.
+    /// The instance is evaluated once after the controller pose is composed and before Animator apply. When it cannot
+    /// run, the Animator keeps the controller pose and `AnimationService.graphFailure` returns the reason.
     graph_handle: ?u64 = null,
     params: parameters.ParameterSet = .{},
     layers: [MAX_LAYERS]layers.AnimationLayer = @splat(.{}),

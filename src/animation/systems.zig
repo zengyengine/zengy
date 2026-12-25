@@ -33,6 +33,14 @@ const GraphEntry = struct {
     generation: u64 = 1,
 };
 
+/// Why the graph of an Animator was skipped on its last advance; see `AnimationService.graphFailure`.
+pub const GraphFailure = struct {
+    /// `Animator.graph_handle` at that advance.
+    handle: GraphHandle,
+    /// For example `UnknownGraphHandle`, `GraphHandleAlreadyBound` or an evaluation error of the graph.
+    err: anyerror,
+};
+
 /// Event payload posted to `EventBus` under `"animation.event"` when a clip event is crossed.
 pub const AnimationEventPayload = struct {
     player: engine.EntityHandle,
@@ -136,6 +144,10 @@ pub const AnimationService = struct {
         /// extracted). A different value resets the extractor so it never differences two bones, or a pose
         /// from before a pause in extraction.
         root_extractor_target: clip_mod.TargetId = 0,
+        /// Failure of the graph on the last advance, or `null` when it ran or the Animator has none.
+        graph_failure: ?GraphFailure = null,
+        /// Graph handle and generation of the last logged failure, so a persistent failure is logged once.
+        logged_graph_failure: ?struct { handle: GraphHandle, generation: u64 } = null,
 
         /// Initializes an empty `AnimatorRuntime` with pose buffers backed by `allocator`.
         pub fn init(allocator: std.mem.Allocator) AnimatorRuntime {
@@ -411,6 +423,34 @@ pub const AnimationService = struct {
     pub fn graphGeneration(self: *const AnimationService, handle: GraphHandle) ?u64 {
         const entry = self.graph_instances.get(handle) orelse return null;
         return entry.generation;
+    }
+
+    /// Returns why `entity`'s Animator graph was skipped on its last advance, or `null` when the graph ran or the
+    /// Animator has none. The Animator keeps its controller pose while its graph fails.
+    pub fn graphFailure(self: *const AnimationService, entity: engine.EntityHandle) ?GraphFailure {
+        const rt = self.getAnimatorRuntime(entity) orelse return null;
+        return rt.graph_failure;
+    }
+
+    /// Records a graph failure and logs it once per Animator, handle and graph generation.
+    fn recordGraphFailure(
+        self: *const AnimationService,
+        diagnostics: *engine.Diagnostics,
+        rt: *AnimatorRuntime,
+        entity: engine.EntityHandle,
+        failure: GraphFailure,
+    ) void {
+        rt.graph_failure = failure;
+        const generation = self.graphGeneration(failure.handle) orelse 0;
+        if (rt.logged_graph_failure) |logged| {
+            if (logged.handle == failure.handle and logged.generation == generation) return;
+        }
+        rt.logged_graph_failure = .{ .handle = failure.handle, .generation = generation };
+        var buffer: [192]u8 = undefined;
+        const message = std.fmt.bufPrint(&buffer, "graph {d} of Animator {d}:{d} skipped, controller pose kept: {s}", .{
+            failure.handle, entity.index, entity.generation, @errorName(failure.err),
+        }) catch "Animator graph skipped, controller pose kept";
+        diagnostics.log(.warn, "animation", message) catch {};
     }
 
     /// Binds a graph instance to its first Animator and returns its mutable runtime.
@@ -2188,6 +2228,10 @@ fn syncRuntimeBones(
 /// Advances all `Animator` ECS components: steps per-layer state machines, handles transition
 /// interruption composite pose snapshotting, samples clips and blend spaces, composes
 /// `.override` and `.additive` layers with masks, extracts root motion, and emits clip events.
+///
+/// A graph that cannot run (unknown or already bound handle, evaluation error) is skipped for that Animator only: it
+/// keeps its controller pose, the failure is logged once and `AnimationService.graphFailure` returns it. Running out of
+/// memory still fails the system.
 pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(AnimationService) orelse return;
 
@@ -2448,29 +2492,49 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
 
         // An optional graph is the final pose producer for this Animator. It runs in this same advance system,
         // exactly once, so the ordinary apply system observes the final pose without a second graph schedule.
+        rt.graph_failure = null;
         if (anim.graph_handle) |handle| {
-            const graph_instance = try svc.graphForAnimator(handle, row.entity);
-            for (anim.layers, 0..) |layer, index| {
-                _ = graph_instance.setRuntimeMask(index, if (index < anim.layer_count) layer.mask else null);
-            }
-            try updateAnimatorGraphState(graph_instance, anim, controller, &graph_transition_contexts);
-            // The graph combines the loop-aware deltas of its clip samplers by its own weights, so its delta is
-            // used directly instead of differencing the final root pose (which would jump back at each wrap).
-            const root_index: ?usize = if (anim.root_bone_target != 0) rt.binding.target_map.get(anim.root_bone_target) else null;
-            graph_instance.root_motion_target = if (root_index != null) anim.root_bone_target else null;
-            try evaluateRegisteredGraph(graph_instance, &rt.pose_buffer, &rt.blend_pose_a, eff_dt);
-            try drainGraphEvents(ctx, graph_instance, row.entity);
-            if (root_index) |root| {
-                const rest = rt.pose_buffer.rest_poses[root];
-                const graph_delta = graph_instance.root_motion;
-                for (0..3) |axis| anim.root_motion.translation[axis] += graph_delta.translation[axis];
-                anim.root_motion.rotation = pose_mod.normalizeQuat(pose_mod.quatMul(
-                    graph_delta.rotation,
-                    anim.root_motion.rotation,
-                ));
-                root_motion_mod.RootMotionExtractor.zeroVisualRoot(&rt.pose_buffer.poses[root], rest);
-            }
+            advanceAnimatorGraph(ctx, svc, rt, anim, controller, &graph_transition_contexts, handle, row.entity, eff_dt) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => svc.recordGraphFailure(ctx.diagnostics, rt, row.entity, .{ .handle = handle, .err = err }),
+            };
         }
+    }
+}
+
+/// Runs the graph `handle` of one Animator over its composed controller pose. An evaluation error leaves the pose and
+/// the root motion as the controller produced them.
+fn advanceAnimatorGraph(
+    ctx: *engine.SystemContext,
+    svc: *AnimationService,
+    rt: *AnimationService.AnimatorRuntime,
+    anim: *assets_mod.Animator,
+    controller: *const assets_mod.AnimationControllerAsset,
+    transition_contexts: *const [assets_mod.Animator.MAX_LAYERS]?graph_instance_mod.GraphInstance.TransitionContext,
+    handle: GraphHandle,
+    entity: engine.EntityHandle,
+    dt: f32,
+) !void {
+    const graph_instance = try svc.graphForAnimator(handle, entity);
+    for (anim.layers, 0..) |layer, index| {
+        _ = graph_instance.setRuntimeMask(index, if (index < anim.layer_count) layer.mask else null);
+    }
+    try updateAnimatorGraphState(graph_instance, anim, controller, transition_contexts);
+    // The graph combines the loop-aware deltas of its clip samplers by its own weights, so its delta is
+    // used directly instead of differencing the final root pose (which would jump back at each wrap).
+    const root_index: ?usize = if (anim.root_bone_target != 0) rt.binding.target_map.get(anim.root_bone_target) else null;
+    graph_instance.root_motion_target = if (root_index != null) anim.root_bone_target else null;
+    try evaluateRegisteredGraph(graph_instance, &rt.pose_buffer, &rt.blend_pose_a, dt);
+    try drainGraphEvents(ctx, graph_instance, entity);
+    if (root_index) |root| {
+        const rest = rt.pose_buffer.rest_poses[root];
+        const graph_delta = graph_instance.root_motion;
+        for (0..3) |axis| anim.root_motion.translation[axis] += graph_delta.translation[axis];
+        anim.root_motion.rotation = pose_mod.normalizeQuat(pose_mod.quatMul(
+            graph_delta.rotation,
+            anim.root_motion.rotation,
+        ));
+        root_motion_mod.RootMotionExtractor.zeroVisualRoot(&rt.pose_buffer.poses[root], rest);
     }
 }
 
