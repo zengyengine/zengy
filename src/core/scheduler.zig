@@ -643,32 +643,35 @@ pub const Scheduler = struct {
     /// Returns whether a system with this identifier is registered in any stage or custom schedule.
     /// System names are unique across all schedules of one scheduler.
     pub fn hasSystem(self: *const Scheduler, name: []const u8) bool {
+        return self.findSystem(name) != null;
+    }
+
+    /// Finds a system in the stages and custom schedules. The pointer is valid until systems are added or removed.
+    fn findSystem(self: *const Scheduler, name: []const u8) ?*StoredSystem {
         for (self.stages) |stage| {
-            for (stage.items) |system| {
-                if (std.mem.eql(u8, system.name, name)) return true;
+            for (stage.items) |*system| {
+                if (std.mem.eql(u8, system.name, name)) return system;
             }
         }
         for (self.custom.items) |lane| {
-            for (lane.systems.items) |system| {
-                if (std.mem.eql(u8, system.name, name)) return true;
+            for (lane.systems.items) |*system| {
+                if (std.mem.eql(u8, system.name, name)) return system;
             }
         }
-        return false;
+        return null;
     }
 
-    /// Returns whether a registered system is enabled for execution.
+    /// Returns whether a system of any stage or custom schedule is enabled, or null when the name is unknown.
     pub fn isSystemEnabled(self: *const Scheduler, name: []const u8) ?bool {
-        const stage = self.findSystemStage(name) orelse return null;
-        const index = self.findSystemIndex(stage, name).?;
-        return self.stages[@backingInt(stage)].items[index].enabled;
+        const system = self.findSystem(name) orelse return null;
+        return system.enabled;
     }
 
-    /// Enables or disables a system without removing its ordering node from the schedule graph.
+    /// Enables or disables a system of any stage or custom schedule without removing its ordering node from the
+    /// schedule graph.
     pub fn setSystemEnabled(self: *Scheduler, name: []const u8, enabled: bool) !void {
-        const stage = self.findSystemStage(name) orelse return error.UnknownSystem;
-        const stage_index = @backingInt(stage);
-        const index = self.findSystemIndex(stage, name).?;
-        self.stages[stage_index].items[index].enabled = enabled;
+        const system = self.findSystem(name) orelse return error.UnknownSystem;
+        system.enabled = enabled;
     }
 
     fn containsName(names: []const []const u8, name: []const u8) bool {

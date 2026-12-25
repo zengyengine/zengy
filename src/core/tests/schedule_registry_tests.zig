@@ -606,3 +606,25 @@ test "a manual schedule system ordered after a missing name fails startup and th
     }
     try testing.expect(found);
 }
+
+test "systems of a custom schedule can be disabled and enabled by name" {
+    trace_reset();
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const sched = try app.registerSchedule(.{ .name = "toggle.schedule", .execution = .manual });
+    try app.addSystemToSchedule(sched, .{ .name = "toggle.first", .run = traceA });
+    try app.addSystemToSchedule(sched, .{ .name = "toggle.second", .run = traceB, .after = &.{"toggle.first"} });
+    try testing.expect(try app.disableSystem("toggle.first"));
+    try app.initialize();
+
+    try testing.expectEqual(@as(?bool, false), app.scheduler.isSystemEnabled("toggle.first"));
+    try app.runSchedule(sched, .{});
+    try testing.expectEqualSlices(u8, "b", order_trace[0..order_len]);
+
+    try app.scheduler.setSystemEnabled("toggle.first", true);
+    try testing.expectEqual(@as(?bool, true), app.scheduler.isSystemEnabled("toggle.first"));
+    try app.runSchedule(sched, .{});
+    try testing.expectEqualSlices(u8, "bab", order_trace[0..order_len]);
+    try testing.expectError(error.UnknownSystem, app.scheduler.setSystemEnabled("toggle.missing", true));
+    try testing.expectEqual(@as(?bool, null), app.scheduler.isSystemEnabled("toggle.missing"));
+}
