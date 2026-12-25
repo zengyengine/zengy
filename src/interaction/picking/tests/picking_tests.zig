@@ -364,3 +364,67 @@ test "3D picking handles flattened, collapsed and non-finite matrices" {
     try testing.expect(try pickAt(&app, .{ 1.3, 0.4, 0.5 }) != null);
     try testing.expect(try pickAt(&app, .{ -1.3, 0.4, 0.5 }) == null);
 }
+
+const ClickLog = struct {
+    counts: [8]u8 = @splat(0),
+    len: usize = 0,
+};
+
+fn onPointerDownClicks(user_data: ?*anyopaque, ev: engine.events.EventEnvelope) void {
+    const log: *ClickLog = @ptrCast(@alignCast(user_data.?));
+    if (log.len >= log.counts.len or ev.payload.len < @sizeOf(picking.PointerDown)) return;
+    const down = std.mem.bytesToValue(picking.PointerDown, ev.payload[0..@sizeOf(picking.PointerDown)]);
+    log.counts[log.len] = down.click_count;
+    log.len += 1;
+}
+
+test "PickingService counts multi-clicks on the same entity within time and radius" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(input.module());
+    try app.registerModule(scene.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+    try app.registerModule(picking.module());
+    try app.initialize();
+
+    var log = ClickLog{};
+    _ = try app.events.subscribe(998, "picking.pointer_down", onPointerDownClicks, &log);
+
+    const cam_e = try app.world.spawn();
+    try app.world.set(cam_e, camera.Camera, .{ .order = 0, .viewport = .{ .physical_size = .{ 800, 600 } } });
+    try app.world.set(cam_e, camera.Projection, .{ .perspective = .{ .fov_rad = std.math.pi / 3.0, .near = 0.1, .far = 100.0 } });
+    try app.world.set(cam_e, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+    try app.tick(1.0 / 60.0);
+
+    const box_e = try app.world.spawn();
+    try app.world.set(box_e, render_3d.Transform3D, .{ .position = .{ 0, 0, 0 }, .scale = .{ 2, 2, 2 } });
+    try app.world.set(box_e, picking.Pickable3D, .{ .half_extents = .{ 0.5, 0.5, 0.5 } });
+    const other_e = try app.world.spawn();
+    try app.world.set(other_e, picking.PickableUi, .{ .rect = .{ 10, 10, 120, 40 }, .z_order = 10.0 });
+
+    const svc = app.resources.get(picking.PickingService).?;
+    const center = [2]f32{ 400, 300 };
+    const press = struct {
+        fn at(s: *picking.PickingService, a: *engine.App, pos: [2]f32, t: f64) !void {
+            s.now_seconds = t;
+            _ = try s.updatePointer(&a.world, &a.resources, &a.events, pos, .{ 0, 0 }, true, true, false);
+            _ = try s.updatePointer(&a.world, &a.resources, &a.events, pos, .{ 0, 0 }, false, false, true);
+            _ = a.events.drain();
+        }
+    }.at;
+
+    try press(svc, &app, center, 0.0);
+    try press(svc, &app, center, 0.2); // second press in time and radius
+    try press(svc, &app, .{ 402, 301 }, 0.3); // third, still within 4 px of the last press
+    try press(svc, &app, .{ 420, 300 }, 0.4); // too far: starts again
+    try press(svc, &app, .{ 420, 300 }, 1.5); // too late: starts again
+    try press(svc, &app, .{ 50, 25 }, 1.6); // a different entity starts again
+    try press(svc, &app, .{ 50, 25 }, 1.7); // the UI entity counts again
+    try testing.expectEqual(@as(usize, 7), log.len);
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 1, 1, 1, 2 }, log.counts[0..log.len]);
+    try testing.expect(app.world.isAlive(other_e));
+    app.shutdown();
+}
