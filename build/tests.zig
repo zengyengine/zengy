@@ -742,6 +742,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "shapes", .mod = shapes_mod },
     }, null);
 
+    addModuleTest(b, test_step, "src/diagnostics/frame_stats.zig", target, optimize, false, &.{}, null);
+
     addModuleTest(b, test_step, "src/diagnostics/tests/dev_tools_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "dev_tools", .mod = dev_tools_mod },
