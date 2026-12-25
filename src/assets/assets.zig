@@ -752,7 +752,6 @@ fn hasLabel(normalized_uri: []const u8) bool {
     return std.mem.indexOfScalar(u8, normalized_uri, '#') != null;
 }
 
-/// Optional asset registry, source/loader/importer/processor resolver, and artifact cache.
 fn writeFileAtomic(io: std.Io, path: []const u8, bytes: []const u8) !void {
     if (std.fs.path.dirname(path)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
     var atomic_file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
@@ -762,6 +761,7 @@ fn writeFileAtomic(io: std.Io, path: []const u8, bytes: []const u8) !void {
     try atomic_file.replace(io);
 }
 
+/// Optional asset registry, source/loader/importer/processor resolver, and artifact cache.
 pub const AssetService = struct {
     allocator: std.mem.Allocator,
     importers: std.ArrayList(ImporterDescriptor),
@@ -3544,11 +3544,6 @@ pub const AssetService = struct {
         return slot;
     }
 
-    /// Deserializes a `"ZAST"` cooked asset buffer, validates/loads all listed dependencies
-    /// (returning `error.MissingCookedDependency` if any cannot be resolved or are not `.ready`),
-    /// decodes typed payloads via any registered `AssetCodec`, and commits into `AssetService`.
-    /// Errors: `UnsupportedSubAssetLabel` for a `#label` URI (a cooked file is one whole asset), and the
-    /// `CookedAsset.loadCooked` errors. A URI that is already loaded returns its handle without reading the bytes.
     /// Cooks the asset behind `handle` and writes the bytes to `path` atomically, creating parent folders. Use it
     /// to keep an asset that a loader generated at run time, so a later run can load it with `loadCookedFile`.
     pub fn saveCookedFile(self: *const AssetService, io: std.Io, handle: AssetHandle, path: []const u8) !void {
@@ -3565,6 +3560,11 @@ pub const AssetService = struct {
         return self.loadCookedBytes(uri, bytes);
     }
 
+    /// Deserializes a `"ZAST"` cooked asset buffer, validates/loads all listed dependencies
+    /// (returning `error.MissingCookedDependency` if any cannot be resolved or are not `.ready`),
+    /// decodes typed payloads via any registered `AssetCodec`, and commits into `AssetService`.
+    /// Errors: `UnsupportedSubAssetLabel` for a `#label` URI (a cooked file is one whole asset), and the
+    /// `CookedAsset.loadCooked` errors. A URI that is already loaded returns its handle without reading the bytes.
     pub fn loadCookedBytes(self: *AssetService, uri: []const u8, cooked_bytes: []const u8) !AssetHandle {
         return self.loadCookedBytesInternal(uri, cooked_bytes, null);
     }

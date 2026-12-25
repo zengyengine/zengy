@@ -3,6 +3,9 @@
 const std = @import("std");
 const engine = @import("engine");
 
+/// Typed window, audio and layout preferences to store through `Store.saveSettings`.
+pub const user_settings = @import("user_settings.zig");
+
 /// Stable 128-bit identifier for content, regions, resource codecs, and spawned instances.
 pub const StableId = u128;
 

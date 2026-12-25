@@ -51,7 +51,6 @@ pub const ArrowStyle = enum {
     diamond,
 };
 
-/// Editor transform gizmo mode (`translate`, `rotate`, `scale`).
 /// Parameter `s` of the point on the axis line `origin + s * dir` that is closest to the pointer ray
 /// `ray_origin + t * ray_dir`. Returns null when the two lines are parallel or a direction is degenerate, so a
 /// drag along a view-aligned axis does nothing instead of producing a huge value.
@@ -124,6 +123,7 @@ pub const AxisDrag = struct {
     }
 };
 
+/// Editor transform gizmo mode (`translate`, `rotate`, `scale`).
 pub const TransformGizmoMode = enum {
     translate,
     rotate,
