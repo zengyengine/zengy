@@ -109,9 +109,11 @@ pub const Renderer3D = struct {
     world_drawn: bool = false,
     /// The PBR renderer already drew the frame, so the unlit pass is skipped.
     pbr_rendered: bool = false,
-    /// Depth of the PBR view that covers the whole target, set by the PBR renderer. Null when no view does; gizmos
-    /// are then drawn without occlusion, because attachments of a pass must have the same size.
+    /// Depth that gizmos are tested against, set through `offerPbrDepth`. Null when there is none; gizmos are then
+    /// drawn without occlusion.
     pbr_depth: ?gpu.TextureViewHandle = null,
+    /// `pbr_depth` was decided by the view that gizmos are projected with, so other views no longer change it.
+    pbr_depth_final: bool = false,
     /// `pbr_depth` of the frame being drawn, taken over by the world pass for the gizmo pass.
     gizmo_scene_depth: ?gpu.TextureViewHandle = null,
 
@@ -451,6 +453,25 @@ pub const Renderer3D = struct {
 
     // ----------------------------------------------------------- world pass
 
+    /// Called for each PBR view after it is drawn. `view_proj` is the camera matrix without jitter. The view that
+    /// gizmos are projected with decides; without one, the first view that covers the target does. `covers_target` is
+    /// false for smaller views, whose depth cannot be used, because attachments of a pass must have the same size.
+    pub fn offerPbrDepth(self: *Renderer3D, view_proj: [16]f32, depth: gpu.TextureViewHandle, covers_target: bool) void {
+        const candidate: ?gpu.TextureViewHandle = if (covers_target) depth else null;
+        if (std.mem.eql(f32, &view_proj, &self.gizmo_view_proj)) {
+            self.pbr_depth = candidate;
+            self.pbr_depth_final = true;
+        } else if (!self.pbr_depth_final and self.pbr_depth == null) {
+            self.pbr_depth = candidate;
+        }
+    }
+
+    /// Forgets the depth of the last PBR frame.
+    pub fn resetPbrDepth(self: *Renderer3D) void {
+        self.pbr_depth = null;
+        self.pbr_depth_final = false;
+    }
+
     fn renderWorld(self: *Renderer3D, input: *frame.FrameInput) !void {
         defer self.queued.clearRetainingCapacity();
         self.world_drawn = false;
@@ -459,7 +480,7 @@ pub const Renderer3D = struct {
             // A PBR frame replaces the unlit pass. It has a depth buffer of its own, which gizmos test against.
             self.pbr_rendered = false;
             self.gizmo_scene_depth = self.pbr_depth;
-            self.pbr_depth = null;
+            self.resetPbrDepth();
             return;
         }
         if (self.queued.items.len == 0) return;

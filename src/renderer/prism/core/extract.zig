@@ -141,7 +141,9 @@ pub const Filter = struct {
 };
 
 /// Builds an extractor that emits `extract(source)` for every entity that holds `Source` and passes `filter`. Only
-/// `Source` is read; no other component of the entity is copied. Call `.descriptor(name, owner_id)` to register it.
+/// `Source` is read; no other component of the entity is copied. Like a query, it skips entities behind an inactive
+/// `VisibilityGate` and disabled ones; naming a component such as `Disabled` in `filter` or as `Source` lets the
+/// entities that hold it through. Call `.descriptor(name, owner_id)` to register it.
 pub fn ComponentExtractor(
     comptime Source: type,
     comptime Target: type,
@@ -156,7 +158,21 @@ pub fn ComponentExtractor(
 
         fn run(_: ?*anyopaque, context: *ExtractionContext) anyerror!void {
             const world = context.world;
+            // Resolved once: most worlds have no disabled entity at all.
+            var disabling: [engine.world.max_disabling_components]engine.ComponentTypeId = undefined;
+            var disabling_count: usize = 0;
+            for (world.disablingComponents()) |tid| {
+                const named = inline for ([_]type{Source} ++ filter.with ++ filter.without) |T| {
+                    if (World.comptimeTypeId(T) == tid) break true;
+                } else false;
+                const pool = world.pools.get(tid) orelse continue;
+                if (named or pool.dense_entities.items.len == 0) continue;
+                disabling[disabling_count] = tid;
+                disabling_count += 1;
+            }
             entities: for (denseEntities(world, Source)) |entity| {
+                if (!world.isVisible(entity)) continue;
+                for (disabling[0..disabling_count]) |tid| if (world.hasRaw(entity, tid)) continue :entities;
                 inline for (filter.with) |T| {
                     if (!world.has(entity, T)) continue :entities;
                 }

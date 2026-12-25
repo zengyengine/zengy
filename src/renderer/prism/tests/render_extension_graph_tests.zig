@@ -324,3 +324,128 @@ test "preparation runs once per tick, pauses with the clock and repeats after lo
     try testing.expectEqual(@as(f32, 0), PreparePlugin.last_delta);
     app.shutdown();
 }
+
+test "a rejected shader is built again only after an update" {
+    var fake: FakeDevice = .{};
+    var release = DeferredRelease.init(testing.allocator);
+    defer release.deinit();
+    var shaders = prism.ShaderRegistry.init(testing.allocator);
+    defer shaders.deinit();
+    const Failing = struct {
+        fn build(raw: ?*anyopaque, _: gpu.GpuDevice, _: gpu.ShaderModuleHandle) anyerror!prism.shader_registry.Pipeline {
+            const n: *u32 = @ptrCast(@alignCast(raw.?));
+            n.* += 1;
+            return error.GpuValidation;
+        }
+    };
+    var attempts: u32 = 0;
+    try shaders.register(7, "tests.bad", "v1");
+    for (0..10) |_| _ = shaders.pipeline(.{ .shader = "tests.bad", .ctx = &attempts, .build = Failing.build }, fake.device(), 1, &release) catch {};
+    try testing.expectEqual(@as(u32, 1), attempts);
+    const request: prism.shader_registry.PipelineRequest = .{ .shader = "tests.bad", .ctx = &attempts, .build = Failing.build };
+    try testing.expectError(error.GpuValidation, shaders.pipeline(request, fake.device(), 1, &release));
+    try shaders.update("tests.bad", "v2");
+    try testing.expectError(error.GpuValidation, shaders.pipeline(request, fake.device(), 1, &release));
+    // Another device may accept what this one rejected.
+    try testing.expectError(error.GpuValidation, shaders.pipeline(request, fake.device(), 2, &release));
+    try testing.expectEqual(@as(u32, 3), attempts);
+}
+
+const Nested = struct {
+    shaders: *prism.ShaderRegistry,
+    release: *DeferredRelease,
+    builds: u32 = 0,
+
+    fn inner(raw: ?*anyopaque, _: gpu.GpuDevice, _: gpu.ShaderModuleHandle) anyerror!prism.shader_registry.Pipeline {
+        const self: *Nested = @ptrCast(@alignCast(raw.?));
+        self.builds += 1;
+        return .{ .render = .{ .index = 100 + self.builds, .generation = 1 } };
+    }
+    fn outer(raw: ?*anyopaque, device: gpu.GpuDevice, _: gpu.ShaderModuleHandle) anyerror!prism.shader_registry.Pipeline {
+        const self: *Nested = @ptrCast(@alignCast(raw.?));
+        for (0..64) |i| _ = try self.shaders.pipeline(.{ .shader = "tests.inner", .variant = i, .ctx = self, .build = inner }, device, 1, self.release);
+        self.builds += 1;
+        return .{ .render = .{ .index = 7, .generation = 1 } };
+    }
+};
+
+test "a pipeline build may request other pipelines" {
+    var fake: FakeDevice = .{};
+    var release = DeferredRelease.init(testing.allocator);
+    defer release.deinit();
+    var shaders = prism.ShaderRegistry.init(testing.allocator);
+    defer shaders.deinit();
+    try shaders.register(7, "tests.outer", "v1");
+    try shaders.register(7, "tests.inner", "v1");
+    var nested: Nested = .{ .shaders = &shaders, .release = &release };
+    _ = try shaders.pipeline(.{ .shader = "tests.outer", .ctx = &nested, .build = Nested.outer }, fake.device(), 1, &release);
+    const before = nested.builds;
+    _ = try shaders.pipeline(.{ .shader = "tests.outer", .ctx = &nested, .build = Nested.outer }, fake.device(), 1, &release);
+    try testing.expectEqual(before, nested.builds);
+}
+
+fn cpuOnly(_: ?*anyopaque, _: *const prism.extract.ExtractRegistry) anyerror!void {}
+
+const ScheduleOnlyPlugin = struct {
+    pub const id = "tests.schedule_only";
+    pub const required_capabilities = &.{"engine.render.prism/1"};
+    pub fn build(app: *engine.App) !void {
+        const service = app.resources.get(prism.PrismService).?;
+        try service.extensions.registerPass(.{ .name = "m.marker", .owner_id = app.currentPluginOwnerId().?, .after = &.{"Shadow"}, .execute = cpuOnly });
+        try prism.registerPluginGpuPass(app, .{ .name = "n.after_marker", .after = &.{"m.marker"}, .execute = record('n') });
+    }
+};
+
+test "a GPU pass runs after a pass that has no GPU callback" {
+    log = .{};
+    defer log.bytes.deinit(testing.allocator);
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(prism.module());
+    try app.registerModule(graphicsModule());
+    try app.addPlugin(ScheduleOnlyPlugin);
+    try app.initialize();
+    const service = app.resources.get(prism.PrismService).?;
+    var recorder = gpu.CommandRecorder.init(testing.allocator);
+    defer recorder.deinit();
+    var frame = testFrame(&recorder);
+    var context: prism.RenderExtensionContext = .{ .point = .before_opaque, .view_id = prism.RenderViewId.invalid, .frame_epoch = 1, .frame = &frame };
+    var cursor = service.extensions.gpu.begin();
+    _ = try service.extensions.gpu.advance(service.extensions.passes.?, &cursor, null, &context);
+    try testing.expectEqualStrings("n", log.bytes.items);
+    app.shutdown();
+}
+
+test "draw items keep their order rules when many are queued" {
+    var collector = prism.draw_phase.DrawCollector.init(testing.allocator);
+    defer collector.deinit();
+    var rng = std.Random.DefaultPrng.init(11);
+    const random = rng.random();
+    for ([_]prism.RenderPhase{ .transparent, .opaque_geometry }) |phase| {
+        collector.reset();
+        for (0..500) |i| try collector.add(.{
+            .pipeline = .{ .index = random.intRangeAtMost(u32, 1, 4), .generation = 1 },
+            .bind_groups = &.{.{ .index = 0, .group = .{ .index = random.intRangeAtMost(u32, 1, 3), .generation = 1 } }},
+            // Few distinct depths on both sides of the camera, so ties and signs matter.
+            .position = .{ 0, 0, @floatFromInt(random.intRangeAtMost(i32, -3, 3)) },
+            .sort_bias = @floatFromInt(random.intRangeAtMost(i32, -1, 1)),
+            .draw = .{ .vertices = .{ .vertex_count = @intCast(i + 1) } },
+        });
+        collector.sort(phase, .{ 0, 0, 0 }, .{ 0, 0, -1 });
+        for (collector.order.items[1..], collector.order.items[0 .. collector.order.items.len - 1]) |next, previous| {
+            const a = collector.items.items[previous.index];
+            const b = collector.items.items[next.index];
+            const order: std.math.Order = switch (phase) {
+                .transparent => switch (std.math.order(a.position[2], b.position[2])) {
+                    .eq => std.math.order(a.sort_bias, b.sort_bias),
+                    else => |depth| depth,
+                },
+                .opaque_geometry => switch (std.math.order(a.pipeline.index, b.pipeline.index)) {
+                    .eq => std.math.order(a.bind_groups[0].group.index, b.bind_groups[0].group.index),
+                    else => |pipeline| pipeline,
+                },
+            };
+            try testing.expect(order == .lt or (order == .eq and previous.index < next.index));
+        }
+    }
+}

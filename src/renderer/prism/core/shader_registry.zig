@@ -49,6 +49,8 @@ const Variant = struct {
     generation: u64 = 0,
     built_revision: u64 = 0,
     failed_revision: u64 = 0,
+    /// Why `failed_revision` was rejected.
+    failure: anyerror = error.Unexpected,
 };
 
 /// Owner-scoped shader sources and pipeline cache.
@@ -110,7 +112,9 @@ pub const ShaderRegistry = struct {
     }
 
     /// Returns the pipeline of `request`, building it when the source or the device changed. When a rebuild
-    /// fails and an older pipeline of the same device exists, that pipeline is returned.
+    /// fails and an older pipeline of the same device exists, that pipeline is returned. A rejected source is not
+    /// built again until `update` changes it or the device is replaced, except after `OutOfMemory`.
+    /// `request.build` may request other pipelines from this registry.
     /// Errors: `UnknownShader`, `OutOfMemory`, and the build error when there is no usable pipeline.
     pub fn pipeline(
         self: *ShaderRegistry,
@@ -121,10 +125,7 @@ pub const ShaderRegistry = struct {
     ) !Pipeline {
         const index = self.indexOf(request.shader) orelse return error.UnknownShader;
         const shader = self.shaders.items[index].?;
-        const variant = blk: {
-            for (self.variants.items) |*candidate| {
-                if (candidate.shader == index and candidate.variant == request.variant) break :blk candidate;
-            }
+        const variant = self.findVariant(index, request.variant) orelse blk: {
             try self.variants.append(self.allocator, .{ .shader = index, .variant = request.variant });
             break :blk &self.variants.items[self.variants.items.len - 1];
         };
@@ -135,25 +136,47 @@ pub const ShaderRegistry = struct {
         if (variant.pipeline) |current| {
             if (variant.built_revision == shader.revision or variant.failed_revision == shader.revision) return current;
         }
+        if (variant.failed_revision == shader.revision) return variant.failure;
         const module = device.createShaderModule(.{ .label = shader.name, .wgsl = shader.source }) catch |err| return self.keepPrevious(variant, shader.revision, err);
         const built = request.build(request.ctx, device, module) catch |err| {
             device.destroyShaderModule(module);
-            return self.keepPrevious(variant, shader.revision, err);
+            // The callback may have moved the list; see below.
+            return self.keepPrevious(self.findVariant(index, request.variant) orelse return err, shader.revision, err);
         };
-        retireVariant(variant, release);
-        variant.module = module;
-        variant.pipeline = built;
-        variant.device = device;
-        variant.built_revision = shader.revision;
-        variant.failed_revision = 0;
+        // `variant` may be stale: the callback can request other pipelines, which grows the list, or unload a plugin.
+        var fresh: Variant = .{
+            .shader = index,
+            .variant = request.variant,
+            .module = module,
+            .pipeline = built,
+            .device = device,
+            .generation = generation,
+            .built_revision = shader.revision,
+        };
+        const target = self.findVariant(index, request.variant) orelse {
+            retireVariant(&fresh, release);
+            return error.UnknownShader;
+        };
+        retireVariant(target, release);
+        target.* = fresh;
         self.last_error = null;
         return built;
     }
 
     fn keepPrevious(self: *ShaderRegistry, variant: *Variant, revision_number: u64, err: anyerror) !Pipeline {
         self.last_error = err;
-        variant.failed_revision = revision_number;
+        if (err != error.OutOfMemory) {
+            variant.failed_revision = revision_number;
+            variant.failure = err;
+        }
         return variant.pipeline orelse err;
+    }
+
+    fn findVariant(self: *ShaderRegistry, shader: usize, key: u64) ?*Variant {
+        for (self.variants.items) |*candidate| {
+            if (candidate.shader == shader and candidate.variant == key) return candidate;
+        }
+        return null;
     }
 
     /// Removes every shader of `owner_id` and retires its pipelines. Returns the number of shaders removed.

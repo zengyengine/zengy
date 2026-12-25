@@ -5,6 +5,7 @@
 //! such as those of plugin passes, are reported under their own label as `external`. Results are read back
 //! asynchronously with a three-slot ring and arrive two or three frames late; nothing here blocks the frame.
 const std = @import("std");
+const engine = @import("engine");
 const graphics = @import("graphics");
 
 const gpu = graphics.gpu;
@@ -49,7 +50,7 @@ const Label = struct {
 
     fn init(text: []const u8) Label {
         var self: Label = .{};
-        const n = @min(text.len, self.bytes.len);
+        const n = engine.profiling.utf8Prefix(text, self.bytes.len);
         @memcpy(self.bytes[0..n], text[0..n]);
         self.len = @intCast(n);
         return self;

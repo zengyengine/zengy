@@ -71,16 +71,22 @@ pub const PhaseStats = struct {
     pipeline_binds: usize = 0,
 };
 
-const Queued = struct {
-    item: DrawItem,
-    depth: f32 = 0,
-    sequence: u32,
+/// Sort key of one item. The index breaks ties, so the order is stable.
+const Key = struct {
+    rank: u64,
+    index: u32,
+
+    fn lessThan(_: void, a: Key, b: Key) bool {
+        return if (a.rank != b.rank) a.rank < b.rank else a.index < b.index;
+    }
 };
 
 /// Per-view list of queued items. Keeps its capacity between frames.
 pub const DrawCollector = struct {
     arena: std.heap.ArenaAllocator,
-    items: std.ArrayList(Queued) = .empty,
+    items: std.ArrayList(DrawItem) = .empty,
+    /// Result of `sort`: every item once. Empty while the items are unsorted.
+    order: std.ArrayList(Key) = .empty,
 
     /// Creates an empty collector.
     pub fn init(allocator: std.mem.Allocator) DrawCollector {
@@ -96,6 +102,7 @@ pub const DrawCollector = struct {
     pub fn reset(self: *DrawCollector) void {
         _ = self.arena.reset(.retain_capacity);
         self.items = .empty;
+        self.order = .empty;
     }
 
     /// Number of queued items.
@@ -106,6 +113,7 @@ pub const DrawCollector = struct {
     /// Discards everything queued after the first `len` items, for a provider that failed midway.
     pub fn truncate(self: *DrawCollector, len: usize) void {
         self.items.shrinkRetainingCapacity(len);
+        self.order.clearRetainingCapacity();
     }
 
     /// Queues one item. Errors: `OutOfMemory`.
@@ -114,35 +122,49 @@ pub const DrawCollector = struct {
         var owned = item;
         owned.bind_groups = try allocator.dupe(BindGroupRef, item.bind_groups);
         owned.vertex_buffers = try allocator.dupe(VertexBufferRef, item.vertex_buffers);
-        try self.items.append(allocator, .{ .item = owned, .sequence = @intCast(self.items.items.len) });
+        self.order.clearRetainingCapacity();
+        try self.order.ensureTotalCapacity(allocator, self.items.items.len + 1);
+        try self.items.append(allocator, owned);
     }
 
-    /// Orders the items of `phase` for a camera at `position` looking along the unit vector `forward`.
+    /// Orders the items of `phase` for a camera at `position` looking along the unit vector `forward`. Items queued
+    /// afterwards undo the order.
     pub fn sort(self: *DrawCollector, phase: RenderPhase, position: [3]f32, forward: [3]f32) void {
-        for (self.items.items) |*queued| {
-            var depth: f32 = 0;
-            for (0..3) |axis| depth += (queued.item.position[axis] - position[axis]) * forward[axis];
-            queued.depth = if (std.math.isFinite(depth)) depth else 0;
-        }
-        std.mem.sort(Queued, self.items.items, phase, lessThan);
+        // `add` reserved the capacity. Only keys move, because items are large.
+        self.order.clearRetainingCapacity();
+        for (self.items.items, 0..) |item, index| self.order.appendAssumeCapacity(.{
+            .rank = switch (phase) {
+                .transparent => transparentRank(item, position, forward),
+                .opaque_geometry => opaqueRank(item),
+            },
+            .index = @intCast(index),
+        });
+        std.mem.sortUnstable(Key, self.order.items, {}, Key.lessThan);
     }
 
-    fn lessThan(phase: RenderPhase, a: Queued, b: Queued) bool {
-        switch (phase) {
-            .transparent => {
-                if (a.depth != b.depth) return a.depth > b.depth;
-                if (a.item.sort_bias != b.item.sort_bias) return a.item.sort_bias < b.item.sort_bias;
-            },
-            .opaque_geometry => {
-                const pa = a.item.pipeline;
-                const pb = b.item.pipeline;
-                if (pa.index != pb.index) return pa.index < pb.index;
-                const ga = if (a.item.bind_groups.len > 0) a.item.bind_groups[0].group.index else 0;
-                const gb = if (b.item.bind_groups.len > 0) b.item.bind_groups[0].group.index else 0;
-                if (ga != gb) return ga < gb;
-            },
-        }
-        return a.sequence < b.sequence;
+    /// Far items first, then smaller biases first.
+    fn transparentRank(item: DrawItem, position: [3]f32, forward: [3]f32) u64 {
+        var depth: f32 = 0;
+        for (0..3) |axis| depth += (item.position[axis] - position[axis]) * forward[axis];
+        if (!std.math.isFinite(depth)) depth = 0;
+        return @as(u64, orderedBits(-depth)) << 32 | orderedBits(item.sort_bias);
+    }
+
+    /// Groups equal pipelines, then equal first bind groups.
+    fn opaqueRank(item: DrawItem) u64 {
+        const group = if (item.bind_groups.len > 0) item.bind_groups[0].group.index else 0;
+        return @as(u64, item.pipeline.index) << 32 | group;
+    }
+
+    /// Maps a float to an integer that sorts the same way.
+    fn orderedBits(value: f32) u32 {
+        // Both zeros are equal.
+        const bits: u32 = if (value == 0) 0 else @bitCast(value);
+        return if (bits >> 31 == 1) ~bits else bits | 0x8000_0000;
+    }
+
+    fn at(self: *const DrawCollector, index: usize) DrawItem {
+        return self.items.items[if (self.order.items.len == 0) index else self.order.items[index].index];
     }
 
     /// Records the sorted items into the render pass that is open on `recorder`.
@@ -151,7 +173,7 @@ pub const DrawCollector = struct {
         var previous: ?DrawItem = null;
         var index: usize = 0;
         while (index < self.items.items.len) {
-            const item = self.items.items[index].item;
+            const item = self.at(index);
             index += 1;
             const same_pipeline = previous != null and previous.?.pipeline.eql(item.pipeline);
             if (!same_pipeline) {
@@ -170,7 +192,7 @@ pub const DrawCollector = struct {
                 .vertices => |first| {
                     var call = first;
                     while (index < self.items.items.len) : (index += 1) {
-                        const next = self.items.items[index].item;
+                        const next = self.at(index);
                         if (next.draw != .vertices or !sameState(item, next)) break;
                         const other = next.draw.vertices;
                         if (other.vertex_count != call.vertex_count or other.first_vertex != call.first_vertex) break;

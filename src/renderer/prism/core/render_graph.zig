@@ -466,6 +466,14 @@ pub const RenderGraph = struct {
         return self.passes.items[index].owner_id == 0;
     }
 
+    /// Returns true when the pass `name` is missing or belongs to an owner that was torn down.
+    pub fn passIsOrphaned(self: *const RenderGraph, name: []const u8) bool {
+        for (self.passes.items) |pass| {
+            if (!pass.orphaned and std.mem.eql(u8, pass.name, name)) return false;
+        }
+        return true;
+    }
+
     /// Returns true when the pass at index `a` is compiled ahead of the pass at index `b`.
     pub fn runsBefore(self: *const RenderGraph, a: usize, b: usize) bool {
         for (self.order.items) |step| {

@@ -1026,7 +1026,7 @@ pub const PbrRenderer = struct {
         if (self.timing) |*t| t.abortRecorded();
         self.rendered_this_frame = false;
         self.base.pbr_rendered = false;
-        self.base.pbr_depth = null;
+        self.base.resetPbrDepth();
     }
 
     fn forgetTextureThunk(ctx: *anyopaque, _: gpu.GpuDevice, _: graphics.TextureId) void {
@@ -3776,6 +3776,7 @@ pub const PbrRenderer = struct {
             0.0;
         const pre_gain = @exp2(pre_log2);
         const unjittered_projection = self.frame_data.proj_matrix;
+        const camera_view_proj = self.frame_data.view_proj;
         const projection_key = std.hash.Wyhash.hash(0, std.mem.asBytes(&unjittered_projection));
         var aa_mode = pp.anti_aliasing;
         var taa_enabled = false;
@@ -4852,8 +4853,7 @@ pub const PbrRenderer = struct {
         self.recordSubmissionFence(device, rec);
         self.rendered_this_frame = true;
         self.base.pbr_rendered = true;
-        // The first view that fills the target wins, like the camera that gizmos are projected with.
-        if (self.base.pbr_depth == null and tex_w == input.target.width and tex_h == input.target.height) self.base.pbr_depth = depth_view;
+        self.base.offerPbrDepth(camera_view_proj, depth_view, tex_w == input.target.width and tex_h == input.target.height);
         if (self.timing) |*t| t.endFrame(rec, first_command) catch {
             t.abortRecorded();
         };

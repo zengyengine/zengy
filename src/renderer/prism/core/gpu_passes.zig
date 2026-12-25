@@ -167,7 +167,12 @@ pub const Registry = struct {
         for (pass.after) |name| {
             // Built-in passes are not tracked here: they either record or abort the frame.
             if (graph.passIsHost(name)) continue;
-            const prerequisite = self.find(name) orelse return false;
+            const prerequisite = self.find(name) orelse {
+                // A pass without a GPU callback only orders others, so there is nothing to wait for. A pass whose
+                // plugin was unloaded can no longer succeed.
+                if (graph.passIsOrphaned(name)) return false;
+                continue;
+            };
             if (prerequisite.succeeded_execution != execution) return false;
         }
         for (pass.inputs) |input| {

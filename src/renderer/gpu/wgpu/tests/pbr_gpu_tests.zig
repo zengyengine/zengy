@@ -1493,3 +1493,29 @@ test "custom material: animated procedural bands change pixels without recompila
     try std.testing.expect(changed > 100);
     try std.testing.expectEqual(@as(usize, 1), f.renderer.custom_pipelines.count());
 }
+
+test "gizmos use the depth of the camera that projects them" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const red = [4]f32{ 1, 0, 0, 1 };
+    // The first camera is far away; the second, drawn on top, projects the gizmos.
+    var last: [2]pbr.ExtractedPbrFrame = .{ sceneFrame(.{ 0, 0, 60 }, 1.0), sceneFrame(.{ 0, 0, 5 }, 1.0) };
+    const backend = f.renderer.vtable();
+    for (&last, 0..) |*data, i| {
+        data.camera_key = 101 + i;
+        data.directional_lights = &sun;
+        data.post_process.bloom.enabled = false;
+        try backend.beginPbrFrame(backend.ctx, data);
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), math3d.Mat4.identity().m, data.view_proj, .{ .base_color = .{ 0.2, 0.8, 0.2, 1 } }, .{ 1, 1, 1, 1 });
+    }
+    try f.r3d.stageGizmos(.{ .view_proj = last[1].view_proj, .line_width = 6 }, &.{
+        .{ .pos = .{ -3, -0.25, -1.5 }, .color = red }, .{ .pos = .{ 3, -0.25, -1.5 }, .color = red },
+    }, &.{}, &.{});
+    const pixels = try f.renderFrame(128, 128, .rgba8_unorm);
+    defer std.testing.allocator.free(pixels);
+    const hidden = px(pixels, 128, 64, 68);
+    try std.testing.expect(hidden[1] > hidden[0]);
+}

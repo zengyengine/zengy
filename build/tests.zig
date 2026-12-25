@@ -845,6 +845,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         "src/renderer/render_3d/gpu/pbr/screen_transport.zig",
     }) |path| addModuleTest(b, rendering_tests_step, path, target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/gpu/pbr/gpu_timing.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
         .{ .name = "graphics", .mod = graphics_mod },
     }, null);
     addModuleTest(b, rendering_tests_step, "src/testing/render_regression.zig", target, optimize, false, &.{
