@@ -10,6 +10,13 @@ auto-repeat while the key is held. Text fields, lists, menus, trees, sliders and
 step and undo; activation and toggles never repeat. `UiEvent.key_repeat` tells a repeated `.key_down` from a new press.
 A custom window provider forwards repeats with `InputService.injectKeyRepeat`.
 
+## Audio without a device
+
+The SDL3 audio provider starts without an output device or audio driver and logs one warning. Loading and playing work:
+voices advance silently in real time, so one-shots end, and they become audible at their current position once a device
+appears. The provider looks for one every few seconds. `AudioService.play` no longer fails with
+`error.AudioDeviceUnavailable`.
+
 ## Migration
 
 - Escape no longer closes the window. An application receives it like any other key, so closing a dialog or menu with
