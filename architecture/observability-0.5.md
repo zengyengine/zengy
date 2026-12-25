@@ -27,7 +27,8 @@ try app.addPluginWithConfig(observability.ObservabilityPlugin, .{ .memory = &mem
 ```
 
 - **Metrics:** `app.registerPluginMetric` from a plugin, then `MetricsRegistry.record`. For values that are only
-  worth computing when someone samples them, add a source with `registerPluginMetricSource`. Read with `stats`,
+  worth computing when someone samples them, add a source with `registerPluginMetricSource`. Give a source that scans
+  many objects a `min_interval_s`. Read with `stats`,
   `percentile`, `history` or `snapshot`. `setInterval` and `setMetricEnabled` limit the collection.
 - **Spans:** `engine.profiling.begin(ctx.resources, "name", "category")` and `defer span.end()`. It does nothing
   without a profiler. `Profiler.writeChromeTrace` writes a file for Perfetto or `chrome://tracing`.
@@ -45,8 +46,8 @@ try app.addPluginWithConfig(observability.ObservabilityPlugin, .{ .memory = &mem
 | --- | --- | --- |
 | `frame/`, `ecs/`, `scheduler/` | `ObservabilityPlugin` | every frame |
 | `memory/` | `ObservabilityPlugin` | with `Config.memory` |
-| `assets/` | asset service | when a metrics registry exists |
-| `gpu/` resources | graphics device service | when the backend reports resource usage |
+| `assets/` | asset service | when a metrics registry exists, four times per second |
+| `gpu/` resources | graphics device service | when the backend reports resource usage, four times per second |
 | `gpu/pass/<name>`, `gpu/passes_time` | `dev_tools` | when the adapter supports timestamp queries |
 | `renderer/` | `dev_tools` | when PBR rendering runs |
 
@@ -61,13 +62,18 @@ try app.addPluginWithConfig(observability.ObservabilityPlugin, .{ .memory = &mem
 - `dev_tools.PassCategory` has the value `external`, for passes that plugins add. Exhaustive switches need it.
 - `remote` 0.3.0: `read_only` is replaced by `permissions`. An edit hook no longer bypasses read-only mode, and the
   service is switched off in ReleaseFast and ReleaseSmall builds unless the host sets `enabled`.
+- `remote` 0.3.0: `schema.describe`, `zengy/get_entity` and `zengy/set_component_field` leave out fields that a native
+  declaration does not mark `script_visible`, like `component.get`. `reflection.FieldInfo.remote_visible` carries the
+  mark. Schemas registered through the C ABI or by scripts have no declaration, and their fields stay visible.
+- Several versions of one reflected type can be registered. A name addresses the newest version that the entity has;
+  `introspection.Registry.findVersion` finds a given one.
 
 ## Limitations
 
 - GPU times cover the passes recorded by the PBR renderer, plugin passes included. The 2D, UI and gizmo passes are
   not timed.
-- Gizmos are projected with the primary camera over the whole target. When that camera renders to a part of it, the
-  lines are visible but not occluded.
+- Gizmos are projected with the last active camera over the whole target, and tested against the depth of that camera's
+  view. When it renders to a part of the target, the lines are visible but not occluded.
 - Gizmo text has printable ASCII only, with small capitals for lower case.
 - `memory/` counts the allocator given to `Config.memory`. Memory of C libraries and the GPU driver is not included.
 - The HTTP transport answers one request per connection and does not stream. Clients poll for events.

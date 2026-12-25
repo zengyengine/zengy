@@ -67,6 +67,9 @@ row.
 - `tabStrip` buttons carry a `.tabs` behavior instead of `.button` and also report
   `.value_index` on the strip; `.activate` is still emitted on clicks.
 - `dockPanel` returns `bodies`, one per tab.
+- An `assetGrid` tile emits `.activate` only when it opens: on a click while it is already selected, or on `Enter`.
+  Before, every click emitted it. Selection is still reported as `.value_index` on the grid.
+- Undoing or redoing a slider change emits `.value_f64`, like moving it. Before, it emitted `.value_numeric`.
 - `BehaviorKind` gains `resize_handle`, `listbox` gains `multiple` and `anchor`, and
   `CursorShape` gains `nwse_resize`.
 

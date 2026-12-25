@@ -50,6 +50,11 @@ No milestone is closed: each still needs required CI on the candidate SHA and ma
 
 - `PluginGpuPassDescriptor.priority` no longer exists. Order passes with `after` and `before`.
 - `registerPluginGpuPass` no longer registers a hook. `registerPluginHook` is unchanged.
+- `ComponentExtractor` skips entities that are disabled or behind an inactive `VisibilityGate`, like a query. Name the
+  component in the filter to extract them.
+- `ShaderRegistry` remembers a rejected source. It is built again after `update` or on another device, not on every
+  request.
+- A GPU pass may name a pass without a GPU callback in `after`; it then only sets the order.
 - `prism` is now a public module of the SDK package, next to `engine` and `graphics`.
 - A read-only `DepthAttachment` now records no load or store operation on wgpu; before, it failed validation.
 
