@@ -29,7 +29,10 @@ pub const GraphHandle = u64;
 
 const GraphEntry = struct {
     instance: *graph_instance_mod.GraphInstance,
+    /// Animator entity this instance is bound to, or `null` before its first use.
     owner_entity: ?u64 = null,
+    /// `true` when the instance belongs to `owner_entity`'s Animator and is released with it.
+    animator_owned: bool = false,
     generation: u64 = 1,
 };
 
@@ -217,6 +220,8 @@ pub const AnimationService = struct {
     scratch_gather: std.AutoHashMapUnmanaged(u64, std.ArrayList(TargetGatherEntry)) = .empty,
     graph_instances: std.AutoHashMapUnmanaged(GraphHandle, GraphEntry) = .empty,
     next_graph_handle: GraphHandle = 1,
+    /// Entities whose Animator was removed since the last advance. Reused; filled only when one was.
+    removed_animators: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Extensible node descriptors used to validate and compile loaded graph assets.
     graph_nodes: graph_node_registry.NodeRegistry,
     plugin_node_lifetimes: std.AutoHashMapUnmanaged(u64, *graph_node_registry.NodeLifetime) = .empty,
@@ -294,8 +299,8 @@ pub const AnimationService = struct {
     }
 
     /// Loads and assigns a `.zanim` graph to an Animator in one operation.
-    /// The entity must already have an Animator with no graph handle. The asset service must outlive
-    /// the assigned graph instance and this AnimationService. Errors include `NoAnimator`,
+    /// The entity must already have an Animator with no graph handle. The Animator owns the graph, as described at
+    /// `assignGraphInstance`. The asset service must outlive the assigned graph instance and this AnimationService. Errors include `NoAnimator`,
     /// `AnimatorAlreadyHasGraph`, asset source/loader errors, graph format/compile errors and `OutOfMemory`.
     pub fn loadAndAssignGraph(
         self: *AnimationService,
@@ -322,6 +327,7 @@ pub const AnimationService = struct {
             self.allocator.destroy(entry.instance);
         }
         self.graph_instances.deinit(self.allocator);
+        self.removed_animators.deinit(self.allocator);
 
         var rit = self.animator_runtimes.valueIterator();
         while (rit.next()) |rt| rt.deinit(self.allocator);
@@ -351,6 +357,9 @@ pub const AnimationService = struct {
     /// Registers and takes ownership of one graph `instance`, returning its stable handle.
     /// Each handle may be bound to at most one Animator entity. On allocation failure `instance` stays caller-owned;
     /// on success it is invalidated and released with this service or `unregisterGraphInstance`.
+    /// The handle belongs to the caller: storing it in `Animator.graph_handle` lends it, and removing that Animator only
+    /// ends the binding, so the caller can attach it elsewhere or must unregister it. Use `assignGraphInstance` to give
+    /// the graph to the Animator instead.
     /// The graph instance's AssetService must outlive this service. Errors: `OutOfMemory`, `GraphHandleCapacityExceeded`.
     pub fn registerGraphInstance(self: *AnimationService, instance: *graph_instance_mod.GraphInstance) !GraphHandle {
         if (self.next_graph_handle == 0 or self.next_graph_handle == std.math.maxInt(GraphHandle)) return error.GraphHandleCapacityExceeded;
@@ -366,8 +375,13 @@ pub const AnimationService = struct {
 
     /// Registers `instance` and assigns it to an Animator in one operation. The instance remains caller-owned if
     /// `entity` has no Animator or already has a graph. This convenience installs a compiled instance; it does not
-    /// resolve an asset reference or compile a graph asset. Errors: `NoAnimator`, `AnimatorAlreadyHasGraph`, and
-    /// the errors of `registerGraphInstance`.
+    /// resolve an asset reference or compile a graph asset.
+    ///
+    /// The Animator owns the graph: the next Animator advance after the component is removed or the entity is despawned
+    /// releases it. Clearing or replacing `graph_handle` does not release it. The caller may release it earlier with
+    /// `unregisterGraphInstance`. Handles are never reused, so unregistering a handle that was already released returns
+    /// `UnknownGraphHandle` and does nothing.
+    /// Errors: `NoAnimator`, `AnimatorAlreadyHasGraph`, and the errors of `registerGraphInstance`.
     pub fn assignGraphInstance(
         self: *AnimationService,
         world: *engine.World,
@@ -377,6 +391,9 @@ pub const AnimationService = struct {
         const animator = world.get(entity, assets_mod.Animator) orelse return error.NoAnimator;
         if (animator.graph_handle != null) return error.AnimatorAlreadyHasGraph;
         const handle = try self.registerGraphInstance(instance);
+        const entry = self.graph_instances.getPtr(handle).?;
+        entry.owner_entity = @bitCast(entity);
+        entry.animator_owned = true;
         animator.graph_handle = handle;
         return handle;
     }
@@ -387,6 +404,29 @@ pub const AnimationService = struct {
         const entry = self.graph_instances.fetchRemove(handle) orelse return error.UnknownGraphHandle;
         _ = entry.value.instance.deinit();
         self.allocator.destroy(entry.value.instance);
+    }
+
+    /// Ends the graph bindings of every entity in `removed_animators`: releases the graphs their Animators owned and
+    /// unbinds the graphs the caller owns. An Animator that was added again keeps the graph its `graph_handle` names.
+    fn releaseRemovedAnimatorGraphs(self: *AnimationService, world: *const engine.World) void {
+        if (self.removed_animators.count() == 0) return;
+        defer self.removed_animators.clearRetainingCapacity();
+        var it = self.graph_instances.iterator();
+        while (it.next()) |entry| {
+            const key = entry.value_ptr.owner_entity orelse continue;
+            if (!self.removed_animators.contains(key)) continue;
+            if (world.getConst(@bitCast(key), assets_mod.Animator)) |animator| {
+                if (animator.graph_handle == entry.key_ptr.*) continue;
+            }
+            if (!entry.value_ptr.animator_owned) {
+                entry.value_ptr.owner_entity = null;
+                continue;
+            }
+            _ = entry.value_ptr.instance.deinit();
+            self.allocator.destroy(entry.value_ptr.instance);
+            // Removing the current entry does not move the others, so the iteration stays valid.
+            self.graph_instances.removeByPtr(entry.key_ptr);
+        }
     }
 
     /// Atomically replaces a registered graph plan while retaining its stable handle and Animator binding.
@@ -2238,8 +2278,10 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
     // Clean up runtimes for removed or despawned Animator entities.
     var rem = ctx.removedSince(assets_mod.Animator);
     while (rem.next()) |entity| {
+        try svc.removed_animators.put(svc.allocator, @bitCast(entity), {});
         svc.removeAnimatorRuntime(entity);
     }
+    svc.releaseRemovedAnimatorGraphs(ctx.world);
 
     // Reuse scratch_gather across frames for zero steady-state allocations.
     var sit = svc.scratch_gather.valueIterator();

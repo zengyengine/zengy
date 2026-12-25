@@ -308,3 +308,78 @@ test "an Animator with a broken graph is skipped and every other Animator keeps 
     try testing.expect(svc.graphFailure(rigs[3].animator) != null);
     try testing.expectEqual(logs, f.app.diagnostics.total_logs);
 }
+
+test "a graph assigned to an Animator is released when the Animator goes away" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const world = &f.app.world;
+    const svc = f.service();
+    const target = animation.targetIdFromName("Root");
+    const controller = try makeController(&f, target);
+
+    // Spawn and despawn does not accumulate graphs, whether or not the Animator ever advanced.
+    for (0..20) |round| {
+        const rig = try spawnRig(&f, controller, target);
+        var instance = try makeSkeletonGraph(f.assetService(), pass_node_id);
+        const handle = try svc.assignGraphInstance(world, rig.animator, &instance);
+        if (round % 2 == 0) try f.app.tick(0.1);
+        try testing.expect(try world.despawn(rig.bone));
+        try testing.expect(try world.despawn(rig.animator));
+        try f.app.tick(0.1);
+        try testing.expectEqual(@as(usize, 0), svc.graph_instances.count());
+        try testing.expectError(error.UnknownGraphHandle, svc.unregisterGraphInstance(handle));
+    }
+
+    // Removing only the component releases the graph too.
+    const rig = try spawnRig(&f, controller, target);
+    var removed = try makeSkeletonGraph(f.assetService(), pass_node_id);
+    _ = try svc.assignGraphInstance(world, rig.animator, &removed);
+    try f.app.tick(0.1);
+    try testing.expect(try world.remove(rig.animator, animation.Animator));
+    try f.app.tick(0.1);
+    try testing.expectEqual(@as(usize, 0), svc.graph_instances.count());
+
+    // An Animator removed and added again before the next advance keeps its new graph and loses the old one.
+    try world.set(rig.animator, animation.Animator, .{ .controller_id = controller });
+    var old = try makeSkeletonGraph(f.assetService(), pass_node_id);
+    const old_handle = try svc.assignGraphInstance(world, rig.animator, &old);
+    try f.app.tick(0.1);
+    try testing.expect(try world.remove(rig.animator, animation.Animator));
+    try world.set(rig.animator, animation.Animator, .{ .controller_id = controller });
+    var new = try makeSkeletonGraph(f.assetService(), pass_node_id);
+    const new_handle = try svc.assignGraphInstance(world, rig.animator, &new);
+    try f.app.tick(0.1);
+    try testing.expect(svc.graphTime(old_handle) == null);
+    try testing.expect(svc.graphTime(new_handle).? > 0);
+
+    // The caller may still release an assigned graph early; the later removal does nothing.
+    world.get(rig.animator, animation.Animator).?.graph_handle = null;
+    try svc.unregisterGraphInstance(new_handle);
+    try testing.expect(try world.despawn(rig.animator));
+    try f.app.tick(0.1);
+    try testing.expectEqual(@as(usize, 0), svc.graph_instances.count());
+}
+
+test "a graph registered by the caller survives its Animator and can be attached to another one" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const world = &f.app.world;
+    const svc = f.service();
+    const target = animation.targetIdFromName("Root");
+    const controller = try makeController(&f, target);
+    var instance = try makeSkeletonGraph(f.assetService(), pass_node_id);
+    const handle = try svc.registerGraphInstance(&instance);
+
+    for (1..4) |round| {
+        const rig = try spawnRig(&f, controller, target);
+        world.get(rig.animator, animation.Animator).?.graph_handle = handle;
+        try f.app.tick(0.25);
+        try testing.expectEqual(@as(f64, 0.25) * @as(f64, @floatFromInt(round)), svc.graphTime(handle).?);
+        try testing.expect(try world.despawn(rig.bone));
+        try testing.expect(try world.despawn(rig.animator));
+        try f.app.tick(0.25);
+    }
+    try svc.unregisterGraphInstance(handle);
+}

@@ -187,6 +187,8 @@ pub const Animator = struct {
     /// Optional handle of a per-Animator `GraphInstance` registered in `AnimationService`.
     /// The instance is evaluated once after the controller pose is composed and before Animator apply. When it cannot
     /// run, the Animator keeps the controller pose and `AnimationService.graphFailure` returns the reason.
+    /// A graph assigned with `AnimationService.assignGraphInstance` or `loadAndAssignGraph` is released with this
+    /// component; a handle from `registerGraphInstance` stays owned by its caller.
     graph_handle: ?u64 = null,
     params: parameters.ParameterSet = .{},
     layers: [MAX_LAYERS]layers.AnimationLayer = @splat(.{}),

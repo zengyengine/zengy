@@ -103,7 +103,8 @@ fn buildModule(raw_app: *anyopaque) !void {
         .before_sets = &.{systems.SetApply.name},
         .stage = .update,
         .reads = engine.access.components(.{ player.AnimationTarget, LocalTransform3D }),
-        .writes = accessPair(.{assets.Animator}, .{systems.AnimationService}),
+        // Releasing the graph of a removed Animator returns its clip leases to the asset service.
+        .writes = accessPair(.{assets.Animator}, .{ systems.AnimationService, assets_pkg.AssetService }),
         .run = systems.animatorAdvanceSystem,
     });
     try app.addSystem(.{
