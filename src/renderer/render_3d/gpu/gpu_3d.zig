@@ -13,9 +13,9 @@ const dev_tools = @import("dev_tools");
 const prism = @import("prism");
 
 pub const renderer = @import("renderer.zig");
-pub const image_decode = @import("image_decode.zig");
+pub const image_decode = graphics.image_decode;
 pub const hdr_decode = @import("hdr_decode.zig");
-pub const image_encode = @import("image_encode.zig");
+pub const image_encode = graphics.image_encode;
 pub const pbr_gpu = @import("pbr/gpu.zig");
 pub const pbr_renderer = @import("pbr/renderer.zig");
 pub const PbrRenderer = pbr_renderer.PbrRenderer;

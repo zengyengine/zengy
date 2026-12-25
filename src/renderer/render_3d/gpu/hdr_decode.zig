@@ -5,8 +5,9 @@
 //! RGBE values above 1.0 are preserved, which `image_decode.DecodedImage` (RGBA8) cannot hold.
 
 const std = @import("std");
-const image_decode = @import("image_decode.zig");
-const image_encode = @import("image_encode.zig");
+const graphics = @import("graphics");
+const image_decode = graphics.image_decode;
+const image_encode = graphics.image_encode;
 
 /// Linear RGB float image decoded from a Radiance file, row 0 at the top.
 pub const HdrImage = struct {
