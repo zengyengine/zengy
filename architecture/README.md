@@ -37,6 +37,7 @@ This directory holds the living architectural specification, system inventory, m
 | [ADR-0011](./decisions/ADR-0011-render-plugin-extensibility.md) | Render Plugin Extensibility | 0.5 M01 | Proposed |
 | [ADR-0012](./decisions/ADR-0012-plume-editor-widget-foundation.md) | Plume Editor Widget Foundation | 0.5 | Proposed |
 | [ADR-0013](./decisions/ADR-0013-observability-and-introspection.md) | Observability and Introspection | 0.5 M02–M06 | Proposed |
+| [ADR-0014](./decisions/ADR-0014-plume-styling-layers.md) | Plume Styling Layers | 0.5 | Accepted |
 
 ## Milestone Roadmap & Verification Status (`A00`–`A11`)
 

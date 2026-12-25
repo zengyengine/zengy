@@ -17,9 +17,8 @@ existing nodes, and that popups had no relation to the widget that opened them.
   caller-owned handle (table, toggle group, select, sheet, alert dialog, command palette, colour
   input, toast host) keep an explicit `sync*` or `update` call.
 - `UiStyle.bg_ref`, `text_ref`, `border_ref` and `icon_ref` store theme references. When the theme
-  fingerprint changes, `UiTree.recolor` re-resolves them. A node with a reference overrides manual
-  colour edits made in the same frame as a theme change; set the reference to `0` to own the
-  colour. Outside a theme change, automatic styling leaves a colour set by the application alone.
+  fingerprint changes, they are resolved again. ADR-0014 describes how a colour set by the
+  application is kept.
 - Containers publish a surface level on `UiNode.surface`. A `level` of `null` in widget properties
   sits one level above it.
 - `UiTree.setOwner` relates an out-of-layout popup to its owner: it is destroyed with the owner,
