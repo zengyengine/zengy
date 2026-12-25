@@ -7,6 +7,8 @@ const window = @import("window");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const skin = @import("../skin.zig");
+const style = @import("../style.zig");
 const sync = @import("../sync.zig");
 const rounded = @import("../rounded_corners.zig");
 const button = @import("button.zig");
@@ -41,8 +43,8 @@ pub const SplitPaneHandles = struct {
     second: usize,
 };
 
-fn region(tree: *ui_core.UiTree, parent: usize, stacked: bool, weight: f32) !usize {
-    return tree.createNode(parent, .{
+fn region(tree: *ui_core.UiTree, th: *const theme.UiTheme, parent: usize, stacked: bool, weight: f32) !usize {
+    return skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -53,7 +55,7 @@ fn region(tree: *ui_core.UiTree, parent: usize, stacked: bool, weight: f32) !usi
             .gap = 4,
             .bg_color = transparent,
         },
-    });
+    }, .{});
 }
 
 /// Creates two resizable panes. The divider drags with the pointer and moves with the arrow keys,
@@ -67,7 +69,7 @@ pub fn splitPane(
 ) !SplitPaneHandles {
     const stacked = props.orientation == .vertical;
     const ratio = std.math.clamp(props.ratio, 0.05, 0.95);
-    const root = try tree.createNode(parent, .{
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -78,9 +80,9 @@ pub fn splitPane(
             .gap = 0,
             .bg_color = transparent,
         },
-    });
-    const first = try region(tree, root, stacked, ratio * 100);
-    const divider = try tree.createNode(root, .{
+    }, .{});
+    const first = try region(tree, th, root, stacked, ratio * 100);
+    const divider = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .custom,
         .focusable = true,
@@ -92,12 +94,13 @@ pub fn splitPane(
             .height_spec = if (stacked) null else .{ .percent = 100 },
             .min_height = 4,
             .padding = 0,
-            .bg_color = th.color(.pane_header_divider, .base),
-            .bg_ref = theme.ref(.pane_header_divider, .base),
+            .bg_color = th.color(.split_divider, .base),
+            .bg_ref = theme.ref(.split_divider, .base),
         },
-    });
-    const second = try region(tree, root, stacked, (1 - ratio) * 100);
+    }, .{ .part = .split_divider });
+    const second = try region(tree, th, root, stacked, (1 - ratio) * 100);
     const divider_id = tree.idOf(divider).?;
+    try sync.bind(mgr, th, tree, divider_id, .{ .surface = .{ .level = .base, .bg = .split_divider, .bg_hover = .split_divider_hover } });
     _ = try mgr.attach(divider_id, props.tag, .{ .split_handle = .{
         .before = tree.idOf(first).?,
         .after = tree.idOf(second).?,
@@ -128,6 +131,18 @@ pub const TabViewHandles = struct {
     }
 };
 
+/// Optional settings of `tabViewEx`.
+pub const TabViewOptions = struct {
+    /// The tabs run down the left side, and the up and down arrows move between them.
+    vertical: bool = false,
+    /// Width of the tabs of a vertical view.
+    strip_width: f32 = 140,
+    /// Style class for the rules of `StyleSheet.setClass`.
+    class: []const u8 = "",
+    /// Look of the tabs of this view only.
+    style: ?*const style.PartStyle = null,
+};
+
 /// Creates a tab strip with one content panel per tab. Selection follows clicks, `Enter`, `Space`
 /// and the left and right arrows, and is reported as `.value_index` on `list`.
 pub fn tabView(
@@ -140,36 +155,58 @@ pub fn tabView(
     tag: []const u8,
     level: theme.SurfaceLevel,
 ) !TabViewHandles {
+    return tabViewEx(tree, mgr, th, parent, labels, active, tag, level, .{});
+}
+
+/// `tabView` with an orientation and styles.
+pub fn tabViewEx(
+    tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
+    th: *const theme.UiTheme,
+    parent: ?usize,
+    labels: []const []const u8,
+    active: usize,
+    tag: []const u8,
+    level: theme.SurfaceLevel,
+    opts: TabViewOptions,
+) !TabViewHandles {
     if (labels.len > max_tabs) return error.TooManyItems;
-    const root = try tree.createNode(parent, .{
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
-            .direction = .column,
+            .direction = if (opts.vertical) .row else .column,
             .width_spec = .{ .grow = 1.0 },
             .padding = 0,
             .gap = 0,
             .bg_color = th.color(.pane_body_bg, level),
             .bg_ref = theme.ref(.pane_body_bg, level),
         },
-    });
-    const strip = try tree.createNode(root, .{
+    }, .{ .part = .tab_panel });
+    const strip = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .panel,
         .style = .{
-            .direction = .row,
+            .direction = if (opts.vertical) .column else .row,
+            .width = if (opts.vertical) opts.strip_width else null,
             .padding = 0,
             .gap = 1,
-            .min_height = theme.Metrics.row_height,
             .bg_color = th.color(.tab_strip_bg, level),
             .bg_ref = theme.ref(.tab_strip_bg, level),
         },
-    });
+    }, .{ .part = .tab_strip, .min_height = .{ .metric = .row_height } });
     tree.nodes.items[strip].role = .tab_list;
     var handles = TabViewHandles{ .root = root, .list = tree.idOf(strip).? };
     for (labels, 0..) |label, i| {
-        const meta = try button.button(tree, mgr, th, strip, .{ .label = label, .level = level, .tag = tag });
-        const panel = try tree.createNode(root, .{
+        const meta = try button.button(tree, mgr, th, strip, .{
+            .label = label,
+            .level = level,
+            .tag = tag,
+            .width_spec = if (opts.vertical) .{ .percent = 100 } else null,
+            .class = opts.class,
+            .style = opts.style,
+        });
+        const panel = try skin.create(tree, th, root, .{
             .id = "",
             .kind = .panel,
             .style = .{
@@ -180,10 +217,11 @@ pub fn tabView(
                 .visible = i == active,
                 .bg_color = transparent,
             },
-        });
+        }, .{ .part = .tab_panel });
         const idx = tree.resolveId(meta.node).?;
         tree.nodes.items[idx].selected = i == active;
-        _ = try mgr.attach(meta.node, tag, .{ .tabs = .{ .active_tab = i, .list = handles.list, .panel = tree.idOf(panel).? } });
+        if (opts.vertical) tree.nodes.items[idx].style.text_align = .left;
+        _ = try mgr.attach(meta.node, tag, .{ .tabs = .{ .active_tab = i, .list = handles.list, .panel = tree.idOf(panel).?, .vertical = opts.vertical } });
         try sync.bind(mgr, th, tree, meta.node, .{ .tab = meta });
         handles.tabs[i] = meta.node;
         handles.panels[i] = panel;
@@ -214,6 +252,8 @@ pub fn addTabCloseButton(
     tree.nodes.items[close].style.min_width = 18;
     tree.nodes.items[tab].style.padding_edges = .{ .left = 10, .right = 26, .top = 4, .bottom = 4 };
     tree.nodes.items[tab].style.fit_text = true;
+    skin.rebase(tree, close);
+    skin.rebase(tree, tab);
     try mgr.addSync(CloseSync, meta.node, .{ .tab = handles.tabs[index] }, CloseSync.run);
     return meta.node;
 }
@@ -266,13 +306,14 @@ pub fn addTabBadge(
     const right: f32 = if (closable) 22 else 4;
     tree.nodes.items[tab].style.padding_edges = .{ .left = 10, .right = right + 30, .top = 4, .bottom = 4 };
     tree.nodes.items[tab].style.fit_text = true;
-    return tree.createNode(tab, .{
+    skin.rebase(tree, tab);
+    return skin.create(tree, th, tab, .{
         .id = "",
         .kind = .label,
         .pickable = false,
         .text = text,
-        .style = .{ .position = .absolute, .right = right, .top = 4, .width = 28, .height = 14, .min_height = 14, .padding = 0, .text_align = .center, .font_scale = theme.Metrics.font_small, .bg_color = transparent, .text_color = th.color(.text_dim, .base), .text_ref = theme.ref(.text_dim, .base) },
-    });
+        .style = .{ .position = .absolute, .right = right, .top = 4, .width = 28, .height = 14, .min_height = 14, .padding = 0, .text_align = .center, .bg_color = transparent, .text_color = th.color(.text_dim, .base), .text_ref = theme.ref(.text_dim, .base) },
+    }, .{ .part = .tab_badge, .font = .font_small });
 }
 
 const ReorderSync = struct {
@@ -301,9 +342,13 @@ const ReorderSync = struct {
         for (children, 0..) |c, to| {
             if (to == from) continue;
             const r = tree.nodes.items[c].layout;
+            const at, const start, const size = if (tree.nodes.items[list].style.direction == .column)
+                .{ input.mouse_y, r.y, r.height }
+            else
+                .{ input.mouse_x, r.x, r.width };
             // Swap once the pointer passes the middle of a neighbour.
-            const passed = if (to > from) input.mouse_x > r.x + r.width / 2 else input.mouse_x < r.x + r.width / 2;
-            const inside = input.mouse_x >= r.x and input.mouse_x < r.x + r.width;
+            const passed = if (to > from) at > start + size / 2 else at < start + size / 2;
+            const inside = at >= start and at < start + size;
             if (!passed or !inside) continue;
             const items = tree.nodes.items[list].children.items;
             if (to > from) {
@@ -324,7 +369,7 @@ pub fn enableTabReorder(mgr: *ui_widgets.WidgetManager, handles: *const TabViewH
     try mgr.addSync(ReorderSync, handles.list, .{}, ReorderSync.run);
 }
 
-/// Writes the indices of the tabs from left to right into `out` and returns them.
+/// Writes the indices of the tabs from left to right, or from the top down, into `out` and returns them.
 pub fn tabOrder(tree: *const ui_core.UiTree, handles: *const TabViewHandles, out: *[max_tabs]usize) []usize {
     var n: usize = 0;
     const list = tree.resolveId(handles.list) orelse return out[0..0];
@@ -347,13 +392,13 @@ pub fn makeResizable(
     min: [2]f32,
 ) !ui_core.UiNodeId {
     const panel = tree.resolveId(dialog.panel) orelse return error.InvalidNode;
-    const grip = try tree.createNode(panel, .{
+    const grip = try skin.create(tree, th, panel, .{
         .id = "",
         .kind = .custom,
         .focusable = true,
         .cursor = .nwse_resize,
         .style = .{ .position = .absolute, .right = 1, .bottom = 1, .width = 10, .height = 10, .min_height = 10, .padding = 0, .bg_color = th.color(.scrollbar_thumb, .floating), .bg_ref = theme.ref(.scrollbar_thumb, .floating) },
-    });
+    }, .{ .part = .icon });
     const id = tree.idOf(grip).?;
     _ = try mgr.attach(id, "", .{ .resize_handle = .{ .target = dialog.panel, .min = min } });
     return id;
@@ -394,7 +439,7 @@ pub fn scrollArea(
     height_px: f32,
     level: theme.SurfaceLevel,
 ) !struct { root: usize, content: usize, scrollbar: ui_core.UiNodeId } {
-    const root = try tree.createNode(parent, .{
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -405,8 +450,8 @@ pub fn scrollArea(
             .gap = 2,
             .bg_color = transparent,
         },
-    });
-    const content = try tree.createNode(root, .{
+    }, .{});
+    const content = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .panel,
         .scrollable = true,
@@ -418,35 +463,32 @@ pub fn scrollArea(
             .gap = 2,
             .bg_color = transparent,
         },
-    });
-    const track = try tree.createNode(root, .{
+    }, .{});
+    const track = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .custom,
         .style = .{
-            .width = 8,
             .height = height_px,
             .padding = 0,
-            .bg_color = th.color(.slider_bg, level),
-            .bg_ref = theme.ref(.slider_bg, level),
-            .corner_radii = rounded.RoundedCorners.all.toRadii(3),
+            .bg_color = th.color(.scrollbar_bg, level),
+            .bg_ref = theme.ref(.scrollbar_bg, level),
         },
-    });
-    const thumb = try tree.createNode(track, .{
+    }, .{ .part = .scroll_track, .width = .{ .metric = .scrollbar_width }, .radius = .{ .metric = .detail_radius } });
+    const thumb = try skin.create(tree, th, track, .{
         .id = "",
         .kind = .custom,
         .style = .{
             .position = .absolute,
             .left = 0,
             .top = 0,
-            .width = 8,
             .height = 24,
             .min_height = 16,
             .padding = 0,
-            .bg_color = th.color(.slider_bar, level),
-            .bg_ref = theme.ref(.slider_bar, level),
-            .corner_radii = rounded.RoundedCorners.all.toRadii(3),
+            .bg_color = th.color(.scrollbar_thumb, level),
+            .bg_ref = theme.ref(.scrollbar_thumb, level),
         },
-    });
+    }, .{ .part = .scroll_thumb, .width = .{ .metric = .scrollbar_width }, .radius = .{ .metric = .detail_radius } });
+    try sync.bind(mgr, th, tree, tree.idOf(thumb).?, .{ .surface = overlays.scrollThumbSurface(level) });
     const track_id = tree.idOf(track).?;
     _ = try mgr.attach(track_id, "", .{ .scrollbar = .{ .target_scroll = tree.idOf(content).?, .thumb_node = tree.idOf(thumb).? } });
     return .{ .root = root, .content = content, .scrollbar = track_id };
@@ -524,7 +566,7 @@ pub fn virtualList(
     parent: ?usize,
     props: VirtualListProps,
 ) !VirtualList {
-    const list = try tree.createNode(parent, .{
+    const list = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .scrollable = true,
@@ -537,12 +579,12 @@ pub fn virtualList(
             .bg_color = th.color(.pane_body_bg, props.level),
             .bg_ref = theme.ref(.pane_body_bg, props.level),
         },
-    });
+    }, .{ .part = .list });
     tree.nodes.items[list].role = .list;
     const pool = @min(max_pool, @as(usize, @intFromFloat(@ceil(props.height / @max(1, props.row_height)))) + 2);
     for (0..pool + 2) |i| {
         const spacer = i == 0 or i == pool + 1;
-        _ = try tree.createNode(list, .{
+        _ = try skin.create(tree, th, list, .{
             .id = "",
             .kind = if (spacer) .panel else .label,
             .style = .{
@@ -550,22 +592,32 @@ pub fn virtualList(
                 .min_height = 0,
                 .padding = 0,
                 .padding_edges = if (spacer) null else ui_core.Edges.xy(6, 0),
-                .font_scale = theme.Metrics.font_small,
                 .bg_color = transparent,
                 .text_color = th.color(.text_main, props.level),
                 .text_ref = theme.ref(.text_main, props.level),
             },
-        });
+        }, .{ .part = .list_row, .font = .font_small });
     }
     const id = tree.idOf(list).?;
     try mgr.addSync(VirtualState, id, .{ .props = props, .count = props.count, .pool = pool }, VirtualState.run);
     return .{ .node = id };
 }
 
+/// Looks of the parts of a menu entry.
+pub const MenuItemStyle = struct {
+    row: ?*const style.PartStyle = null,
+    mark: ?*const style.PartStyle = null,
+    shortcut: ?*const style.PartStyle = null,
+};
+
 /// Appearance and behavior of an extended menu entry.
 pub const MenuItemProps = struct {
     label: []const u8,
     tag: []const u8 = "",
+    /// Style class for the rules of `StyleSheet.setClass`.
+    class: []const u8 = "",
+    /// Look of this widget only.
+    style: MenuItemStyle = .{},
     /// Accelerator shown at the right edge, such as `Ctrl+S`. The application handles the key.
     shortcut: []const u8 = "",
     disabled: bool = false,
@@ -599,10 +651,6 @@ pub fn menuItemEx(
     const idx = tree.resolveId(id).?;
     tree.nodes.items[idx].disabled = props.disabled;
     tree.nodes.items[idx].checked = props.checked;
-    if (props.disabled) {
-        tree.nodes.items[idx].style.text_color = th.color(.button_text_disabled, .floating);
-        tree.nodes.items[idx].style.text_ref = theme.ref(.button_text_disabled, .floating);
-    }
     const item = &mgr.findByNode(id).?.behavior.menu_item;
     item.check = switch (props.kind) {
         .action => .none,
@@ -611,35 +659,38 @@ pub fn menuItemEx(
     };
     item.radio_group = props.radio_group;
     if (props.kind != .action) {
-        const mark = try tree.createNode(idx, .{
+        const mark = try skin.create(tree, th, idx, .{
             .id = "",
             .kind = .custom,
             .pickable = false,
             .style = .{ .position = .absolute, .right = 8, .top = 5, .width = 12, .height = 12, .min_height = 12, .padding = 0, .visible = props.checked, .bg_color = transparent, .icon_ref = theme.ref(.text_accent, .floating) },
             .paint_extra = .{ .icon = .{ .kind = .check, .size = 11, .color = th.color(.text_accent, .floating) } },
-        });
+        }, .{ .part = .menu_mark });
+        if (props.style.mark) |value| try skin.setStyle(tree, tree.idOf(mark).?, value.*);
         try mgr.addSync(MarkSync, id, .{ .mark = tree.idOf(mark).? }, MarkSync.run);
     }
     if (props.shortcut.len > 0) {
-        _ = try tree.createNode(idx, .{
+        const shortcut = try skin.create(tree, th, idx, .{
             .id = "",
             .kind = .label,
             .pickable = false,
             .text = props.shortcut,
-            .style = .{ .position = .absolute, .right = if (props.kind == .action) 8 else 26, .top = 5, .width = shortcut_width, .height = 14, .text_align = .right, .padding = 0, .min_height = 14, .font_scale = theme.Metrics.font_small, .bg_color = transparent, .text_color = th.color(.text_dim, .floating), .text_ref = theme.ref(.text_dim, .floating) },
-        });
+            .style = .{ .position = .absolute, .right = if (props.kind == .action) 8 else 26, .top = 5, .width = shortcut_width, .height = 14, .text_align = .right, .padding = 0, .min_height = 14, .bg_color = transparent, .text_color = th.color(.text_dim, .floating), .text_ref = theme.ref(.text_dim, .floating) },
+        }, .{ .part = .menu_shortcut, .font = .font_small });
+        if (props.style.shortcut) |value| try skin.setStyle(tree, tree.idOf(shortcut).?, value.*);
     }
+    try skin.dress(tree, idx, props.class, &.{.{ idx, props.style.row }});
     return id;
 }
 
 /// Appends a horizontal separator to a menu.
 pub fn menuSeparator(tree: *ui_core.UiTree, th: *const theme.UiTheme, mh: overlays.MenuHandles) !void {
-    _ = try tree.createNode(mh.popup_idx, .{
+    _ = try skin.create(tree, th, mh.popup_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
         .style = .{ .height = 1, .min_height = 1, .width_spec = .{ .percent = 100 }, .padding = 0, .bg_color = th.color(.menu_border, .floating), .bg_ref = theme.ref(.menu_border, .floating) },
-    });
+    }, .{ .part = .menu_separator });
 }
 
 /// Appends an entry that opens a nested menu to the side. Add items to the returned handles.
@@ -655,8 +706,9 @@ pub fn subMenu(
     mgr.findByNode(child.popup).?.behavior.popover.placement.side = .right;
     const trigger = tree.resolveId(child.trigger.node).?;
     // Look like the sibling entries rather than like a standalone button.
-    tree.nodes.items[trigger].variant = @as(u8, @backingInt(button.ButtonVariant.plain)) + 1;
     tree.nodes.items[trigger].style.text_align = .left;
+    try sync.bind(mgr, th, tree, child.trigger.node, .menu_item);
+    skin.setPart(tree, trigger, .menu_item);
     for (tree.nodes.items[trigger].children.items) |c| {
         if (tree.nodes.items[c].paint_extra == .icon) tree.nodes.items[c].paint_extra.icon.kind = .chevron_right;
     }
@@ -706,22 +758,23 @@ pub fn searchInput(
     tag: []const u8,
     level: theme.SurfaceLevel,
 ) !SearchInputHandles {
-    const root = try tree.createNode(parent, .{
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{ .direction = .row, .align_items = .center, .padding = 0, .gap = 4, .bg_color = transparent },
-    });
-    _ = try tree.createNode(root, .{
+    }, .{});
+    _ = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
         .style = .{ .width = 14, .height = 14, .min_height = 14, .padding = 0, .bg_color = transparent, .icon_ref = theme.ref(.text_dim, level) },
         .paint_extra = .{ .icon = .{ .kind = .search, .size = 13, .color = th.color(.text_dim, level) } },
-    });
+    }, .{ .part = .icon });
     const field = try inputs.textInput(tree, mgr, th, root, .{ .placeholder = placeholder, .tag = tag, .level = level, .width_spec = .{ .grow = 1.0 } });
     const clear = try button.button(tree, mgr, th, root, .{ .icon = .close_x, .variant = .plain, .level = level });
     const clear_idx = tree.resolveId(clear.node).?;
-    tree.nodes.items[clear_idx].style.width = theme.Metrics.row_height;
+    tree.nodes.items[clear_idx].style.width = th.metrics.row_height;
+    skin.rebase(tree, clear_idx);
     tree.setVisibility(clear_idx, false);
     try mgr.addSync(ClearSync, clear.node, .{ .input = field }, ClearSync.run);
     return .{ .root = root, .input = field, .clear = clear.node };

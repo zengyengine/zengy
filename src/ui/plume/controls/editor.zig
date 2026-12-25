@@ -7,6 +7,7 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const skin = @import("../skin.zig");
 const tokens = @import("../tokens.zig");
 const sync = @import("../sync.zig");
 const rounded = @import("../rounded_corners.zig");
@@ -18,12 +19,12 @@ const layout = @import("layout.zig");
 const NumericValue = ui_widgets.events.NumericValue;
 const transparent = graphics.Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
 
-fn row(tree: *ui_core.UiTree, parent: ?usize, gap: f32) !usize {
-    return tree.createNode(parent, .{
+fn row(tree: *ui_core.UiTree, th: *const theme.UiTheme, parent: ?usize, gap: f32) !usize {
+    return skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
-        .style = .{ .direction = .row, .align_items = .center, .padding = 0, .gap = gap, .min_height = theme.Metrics.row_height, .bg_color = transparent },
-    });
+        .style = .{ .direction = .row, .align_items = .center, .padding = 0, .gap = gap, .bg_color = transparent },
+    }, .{ .min_height = .{ .metric = .row_height } });
 }
 
 // --- Vectors and rotations ---------------------------------------------------------------
@@ -42,7 +43,7 @@ pub fn vectorInput(
     comptime std.debug.assert(N >= 2 and N <= 4);
     const sigils = [_]?tokens.ThemeToken{ .axis_x, .axis_y, .axis_z, null };
     const names = [_][]const u8{ "X", "Y", "Z", "W" };
-    const root = try row(tree, parent, 6);
+    const root = try row(tree, th, parent, 6);
     var ids: [N]ui_core.UiNodeId = undefined;
     inline for (0..N) |i| {
         ids[i] = try inputs.numberInput(tree, mgr, th, root, .{
@@ -134,7 +135,7 @@ pub fn segmented(
     level: theme.SurfaceLevel,
 ) !SegmentedHandles {
     if (labels.len > layout.max_tabs) return error.TooManyItems;
-    const root = try row(tree, parent, 1);
+    const root = try row(tree, th, parent, 1);
     tree.nodes.items[root].role = .tab_list;
     var handles = SegmentedHandles{ .root = tree.idOf(root).? };
     for (labels, 0..) |label, i| {
@@ -189,21 +190,22 @@ pub fn propertyRow(
     name: []const u8,
     level: theme.SurfaceLevel,
 ) !PropertyRow {
-    const root = try row(tree, parent, 6);
-    _ = try tree.createNode(root, .{
+    const root = try row(tree, th, parent, 6);
+    _ = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .label,
         .text = name,
-        .style = .{ .width = 110, .min_height = 16, .padding = 0, .font_scale = theme.Metrics.font_small, .bg_color = transparent, .text_color = th.color(.text_dim, level), .text_ref = theme.ref(.text_dim, level) },
-    });
-    const value = try tree.createNode(root, .{
+        .style = .{ .width = 110, .min_height = 16, .padding = 0, .bg_color = transparent, .text_color = th.color(.text_dim, level), .text_ref = theme.ref(.text_dim, level) },
+    }, .{ .part = .property_label, .font = .font_small });
+    const value = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .panel,
         .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .padding = 0, .gap = 4, .bg_color = transparent },
-    });
+    }, .{});
     const reset = try button.button(tree, mgr, th, root, .{ .label = "R", .variant = .plain, .level = level });
     const idx = tree.resolveId(reset.node).?;
-    tree.nodes.items[idx].style.width = theme.Metrics.row_height;
+    tree.nodes.items[idx].style.width = th.metrics.row_height;
+    skin.rebase(tree, idx);
     tree.setVisibility(idx, false);
     return .{ .root = root, .value = value, .reset = reset.node };
 }
@@ -350,12 +352,12 @@ pub fn console(
     height_px: f32,
     level: theme.SurfaceLevel,
 ) !struct { root: usize, list: layout.VirtualList, filters: [3]ui_core.UiNodeId } {
-    const root = try tree.createNode(parent, .{
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .padding = 0, .gap = 4, .bg_color = transparent },
-    });
-    const bar = try row(tree, root, 12);
+    }, .{ .part = .console });
+    const bar = try row(tree, th, root, 12);
     const labels = [3][]const u8{ "Info", "Warnings", "Errors" };
     var filters: [3]ui_core.UiNodeId = undefined;
     for (labels, std.enums.values(LogLevel), 0..) |label, severity, i| {
@@ -398,24 +400,32 @@ pub fn assetGrid(
     tiles: []ui_core.UiNodeId,
 ) !ui_core.UiNodeId {
     if (tiles.len < assets.len) return error.TooManyItems;
-    const root = try tree.createNode(parent, .{
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{ .direction = .column, .padding = 4, .gap = 6, .bg_color = th.color(.pane_body_bg, level), .bg_ref = theme.ref(.pane_body_bg, level) },
-    });
+    }, .{ .part = .asset_grid });
     const root_id = tree.idOf(root).?;
     const per_row = @max(1, columns);
     var line: usize = 0;
     for (assets, 0..) |asset, i| {
-        if (i % per_row == 0) line = try row(tree, root, 6);
-        const tile = try tree.createNode(line, .{
+        if (i % per_row == 0) line = try row(tree, th, root, 6);
+        const tile = try skin.create(tree, th, line, .{
             .id = "",
             .kind = .button,
             .focusable = true,
             .cursor = .pointer,
-            .style = .{ .direction = .column, .align_items = .center, .width = 76, .height = 84, .padding = 4, .gap = 4, .bg_color = transparent, .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius) },
-        });
-        _ = try tree.createNode(tile, .{
+            .style = .{
+                .direction = .column,
+                .align_items = .center,
+                .width = 76,
+                .height = 84,
+                .padding = 4,
+                .gap = 4,
+                .bg_color = transparent,
+            },
+        }, .{ .part = .asset_tile, .radius = .{ .metric = .corner_radius } });
+        _ = try skin.create(tree, th, tile, .{
             .id = "",
             .kind = .custom,
             .pickable = false,
@@ -424,14 +434,14 @@ pub fn assetGrid(
                 .{ .image = .{ .texture_id = asset.texture_id, .width = 48, .height = 48 } }
             else
                 .{ .icon = .{ .kind = asset.icon, .size = 36, .color = th.color(.text_dim, level) } },
-        });
-        _ = try tree.createNode(tile, .{
+        }, .{ .part = .icon });
+        _ = try skin.create(tree, th, tile, .{
             .id = "",
             .kind = .label,
             .pickable = false,
             .text = asset.label,
-            .style = .{ .padding = 0, .min_height = 14, .font_scale = theme.Metrics.font_small, .bg_color = transparent, .text_align = .center, .text_overflow = .ellipsis, .width_spec = .{ .percent = 100 }, .text_color = th.color(.text_main, level), .text_ref = theme.ref(.text_main, level) },
-        });
+            .style = .{ .padding = 0, .min_height = 14, .bg_color = transparent, .text_align = .center, .text_overflow = .ellipsis, .width_spec = .{ .percent = 100 }, .text_color = th.color(.text_main, level), .text_ref = theme.ref(.text_main, level) },
+        }, .{ .part = .asset_label, .font = .font_small });
         const id = tree.idOf(tile).?;
         _ = try mgr.attach(id, tag, .{ .tabs = .{ .active_tab = i, .list = root_id, .activate_on_press = false } });
         try mgr.addSync(TileSync, id, .{ .th = th, .level = level }, TileSync.run);
@@ -456,12 +466,11 @@ const TileSync = struct {
             ctx.manager.event_queue.push(.{ .node = node.?, .tag = tag, .payload = .{ .activate = {} } }) catch {};
         }
         self.was_selected = n.selected;
-        n.style.bg_color = if (n.selected)
-            self.th.color(.item_selected, self.level)
-        else if (n.hovered)
-            self.th.color(.item_hover, self.level)
-        else
-            transparent;
+        const s: skin.States = .of(n);
+        skin.open(ctx.tree, idx);
+        skin.paint(ctx.tree, idx, self.th, .bg, if (s.checked) .item_selected else if (s.hovered) .item_hover else null, self.level);
+        if (s.checked) skin.emphasize(ctx.tree, idx, &.{.bg});
+        skin.close(ctx.tree, idx, s);
     }
 };
 
@@ -609,13 +618,13 @@ pub const Gradient = struct {
 const grab_radius = 0.06;
 
 fn pointerArea(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *const theme.UiTheme, parent: ?usize, width: f32, height: f32, tag: []const u8, level: theme.SurfaceLevel) !ui_core.UiNodeId {
-    const area = try tree.createNode(parent, .{
+    const area = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .custom,
         .focusable = true,
         .cursor = .pointer,
         .style = .{ .width = width, .height = height, .min_height = height, .padding = 0, .bg_color = th.color(.field_bg, level), .bg_ref = theme.ref(.field_bg, level), .border_color = th.color(.field_border, level), .border_ref = theme.ref(.field_border, level), .border_widths = .{ 1, 1, 1, 1 } },
-    });
+    }, .{ .part = .canvas_area });
     const id = tree.idOf(area).?;
     _ = try mgr.attach(id, tag, .{ .color_plane = .{} });
     tree.nodes.items[area].role = .custom;
@@ -627,8 +636,9 @@ fn dot(out: *std.ArrayList(graphics.DrawCommand), allocator: std.mem.Allocator, 
 }
 
 fn paintCurve(context: ?*anyopaque, rect: ui_core.Rect, out: *std.ArrayList(graphics.DrawCommand), allocator: std.mem.Allocator) !void {
-    const curve: *const Curve = @ptrCast(@alignCast(context.?));
-    const line = graphics.Color{ .r = 0.35, .g = 0.65, .b = 0.98, .a = 1 };
+    const state: *const CurveSync = @ptrCast(@alignCast(context.?));
+    const curve = state.curve;
+    const line = state.line;
     const steps: usize = @intFromFloat(std.math.clamp(rect.width, 8, 512));
     for (0..steps + 1) |i| {
         const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
@@ -641,6 +651,9 @@ fn paintCurve(context: ?*anyopaque, rect: ui_core.Rect, out: *std.ArrayList(grap
 
 const CurveSync = struct {
     curve: *Curve,
+    /// Theme colour of the line, refreshed every frame.
+    line: graphics.Color,
+    level: theme.SurfaceLevel,
     active: ?usize = null,
     seen: u64 = 0,
 
@@ -678,6 +691,13 @@ const CurveSync = struct {
                 }
             }
         }
+        if (skin.inheritedTheme(ctx.tree, idx)) |th| {
+            const line = th.color(.plot_line, self.level);
+            if (!std.meta.eql(line, self.line)) {
+                self.line = line;
+                ctx.tree.markPaintDirty();
+            }
+        }
         if (self.seen != self.curve.revision) {
             self.seen = self.curve.revision;
             ctx.tree.markPaintDirty();
@@ -699,10 +719,15 @@ pub fn curveEditor(
     level: theme.SurfaceLevel,
 ) !ui_core.UiNodeId {
     const id = try pointerArea(tree, mgr, th, parent, width, height, tag, level);
+    try mgr.addSync(CurveSync, id, .{
+        .curve = curve,
+        .line = th.color(.plot_line, level),
+        .level = level,
+        .seen = curve.revision,
+    }, CurveSync.run);
     const node = &tree.nodes.items[tree.resolveId(id).?];
     node.on_render = paintCurve;
-    node.on_render_ctx = curve;
-    try mgr.addSync(CurveSync, id, .{ .curve = curve, .seen = curve.revision }, CurveSync.run);
+    node.on_render_ctx = mgr.syncState(CurveSync, id).?;
     return id;
 }
 
@@ -876,14 +901,14 @@ pub const DragAndDrop = struct {
         }
         if (!self.state.threshold_met) return;
         if (self.proxy == null) {
-            const idx = tree.createNode(null, .{
+            const idx = skin.createInherited(tree, null, .{
                 .id = "",
                 .kind = .label,
                 .pickable = false,
                 .text = self.label,
                 .style = .{ .position = .absolute, .layer = .overlay, .width = 120, .height = 20, .padding = 2, .bg_color = .{ .r = 0.1, .g = 0.1, .b = 0.12, .a = 0.9 }, .text_color = .{ .r = 1, .g = 1, .b = 1, .a = 1 } },
-            }) catch return;
-            tree.setOwner(idx, tree.resolveId(self.state.source_node.?));
+            }, .{ .part = .drag_ghost }) catch return;
+            skin.setOwner(tree, idx, tree.resolveId(self.state.source_node.?));
             self.proxy = tree.idOf(idx);
         }
         if (tree.resolveId(self.proxy.?)) |idx| {

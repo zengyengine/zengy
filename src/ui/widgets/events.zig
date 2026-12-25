@@ -60,6 +60,76 @@ pub const NumericRange = struct {
     }
 };
 
+/// How a numeric input shows its value: `value * scale`, followed by `suffix`.
+pub const NumericUnits = struct {
+    /// Text after the number, including a space if wanted. It must outlive the widget.
+    suffix: []const u8 = "",
+    /// Displayed amount for a value of `1`.
+    scale: f64 = 1,
+
+    /// Shows an angle stored in radians as degrees.
+    pub const degrees: NumericUnits = .{ .suffix = " deg", .scale = 180.0 / std.math.pi };
+    /// Shows a fraction as a percentage.
+    pub const percent: NumericUnits = .{ .suffix = "%", .scale = 100 };
+    pub const meters: NumericUnits = .{ .suffix = " m" };
+    pub const seconds: NumericUnits = .{ .suffix = " s" };
+
+    /// Converts typed text to a value. The suffix is optional. Returns `null` for anything that
+    /// is not a finite number.
+    pub fn parse(self: NumericUnits, text: []const u8) ?f64 {
+        var body = std.mem.trim(u8, text, " \t");
+        const suffix = std.mem.trim(u8, self.suffix, " \t");
+        if (suffix.len > 0 and body.len > suffix.len and std.ascii.eqlIgnoreCase(body[body.len - suffix.len ..], suffix)) {
+            body = std.mem.trim(u8, body[0 .. body.len - suffix.len], " \t");
+        }
+        const shown = std.fmt.parseFloat(f64, body) catch return null;
+        const value = shown / self.scale;
+        return if (std.math.isFinite(value)) value else null;
+    }
+};
+
+/// Limits and rounding of a numeric input. Typing may go beyond `soft` but never beyond `hard`.
+pub const NumericRules = struct {
+    hard: NumericRange = .{},
+    /// Range for dragging, the arrow keys and the step buttons.
+    soft: ?NumericRange = null,
+    step: f64 = 0,
+    /// Round dragged and stepped values to multiples of `step`, counted from the lowest limit.
+    snap_to_step: bool = false,
+    /// Continue at the other end when a value leaves `hard`, for angles and other cycles.
+    wrap: bool = false,
+
+    /// Value for a typed number.
+    pub fn typed(self: NumericRules, v: f64, integer: bool) f64 {
+        return if (self.cycle(integer)) |span| wrapInto(v, self.hard.min, span) else self.hard.clamp(v);
+    }
+
+    /// Value for a dragged or stepped number. `from` is the value before the gesture: a value that
+    /// was typed beyond `soft` does not jump when the gesture starts.
+    pub fn stepped(self: NumericRules, v: f64, from: f64, integer: bool) f64 {
+        var out = v;
+        if (self.snap_to_step and self.step > 0) {
+            const low = if (self.soft) |s| s.min else self.hard.min;
+            const origin = if (std.math.isFinite(low)) low else 0;
+            out = origin + @round((v - origin) / self.step) * self.step;
+        }
+        if (self.cycle(integer)) |span| return wrapInto(out, self.hard.min, span);
+        if (self.soft) |s| out = @max(@min(s.min, from), @min(@max(s.max, from), out));
+        return self.hard.clamp(out);
+    }
+
+    fn cycle(self: NumericRules, integer: bool) ?f64 {
+        if (!self.wrap) return null;
+        // Integers include both ends, so the number after `max` is `min`.
+        const span = self.hard.max - self.hard.min + @as(f64, if (integer) 1 else 0);
+        return if (std.math.isFinite(span) and span > 0) span else null;
+    }
+
+    fn wrapInto(v: f64, min: f64, span: f64) f64 {
+        return min + @mod(v - min, span);
+    }
+};
+
 /// Orientation for sliders, scrollbars, and split panes.
 pub const ControlOrientation = enum {
     horizontal,

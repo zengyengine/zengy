@@ -5,6 +5,9 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const skin = @import("../skin.zig");
+const tokens = @import("../tokens.zig");
+const style = @import("../style.zig");
 const sync = @import("../sync.zig");
 const rounded = @import("../rounded_corners.zig");
 const button = @import("button.zig");
@@ -17,7 +20,17 @@ pub const TabStripHandles = struct {
     active_idx: usize = 0,
 };
 
-/// Creates a segmented tab strip where the active tab uses `.primary` styling.
+/// Optional settings of `tabStripEx`.
+pub const TabStripOptions = struct {
+    /// Tabs run top to bottom, and the up and down arrows move between them.
+    vertical: bool = false,
+    /// Style class for the rules of `StyleSheet.setClass`.
+    class: []const u8 = "",
+    /// Look of the tabs of this strip only.
+    style: ?*const style.PartStyle = null,
+};
+
+/// Creates a segmented tab strip.
 pub fn tabStrip(
     tree: *ui_core.UiTree,
     mgr: *ui_widgets.WidgetManager,
@@ -28,20 +41,33 @@ pub fn tabStrip(
     tag_prefix: []const u8,
     level: theme.SurfaceLevel,
 ) !TabStripHandles {
+    return tabStripEx(tree, mgr, th, parent, labels, active_idx, tag_prefix, level, .{});
+}
+
+/// `tabStrip` with an orientation and styles.
+pub fn tabStripEx(
+    tree: *ui_core.UiTree,
+    mgr: *ui_widgets.WidgetManager,
+    th: *const theme.UiTheme,
+    parent: ?usize,
+    labels: []const []const u8,
+    active_idx: usize,
+    tag_prefix: []const u8,
+    level: theme.SurfaceLevel,
+    opts: TabStripOptions,
+) !TabStripHandles {
     if (labels.len > 16) return error.TooManyItems;
-    const root_idx = try tree.createNode(parent, .{
+    const root_idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
-            .direction = .row,
+            .direction = if (opts.vertical) .column else .row,
             .padding = 0,
             .gap = 0,
-            .min_height = theme.Metrics.row_height,
             .bg_color = th.color(.tab_strip_bg, level),
             .bg_ref = theme.ref(.tab_strip_bg, level),
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .tab_strip, .min_height = .{ .metric = .row_height }, .radius = .{ .metric = .corner_radius } });
 
     var handles = TabStripHandles{
         .root = tree.idOf(root_idx).?,
@@ -53,23 +79,25 @@ pub fn tabStrip(
         const corners: rounded.RoundedCorners = if (n == 1)
             .all
         else if (i == 0)
-            .left
+            if (opts.vertical) .top else .left
         else if (i + 1 == n)
-            .right
+            if (opts.vertical) .bottom else .right
         else
             .none;
         handles.tab_buttons[i] = try button.button(tree, mgr, th, root_idx, .{
             .label = labels[i],
             .variant = button.ButtonVariant.selected(i == active_idx),
             .corners = corners,
-            .width_spec = .{ .grow = 1.0 },
+            .width_spec = if (opts.vertical) .{ .percent = 100 } else .{ .grow = 1.0 },
+            .class = opts.class,
+            .style = opts.style,
             .tag = tag_prefix,
             .level = level,
         });
         // Selection follows clicks and the arrow keys and is reported as `.value_index` on `root`.
         const meta = handles.tab_buttons[i].?;
         tree.nodes.items[tree.resolveId(meta.node).?].selected = i == active_idx;
-        _ = try mgr.attach(meta.node, tag_prefix, .{ .tabs = .{ .active_tab = i, .list = handles.root } });
+        _ = try mgr.attach(meta.node, tag_prefix, .{ .tabs = .{ .active_tab = i, .list = handles.root, .vertical = opts.vertical } });
         try sync.bind(mgr, th, tree, meta.node, .{ .tab = meta });
         handles.count += 1;
     }
@@ -90,7 +118,7 @@ pub fn setActiveTab(
         if (handles.tab_buttons[i]) |*meta| {
             meta.variant = button.ButtonVariant.selected(i == new_active);
             if (tree.resolveId(meta.node)) |idx| tree.nodes.items[idx].selected = i == new_active;
-            button.syncButtonStyle(tree, th, meta.*);
+            button.syncTabStyle(tree, th, meta.*);
         }
     }
 }
@@ -104,7 +132,7 @@ pub fn splitPaneHorizontal(
     left_grow: f32,
     right_grow: f32,
 ) !struct { root: usize, left: usize, handle: usize, right: usize } {
-    const root = try tree.createNode(parent, .{
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -113,8 +141,8 @@ pub fn splitPaneHorizontal(
             .gap = 0,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
-    const left = try tree.createNode(root, .{
+    }, .{});
+    const left = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -124,8 +152,8 @@ pub fn splitPaneHorizontal(
             .gap = 4,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
-    const handle = try tree.createNode(root, .{
+    }, .{});
+    const handle = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .custom,
         .cursor = .ew_resize,
@@ -133,11 +161,11 @@ pub fn splitPaneHorizontal(
             .width = 4,
             .min_height = 24,
             .padding = 0,
-            .bg_color = th.color(.pane_header_divider, .base),
-            .bg_ref = theme.ref(.pane_header_divider, .base),
+            .bg_color = th.color(.split_divider, .base),
+            .bg_ref = theme.ref(.split_divider, .base),
         },
-    });
-    const right = try tree.createNode(root, .{
+    }, .{ .part = .split_divider });
+    const right = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -147,8 +175,9 @@ pub fn splitPaneHorizontal(
             .gap = 4,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{});
     const divider = tree.idOf(handle).?;
+    try sync.bind(mgr, th, tree, divider, .{ .surface = .{ .level = .base, .bg = .split_divider, .bg_hover = .split_divider_hover } });
     tree.nodes.items[handle].focusable = true;
     _ = try mgr.attach(divider, "", .{ .split_handle = .{ .before = tree.idOf(left).?, .after = tree.idOf(right).? } });
     return .{ .root = root, .left = left, .handle = handle, .right = right };
@@ -164,21 +193,35 @@ pub const TreeItemHandles = struct {
     level: theme.SurfaceLevel = .higher,
 };
 
+/// Looks of the parts of a tree item.
+pub const TreeItemStyle = struct {
+    row: ?*const style.PartStyle = null,
+    chevron: ?*const style.PartStyle = null,
+    icon: ?*const style.PartStyle = null,
+    label: ?*const style.PartStyle = null,
+};
+
 /// Customization options for `treeItemEx`.
 pub const TreeItemOptions = struct {
     expanded: bool = true,
     has_children: bool = true,
     icon: ?graphics.IconKind = null,
+    /// Icon from a file, shown instead of `icon`. See `svg.Icon.shape`.
+    shape: ?ui_core.IconShape = null,
     icon_color: ?graphics.Color = null,
     show_visibility_toggle: bool = false,
     visible_state: bool = true,
     indent_px: f32 = 16.0,
+    /// Style class for the rules of `StyleSheet.setClass`.
+    class: []const u8 = "",
+    /// Look of this item only.
+    style: TreeItemStyle = .{},
     level: theme.SurfaceLevel = .higher,
 };
 
 /// Creates a `treeView` container.
 pub fn treeView(tree: *ui_core.UiTree, th: *const theme.UiTheme, parent: ?usize, level: theme.SurfaceLevel) !usize {
-    const root = try tree.createNode(parent, .{
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -190,9 +233,8 @@ pub fn treeView(tree: *ui_core.UiTree, th: *const theme.UiTheme, parent: ?usize,
             .border_color = th.color(.group_border, level),
             .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .tree, .radius = .{ .metric = .corner_radius } });
     tree.nodes.items[root].role = .tree;
     return root;
 }
@@ -225,12 +267,12 @@ pub fn treeItemEx(
     opts: TreeItemOptions,
     tag: []const u8,
 ) !TreeItemHandles {
-    const outer = try tree.createNode(parent, .{
+    const outer = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{ .direction = .column, .padding = 0, .gap = 1, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } },
-    });
-    const children_box = try tree.createNode(outer, .{
+    }, .{});
+    const children_box = try skin.create(tree, th, outer, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -240,8 +282,8 @@ pub fn treeItemEx(
             .visible = opts.expanded and opts.has_children,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
-    const row = try tree.createNode(outer, .{
+    }, .{});
+    const row = try skin.create(tree, th, outer, .{
         .id = "",
         .kind = .panel,
         .focusable = true,
@@ -253,10 +295,9 @@ pub fn treeItemEx(
             .padding_edges = ui_core.Edges.xy(6, 2),
             .gap = 5,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(3.0),
         },
-    });
-    const chev = try tree.createNode(row, .{
+    }, .{ .part = .tree_row, .radius = .{ .metric = .detail_radius } });
+    const chev = try skin.create(tree, th, row, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
@@ -275,13 +316,15 @@ pub fn treeItemEx(
                 .color = th.color(.text_dim, opts.level),
             },
         } else .none,
-    });
+    }, .{ .part = .tree_chevron });
+    const icon_token: tokens.ThemeToken = if (opts.has_children) .tree_icon else .tree_icon_leaf;
     const item_icon = opts.icon orelse (if (opts.has_children) graphics.IconKind.folder else graphics.IconKind.file);
-    _ = try tree.createNode(row, .{
+    const ico = try skin.create(tree, th, row, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
         .style = .{
+            .icon_ref = if (opts.icon_color == null) theme.ref(icon_token, opts.level) else 0,
             .width = 14,
             .height = 14,
             .min_height = 14,
@@ -291,12 +334,13 @@ pub fn treeItemEx(
         .paint_extra = .{
             .icon = .{
                 .kind = item_icon,
+                .shape = opts.shape,
                 .size = 13,
-                .color = opts.icon_color orelse th.color(if (opts.has_children) .text_accent else .text_dim, opts.level),
+                .color = opts.icon_color orelse th.color(icon_token, opts.level),
             },
         },
-    });
-    _ = try tree.createNode(row, .{
+    }, .{ .part = .tree_icon });
+    const lbl = try skin.create(tree, th, row, .{
         .id = "",
         .kind = .label,
         .pickable = false,
@@ -304,21 +348,20 @@ pub fn treeItemEx(
         .style = .{
             .padding = 0,
             .min_height = 16,
-            .font_scale = theme.Metrics.font_small,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             .text_color = th.color(if (opts.visible_state) .text_main else .text_dim, opts.level),
             .text_ref = theme.ref(if (opts.visible_state) .text_main else .text_dim, opts.level),
         },
-    });
+    }, .{ .part = .tree_label, .font = .font_small });
     var eye_id: ?ui_core.UiNodeId = null;
     if (opts.show_visibility_toggle) {
-        _ = try tree.createNode(row, .{
+        _ = try skin.create(tree, th, row, .{
             .id = "",
             .kind = .panel,
             .pickable = false,
             .style = .{ .width_spec = .{ .grow = 1.0 }, .min_height = 1, .padding = 0, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } },
-        });
-        const eb = try tree.createNode(row, .{
+        }, .{});
+        const eb = try skin.create(tree, th, row, .{
             .id = "",
             .kind = .button,
             .focusable = true,
@@ -338,7 +381,7 @@ pub fn treeItemEx(
                     .color = th.color(if (opts.visible_state) .text_main else .text_dim, opts.level),
                 },
             },
-        });
+        }, .{ .part = .button_plain });
         eye_id = tree.idOf(eb).?;
         _ = try mgr.attach(eye_id.?, tag, .{
             .checkbox = .{
@@ -361,6 +404,12 @@ pub fn treeItemEx(
         ch.items[1] = tmp;
     }
     tree.nodes.items[row].role = .tree_item;
+    try skin.dress(tree, outer, opts.class, &.{
+        .{ row, opts.style.row },
+        .{ chev, opts.style.chevron },
+        .{ ico, opts.style.icon },
+        .{ lbl, opts.style.label },
+    });
     try sync.bind(mgr, th, tree, tree.idOf(row).?, .tree_row);
     return .{
         .row = row,
@@ -374,48 +423,62 @@ pub fn treeItemEx(
 
 /// Synchronizes hover highlight, disclosure chevron icon, and optional visibility eye toggle on a `treeItem` row.
 pub fn syncTreeRow(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *const theme.UiTheme, node_id: ui_core.UiNodeId) void {
-    const level = theme.inheritedLevel(tree, tree.resolveId(node_id));
     const idx = tree.resolveId(node_id) orelse return;
+    const level = theme.inheritedLevel(tree, idx);
     const n = &tree.nodes.items[idx];
     if (n.kind != .panel or n.children.items.len == 0) return;
-    n.style.bg_color = if (n.selected) th.color(.item_selected, level) else if (n.hovered) th.color(.item_hover, level) else .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-    const chev_idx = n.children.items[0];
-    if (chev_idx < tree.nodes.items.len and tree.nodes.items[chev_idx].paint_extra == .icon) {
+    const s: skin.States = .of(n);
+    const row_key = 32 + @as(u64, @backingInt(level));
+    if (!skin.steady(tree, idx, s, row_key)) {
+        skin.open(tree, idx);
+        skin.paint(tree, idx, th, .bg, if (s.checked) .item_selected else if (s.hovered) .item_hover else null, level);
+        if (s.checked) skin.emphasize(tree, idx, &.{.bg});
+        skin.close(tree, idx, s);
+        skin.settle(tree, idx, row_key);
+    }
+
+    const chevron = n.children.items[0];
+    if (tree.nodes.items[chevron].paint_extra == .icon) {
         if (mgr.findByNode(node_id)) |b| {
             if (b.behavior == .disclosure) {
-                tree.nodes.items[chev_idx].paint_extra.icon.kind = if (b.behavior.disclosure.expanded) .chevron_down else .chevron_right;
+                tree.nodes.items[chevron].paint_extra.icon.kind = if (b.behavior.disclosure.expanded) .chevron_down else .chevron_right;
             }
         }
     }
+    if (n.children.items.len < 3) return;
+
+    var visible = true;
     if (n.children.items.len >= 5) {
-        const eye_idx = n.children.items[4];
-        if (tree.idOf(eye_idx)) |eye_nid| {
-            if (mgr.findByNode(eye_nid)) |eb| {
-                if (eb.behavior == .checkbox) {
-                    const self_vis = eb.behavior.checkbox.checked;
-                    const parent_hidden = hasHiddenAncestorTreeItem(tree, mgr, idx);
-                    const eff_vis = self_vis and !parent_hidden;
-                    if (tree.nodes.items[eye_idx].paint_extra == .icon) {
-                        tree.nodes.items[eye_idx].paint_extra.icon.kind = if (self_vis) .eye else .eye_off;
-                        tree.nodes.items[eye_idx].paint_extra.icon.color = if (eff_vis)
-                            th.color(.text_main, level)
-                        else
-                            .{ .r = 0.42, .g = 0.44, .b = 0.48, .a = if (parent_hidden) 0.45 else 0.7 };
-                    }
-                    const icon_idx = n.children.items[1];
-                    const lbl_idx = n.children.items[2];
-                    if (icon_idx < tree.nodes.items.len and tree.nodes.items[icon_idx].paint_extra == .icon) {
-                        tree.nodes.items[icon_idx].paint_extra.icon.color.a = if (eff_vis) 1.0 else 0.35;
-                    }
-                    if (lbl_idx < tree.nodes.items.len) {
-                        tree.nodes.items[lbl_idx].style.text_color = if (eff_vis)
-                            th.color(.text_main, level)
-                        else
-                            .{ .r = 0.45, .g = 0.46, .b = 0.50, .a = 0.65 };
-                    }
-                }
+        const eye = n.children.items[4];
+        const binding = if (tree.idOf(eye)) |id| mgr.findByNode(id) else null;
+        if (binding != null and binding.?.behavior == .checkbox) {
+            const own = binding.?.behavior.checkbox.checked;
+            visible = own and !hasHiddenAncestorTreeItem(tree, mgr, idx);
+            const eye_states: skin.States = .of(&tree.nodes.items[eye]);
+            const eye_key = 64 + @as(u64, @intFromBool(own)) * 2 + @intFromBool(visible);
+            if (!skin.steady(tree, eye, eye_states, eye_key)) {
+                skin.open(tree, eye);
+                if (tree.nodes.items[eye].paint_extra == .icon) tree.nodes.items[eye].paint_extra.icon.kind = if (own) .eye else .eye_off;
+                skin.paint(tree, eye, th, .icon, if (visible) .text_main else .tree_hidden, level);
+                if (!visible) skin.emphasize(tree, eye, &.{.icon});
+                skin.close(tree, eye, eye_states);
+                skin.settle(tree, eye, eye_key);
             }
         }
+    }
+    for (n.children.items[0..3], 0..) |child, i| {
+        const key = 72 + @as(u64, @intFromBool(visible));
+        if (skin.steady(tree, child, s, key)) continue;
+        skin.open(tree, child);
+        if (i == 1 and tree.nodes.items[child].paint_extra == .icon) {
+            tree.nodes.items[child].paint_extra.icon.color.a = if (visible) 1.0 else 0.35;
+        }
+        if (i == 2 and n.children.items.len >= 5) {
+            skin.paint(tree, child, th, .text, if (visible) .text_main else .tree_hidden, level);
+            if (!visible) skin.emphasize(tree, child, &.{.text});
+        }
+        skin.close(tree, child, s);
+        skin.settle(tree, child, key);
     }
 }
 
@@ -455,7 +518,7 @@ pub fn dockPanel(
     tag_prefix: []const u8,
     level: theme.SurfaceLevel,
 ) !struct { root: usize, tabs: TabStripHandles, body: usize, bodies: [16]usize } {
-    const root = try tree.createNode(parent, .{
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -465,15 +528,14 @@ pub fn dockPanel(
             .border_color = th.color(.group_border, level),
             .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
             .bg_color = th.color(.pane_body_bg, level),
             .bg_ref = theme.ref(.pane_body_bg, level),
         },
-    });
+    }, .{ .part = .dock_panel, .radius = .{ .metric = .corner_radius } });
     const tabs = try tabStrip(tree, mgr, th, root, tab_titles, active_tab, tag_prefix, level);
     var bodies: [16]usize = @splat(0);
     for (0..tabs.count) |t| {
-        bodies[t] = try tree.createNode(root, .{
+        bodies[t] = try skin.create(tree, th, root, .{
             .id = "",
             .kind = .panel,
             .style = .{
@@ -484,7 +546,7 @@ pub fn dockPanel(
                 .visible = t == active_tab,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             },
-        });
+        }, .{ .part = .tab_panel });
         const binding = mgr.findByNode(tabs.tab_buttons[t].?.node).?;
         binding.behavior.tabs.panel = tree.idOf(bodies[t]).?;
     }
@@ -501,7 +563,7 @@ pub fn virtualKeyboard(
     tag_prefix: []const u8,
     level: theme.SurfaceLevel,
 ) !usize {
-    const root = try tree.createNode(parent, .{
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -513,9 +575,8 @@ pub fn virtualKeyboard(
             .border_color = th.color(.group_border, level),
             .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .keyboard, .radius = .{ .metric = .corner_radius } });
     const rows = [_][]const []const u8{
         &.{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "0" },
         &.{ "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P" },
@@ -526,11 +587,11 @@ pub fn virtualKeyboard(
     };
     var typing = KeyboardSync{};
     for (rows) |keys| {
-        const r = try tree.createNode(root, .{
+        const r = try skin.create(tree, th, root, .{
             .id = "",
             .kind = .panel,
             .style = .{ .direction = .row, .padding = 0, .gap = 3, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } },
-        });
+        }, .{});
         for (keys) |k| {
             const meta = try button.button(tree, mgr, th, r, .{
                 .label = k,

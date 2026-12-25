@@ -6,6 +6,7 @@ const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const window = @import("window");
 const theme = @import("../theme.zig");
+const skin = @import("../skin.zig");
 const sync = @import("../sync.zig");
 const button = @import("button.zig");
 const layout = @import("layout.zig");
@@ -72,12 +73,12 @@ pub const Dock = struct {
         th: *const theme.UiTheme,
         parent: ?usize,
     ) !void {
-        const host = try tree.createNode(parent, .{
+        const host = try skin.createInherited(tree, parent, .{
             .id = "",
             .kind = .panel,
             .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .height_spec = .{ .grow = 1.0 }, .padding = 0, .gap = 0 },
-        });
-        const stash = try tree.createNode(host, .{ .id = "", .kind = .panel, .style = .{ .visible = false } });
+        }, .{});
+        const stash = try skin.createInherited(tree, host, .{ .id = "", .kind = .panel, .style = .{ .visible = false } }, .{});
         self.* = .{ .tree = tree, .mgr = mgr, .th = th, .host = tree.idOf(host).?, .stash = tree.idOf(stash).? };
         self.nodes[0] = .{ .group = .{} };
         try mgr.addSync(Hook, self.host, .{ .dock = self }, Hook.run);
@@ -87,11 +88,11 @@ pub const Dock = struct {
     /// `title` must outlive the dock. Returns the panel number used by `move`.
     pub fn addPanel(self: *Dock, title: []const u8) !struct { panel: u8, content: usize } {
         if (self.panel_count >= max_panels) return error.TooManyItems;
-        const content = try self.tree.createNode(self.tree.resolveId(self.stash).?, .{
+        const content = try skin.createInherited(self.tree, self.tree.resolveId(self.stash).?, .{
             .id = "",
             .kind = .panel,
             .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .padding = 6, .gap = 4 },
-        });
+        }, .{});
         const panel = self.panel_count;
         self.panels[panel] = .{ .title = title, .content = self.tree.idOf(content).? };
         self.panel_count += 1;
@@ -256,11 +257,11 @@ pub const Dock = struct {
         }
         self.views = @splat(null);
         self.lists = @splat(null);
-        const frame = try tree.createNode(host, .{
+        const frame = try skin.create(tree, self.th, host, .{
             .id = "",
             .kind = .panel,
             .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .height_spec = .{ .grow = 1.0 }, .padding = 0, .gap = 0 },
-        });
+        }, .{ .part = .dock });
         self.frame = tree.idOf(frame).?;
         try self.build(self.root, frame);
         if (focused_panel) |p| {
@@ -284,25 +285,25 @@ pub const Dock = struct {
                 try self.build(split.b, handles.second);
             },
             .group => |group| {
-                const root = try tree.createNode(parent, .{
+                const root = try skin.create(tree, self.th, parent, .{
                     .id = "",
                     .kind = .panel,
                     .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .height_spec = .{ .grow = 1.0 }, .padding = 0, .gap = 0, .bg_color = self.th.color(.pane_body_bg, .base), .bg_ref = theme.ref(.pane_body_bg, .base) },
-                });
+                }, .{ .part = .dock_panel });
                 self.views[index] = tree.idOf(root).?;
-                const strip = try tree.createNode(root, .{
+                const strip = try skin.create(tree, self.th, root, .{
                     .id = "",
                     .kind = .panel,
-                    .style = .{ .direction = .row, .padding = 0, .gap = 1, .min_height = theme.Metrics.row_height, .bg_color = self.th.color(.tab_strip_bg, .base), .bg_ref = theme.ref(.tab_strip_bg, .base) },
-                });
+                    .style = .{ .direction = .row, .padding = 0, .gap = 1, .bg_color = self.th.color(.tab_strip_bg, .base), .bg_ref = theme.ref(.tab_strip_bg, .base) },
+                }, .{ .part = .tab_strip, .min_height = .{ .metric = .row_height } });
                 tree.nodes.items[strip].role = .tab_list;
                 const list = tree.idOf(strip).?;
                 self.lists[index] = list;
-                const body = try tree.createNode(root, .{
+                const body = try skin.create(tree, self.th, root, .{
                     .id = "",
                     .kind = .panel,
                     .style = .{ .direction = .column, .width_spec = .{ .grow = 1.0 }, .height_spec = .{ .grow = 1.0 }, .padding = 0, .gap = 0, .clip_children = true },
-                });
+                }, .{ .part = .tab_panel });
                 for (group.items[0..group.count], 0..) |p, i| {
                     const panel = &self.panels[p];
                     const meta = try button.button(tree, self.mgr, self.th, strip, .{ .label = panel.title, .level = .base });
@@ -323,6 +324,8 @@ pub const Dock = struct {
                         close_node.style.min_width = 18;
                         tree.nodes.items[tab].style.padding_edges = .{ .left = 10, .right = 26, .top = 4, .bottom = 4 };
                         tree.nodes.items[tab].style.fit_text = true;
+                        skin.rebase(tree, tree.resolveId(close_meta.node).?);
+                        skin.rebase(tree, tab);
                         panel.close_button = close_meta.node;
                     }
                     if (i == group.active) {
@@ -333,14 +336,14 @@ pub const Dock = struct {
         }
     }
 
-    fn zoneAt(rect: ui_core.Rect, x: f32, y: f32) Zone {
+    fn zoneAt(self: *const Dock, rect: ui_core.Rect, x: f32, y: f32) Zone {
         const fx = (x - rect.x) / @max(1, rect.width);
         const fy = (y - rect.y) / @max(1, rect.height);
         if (fx < 0.25) return .left;
         if (fx > 0.75) return .right;
         if (fy > 0.75) return .bottom;
         // The tab strip itself means "add as a tab", so the top zone starts below it.
-        if (fy < 0.3 and y - rect.y > theme.Metrics.row_height) return .top;
+        if (fy < 0.3 and y - rect.y > self.th.metrics.row_height) return .top;
         return .center;
     }
 
@@ -420,7 +423,7 @@ pub const Dock = struct {
             var target = node.group.items[0];
             // Dropping on its own group splits against one of the other tabs.
             if (target == panel and node.group.count > 1) target = node.group.items[1];
-            return self.move(panel, target, zoneAt(self.tree.nodes.items[view].layout, x, y));
+            return self.move(panel, target, self.zoneAt(self.tree.nodes.items[view].layout, x, y));
         }
     }
 };

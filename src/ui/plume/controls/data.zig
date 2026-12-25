@@ -5,6 +5,10 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const skin = @import("../skin.zig");
+const overlays = @import("overlays.zig");
+const sync = @import("../sync.zig");
+const style = @import("../style.zig");
 const rounded = @import("../rounded_corners.zig");
 
 /// Column definition for `table`.
@@ -13,6 +17,15 @@ pub const TableColumn = struct {
     width: ?f32 = null,
     flex: f32 = 1.0,
     text_align: ui_core.TextAlign = .left,
+};
+
+/// Looks of the parts of a `table`.
+pub const TableStyle = struct {
+    frame: ?*const style.PartStyle = null,
+    header: ?*const style.PartStyle = null,
+    header_cell: ?*const style.PartStyle = null,
+    row: ?*const style.PartStyle = null,
+    cell: ?*const style.PartStyle = null,
 };
 
 /// Customization options for `table`.
@@ -25,6 +38,10 @@ pub const TableOptions = struct {
     row_height: f32 = 24.0,
     body_height: f32 = 100.0,
     level: theme.SurfaceLevel = .base,
+    /// Style class for the rules of `StyleSheet.setClass`.
+    class: []const u8 = "",
+    /// Look of this table only.
+    style: TableStyle = .{},
 };
 
 /// Columns a `table` can hold.
@@ -62,7 +79,7 @@ pub fn table(
     if (rows.len > max_rows) return error.TooManyRows;
     const level = opts.level;
     const hdr_lvl: theme.SurfaceLevel = if (level == .base) .higher else .highest;
-    const root = try tree.createNode(parent, .{
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -74,15 +91,13 @@ pub fn table(
             .border_color = th.color(.group_border, level),
             .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
-    const hdr_row = try tree.createNode(root, .{
+    }, .{ .part = .table, .radius = .{ .metric = .corner_radius } });
+    const hdr_row = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .panel,
         .style = .{
             .direction = .row,
-            .min_height = theme.Metrics.row_height + 2,
             .padding_edges = ui_core.Edges.xy(6, 2),
             .gap = 6,
             .align_items = .center,
@@ -92,7 +107,7 @@ pub fn table(
             .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 0, 0, 1, 0 },
         },
-    });
+    }, .{ .part = .table_header, .min_height = .{ .metric = .row_height, .add = 2 } });
 
     var handles = TableHandles{
         .root = root,
@@ -103,7 +118,7 @@ pub fn table(
     };
     for (0..handles.col_count) |ci| {
         const col = columns[ci];
-        const hb = try tree.createNode(hdr_row, .{
+        const hb = try skin.create(tree, th, hdr_row, .{
             .id = "",
             .kind = .button,
             .text = col.header,
@@ -115,18 +130,17 @@ pub fn table(
                 .min_height = 20,
                 .padding_edges = ui_core.Edges.xy(4, 2),
                 .text_align = col.text_align,
-                .font_scale = theme.Metrics.font_small,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_main, hdr_lvl),
                 .text_ref = theme.ref(.text_main, hdr_lvl),
             },
-        });
+        }, .{ .part = .table_header_cell, .font = .font_small });
         const hid = tree.idOf(hb).?;
         handles.header_btns[ci] = hid;
         _ = try mgr.attach(hid, tag, .{ .button = .{} });
     }
 
-    const body_wrap = try tree.createNode(root, .{
+    const body_wrap = try skin.create(tree, th, root, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -137,9 +151,9 @@ pub fn table(
             .gap = 2,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{});
 
-    const scroll_idx = try tree.createNode(body_wrap, .{
+    const scroll_idx = try skin.create(tree, th, body_wrap, .{
         .id = "",
         .kind = .panel,
         .scrollable = true,
@@ -152,39 +166,37 @@ pub fn table(
             .gap = 0,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{});
     handles.scroll_idx = scroll_idx;
 
     if (opts.show_scrollbar) {
-        const sb_idx = try tree.createNode(body_wrap, .{
+        const sb_idx = try skin.create(tree, th, body_wrap, .{
             .id = "",
             .kind = .custom,
             .cursor = .pointer,
             .style = .{
-                .width = 8,
                 .height = opts.body_height,
                 .min_height = opts.body_height,
                 .padding = 0,
                 .bg_color = th.color(.scrollbar_bg, level),
                 .bg_ref = theme.ref(.scrollbar_bg, level),
             },
-        });
-        const thumb_idx = try tree.createNode(sb_idx, .{
+        }, .{ .part = .scroll_track, .width = .{ .metric = .scrollbar_width } });
+        const thumb_idx = try skin.create(tree, th, sb_idx, .{
             .id = "",
             .kind = .custom,
             .style = .{
                 .position = .absolute,
                 .left = 1,
                 .top = 0,
-                .width = 6,
                 .height = 24,
                 .min_height = 16,
                 .padding = 0,
-                .corner_radii = rounded.RoundedCorners.all.toRadii(3.0),
                 .bg_color = th.color(.scrollbar_thumb, level),
                 .bg_ref = theme.ref(.scrollbar_thumb, level),
             },
-        });
+        }, .{ .part = .scroll_thumb, .width = .{ .metric = .scrollbar_width, .add = -2 }, .radius = .{ .metric = .detail_radius } });
+        try sync.bind(mgr, th, tree, tree.idOf(thumb_idx).?, .{ .surface = overlays.scrollThumbSurface(level) });
         _ = try mgr.attach(tree.idOf(sb_idx).?, "", .{
             .scrollbar = .{
                 .target_scroll = tree.idOf(scroll_idx).?,
@@ -195,7 +207,7 @@ pub fn table(
     }
 
     for (0..handles.row_count) |ri| {
-        const r_idx = try tree.createNode(scroll_idx, .{
+        const r_idx = try skin.create(tree, th, scroll_idx, .{
             .id = "",
             .kind = if (opts.selectable) .button else .panel,
             .focusable = opts.selectable,
@@ -206,11 +218,13 @@ pub fn table(
                 .padding_edges = ui_core.Edges.xy(6, 2),
                 .gap = 6,
                 .align_items = .center,
-                .bg_color = if (opts.striped and ri % 2 == 1) th.color(.subpane_body_bg, level) else .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+                .bg_color = if (opts.striped and ri % 2 == 1) th.color(.table_row_striped, level) else .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+                .bg_ref = if (opts.striped and ri % 2 == 1) theme.ref(.table_row_striped, level) else 0,
                 .border_color = if (opts.row_dividers) th.color(.group_border, level) else .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+                .border_ref = if (opts.row_dividers) theme.ref(.group_border, level) else 0,
                 .border_widths = if (opts.row_dividers) .{ 0, 0, 1, 0 } else .{ 0, 0, 0, 0 },
             },
-        });
+        }, .{ .part = .table_row });
         const rid = tree.idOf(r_idx).?;
         handles.row_nodes[ri] = rid;
         if (opts.selectable) {
@@ -219,7 +233,7 @@ pub fn table(
         for (0..handles.col_count) |ci| {
             const col = columns[ci];
             const txt = if (ci < rows[ri].len) rows[ri][ci] else "";
-            const c_idx = try tree.createNode(r_idx, .{
+            const c_idx = try skin.create(tree, th, r_idx, .{
                 .id = "",
                 .kind = .label,
                 .pickable = false,
@@ -230,15 +244,18 @@ pub fn table(
                     .min_height = opts.row_height - 4,
                     .padding_edges = ui_core.Edges.xy(4, 1),
                     .text_align = col.text_align,
-                    .font_scale = theme.Metrics.font_small,
                     .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                     .text_color = th.color(.text_main, level),
                     .text_ref = theme.ref(.text_main, level),
                 },
-            });
+            }, .{ .part = .table_cell, .font = .font_small });
             handles.cell_nodes[ri][ci] = tree.idOf(c_idx).?;
         }
     }
+    try skin.dress(tree, root, opts.class, &.{ .{ root, opts.style.frame }, .{ hdr_row, opts.style.header } });
+    if (opts.style.header_cell) |value| _ = try skin.setPartStyle(tree, root, .table_header_cell, value.*);
+    if (opts.style.row) |value| _ = try skin.setPartStyle(tree, root, .table_row, value.*);
+    if (opts.style.cell) |value| _ = try skin.setPartStyle(tree, root, .table_cell, value.*);
     return handles;
 }
 
@@ -289,35 +306,36 @@ pub fn syncTable(tree: *ui_core.UiTree, mgr: *const ui_widgets.WidgetManager, th
             }
         }
         tree.markLayoutDirty();
-        for (0..tbl.col_count) |ci| {
-            if (tbl.header_btns[ci]) |hid| {
-                if (tree.resolveId(hid)) |hi| {
-                    tree.nodes.items[hi].style.text_color = if (ci == sort_c)
-                        th.color(.text_accent, .higher)
-                    else
-                        th.color(.text_main, .higher);
-                }
-            }
-        }
+    }
+
+    for (0..tbl.col_count) |ci| {
+        const hi = tree.resolveId(tbl.header_btns[ci] orelse continue) orelse continue;
+        const sorted = tbl.sort_col == ci;
+        const s: skin.States = .of(&tree.nodes.items[hi]);
+        skin.open(tree, hi);
+        skin.paint(tree, hi, th, .bg, if (s.hovered) .item_hover else null, .higher);
+        skin.paint(tree, hi, th, .text, if (sorted) .text_accent else .text_main, .higher);
+        if (sorted) skin.emphasize(tree, hi, &.{.text});
+        skin.close(tree, hi, s);
     }
 
     // Update row selection & hover backgrounds.
+    const level = tbl.opts.level;
     for (0..tbl.row_count) |ri| {
-        if (tbl.row_nodes[ri]) |rid| {
-            if (tree.resolveId(rid)) |r_idx| {
-                const is_sel = (tbl.selected_row == ri);
-                const is_hov = tbl.opts.hover_highlight and tree.nodes.items[r_idx].hovered;
-                tree.nodes.items[r_idx].selected = is_sel;
-                tree.nodes.items[r_idx].style.bg_color = if (is_sel)
-                    th.color(.item_selected, tbl.opts.level)
-                else if (is_hov)
-                    th.color(.item_hover, tbl.opts.level)
-                else if (tbl.opts.striped and ri % 2 == 1)
-                    th.color(.subpane_body_bg, tbl.opts.level)
-                else
-                    graphics.Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
-            }
-        }
+        const r_idx = tree.resolveId(tbl.row_nodes[ri] orelse continue) orelse continue;
+        tree.nodes.items[r_idx].selected = tbl.selected_row == ri;
+        const s: skin.States = .of(&tree.nodes.items[r_idx]);
+        const key = 80 + @as(u64, @backingInt(level)) * 4 + @as(u64, @intFromBool(tbl.opts.striped and ri % 2 == 1)) * 2 + @intFromBool(tbl.opts.hover_highlight);
+        if (skin.steady(tree, r_idx, s, key)) continue;
+        skin.open(tree, r_idx);
+        skin.paint(tree, r_idx, th, .bg, if (s.checked)
+            .item_selected
+        else if (tbl.opts.hover_highlight and s.hovered)
+            .item_hover
+        else if (tbl.opts.striped and ri % 2 == 1) .table_row_striped else null, level);
+        if (s.checked) skin.emphasize(tree, r_idx, &.{.bg});
+        skin.close(tree, r_idx, s);
+        skin.settle(tree, r_idx, key);
     }
 }
 

@@ -9,64 +9,8 @@ const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const ui_plume = @import("ui_plume");
 
-const Fixture = struct {
-    app: engine.App,
-    tree: *ui_core.UiTree,
-    mgr: *ui_widgets.WidgetManager,
-    th: *ui_plume.UiTheme,
-    input: *window.InputService,
-
-    fn init(f: *Fixture) !void {
-        f.app = engine.App.init(testing.allocator, .{});
-        errdefer f.app.deinit();
-        try f.app.registerModule(window.module());
-        try f.app.registerModule(graphics.module());
-        try f.app.registerModule(ui_core.module());
-        try f.app.registerModule(ui_widgets.module());
-        try f.app.registerModule(ui_plume.module());
-        try f.app.initialize();
-        f.tree = ui_core.treeOf(&f.app).?;
-        f.mgr = f.app.resources.get(ui_widgets.WidgetManager).?;
-        f.th = f.app.resources.get(ui_plume.UiTheme).?;
-        f.input = @ptrCast(@alignCast(@constCast((try f.app.services.getService("engine.input", 1)).api_ptr)));
-    }
-
-    fn deinit(f: *Fixture) void {
-        f.app.deinit();
-    }
-
-    fn frame(f: *Fixture) !void {
-        try f.mgr.processFrame(f.tree, f.input, null, 800, 600);
-        f.tree.layoutTree(800, 600);
-    }
-
-    fn node(f: *Fixture, id: ui_core.UiNodeId) *ui_core.UiNode {
-        return &f.tree.nodes.items[f.tree.resolveId(id).?];
-    }
-
-    fn click(f: *Fixture, id: ui_core.UiNodeId) !void {
-        const r = f.node(id).layout;
-        f.input.beginFrame();
-        f.input.injectMouseMove(r.x + r.width / 2, r.y + r.height / 2);
-        f.input.injectMouseButton(.left, true);
-        try f.frame();
-        f.input.beginFrame();
-        f.input.injectMouseButton(.left, false);
-        try f.frame();
-    }
-
-    /// Presses and releases `code`, running one widget frame while it is down.
-    fn press(f: *Fixture, code: u8) !void {
-        f.input.beginFrame();
-        f.input.injectKey(code, true);
-        try f.frame();
-        f.input.injectKey(code, false);
-    }
-
-    fn focus(f: *Fixture, id: ui_core.UiNodeId) void {
-        f.tree.setFocus(f.tree.resolveId(id).?, true);
-    }
-};
+const Fixture = @import("fixture.zig").Fixture;
+const idle = @import("fixture.zig").idle;
 
 test "Enter on a focused Cancel button does not confirm an alert dialog" {
     var f: Fixture = undefined;
@@ -862,13 +806,6 @@ fn typeText(f: *Fixture, text: []const u8) !void {
         try f.frame();
     }
     try idle(f, 1);
-}
-
-fn idle(f: *Fixture, frames: usize) !void {
-    for (0..frames) |_| {
-        f.input.beginFrame();
-        try f.frame();
-    }
 }
 
 fn pressWith(f: *Fixture, modifiers: window.KeyModifiers, code: u8) !void {

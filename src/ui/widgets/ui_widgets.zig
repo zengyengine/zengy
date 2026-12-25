@@ -56,6 +56,13 @@ pub const BehaviorKind = union(enum) {
         range: events.NumericRange = .{},
         step: f64 = 0.1,
         precision: u8 = 3,
+        /// Range for dragging and stepping. Typed values may leave it, up to `range`.
+        soft_range: ?events.NumericRange = null,
+        snap_to_step: bool = false,
+        wrap: bool = false,
+        units: events.NumericUnits = .{},
+        /// Hash of the text when editing started; unchanged text keeps the exact value.
+        edit_start: u64 = 0,
         mode: enum { idle, dragging, editing } = .idle,
         drag_accum_px: f32 = 0,
         drag_start_val: f64 = 0,
@@ -172,6 +179,8 @@ pub const BehaviorKind = union(enum) {
         activate_on_press: bool = true,
         /// Content shown while this tab is selected.
         panel: ?ui_core.UiNodeId = null,
+        /// The strip runs top to bottom: the up and down arrows move the selection.
+        vertical: bool = false,
     },
     /// Divider that resizes the panes on both sides when dragged or moved with the arrows.
     split_handle: struct {
@@ -1048,14 +1057,53 @@ pub const WidgetManager = struct {
         var ni = &b.behavior.number_input;
         if (ni.mode != .editing) return;
         const prev_val = ni.value;
-        const parsed = std.fmt.parseFloat(f64, tree.nodes.items[node_idx].text) catch prev_val.asF64();
-        const safe = if (std.math.isFinite(parsed)) parsed else prev_val.asF64();
-        ni.value = events.NumericValue.fromF64(prev_val, ni.range.clamp(safe));
+        const text = tree.nodes.items[node_idx].text;
+        // The text shows fewer digits than the value has, so unedited text must not replace it.
+        if (std.hash.Wyhash.hash(0, text) != ni.edit_start) {
+            if (ni.units.parse(text)) |typed| {
+                ni.value = events.NumericValue.fromF64(prev_val, numericRules(ni).typed(typed, isInteger(prev_val)));
+            }
+        }
         ni.mode = .idle;
         tree.nodes.items[node_idx].kind = .custom;
         ni.edit.clearSelection(tree, node_idx);
         self.undo_history.push(.{ .widget_numeric = .{ .node = nid, .prev = prev_val, .next = ni.value } });
         try self.event_queue.push(.{ .node = nid, .tag = b.tag, .is_final = true, .payload = .{ .value_numeric = ni.value } });
+    }
+
+    fn numericRules(ni: anytype) events.NumericRules {
+        return .{ .hard = ni.range, .soft = ni.soft_range, .step = ni.step, .snap_to_step = ni.snap_to_step, .wrap = ni.wrap };
+    }
+
+    fn isInteger(value: events.NumericValue) bool {
+        return value == .i32 or value == .i64;
+    }
+
+    /// Turns a numeric input into a text field that shows the number without its unit.
+    fn beginNumberEdit(tree: *ui_core.UiTree, idx: usize, ni: anytype) void {
+        const text = tree.nodes.items[idx].text;
+        const suffix = ni.units.suffix;
+        if (suffix.len > 0 and std.mem.endsWith(u8, text, suffix)) {
+            var buf: [64]u8 = undefined;
+            const len = @min(buf.len, text.len - suffix.len);
+            @memcpy(buf[0..len], text[0..len]);
+            tree.setNodeText(idx, buf[0..len]) catch return;
+        }
+        ni.mode = .editing;
+        ni.edit_start = std.hash.Wyhash.hash(0, tree.nodes.items[idx].text);
+        tree.nodes.items[idx].kind = .textbox;
+    }
+
+    /// Moves a numeric input by `count` steps, as its step buttons and the arrow keys do.
+    fn stepNumber(self: *WidgetManager, b: *WidgetBinding, count: f64) !void {
+        const ni = &b.behavior.number_input;
+        const prev = ni.value;
+        const integer = isInteger(prev);
+        const unit: f64 = if (integer) (if (ni.snap_to_step) @max(1, ni.step) else 1) else if (ni.step > 0) ni.step else 0.1;
+        const next = numericRules(ni).stepped(prev.asF64() + count * unit, prev.asF64(), integer);
+        ni.value = events.NumericValue.fromF64(prev, next);
+        self.undo_history.push(.{ .widget_numeric = .{ .node = b.node, .prev = prev, .next = ni.value } });
+        try self.event_queue.push(.{ .node = b.node, .tag = b.tag, .is_final = true, .payload = .{ .value_numeric = ni.value } });
     }
 
     fn isDescendantOrSelf(tree: *const ui_core.UiTree, node_idx: usize, ancestor_idx: usize) bool {
@@ -1189,21 +1237,8 @@ pub const WidgetManager = struct {
             .number_stepper => |st_b| {
                 if (self.findByNode(st_b.target_input)) |ni_b| {
                     if (ni_b.behavior == .number_input) {
-                        var ni = &ni_b.behavior.number_input;
-                        const delta_unit: f64 = switch (ni.value) {
-                            .i32, .i64 => 1.0,
-                            .f32, .f64 => if (ni.step > 0) ni.step else 0.1,
-                        };
-                        const prev = ni.value;
-                        const next_f = ni.range.clamp(ni.value.asF64() + @as(f64, @floatFromInt(st_b.dir)) * delta_unit);
-                        ni.value = events.NumericValue.fromF64(ni.value, next_f);
-                        self.undo_history.push(.{ .widget_numeric = .{ .node = st_b.target_input, .prev = prev, .next = ni.value } });
-                        try self.event_queue.push(.{
-                            .node = st_b.target_input,
-                            .tag = ni_b.tag,
-                            .is_final = true,
-                            .payload = .{ .value_numeric = ni.value },
-                        });
+                        const target = tree.resolveId(st_b.target_input) orelse return;
+                        if (!tree.nodes.items[target].disabled) try self.stepNumber(ni_b, @floatFromInt(st_b.dir));
                     }
                 }
             },
@@ -1510,8 +1545,17 @@ pub const WidgetManager = struct {
                         .f32, .f64 => if (ni.step > 0) ni.step else 0.1,
                     };
                     const delta = @as(f64, input.mouse_delta_x) * base_step * mult;
-                    ni.drag_val = ni.range.clamp(ni.drag_val + delta);
-                    const next_typed = events.NumericValue.fromF64(ni.value, ni.drag_val);
+                    const rules = numericRules(ni);
+                    const integer = isInteger(ni.value);
+                    // The raw position keeps moving below the snapping, but stops at the limits.
+                    ni.drag_val += delta;
+                    const next = rules.stepped(ni.drag_val, ni.drag_start_val, integer);
+                    if (!ni.wrap) {
+                        const low = if (ni.soft_range) |s| @min(s.min, ni.drag_start_val) else ni.range.min;
+                        const high = if (ni.soft_range) |s| @max(s.max, ni.drag_start_val) else ni.range.max;
+                        ni.drag_val = @max(low, @min(high, ni.drag_val));
+                    }
+                    const next_typed = events.NumericValue.fromF64(ni.value, next);
                     if (ni.auto_update) {
                         ni.value = next_typed;
                     }
@@ -1587,8 +1631,7 @@ pub const WidgetManager = struct {
             .number_input => |*ni| {
                 if (ni.mode == .dragging) {
                     if (ni.drag_accum_px < 2.0 and inside_on_release) {
-                        ni.mode = .editing;
-                        tree.nodes.items[idx].kind = .textbox;
+                        beginNumberEdit(tree, idx, ni);
                         tree.setFocus(idx, false);
                     } else {
                         ni.mode = .idle;
@@ -2022,9 +2065,9 @@ pub const WidgetManager = struct {
             },
             .tabs => |tb| {
                 if (activationPressed(input)) try self.selectTab(tree, fid);
-                const move: ?Move = if (input.wasKeyPressed(window.KeyCode.right))
+                const move: ?Move = if (input.wasKeyPressed(if (tb.vertical) window.KeyCode.down else window.KeyCode.right))
                     .next
-                else if (input.wasKeyPressed(window.KeyCode.left))
+                else if (input.wasKeyPressed(if (tb.vertical) window.KeyCode.up else window.KeyCode.left))
                     .previous
                 else
                     null;
@@ -2164,6 +2207,16 @@ pub const WidgetManager = struct {
                         tree.nodes.items[idx].kind = .custom;
                         ni.edit.clearSelection(tree, idx);
                     }
+                } else if (ni.mode == .idle) {
+                    if (input.wasKeyPressed(window.KeyCode.enter)) {
+                        beginNumberEdit(tree, idx, ni);
+                        tree.setFocus(idx, true);
+                        return;
+                    }
+                    var count: f64 = 0;
+                    if (input.wasKeyPressed(window.KeyCode.up) or input.wasKeyPressed(window.KeyCode.right)) count += 1;
+                    if (input.wasKeyPressed(window.KeyCode.down) or input.wasKeyPressed(window.KeyCode.left)) count -= 1;
+                    if (count != 0) try self.stepNumber(self.findByNode(fid).?, if (input.modifiers.shift) count * 10 else count);
                 }
             },
             else => {},
