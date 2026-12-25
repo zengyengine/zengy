@@ -1448,7 +1448,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
         const run_ui_examples_all = b.addRunArtifact(ui_examples_exe);
         run_ui_examples_all.addArg("--all");
-        b.step("run-ui-examples", "Run all 53 headless UI examples").dependOn(&run_ui_examples_all.step);
+        b.step("run-ui-examples", "Run all 54 headless UI examples").dependOn(&run_ui_examples_all.step);
 
         const run_ui_example_single = b.addRunArtifact(ui_examples_exe);
         if (b.option([]const u8, "example", "UI example name or 1-based index for run-ui-example")) |ex| {
@@ -1471,7 +1471,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         ui_examples_test_mod.addImport("ui_markup", ext.ui_markup_mod);
         const ui_examples_tests = b.addTest(.{ .root_module = ui_examples_test_mod });
         const run_ui_examples_tests = b.addRunArtifact(ui_examples_tests);
-        const ui_examples_test_step = b.step("test-ui-examples", "Test all 53 headless UI examples");
+        const ui_examples_test_step = b.step("test-ui-examples", "Test all 54 headless UI examples");
         ui_examples_test_step.dependOn(&run_ui_examples_tests.step);
         break :blk &run_ui_examples_tests.step;
     } else null;

@@ -1,18 +1,18 @@
 # `zengy` UI Examples
 
-This directory contains 53 self-contained, headless-first UI examples covering `ui_core`, `ui_widgets`, `ui_plume`, `ui_markup`, `UiRuntime`, `UiCanvas`, `BehaviorHost`, `EventRouter`, `ComponentRegistry`, `FontRegistry`, `MaterialRegistry`, `UiSurfaceRegistry`, and accessibility/localization.
+This directory contains 54 self-contained, headless-first UI examples covering `ui_core`, `ui_widgets`, `ui_plume`, `ui_markup`, `UiRuntime`, `UiCanvas`, `BehaviorHost`, `EventRouter`, `ComponentRegistry`, `FontRegistry`, `MaterialRegistry`, `UiSurfaceRegistry`, and accessibility/localization.
 
 ## Running & Testing
 
 ```sh
-# Run all 53 examples in headless validation mode
+# Run all 54 examples in headless validation mode
 zig build run-ui-examples
 
 # Run a single example by folder name or 1-based index
 zig build run-ui-example -Dexample=01-tree-lifecycle
 zig build run-ui-example -Dexample=18
 
-# Run the automated test suite across all 53 examples
+# Run the automated test suite across all 54 examples
 zig build test-ui-examples
 ```
 
@@ -73,3 +73,4 @@ zig build test-ui-examples
 | 51 | `51-timeline` | Timeline ruler ticks and keyframe markers via `UiCanvas` |
 | 52 | `52-cozy-interface` | Rounded cards, soft palette, fade-in transitions, and toasts |
 | 53 | `53-stress-test` | 1,000+ node create, layout, paint, and teardown stress test |
+| 54 | `54-plume-styling` | Theme file, style sheet, classes, per-part styles, SVG icon and scoped theme with `ui_plume` |

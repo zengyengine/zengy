@@ -25,6 +25,8 @@ const Models = struct {
     curve: editor.Curve = .{},
     gradient: editor.Gradient = .{},
     drag: editor.DragAndDrop = .{},
+    save_icon: ui_plume.svg.Icon = undefined,
+    light: ui_plume.UiTheme = undefined,
 };
 
 var models: Models = .{};
@@ -144,6 +146,10 @@ fn buildUi(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *ui_plume.
     try layout.enableTabReorder(mgr, &tabs);
     _ = try tooling.virtualKeyboard(tree, mgr, th, tabs.panels[0], "vk", .higher);
 
+    const style_panel = try models.dock.addPanel("Style");
+    try models.dock.move(style_panel.panel, inspector.panel, .bottom);
+    try buildStylePanel(tree, mgr, th, style_panel.content);
+
     const about = try overlays.dialog(tree, th, "About", 320, 180, false);
     try layout.makeMovable(tree, mgr, about);
     _ = try layout.makeResizable(tree, mgr, th, about, .{ 240, 140 });
@@ -169,11 +175,44 @@ fn buildUi(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *ui_plume.
     try models.drag.addTarget(tree.idOf(scene.content).?, 1);
 }
 
+/// Widgets with their own look, an SVG icon and vertical tabs.
+fn buildStylePanel(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *ui_plume.UiTheme, parent: usize) !void {
+    const controls = ui_plume.controls;
+    const tabs = try layout.tabViewEx(tree, mgr, th, parent, &.{ "Custom", "Light" }, 0, "style-tabs", .base, .{ .vertical = true, .strip_width = 90 });
+    const body = tabs.panels[0];
+    _ = try controls.button.button(tree, mgr, th, body, .{
+        .shape = models.save_icon.shape(),
+        .style = &.{
+            .normal = .{ .bg = .hex("#24523b"), .border = .hex("#5fc48f"), .radius = 12, .icon_size = 18, .height = 32 },
+            .hover = .{ .bg = .hex("#2f6b4d") },
+        },
+    });
+    _ = try controls.inputs.slider(tree, mgr, th, body, .{
+        .value = 60,
+        .style = .{ .track = &.{ .normal = .{ .radius = 12 } }, .fill = &.{ .normal = .{ .bg = .hex("#ff9f43"), .radius = 12 } } },
+    });
+    _ = try controls.inputs.numberInput(tree, mgr, th, body, .{
+        .value = .{ .f64 = std.math.pi / 4.0 },
+        .max = 2 * std.math.pi,
+        .min = 0,
+        .wrap = true,
+        .step = std.math.pi / 180.0,
+        .units = .degrees,
+    });
+
+    try ui_plume.skin.setTheme(tree, tabs.panels[1], &models.light);
+    _ = try controls.inputs.textInput(tree, mgr, th, tabs.panels[1], .{ .text = "Another theme" });
+    _ = try controls.button.button(tree, mgr, th, tabs.panels[1], .{ .label = "Light", .variant = .primary });
+}
+
 pub fn main() !void {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer {
         if (gpa.deinit() == .leak) std.debug.print("[visual-plume-editor] WARNING: memory leak detected\n", .{});
     }
+    models.save_icon = try .parse(gpa.allocator(), @embedFile("save.svg"));
+    defer models.save_icon.deinit();
+    models.light = .initLight();
     var app = engine.App.init(gpa.allocator(), .{});
     defer app.deinit();
 
