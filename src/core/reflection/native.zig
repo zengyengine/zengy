@@ -802,6 +802,7 @@ fn flatInfo(comptime T: type, comptime name: []const u8, comptime FieldT: type) 
         .max = policy.max,
         .read_only = policy.read_only,
         .editable = policy.editable,
+        .remote_visible = policy.script_visible,
         .enum_values = if (@typeInfo(FieldT) == .@"enum") enumValues(FieldT) else &.{},
     };
 }

@@ -250,6 +250,8 @@ pub const App = struct {
     plugin_cleanups: std.ArrayList(PluginCleanup) = .empty,
     /// Run in registration order. Change it with `addFrameBoundaryHook` and `removeFrameBoundaryHooks`.
     frame_hooks: std.ArrayList(FrameBoundaryHook) = .empty,
+    /// Index of the hook that `runFrameBoundary` runs next. Removals move it along with the list.
+    next_frame_hook: usize = 0,
     pending_system_overrides: std.ArrayList(PendingSystemOverride) = .empty,
     plugin_registrations: std.ArrayList(PluginRegistration) = .empty,
     /// One entry per registered message channel type, advanced after every `tick`.
@@ -687,7 +689,9 @@ pub const App = struct {
         var i = before;
         while (i > 0) {
             i -= 1;
-            if (self.frame_hooks.items[i].owner_id == owner_id) _ = self.frame_hooks.orderedRemove(i);
+            if (self.frame_hooks.items[i].owner_id != owner_id) continue;
+            _ = self.frame_hooks.orderedRemove(i);
+            if (i < self.next_frame_hook) self.next_frame_hook -= 1;
         }
         return before - self.frame_hooks.items.len;
     }
@@ -695,9 +699,11 @@ pub const App = struct {
     fn runFrameBoundary(self: *App) void {
         _ = self.introspection.applyQueued(self);
         // By index: a hook may add or remove hooks.
-        var i: usize = 0;
-        while (i < self.frame_hooks.items.len) : (i += 1) {
-            const hook = self.frame_hooks.items[i];
+        self.next_frame_hook = 0;
+        defer self.next_frame_hook = 0;
+        while (self.next_frame_hook < self.frame_hooks.items.len) {
+            const hook = self.frame_hooks.items[self.next_frame_hook];
+            self.next_frame_hook += 1;
             hook.run(hook.context, self);
         }
     }

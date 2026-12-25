@@ -3627,9 +3627,12 @@ fn startModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     const registry = app.resources.get(engine.MetricsRegistry) orelse return;
     const service = app.resources.get(AssetService).?;
-    try registry.addSource(.{ .context = service, .owner_id = MODULE_OWNER_ID, .sample = sampleMetrics });
+    try registry.addSource(.{ .context = service, .owner_id = MODULE_OWNER_ID, .min_interval_s = metrics_interval_s, .sample = sampleMetrics });
     service.load_clock = .system;
 }
+
+/// `sampleMetrics` visits every asset slot, so it does not run each frame.
+const metrics_interval_s = 0.25;
 
 fn sampleMetrics(context: *anyopaque, registry: *engine.MetricsRegistry) void {
     const service: *AssetService = @ptrCast(@alignCast(context));

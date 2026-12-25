@@ -351,3 +351,118 @@ test "relations are listed and followed by id" {
     try app.world.relations.appendRelated(testing.allocator, "nope", a, .targets, &out);
     try testing.expectEqual(@as(usize, 1), out.items.len);
 }
+
+const HitPointsV1 = extern struct {
+    pub const reflection = .{ .namespace = "game", .name = "HitPoints", .version = 1, .fields = .{ .value = .{ .script_visible = true } } };
+    value: f32 = 1,
+};
+const HitPointsV2 = extern struct {
+    pub const reflection = .{ .namespace = "game", .name = "HitPoints", .version = 2, .fields = .{ .value = .{ .script_visible = true } } };
+    value: f32 = 2,
+    shield: f32 = 5,
+};
+const HitPointsClash = extern struct {
+    pub const reflection = .{ .namespace = "game", .name = "HitPoints", .version = 2, .fields = .{ .value = .{ .script_visible = true } } };
+    value: f32 = 2,
+    shield: f32 = 5,
+};
+
+test "versions of one type live side by side and a name addresses the present one" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    _ = try app.registerReflectedComponent(HitPointsV2);
+    _ = try app.registerReflectedComponent(HitPointsV1);
+    try testing.expectError(error.ReflectedTypeConflict, app.registerInspectableComponent(HitPointsClash));
+    const registry = &app.introspection;
+    try testing.expectEqual(@as(u32, 2), registry.find(.component, "game.HitPoints").?.version);
+    try testing.expectEqual(@as(u32, 1), registry.findVersion(.component, "game.HitPoints", 1).?.version);
+
+    const old = try app.world.spawn();
+    try app.world.set(old, HitPointsV1, .{});
+    const target: engine.introspection.Target = .{ .component = .{ .entity = old, .name = "game.HitPoints" } };
+    try testing.expect(registry.exists(&app, target));
+    try registry.patch(&app, target, .remote, &.{.{ .path = "value", .value = .{ .float = 9 } }});
+    try testing.expectEqual(@as(f32, 9), app.world.get(old, HitPointsV1).?.value);
+    try app.world.set(old, HitPointsV2, .{});
+    try testing.expectEqual(@as(u32, 2), registry.resolve(&app, target).?.version);
+    try testing.expectError(error.EntityNotAlive, registry.read(&app, testing.allocator, .{ .component = .{ .entity = .invalid, .name = "game.HitPoints" } }, .full));
+}
+
+const HookLog = struct {
+    text: [16]u8 = undefined,
+    len: usize = 0,
+
+    fn add(raw: *anyopaque, letter: u8) void {
+        const self: *HookLog = @ptrCast(@alignCast(raw));
+        self.text[self.len] = letter;
+        self.len += 1;
+    }
+    fn first(raw: *anyopaque, _: *engine.App) void {
+        add(raw, 'a');
+    }
+    fn removesItself(raw: *anyopaque, app: *engine.App) void {
+        add(raw, 'b');
+        _ = app.removeFrameBoundaryHooks(502);
+    }
+    fn removesOthers(raw: *anyopaque, app: *engine.App) void {
+        add(raw, 'c');
+        // One hook that already ran and one that has not.
+        _ = app.removeFrameBoundaryHooks(501);
+        _ = app.removeFrameBoundaryHooks(504);
+    }
+    fn last(raw: *anyopaque, _: *engine.App) void {
+        add(raw, 'e');
+    }
+};
+
+test "frame boundary hooks may remove hooks without skipping any" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    var log: HookLog = .{};
+    for ([_]*const fn (*anyopaque, *engine.App) void{ HookLog.first, HookLog.removesItself, HookLog.removesOthers, HookLog.first, HookLog.last }, 501..) |run, owner| {
+        try app.addFrameBoundaryHook(.{ .owner_id = owner, .context = &log, .run = run });
+    }
+    try app.tick(0.01);
+    try testing.expectEqualStrings("abce", log.text[0..log.len]);
+    log.len = 0;
+    try app.tick(0.01);
+    try testing.expectEqualStrings("ce", log.text[0..log.len]);
+}
+
+test "long names are cut between characters" {
+    try testing.expectEqual(@as(usize, 3), engine.profiling.utf8Prefix("abc", 8));
+    try testing.expectEqual(@as(usize, 2), engine.profiling.utf8Prefix("abç", 3));
+    try testing.expectEqual(@as(usize, 4), engine.profiling.utf8Prefix("abçd", 4));
+    try testing.expectEqual(@as(usize, 1), engine.profiling.utf8Prefix("a\u{1F600}", 4));
+    // Bytes that are not UTF-8 still fill the space.
+    try testing.expectEqual(@as(usize, 6), engine.profiling.utf8Prefix(&@as([9]u8, @splat(0x80)), 6));
+    var profiler = try engine.Profiler.init(testing.allocator, .{ .frames = 2, .spans_per_frame = 4 });
+    defer profiler.deinit();
+    profiler.beginFrame();
+    profiler.beginSpan("ab" ++ "çãoçãoçãoçãoçãoçãoçãoçãoçãoçãoçãoçãoçãoçãoçãoção", "x").end();
+    _ = profiler.endFrame();
+    var frame = (try profiler.copyFrame(testing.allocator, 0)).?;
+    defer frame.deinit(testing.allocator);
+    try testing.expect(std.unicode.utf8ValidateSlice(frame.spans[0].name()));
+}
+
+test "metric sources with an interval wait for the registry clock" {
+    var registry = engine.MetricsRegistry.init(testing.allocator);
+    defer registry.deinit();
+    const Source = struct {
+        fn sample(raw: *anyopaque, _: *engine.MetricsRegistry) void {
+            const runs: *u32 = @ptrCast(@alignCast(raw));
+            runs.* += 1;
+        }
+    };
+    var every: u32 = 0;
+    var slow: u32 = 0;
+    try registry.addSource(.{ .context = &every, .sample = Source.sample });
+    try registry.addSource(.{ .context = &slow, .min_interval_s = 0.25, .sample = Source.sample });
+    for (0..10) |_| {
+        registry.sampleSources();
+        registry.advance(0.05);
+    }
+    try testing.expectEqual(@as(u32, 10), every);
+    try testing.expectEqual(@as(u32, 2), slow);
+}

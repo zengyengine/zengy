@@ -117,6 +117,9 @@ pub const FieldInfo = struct {
     /// `setFieldChecked` refuses fields that are read-only or not editable.
     read_only: bool = false,
     editable: bool = true,
+    /// False when the declaration does not mark the field `script_visible`. Remote tools must not show or change such
+    /// a field. Schemas without a native declaration have no visibility rules, so their fields stay visible.
+    remote_visible: bool = true,
     /// Names of an `enum_u32_t` field's values. Empty when they are unknown.
     enum_values: []const EnumValue = &.{},
 

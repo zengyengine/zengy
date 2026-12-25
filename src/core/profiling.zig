@@ -59,6 +59,15 @@ pub const max_name_bytes: usize = 63;
 /// Longest category kept. Longer categories are cut.
 pub const max_category_bytes: usize = 15;
 
+/// Length of the longest prefix of `value` that has at most `limit` bytes and does not split a UTF-8 character.
+pub fn utf8Prefix(value: []const u8, limit: usize) usize {
+    if (value.len <= limit) return value.len;
+    var n = limit;
+    // A character has at most three continuation bytes. More of them is not UTF-8, so the text is cut anywhere.
+    while (n > 0 and limit - n < 4 and value[n] & 0xC0 == 0x80) n -= 1;
+    return if (n > 0 and value[n] & 0xC0 != 0x80) n else limit;
+}
+
 fn FixedText(comptime capacity: usize) type {
     return struct {
         bytes: [capacity]u8 = undefined,
@@ -66,7 +75,7 @@ fn FixedText(comptime capacity: usize) type {
 
         fn init(value: []const u8) @This() {
             var self: @This() = .{};
-            const n = @min(value.len, capacity);
+            const n = utf8Prefix(value, capacity);
             @memcpy(self.bytes[0..n], value[0..n]);
             self.len = @intCast(n);
             return self;

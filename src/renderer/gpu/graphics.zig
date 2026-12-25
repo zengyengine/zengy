@@ -349,8 +349,11 @@ fn stopModule(raw_app: *anyopaque) void {
 /// Device providers call it from their module start and call `MetricsRegistry.unregisterByOwner(owner_id)` in stop.
 pub fn attachMetrics(app: *engine.App, service: *GraphicsDeviceService, owner_id: u64) !void {
     const registry = app.resources.get(engine.MetricsRegistry) orelse return;
-    try registry.addSource(.{ .context = service, .owner_id = owner_id, .sample = sampleMetrics });
+    try registry.addSource(.{ .context = service, .owner_id = owner_id, .min_interval_s = metrics_interval_s, .sample = sampleMetrics });
 }
+
+/// Providers count their live objects by visiting them, so `sampleMetrics` does not run each frame.
+const metrics_interval_s = 0.25;
 
 fn sampleMetrics(context: *anyopaque, registry: *engine.MetricsRegistry) void {
     const service: *GraphicsDeviceService = @ptrCast(@alignCast(context));

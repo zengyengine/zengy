@@ -150,13 +150,13 @@ pub const Registry = struct {
     }
 
     /// Adds `T`, which declares `pub const reflection`. Prefer the `App` functions, which also set the owner.
-    /// Registering the same type again does nothing. Another type under the same name and kind fails with
-    /// `error.ReflectedTypeConflict`.
+    /// Registering the same type again does nothing. Versions of one type may be registered side by side; another type
+    /// under the same name, kind and version fails with `error.ReflectedTypeConflict`.
     pub fn register(self: *Registry, comptime T: type, comptime kind: Kind, owner_id: u64) !void {
         const identity = comptime reflection.native.identityOf(T);
         const name = identity.namespace ++ "." ++ identity.name;
         const key = resources_mod.typeId(T);
-        if (self.find(kind, name)) |existing| {
+        if (self.findVersion(kind, name, identity.version)) |existing| {
             if (existing.type_key != key) return error.ReflectedTypeConflict;
             return;
         }
@@ -190,16 +190,40 @@ pub const Registry = struct {
         return self.types.items;
     }
 
+    /// Newest registered version of a type.
     pub fn find(self: *const Registry, kind: Kind, name: []const u8) ?*const TypeInfo {
+        var newest: ?*const TypeInfo = null;
         for (self.types.items) |*info| {
-            if (info.kind == kind and std.mem.eql(u8, info.name, name)) return info;
+            if (info.kind != kind or !std.mem.eql(u8, info.name, name)) continue;
+            if (newest == null or info.version > newest.?.version) newest = info;
+        }
+        return newest;
+    }
+
+    /// One version of a type.
+    pub fn findVersion(self: *const Registry, kind: Kind, name: []const u8, version: u32) ?*const TypeInfo {
+        for (self.types.items) |*info| {
+            if (info.kind == kind and info.version == version and std.mem.eql(u8, info.name, name)) return info;
         }
         return null;
     }
 
+    /// The version that `target` addresses: the newest one that is present, or the newest registered when none is.
+    pub fn resolve(self: *const Registry, app: *App, target: Target) ?*const TypeInfo {
+        const newest = self.find(target, target.typeName()) orelse return null;
+        if (newest.ops.exists(app, entityOf(target))) return newest;
+        var present: ?*const TypeInfo = null;
+        for (self.types.items) |*info| {
+            if (info.kind != newest.kind or !std.mem.eql(u8, info.name, newest.name)) continue;
+            if (present != null and info.version < present.?.version) continue;
+            if (info.ops.exists(app, entityOf(target))) present = info;
+        }
+        return present orelse newest;
+    }
+
     /// Whether the resource is inserted, or the entity is alive and has the component.
     pub fn exists(self: *const Registry, app: *App, target: Target) bool {
-        const info = self.find(target, target.typeName()) orelse return false;
+        const info = self.resolve(app, target) orelse return false;
         return info.ops.exists(app, entityOf(target));
     }
 
@@ -208,7 +232,7 @@ pub const Registry = struct {
     /// `error.ResourceNotFound`, or `error.EcsExecuting` while systems run.
     pub fn read(self: *const Registry, app: *App, allocator: std.mem.Allocator, target: Target, view: View) !ReflectValue {
         if (app.scheduler.isExecuting()) return error.EcsExecuting;
-        const info = self.find(target, target.typeName()) orelse return error.TypeNotReflected;
+        const info = self.resolve(app, target) orelse return error.TypeNotReflected;
         var value = try info.ops.read(app, allocator, entityOf(target));
         if (view == .remote) prune(&value, info.remote_descriptor, allocator);
         return value;
@@ -218,7 +242,7 @@ pub const Registry = struct {
     /// the value is unchanged then.
     pub fn patch(self: *const Registry, app: *App, target: Target, origin: reflection.patch.Origin, entries: []const reflection.patch.Entry) !void {
         if (app.scheduler.isExecuting()) return error.EcsExecuting;
-        const info = self.find(target, target.typeName()) orelse return error.TypeNotReflected;
+        const info = self.resolve(app, target) orelse return error.TypeNotReflected;
         try info.ops.patch(app, entityOf(target), origin, entries);
     }
 

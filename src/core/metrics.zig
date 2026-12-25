@@ -109,7 +109,12 @@ pub const MetricSource = struct {
     context: *anyopaque,
     /// Owner for `unregisterByOwner`; zero is the application.
     owner_id: u64 = 0,
+    /// Minimum registry time between two runs. Zero runs the source every time. Use it when measuring costs more than
+    /// recording, such as a scan over all assets.
+    min_interval_s: f64 = 0,
     sample: *const fn (context: *anyopaque, registry: *MetricsRegistry) void,
+    /// Registry time of the last run. Set by the registry.
+    last_run_s: ?f64 = null,
 };
 
 /// Errors of `MetricsRegistry.register`.
@@ -294,11 +299,15 @@ pub const MetricsRegistry = struct {
         return found;
     }
 
-    /// Runs every source once, in registration order. Sources may record and register metrics, but must not add or
+    /// Runs every source that is due, in registration order; see `MetricSource.min_interval_s`. Sources may record and register metrics, but must not add or
     /// remove sources.
     pub fn sampleSources(self: *MetricsRegistry) void {
         if (!self.enabled) return;
-        for (self.sources.items) |source| source.sample(source.context, self);
+        for (self.sources.items) |*source| {
+            if (source.last_run_s) |last| if (self.now_s - last < source.min_interval_s - 1e-9) continue;
+            source.last_run_s = self.now_s;
+            source.sample(source.context, self);
+        }
     }
 
     /// Moves the registry clock forward. Negative and non-finite steps are ignored.
