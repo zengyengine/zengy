@@ -143,3 +143,60 @@ test "InteractionService filters range layers UI and line of sight, then confirm
     _ = try app.world.despawn(target);
     try testing.expect(service.confirm(&app.world) == null);
 }
+
+/// Headless app with every module picking needs and one 800x600 camera at `(0, 0, 5)` looking at the origin.
+fn initPickingApp(app: *engine.App) !void {
+    inline for (.{ window, graphics, input, scene, camera, render_3d, picking }) |m| try app.registerModule(m.module());
+    try app.initialize();
+    const cam_e = try app.world.spawn();
+    try app.world.set(cam_e, camera.Camera, .{ .viewport = .{ .physical_size = .{ 800, 600 } } });
+    try app.world.set(cam_e, camera.Projection, .{ .perspective = .{ .fov_rad = std.math.pi / 3.0, .near = 0.1, .far = 100.0 } });
+    try app.world.set(cam_e, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+    try app.tick(1.0 / 60.0);
+}
+
+test "FocusPolicy.pass lets the pointer through to the first blocking hit" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try initPickingApp(&app);
+    var counts = EventCounts{};
+    _ = try app.events.subscribe(999, "picking.pointer_enter", onEvent, &counts);
+    _ = try app.events.subscribe(999, "picking.pointer_leave", onEvent, &counts);
+    _ = try app.events.subscribe(999, "picking.pointer_down", onEvent, &counts);
+    const svc = app.resources.get(picking.PickingService).?;
+    const focus = app.resources.get(picking.InputFocus).?;
+    const center = [2]f32{ 400, 300 };
+
+    const far_e = try app.world.spawn();
+    try app.world.set(far_e, render_3d.Transform3D, .{ .position = .{ 0, 0, -4 } });
+    try app.world.set(far_e, picking.Pickable3D, .{});
+    const near_e = try app.world.spawn();
+    try app.world.set(near_e, render_3d.Transform3D, .{});
+    try app.world.set(near_e, picking.Pickable3D, .{ .focus_policy = .pass });
+    const glass_ui = try app.world.spawn();
+    try app.world.set(glass_ui, picking.PickableUi, .{ .rect = .{ 0, 0, 800, 600 }, .focus_policy = .pass });
+
+    // Pass hits of any layer never hide a blocking hit behind them, and take neither events nor focus.
+    const hit = (try svc.updatePointer(&app.world, &app.resources, &app.events, center, .{ 0, 0 }, true, true, false)).?;
+    try testing.expectEqual(far_e, hit.entity);
+    try testing.expect(focus.isFocused(far_e));
+    _ = app.events.drain();
+    try testing.expectEqual(@as(usize, 1), counts.enter);
+    try testing.expectEqual(@as(usize, 1), counts.down);
+
+    // With no blocking hit the topmost pass hit is the target, so a lone pass entity still reacts.
+    _ = try app.world.despawn(far_e);
+    _ = try svc.updatePointer(&app.world, &app.resources, &app.events, center, .{ 0, 0 }, false, false, false);
+    try testing.expectEqual(glass_ui, focus.hovered_entity.?);
+    app.world.get(glass_ui, picking.PickableUi).?.enabled = false;
+    try testing.expectEqual(near_e, (try svc.pickTop(&app.world, &app.resources, center)).?.entity);
+    app.world.get(near_e, picking.Pickable3D).?.enabled = false;
+    try testing.expect(try svc.pickTop(&app.world, &app.resources, center) == null);
+
+    // Blocking hits keep their order: the nearest one wins.
+    app.world.get(near_e, picking.Pickable3D).?.* = .{};
+    const back_e = try app.world.spawn();
+    try app.world.set(back_e, render_3d.Transform3D, .{ .position = .{ 0, 0, -4 } });
+    try app.world.set(back_e, picking.Pickable3D, .{});
+    try testing.expectEqual(near_e, (try svc.pickTop(&app.world, &app.resources, center)).?.entity);
+}

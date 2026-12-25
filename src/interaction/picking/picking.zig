@@ -26,9 +26,15 @@ pub const PickingBackendKind = enum(u8) {
     custom = 3,
 };
 
-/// Controls whether a hit stops propagation to lower-priority layers.
+/// Controls whether a hit stops the pointer or lets it reach what lies behind, in the same or a lower layer.
+///
+/// The pointer has one target at a time (see `PickingService.pickTop`), and only that target receives hover, focus
+/// and pointer events.
 pub const FocusPolicy = enum(u8) {
+    /// The hit takes the pointer and hides everything behind it.
     block = 0,
+    /// The hit yields to the first `block` hit behind it. It becomes the target only when nothing under the
+    /// pointer blocks and no other `pass` hit is in front of it.
     pass = 1,
 };
 
@@ -495,7 +501,10 @@ pub const PickingService = struct {
         try self.backends.append(self.allocator, backend);
     }
 
-    /// Evaluates all backends at `pointer_pos` and returns the highest-priority closest hit.
+    /// Evaluates all backends at `pointer_pos` and returns the pointer's target, or `null` when nothing is hit.
+    ///
+    /// Hits are ordered by priority (highest first), then depth (closest first), then entity handle. The target is
+    /// the first hit with `FocusPolicy.block`. When every hit has `FocusPolicy.pass`, it is the first hit.
     pub fn pickTop(
         self: *PickingService,
         world: *engine.World,
@@ -519,6 +528,9 @@ pub const PickingService = struct {
             }
         }.lessThan);
 
+        for (hits.items) |hit| {
+            if (hit.focus_policy == .block) return hit;
+        }
         return hits.items[0];
     }
 
