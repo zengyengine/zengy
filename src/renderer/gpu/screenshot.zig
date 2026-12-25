@@ -10,6 +10,7 @@ const gpu = @import("gpu.zig");
 const frame = @import("frame.zig");
 const image_encode = @import("image_encode.zig");
 
+/// One-frame capture. Keep the instance alive while its hook is registered.
 pub const Screenshot = struct {
     allocator: std.mem.Allocator,
     pending_path: ?[]u8 = null,
@@ -21,6 +22,7 @@ pub const Screenshot = struct {
     format: gpu.TextureFormat = .bgra8_unorm,
     copied: bool = false,
 
+    /// Starts with no pending request and no GPU buffer.
     pub fn init(allocator: std.mem.Allocator) Screenshot {
         return .{ .allocator = allocator };
     }
@@ -124,7 +126,7 @@ pub fn packRgba8(out: []u8, rows: []const u8, width: u32, height: u32, pitch: u3
 test "packRgba8 swaps BGRA channels and skips row padding" {
     // Two pixels per row, with a pitch of 12 bytes so each row carries 4 bytes of padding.
     const rows = [_]u8{
-        1, 2, 3, 4, 5, 6, 7, 8, 0xEE, 0xEE, 0xEE, 0xEE,
+        1, 2,  3,  4,  5,  6,  7,  8,  0xEE, 0xEE, 0xEE, 0xEE,
         9, 10, 11, 12, 13, 14, 15, 16, 0xEE, 0xEE, 0xEE, 0xEE,
     };
     var out: [16]u8 = undefined;

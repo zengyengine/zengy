@@ -114,9 +114,9 @@ fn adler32(bytes: []const u8) u32 {
 test "encoded PNG round-trips through decodePng with exact pixels" {
     const a = std.testing.allocator;
     const pixels = [_]u8{
-        255, 0,   0,   255,   0,   255, 0,   255,
-        0,   0,   255, 128,   10,  20,  30,  0,
-        1,   2,   3,   4,     5,   6,   7,   8,
+        255, 0, 0,   255, 0,  255, 0,  255,
+        0,   0, 255, 128, 10, 20,  30, 0,
+        1,   2, 3,   4,   5,  6,   7,  8,
     };
     const png = try encodePngRgba8(a, 2, 3, &pixels);
     defer a.free(png);
