@@ -163,7 +163,4 @@ test "integrated facade preserves core type identity" {
     try std.testing.expect(EntityHandle == core.EntityHandle);
     try std.testing.expect(TaskPool == core.TaskPool);
     try std.testing.expect(serialization.persistence.Store == @import("persistence").Store);
-    // These files have no module of their own, so projects reach them only through these exports.
-    try std.testing.expect(@hasDecl(serialization.persistence.user_settings, "UserSettings"));
-    try std.testing.expect(@hasDecl(diagnostics.tools, "FrameStats"));
 }

@@ -37,3 +37,9 @@ test "FrameProfilerService records per-pass timings and rolling FPS" {
     try testing.expectEqual(@as(usize, 0), prof.latestPasses().len);
     try testing.expectApproxEqAbs(@as(f64, 0.0), prof.totalFrameMs(), 1e-6);
 }
+
+test "FrameStats is reachable through the public dev_tools module" {
+    var stats = dev_tools.FrameStats{};
+    stats.push(0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 10), stats.averageFps(), 1e-3);
+}

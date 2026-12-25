@@ -1829,3 +1829,10 @@ test "save decoding rejects corruption, unsupported versions, and bounded-size v
     const oversized: [2048]u8 = @splat(0);
     try testing.expectError(error.SaveSizeLimitExceeded, encodeSave(testing.allocator, 1, .{ .metadata = .{ .game_version = "1", .saved_at_unix_ms = 0 }, .world_payload = &oversized }, 1024));
 }
+
+test "user settings are reachable through the public persistence module" {
+    const bytes = try user_settings.encode(std.testing.allocator, .{});
+    defer std.testing.allocator.free(bytes);
+    const settings = try user_settings.decode(std.testing.allocator, bytes);
+    try std.testing.expectEqual(user_settings.CURRENT_VERSION, settings.version);
+}
