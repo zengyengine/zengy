@@ -113,3 +113,71 @@ test "provider presents Render2D output to a real swapchain" {
         return error.SwapchainPixelMismatch;
     }
 }
+
+fn pixelAt(img: graphics.image_decode.DecodedImage, x: u32, y: u32) [4]u8 {
+    const i = (@as(usize, y) * img.width + x) * 4;
+    return img.pixels[i..][0..4].*;
+}
+
+test "screenshot writes the presented frame to a PNG that decodes to the same pixels" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(window_sdl3.module());
+    try app.registerModule(wgpu.module());
+    try app.registerModule(draw_2d.module());
+    try app.resources.insert(window_sdl3.WindowConfig, .{ .title = "zengy screenshot test", .width = 320, .height = 200, .resizable = false });
+    app.initialize() catch |err| {
+        if (requireGpu()) return err;
+        return error.SkipZigTest;
+    };
+
+    const entry = try app.services.getService("engine.graphics.device", 1);
+    const service: *graphics.GraphicsDeviceService = @ptrCast(@alignCast(@constCast(entry.api_ptr)));
+    const px = window_sdl3.pixelSize(&app) orelse return error.SkipZigTest;
+    const target = try service.createSurface(1, px.width, px.height);
+    defer _ = service.destroySurface(target);
+
+    const device = try service.gpuDevice();
+    var shot = graphics.screenshot.Screenshot.init(std.testing.allocator);
+    defer shot.deinit(device);
+    try service.registerRenderer(.{
+        .name = "test.screenshot",
+        .ctx = &shot,
+        .order = frame.Order.ui + 1000,
+        .render = graphics.screenshot.Screenshot.renderHook,
+    });
+
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache/tmp", &temp.sub_path, "shots", "frame.png" });
+    defer std.testing.allocator.free(path);
+    try shot.request(path);
+
+    for (0..2) |_| {
+        try service.beginFrame(target);
+        try service.submitDrawCommands(target, &.{
+            .{ .clear = .{ .r = 0, .g = 0, .b = 1 } },
+            .{ .rect = .{ .x = 20, .y = 20, .width = 60, .height = 40, .color = .{ .r = 1, .g = 0, .b = 0 } } },
+        });
+        _ = try service.present(target);
+    }
+    try std.testing.expect(try shot.finish(std.testing.io, device));
+
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1 << 22));
+    defer std.testing.allocator.free(bytes);
+    const decoded = try graphics.image_decode.decodePng(std.testing.allocator, bytes);
+    defer decoded.deinit(std.testing.allocator);
+    try std.testing.expectEqual(px.width, decoded.width);
+    try std.testing.expectEqual(px.height, decoded.height);
+
+    // Same logical points as the swapchain test: (50, 40) is inside the red rect and (150, 100) is background.
+    const inside = pixelAt(decoded, @intFromFloat(50 * shot.dpi), @intFromFloat(40 * shot.dpi));
+    const outside = pixelAt(decoded, @intFromFloat(150 * shot.dpi), @intFromFloat(100 * shot.dpi));
+    if (!close(inside, .{ 255, 0, 0, 255 }, 2) or !close(outside, .{ 0, 0, 255, 255 }, 2)) {
+        std.debug.print("screenshot pixels: inside={any} outside={any} dpi={d}\n", .{ inside, outside, shot.dpi });
+        return error.ScreenshotPixelMismatch;
+    }
+
+    // The request was consumed: a second finish without a new request writes nothing.
+    try std.testing.expect(!(try shot.finish(std.testing.io, device)));
+}
