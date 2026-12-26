@@ -178,10 +178,10 @@ test "0.5: third-party GPU effect records compute and instancing into live HDR" 
 
     // This tests shader compilation, GPU dispatch, compute-to-render synchronization,
     // instancing, and live HDR blending rather than only CPU-side pass registration.
-    try std.testing.expectEqual(@as(u32, 1), state.frame_number);
-    try std.testing.expect(state.simulation_pipeline != null);
-    try std.testing.expect(state.drawing_pipeline != null);
-    try std.testing.expectEqual(@as(usize, 2), service.extensions.gpu.count());
+    try std.testing.expect(state.generation != 0);
+    try std.testing.expectEqual(@as(usize, 1), service.extensions.gpu.count());
+    try std.testing.expectEqual(@as(usize, 1), service.extensions.prepare_steps.items.items.len);
+    try std.testing.expectEqual(@as(usize, 0), service.extensions.failures.entries.items.len);
     try std.testing.expectEqual(@as(usize, 96 * 96 * 4), pixels.len);
 
     // The animated purple energy occupies the middle-right portion of the
@@ -199,29 +199,142 @@ test "0.5: third-party GPU effect records compute and instancing into live HDR" 
     }
     try std.testing.expect(changed_blue_pixels >= 8);
 
-    // Two camera renders in one App tick must not advance the GPU simulation
-    // twice, even though the Prism per-view epoch changes.
+    // Drawing the same tick again must not advance the GPU simulation.
     var another_view = sceneFrame();
     try backend.beginPbrFrame(backend.ctx, &another_view);
-    const second_view_pixels = try fixture.renderFrame(96, 96);
-    defer std.testing.allocator.free(second_view_pixels);
-    try std.testing.expectEqual(@as(u32, 1), state.frame_number);
+    const same_tick = try fixture.renderFrame(96, 96);
+    defer std.testing.allocator.free(same_tick);
+    try std.testing.expectEqualSlices(u8, pixels, same_tick);
 
     // Advancing the game clock, rather than drawing again, permits a new step.
-    if (app.resources.get(engine.Time)) |time| {
-        time.frame_count += 1;
-        time.delta_s = 1.0 / 30.0;
-    }
+    app.resources.get(engine.Time).?.advance(0.2, 1.0 / 60.0);
     var following_tick = sceneFrame();
     try backend.beginPbrFrame(backend.ctx, &following_tick);
     const advanced_pixels = try fixture.renderFrame(96, 96);
     defer std.testing.allocator.free(advanced_pixels);
-    try std.testing.expectEqual(@as(u32, 2), state.frame_number);
+    try std.testing.expect(!std.mem.eql(u8, pixels, advanced_pixels));
 
     fixture.renderer.clearPrismService(service);
     renderer_attached = false;
     app.shutdown();
-    try std.testing.expectEqual(@as(?gpu.ComputePipelineHandle, null), state.simulation_pipeline);
-    try std.testing.expectEqual(@as(?gpu.RenderPipelineHandle, null), state.drawing_pipeline);
-    try std.testing.expectEqual(@as(?gpu.BufferHandle, null), state.particles);
+    try std.testing.expectEqual(@as(u64, 0), state.generation);
+    try std.testing.expectEqual(@as(usize, 0), state.resources.count());
+    for (state.views) |view| try std.testing.expectEqual(@as(?u64, null), view.id);
+}
+
+/// An App with the plugin, attached to its own renderer.
+const Lab = struct {
+    fixture: *Fixture,
+    app: engine.App,
+    service: *prism.PrismService,
+
+    fn init() !*Lab {
+        const allocator = std.testing.allocator;
+        const fixture = try Fixture.init(allocator);
+        const self = try allocator.create(Lab);
+        self.* = .{ .fixture = fixture, .app = engine.App.init(allocator, .{}), .service = undefined };
+        try self.app.resources.insert(vfx_lab.EnergyVfxState, vfx_lab.EnergyVfxState.init(allocator));
+        try self.app.registerModule(prism.module());
+        try self.app.registerModule(testGraphicsLifetimeModule());
+        try self.app.addPlugin(vfx_lab.EnergyVfxPlugin);
+        try self.app.initialize();
+        self.service = self.app.resources.get(prism.PrismService).?;
+        fixture.renderer.setPrismService(self.service);
+        return self;
+    }
+
+    fn deinit(self: *Lab) void {
+        self.fixture.renderer.clearPrismService(self.service);
+        self.app.deinit();
+        self.fixture.deinit();
+        std.testing.allocator.destroy(self);
+    }
+
+    fn advance(self: *Lab, seconds: f32) void {
+        self.app.resources.get(engine.Time).?.advance(seconds, 1.0 / 60.0);
+    }
+
+    /// Renders one frame, optionally behind an opaque wall that fills the view.
+    fn render(self: *Lab, wall: ?u64) ![]u8 {
+        const backend = self.fixture.renderer.vtable();
+        var data = sceneFrame();
+        data.post_process.bloom.enabled = false;
+        try backend.beginPbrFrame(backend.ctx, &data);
+        if (wall) |mesh| {
+            const model = math3d.Mat4.mul(math3d.Mat4.translation(0, 0, 2), math3d.Mat4.scale(12, 12, 0.1));
+            try backend.submitLitMesh(backend.ctx, mesh, mesh, model.m, math3d.Mat4.mul(.{ .m = data.view_proj }, model).m, .{}, .{ 0.2, 0.2, 0.2, 1 });
+        }
+        return self.fixture.renderFrame(96, 96);
+    }
+
+    /// Records a frame and drops it, as after a lost surface.
+    fn loseFrame(self: *Lab) !void {
+        const backend = self.fixture.renderer.vtable();
+        var data = sceneFrame();
+        try backend.beginPbrFrame(backend.ctx, &data);
+        const g = self.fixture.g;
+        const target = try g.createTexture(.{ .width = 96, .height = 96, .format = .rgba8_unorm, .usage = .{ .render_attachment = true } });
+        defer g.destroyTexture(target);
+        const view = try g.createTextureView(.{ .texture = target });
+        defer g.destroyTextureView(view);
+        var recorder = gpu.CommandRecorder.init(std.testing.allocator);
+        defer recorder.deinit();
+        var input: frame.FrameInput = .{
+            .device = g,
+            .recorder = &recorder,
+            .textures = &self.fixture.textures,
+            .target = .{ .width = 96, .height = 96, .dpi_scale = 1, .color_format = .rgba8_unorm },
+            .clear = .{},
+            .draw_commands = &.{},
+            .color_target = .{ .view = view },
+        };
+        const renderer = self.fixture.renderer.frameRenderer();
+        defer renderer.frame_result.?(renderer.ctx, false);
+        try renderer.render(renderer.ctx, &input);
+    }
+};
+
+test "0.5: sparks behind an opaque wall are hidden" {
+    const allocator = std.testing.allocator;
+    var lab = try Lab.init();
+    defer lab.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(allocator, 1.0);
+    defer cube.deinit();
+    const mesh: u64 = @bitCast(try lab.fixture.r3d.createMesh(lab.fixture.g, std.mem.sliceAsBytes(cube.vertices), cube.indices));
+    lab.advance(0.1);
+    const center = &lab.app.resources.get(vfx_lab.EnergyVfxState).?.center;
+    var images: [4][]u8 = undefined;
+    for (&images, 0..) |*image, i| {
+        // Far below the view there is nothing to see: the same scene without the effect.
+        center[1] = if (i % 2 == 0) -1000 else 0;
+        image.* = try lab.render(if (i >= 2) mesh else null);
+    }
+    defer for (images) |image| allocator.free(image);
+    try std.testing.expect(!std.mem.eql(u8, images[0], images[1]));
+    try std.testing.expectEqualSlices(u8, images[2], images[3]);
+}
+
+test "0.5: frames that never reach the GPU do not slow the simulation" {
+    const allocator = std.testing.allocator;
+    var steady = try Lab.init();
+    defer steady.deinit();
+    var unlucky = try Lab.init();
+    defer unlucky.deinit();
+    // Same clock. One renderer draws only the last of three ticks after the first; the other loses the frames
+    // in between, the very first included.
+    try unlucky.loseFrame();
+    for ([_]*Lab{ steady, unlucky }) |lab| {
+        lab.advance(0.1);
+        allocator.free(try lab.render(null));
+        lab.advance(0.05);
+    }
+    try unlucky.loseFrame();
+    for ([_]*Lab{ steady, unlucky }) |lab| lab.advance(0.05);
+    try unlucky.loseFrame();
+    try unlucky.loseFrame();
+    const a = try steady.render(null);
+    defer allocator.free(a);
+    const b = try unlucky.render(null);
+    defer allocator.free(b);
+    try std.testing.expectEqualSlices(u8, a, b);
 }

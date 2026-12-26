@@ -333,3 +333,194 @@ test "0.5 gallery: screenshot" {
     while (i < pixels.len) : (i += 4) try bytes.appendSlice(std.testing.allocator, pixels[i..][0..3]);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = std.mem.span(path), .data = bytes.items });
 }
+
+test "0.5 gallery: effects survive cameras that open and close" {
+    const allocator = std.testing.allocator;
+    var empty = try Harness.init(.{});
+    defer empty.deinit();
+    const base = try empty.renderSplit();
+    defer allocator.free(base);
+
+    var h = try Harness.init(.all);
+    defer h.deinit();
+    // Each round leaves several views behind; without their release the slots of `max_views` run out.
+    for (0..gallery.common.max_views) |_| {
+        const split = try h.renderSplit();
+        defer allocator.free(split);
+        try std.testing.expect(changed(base, split, 196, 99, 195) >= 20);
+        for (0..2) |_| allocator.free(try h.render(96, 96));
+    }
+    var used: usize = 0;
+    for (h.app.resources.get(gallery.Trail).?.billboard.views) |view| used += @intFromBool(view.id != null);
+    try std.testing.expectEqual(@as(usize, 1), used);
+    used = 0;
+    for (h.app.resources.get(gallery.Shockwave).?.views) |view| used += @intFromBool(view.id != null);
+    try std.testing.expectEqual(@as(usize, 1), used);
+}
+
+test "0.5 gallery: beams may change between preparation and drawing" {
+    const allocator = std.testing.allocator;
+    var h = try Harness.init(.{ .beams = true });
+    defer h.deinit();
+    const beams = h.app.resources.get(gallery.Beams).?;
+    const before = try h.render(96, 96);
+    defer allocator.free(before);
+    // The same tick is drawn again from what was uploaded.
+    beams.beams = &.{};
+    const same_tick = try h.render(96, 96);
+    defer allocator.free(same_tick);
+    try std.testing.expectEqualSlices(u8, before, same_tick);
+    try h.app.tick(1.0 / 60.0);
+    allocator.free(try h.render(96, 96));
+    try std.testing.expectEqual(@as(u32, 0), beams.count);
+}
+
+/// Matrices a transparent provider and a pass before the temporal resolve receive.
+const CameraProbe = struct {
+    transparent: prism.ViewData = .{},
+    scene: prism.ViewData = .{},
+
+    fn queue(raw: ?*anyopaque, draws: *prism.DrawQueueContext) anyerror!void {
+        const self: *CameraProbe = @ptrCast(@alignCast(raw.?));
+        if (draws.phase == .transparent) self.transparent = draws.frame.view else self.scene = draws.frame.view;
+    }
+};
+
+test "0.5 gallery: transparent effects get the camera without temporal jitter" {
+    var h = try Harness.init(.{});
+    defer h.deinit();
+    const service = h.service.?;
+    service.views.default_settings.anti_aliasing = .taa;
+    var backend = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
+    defer backend.deinit();
+    service.setBackend(backend.vtable());
+    defer service.setBackend(null);
+    var probe: CameraProbe = .{};
+    try service.extensions.addDrawProvider(.{ .name = "tests.transparent", .owner_id = 99, .ctx = &probe, .queue = CameraProbe.queue });
+    try service.extensions.addDrawProvider(.{ .name = "tests.opaque", .owner_id = 99, .phase = .opaque_geometry, .ctx = &probe, .queue = CameraProbe.queue });
+    const camera = sceneFrame(.{ 0, 1, 5 }, 1);
+    for (0..4) |i| {
+        std.testing.allocator.free(try h.render(96, 96));
+        try std.testing.expectEqual(@as(u64, i + 1), h.renderer.taa_resolve_draw_count);
+        try std.testing.expectEqual(camera.view_proj, probe.transparent.view_proj);
+        try std.testing.expectEqual(camera.proj_matrix, probe.transparent.proj_matrix);
+        // Geometry drawn before the resolve must still match the jittered scene and its depth.
+        try std.testing.expect(!std.mem.eql(f32, &camera.view_proj, &probe.scene.view_proj));
+        try std.testing.expectEqual(probe.scene.view_proj, probe.transparent.depth_view_proj);
+    }
+}
+
+test "0.5 gallery: emitters draw one by one, far particles first" {
+    var h = try Harness.init(.{ .emitters = true });
+    defer h.deinit();
+    for (0..2) |i| {
+        const entity = try h.app.world.spawn();
+        try h.app.world.set(entity, gallery.Emitter, .{ .origin = .{ 0, 0, @as(f32, @floatFromInt(i)) - 2 } });
+    }
+    try h.app.tick(1.0 / 60.0);
+    std.testing.allocator.free(try h.render(96, 96));
+    const state = h.app.resources.get(gallery.Emitters).?;
+    try std.testing.expectEqual(@as(usize, 3), h.service.?.phase_stats[@backingInt(prism.RenderPhase.transparent)].draws);
+    const eye = [3]f32{ 0, 1, 5 };
+    const forward = sceneFrame(eye, 1).camera_forward;
+    const each = state.live / 3;
+    for (0..3) |e| {
+        var previous = std.math.inf(f32);
+        for (state.particles[e * each ..][0..each]) |particle| {
+            var depth: f32 = 0;
+            for (0..3) |axis| depth += (particle.position_size[axis] - eye[axis]) * forward[axis];
+            try std.testing.expect(depth <= previous);
+            previous = depth;
+        }
+    }
+}
+
+test "0.5 gallery: items beyond the capacity are reported once" {
+    var h = try Harness.init(.{ .emitters = true, .beams = true });
+    defer h.deinit();
+    for (0..8) |_| {
+        const entity = try h.app.world.spawn();
+        try h.app.world.set(entity, gallery.Emitter, .{});
+    }
+    const many: [20]gallery.Beam = @splat(.{ .from = .{ -1, 0, 0 }, .to = .{ 1, 0, 0 } });
+    h.app.resources.get(gallery.Beams).?.beams = &many;
+    const before = h.app.diagnostics.total_logs;
+    for (0..3) |_| {
+        try h.app.tick(1.0 / 60.0);
+        std.testing.allocator.free(try h.render(96, 96));
+    }
+    try std.testing.expectEqual(@as(u64, 2), h.app.diagnostics.total_logs - before);
+}
+
+test "0.5 gallery: motion stays smooth after a very long session" {
+    var h = try Harness.init(.{ .trail = true, .emitters = true, .beams = true });
+    defer h.deinit();
+    const time = h.app.resources.get(engine.Time).?;
+    const trail = h.app.resources.get(gallery.Trail).?;
+    const emitters = h.app.resources.get(gallery.Emitters).?;
+    const beams = h.app.resources.get(gallery.Beams).?;
+    // A year: an f32 clock would advance in steps of two seconds.
+    time.elapsed_s = 365.0 * 24 * 3600;
+    try h.app.tick(1.0 / 60.0);
+    std.testing.allocator.free(try h.render(96, 96));
+    const start = [_]f32{ trail.elapsed, emitters.elapsed, beams.elapsed };
+    try h.app.tick(1.0 / 60.0);
+    std.testing.allocator.free(try h.render(96, 96));
+    const periods = [_]f32{ std.math.tau, 1.0 / 0.6, std.math.tau };
+    for (start, [_]f32{ trail.elapsed, emitters.elapsed, beams.elapsed }, periods) |a, b, period| {
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 60.0), @mod(b - a, period), 1e-4);
+    }
+}
+
+/// Device whose layout creation fails while it is asked to; everything else reaches the real one.
+const FlakyDevice = struct {
+    real: gpu.GpuDevice,
+    vtable: gpu.GpuDevice.VTable,
+    fail: bool = true,
+    buffers: i32 = 0,
+    var current: *FlakyDevice = undefined;
+
+    fn createBuffer(ctx: *anyopaque, desc: gpu.BufferDesc) anyerror!gpu.BufferHandle {
+        const handle = try current.real.vtable.create_buffer(ctx, desc);
+        current.buffers += 1;
+        return handle;
+    }
+    fn destroyBuffer(ctx: *anyopaque, handle: gpu.BufferHandle) void {
+        current.buffers -= 1;
+        current.real.vtable.destroy_buffer(ctx, handle);
+    }
+    fn createLayout(ctx: *anyopaque, desc: gpu.BindGroupLayoutDesc) anyerror!gpu.BindGroupLayoutHandle {
+        if (current.fail) return error.OutOfMemory;
+        return current.real.vtable.create_bind_group_layout(ctx, desc);
+    }
+    fn createGroup(ctx: *anyopaque, desc: gpu.BindGroupDesc) anyerror!gpu.BindGroupHandle {
+        if (current.fail) return error.OutOfMemory;
+        return current.real.vtable.create_bind_group(ctx, desc);
+    }
+};
+
+test "0.5 gallery: a failed setup leaves nothing behind and is retried" {
+    var h = try Harness.init(.{});
+    defer h.deinit();
+    var flaky: FlakyDevice = .{ .real = h.g, .vtable = h.g.vtable.* };
+    FlakyDevice.current = &flaky;
+    flaky.vtable.create_buffer = FlakyDevice.createBuffer;
+    flaky.vtable.destroy_buffer = FlakyDevice.destroyBuffer;
+    flaky.vtable.create_bind_group_layout = FlakyDevice.createLayout;
+    flaky.vtable.create_bind_group = FlakyDevice.createGroup;
+    const device: gpu.GpuDevice = .{ .ctx = h.g.ctx, .vtable = &flaky.vtable };
+    var billboard = gallery.common.Billboard.init(std.testing.allocator, .{ .data_size = 256 });
+    defer billboard.deinit();
+    const camera = gallery.common.Camera.from(.{}, 0);
+    for (0..3) |_| try std.testing.expectError(error.OutOfMemory, billboard.ensure(device, 1));
+    try std.testing.expectEqual(@as(i32, 0), flaky.buffers);
+    flaky.fail = false;
+    try billboard.ensure(device, 1);
+    flaky.fail = true;
+    for (0..3) |_| try std.testing.expectError(error.OutOfMemory, billboard.viewObjects(device, .invalid, camera));
+    try std.testing.expectEqual(@as(i32, 1), flaky.buffers);
+    flaky.fail = false;
+    _ = try billboard.viewObjects(device, .invalid, camera);
+    billboard.release();
+    try std.testing.expectEqual(@as(i32, 0), flaky.buffers);
+}
