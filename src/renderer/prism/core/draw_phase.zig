@@ -116,8 +116,11 @@ pub const DrawCollector = struct {
         self.order.clearRetainingCapacity();
     }
 
-    /// Queues one item. Errors: `OutOfMemory`.
+    /// Queues one item. An item that could not be recorded is refused here, where only its provider fails and not the
+    /// frame. Errors: `InvalidDrawItem` for a missing pipeline, buffer or index buffer, `Unaligned` or `OutOfBounds` for
+    /// a bad indirect offset, `OutOfMemory`.
     pub fn add(self: *DrawCollector, item: DrawItem) !void {
+        try validate(item);
         const allocator = self.arena.allocator();
         var owned = item;
         owned.bind_groups = try allocator.dupe(BindGroupRef, item.bind_groups);
@@ -125,6 +128,28 @@ pub const DrawCollector = struct {
         self.order.clearRetainingCapacity();
         try self.order.ensureTotalCapacity(allocator, self.items.items.len + 1);
         try self.items.append(allocator, owned);
+    }
+
+    fn validate(item: DrawItem) !void {
+        if (item.pipeline.eql(.none)) return error.InvalidDrawItem;
+        for (item.bind_groups) |ref| if (ref.group.eql(.none)) return error.InvalidDrawItem;
+        for (item.vertex_buffers) |ref| if (ref.buffer.eql(.none)) return error.InvalidDrawItem;
+        switch (item.draw) {
+            .indexed, .indexed_indirect => if (item.index_buffer == null) return error.InvalidDrawItem,
+            .vertices, .indirect => {},
+        }
+        if (item.index_buffer) |ib| if (ib.buffer.eql(.none)) return error.InvalidDrawItem;
+        switch (item.draw) {
+            .indirect => |call| try validateIndirect(call.buffer, call.offset),
+            .indexed_indirect => |call| try validateIndirect(call.buffer, call.offset),
+            .vertices, .indexed => {},
+        }
+    }
+
+    fn validateIndirect(buffer: gpu.BufferHandle, offset: u64) !void {
+        if (buffer.eql(.none)) return error.InvalidDrawItem;
+        if (offset % 4 != 0) return error.Unaligned;
+        if (offset > std.math.maxInt(u64) - gpu.draw_indexed_indirect_args_size) return error.OutOfBounds;
     }
 
     /// Orders the items of `phase` for a camera at `position` looking along the unit vector `forward`. Items queued
