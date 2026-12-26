@@ -2,16 +2,18 @@
 struct Particle {
     position: vec2<f32>,
     velocity: vec2<f32>,
+    // Life from 0 to 1. The buffer is created with every particle at the end of its life.
     age: f32,
     seed: f32,
     extra: vec2<f32>,
 };
 
 struct Parameters {
+    // Wrapped to a common period of every sine below.
     elapsed: f32,
     delta: f32,
-    frame: u32,
     count: u32,
+    padding: u32,
 };
 
 @group(0) @binding(0) var<storage, read_write> particles: array<Particle>;
@@ -29,8 +31,8 @@ fn cs_main(@builtin(global_invocation_id) global: vec3<u32>) {
     }
     let index = f32(id);
     var particle = particles[id];
-    let dt = min(parameters.delta, 0.05);
-    if (parameters.frame == 0u || particle.age >= 1.0) {
+    let dt = parameters.delta;
+    if (particle.age >= 1.0) {
         let seed = randomValue(index);
         let phase = index * 2.39996;
         let orbit = vec2<f32>(cos(phase), sin(phase));

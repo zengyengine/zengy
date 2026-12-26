@@ -38,16 +38,27 @@ No milestone is closed: each still needs required CI on the candidate SHA and ma
 - `prism.registerPluginGpuPass`: a graph node plus its GPU callback. `point` picks default anchors; `after` and
   `before` name other passes; `inputs` and `outputs` name resources. A pass is skipped when a producer it needs
   did not succeed in the same view. Plugin passes may co-write `hdr_color` without ordering each other.
-- `prism.registerPluginPrepare`: once per tick, before any view. Upload simulation data here, not per view.
+- `prism.registerPluginPrepare`: once per tick, before any view. Upload simulation data here, not per view. Advance GPU
+  state by `delta_seconds`, which includes the time of frames that never reached the GPU, and CPU state by
+  `cpu_delta_seconds`.
 - `prism.registerPluginDrawProvider`: queue `DrawItem`s per view and phase. The engine sorts, batches and records
   them; the transparent phase has read-only depth and precedes every `.before_bloom` pass and hook.
 - `prism.registerPluginShader` with `PrismService.pipeline`: pipelines are cached per variant and device
   generation; `ShaderRegistry.update` rebuilds them and keeps the last good one when a build fails.
 - `prism.registerPluginDeviceRelease` with `context.release`: destroy device objects through `DeferredRelease`
   so that in-flight submissions finish first.
+- `prism.registerPluginViewRelease`: called when a view is gone, for example because its camera was closed. A plugin that
+  keeps objects per view must release them here; view ids are not reused.
+- `skip_pass` failures: the first failure of each extension and error is a warning in the App diagnostics (subsystem
+  `render.extension`). An invalid `DrawItem` is refused by `DrawCollector.add`, so it fails its provider and not the frame.
+- `ViewData`: after the temporal resolve (transparent phase and later) the matrices have no jitter. `depth_view_proj`
+  is the matrix of the scene depth.
 
 ## Migration from the earlier branch state
 
+- `PrismService.destroyView` replaces `views.destroyView` for a view that plugins may have drawn.
+- `PrepareContext.delta_seconds` no longer drops the time of lost frames. State in CPU memory must use
+  `cpu_delta_seconds`, or it counts that time twice.
 - `PluginGpuPassDescriptor.priority` no longer exists. Order passes with `after` and `before`.
 - `registerPluginGpuPass` no longer registers a hook. `registerPluginHook` is unchanged.
 - `ComponentExtractor` skips entities that are disabled or behind an inactive `VisibilityGate`, like a query. Name the
@@ -63,6 +74,8 @@ No milestone is closed: each still needs required CI on the candidate SHA and ma
 - One presented frame prepares once; simulation state is per plugin, not per view, unless the plugin keys it.
 - The draw collector sorts plugin items only among themselves. Extension effects write no motion vectors, and
   the opaque phase can ghost under temporal anti-aliasing.
+- After a temporal resolve, transparent plugin items are tested against a depth buffer that is offset by the jitter, less
+  than a pixel. Their edges against opaque geometry can shimmer by that amount.
 - Shader compile errors surface as device validation errors; the registry can only fall back when `build` fails.
 
 ## Benchmarks

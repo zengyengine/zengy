@@ -25,41 +25,84 @@ pub const Camera = extern struct {
     }
 };
 
-/// Views one effect can draw per frame. Each needs its own uniform buffer: all writes of a frame land
+/// Views one effect can draw at the same time. Each needs its own uniform buffer: all writes of a frame land
 /// before its commands execute, so views sharing one buffer would all see the last camera.
 pub const max_views = 8;
 
-const View = struct {
+/// Most draws one effect splits its instance data into.
+pub const max_batches = 8;
+
+/// Seconds since the last multiple of `period`, for shaders and formulas that repeat with it. Reduced in f64 because
+/// an f32 clock loses whole frames after some hours.
+pub fn wrapped(seconds: f64, period: f64) f32 {
+    return @floatCast(@mod(seconds, period));
+}
+
+/// Warns once when `total` items exceed the fixed capacity `max`. `reported` is reset when they fit again.
+pub fn reportLimit(service: *prism.PrismService, reported: *bool, id: []const u8, total: usize, max: usize) void {
+    if (total <= max) {
+        reported.* = false;
+        return;
+    }
+    if (reported.*) return;
+    reported.* = true;
+    const app = service.app orelse return;
+    var buffer: [160]u8 = undefined;
+    const message = std.fmt.bufPrint(&buffer, "{d} items requested, only the first {d} are drawn", .{ total, max }) catch return;
+    app.diagnostics.log(.warn, id, message) catch {};
+}
+
+/// Objects of one view. They have their own scope so that they can go away with the view.
+pub const View = struct {
     id: ?u64 = null,
+    resources: graphics.extension_resources.GpuResourceScope,
     uniform: gpu.BufferHandle = .none,
-    group: gpu.BindGroupHandle = .none,
+    /// Instance data of this view, or the shared buffer.
+    data: gpu.BufferHandle = .none,
+    /// One group per batch, each bound to its slice of `data`.
+    groups: [max_batches]gpu.BindGroupHandle = @splat(.none),
+};
+
+pub const BillboardOptions = struct {
+    /// Bytes of instance data. Each batch gets an equal slice, which must be a multiple of 256 bytes when there is
+    /// more than one.
+    data_size: u64,
+    batches: u32 = 1,
+    /// Gives every view its own instance data, for effects that sort it by camera.
+    data_per_view: bool = false,
 };
 
 /// One effect's device objects: a storage buffer of instance data and a camera uniform per view.
 pub const Billboard = struct {
     resources: graphics.extension_resources.GpuResourceScope,
+    options: BillboardOptions,
     generation: u64 = 0,
-    data_size: u64,
     data: gpu.BufferHandle = .none,
     bind_layout: gpu.BindGroupLayoutHandle = .none,
     pipeline_layout: gpu.PipelineLayoutHandle = .none,
-    views: [max_views]View = @splat(.{}),
+    views: [max_views]View,
 
-    pub fn init(allocator: std.mem.Allocator, data_size: u64) Billboard {
-        return .{ .resources = graphics.extension_resources.GpuResourceScope.init(allocator), .data_size = data_size };
+    pub fn init(allocator: std.mem.Allocator, options: BillboardOptions) Billboard {
+        const Scope = graphics.extension_resources.GpuResourceScope;
+        return .{ .resources = Scope.init(allocator), .options = options, .views = @splat(.{ .resources = Scope.init(allocator) }) };
     }
 
     pub fn deinit(self: *Billboard) void {
+        for (&self.views) |*view| view.resources.deinit();
         self.resources.deinit();
     }
 
-    /// Creates the objects of this device generation. Handles of an older generation are already gone.
+    fn createData(self: *const Billboard, scope: *graphics.extension_resources.GpuResourceScope) !gpu.BufferHandle {
+        return scope.createBuffer(.{ .label = "gallery data", .size = self.options.data_size, .usage = .{ .storage = true, .copy_dst = true } });
+    }
+
+    /// Creates the objects of this device generation. The release handler already dropped those of an older one.
     pub fn ensure(self: *Billboard, device: gpu.GpuDevice, generation: u64) !void {
         if (self.generation == generation) return;
-        self.resources.abandonLostDevice();
-        self.views = @splat(.{});
         try self.resources.bind(device);
-        self.data = try self.resources.createBuffer(.{ .label = "gallery data", .size = self.data_size, .usage = .{ .storage = true, .copy_dst = true } });
+        // Nothing recorded uses these objects yet, so a failure halfway can destroy them at once.
+        errdefer self.resources.release();
+        if (!self.options.data_per_view) self.data = try self.createData(&self.resources);
         self.bind_layout = try self.resources.createBindGroupLayout(.{ .label = "gallery bindings", .entries = &.{
             .{ .binding = 0, .visibility = .{ .vertex = true, .fragment = true }, .kind = .{ .buffer = .{ .type = .uniform } } },
             .{ .binding = 1, .visibility = .{ .vertex = true }, .kind = .{ .buffer = .{ .type = .read_only_storage } } },
@@ -68,33 +111,48 @@ pub const Billboard = struct {
         self.generation = generation;
     }
 
-    /// Writes this view's camera and returns its bind group.
-    pub fn viewGroup(self: *Billboard, device: gpu.GpuDevice, view_id: prism.RenderViewId, camera: Camera) !gpu.BindGroupHandle {
+    /// Writes this view's camera and returns its objects.
+    pub fn viewObjects(self: *Billboard, device: gpu.GpuDevice, view_id: prism.RenderViewId, camera: Camera) !*View {
         const id: u64 = @bitCast(view_id);
         const slot = blk: {
-            for (&self.views) |*view| {
-                if (view.id == id) break :blk view;
-            }
-            for (&self.views) |*view| {
-                if (view.id != null) continue;
-                view.uniform = try self.resources.createBuffer(.{ .label = "gallery camera", .size = @sizeOf(Camera), .usage = .{ .uniform = true, .copy_dst = true } });
-                view.group = try self.resources.createBindGroup(.{ .label = "gallery view", .layout = self.bind_layout, .entries = &.{
-                    .{ .binding = 0, .resource = .{ .buffer = .{ .buffer = view.uniform } } },
-                    .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = self.data } } },
-                } });
-                view.id = id;
-                break :blk view;
-            }
+            for (&self.views) |*view| if (view.id == id) break :blk view;
+            for (&self.views) |*view| if (view.id == null) break :blk view;
             return error.TooManyViews;
         };
+        if (slot.id == null) {
+            try slot.resources.bind(device);
+            errdefer slot.resources.release();
+            slot.uniform = try slot.resources.createBuffer(.{ .label = "gallery camera", .size = @sizeOf(Camera), .usage = .{ .uniform = true, .copy_dst = true } });
+            slot.data = if (self.options.data_per_view) try self.createData(&slot.resources) else self.data;
+            const size = self.options.data_size / self.options.batches;
+            for (slot.groups[0..self.options.batches], 0..) |*group, batch| {
+                group.* = try slot.resources.createBindGroup(.{ .label = "gallery view", .layout = self.bind_layout, .entries = &.{
+                    .{ .binding = 0, .resource = .{ .buffer = .{ .buffer = slot.uniform } } },
+                    .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = slot.data, .offset = batch * size, .size = size } } },
+                } });
+            }
+            slot.id = id;
+        }
         try device.writeBuffer(slot.uniform, 0, std.mem.asBytes(&camera));
-        return slot.group;
+        return slot;
+    }
+
+    /// Frees the slot of a view that no longer exists.
+    pub fn releaseView(self: *Billboard, view_id: prism.RenderViewId, queue: *graphics.extension_resources.DeferredRelease) void {
+        for (&self.views) |*view| {
+            if (view.id != @as(u64, @bitCast(view_id))) continue;
+            queue.retireScope(&view.resources);
+            view.id = null;
+        }
     }
 
     /// Forgets the handles after destroying them; used by release handlers and unload.
     pub fn release(self: *Billboard) void {
+        for (&self.views) |*view| {
+            view.resources.releaseWhenIdle();
+            view.id = null;
+        }
         self.resources.releaseWhenIdle();
-        self.views = @splat(.{});
         self.generation = 0;
     }
 };

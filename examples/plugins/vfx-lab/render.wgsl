@@ -6,15 +6,16 @@ struct Particle {
     extra: vec2<f32>,
 };
 
-struct Parameters {
-    elapsed: f32,
-    delta: f32,
-    frame: u32,
-    count: u32,
+struct View {
+    view_proj: mat4x4<f32>,
+    right: vec4<f32>,
+    up: vec4<f32>,
+    // xyz world position of the effect, w world size of one simulation unit.
+    center_scale: vec4<f32>,
 };
 
 @group(0) @binding(0) var<storage, read> particles: array<Particle>;
-@group(0) @binding(1) var<uniform> parameters: Parameters;
+@group(0) @binding(1) var<uniform> view: View;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -35,9 +36,12 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     );
     let particle = particles[instance];
     let size = (0.004 + 0.014 * particle.seed) * max(0.12, 1.0 - particle.age);
-    let vertex_position = particle.position + quad[vertex] * size;
+    let scale = view.center_scale.w;
+    // The simulation runs in the vertical plane through the centre; each spark faces the camera.
+    let world = view.center_scale.xyz + vec3<f32>(particle.position, 0.0) * scale
+        + (view.right.xyz * quad[vertex].x + view.up.xyz * quad[vertex].y) * size * scale;
     var output: VertexOutput;
-    output.position = vec4<f32>(vertex_position, 0.0, 1.0);
+    output.position = view.view_proj * vec4<f32>(world, 1.0);
     output.uv = quad[vertex] * 0.5 + vec2<f32>(0.5);
     output.age = particle.age;
     output.hue = particle.seed;

@@ -54,6 +54,8 @@ pub const DrawQueueContext = extensions.DrawQueueContext;
 pub const DrawProvider = extensions.DrawProvider;
 /// Notification that the renderer drops its GPU device.
 pub const DeviceReleaseHandler = extensions.DeviceReleaseHandler;
+/// Notification that a render view is gone.
+pub const ViewReleaseHandler = extensions.ViewReleaseHandler;
 /// Phase a draw provider records into.
 pub const RenderPhase = draw_phase.RenderPhase;
 /// One draw queued by a provider.
@@ -159,7 +161,12 @@ pub const PrismService = struct {
     prepared_tick: ?u64 = null,
     prepared_generation: u64 = 0,
     prepared_elapsed: f64 = 0,
+    /// A preparation was recorded and the outcome of its frame is not known yet.
     prepared_pending: bool = false,
+    /// The last prepared frame never reached the GPU, so its tick must be prepared again.
+    prepared_lost: bool = false,
+    /// Elapsed time of the last preparation that reached the GPU.
+    landed_elapsed: f64 = 0,
 
     /// Opens a graph execution whose individual pass calls are issued immediately before recording each pass.
     pub fn beginGraphForView(self: *PrismService, view_id: RenderViewId, graph: *const PassGraph) !GraphExecution {
@@ -299,15 +306,22 @@ pub const PrismService = struct {
         const time = if (self.app) |app| app.resources.get(engine.Time) else null;
         const tick: u64 = if (time) |t| t.frame_count else (self.prepared_tick orelse 0) + 1;
         const elapsed: f64 = if (time) |t| t.elapsed_s else self.prepared_elapsed + 1.0 / 60.0;
-        const fresh_device = self.prepared_generation != self.device_generation;
-        if (!fresh_device and self.prepared_tick == tick) return;
+        const fresh_device = self.prepared_tick == null or self.prepared_generation != self.device_generation;
+        if (!fresh_device and !self.prepared_lost and self.prepared_tick == tick) return;
+        // A host that does not report frame results is assumed to have submitted the previous frame.
+        if (self.prepared_pending) self.landed_elapsed = self.prepared_elapsed;
+        // GPU state starts over on a new device: only the current tick counts.
+        const tick_delta: f64 = if (time) |t| t.delta_s else 1.0 / 60.0;
+        if (fresh_device) self.landed_elapsed = elapsed - tick_delta;
         // Elapsed time already excludes pauses and applies the time scale, and covers skipped ticks.
-        const delta: f64 = if (self.prepared_tick == null or fresh_device) (if (time) |t| t.delta_s else 1.0 / 60.0) else @max(elapsed - self.prepared_elapsed, 0);
+        const delta = @max(elapsed - self.landed_elapsed, 0);
+        const cpu_delta = if (self.prepared_tick == null) tick_delta else @max(elapsed - self.prepared_elapsed, 0);
         var context = extensions.PrepareContext{
             .device = device,
             .recorder = recorder,
             .tick = tick,
             .delta_seconds = @floatCast(delta),
+            .cpu_delta_seconds = @floatCast(cpu_delta),
             .elapsed_seconds = elapsed,
             .device_generation = self.device_generation,
             .release = &self.release,
@@ -323,12 +337,14 @@ pub const PrismService = struct {
             if (failure) |err| {
                 recorder.rollbackTo(mark);
                 if (step.failure == .abort_frame) return err;
+                self.extensions.failures.report(step.owner_id, step.name, err);
             }
         }
         self.prepared_tick = tick;
         self.prepared_generation = self.device_generation;
         self.prepared_elapsed = elapsed;
         self.prepared_pending = true;
+        self.prepared_lost = false;
     }
 
     /// Records the fence of the deferred release queue after every view was recorded.
@@ -336,11 +352,12 @@ pub const PrismService = struct {
         self.release.recordFence(device, recorder);
     }
 
-    /// Reports whether the recorded frame reached the GPU. A lost preparation is recorded again.
+    /// Reports whether the recorded frame reached the GPU. A lost preparation is recorded again, and its time is part of
+    /// the next `PrepareContext.delta_seconds`.
     pub fn deviceFrameResult(self: *PrismService, submitted: bool) void {
         self.release.frameResult(submitted);
-        if (!submitted and self.prepared_pending) {
-            self.prepared_generation = 0;
+        if (self.prepared_pending) {
+            if (submitted) self.landed_elapsed = self.prepared_elapsed else self.prepared_lost = true;
         }
         self.prepared_pending = false;
     }
@@ -370,6 +387,15 @@ pub const PrismService = struct {
         self.release.flush();
         self.release.live = false;
         self.device_generation += 1;
+    }
+
+    /// Destroys `view_id` with its temporal history and tells every plugin to release what it kept for the view.
+    /// Returns false when the view does not exist.
+    pub fn destroyView(self: *PrismService, view_id: RenderViewId) bool {
+        if (self.views.getView(view_id) == null) return false;
+        for (self.extensions.view_release_handlers.items.items) |handler| handler.release(handler.ctx, view_id, &self.release);
+        self.history.removeView(view_id);
+        return self.views.destroyView(view_id);
     }
 
     /// Compiles `graph` and executes its schedule for `view_id` through the active backend.
@@ -596,6 +622,14 @@ pub fn registerPluginDeviceRelease(app: *engine.App, handler: DeviceReleaseHandl
     try plugin.service.extensions.addDeviceReleaseHandler(owned);
 }
 
+/// Adds a view release handler owned by the plugin being built. Register one when the plugin keeps objects per view.
+pub fn registerPluginViewRelease(app: *engine.App, handler: ViewReleaseHandler) !void {
+    const plugin = try pluginService(app);
+    var owned = handler;
+    owned.owner_id = plugin.owner_id;
+    try plugin.service.extensions.addViewReleaseHandler(owned);
+}
+
 /// Registers WGSL under a stable name owned by the plugin being built. Names are global; prefix them
 /// with the plugin id.
 pub fn registerPluginShader(app: *engine.App, name: []const u8, wgsl: []const u8) !void {
@@ -773,6 +807,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     transferred = true;
     const svc = app.resources.get(PrismService).?;
     svc.app = app;
+    svc.extensions.failures.diagnostics = &app.diagnostics;
     svc.extensions.attachPasses(&extract_state.graph);
     if (app.resources.get(RenderViewSettings)) |settings| {
         svc.views.default_settings = settings.*;

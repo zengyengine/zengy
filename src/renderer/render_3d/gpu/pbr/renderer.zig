@@ -120,6 +120,9 @@ pub const PbrRenderer = struct {
     device: ?gpu.GpuDevice = null,
     prism_service: ?*prism.PrismService = null,
     prism_view: ?prism.RenderViewId = null,
+    /// Camera without temporal jitter, set once the temporal resolve of the frame was recorded. Extensions drawn from
+    /// there on use it, because nothing removes the jitter of what they draw.
+    prism_resolved_camera: ?struct { proj: [16]f32, view_proj: [16]f32 } = null,
     prism_graph_epoch: ?u64 = null,
     prism_graph_pass_count: usize = 0,
     prism_graph_last_pass: ?prism.PassKind = null,
@@ -795,6 +798,7 @@ pub const PbrRenderer = struct {
     ) prism.RenderExtensionContext {
         const service = self.prism_service.?;
         const extent = input.render_extent orelse .{ input.target.width, input.target.height };
+        const resolved = self.prism_resolved_camera;
         return .{
             .point = point,
             .view_id = active.view_id,
@@ -807,8 +811,9 @@ pub const PbrRenderer = struct {
             .depth_format = if (depth != null) gpu_objects.depth_format else null,
             .view = .{
                 .view_matrix = self.frame_data.view_matrix,
-                .proj_matrix = self.frame_data.proj_matrix,
-                .view_proj = self.frame_data.view_proj,
+                .proj_matrix = if (resolved) |camera| camera.proj else self.frame_data.proj_matrix,
+                .view_proj = if (resolved) |camera| camera.view_proj else self.frame_data.view_proj,
+                .depth_view_proj = self.frame_data.view_proj,
                 .camera_position = self.frame_data.camera_position,
                 .camera_forward = self.frame_data.camera_forward,
                 .width = extent[0],
@@ -817,6 +822,7 @@ pub const PbrRenderer = struct {
             .device_generation = service.device_generation,
             .release = &service.release,
             .lanes = service.publishedLanes(),
+            .failures = &service.extensions.failures,
         };
     }
 
@@ -1217,10 +1223,7 @@ pub const PbrRenderer = struct {
 
     fn releasePrismView(self: *PbrRenderer) void {
         const service = self.prism_service orelse return;
-        if (self.prism_view) |view| {
-            service.history.removeView(view);
-            _ = service.views.destroyView(view);
-        }
+        if (self.prism_view) |view| _ = service.destroyView(view);
         self.prism_view = null;
     }
 
@@ -3841,6 +3844,7 @@ pub const PbrRenderer = struct {
         try self.syncShaderBuffers(device);
         try self.executeQueuedComputeDispatches(g, rec, input.textures);
         const prism_frame = try self.beginPrismFrame(input);
+        self.prism_resolved_camera = null;
         var graph_cursor: prism.gpu_passes.Cursor = if (self.prism_service) |service| service.extensions.gpu.begin() else .{ .execution = 0 };
         // Owns the access lists of `prism_graph`, so it is declared before the graph and outlives it.
         var prism_arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -4742,6 +4746,7 @@ pub const PbrRenderer = struct {
             try rec.draw(3, 1, 0, 0);
             try rec.endRenderPass();
             self.taa_resolve_draw_count +%= 1;
+            self.prism_resolved_camera = .{ .proj = unjittered_projection, .view_proj = camera_view_proj };
             scene = resolved_color;
             self.taa_pending_write = @intCast(write_idx);
             self.taa_pending_pre_gain = pre_gain;

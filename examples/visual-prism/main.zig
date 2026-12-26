@@ -1491,6 +1491,10 @@ pub fn main(init: std.process.Init) !void {
     // The VFX lab is deliberately opt-in: ordinary Prism scenes remain unchanged.
     if (std.mem.eql(u8, init.environ_map.get("ZENGY_VISUAL_VFX") orelse "0", "1")) {
         try app.resources.insert(vfx_lab.EnergyVfxState, vfx_lab.EnergyVfxState.init(allocator));
+        // Large enough to read from the showcase camera, about 14 units away.
+        const vfx = app.resources.get(vfx_lab.EnergyVfxState).?;
+        vfx.center = .{ 0, 2, 0 };
+        vfx.scale = 8;
         try app.addPlugin(vfx_lab.EnergyVfxPlugin);
     }
 

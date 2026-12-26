@@ -1,7 +1,7 @@
 //! Four independent example effects built only on the public extension contracts:
 //!
 //! - `TrailPlugin`: a ribbon trail, per-tick CPU points expanded in the vertex shader.
-//! - `EmitterPlugin`: CPU particle emitters placed by an ECS component, drawn with indirect arguments.
+//! - `EmitterPlugin`: CPU particle emitters placed by an ECS component, sorted per view, drawn with indirect arguments.
 //! - `BeamPlugin`: instanced energy beams, sorted per beam and merged back into instanced draws.
 //! - `ShockwavePlugin`: a screen-space distortion pass that copies and resamples the HDR scene.
 //!
@@ -10,7 +10,8 @@ const std = @import("std");
 const engine = @import("engine");
 const graphics = @import("graphics");
 const prism = @import("prism");
-const common = @import("common.zig");
+/// GPU plumbing shared by the effects.
+pub const common = @import("common.zig");
 
 const gpu = graphics.gpu;
 const Billboard = common.Billboard;
@@ -29,7 +30,7 @@ pub const Trail = struct {
     ready_generation: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) Trail {
-        return .{ .billboard = Billboard.init(allocator, trail_points * @sizeOf(TrailPoint)) };
+        return .{ .billboard = Billboard.init(allocator, .{ .data_size = trail_points * @sizeOf(TrailPoint) }) };
     }
 
     pub fn deinit(self: *Trail) void {
@@ -48,7 +49,8 @@ pub const Trail = struct {
     fn prepare(raw: ?*anyopaque, context: *prism.PrepareContext) anyerror!void {
         const self: *Trail = @ptrCast(@alignCast(raw.?));
         try self.billboard.ensure(context.device, context.device_generation);
-        self.elapsed = @floatCast(context.elapsed_seconds);
+        // Every wave of the path repeats after one turn.
+        self.elapsed = common.wrapped(context.elapsed_seconds, std.math.tau);
         var points: [trail_points]TrailPoint = undefined;
         for (&points, 0..) |*point, i| {
             const age = @as(f32, @floatFromInt(i)) / (trail_points - 1);
@@ -67,13 +69,18 @@ pub const Trail = struct {
         const self: *Trail = @ptrCast(@alignCast(raw.?));
         const frame = draws.frame;
         if (self.ready_generation != frame.device_generation) return;
-        const group = try self.billboard.viewGroup(frame.frame.device, frame.view_id, common.Camera.from(frame.view, self.elapsed));
+        const view = try self.billboard.viewObjects(frame.frame.device, frame.view_id, common.Camera.from(frame.view, self.elapsed));
         try draws.collector.add(.{
             .pipeline = try common.transparentPipeline(self.service.?, TrailPlugin.shader, &self.billboard, draws, gpu.BlendState.additive, .triangle_strip),
-            .bind_groups = &.{.{ .index = 0, .group = group }},
+            .bind_groups = &.{.{ .index = 0, .group = view.groups[0] }},
             .draw = .{ .vertices = .{ .vertex_count = trail_points * 2 } },
             .position = self.center,
         });
+    }
+
+    fn releaseView(raw: ?*anyopaque, view_id: prism.RenderViewId, released: *graphics.extension_resources.DeferredRelease) void {
+        const self: *Trail = @ptrCast(@alignCast(raw.?));
+        self.billboard.releaseView(view_id, released);
     }
 
     fn releaseDevice(raw: ?*anyopaque, _: gpu.GpuDevice) void {
@@ -95,6 +102,7 @@ pub const TrailPlugin = struct {
         try prism.registerPluginPrepare(app, .{ .name = id, .ctx = state, .run = Trail.prepare });
         try prism.registerPluginDrawProvider(app, .{ .name = id, .ctx = state, .queue = Trail.queue, .failure = .skip_pass });
         try prism.registerPluginDeviceRelease(app, .{ .name = id, .ctx = state, .release = Trail.releaseDevice });
+        try prism.registerPluginViewRelease(app, .{ .name = id, .ctx = state, .release = Trail.releaseView });
         try app.registerPluginCleanup(@ptrCast(state), cleanup);
     }
 
@@ -112,7 +120,7 @@ pub const Emitter = struct {
 };
 
 const particles_per_emitter = 160;
-const max_emitters = 8;
+const max_emitters = common.max_batches;
 const Particle = extern struct { position_size: [4]f32, color: [4]f32 };
 const DrawArgs = extern struct { vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32 };
 
@@ -123,14 +131,23 @@ pub const Emitters = struct {
     arguments: ?gpu.BufferHandle = null,
     particles: [max_emitters * particles_per_emitter]Particle = undefined,
     live: u32 = 0,
-    anchor: [3]f32 = .{ 0, 0, 0 },
+    /// Origins of the drawn emitters. Emitter `i` owns particles `i * particles_per_emitter` onwards.
+    origins: [max_emitters][3]f32 = undefined,
+    /// Seconds within one particle life cycle.
     elapsed: f32 = 0,
+    limit_reported: bool = false,
     ready_generation: u64 = 0,
 
     const lane = EmitterPlugin.id ++ ".lane";
+    /// Lives per second.
+    const rate = 0.6;
 
     pub fn init(allocator: std.mem.Allocator) Emitters {
-        return .{ .billboard = Billboard.init(allocator, max_emitters * particles_per_emitter * @sizeOf(Particle)) };
+        return .{ .billboard = Billboard.init(allocator, .{
+            .data_size = max_emitters * particles_per_emitter * @sizeOf(Particle),
+            .batches = max_emitters,
+            .data_per_view = true,
+        }) };
     }
 
     pub fn deinit(self: *Emitters) void {
@@ -148,11 +165,12 @@ pub const Emitters = struct {
         self.live = 0;
         const registry = lanes orelse return;
         const published = (registry.lane(lane) orelse return).rows(Emitter) orelse return;
+        common.reportLimit(self.service.?, &self.limit_reported, EmitterPlugin.id, published.len, max_emitters);
         for (published[0..@min(published.len, max_emitters)], 0..) |row, e| {
-            self.anchor = row.value.origin;
+            self.origins[e] = row.value.origin;
             for (0..particles_per_emitter) |i| {
                 const seed: u32 = @intCast(e * particles_per_emitter + i);
-                const age = @mod(self.elapsed * 0.6 + hash(seed), 1.0);
+                const age = @mod(self.elapsed * rate + hash(seed), 1.0);
                 const angle = hash(seed +% 1013) * std.math.tau;
                 const spread = 0.15 + hash(seed +% 2027) * 0.55;
                 const fade = 1.0 - age;
@@ -175,27 +193,55 @@ pub const Emitters = struct {
         if (self.billboard.generation != context.device_generation) self.arguments = null;
         try self.billboard.ensure(context.device, context.device_generation);
         if (self.arguments == null) {
-            self.arguments = try self.billboard.resources.createBuffer(.{ .label = "emitter indirect", .size = @sizeOf(DrawArgs), .usage = .{ .indirect = true, .copy_dst = true } });
+            self.arguments = try self.billboard.resources.createBuffer(.{ .label = "emitter indirect", .size = max_emitters * @sizeOf(DrawArgs), .usage = .{ .indirect = true, .copy_dst = true } });
         }
-        self.elapsed = @floatCast(context.elapsed_seconds);
+        self.elapsed = common.wrapped(context.elapsed_seconds, 1.0 / @as(f64, rate));
         self.simulate(context.lanes);
-        const arguments = DrawArgs{ .vertex_count = 6, .instance_count = self.live, .first_vertex = 0, .first_instance = 0 };
+        const arguments: [max_emitters]DrawArgs = @splat(.{ .vertex_count = 6, .instance_count = particles_per_emitter, .first_vertex = 0, .first_instance = 0 });
         try context.device.writeBuffer(self.arguments.?, 0, std.mem.asBytes(&arguments));
-        if (self.live > 0) try context.device.writeBuffer(self.billboard.data, 0, std.mem.sliceAsBytes(self.particles[0..self.live]));
         self.ready_generation = context.device_generation;
     }
 
+    const FarFirst = struct {
+        camera: [3]f32,
+        forward: [3]f32,
+
+        fn depth(self: FarFirst, particle: Particle) f32 {
+            var sum: f32 = 0;
+            for (0..3) |axis| sum += (particle.position_size[axis] - self.camera[axis]) * self.forward[axis];
+            return sum;
+        }
+
+        fn lessThan(self: FarFirst, a: Particle, b: Particle) bool {
+            return self.depth(a) > self.depth(b);
+        }
+    };
+
+    /// One draw per emitter, so that emitters sort against each other and against other plugins. Alpha blending needs
+    /// far particles first, which depends on the camera, so every view uploads its own order.
     fn queue(raw: ?*anyopaque, draws: *prism.DrawQueueContext) anyerror!void {
         const self: *Emitters = @ptrCast(@alignCast(raw.?));
         const frame = draws.frame;
         if (self.ready_generation != frame.device_generation or self.live == 0) return;
-        const group = try self.billboard.viewGroup(frame.frame.device, frame.view_id, common.Camera.from(frame.view, self.elapsed));
-        try draws.collector.add(.{
-            .pipeline = try common.transparentPipeline(self.service.?, EmitterPlugin.shader, &self.billboard, draws, gpu.BlendState.alpha_blend, .triangle_list),
-            .bind_groups = &.{.{ .index = 0, .group = group }},
-            .draw = .{ .indirect = .{ .buffer = self.arguments.? } },
-            .position = self.anchor,
-        });
+        const view = try self.billboard.viewObjects(frame.frame.device, frame.view_id, common.Camera.from(frame.view, self.elapsed));
+        const pipeline = try common.transparentPipeline(self.service.?, EmitterPlugin.shader, &self.billboard, draws, gpu.BlendState.alpha_blend, .triangle_list);
+        const order: FarFirst = .{ .camera = frame.view.camera_position, .forward = frame.view.camera_forward };
+        for (0..self.live / particles_per_emitter) |e| {
+            const particles = self.particles[e * particles_per_emitter ..][0..particles_per_emitter];
+            std.mem.sortUnstable(Particle, particles, order, FarFirst.lessThan);
+            try draws.collector.add(.{
+                .pipeline = pipeline,
+                .bind_groups = &.{.{ .index = 0, .group = view.groups[e] }},
+                .draw = .{ .indirect = .{ .buffer = self.arguments.?, .offset = e * @sizeOf(DrawArgs) } },
+                .position = self.origins[e],
+            });
+        }
+        try frame.frame.device.writeBuffer(view.data, 0, std.mem.sliceAsBytes(self.particles[0..self.live]));
+    }
+
+    fn releaseView(raw: ?*anyopaque, view_id: prism.RenderViewId, released: *graphics.extension_resources.DeferredRelease) void {
+        const self: *Emitters = @ptrCast(@alignCast(raw.?));
+        self.billboard.releaseView(view_id, released);
     }
 
     fn releaseDevice(raw: ?*anyopaque, _: gpu.GpuDevice) void {
@@ -224,6 +270,7 @@ pub const EmitterPlugin = struct {
         try prism.registerPluginPrepare(app, .{ .name = id, .ctx = state, .run = Emitters.prepare });
         try prism.registerPluginDrawProvider(app, .{ .name = id, .ctx = state, .queue = Emitters.queue, .failure = .skip_pass });
         try prism.registerPluginDeviceRelease(app, .{ .name = id, .ctx = state, .release = Emitters.releaseDevice });
+        try prism.registerPluginViewRelease(app, .{ .name = id, .ctx = state, .release = Emitters.releaseView });
         try app.registerPluginCleanup(@ptrCast(state), cleanup);
     }
 
@@ -241,12 +288,15 @@ pub const Beam = struct { from: [3]f32, to: [3]f32, color: [3]f32 = .{ 2.8, 0.3,
 
 const max_beams = 16;
 
-/// State of the beams. Insert with `init` before adding `BeamPlugin`; change `beams` at any time.
+/// State of the beams. Insert with `init` before adding `BeamPlugin`; a change of `beams` shows from the next tick.
 pub const Beams = struct {
     billboard: Billboard,
     service: ?*prism.PrismService = null,
     beams: []const Beam = &default_beams,
     count: u32 = 0,
+    /// Sorting anchors of the uploaded beams. Drawing must not read `beams`, which may have changed since.
+    middles: [max_beams][3]f32 = undefined,
+    limit_reported: bool = false,
     elapsed: f32 = 0,
     ready_generation: u64 = 0,
 
@@ -256,7 +306,7 @@ pub const Beams = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator) Beams {
-        return .{ .billboard = Billboard.init(allocator, max_beams * @sizeOf(BeamInstance)) };
+        return .{ .billboard = Billboard.init(allocator, .{ .data_size = max_beams * @sizeOf(BeamInstance) }) };
     }
 
     pub fn deinit(self: *Beams) void {
@@ -266,10 +316,13 @@ pub const Beams = struct {
     fn prepare(raw: ?*anyopaque, context: *prism.PrepareContext) anyerror!void {
         const self: *Beams = @ptrCast(@alignCast(raw.?));
         try self.billboard.ensure(context.device, context.device_generation);
-        self.elapsed = @floatCast(context.elapsed_seconds);
+        // The flicker of the shader repeats after one turn.
+        self.elapsed = common.wrapped(context.elapsed_seconds, std.math.tau);
+        common.reportLimit(self.service.?, &self.limit_reported, BeamPlugin.id, self.beams.len, max_beams);
         var instances: [max_beams]BeamInstance = undefined;
         self.count = @intCast(@min(self.beams.len, max_beams));
-        for (self.beams[0..self.count], instances[0..self.count]) |beam, *instance| {
+        for (self.beams[0..self.count], instances[0..self.count], self.middles[0..self.count]) |beam, *instance, *middle| {
+            for (middle, beam.from, beam.to) |*m, a, b| m.* = (a + b) * 0.5;
             instance.* = .{
                 .from_width = .{ beam.from[0], beam.from[1], beam.from[2], beam.width },
                 .to = .{ beam.to[0], beam.to[1], beam.to[2], 0 },
@@ -284,18 +337,21 @@ pub const Beams = struct {
         const self: *Beams = @ptrCast(@alignCast(raw.?));
         const frame = draws.frame;
         if (self.ready_generation != frame.device_generation or self.count == 0) return;
-        const group = try self.billboard.viewGroup(frame.frame.device, frame.view_id, common.Camera.from(frame.view, self.elapsed));
+        const view = try self.billboard.viewObjects(frame.frame.device, frame.view_id, common.Camera.from(frame.view, self.elapsed));
         const pipeline = try common.transparentPipeline(self.service.?, BeamPlugin.shader, &self.billboard, draws, gpu.BlendState.additive, .triangle_list);
-        for (self.beams[0..self.count], 0..) |beam, i| {
-            var middle: [3]f32 = undefined;
-            for (&middle, beam.from, beam.to) |*m, a, b| m.* = (a + b) * 0.5;
+        for (self.middles[0..self.count], 0..) |middle, i| {
             try draws.collector.add(.{
                 .pipeline = pipeline,
-                .bind_groups = &.{.{ .index = 0, .group = group }},
+                .bind_groups = &.{.{ .index = 0, .group = view.groups[0] }},
                 .draw = .{ .vertices = .{ .vertex_count = 6, .first_instance = @intCast(i) } },
                 .position = middle,
             });
         }
+    }
+
+    fn releaseView(raw: ?*anyopaque, view_id: prism.RenderViewId, released: *graphics.extension_resources.DeferredRelease) void {
+        const self: *Beams = @ptrCast(@alignCast(raw.?));
+        self.billboard.releaseView(view_id, released);
     }
 
     fn releaseDevice(raw: ?*anyopaque, _: gpu.GpuDevice) void {
@@ -317,6 +373,7 @@ pub const BeamPlugin = struct {
         try prism.registerPluginPrepare(app, .{ .name = id, .ctx = state, .run = Beams.prepare });
         try prism.registerPluginDrawProvider(app, .{ .name = id, .ctx = state, .queue = Beams.queue, .failure = .skip_pass });
         try prism.registerPluginDeviceRelease(app, .{ .name = id, .ctx = state, .release = Beams.releaseDevice });
+        try prism.registerPluginViewRelease(app, .{ .name = id, .ctx = state, .release = Beams.releaseView });
         try app.registerPluginCleanup(@ptrCast(state), cleanup);
     }
 
@@ -457,6 +514,15 @@ pub const Shockwave = struct {
         try recorder.endRenderPass();
     }
 
+    fn releaseView(raw: ?*anyopaque, view_id: prism.RenderViewId, released: *graphics.extension_resources.DeferredRelease) void {
+        const self: *Shockwave = @ptrCast(@alignCast(raw.?));
+        for (&self.views) |*view| {
+            if (view.id != @as(u64, @bitCast(view_id))) continue;
+            released.retireScope(&view.resources);
+            view.id = null;
+        }
+    }
+
     fn releaseDevice(raw: ?*anyopaque, _: gpu.GpuDevice) void {
         const self: *Shockwave = @ptrCast(@alignCast(raw.?));
         self.release();
@@ -484,6 +550,7 @@ pub const ShockwavePlugin = struct {
             .execute = Shockwave.record,
         });
         try prism.registerPluginDeviceRelease(app, .{ .name = id, .ctx = state, .release = Shockwave.releaseDevice });
+        try prism.registerPluginViewRelease(app, .{ .name = id, .ctx = state, .release = Shockwave.releaseView });
         try app.registerPluginCleanup(@ptrCast(state), cleanup);
     }
 

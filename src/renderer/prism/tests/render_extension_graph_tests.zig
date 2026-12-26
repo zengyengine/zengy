@@ -449,3 +449,172 @@ test "draw items keep their order rules when many are queued" {
         }
     }
 }
+
+fn transparentContext(frame: *graphics.frame.FrameInput, service: *prism.PrismService) prism.RenderExtensionContext {
+    return .{
+        .point = .before_bloom,
+        .view_id = .invalid,
+        .frame_epoch = 1,
+        .frame = frame,
+        .scene_color = .{ .index = 1, .generation = 1 },
+        .scene_color_format = .rgba16_float,
+        .depth = .{ .index = 2, .generation = 1 },
+        .depth_format = .depth32_float,
+        .failures = &service.extensions.failures,
+    };
+}
+
+const some_pipeline: gpu.RenderPipelineHandle = .{ .index = 1, .generation = 1 };
+const some_buffer: gpu.BufferHandle = .{ .index = 1, .generation = 1 };
+
+/// Queues a good item, then one the recorder would refuse.
+fn queueBadItem(_: ?*anyopaque, draws: *prism.DrawQueueContext) anyerror!void {
+    try draws.collector.add(.{ .pipeline = some_pipeline, .draw = .{ .vertices = .{ .vertex_count = 3 } } });
+    try draws.collector.add(.{ .pipeline = some_pipeline, .index_buffer = .{ .buffer = some_buffer, .format = .uint16, .size = 6 }, .draw = .{ .indexed_indirect = .{ .buffer = some_buffer, .offset = 2 } } });
+}
+
+fn queueGoodItem(_: ?*anyopaque, draws: *prism.DrawQueueContext) anyerror!void {
+    try draws.collector.add(.{ .pipeline = some_pipeline, .draw = .{ .vertices = .{ .vertex_count = 6 } } });
+}
+
+const FailingPlugin = struct {
+    pub const id = "tests.failing";
+    pub const required_capabilities = &.{"engine.render.prism/1"};
+
+    fn failPrepare(_: ?*anyopaque, _: *prism.PrepareContext) anyerror!void {
+        return error.TooManyViews;
+    }
+    fn failPass(_: ?*anyopaque, _: *prism.RenderExtensionContext) anyerror!void {
+        return error.TooManyViews;
+    }
+    pub fn build(app: *engine.App) !void {
+        try prism.registerPluginDrawProvider(app, .{ .name = "tests.failing.draw", .failure = .skip_pass, .queue = queueBadItem });
+        try prism.registerPluginPrepare(app, .{ .name = "tests.failing.prepare", .failure = .skip_pass, .run = failPrepare });
+        try prism.registerPluginGpuPass(app, .{ .name = "tests.failing.pass", .failure = .skip_pass, .execute = failPass });
+    }
+};
+
+test "an optional extension that fails is skipped, keeps the frame and warns once" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(prism.module());
+    try app.registerModule(graphicsModule());
+    try app.addPlugin(FailingPlugin);
+    try app.initialize();
+    const service = app.resources.get(prism.PrismService).?;
+    try service.extensions.addDrawProvider(.{ .name = "tests.good", .owner_id = 9, .queue = queueGoodItem });
+    var fake: FakeDevice = .{};
+    var recorder = gpu.CommandRecorder.init(testing.allocator);
+    defer recorder.deinit();
+    var frame = testFrame(&recorder);
+    var context = transparentContext(&frame, service);
+    const before = app.diagnostics.total_logs;
+    for (0..5) |_| {
+        app.resources.get(engine.Time).?.advance(0.1, 1.0 / 60.0);
+        try service.runPrepare(fake.device(), &recorder);
+        // Only the item of the healthy provider is left.
+        try service.recordPhase(.transparent, &context);
+        try testing.expectEqual(@as(usize, 1), service.phase_stats[@backingInt(prism.RenderPhase.transparent)].items);
+        var cursor = service.extensions.gpu.begin();
+        _ = try service.extensions.gpu.advance(service.extensions.passes.?, &cursor, null, &context);
+        service.deviceFrameResult(true);
+    }
+    try testing.expectEqual(@as(u64, 3), app.diagnostics.total_logs - before);
+    var named = false;
+    for (0..app.diagnostics.count()) |i| {
+        const record_ = app.diagnostics.get(i).?;
+        if (std.mem.indexOf(u8, record_.message, "tests.failing.pass") != null) {
+            named = true;
+            try testing.expect(std.mem.indexOf(u8, record_.message, "TooManyViews") != null);
+        }
+    }
+    try testing.expect(named);
+    // Unloading forgets the reports, so that a reloaded plugin warns again.
+    _ = service.extensions.unregisterByOwner(service.extensions.failures.entries.items[0].owner_id);
+    try testing.expectEqual(@as(usize, 0), service.extensions.failures.entries.items.len);
+    app.shutdown();
+}
+
+test "draw items that cannot be recorded are refused when they are queued" {
+    var collector = prism.draw_phase.DrawCollector.init(testing.allocator);
+    defer collector.deinit();
+    const index: prism.draw_phase.IndexBufferRef = .{ .buffer = some_buffer, .format = .uint16, .size = 6 };
+    try testing.expectError(error.InvalidDrawItem, collector.add(.{ .pipeline = .none, .draw = .{ .vertices = .{ .vertex_count = 3 } } }));
+    try testing.expectError(error.InvalidDrawItem, collector.add(.{ .pipeline = some_pipeline, .draw = .{ .indexed = .{ .index_count = 3 } } }));
+    try testing.expectError(error.InvalidDrawItem, collector.add(.{ .pipeline = some_pipeline, .draw = .{ .indirect = .{ .buffer = .none } } }));
+    try testing.expectError(error.Unaligned, collector.add(.{ .pipeline = some_pipeline, .draw = .{ .indirect = .{ .buffer = some_buffer, .offset = 6 } } }));
+    try testing.expectError(error.OutOfBounds, collector.add(.{ .pipeline = some_pipeline, .index_buffer = index, .draw = .{ .indexed_indirect = .{ .buffer = some_buffer, .offset = std.math.maxInt(u64) - 3 } } }));
+    try testing.expectEqual(@as(usize, 0), collector.count());
+    try collector.add(.{ .pipeline = some_pipeline, .index_buffer = index, .draw = .{ .indexed_indirect = .{ .buffer = some_buffer, .offset = 20 } } });
+    try testing.expectEqual(@as(usize, 1), collector.count());
+}
+
+const DeltaSum = struct {
+    gpu_seconds: f64 = 0,
+    cpu_seconds: f64 = 0,
+
+    fn run(raw: ?*anyopaque, context: *prism.PrepareContext) anyerror!void {
+        const self: *DeltaSum = @ptrCast(@alignCast(raw.?));
+        self.gpu_seconds = context.delta_seconds;
+        self.cpu_seconds += context.cpu_delta_seconds;
+    }
+};
+
+test "the time of frames that never reached the GPU is simulated later" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(prism.module());
+    try app.registerModule(graphicsModule());
+    try app.initialize();
+    const service = app.resources.get(prism.PrismService).?;
+    var sum: DeltaSum = .{};
+    try service.extensions.addPrepareStep(.{ .name = "tests.sum", .owner_id = 9, .ctx = &sum, .run = DeltaSum.run });
+    var fake: FakeDevice = .{};
+    var recorder = gpu.CommandRecorder.init(testing.allocator);
+    defer recorder.deinit();
+    const time = app.resources.get(engine.Time).?;
+    var on_gpu: f64 = 0;
+    // The first frame is lost too, and the frame of tick 4 is lost once and recorded again.
+    for ([_]struct { new_tick: bool, submitted: bool }{
+        .{ .new_tick = true, .submitted = false },
+        .{ .new_tick = true, .submitted = true },
+        .{ .new_tick = true, .submitted = false },
+        .{ .new_tick = true, .submitted = false },
+        .{ .new_tick = false, .submitted = true },
+        .{ .new_tick = true, .submitted = true },
+    }) |frame| {
+        if (frame.new_tick) time.advance(0.1, 1.0 / 60.0);
+        try service.runPrepare(fake.device(), &recorder);
+        if (frame.submitted) on_gpu += sum.gpu_seconds;
+        service.deviceFrameResult(frame.submitted);
+    }
+    try testing.expectApproxEqAbs(time.elapsed_s, on_gpu, 1e-5);
+    try testing.expectApproxEqAbs(time.elapsed_s, sum.cpu_seconds, 1e-5);
+    app.shutdown();
+}
+
+const ViewCounter = struct {
+    released: u32 = 0,
+    last: prism.RenderViewId = .invalid,
+
+    fn run(raw: ?*anyopaque, view_id: prism.RenderViewId, _: *DeferredRelease) void {
+        const self: *ViewCounter = @ptrCast(@alignCast(raw.?));
+        self.released += 1;
+        self.last = view_id;
+    }
+};
+
+test "destroying a view tells its plugins exactly once" {
+    var service = prism.PrismService.init(testing.allocator);
+    defer service.deinit();
+    var counter: ViewCounter = .{};
+    try service.extensions.addViewReleaseHandler(.{ .name = "tests.views", .owner_id = 9, .ctx = &counter, .release = ViewCounter.run });
+    const view = try service.views.createDefaultView(64, 64);
+    try testing.expect(service.destroyView(view));
+    try testing.expect(!service.destroyView(view));
+    try testing.expectEqual(@as(u32, 1), counter.released);
+    try testing.expectEqual(view, counter.last);
+    _ = service.extensions.unregisterByOwner(9);
+    try testing.expect(service.destroyView(try service.views.createDefaultView(64, 64)));
+    try testing.expectEqual(@as(u32, 1), counter.released);
+}

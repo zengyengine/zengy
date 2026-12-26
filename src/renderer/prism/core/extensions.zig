@@ -14,15 +14,24 @@ const extract = @import("extract.zig");
 pub const gpu_passes = @import("gpu_passes.zig");
 /// Render phases and draw providers for external geometry.
 pub const draw_phase = @import("draw_phase.zig");
+/// One warning per distinct failure of an optional extension.
+pub const extension_failures = @import("extension_failures.zig");
 
 const gpu = graphics.gpu;
 const DeferredRelease = graphics.extension_resources.DeferredRelease;
 
 /// Camera and target of the view being recorded. Matrices are column-major.
+///
+/// Under temporal anti-aliasing the scene is rendered with a sub-pixel jitter that the temporal resolve removes. Before
+/// the resolve these matrices carry that jitter, like the scene. After it (the transparent phase, `.before_bloom` and
+/// later) they are the plain camera, because nothing would remove the jitter of an effect drawn there.
 pub const ViewData = struct {
     view_matrix: [16]f32 = identity,
     proj_matrix: [16]f32 = identity,
     view_proj: [16]f32 = identity,
+    /// Matrix the scene depth was rendered with. Invert this one, not `view_proj`, to rebuild positions from depth.
+    /// Differs from `view_proj` by less than a pixel, and only after a temporal resolve.
+    depth_view_proj: [16]f32 = identity,
     camera_position: [3]f32 = .{ 0, 0, 0 },
     /// Unit view direction.
     camera_forward: [3]f32 = .{ 0, 0, -1 },
@@ -94,6 +103,8 @@ pub const RenderExtensionContext = struct {
     release: ?*DeferredRelease = null,
     /// Lanes published by the last `render.extract` run, or null when there is none.
     lanes: ?*const extract.ExtractRegistry = null,
+    /// Where a skipped extension is reported. Supplied by the renderer.
+    failures: ?*extension_failures.FailureLog = null,
 
     /// Attach a plugin draw directly to the live HDR scene, without clearing it.
     /// Use only at scene hook points; late overlays must use frame.colorAttachment().
@@ -141,8 +152,12 @@ pub const PrepareContext = struct {
     recorder: *gpu.CommandRecorder,
     /// Simulation tick (`App.Time.frame_count`).
     tick: u64,
-    /// Scaled seconds since this step last ran. Zero while the game is paused.
+    /// Scaled seconds since the last preparation whose frame reached the GPU. Use it to advance state that lives on the
+    /// GPU: the time of lost frames is included again. Zero while the game is paused.
     delta_seconds: f32,
+    /// Scaled seconds since the steps last ran, whether or not that frame reached the GPU. Use it to advance state kept
+    /// in CPU memory. Zero when a lost frame is prepared again in the same tick.
+    cpu_delta_seconds: f32,
     /// Scaled elapsed simulation time.
     elapsed_seconds: f64,
     device_generation: u64,
@@ -188,6 +203,16 @@ pub const DeviceReleaseHandler = struct {
     owner_id: u64 = 0,
     ctx: ?*anyopaque = null,
     release: *const fn (ctx: ?*anyopaque, device: gpu.GpuDevice) void,
+};
+
+/// Notification that a render view is gone, for example because its camera was closed. View ids are never
+/// reused, so per-view objects that are not released here are kept until the device is dropped.
+pub const ViewReleaseHandler = struct {
+    name: []const u8,
+    owner_id: u64 = 0,
+    ctx: ?*anyopaque = null,
+    /// Frames that used the objects may still be in flight: hand them to `queue` instead of destroying them.
+    release: *const fn (ctx: ?*anyopaque, view_id: types.RenderViewId, queue: *DeferredRelease) void,
 };
 
 fn NamedList(comptime T: type) type {
@@ -265,6 +290,9 @@ pub const ExtensionRegistry = struct {
     prepare_steps: NamedList(PrepareStep) = .{},
     draw_providers: NamedList(DrawProvider) = .{},
     device_release_handlers: NamedList(DeviceReleaseHandler) = .{},
+    view_release_handlers: NamedList(ViewReleaseHandler) = .{},
+    /// Optional extensions that failed and were skipped.
+    failures: extension_failures.FailureLog,
 
     /// Adds a per-tick preparation step. Errors: `DuplicateRenderHook`, `InvalidRenderHookId`, `OutOfMemory`.
     pub fn addPrepareStep(self: *ExtensionRegistry, step: PrepareStep) !void {
@@ -279,6 +307,11 @@ pub const ExtensionRegistry = struct {
     /// Adds a device release handler. Errors as `addPrepareStep`.
     pub fn addDeviceReleaseHandler(self: *ExtensionRegistry, handler: DeviceReleaseHandler) !void {
         try self.device_release_handlers.add(self.allocator, handler);
+    }
+
+    /// Adds a view release handler. Errors as `addPrepareStep`.
+    pub fn addViewReleaseHandler(self: *ExtensionRegistry, handler: ViewReleaseHandler) !void {
+        try self.view_release_handlers.add(self.allocator, handler);
     }
 
     /// Fills `collector` with the items of every provider of `phase` in name order, sorted for the view.
@@ -298,6 +331,7 @@ pub const ExtensionRegistry = struct {
             provider.queue(provider.ctx, &draws) catch |err| {
                 collector.truncate(mark);
                 if (provider.failure == .abort_frame) return err;
+                if (context.failures) |failures| failures.report(provider.owner_id, provider.name, err);
             };
         }
         collector.sort(phase, context.view.camera_position, context.view.camera_forward);
@@ -308,6 +342,7 @@ pub const ExtensionRegistry = struct {
         return .{
             .allocator = allocator,
             .hooks = .empty,
+            .failures = .{ .allocator = allocator },
         };
     }
 
@@ -367,6 +402,8 @@ pub const ExtensionRegistry = struct {
         self.prepare_steps.deinit(self.allocator);
         self.draw_providers.deinit(self.allocator);
         self.device_release_handlers.deinit(self.allocator);
+        self.view_release_handlers.deinit(self.allocator);
+        self.failures.deinit();
     }
 
     /// Registers a hook with deterministic, validated dependencies. Forward and
@@ -481,6 +518,8 @@ pub const ExtensionRegistry = struct {
         self.prepare_steps.removeOwner(self.allocator, owner_id);
         self.draw_providers.removeOwner(self.allocator, owner_id);
         self.device_release_handlers.removeOwner(self.allocator, owner_id);
+        self.view_release_handlers.removeOwner(self.allocator, owner_id);
+        self.failures.removeOwner(owner_id);
         var removed: usize = 0;
         var i: usize = 0;
         while (i < self.hooks.items.len) {
@@ -520,20 +559,20 @@ pub const ExtensionRegistry = struct {
                 }
             }
             if (failed_dependency) continue;
-            try validateAccesses(h.accesses, context.*);
             const recorder = context.frame.recorder;
             const mark = recorder.mark();
             const was_color_used = context.frame.color_target_used;
-            h.execute(h.ctx, context) catch |err| {
+            const failure: ?anyerror = blk: {
+                validateAccesses(h.accesses, context.*) catch |err| break :blk err;
+                h.execute(h.ctx, context) catch |err| break :blk err;
+                if (recorder.open_render_pass or recorder.open_compute_pass) break :blk error.RenderHookPassLeftOpen;
+                break :blk null;
+            };
+            if (failure) |err| {
                 recorder.rollbackTo(mark);
                 context.frame.color_target_used = was_color_used;
                 if (h.failure == .abort_frame) return err;
-                continue;
-            };
-            if (recorder.open_render_pass or recorder.open_compute_pass) {
-                recorder.rollbackTo(mark);
-                context.frame.color_target_used = was_color_used;
-                if (h.failure == .abort_frame) return error.RenderHookPassLeftOpen;
+                if (context.failures) |failures| failures.report(h.owner_id, h.id, err);
                 continue;
             }
             h.last_success_epoch = context.frame_epoch;

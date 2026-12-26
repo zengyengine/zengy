@@ -159,6 +159,7 @@ pub const Registry = struct {
         recorder.rollbackTo(mark);
         context.frame.color_target_used = was_color_used;
         if (record.pass.failure == .abort_frame) return failure;
+        if (context.failures) |failures| failures.report(record.pass.owner_id, record.pass.name, failure);
         return false;
     }
 
