@@ -272,7 +272,8 @@ test "a failed append leaves the target command buffer usable" {
 
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
-        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        // Growing in place is not an allocation and depends on the platform, so it is ruled out.
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .resize_fail_index = 0 });
         var target = CommandBuffer.init(failing.allocator());
         defer target.deinit();
         _ = try target.spawn();
