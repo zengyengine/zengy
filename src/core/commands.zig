@@ -161,11 +161,14 @@ pub const CommandBuffer = struct {
     /// Appends every command of `other` to this buffer, in order, re-basing pending-spawn handles
     /// so they stay unique. Used to merge per-worker buffers deterministically after a parallel
     /// batch. `other` is left untouched (clear or free it afterwards). Strings and component bytes
-    /// are copied into this buffer's arena.
+    /// are copied into this buffer's arena. If it fails, this buffer keeps only the commands it had before.
     pub fn append(self: *CommandBuffer, other: *const CommandBuffer) !void {
         if (@as(u64, self.pending_spawns) + other.pending_spawns >= std.math.maxInt(u32) - 1) return error.TooManyPendingSpawns;
         try self.commands.ensureUnusedCapacity(self.allocator, other.commands.items.len);
         const base = self.pending_spawns;
+        // A half-appended buffer would hold spawns that `pending_spawns` does not count, and `apply` reserves by that count.
+        const original_len = self.commands.items.len;
+        errdefer self.commands.shrinkRetainingCapacity(original_len);
         const scratch = self.arena.allocator();
         for (other.commands.items) |cmd| {
             var c = cmd;
@@ -442,10 +445,15 @@ pub const CommandBuffer = struct {
 pub const DelayedCommands = struct {
     allocator: std.mem.Allocator,
     entries: std.ArrayList(Entry) = .empty,
+    /// Entries of `entries` whose buffer has not been taken yet.
+    waiting: usize = 0,
+    /// Nested `advance` calls: a hook that runs during an apply can call `advance` again.
+    advancing: u32 = 0,
 
     const Entry = struct {
         frames_left: u32,
-        buffer: CommandBuffer,
+        /// Null once `advance` has taken the buffer to apply it.
+        buffer: ?CommandBuffer,
     };
 
     /// Initializes an empty queue whose entries are allocated from `allocator`.
@@ -455,7 +463,7 @@ pub const DelayedCommands = struct {
 
     /// Releases every queued buffer that has not applied yet, then the queue itself.
     pub fn deinit(self: *DelayedCommands) void {
-        for (self.entries.items) |*entry| entry.buffer.deinit();
+        for (self.entries.items) |*entry| if (entry.buffer) |*buffer| buffer.deinit();
         self.entries.deinit(self.allocator);
     }
 
@@ -465,29 +473,46 @@ pub const DelayedCommands = struct {
         var owned = buffer;
         errdefer owned.deinit();
         try self.entries.append(self.allocator, .{ .frames_left = frames, .buffer = owned });
+        self.waiting += 1;
     }
 
     /// Number of buffers still waiting to apply.
     pub fn pendingCount(self: *const DelayedCommands) usize {
-        return self.entries.items.len;
+        return self.waiting;
     }
 
     /// Counts every entry down by one frame and applies those that reach zero. If an apply fails, that entry is
     /// released and the error is returned; entries after it stay queued and apply on the next call.
     pub fn advance(self: *DelayedCommands, world: *World, events: *EventBus) !void {
-        var i: usize = 0;
-        while (i < self.entries.items.len) {
-            const entry = &self.entries.items[i];
-            if (entry.frames_left > 0) {
-                entry.frames_left -= 1;
-                if (entry.frames_left > 0) {
-                    i += 1;
-                    continue;
-                }
-            }
-            var ready = self.entries.orderedRemove(i);
-            defer ready.buffer.deinit();
-            try ready.buffer.apply(world, events);
+        self.advancing += 1;
+        defer {
+            self.advancing -= 1;
+            // Taken entries leave in one pass; removing each from the middle would move the rest every time. An outer
+            // call still holds an index into the list, so only the outermost one compacts.
+            if (self.advancing == 0) self.dropTaken();
         }
+        // An apply can run hooks that schedule more buffers, so the list is read again on every step.
+        var i: usize = 0;
+        while (i < self.entries.items.len) : (i += 1) {
+            const entry = &self.entries.items[i];
+            if (entry.buffer == null) continue;
+            entry.frames_left -|= 1;
+            if (entry.frames_left > 0) continue;
+            var ready = entry.buffer.?;
+            entry.buffer = null;
+            self.waiting -= 1;
+            defer ready.deinit();
+            try ready.apply(world, events);
+        }
+    }
+
+    fn dropTaken(self: *DelayedCommands) void {
+        var kept: usize = 0;
+        for (self.entries.items) |entry| {
+            if (entry.buffer == null) continue;
+            self.entries.items[kept] = entry;
+            kept += 1;
+        }
+        self.entries.shrinkRetainingCapacity(kept);
     }
 };
