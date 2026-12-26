@@ -529,9 +529,11 @@ test "relation connect under allocation failure leaves every relation unchanged 
     const pilot_a = try app.world.spawn();
     const pilot_b = try app.world.spawn();
     try testing.expect(try app.world.relations.connect(Pilots, pilot_a, ship));
+    // Fill the buckets that the first allocation made, so the new pilot needs a larger index.
+    for (0..5) |_| _ = try app.world.relations.connect(Pilots, try app.world.spawn(), try app.world.spawn());
     const replace_failures = try connectUntilSuccess(&failing, &app, Pilots, pilot_b, ship);
     try testing.expect(replace_failures > 0);
-    try testing.expectEqual(@as(usize, 1), try app.world.relations.count(Pilots));
+    try testing.expectEqual(@as(usize, 6), try app.world.relations.count(Pilots));
     try testing.expect(try app.world.relations.contains(Pilots, pilot_b, ship));
     try testing.expect(!(try app.world.relations.contains(Pilots, pilot_a, ship)));
 

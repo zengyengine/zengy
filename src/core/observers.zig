@@ -151,6 +151,7 @@ fn ObserverState(comptime T: type) type {
 /// Synchronous typed observer registry with deterministic order and lifecycle-safe removal.
 pub const ObserverRegistry = struct {
     allocator: std.mem.Allocator,
+    /// In no particular order: removal moves the last record into the hole. `by_type` holds the dispatch order.
     records: std.ArrayList(ObserverRecord) = .empty,
     by_type: std.AutoHashMapUnmanaged(ObserverTypeId, std.ArrayListUnmanaged(ObserverId)) = .empty,
     record_positions: std.AutoHashMapUnmanaged(ObserverId, usize) = .empty,
@@ -259,14 +260,13 @@ pub const ObserverRegistry = struct {
             }
             return removed;
         }
-        var index: usize = 0;
-        while (index < self.records.items.len) {
-            if (self.records.items[index].owner_id == owner_id) {
-                self.removeAt(index);
-                removed += 1;
-            } else {
-                index += 1;
-            }
+        // From the back, so `removeAt` moves only records that were already checked.
+        var index = self.records.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (self.records.items[index].owner_id != owner_id) continue;
+            self.removeAt(index);
+            removed += 1;
         }
         return removed;
     }
@@ -328,15 +328,12 @@ pub const ObserverRegistry = struct {
     }
 
     fn removeAt(self: *ObserverRegistry, index: usize) void {
-        const record = self.records.orderedRemove(index);
+        const record = self.records.swapRemove(index);
         _ = self.record_positions.remove(record.id);
-        for (self.records.items[index..], index..) |shifted, shifted_index| {
-            self.record_positions.getPtr(shifted.id).?.* = shifted_index;
-        }
+        if (index < self.records.items.len) self.record_positions.getPtr(self.records.items[index].id).?.* = index;
         const ids = self.by_type.getPtr(record.type_id).?;
-        var id_index: usize = 0;
-        while (id_index < ids.items.len and ids.items[id_index] != record.id) : (id_index += 1) {}
-        std.debug.assert(id_index < ids.items.len);
+        // Ids only grow and are appended, so each list is sorted.
+        const id_index = std.sort.binarySearch(ObserverId, ids.items, record.id, compareIds).?;
         _ = ids.orderedRemove(id_index);
         if (ids.items.len == 0) {
             ids.deinit(self.allocator);
@@ -345,14 +342,15 @@ pub const ObserverRegistry = struct {
         record.destroy(self.allocator, record.state);
     }
 
+    fn compareIds(wanted: ObserverId, id: ObserverId) std.math.Order {
+        return std.math.order(wanted, id);
+    }
+
     fn sweepTombstones(self: *ObserverRegistry) void {
-        var index: usize = 0;
-        while (index < self.records.items.len) {
-            if (self.records.items[index].pending_remove) {
-                self.removeAt(index);
-            } else {
-                index += 1;
-            }
+        var index = self.records.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (self.records.items[index].pending_remove) self.removeAt(index);
         }
     }
 

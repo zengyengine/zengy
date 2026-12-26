@@ -264,6 +264,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         const navigation_tests = b.addTest(.{ .root_module = ext.navigation_test_mod });
         official_step.dependOn(&b.addRunArtifact(navigation_tests).step);
     }
+    addModuleTest(b, core_tests_step, "src/core/tests/core_audit_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
     addModuleTest(b, core_tests_step, "src/core/tests/observers_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);

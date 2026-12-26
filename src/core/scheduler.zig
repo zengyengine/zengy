@@ -343,9 +343,12 @@ pub const FixedStepHook = struct {
 
 /// Deterministic stage-based system scheduler with fixed-timestep accumulator.
 pub const Scheduler = struct {
-    /// Default budget for inline event storage and growth headroom in one parallel system batch.
-    /// Batches that exceed it use serial execution, preserving EventBus semantics without buffers.
+    /// Default budget for the inline event storage, growth headroom included, of the systems that run at once.
+    /// A batch that exceeds it is split into smaller parallel groups.
     pub const default_parallel_event_buffer_budget_bytes = 16 * 1024 * 1024;
+    /// Removal records kept per tracked component for manual schedules that have run before. A schedule that stays idle
+    /// for longer sees only the latest removals on its next run.
+    pub const manual_removed_record_limit = 16 * 1024;
 
     /// Storage of one custom schedule. Lane `i` belongs to registry record `i`.
     const CustomLane = struct {
@@ -499,7 +502,9 @@ pub const Scheduler = struct {
 
     /// Registers a system in `desc.stage` (copying all slices) and marks that stage dirty.
     /// Returns `error.DuplicateSystem` if `desc.name` is already registered in any stage.
+    /// Fails with `ScheduleMutationDuringRun` while a lane runs.
     pub fn addSystem(self: *Scheduler, desc: SystemDescriptor) !void {
+        if (self.executing) return error.ScheduleMutationDuringRun;
         if (self.hasSystem(desc.name)) return error.DuplicateSystem;
         const s_idx = @backingInt(desc.stage);
         const stored = try self.copySystem(desc);
@@ -511,7 +516,9 @@ pub const Scheduler = struct {
 
     /// Replaces the complete descriptor of a registered system.
     /// The replacement must stay in the original stage; its change-detection tick is reset.
+    /// Fails with `ScheduleMutationDuringRun` while a lane runs.
     pub fn replaceSystem(self: *Scheduler, desc: SystemDescriptor) !void {
+        if (self.executing) return error.ScheduleMutationDuringRun;
         const old_stage = desc.stage;
         const index = self.findSystemIndex(old_stage, desc.name) orelse {
             if (self.findSystemStage(desc.name) != null) return error.SystemStageMismatch;
@@ -527,7 +534,9 @@ pub const Scheduler = struct {
     }
 
     /// Replaces only a system callback while retaining ownership and all scheduling metadata.
+    /// Fails with `ScheduleMutationDuringRun` while a lane runs.
     pub fn replaceSystemCallback(self: *Scheduler, name: []const u8, run: SystemFn) !void {
+        if (self.executing) return error.ScheduleMutationDuringRun;
         const stage = self.findSystemStage(name) orelse return error.UnknownSystem;
         const stage_index = @backingInt(stage);
         const index = self.findSystemIndex(stage, name).?;
@@ -537,8 +546,10 @@ pub const Scheduler = struct {
         self.dropBatchPlan(stage_index);
     }
 
-    /// Removes a registered system and invalidates its compiled stage and parallel plan.
+    /// Removes a registered system and invalidates its compiled stage and parallel plan. While a lane runs nothing is
+    /// removed: the call returns false and logs a warning, because the executor still uses the system list.
     pub fn removeSystem(self: *Scheduler, name: []const u8) bool {
+        if (self.refusesRemoval()) return false;
         const stage = self.findSystemStage(name) orelse return false;
         const stage_index = @backingInt(stage);
         const index = self.findSystemIndex(stage, name).?;
@@ -550,8 +561,10 @@ pub const Scheduler = struct {
     }
 
     /// Removes every system registered by `owner_id` in stages and custom schedules, returning the number removed.
+    /// While a lane runs nothing is removed: the call returns 0 and logs a warning. Check `isExecuting` before unloading
+    /// the code of an owner.
     pub fn removeSystemsByOwner(self: *Scheduler, owner_id: u64) usize {
-        if (owner_id == 0) return 0;
+        if (owner_id == 0 or self.refusesRemoval()) return 0;
         var removed_count: usize = 0;
         for (0..Stage.count) |stage_index| {
             removed_count += self.removeOwnedFromLane(self.stageLaneAt(stage_index), owner_id);
@@ -560,6 +573,11 @@ pub const Scheduler = struct {
             removed_count += self.removeOwnedFromLane(self.customLaneAt(index), owner_id);
         }
         return removed_count;
+    }
+
+    fn refusesRemoval(self: *const Scheduler) bool {
+        if (self.executing) std.log.warn("scheduler: systems cannot be removed while a schedule runs", .{});
+        return self.executing;
     }
 
     fn removeOwnedFromLane(self: *Scheduler, lane: LaneRef, owner_id: u64) usize {
@@ -1258,12 +1276,19 @@ pub const Scheduler = struct {
                 var j = i;
                 while (j < members.len and isParallelEligible(systems[members[j]])) j += 1;
                 if (j - i >= 2) {
-                    if (self.canBufferParallelEvents(j - i, ctx.events.max_queue_len)) {
-                        try self.runParallelRun(members[i..j], systems, ctx);
-                    } else {
-                        for (members[i..j]) |sys_idx| try self.runOne(ctx, &systems[sys_idx]);
+                    // The event budget bounds how many systems run at once, so a long run is split instead of going serial.
+                    const width = self.parallelRunWidth(ctx.events.max_queue_len);
+                    while (i < j) {
+                        // Groups of even size: a full group followed by a single system would waste a turn on it.
+                        const groups = std.math.divCeil(usize, j - i, width) catch unreachable;
+                        const end = i + (std.math.divCeil(usize, j - i, groups) catch unreachable);
+                        if (end - i >= 2) {
+                            try self.runParallelRun(members[i..end], systems, ctx);
+                        } else {
+                            try self.runOne(ctx, &systems[members[i]]);
+                        }
+                        i = end;
                     }
-                    i = j;
                 } else {
                     try self.runOne(ctx, &systems[members[i]]);
                     i += 1;
@@ -1272,10 +1297,12 @@ pub const Scheduler = struct {
         }
     }
 
-    fn canBufferParallelEvents(self: *const Scheduler, system_count: usize, queue_capacity: usize) bool {
-        if (queue_capacity == 0) return true;
+    /// Most systems that may run at once when each can fill an event buffer of `queue_capacity` slots; at least 1. Half of
+    /// the budget is left for the copy made while a buffer grows.
+    fn parallelRunWidth(self: *const Scheduler, queue_capacity: usize) usize {
+        if (queue_capacity == 0) return std.math.maxInt(usize);
         const max_slots = self.parallel_event_buffer_budget_bytes / events_mod.EventPostBuffer.queued_event_storage_size / 2;
-        return queue_capacity <= max_slots and system_count <= max_slots / queue_capacity;
+        return @max(1, max_slots / queue_capacity);
     }
 
     fn runParallelRun(self: *Scheduler, idxs: []const usize, systems: []StoredSystem, ctx: *SystemContext) !void {
@@ -1395,24 +1422,29 @@ pub const Scheduler = struct {
     }
 
     /// Drops removal records that every system has already observed. Stage `startup` and `shutdown` systems
-    /// are excluded, as they run once. A custom schedule that has never run keeps every record alive.
+    /// are excluded, as they run once.
+    ///
+    /// Nothing says when a manual schedule runs again, so it cannot hold the log without a bound. Its systems start to
+    /// hold records at their first run, and at most `manual_removed_record_limit` per component.
     fn pruneRemovedRecords(self: *const Scheduler, world: *world_mod.World) void {
         var oldest: u64 = std.math.maxInt(u64);
-        var any = false;
+        var oldest_manual: u64 = std.math.maxInt(u64);
         for (self.stages, 0..) |stage_systems, stage_index| {
             if (stage_index == @backingInt(Stage.startup) or stage_index == @backingInt(Stage.shutdown)) continue;
             for (stage_systems.items) |sys| {
                 oldest = @min(oldest, sys.last_run_tick);
-                any = true;
             }
         }
-        for (self.custom.items) |lane| {
+        for (self.custom.items, self.schedules.records.items) |lane, record| {
             for (lane.systems.items) |sys| {
-                oldest = @min(oldest, sys.last_run_tick);
-                any = true;
+                if (record.execution == .automatic) {
+                    oldest = @min(oldest, sys.last_run_tick);
+                } else if (sys.last_run_tick != 0) {
+                    oldest_manual = @min(oldest_manual, sys.last_run_tick);
+                }
             }
         }
-        world.pruneRemoved(if (any) oldest else std.math.maxInt(u64));
+        world.pruneRemovedKeeping(oldest, oldest_manual, manual_removed_record_limit);
     }
 
     /// Rebuilds `stage` if dirty, runs enabled systems (serially or via `io`), applies `ctx.commands`,
