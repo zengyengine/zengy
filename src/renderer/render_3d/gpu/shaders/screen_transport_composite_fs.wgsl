@@ -28,6 +28,41 @@ fn unpackRgb(value: f32) -> vec3<f32> {
     return vec3<f32>(f32(packed & 255u), f32((packed >> 8u) & 255u), f32((packed >> 16u) & 255u)) / 255.0;
 }
 
+// Diffuse GI is traced with few rays, so it is noisy until temporal history converges (and again after a camera cut).
+// Rough pixels carry no sharp reflection in the delta, so they are reconstructed from an edge-aware 5x5 neighborhood.
+// The blend fades out on smooth surfaces to keep screen-space reflections sharp.
+fn denoiseRough(px: vec2<i32>, raw: vec3<f32>, surface: vec4<f32>, depth: f32) -> vec3<f32> {
+    let roughness = unpackRgb(surface.z).x;
+    let amount = smoothstep(0.15, 0.65, roughness);
+    if (amount <= 0.0) {
+        return raw;
+    }
+    let normal = decodeNormal(surface.xy);
+    let limit = vec2<i32>(params.trace_size) - vec2<i32>(1);
+    var delta = vec3(0.0);
+    var weight_sum = 0.0;
+    for (var y = -2; y <= 2; y += 1) {
+        for (var x = -2; x <= 2; x += 1) {
+            let tap = clamp(px + vec2<i32>(x, y), vec2<i32>(0), limit);
+            let guide = textureLoad(guide_image, tap, 0);
+            if (guide.w < 0.0) {
+                continue;
+            }
+            let depth_weight = exp(-abs(guide.z - depth) * 256.0);
+            let normal_weight = pow(max(dot(normal, decodeNormal(guide.xy)), 0.0), 16.0);
+            let material_weight = exp(-abs(guide.w - roughness) * 12.0);
+            let spatial = exp(-0.125 * f32(x * x + y * y));
+            let weight = depth_weight * normal_weight * material_weight * spatial;
+            delta += textureLoad(delta_image, tap, 0).xyz * weight;
+            weight_sum += weight;
+        }
+    }
+    if (weight_sum <= 0.0001) {
+        return raw;
+    }
+    return mix(raw, delta / weight_sum, amount);
+}
+
 @fragment
 fn main(@location(0) v_ndc: vec2<f32>, @builtin(position) position: vec4<f32>) -> FragmentOutput {
     let source_px = clamp(vec2<i32>(position.xy), vec2<i32>(0), vec2<i32>(params.source_size) - vec2<i32>(1));
@@ -39,7 +74,8 @@ fn main(@location(0) v_ndc: vec2<f32>, @builtin(position) position: vec4<f32>) -
     }
 
     if (all(params.trace_size == params.source_size)) {
-        let delta = textureLoad(delta_image, source_px, 0).xyz;
+        let raw = textureLoad(delta_image, source_px, 0).xyz;
+        let delta = denoiseRough(source_px, raw, surface, depth);
         return FragmentOutput(vec4(max(hdr.xyz + delta, vec3(0.0)), hdr.w));
     }
 
