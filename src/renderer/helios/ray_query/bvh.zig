@@ -103,7 +103,7 @@ fn intersectAabb(ray: Ray, inv_dir: [3]f32, bmin: [3]f32, bmax: [3]f32, cur_t_ma
 /// Moller-Trumbore ray-triangle intersection.
 pub fn intersectTriangle(ray: Ray, tri: BvhTriangle, cur_t_max: f32) ?RayHit {
     if (!validRay(ray)) return null;
-    return intersectTriangleUnchecked(ray,tri,cur_t_max);
+    return intersectTriangleUnchecked(ray, tri, cur_t_max);
 }
 fn intersectTriangleUnchecked(ray: Ray, tri: BvhTriangle, cur_t_max: f32) ?RayHit {
     if ((ray.mask & tri.mask) == 0) return null;
@@ -274,12 +274,12 @@ pub const Bvh = struct {
         };
 
         var best = RayHit{ .t = ray.t_max };
-        const Entry=struct{ index:u32, near:f32 };
+        const Entry = struct { index: u32, near: f32 };
         var stack: [MAX_STACK]Entry = undefined;
         var sp: usize = 0;
-        const root=self.nodes.items[0];
-        const near=intersectAabb(ray,inv_dir,root.aabb_min,root.aabb_max,ray.t_max) orelse return best;
-        stack[sp] = .{.index=0,.near=near};
+        const root = self.nodes.items[0];
+        const near = intersectAabb(ray, inv_dir, root.aabb_min, root.aabb_max, ray.t_max) orelse return best;
+        stack[sp] = .{ .index = 0, .near = near };
         sp += 1;
 
         while (sp > 0) {
@@ -288,7 +288,6 @@ pub const Bvh = struct {
             if (entry.near > best.t) continue;
             const node = self.nodes.items[entry.index];
             if (stats) |s| s.node_visits += 1;
-
 
             if (node.prim_count > 0) {
                 for (self.triangles.items[node.left_or_first .. node.left_or_first + node.prim_count]) |tri| {
@@ -307,22 +306,22 @@ pub const Bvh = struct {
                     const near_c = if (dl.? <= dr.?) l else r;
                     const far_c = if (dl.? <= dr.?) r else l;
                     if (sp + 2 <= MAX_STACK) {
-                        stack[sp] = .{.index=far_c,.near=@max(dl.?,dr.?)};
-                        stack[sp + 1] = .{.index=near_c,.near=@min(dl.?,dr.?)};
+                        stack[sp] = .{ .index = far_c, .near = @max(dl.?, dr.?) };
+                        stack[sp + 1] = .{ .index = near_c, .near = @min(dl.?, dr.?) };
                         sp += 2;
                     } else if (stats) |s| {
                         s.stack_overflows += 1;
                     }
                 } else if (dl != null) {
                     if (sp < MAX_STACK) {
-                        stack[sp] = .{.index=l,.near=dl.?};
+                        stack[sp] = .{ .index = l, .near = dl.? };
                         sp += 1;
                     } else if (stats) |s| {
                         s.stack_overflows += 1;
                     }
                 } else if (dr != null) {
                     if (sp < MAX_STACK) {
-                        stack[sp] = .{.index=r,.near=dr.?};
+                        stack[sp] = .{ .index = r, .near = dr.? };
                         sp += 1;
                     } else if (stats) |s| {
                         s.stack_overflows += 1;
@@ -377,8 +376,8 @@ pub const Bvh = struct {
 };
 
 fn validRay(ray: Ray) bool {
-    if (!std.math.isFinite(ray.t_min) or std.math.isNan(ray.t_max) or ray.t_min>ray.t_max) return false;
-    for(ray.origin) |v| if(!std.math.isFinite(v))return false;
-    for(ray.direction) |v| if(!std.math.isFinite(v))return false;
-    return dot3(ray.direction,ray.direction)>0;
+    if (!std.math.isFinite(ray.t_min) or std.math.isNan(ray.t_max) or ray.t_min > ray.t_max) return false;
+    for (ray.origin) |v| if (!std.math.isFinite(v)) return false;
+    for (ray.direction) |v| if (!std.math.isFinite(v)) return false;
+    return dot3(ray.direction, ray.direction) > 0;
 }

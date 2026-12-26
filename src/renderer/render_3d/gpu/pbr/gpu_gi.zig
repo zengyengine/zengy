@@ -114,7 +114,10 @@ pub const State = struct {
         const next = if (grow) try g.device.createBuffer(.{ .label = "gi geometry", .size = capacity, .usage = .{ .storage = true, .copy_dst = true } }) else self.geometry.?;
         errdefer if (grow) g.device.destroyBuffer(next);
         // Existing storage may be partially overwritten on upload failure; force a complete retry.
-        errdefer { self.geometry_revision = null; self.valid = false; }
+        errdefer {
+            self.geometry_revision = null;
+            self.valid = false;
+        }
         if (nodes.len > 0) try g.device.writeBuffer(next, 0, nodes);
         if (tris.len > 0) try g.device.writeBuffer(next, nodes.len, tris);
         if (mats.len > 0) try g.device.writeBuffer(next, nodes.len + tris.len, mats);

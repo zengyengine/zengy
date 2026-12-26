@@ -25,7 +25,7 @@ pub const SkyGradient = struct { zenith: [3]f32, horizon: [3]f32, ground: [3]f32
 pub const Settings = struct {
     rays_per_probe: u32 = 48,
     probes_per_frame: u32 = 4,
-    max_ray_queries:u32=0, // zero preserves the original caller-controlled budget
+    max_ray_queries: u32 = 0, // zero preserves the original caller-controlled budget
     max_distance: f32 = 16,
     hysteresis: f32 = 0.85,
     sky_radiance: [3]f32 = .{ 0.04, 0.06, 0.09 },
@@ -33,11 +33,21 @@ pub const Settings = struct {
     sky_gradient: ?SkyGradient = null,
 };
 
-fn dot(a: Vec, b: Vec) f32 { return @reduce(.Add, a * b); }
-fn splat(x: f32) Vec { return @splat(x); }
-fn array(v: Vec) [3]f32 { return .{ v[0], v[1], v[2] }; }
-fn normalize(v: Vec) Vec { return v / splat(@sqrt(@max(dot(v, v), 1e-12))); }
-fn rgb(v: [4]f32) Vec { return .{ v[0], v[1], v[2] }; }
+fn dot(a: Vec, b: Vec) f32 {
+    return @reduce(.Add, a * b);
+}
+fn splat(x: f32) Vec {
+    return @splat(x);
+}
+fn array(v: Vec) [3]f32 {
+    return .{ v[0], v[1], v[2] };
+}
+fn normalize(v: Vec) Vec {
+    return v / splat(@sqrt(@max(dot(v, v), 1e-12)));
+}
+fn rgb(v: [4]f32) Vec {
+    return .{ v[0], v[1], v[2] };
+}
 fn safe(v: Vec) Vec {
     var result: Vec = @splat(0);
     inline for (0..3) |i| result[i] = if (std.math.isFinite(v[i])) std.math.clamp(v[i], 0, 1000) else 0;
@@ -69,7 +79,7 @@ fn momentWeight(mean: f32, square: f32, distance: f32) f32 {
 
 /// CPU reference for exactly the six-lobe weighting used by the GPU shader.
 pub const ProbeSample = struct { rgb: [3]f32, confidence: f32 };
-const sample_zero = ProbeSample{ .rgb = .{0,0,0}, .confidence = 0 };
+const sample_zero = ProbeSample{ .rgb = .{ 0, 0, 0 }, .confidence = 0 };
 pub fn sample(grid: *const Grid, pos: [3]f32, normal: [3]f32) ProbeSample {
     if (!std.math.isFinite(grid.origin_enabled[3]) or grid.origin_enabled[3] <= 0) return sample_zero;
     const p: Vec = .{ pos[0], pos[1], pos[2] };
@@ -96,7 +106,7 @@ pub fn sample(grid: *const Grid, pos: [3]f32, normal: [3]f32) ProbeSample {
         const y = (corner >> 1) & 1;
         const z = (corner >> 2) & 1;
         const index = base[0] + x + 4 * (base[1] + y) + 16 * (base[2] + z);
-        const w = (if (x == 0) 1-frac[0] else frac[0]) * (if (y == 0) 1-frac[1] else frac[1]) * (if (z == 0) 1-frac[2] else frac[2]);
+        const w = (if (x == 0) 1 - frac[0] else frac[0]) * (if (y == 0) 1 - frac[1] else frac[1]) * (if (z == 0) 1 - frac[2] else frac[2]);
         const probe = &grid.probes[index];
         const validity = probe.offset_validity[3];
         const weight = w * validity;
@@ -135,7 +145,7 @@ fn hitRadiance(grid: *const Grid, bvh: *const bvh_mod.Bvh, materials: []const ma
     for (emitters) |em| {
         const delta = @as(Vec, .{ em.position[0], em.position[1], em.position[2] }) - biased;
         const dist2 = dot(delta, delta);
-        if(!std.math.isFinite(dist2) or !std.math.isFinite(em.lumens) or !std.math.isFinite(em.range) or em.lumens<=0 or em.range<=0) continue;
+        if (!std.math.isFinite(dist2) or !std.math.isFinite(em.lumens) or !std.math.isFinite(em.range) or em.lumens <= 0 or em.range <= 0) continue;
         const dist = @sqrt(dist2);
         if (dist < 0.05 or dist >= em.range) continue;
         const l = delta / splat(dist);
@@ -179,13 +189,13 @@ fn selectEmitters(emitters: []const gi.DirectPointEmitter, pos: Vec, max_distanc
         if (!std.math.isFinite(score) or score <= 0) continue;
         var index = @min(len, 7);
         if (len == 8 and score <= scores[7]) continue;
-        while (index > 0 and score > scores[index-1]) : (index -= 1) {
-            selected[index] = selected[index-1];
-            scores[index] = scores[index-1];
+        while (index > 0 and score > scores[index - 1]) : (index -= 1) {
+            selected[index] = selected[index - 1];
+            scores[index] = scores[index - 1];
         }
         selected[index] = em;
         scores[index] = score;
-        len = @min(len+1, 8);
+        len = @min(len + 1, 8);
     }
     return len;
 }
@@ -202,13 +212,13 @@ pub fn update(grid: *Grid, bvh: *const bvh_mod.Bvh, materials: []const material.
     const max_dist = if (std.math.isFinite(settings.max_distance)) std.math.clamp(settings.max_distance, 0.1, 100) else 16;
     const rotation = @as(f32, @floatFromInt(epoch % 1024)) * 2.39996323;
     for (0..@min(settings.probes_per_frame, probe_count)) |_| {
-        var count=configured_count;
-        if(settings.max_ray_queries>0){
-            const remaining=@as(u64,settings.max_ray_queries)-|stats.rays_cast;
-            const worst_per_ray=1+@min(emitters.len,8)+@as(usize,if(sun!=null) 1 else 0);
-            const affordable=(remaining-|6)/@as(u64,worst_per_ray);
-            if(affordable<12)break;
-            count=@min(count,@as(u32,@intCast(@min(affordable,128))));
+        var count = configured_count;
+        if (settings.max_ray_queries > 0) {
+            const remaining = @as(u64, settings.max_ray_queries) -| stats.rays_cast;
+            const worst_per_ray = 1 + @min(emitters.len, 8) + @as(usize, if (sun != null) 1 else 0);
+            const affordable = (remaining -| 6) / @as(u64, worst_per_ray);
+            if (affordable < 12) break;
+            count = @min(count, @as(u32, @intCast(@min(affordable, 128))));
         }
         const index = cursor.* % probe_count;
         cursor.* = (index + 1) % probe_count;
@@ -224,7 +234,7 @@ pub fn update(grid: *Grid, bvh: *const bvh_mod.Bvh, materials: []const material.
         }
         const old_offset = rgb(previous.offset_validity);
         var next_offset = old_offset + shift;
-        inline for (0..3) |i| next_offset[i] = std.math.clamp(next_offset[i], -grid.spacing[i]*0.3, grid.spacing[i]*0.3);
+        inline for (0..3) |i| next_offset[i] = std.math.clamp(next_offset[i], -grid.spacing[i] * 0.3, grid.spacing[i] * 0.3);
         pos += next_offset - old_offset;
         var selected: [8]gi.DirectPointEmitter = undefined;
         const selected_count = selectEmitters(emitters, pos, max_dist, &selected);
@@ -257,12 +267,12 @@ pub fn update(grid: *Grid, bvh: *const bvh_mod.Bvh, materials: []const material.
         for (0..6) |a| {
             const inv = 1 / @max(weights[a], 1e-6);
             const light = sums[a] * splat(inv);
-            inline for (0..3) |c| probe.lobes[a][c] = light[c] * (1-h) + previous.lobes[a][c] * h;
+            inline for (0..3) |c| probe.lobes[a][c] = light[c] * (1 - h) + previous.lobes[a][c] * h;
             if (visibility_counts[a] > 0) {
                 const count_inv = 1.0 / @as(f32, @floatFromInt(visibility_counts[a]));
                 const vh = if (previous.moments[a][1] > 0) h else 0;
-                probe.lobes[a][3] = distances[a] * count_inv * (1-vh) + previous.lobes[a][3] * vh;
-                probe.moments[a] = .{ squares[a] * count_inv * (1-vh) + previous.moments[a][0] * vh, valid, 0, 0 };
+                probe.lobes[a][3] = distances[a] * count_inv * (1 - vh) + previous.lobes[a][3] * vh;
+                probe.moments[a] = .{ squares[a] * count_inv * (1 - vh) + previous.moments[a][0] * vh, valid, 0, 0 };
             } else if (h > 0) {
                 probe.lobes[a][3] = previous.lobes[a][3];
                 probe.moments[a] = previous.moments[a];
@@ -274,17 +284,19 @@ pub fn update(grid: *Grid, bvh: *const bvh_mod.Bvh, materials: []const material.
     return stats;
 }
 
-
 /// Mark nearby probes dirty while retaining the rest of the grid. Returns the closest index.
-pub fn invalidateNear(grid:*Grid,center:[3]f32,radius:f32) usize {
-    const p:Vec=center;
-    var best:usize=0;
-    var best_distance:f32=std.math.inf(f32);
-    for(&grid.probes,0..) |*probe,i| {
-        const d=p-position(grid,i);
-        const distance=dot(d,d);
-        if(distance<best_distance){best=i;best_distance=distance;}
-        if(distance<=radius*radius)probe.offset_validity[3]=0;
+pub fn invalidateNear(grid: *Grid, center: [3]f32, radius: f32) usize {
+    const p: Vec = center;
+    var best: usize = 0;
+    var best_distance: f32 = std.math.inf(f32);
+    for (&grid.probes, 0..) |*probe, i| {
+        const d = p - position(grid, i);
+        const distance = dot(d, d);
+        if (distance < best_distance) {
+            best = i;
+            best_distance = distance;
+        }
+        if (distance <= radius * radius) probe.offset_validity[3] = 0;
     }
     return best;
 }

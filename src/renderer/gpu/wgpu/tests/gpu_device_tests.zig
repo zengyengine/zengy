@@ -265,8 +265,8 @@ test "GPU-driven bounded sphere culling writes visible IDs and consumes its indi
     defer h.deinit();
 
     const frustum = gpu_culling.FrustumUniform{ .planes = .{
-        .{ 1, 0, 0, 1 }, .{ -1, 0, 0, 1 }, .{ 0, 1, 0, 1 },
-        .{ 0, -1, 0, 1 }, .{ 0, 0, 1, 1 }, .{ 0, 0, -1, 1 },
+        .{ 1, 0, 0, 1 },  .{ -1, 0, 0, 1 }, .{ 0, 1, 0, 1 },
+        .{ 0, -1, 0, 1 }, .{ 0, 0, 1, 1 },  .{ 0, 0, -1, 1 },
     } };
     const spheres = [_]gpu_culling.Sphere{
         .{ .x = 0, .y = 0, .z = 0, .radius = 0.1 },

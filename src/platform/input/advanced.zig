@@ -20,41 +20,41 @@ pub const Control = union(enum) {
     gamepad_button: struct { slot: u8 = 0, button: raw.GamepadButton },
     gamepad_axis: struct { slot: u8 = 0, axis: raw.GamepadAxis },
 
-        fn index(self: Control) usize {
-            return switch (self) {
-                .key => |v| @backingInt(v),
-                .mouse => |v| 256 + @as(usize, @backingInt(v)),
-                .wheel_x => 259,
-                .wheel_y => 260,
-                .gamepad_button => |v| 261 + @as(usize, v.slot) * 24 + @as(usize, @backingInt(v.button)),
-                .gamepad_axis => |v| 279 + @as(usize, v.slot) * 24 + @as(usize, @backingInt(v.axis)),
-            };
-        }
+    fn index(self: Control) usize {
+        return switch (self) {
+            .key => |v| @backingInt(v),
+            .mouse => |v| 256 + @as(usize, @backingInt(v)),
+            .wheel_x => 259,
+            .wheel_y => 260,
+            .gamepad_button => |v| 261 + @as(usize, v.slot) * 24 + @as(usize, @backingInt(v.button)),
+            .gamepad_axis => |v| 279 + @as(usize, v.slot) * 24 + @as(usize, @backingInt(v.axis)),
+        };
+    }
 
-        fn fromIndex(idx: usize) ?Control {
-            if (idx < 256) {
-                const key = std.enums.fromInt(raw.KeyCode, idx) orelse return null;
-                return .{ .key = key };
-            }
-            if (idx < 259) {
-                const button = std.enums.fromInt(raw.MouseButton, idx - 256) orelse return null;
-                return .{ .mouse = button };
-            }
-            if (idx == 259) return .wheel_x;
-            if (idx == 260) return .wheel_y;
-            if (idx < control_count) {
-                const slot = (idx - 261) / 24;
-                const rem = (idx - 261) % 24;
-                if (rem < 18) {
-                    const button = std.enums.fromInt(raw.GamepadButton, rem) orelse return null;
-                    return .{ .gamepad_button = .{ .slot = @intCast(slot), .button = button } };
-                } else {
-                    const axis = std.enums.fromInt(raw.GamepadAxis, rem - 18) orelse return null;
-                    return .{ .gamepad_axis = .{ .slot = @intCast(slot), .axis = axis } };
-                }
-            }
-            return null;
+    fn fromIndex(idx: usize) ?Control {
+        if (idx < 256) {
+            const key = std.enums.fromInt(raw.KeyCode, idx) orelse return null;
+            return .{ .key = key };
         }
+        if (idx < 259) {
+            const button = std.enums.fromInt(raw.MouseButton, idx - 256) orelse return null;
+            return .{ .mouse = button };
+        }
+        if (idx == 259) return .wheel_x;
+        if (idx == 260) return .wheel_y;
+        if (idx < control_count) {
+            const slot = (idx - 261) / 24;
+            const rem = (idx - 261) % 24;
+            if (rem < 18) {
+                const button = std.enums.fromInt(raw.GamepadButton, rem) orelse return null;
+                return .{ .gamepad_button = .{ .slot = @intCast(slot), .button = button } };
+            } else {
+                const axis = std.enums.fromInt(raw.GamepadAxis, rem - 18) orelse return null;
+                return .{ .gamepad_axis = .{ .slot = @intCast(slot), .axis = axis } };
+            }
+        }
+        return null;
+    }
 };
 const control_count = 261 + raw.MAX_GAMEPADS * 24;
 
