@@ -283,6 +283,15 @@ pub const TaskPool = struct {
         self.* = undefined;
     }
 
+    /// Cancellation token of the task of this pool that is running on the calling thread, or null when the caller is not
+    /// one. Such a caller cannot wait for other tasks of the pool (`error.TaskPoolSelfWait`), so code that would submit
+    /// work and join it has to do the work itself.
+    pub fn callerToken(self: *const TaskPool) ?CancellationToken {
+        const current = current_task orelse return null;
+        if (current.pool != self) return null;
+        return .{ .flag = &current.cancel_requested };
+    }
+
     /// Creates a cancellation group for related work.
     pub fn createGroup(self: *TaskPool) !TaskGroup {
         self.lock();

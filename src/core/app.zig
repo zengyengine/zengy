@@ -78,8 +78,10 @@ pub const AppConfig = struct {
     enable_parallel: bool = false,
     /// Optional worker limit when `enable_parallel` is true (`null` uses default CPU-scaled limit).
     parallel_threads: ?usize = null,
-    /// Maximum inline event-buffer storage used by one parallel system batch before it falls back
-    /// to serial execution. Dynamically allocated event payload bytes are excluded from this budget.
+    /// Maximum inline event-buffer storage of the systems that run at once. A batch that needs more is split into
+    /// smaller parallel groups. A system needs twice `event_queue_capacity` slots, about 0.5 MiB at the default
+    /// capacity; when two systems do not fit (from about 16,000 slots with the default budget) execution is serial, so
+    /// raise the budget together with a very large queue. Dynamically allocated event payload bytes are excluded.
     parallel_event_buffer_budget_bytes: usize = scheduler_mod.Scheduler.default_parallel_event_buffer_budget_bytes,
 };
 

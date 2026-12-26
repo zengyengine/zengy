@@ -1414,7 +1414,7 @@ pub const TypeRegistry = struct {
         }
         errdefer {
             // Truncate first: a despawn can drop references, so the original count only holds before it.
-            world.pending_entity_references.items.len = original_pending_count;
+            world.rollbackPendingEntityReferences(original_pending_count);
             for (spawned_entities.items) |entity| _ = world.despawn(entity) catch {};
         }
 
