@@ -130,13 +130,17 @@ pub fn parseLevelToml(allocator: std.mem.Allocator, source: []const u8) !LevelDa
     if (cfg_opt) |rt_val| {
         if (rt_val == .object) {
             const rt = rt_val.object;
-            if (rt.get("title")) |v| if (asString(v)) |s| { title = s; };
+            if (rt.get("title")) |v| if (asString(v)) |s| {
+                title = s;
+            };
             if (rt.get("gravity")) |v| gravity = asFloat(v, gravity);
             if (rt.get("move_speed")) |v| move_speed = asFloat(v, move_speed);
             if (rt.get("jump_velocity")) |v| jump_velocity = asFloat(v, jump_velocity);
             if (rt.get("world_width")) |v| world_width = asFloat(v, world_width);
             if (rt.get("world_height")) |v| world_height = asFloat(v, world_height);
-            if (rt.get("entry_script")) |v| if (asString(v)) |s| { entry_script_slice = s; };
+            if (rt.get("entry_script")) |v| if (asString(v)) |s| {
+                entry_script_slice = s;
+            };
         }
     }
 

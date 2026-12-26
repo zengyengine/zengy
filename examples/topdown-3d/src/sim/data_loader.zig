@@ -279,14 +279,18 @@ pub fn parseWorldToml(allocator: std.mem.Allocator, source: []const u8) !WorldDa
     if (root_obj.get("world")) |w_val| {
         if (w_val == .object) {
             const w = w_val.object;
-            if (w.get("title")) |v| if (asString(v)) |s| { title = s; };
+            if (w.get("title")) |v| if (asString(v)) |s| {
+                title = s;
+            };
             if (w.get("half_extent")) |v| half_extent = asFloat(v, half_extent);
             if (w.get("player_speed")) |v| player_speed = asFloat(v, player_speed);
             if (w.get("dash_speed")) |v| dash_speed = asFloat(v, dash_speed);
             if (w.get("max_hp")) |v| max_hp = asInt(v, max_hp);
             if (w.get("start_hour")) |v| start_hour = asFloat(v, start_hour);
             if (w.get("hours_per_minute")) |v| hours_per_minute = asFloat(v, hours_per_minute);
-            if (w.get("entry_script")) |v| if (asString(v)) |s| { entry_script_slice = s; };
+            if (w.get("entry_script")) |v| if (asString(v)) |s| {
+                entry_script_slice = s;
+            };
         }
     }
 

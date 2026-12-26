@@ -113,7 +113,7 @@ pub const BlasCache = struct {
         }
         const existing = self.entries.get(mesh_id);
         if (existing) |entry| if (entry.revision == revision) return entry.handle;
-        try self.entries.ensureUnusedCapacity(self.allocator,1);
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
         const handle = try backend.build_blas(backend.ctx, mesh_id, vertex_bytes, index_bytes);
         if (handle.index == BlasHandle.invalid.index) return error.InvalidBlasHandle;
         self.entries.putAssumeCapacity(mesh_id, .{ .handle = handle, .revision = revision });

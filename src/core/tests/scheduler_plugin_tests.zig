@@ -63,14 +63,14 @@ test "owner removal deletes only owned systems and invalidates compiled state" {
     try scheduler.addSystem(.{ .name = "game.system", .run = noop });
     try scheduler.buildStageSchedule(.update);
     try scheduler.buildStageSchedule(.post_update);
-    scheduler.batch_plans[@intFromEnum(engine.Stage.update)] = try scheduler.parallelBatches(.update);
+    scheduler.batch_plans[@backingInt(engine.Stage.update)] = try scheduler.parallelBatches(.update);
 
     try testing.expectEqual(@as(usize, 2), scheduler.removeSystemsByOwner(41));
     try testing.expect(!scheduler.hasSystem("plugin.a"));
     try testing.expect(!scheduler.hasSystem("plugin.b"));
     try testing.expect(scheduler.hasSystem("game.system"));
-    try testing.expect(scheduler.dirty[@intFromEnum(engine.Stage.update)]);
-    try testing.expect(scheduler.batch_plans[@intFromEnum(engine.Stage.update)] == null);
+    try testing.expect(scheduler.dirty[@backingInt(engine.Stage.update)]);
+    try testing.expect(scheduler.batch_plans[@backingInt(engine.Stage.update)] == null);
     try testing.expectEqual(@as(usize, 0), scheduler.removeSystemsByOwner(0));
     try testing.expectEqual(@as(usize, 0), scheduler.removeSystemsByOwner(41));
 }
@@ -80,17 +80,17 @@ test "replacement preserves ID and stage, swaps behavior, and resets system stat
     defer scheduler.deinit();
 
     try scheduler.addSystem(.{ .name = "plugin.tick", .owner_id = 1, .run = noop, .writes = &.{"old"} });
-    scheduler.stages[@intFromEnum(engine.Stage.update)].items[0].last_run_tick = 99;
-    scheduler.dirty[@intFromEnum(engine.Stage.update)] = false;
+    scheduler.stages[@backingInt(engine.Stage.update)].items[0].last_run_tick = 99;
+    scheduler.dirty[@backingInt(engine.Stage.update)] = false;
 
     try scheduler.replaceSystem(.{ .name = "plugin.tick", .owner_id = 2, .run = replacement, .writes = &.{"new"} });
-    const stored = scheduler.stages[@intFromEnum(engine.Stage.update)].items[0];
+    const stored = scheduler.stages[@backingInt(engine.Stage.update)].items[0];
     try testing.expectEqualStrings("plugin.tick", stored.name);
     try testing.expectEqual(@as(u64, 2), stored.owner_id);
     try testing.expect(stored.run == replacement);
     try testing.expectEqual(@as(u64, 0), stored.last_run_tick);
     try testing.expectEqualStrings("new", stored.writes[0]);
-    try testing.expect(scheduler.dirty[@intFromEnum(engine.Stage.update)]);
+    try testing.expect(scheduler.dirty[@backingInt(engine.Stage.update)]);
     try testing.expectError(error.SystemStageMismatch, scheduler.replaceSystem(.{ .name = "plugin.tick", .stage = .fixed_update, .run = noop }));
     try testing.expectError(error.UnknownSystem, scheduler.replaceSystem(.{ .name = "missing", .run = noop }));
 }
@@ -109,7 +109,7 @@ test "system IDs are unique across stages and callback replacement preserves met
     });
     try testing.expectError(error.DuplicateSystem, scheduler.addSystem(.{ .name = "shared.id", .stage = .update, .run = noop }));
     try scheduler.replaceSystemCallback("shared.id", replacement);
-    const stored = scheduler.stages[@intFromEnum(engine.Stage.pre_update)].items[0];
+    const stored = scheduler.stages[@backingInt(engine.Stage.pre_update)].items[0];
     try testing.expectEqual(@as(u64, 77), stored.owner_id);
     try testing.expectEqual(engine.Stage.pre_update, stored.stage);
     try testing.expectEqualStrings("input", stored.sets[0]);
@@ -123,7 +123,7 @@ test "scheduler rollback restores removals and descriptor replacements" {
 
     try scheduler.addSystem(.{ .name = "preserve", .owner_id = 4, .writes = &.{"original"}, .run = noop });
     try scheduler.addSystem(.{ .name = "remove", .stage = .post_update, .run = noop });
-    scheduler.stages[@intFromEnum(engine.Stage.update)].items[0].last_run_tick = 29;
+    scheduler.stages[@backingInt(engine.Stage.update)].items[0].last_run_tick = 29;
     var checkpoint = try scheduler.checkpoint();
     defer checkpoint.deinit();
 
@@ -135,7 +135,7 @@ test "scheduler rollback restores removals and descriptor replacements" {
     try testing.expect(scheduler.hasSystem("preserve"));
     try testing.expect(scheduler.hasSystem("remove"));
     try testing.expect(!scheduler.hasSystem("new"));
-    const stored = scheduler.stages[@intFromEnum(engine.Stage.update)].items[0];
+    const stored = scheduler.stages[@backingInt(engine.Stage.update)].items[0];
     try testing.expectEqual(@as(u64, 4), stored.owner_id);
     try testing.expectEqualStrings("original", stored.writes[0]);
     try testing.expect(stored.run == noop);
@@ -168,10 +168,10 @@ test "named system sets order systems through the existing stage graph" {
     try testing.expect(scheduler.hasSystemInSet(.update, InputSet.name, "input.one"));
     try testing.expect(scheduler.hasSystemInSet(.update, InputSet.name, "input.two"));
     try testing.expect(!scheduler.hasSystemInSet(.update, InputSet.name, "late.one"));
-    const order = scheduler.execution_order[@intFromEnum(engine.Stage.update)].items;
-    try testing.expectEqualStrings("input.one", scheduler.stages[@intFromEnum(engine.Stage.update)].items[order[0]].name);
-    try testing.expectEqualStrings("input.two", scheduler.stages[@intFromEnum(engine.Stage.update)].items[order[1]].name);
-    try testing.expectEqualStrings("late.one", scheduler.stages[@intFromEnum(engine.Stage.update)].items[order[2]].name);
+    const order = scheduler.execution_order[@backingInt(engine.Stage.update)].items;
+    try testing.expectEqualStrings("input.one", scheduler.stages[@backingInt(engine.Stage.update)].items[order[0]].name);
+    try testing.expectEqualStrings("input.two", scheduler.stages[@backingInt(engine.Stage.update)].items[order[1]].name);
+    try testing.expectEqualStrings("late.one", scheduler.stages[@backingInt(engine.Stage.update)].items[order[2]].name);
 }
 
 test "system set ordering rejects unknown and cross-stage sets" {
