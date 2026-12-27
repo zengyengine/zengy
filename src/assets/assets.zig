@@ -48,6 +48,8 @@ pub const reference = @import("reference.zig");
 pub const template = @import("template.zig");
 /// A05.4 canonical text cook and validating reader for asset templates (see `template_format.zig`).
 pub const template_format = @import("template_format.zig");
+/// Assets as entities that systems can query (see `entities.zig`).
+pub const entities = @import("entities.zig");
 /// A05 entity-scoped lease release on despawn (see `bindings.zig`).
 pub const bindings = @import("bindings.zig");
 /// A05.4 cook cache keys, dependency diagnostics, versioned publishing and relocatable export (see `cook.zig`).
@@ -638,6 +640,24 @@ fn freeArtifact(fallback: std.mem.Allocator, artifact: *AssetArtifact) void {
     allocator.free(artifact.bytes);
     artifact.* = undefined;
 }
+
+/// Identifies a decoded type in `AssetInfo.type_id`.
+pub fn typeIdOf(comptime T: type) u64 {
+    return std.hash.Wyhash.hash(0, @typeName(T));
+}
+
+/// Summary of a live asset. The slices are borrowed from the service until the asset is reloaded or unloaded.
+pub const AssetInfo = struct {
+    handle: AssetHandle,
+    uri: []const u8,
+    kind: []const u8,
+    version: u32,
+    state: AssetLoadState,
+    gpu_state: GpuResidencyState,
+    ref_count: u32,
+    /// `typeIdOf` the decoded value, or 0 for an asset of raw bytes.
+    type_id: u64,
+};
 
 const AssetSlot = struct {
     uri: []const u8,
@@ -2468,6 +2488,41 @@ pub const AssetService = struct {
         const slot = &self.assets.items[handle.index];
         if (!slot.alive or slot.generation != handle.generation) return null;
         return slot.typed_name;
+    }
+
+    /// Summary of `handle`, or null when it is stale.
+    pub fn infoOf(self: *const AssetService, handle: AssetHandle) ?AssetInfo {
+        const slot = self.liveSlot(handle) orelse return null;
+        return .{
+            .handle = handle,
+            .uri = slot.uri,
+            .kind = slot.kind,
+            .version = slot.version,
+            .state = slot.load_state,
+            .gpu_state = slot.gpu_state,
+            .ref_count = slot.ref_count,
+            .type_id = slot.typed_type_id,
+        };
+    }
+
+    /// Visits the live assets, sub-assets included, by handle index. Loading or unloading ends its validity.
+    pub const Iterator = struct {
+        service: *const AssetService,
+        index: usize = 0,
+
+        pub fn next(self: *Iterator) ?AssetInfo {
+            const slots = self.service.assets.items;
+            while (self.index < slots.len) {
+                const index = self.index;
+                self.index += 1;
+                if (slots[index].alive) return self.service.infoOf(.{ .index = @intCast(index), .generation = slots[index].generation });
+            }
+            return null;
+        }
+    };
+
+    pub fn iterator(self: *const AssetService) Iterator {
+        return .{ .service = self };
     }
 
     /// Number of live asset slots, including sub-assets. Returns zero once everything is unloaded.
