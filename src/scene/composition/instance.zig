@@ -46,6 +46,7 @@ const builtin = @import("builtin");
 const engine = @import("engine");
 const assets = @import("assets");
 const graph = @import("../graph.zig");
+const ready = @import("../ready.zig");
 const scene = @import("../scene.zig");
 const definition = @import("definition.zig");
 const binding = @import("binding.zig");
@@ -141,6 +142,13 @@ pub const SceneInstance = struct {
         if (self.despawned) return null;
         const index = nodeIndex(self.definition.nodes, id) orelse return null;
         return self.guids[index];
+    }
+
+    /// Reports each node's entity that is not `ready.Ready` yet, children before parents. Call it after `load`, and after
+    /// `apply` or `reload` to report the nodes they added. See `ready.announce` for the order and the errors.
+    pub fn announceReady(self: *const SceneInstance, world: *engine.World, observers: ?*engine.observers.ObserverRegistry, runtime: engine.observers.ObserverRuntimeContext) !usize {
+        if (self.despawned) return 0;
+        return ready.announce(self.allocator, world, self.entities, observers, runtime);
     }
 
     /// Number of nodes this instance was lowered from.

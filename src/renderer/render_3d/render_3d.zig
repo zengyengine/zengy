@@ -1523,6 +1523,12 @@ pub const SceneInstance = struct {
         return self.named_nodes.get(name);
     }
 
+    /// Reports each entity of the scene as ready, children before parents, so an observer of `scene.ready.EntityReady`
+    /// finds a node with its meshes and descendants in place. See `scene.ready.announce` for the errors.
+    pub fn announceReady(self: *const SceneInstance, world: *engine.World, observers: ?*engine.observers.ObserverRegistry, runtime: engine.observers.ObserverRuntimeContext) !usize {
+        return scene.ready.announce(self.allocator, world, self.entities, observers, runtime);
+    }
+
     /// Looks up a spawned node by its explicit `extras.zengy.stable_id`.
     pub fn findNodeByStableId(self: *const SceneInstance, stable_id: []const u8) ?engine.EntityHandle {
         return self.stable_nodes.get(stable_id);
