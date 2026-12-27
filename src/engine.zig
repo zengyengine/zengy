@@ -123,6 +123,10 @@ pub const Stage = scheduler.Stage;
 pub const SystemContext = scheduler.SystemContext;
 pub const SystemDescriptor = scheduler.SystemDescriptor;
 pub const RunConditionFn = scheduler.RunConditionFn;
+/// Decides what a system error does to the frame; see `AppConfig.system_error_handler`.
+pub const SystemErrorHandler = scheduler.SystemErrorHandler;
+pub const SystemErrorAction = scheduler.SystemErrorAction;
+pub const SystemFailure = scheduler.SystemFailure;
 pub const Time = time.Time;
 pub const Clock = time.Clock;
 pub const ClockRegistry = time.ClockRegistry;
