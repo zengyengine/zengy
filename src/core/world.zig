@@ -161,6 +161,10 @@ pub const ComponentDescriptor = struct {
     schema_version: u32 = 1,
     hooks: ComponentHooks = .{},
     set_bytes_fn: ?ComponentSetBytesFn = null,
+    /// Components with the same group are mutually exclusive: an entity holds at most one of them, and writing one
+    /// removes the other. Typed components declare `pub const exclusive_group = Marker;`, where `Marker` is any
+    /// type, and its `World.comptimeTypeId` is the group.
+    exclusive_group: ?ComponentTypeId = null,
 };
 
 fn typedSetBytes(comptime T: type) ComponentSetBytesFn {
@@ -200,10 +204,17 @@ const ComponentPool = struct {
     tracked: bool = false,
     added_ticks: std.ArrayList(u64) = .empty,
     changed_ticks: std.ArrayList(u64) = .empty,
+    /// Upper bound of `added_ticks`. A query with an `.added` term skips the pool when nothing was added since.
+    last_added_tick: u64 = 0,
+    /// Upper bound of `changed_ticks`, kept by `stampChanged`. It may stay above the real maximum after a removal, a
+    /// rollback or a restore, which costs one scan and never hides a change.
+    last_changed_tick: u64 = 0,
     /// Components removed (or despawned) while tracked; consumed through `World.removedSince`.
     removed_log: std.ArrayList(RemovedRecord) = .empty,
     hooks: ComponentHooks = .{},
     set_bytes_fn: ?ComponentSetBytesFn = null,
+    /// See `ComponentDescriptor.exclusive_group`.
+    exclusive_group: ?ComponentTypeId = null,
 
     fn init(
         allocator: std.mem.Allocator,
@@ -262,6 +273,14 @@ const ComponentPool = struct {
         self.added_ticks.deinit(allocator);
         self.changed_ticks.deinit(allocator);
         self.removed_log.deinit(allocator);
+    }
+
+    /// Records a change of dense slot `dense` at `tick`, in the slot and in the pool summary. Rows of one query may be
+    /// written by several tasks at once (`Query.parIter`), so the summary is atomic; after the first write of a tick
+    /// it is only read.
+    inline fn stampChanged(self: *ComponentPool, dense: usize, tick: u64) void {
+        self.changed_ticks.items[dense] = tick;
+        if (@atomicLoad(u64, &self.last_changed_tick, .monotonic) < tick) _ = @atomicRmw(u64, &self.last_changed_tick, .Max, tick, .monotonic);
     }
 
     /// Reserves room for one removal record so `remove` itself can never fail.
@@ -350,7 +369,7 @@ const ComponentPool = struct {
                 const start = @as(usize, existing) * self.stride;
                 @memmove(self.dense_bytes.items[start .. start + self.elem_size], bytes);
             }
-            if (self.tracked) self.changed_ticks.items[existing] = tick;
+            if (self.tracked) self.stampChanged(existing, tick);
             return;
         }
 
@@ -375,6 +394,8 @@ const ComponentPool = struct {
         if (self.tracked) {
             self.added_ticks.appendAssumeCapacity(tick);
             self.changed_ticks.appendAssumeCapacity(tick);
+            self.last_added_tick = @max(self.last_added_tick, tick);
+            self.stampChanged(new_dense, tick);
         }
         self.sparse.items[entity.index] = new_dense;
     }
@@ -719,6 +740,7 @@ pub const World = struct {
                 .on_despawn = typedComponentHook(T, "onDespawn"),
             },
             .set_bytes_fn = typedSetBytes(T),
+            .exclusive_group = if (@hasDecl(T, "exclusive_group")) comptimeTypeId(T.exclusive_group) else null,
         };
     }
 
@@ -765,6 +787,14 @@ pub const World = struct {
                 try self.checkMutable();
                 existing.set_bytes_fn = requested_set;
             }
+            if (desc.exclusive_group) |requested_group| {
+                if (existing.exclusive_group) |group| {
+                    if (group != requested_group) return error.ComponentExclusiveGroupMismatch;
+                } else {
+                    try self.checkMutable();
+                    existing.exclusive_group = requested_group;
+                }
+            }
             return tid;
         }
         try self.checkMutable();
@@ -773,6 +803,7 @@ pub const World = struct {
         errdefer self.allocator.destroy(pool_ptr);
         pool_ptr.* = try ComponentPool.init(self.allocator, tid, desc.name, desc.size, safe_align, desc.schema_version, desc.hooks, desc.set_bytes_fn);
         errdefer pool_ptr.deinit(self.allocator);
+        pool_ptr.exclusive_group = desc.exclusive_group;
 
         try self.pools.ensureUnusedCapacity(self.allocator, 1);
         try self.pool_list.ensureUnusedCapacity(self.allocator, 1);
@@ -816,7 +847,7 @@ pub const World = struct {
         self.membership_words = needed;
     }
 
-    fn membershipRow(self: *World, entity_index: u32) []u64 {
+    fn membershipRow(self: *const World, entity_index: u32) []u64 {
         return self.membership.items[@as(usize, entity_index) * self.membership_words ..][0..self.membership_words];
     }
 
@@ -838,11 +869,70 @@ pub const World = struct {
     fn storeBytesWithHooks(self: *World, entity: EntityHandle, pool: *ComponentPool, bytes: []const u8) !void {
         if (bytes.len != pool.elem_size) return error.ComponentSizeMismatch;
         const was_present = pool.has(entity);
-        if (was_present) pool.invokeHook(self, entity, .replace, pool.getBytes(entity).?);
+        if (was_present) {
+            pool.invokeHook(self, entity, .replace, pool.getBytes(entity).?);
+        } else if (pool.exclusive_group != null) {
+            try pool.reserve(self.allocator, 1, entity.index);
+            try self.reserveRivalRemoval(entity, pool);
+            self.removeRivals(entity, pool);
+        }
         try self.storeBytes(entity, pool, bytes);
         const stored = pool.getBytes(entity).?;
         if (!was_present) pool.invokeHook(self, entity, .add, stored);
         pool.invokeHook(self, entity, .insert, stored);
+    }
+
+    /// First pool that shares `pool`'s exclusive group and holds a component of `entity`, `pool` itself excluded.
+    fn rivalOf(self: *const World, entity: EntityHandle, pool: *const ComponentPool) ?*ComponentPool {
+        const group = pool.exclusive_group orelse return null;
+        for (self.membershipRow(entity.index), 0..) |word, wi| {
+            var bits = word;
+            while (bits != 0) {
+                const other = self.pool_list.items[wi * 64 + @ctz(bits)];
+                bits &= bits - 1;
+                if (other != pool and other.exclusive_group == group and other.has(entity)) return other;
+            }
+        }
+        return null;
+    }
+
+    /// Makes room for the removal record of the component that writing `pool` on `entity` will remove. An entity holds at
+    /// most one, unless a pool joined its group after it already had components.
+    fn reserveRivalRemoval(self: *World, entity: EntityHandle, pool: *const ComponentPool) !void {
+        const group = pool.exclusive_group orelse return;
+        for (self.membershipRow(entity.index), 0..) |word, wi| {
+            var bits = word;
+            while (bits != 0) {
+                const other = self.pool_list.items[wi * 64 + @ctz(bits)];
+                bits &= bits - 1;
+                if (other != pool and other.exclusive_group == group) try other.reserveRemoval(self.allocator);
+            }
+        }
+    }
+
+    /// Removes the components of `entity` that exclude `pool`. `reserveRivalRemoval` made room for the records.
+    fn removeRivals(self: *World, entity: EntityHandle, pool: *const ComponentPool) void {
+        while (self.rivalOf(entity, pool)) |rival| {
+            const removed = self.removeFromPool(entity, rival) catch unreachable;
+            std.debug.assert(removed);
+        }
+    }
+
+    /// Whether `entity` holds the component `tid`, or one of the same exclusive group. A default that would only fill a
+    /// missing component is not written then, because it would replace a value the application chose.
+    pub fn hasRawOrRival(self: *const World, entity: EntityHandle, tid: ComponentTypeId) bool {
+        if (!self.isAlive(entity)) return false;
+        const pool = self.pools.get(tid) orelse return false;
+        return pool.has(entity) or self.rivalOf(entity, pool) != null;
+    }
+
+    /// Reserves `additional` removal records in every tracked pool with an exclusive group, so that writes of such
+    /// components cannot run out of memory while they remove the previous one.
+    pub fn reserveExclusiveRemovals(self: *World, additional: usize) !void {
+        try self.checkMutable();
+        for (self.pool_list.items) |pool| {
+            if (pool.tracked and pool.exclusive_group != null) try pool.removed_log.ensureUnusedCapacity(self.allocator, additional);
+        }
     }
 
     /// Enables `.added`/`.changed` filtering for `T` (registering it if needed). Existing
@@ -881,7 +971,7 @@ pub const World = struct {
 
     fn touch(_: *World, pool: *ComponentPool, entity: EntityHandle, tick: u64) void {
         if (!pool.tracked or !pool.has(entity)) return;
-        pool.changed_ticks.items[pool.sparse.items[entity.index]] = tick;
+        pool.stampChanged(pool.sparse.items[entity.index], tick);
     }
 
     /// Pre-allocates room for `extra` more components of type `tid` on entities up to slot
@@ -1051,8 +1141,70 @@ pub const World = struct {
         return self.despawnWithTargetPolicies(entity);
     }
 
+    /// Despawns every live entity of `entities` and returns how many entities were removed, including the sources that
+    /// `.cascade` relations pull in. Dead and repeated handles are skipped. Storage is reserved once for the whole
+    /// batch, so this is faster than one `despawn` per entity.
+    ///
+    /// The batch is planned as one: a `.reject` relation between two listed entities does not block it when its
+    /// source comes first. Hooks and observers run as in `despawn`. Any error, `error.RelationshipTargetInUse`,
+    /// `error.RelationRemovalRefused` and `error.OutOfMemory` included, is returned before the first change.
+    pub fn despawnMany(self: *World, entities: []const EntityHandle) !usize {
+        try self.checkMutable();
+        var planned: std.ArrayList(EntityHandle) = .empty;
+        defer planned.deinit(self.allocator);
+        var batch = entities;
+        if (self.relations.hasTargetPolicies()) {
+            var removed: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer removed.deinit(self.allocator);
+            var plan: std.ArrayList(EntityHandle) = .empty;
+            defer plan.deinit(self.allocator);
+            for (entities) |entity| {
+                if (!self.isAlive(entity)) continue;
+                try self.relations.planTargetDespawnAfter(self.allocator, entity, &removed, &plan);
+                try removed.ensureUnusedCapacity(self.allocator, @intCast(plan.items.len));
+                try planned.ensureUnusedCapacity(self.allocator, plan.items.len);
+                // A plan lists each source after its target, so its reverse removes sources first.
+                var index = plan.items.len;
+                while (index > 0) {
+                    index -= 1;
+                    removed.putAssumeCapacity(plan.items[index].toU64(), {});
+                    planned.appendAssumeCapacity(plan.items[index]);
+                }
+            }
+            batch = planned.items;
+        }
+        if (self.relations.removals_frozen) {
+            for (batch) |entity| {
+                if (self.isAlive(entity) and self.relations.hasEdgesOf(entity)) return error.RelationRemovalRefused;
+            }
+        }
+        try self.reserveDespawns(batch.len);
+        var count: usize = 0;
+        for (batch) |entity| {
+            if (try self.despawnUnchecked(entity)) count += 1;
+        }
+        return count;
+    }
+
+    /// Despawns every entity that `World.query(spec)` matches, in one `despawnMany` batch, and returns how many entities
+    /// were removed. Default query filters apply, so disabled and gated entities stay unless `spec` allows them.
+    pub fn despawnAll(self: *World, comptime spec: anytype) !usize {
+        try self.checkMutable();
+        var matched: std.ArrayList(EntityHandle) = .empty;
+        defer matched.deinit(self.allocator);
+        try self.collectMatches(spec, self.allocator, &matched);
+        return self.despawnMany(matched.items);
+    }
+
+    /// Appends the entities that `World.query(spec)` matches now to `out`, in query order.
+    pub fn collectMatches(self: *World, comptime spec: anytype, allocator: std.mem.Allocator, out: *std.ArrayList(EntityHandle)) !void {
+        var matches = try self.query(spec);
+        defer matches.deinit();
+        while (matches.next()) |row| try out.append(allocator, row.entity);
+    }
+
     /// Commits one handle from a relationship-aware despawn plan after the caller has validated
-    /// the complete command batch and reserved its storage. The caller must preserve the plan's
+    /// the complete command batch and reserved its storage with `reserveDespawns`. The caller must preserve the plan's
     /// source-before-target order and must not interleave structural world mutations.
     pub fn despawnPrepared(self: *World, entity: EntityHandle) !bool {
         try self.checkMutable();
@@ -1100,6 +1252,7 @@ pub const World = struct {
                 const bit = @ctz(bits);
                 bits &= bits - 1;
                 const pool = self.pool_list.items[wi * 64 + bit];
+                if (pool.hooks.on_remove == null and pool.hooks.on_despawn == null) continue;
                 const bytes = pool.getBytes(entity).?;
                 pool.invokeHook(self, entity, .remove, bytes);
                 pool.invokeHook(self, entity, .despawn, bytes);
@@ -2063,7 +2216,25 @@ const ComponentWritePlan = struct {
                 try self.collect(world, Required, required_value, false, stack, depth + 1);
             }
         }
+        if (@hasDecl(T, "exclusive_group")) {
+            if (!try self.admitExclusive(world, type_id, explicit)) return;
+        }
         try self.add(type_id, std.mem.asBytes(&value), explicit);
+    }
+
+    /// Keeps at most one component of an exclusive group in the plan. An explicit value replaces a required default,
+    /// and a required default is dropped (returns false) next to any other member. Two explicit members fail.
+    fn admitExclusive(self: *ComponentWritePlan, world: *World, type_id: ComponentTypeId, explicit: bool) !bool {
+        const group = world.pools.get(type_id).?.exclusive_group;
+        for (self.entries.items, 0..) |entry, index| {
+            if (entry.type_id == type_id or world.pools.get(entry.type_id).?.exclusive_group != group) continue;
+            if (!explicit) return false;
+            if (entry.explicit) return error.ExclusiveComponentConflict;
+            self.allocator.free(entry.bytes);
+            _ = self.entries.orderedRemove(index);
+            return true;
+        }
+        return true;
     }
 
     fn add(self: *ComponentWritePlan, type_id: ComponentTypeId, bytes: []const u8, explicit: bool) !void {
@@ -2113,8 +2284,9 @@ const ComponentWritePlan = struct {
         for (self.entries.items) |*entry| {
             const pool = try entry.resolvePool(world);
             entry.was_present = pool.has(entity);
-            entry.will_write = entry.explicit or !entry.was_present;
+            entry.will_write = entry.explicit or (!entry.was_present and world.rivalOf(entity, pool) == null);
             if (!entry.will_write) continue;
+            if (!entry.was_present) try world.reserveRivalRemoval(entity, pool);
             if (entry.was_present) {
                 const current = pool.getBytes(entity).?;
                 entry.backup_bytes = try self.allocator.dupe(u8, current);
@@ -2171,6 +2343,10 @@ const ComponentWritePlan = struct {
     }
 
     fn notifyPrepared(self: *ComponentWritePlan, world: *World, entity: EntityHandle) void {
+        // A component that the new values exclude leaves first, so no onAdd sees both.
+        for (self.entries.items) |*entry| {
+            if (entry.will_write and !entry.was_present) world.removeRivals(entity, entry.pool.?);
+        }
         // onInsert runs after every insertion and replacement; onAdd runs only for new values.
         for (self.entries.items) |*entry| {
             if (!entry.will_write) continue;
@@ -2299,7 +2475,7 @@ pub fn Query(comptime spec: anytype) type {
                             return &Zst.dummy;
                         }
                         const pool = self.query_ptr.write_pools[idx].?;
-                        if (pool.tracked) pool.changed_ticks.items[self.w_dense[idx]] = self.query_ptr.write_tick;
+                        if (pool.tracked) pool.stampChanged(self.w_dense[idx], self.query_ptr.write_tick);
                         const start = @as(usize, self.w_dense[idx]) * pool.stride;
                         return @ptrCast(@alignCast(pool.dense_bytes.items[start .. start + pool.elem_size].ptr));
                     }
@@ -2455,6 +2631,20 @@ pub fn Query(comptime spec: anytype) type {
             const d = pool.sparse.items[entity.index];
             if (d == ABSENT_INDEX or pool.dense_entities.items[d].generation != entity.generation) return false;
             return pool.changed_ticks.items[d] > self.since;
+        }
+
+        /// Whether an `.added` or `.changed` term names a pool without any such component since `since`. Then no row can
+        /// match, and `next` returns without visiting an entity.
+        inline fn nothingNew(self: *const Self) bool {
+            inline for (0..added_types.len) |idx| {
+                const pool = self.added_pools[idx] orelse return true;
+                if (pool.last_added_tick <= self.since) return true;
+            }
+            inline for (0..changed_types.len) |idx| {
+                const pool = self.changed_pools[idx] orelse return true;
+                if (@atomicLoad(u64, &pool.last_changed_tick, .monotonic) <= self.since) return true;
+            }
+            return false;
         }
 
         fn filtersMatch(self: *const Self, entity: EntityHandle) bool {
@@ -2735,6 +2925,7 @@ pub fn Query(comptime spec: anytype) type {
                 return self.nextAnyOfOnly();
             }
             const driver = self.driver_pool orelse return null;
+            if (self.nothingNew()) return null;
             // Read once per call: the common case has no disabled pool, so skipped rows test a local, not the query.
             const check_disabled = self.has_disabled_pools;
 
