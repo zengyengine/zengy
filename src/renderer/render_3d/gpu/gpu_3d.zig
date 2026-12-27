@@ -171,7 +171,7 @@ pub const GltfGpuAdapter = struct {
         };
 
         if (graphics.texture_data.isContainer(bytes)) {
-            return uploadContainer(&self.graphics_svc.textures, device, bytes, is_srgb) catch |err| {
+            return self.graphics_svc.textures.createFromContainer(device, bytes, is_srgb) catch |err| {
                 std.log.warn("Failed to load compressed glTF image (name={s}, uri={s}): {s}", .{ img.name orelse "<unnamed>", img.uri orelse "<embedded>", @errorName(err) });
                 return 0;
             };
@@ -199,12 +199,6 @@ pub const GltfGpuAdapter = struct {
             decoded.pixels,
             is_srgb,
         );
-    }
-
-    fn uploadContainer(store: *graphics.textures.TextureStore, device: graphics.gpu.GpuDevice, bytes: []const u8, srgb: bool) !u64 {
-        var data = try graphics.texture_data.parse(store.allocator, bytes);
-        defer data.deinit(store.allocator);
-        return store.create(device, &data, srgb);
     }
 
     fn destroyTexture(ctx: *anyopaque, tex_id: u64) void {

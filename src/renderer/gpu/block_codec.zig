@@ -1,11 +1,14 @@
-//! CPU encoder and decoder for BC texture blocks.
+//! CPU encoder and decoder for block-compressed textures.
 //!
-//! `encode` writes BC1, BC3, BC4, BC5 and BC7 from RGBA8 pixels. `decode` turns the same formats back into RGBA8, for
-//! devices without BC support and for tools. BC7 blocks are written in mode 6 (one RGBA line, 16 steps), and that is
-//! the only BC7 mode `decode` reads. The color channels are compressed as stored: sRGB pixels stay sRGB encoded.
+//! `encode` writes BC1, BC3, BC4, BC5 and BC7 from RGBA8 pixels. BC7 blocks are written in mode 6 (one RGBA line, 16
+//! steps). `decode` reads every compressed format of `gpu.TextureFormat`, for devices without the format and for tools.
+//! The color channels are compressed as stored: sRGB pixels stay sRGB encoded.
 
 const std = @import("std");
 const gpu = @import("gpu.zig");
+const astc_codec = @import("astc_codec.zig");
+const bptc_codec = @import("bptc_codec.zig");
+const etc_codec = @import("etc_codec.zig");
 
 /// The 16 texels of a block, row-major, RGBA8.
 pub const Texels = [16][4]u8;
@@ -44,32 +47,44 @@ pub fn encode(allocator: std.mem.Allocator, format: gpu.TextureFormat, width: u3
     return out;
 }
 
-/// Decompresses BC1, BC3, BC4, BC5 or BC7 blocks into RGBA8. BC4 gives (r, 0, 0, 255) and BC5 gives (r, g, 0, 255),
-/// as a GPU samples them. The caller frees the result with `allocator`.
-/// Errors: `UnsupportedTextureFormat`, which includes a BC7 block that is not in mode 6, `InvalidTextureData`,
-/// `OutOfMemory`.
+/// Format of the texels that `decode` gives: `rgba16_float` for BC6H, else RGBA8 with the color space of `format`.
+/// Null when `format` is not compressed.
+pub fn decodedFormat(format: gpu.TextureFormat) ?gpu.TextureFormat {
+    if (format.requiredFeature() == null) return null;
+    if (format == .bc6h_rgb_ufloat) return .rgba16_float;
+    return if (format.isSrgb()) .rgba8_unorm_srgb else .rgba8_unorm;
+}
+
+/// Decompresses blocks into tightly packed texels of `decodedFormat`. BC4 gives (r, 0, 0, 255) and BC5 gives
+/// (r, g, 0, 255), as a GPU samples them. An invalid block gives the color that hardware shows for it, never an error.
+/// The caller frees the result with `allocator`.
+/// Errors: `UnsupportedTextureFormat` for an uncompressed format, `InvalidTextureData`, `OutOfMemory`.
 pub fn decode(allocator: std.mem.Allocator, format: gpu.TextureFormat, width: u32, height: u32, blocks: []const u8) ![]u8 {
-    if (!canEncode(format)) return error.UnsupportedTextureFormat;
+    const texel_size: usize = (decodedFormat(format) orelse return error.UnsupportedTextureFormat).bytesPerTexel();
     if (width == 0 or height == 0 or blocks.len < format.imageByteSize(width, height)) return error.InvalidTextureData;
+    const out = try allocator.alloc(u8, @as(usize, width) * height * texel_size);
+    const side = format.blockSide();
     const size = format.bytesPerBlock();
-    const out = try allocator.alloc(u8, @as(usize, width) * height * 4);
-    errdefer allocator.free(out);
     var at: usize = 0;
     var by: u32 = 0;
-    while (by < height) : (by += 4) {
+    while (by < height) : (by += side) {
         var bx: u32 = 0;
-        while (bx < width) : (bx += 4) {
-            const texels = try decodeBlock(format, blocks[at..][0..size]);
+        while (bx < width) : (bx += side) {
+            var texels: BlockBytes = undefined;
+            decodeBlock(format, blocks[at..][0..size], &texels);
             at += size;
-            for (texels, 0..) |texel, i| {
-                const x = bx + @as(u32, @intCast(i % 4));
-                const y = by + @as(u32, @intCast(i / 4));
-                if (x < width and y < height) out[(@as(usize, y) * width + x) * 4 ..][0..4].* = texel;
+            const row_size = @min(side, width - bx) * texel_size;
+            for (0..@min(side, height - by)) |y| {
+                const to = ((by + y) * @as(usize, width) + bx) * texel_size;
+                @memcpy(out[to..][0..row_size], texels[y * side * texel_size ..][0..row_size]);
             }
         }
     }
     return out;
 }
+
+/// Decoded texels of the largest block, row-major.
+const BlockBytes = [astc_codec.MAX_TEXELS * 4]u8;
 
 fn encodeBlock(format: gpu.TextureFormat, texels: *const Texels, out: []u8) void {
     switch (format) {
@@ -88,7 +103,7 @@ fn encodeBlock(format: gpu.TextureFormat, texels: *const Texels, out: []u8) void
     }
 }
 
-fn decodeBlock(format: gpu.TextureFormat, block: []const u8) error{UnsupportedTextureFormat}!Texels {
+fn decodeBlock(format: gpu.TextureFormat, block: []const u8, out: *BlockBytes) void {
     var texels: Texels = @splat(.{ 0, 0, 0, 255 });
     switch (format) {
         .bc1_rgba_unorm, .bc1_rgba_unorm_srgb => decodeColor(block[0..8], true, &texels),
@@ -101,10 +116,25 @@ fn decodeBlock(format: gpu.TextureFormat, block: []const u8) error{UnsupportedTe
             decodeChannel(block[0..8], 0, &texels);
             decodeChannel(block[8..16], 1, &texels);
         },
-        .bc7_rgba_unorm, .bc7_rgba_unorm_srgb => try decodeMode6(block[0..16], &texels),
-        else => return error.UnsupportedTextureFormat,
+        .bc6h_rgb_ufloat => {
+            const one = 0x3c00; // 1.0 as a half float.
+            for (bptc_codec.decodeBc6h(block[0..16]), 0..) |rgb, i| {
+                for ([4]u16{ rgb[0], rgb[1], rgb[2], one }, 0..) |v, c| std.mem.writeInt(u16, out[i * 8 + c * 2 ..][0..2], v, .native);
+            }
+            return;
+        },
+        .bc7_rgba_unorm, .bc7_rgba_unorm_srgb => texels = bptc_codec.decodeBc7(block[0..16]),
+        .etc2_rgb8_unorm, .etc2_rgb8_unorm_srgb => texels = etc_codec.decodeColor(block[0..8]),
+        .etc2_rgba8_unorm, .etc2_rgba8_unorm_srgb => {
+            texels = etc_codec.decodeColor(block[8..16]);
+            etc_codec.decodeAlpha(block[0..8], &texels);
+        },
+        .astc_4x4_unorm, .astc_4x4_unorm_srgb, .astc_6x6_unorm, .astc_6x6_unorm_srgb, .astc_8x8_unorm, .astc_8x8_unorm_srgb => {
+            return astc_codec.decode(block[0..16], format.blockSide(), format.blockSide(), format.isSrgb(), @ptrCast(out));
+        },
+        else => unreachable, // `decode` checks `decodedFormat`.
     }
-    return texels;
+    out[0..64].* = @bitCast(texels);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -426,26 +456,6 @@ fn encodeMode6(texels: *const Texels, out: *[16]u8) void {
     std.mem.writeInt(u128, out, bits, .little);
 }
 
-fn decodeMode6(block: *const [16]u8, texels: *Texels) error{UnsupportedTextureFormat}!void {
-    var bits = std.mem.readInt(u128, block, .little);
-    if (bits & 0x7f != 1 << 6) return error.UnsupportedTextureFormat;
-    bits >>= 7;
-    var ends: [2][4]u8 = undefined;
-    for (0..4) |c| for (&ends) |*end| {
-        end[c] = @as(u8, @intCast(bits & 0x7f)) << 1;
-        bits >>= 7;
-    };
-    for (&ends) |*end| {
-        for (end) |*c| c.* |= @intCast(bits & 1);
-        bits >>= 1;
-    }
-    for (texels, 0..) |*t, i| {
-        const width: u3 = if (i == 0) 3 else 4;
-        t.* = mode6Texel(&ends, @intCast(bits & ((@as(u128, 1) << width) - 1)));
-        bits >>= width;
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
@@ -525,11 +535,116 @@ test "a BC1 block with ordered ends decodes its transparent index" {
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255, 255, 255, 255, 255, 128, 128, 128, 255, 0, 0, 0, 0 }, back);
 }
 
+/// Decodes the block `hex`, one block in size, and compares a checksum of the texels.
+fn expectBlock(format: gpu.TextureFormat, hex: []const u8, checksum: u32) !void {
+    var block: [16]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&block, hex);
+    const side = format.blockSide();
+    const texels = try decode(std.testing.allocator, format, side, side, &block);
+    defer std.testing.allocator.free(texels);
+    errdefer std.debug.print("{s} {s}\n", .{ @tagName(format), hex });
+    try std.testing.expectEqual(checksum, std.hash.Crc32.hash(texels));
+}
+
+// The checksums below come from other decoders: texture2ddecoder for BC7 and ETC2, and astcenc for ASTC.
+
+test "BC7 blocks of every mode decode like the reference" {
+    const cases = [_]struct { []const u8, u32 }{
+        .{ "a9e5b8abeeab14cef599cc052535d5ce", 0x6c7557b1 },
+        .{ "c2ad06783f60ec83760457a17c472a49", 0x90ce5740 },
+        .{ "ec10c2fa0a67ce0d8f02264785762462", 0xfaed9460 },
+        .{ "c823399232b39168ce358d21b527970b", 0x772a5348 },
+        .{ "b08a4200a5627b0c90b818268101caff", 0x8cd0fe29 },
+        .{ "6036e4307fa901a76df710c04edc083c", 0xda3e169d },
+        .{ "c0b5404808b9586fbf8a6343304464f9", 0x73d47d92 },
+        .{ "80287f2d2133cee5d95535cc78861fd8", 0xba57b94d },
+    };
+    for (cases, 0..) |case, mode| {
+        try std.testing.expectEqual(mode, @ctz(try std.fmt.parseInt(u8, case[0][0..2], 16)));
+        try expectBlock(.bc7_rgba_unorm, case[0], case[1]);
+    }
+}
+
+test "ETC2 blocks of every mode decode like the reference" {
+    const cases = [_]struct { []const u8, u32 }{
+        // individual
+        .{ "1d64a07eaaada90ff58ee7455ce12f10", 0xc583e529 },
+        // planar
+        .{ "c40350eedf15d7d8745efaf3ad6635ef", 0x254afb7d },
+        // differential
+        .{ "448eac3d50bd32acf1afa576f7385ba4", 0x5c0b4ae1 },
+        // T
+        .{ "fe428c7d808db41bfbddc44770724f0e", 0x3d4dc2b8 },
+        // H
+        .{ "86c5b09301846592cb1c691b9dfac1b3", 0x22d5ae91 },
+    };
+    for (cases) |case| try expectBlock(.etc2_rgba8_unorm, case[0], case[1]);
+}
+
+test "ASTC blocks with regions and two weight planes decode like the reference" {
+    const cases = [_]struct { gpu.TextureFormat, []const u8, u32 }{
+        .{ .astc_4x4_unorm, "52447d501380b03a90d392e494801105", 0x78a561c5 },
+        .{ .astc_4x4_unorm, "22701627d17fc643129811f5a92da52c", 0xcd740ed0 },
+        .{ .astc_4x4_unorm, "22e82c1876d1b882ac0106952afce4c0", 0x4a72d470 },
+        .{ .astc_4x4_unorm, "51184c89d102c21a4cc1079eaa62e1c2", 0x0dd68213 },
+        .{ .astc_6x6_unorm, "438907f341005f0669d4665df409bf61", 0x76d09629 },
+        .{ .astc_6x6_unorm, "04316034556a48ad70f40a919167799a", 0x339b8c73 },
+        .{ .astc_6x6_unorm, "32851b382e2583f2792163e902004223", 0xd22d54f6 },
+        .{ .astc_8x8_unorm, "6145892d44a31efeed577cb500299000", 0xf765f64a },
+        .{ .astc_8x8_unorm, "65683878920e6fa191750e1f1fe0e0e0", 0xcfd11258 },
+        .{ .astc_8x8_unorm, "24f10154a279cbee37e7c6de7f280004", 0x1ecfa733 },
+        .{ .astc_8x8_unorm, "046d8ca7ddd25a1af11630cff3348de2", 0x977db2b4 },
+    };
+    for (cases) |case| try expectBlock(case[0], case[1], case[2]);
+
+    // A block of one color, then a block with a reserved mode, which is magenta.
+    const flat = [16]u8{ 0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 10, 2, 20, 3, 30, 4, 40 };
+    var broken = flat;
+    @memset(&broken, 0);
+    const want = [2][4]u8{ .{ 10, 20, 30, 40 }, .{ 255, 0, 255, 255 } };
+    for ([_][16]u8{ flat, broken }, want) |block, color| {
+        const back = try decode(std.testing.allocator, .astc_4x4_unorm, 1, 1, &block);
+        defer std.testing.allocator.free(back);
+        try std.testing.expectEqualSlices(u8, &color, back);
+    }
+}
+
+test "BC6H gives half floats, and black for a reserved mode" {
+    // Mode 3 with one region: both ends at the largest value, and all weights 0.
+    var block: [16]u8 = @splat(0);
+    std.mem.writeInt(u128, &block, 3 | @as(u128, (1 << 60) - 1) << 5, .little);
+    const a = std.testing.allocator;
+    const bright = try decode(a, .bc6h_rgb_ufloat, 4, 4, &block);
+    defer a.free(bright);
+    try std.testing.expectEqual(@as(usize, 128), bright.len);
+    // 0x7bff is the largest half float, 65504.
+    for (0..16) |i| for ([4]u16{ 0x7bff, 0x7bff, 0x7bff, 0x3c00 }, 0..) |want, c| {
+        try std.testing.expectEqual(want, std.mem.readInt(u16, bright[i * 8 + c * 2 ..][0..2], .little));
+    };
+    block[0] = 0b10011;
+    const black = try decode(a, .bc6h_rgb_ufloat, 1, 1, &block);
+    defer a.free(black);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0x3c }, black);
+}
+
+test "no block makes a decoder fail" {
+    const a = std.testing.allocator;
+    var random = std.Random.DefaultPrng.init(3);
+    var blocks: [256 * 16]u8 = undefined;
+    for (0..8) |_| {
+        random.random().bytes(&blocks);
+        for (std.enums.values(gpu.TextureFormat)) |format| {
+            if (decodedFormat(format) == null) continue;
+            const side = format.blockSide() * 16;
+            a.free(try decode(a, format, side, side, &blocks));
+        }
+    }
+}
+
 test "bad input is refused" {
     const a = std.testing.allocator;
     try std.testing.expectError(error.UnsupportedTextureFormat, encode(a, .rgba8_unorm, 4, 4, &@as([64]u8, @splat(0))));
     try std.testing.expectError(error.InvalidTextureData, encode(a, .bc7_rgba_unorm, 4, 4, &.{ 1, 2, 3 }));
     try std.testing.expectError(error.InvalidTextureData, decode(a, .bc7_rgba_unorm, 4, 4, &.{ 1, 2, 3 }));
-    // Mode 0 block.
-    try std.testing.expectError(error.UnsupportedTextureFormat, decode(a, .bc7_rgba_unorm, 4, 4, &@as([16]u8, @splat(1))));
+    try std.testing.expectError(error.UnsupportedTextureFormat, decode(a, .rgba8_unorm, 1, 1, &@as([64]u8, @splat(0))));
 }

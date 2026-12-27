@@ -383,7 +383,7 @@ pub const Renderer3D = struct {
     fn bindGroupForTexture(self: *Renderer3D, gs: *const GpuState, store: *const graphics.textures.TextureStore, id: graphics.TextureId) gpu.BindGroupHandle {
         if (id == 0) return gs.white_group;
         if (self.texture_groups.get(id)) |g| return g;
-        const entry = store.get(id) orelse return gs.white_group;
+        const entry = store.get2d(id) orelse return gs.white_group;
         const group = gs.device.createBindGroup(.{ .layout = gs.texture_layout, .entries = &.{
             .{ .binding = 0, .resource = .{ .texture_view = entry.view } },
             .{ .binding = 1, .resource = .{ .sampler = gs.sampler } },

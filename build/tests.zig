@@ -436,6 +436,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/image_decode.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/image_encode.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/block_codec.zig", target, optimize, false, &.{}, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/gpu/basis.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/texture_data.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/tests/texture_processor_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },

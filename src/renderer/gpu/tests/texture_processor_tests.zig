@@ -35,7 +35,7 @@ test "cooking an image gives a compressed KTX2 texture and the options are part 
         var container = try assets.CookedAsset.loadCooked(a, cooked);
         defer container.deinit(a);
         try testing.expectEqualStrings("texture/albedo", container.kind);
-        var data = try graphics.texture_data.parse(a, container.payload);
+        var data = try graphics.texture_data.parse(a, container.payload, .{});
         defer data.deinit(a);
         try testing.expectEqual(if (options.encoding == .bc1) graphics.gpu.TextureFormat.bc1_rgba_unorm_srgb else .bc7_rgba_unorm_srgb, data.format);
         try testing.expectEqual(@as(u32, 4), data.level_count);

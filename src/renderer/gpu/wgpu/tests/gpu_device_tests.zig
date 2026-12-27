@@ -652,6 +652,167 @@ test "the texture store samples block-compressed textures and their mips" {
     }
 }
 
+/// Runs a compute shader that reads the texture at binding 0 and writes `count` colors to binding 1.
+fn readColors(h: *Harness, wgsl: []const u8, dimension: gpu.ViewDimension, view: gpu.TextureViewHandle, count: usize) ![][4]f32 {
+    const shader = try h.g.createShaderModule(.{ .wgsl = wgsl });
+    defer h.g.destroyShaderModule(shader);
+    const layout = try h.g.createBindGroupLayout(.{ .entries = &.{
+        .{ .binding = 0, .visibility = .{ .compute = true }, .kind = .{ .texture = .{ .view_dimension = dimension } } },
+        .{ .binding = 1, .visibility = .{ .compute = true }, .kind = .{ .buffer = .{ .type = .storage } } },
+        .{ .binding = 2, .visibility = .{ .compute = true }, .kind = .{ .sampler = .{ .type = .filtering } } },
+    } });
+    defer h.g.destroyBindGroupLayout(layout);
+    const pipeline_layout = try h.g.createPipelineLayout(.{ .bind_group_layouts = &.{layout} });
+    defer h.g.destroyPipelineLayout(pipeline_layout);
+    const pipeline = try h.g.createComputePipeline(.{ .layout = pipeline_layout, .shader = shader });
+    defer h.g.destroyComputePipeline(pipeline);
+    const sampler = try h.g.createSampler(.{});
+    defer h.g.destroySampler(sampler);
+    const size: u64 = count * 16;
+    const result = try h.g.createBuffer(.{ .size = size, .usage = .{ .storage = true, .copy_src = true } });
+    defer h.g.destroyBuffer(result);
+    const staging = try h.g.createBuffer(.{ .size = size, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer h.g.destroyBuffer(staging);
+    const group = try h.g.createBindGroup(.{ .layout = layout, .entries = &.{
+        .{ .binding = 0, .resource = .{ .texture_view = view } },
+        .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = result } } },
+        .{ .binding = 2, .resource = .{ .sampler = sampler } },
+    } });
+    defer h.g.destroyBindGroup(group);
+    var rec = gpu.CommandRecorder.init(h.allocator);
+    defer rec.deinit();
+    try rec.beginComputePass(.{});
+    try rec.setComputePipeline(pipeline);
+    try rec.setBindGroup(0, group, &.{});
+    try rec.dispatch(1, 1, 1);
+    try rec.endComputePass();
+    try rec.copyBufferToBuffer(result, 0, staging, 0, size);
+    try rec.finish();
+    try h.g.submit(rec.slice());
+    const colors = try h.allocator.alloc([4]f32, count);
+    errdefer h.allocator.free(colors);
+    try h.g.readBufferBlocking(staging, 0, std.mem.sliceAsBytes(colors));
+    return colors;
+}
+
+const load_all_wgsl =
+    \\@group(0) @binding(0) var image: texture_2d<f32>;
+    \\@group(0) @binding(1) var<storage, read_write> result: array<vec4<f32>>;
+    \\@group(0) @binding(2) var linear: sampler;
+    \\@compute @workgroup_size(1) fn cs_main() {
+    \\    let size = textureDimensions(image);
+    \\    for (var y = 0u; y < size.y; y++) {
+    \\        for (var x = 0u; x < size.x; x++) { result[y * size.x + x] = textureLoad(image, vec2<u32>(x, y), 0); }
+    \\    }
+    \\}
+;
+
+test "the CPU decoders give the texels that the device reads from random blocks" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a);
+    defer h.deinit();
+    var random = std.Random.DefaultPrng.init(21);
+    const across = 32;
+    for (std.enums.values(gpu.TextureFormat)) |format| {
+        const decoded = graphics.block_codec.decodedFormat(format) orelse continue;
+        // The device returns linear light for sRGB formats, and their blocks are those of the plain format.
+        if (format.isSrgb() or !h.g.capabilities().features.supportsTexture(format)) continue;
+        const side = format.blockSide() * across;
+        const blocks = try a.alloc(u8, @intCast(format.imageByteSize(side, side)));
+        defer a.free(blocks);
+        random.random().bytes(blocks);
+        const texels = try graphics.block_codec.decode(a, format, side, side, blocks);
+        defer a.free(texels);
+
+        const texture = try h.g.createTexture(.{ .width = side, .height = side, .format = format, .usage = .{ .texture_binding = true, .copy_dst = true } });
+        defer h.g.destroyTexture(texture);
+        const view = try h.g.createTextureView(.{ .texture = texture });
+        defer h.g.destroyTextureView(view);
+        try h.g.writeTexture(.{ .texture = texture }, blocks, .{}, .{ .width = side, .height = side });
+        const colors = try readColors(&h, load_all_wgsl, .d2, view, side * side);
+        defer a.free(colors);
+
+        var wrong: usize = 0;
+        for (colors, 0..) |color, i| for (color, 0..) |got, c| {
+            const near = switch (decoded) {
+                .rgba16_float => got == @as(f16, @bitCast(std.mem.readInt(u16, texels[i * 8 + c * 2 ..][0..2], .little))),
+                // BC1 to BC5 leave the last bits of the mixed colors to the device.
+                else => @abs(got * 255 - @as(f32, @floatFromInt(texels[i * 4 + c]))) <= @as(f32, if (format == .bc7_rgba_unorm) 0.01 else 3.0),
+            };
+            if (!near) wrong += 1;
+        };
+        errdefer std.debug.print("{s}: {d} channels differ\n", .{ @tagName(format), wrong });
+        try std.testing.expectEqual(@as(usize, 0), wrong);
+    }
+}
+
+test "the texture store uploads arrays, cube maps and volumes with their mips" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a);
+    defer h.deinit();
+    var store = graphics.textures.TextureStore.init(a);
+    defer store.deinit(h.g);
+    const Case = struct { shape: graphics.texture_data.Shape, view: gpu.ViewDimension, type: []const u8, read: []const u8, images: u32, want: [2]u8 };
+    // Image i of level l has the gray l * 100 + i * 10.
+    const cases = [_]Case{
+        .{ .shape = .d2_array, .view = .d2_array, .type = "texture_2d_array", .read = "array<vec4<f32>, 2>(textureLoad(t, vec2(1), 2, 0), textureLoad(t, vec2(0), 1, 1))", .images = 3, .want = .{ 20, 110 } },
+        // -Z is face 5, and +Y face 2.
+        .{ .shape = .cube, .view = .cube, .type = "texture_cube", .read = "array<vec4<f32>, 2>(textureSampleLevel(t, s, vec3(0.0, 0.0, -1.0), 0.0), textureSampleLevel(t, s, vec3(0.0, 1.0, 0.0), 1.0))", .images = 6, .want = .{ 50, 120 } },
+        .{ .shape = .cube_array, .view = .cube_array, .type = "texture_cube_array", .read = "array<vec4<f32>, 2>(textureSampleLevel(t, s, vec3(0.0, 0.0, -1.0), 1, 0.0), textureSampleLevel(t, s, vec3(0.0, 1.0, 0.0), 0, 1.0))", .images = 12, .want = .{ 110, 120 } },
+        .{ .shape = .d3, .view = .d3, .type = "texture_3d", .read = "array<vec4<f32>, 2>(textureLoad(t, vec3(1, 1, 3), 0), textureLoad(t, vec3(0, 0, 1), 1))", .images = 4, .want = .{ 30, 110 } },
+    };
+    for (cases) |case| for ([_]gpu.TextureFormat{ .rgba8_unorm, .bc7_rgba_unorm }) |format| {
+        const volume = case.shape == .d3;
+        const size: u32 = 8;
+        var data: graphics.texture_data.TextureData = .{
+            .format = format,
+            .shape = case.shape,
+            .width = size,
+            .height = size,
+            .depth = if (volume) case.images else 1,
+            .layers = if (volume) 1 else case.images,
+            .level_count = 2,
+            .bytes = &.{},
+        };
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(a);
+        for (0..2) |l| {
+            const level: u32 = @intCast(l);
+            data.offsets[l] = bytes.items.len;
+            for (0..data.imageCount(level)) |i| {
+                var pixels: [size * size * 4]u8 = @splat(@intCast(l * 100 + i * 10));
+                const side = size >> @intCast(l);
+                const image = pixels[0 .. side * side * 4];
+                if (format == .rgba8_unorm) {
+                    try bytes.appendSlice(a, image);
+                } else {
+                    const blocks = try graphics.block_codec.encode(a, format, side, side, image);
+                    defer a.free(blocks);
+                    try bytes.appendSlice(a, blocks);
+                }
+            }
+        }
+        data.bytes = bytes.items;
+        const id = try store.create(h.g, &data, false);
+        const entry = store.get(id).?;
+        try std.testing.expectEqual(case.shape, entry.shape);
+        try std.testing.expectEqual(case.images, entry.layers);
+        try std.testing.expect(store.get2d(id) == null);
+
+        const wgsl = try std.fmt.allocPrint(a,
+            \\@group(0) @binding(0) var t: {s}<f32>;
+            \\@group(0) @binding(1) var<storage, read_write> result: array<vec4<f32>, 2>;
+            \\@group(0) @binding(2) var s: sampler;
+            \\@compute @workgroup_size(1) fn cs_main() {{ result = {s}; }}
+        , .{ case.type, case.read });
+        defer a.free(wgsl);
+        const colors = try readColors(&h, wgsl, case.view, entry.view, 2);
+        defer a.free(colors);
+        errdefer std.debug.print("{s} {s}: {any}\n", .{ @tagName(case.shape), @tagName(format), colors });
+        for (case.want, colors) |want, got| try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(want)), got[0] * 255, 1.01);
+    };
+}
+
 const depth_wgsl =
     \\struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> };
     \\@vertex fn vs_main(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>) -> VsOut {

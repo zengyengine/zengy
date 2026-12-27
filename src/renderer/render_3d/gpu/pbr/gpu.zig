@@ -244,6 +244,11 @@ pub const Gpu = struct {
 
     // Static textures (with default views).
     white: Image = undefined,
+    /// White textures for custom bindings of the other shapes. Read them with `whiteView`.
+    white_array: gpu.TextureViewHandle = undefined,
+    white_cube: gpu.TextureViewHandle = undefined,
+    white_cube_array: gpu.TextureViewHandle = undefined,
+    white_volume: gpu.TextureViewHandle = undefined,
     black: Image = undefined,
     flat_normal: Image = undefined,
     brdf_lut: Image = undefined,
@@ -609,6 +614,44 @@ pub const Gpu = struct {
         return image;
     }
 
+    fn buildWhiteShapes(self: *Gpu) !void {
+        const usage: gpu.TextureUsage = .{ .texture_binding = true, .copy_dst = true };
+        const texels: [6 * 4]u8 = @splat(255);
+        const layers = try self.device.createTexture(.{ .label = "white layers", .width = 1, .height = 1, .depth_or_layers = 6, .format = .rgba8_unorm, .usage = usage });
+        try self.trackTexture(layers);
+        try self.device.writeTexture(.{ .texture = layers }, &texels, .{}, .{ .width = 1, .height = 1, .depth_or_layers = 6 });
+        const volume = try self.device.createTexture(.{ .label = "white volume", .dimension = .d3, .width = 1, .height = 1, .format = .rgba8_unorm, .usage = usage });
+        try self.trackTexture(volume);
+        try self.device.writeTexture(.{ .texture = volume }, texels[0..4], .{}, .{ .width = 1, .height = 1 });
+        self.white_array = try self.trackedView(.{ .texture = layers, .dimension = .d2_array });
+        self.white_cube = try self.trackedView(.{ .texture = layers, .dimension = .cube });
+        self.white_cube_array = try self.trackedView(.{ .texture = layers, .dimension = .cube_array });
+        self.white_volume = try self.trackedView(.{ .texture = volume, .dimension = .d3 });
+    }
+
+    fn trackTexture(self: *Gpu, texture: gpu.TextureHandle) !void {
+        errdefer self.device.destroyTexture(texture);
+        try self.tracked.append(self.allocator, .{ .texture = texture });
+    }
+
+    fn trackedView(self: *Gpu, desc: gpu.TextureViewDesc) !gpu.TextureViewHandle {
+        const view = try self.device.createTextureView(desc);
+        errdefer self.device.destroyTextureView(view);
+        try self.tracked.append(self.allocator, .{ .view = view });
+        return view;
+    }
+
+    /// View of a white texture that a custom binding of this shape accepts.
+    pub fn whiteView(self: *const Gpu, dimension: materials.TextureDimension) gpu.TextureViewHandle {
+        return switch (dimension) {
+            .d2 => self.white.view,
+            .d2_array => self.white_array,
+            .cube => self.white_cube,
+            .cube_array => self.white_cube_array,
+            .d3 => self.white_volume,
+        };
+    }
+
     // ----------------------------------------------------------------- build
 
     fn build(self: *Gpu) !void {
@@ -887,6 +930,7 @@ pub const Gpu = struct {
     /// Persistent GPU data that never changes after startup.
     fn buildStatic(self: *Gpu) !void {
         self.white = try self.solid(.{ 255, 255, 255, 255 });
+        try self.buildWhiteShapes();
         self.black = try self.solid(.{ 0, 0, 0, 255 });
         self.flat_normal = try self.solid(.{ 128, 128, 255, 255 });
 
@@ -1284,6 +1328,7 @@ pub const Gpu = struct {
             bh.update(std.mem.asBytes(&b.visibility.vertex));
             bh.update(std.mem.asBytes(&b.visibility.fragment));
             bh.update(std.mem.asBytes(&b.visibility.compute));
+            bh.update(std.mem.asBytes(&@backingInt(b.texture_dimension)));
         }
         return bh.final();
     }
@@ -1312,7 +1357,13 @@ pub const Gpu = struct {
             } },
             .sampled_texture => .{ .texture = .{
                 .sample_type = .float,
-                .view_dimension = .d2,
+                .view_dimension = switch (b.texture_dimension) {
+                    .d2 => .d2,
+                    .d2_array => .d2_array,
+                    .cube => .cube,
+                    .cube_array => .cube_array,
+                    .d3 => .d3,
+                },
                 .multisampled = false,
             } },
             .sampler => .{ .sampler = .{ .type = .filtering } },

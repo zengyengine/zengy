@@ -399,7 +399,7 @@ pub const Renderer2D = struct {
             .user => |id| {
                 if (self.user_groups.get(id)) |group| return group;
                 // Unknown or destroyed texture: fall back to white instead of failing the whole frame.
-                const entry = store.get(id) orelse return gs.white.bind_group;
+                const entry = store.get2d(id) orelse return gs.white.bind_group;
                 const group = gs.device.createBindGroup(.{ .layout = gs.texture_layout, .entries = &.{
                     .{ .binding = 0, .resource = .{ .texture_view = entry.view } },
                     .{ .binding = 1, .resource = .{ .sampler = gs.sampler_nearest } },
