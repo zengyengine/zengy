@@ -66,16 +66,33 @@ Tests: `src/renderer/render_2d/tests/render_2d_tests.zig` and the GPU suite.
 `Features.supportsTexture` tells.
 
 - `graphics.createTextureFromImage` uploads a KTX2, DDS, PNG or JPEG file. KTX2 levels can be stored plain or with
-  Zstandard or zlib. Basis Universal, arrays, cube maps and volumes are refused.
+  Zstandard or zlib. KTX2 and DDS files can hold arrays, cube maps and volumes.
+- Basis Universal files (ETC1S and UASTC) become BC1 or BC7 when the device has BC, else RGBA8. They are decoded on the
+  CPU while loading. `texture_data.parse` takes the target as an option.
 - `graphics.texture_data.compress` builds a BC1, BC3, BC4, BC5 or BC7 texture with its mips from RGBA8 pixels. Color
   mips are averaged in linear light, and mips of normal maps stay normalized. `encodeKtx2` writes the result.
 - `graphics.texture_processor.processor` does this when assets are cooked.
 - glTF textures can use KTX2 and DDS images. The PNG or JPEG image of a texture wins when it has both.
 
-A device without BC support gets a decompressed copy. That works for every BC texture the engine writes, but not for
-BC6H, nor for BC7 files whose blocks use a mode other than 6. There is no decompressor for ETC2 and ASTC.
+A device without the format gets a decompressed copy, which `graphics.block_codec` makes for every compressed
+`TextureFormat`. BC6H becomes `rgba16_float` and the others RGBA8. Volumes are always decompressed.
+
+A cube map, array or volume works in custom materials and compute passes: set `BindingDesc.texture_dimension` to match
+the WGSL type. Sprites, UI images and the built-in material slots take 2D textures and show their fallback for the
+others. HDR colors in ASTC, UASTC HDR, Basis Universal video and incomplete cube maps are not read.
 The caller picks the color space with `srgb`: true for color, false for data.
-Tests: `src/renderer/gpu/texture_data.zig`, `block_codec.zig` and `tests/texture_processor_tests.zig`.
+Tests: `src/renderer/gpu/texture_data.zig`, `block_codec.zig`, `basis.zig`, `tests/texture_processor_tests.zig` and the
+GPU suite, which compares the CPU decoders with the device.
+
+## Assets as entities
+
+`assets.entities.install(app)` gives each loaded asset an entity with an `AssetEntity` component: handle, version, load
+state, GPU state and type. Systems query it, filter it with `.added` and `.changed`, and attach their own components.
+The entity follows reloads and is despawned when the asset is unloaded. `AssetEntities.entityOf` finds it by handle.
+
+Handles do not change, and the service still owns the assets: despawning the entity unloads nothing. The mirror is opt-in.
+`AssetService.iterator` and `infoOf` give the same data without a World.
+Tests: `src/assets/tests/asset_entity_tests.zig`.
 
 ## UI
 
@@ -87,7 +104,8 @@ Tests: `src/renderer/gpu/texture_data.zig`, `block_codec.zig` and `tests/texture
 - `corner_radii_y` makes corners elliptical. The border of a rounded box now keeps the width of each side; before, the
   widest side set the width of every corner.
 - Rich text draws textures with `[image=ID]` or `[image=ID WIDTHxHEIGHT]`, and holds child nodes with `[node=id]` when
-  their position is `.in_text`. A line grows to its highest item. Rich text still breaks lines only at `\n`.
+  their position is `.in_text`. A line grows to its highest item. With `text_overflow = .wrap`, lines
+  also break between words, and next to images, icons and nodes.
 - `overlays.setMenuContent` builds the entries of a Plume menu each time it opens and drops them after it closes.
   `PopupContent` does the same for any popover.
 
@@ -96,5 +114,6 @@ Tests: `src/ui/tests/ui_framework_tests.zig` and `src/ui/plume/tests/plume_regre
 ## Migration
 
 - A `switch` over `SizeSpec`, `PositionMode`, `RichTextSpan` or `TextureFormat` must handle the new values.
+- A renderer that binds a texture as `texture_2d` must use `TextureStore.get2d`, since `get` also returns the new shapes.
 - `TextureFormat.bytesPerTexel` is 0 for block formats. Use `bytesPerBlock`, `rowBytes` or `imageByteSize`.
 - A label or button with rich text of several lines now grows to the height of its text when its height is automatic.
