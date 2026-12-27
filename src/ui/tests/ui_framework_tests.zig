@@ -2884,6 +2884,63 @@ test "rich text places images and child nodes on the line" {
     try std.testing.expectEqual(@as(?ui_core.rich_text.RichTextSpan, null), it.next());
 }
 
+test "rich text wraps between words and keeps its colors, images and height" {
+    const a = std.testing.allocator;
+    var tree = ui_core.UiTree.init(a);
+    defer tree.deinit();
+    // Each character is 6 wide.
+    tree.measure_text_with_font_fn = struct {
+        fn width(_: ?*anyopaque, _: u64, text: []const u8, scale: f32) f32 {
+            return @as(f32, @floatFromInt(std.unicode.utf8CountCodepoints(text) catch text.len)) * 6 * scale;
+        }
+    }.width;
+    const Line = struct { y: f32, text: []const u8 };
+    const cases = [_]struct { text: []const u8, letters: f32, lines: []const Line }{
+        // Lines are 8 high with 2 between them.
+        .{ .text = "one two six", .letters = 7, .lines = &.{ .{ .y = 0, .text = "one two" }, .{ .y = 10, .text = "six" } } },
+        // A word of two colors stays whole.
+        .{ .text = "one tw[color=#FF0000]o[/color] six", .letters = 5, .lines = &.{ .{ .y = 0, .text = "one" }, .{ .y = 10, .text = "tw" }, .{ .y = 10, .text = "o" }, .{ .y = 20, .text = "six" } } },
+        // A word that is too long is cut, and always by whole characters.
+        .{ .text = "açãoaçã", .letters = 4, .lines = &.{ .{ .y = 0, .text = "ação" }, .{ .y = 10, .text = "açã" } } },
+        // A space at the end of a line passes the edge instead of starting an empty line.
+        .{ .text = "one \ntwo ", .letters = 3, .lines = &.{ .{ .y = 0, .text = "one " }, .{ .y = 10, .text = "two " } } },
+        .{ .text = "one [color=#FF0000] [/color]", .letters = 3, .lines = &.{ .{ .y = 0, .text = "one " }, .{ .y = 0, .text = " " } } },
+        // An image goes to the next line when it does not fit, and makes it higher.
+        .{ .text = "ab[image=1 8x18]", .letters = 2, .lines = &.{.{ .y = 0, .text = "ab" }} },
+    };
+    for (cases) |case| {
+        const node = try tree.createNode(null, .{
+            .id = "text",
+            .kind = .label,
+            .rich_text = true,
+            .text = case.text,
+            .style = .{ .position = .absolute, .left = 0, .top = 0, .width = case.letters * 6, .padding = 0, .min_height = 0, .font_scale = 1, .text_overflow = .wrap },
+        });
+        defer tree.removeSubtree(node);
+        tree.layoutTree(800, 600);
+        var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+        defer cmds.deinit(a);
+        try tree.paint(a, &cmds);
+        var line: usize = 0;
+        var last: f32 = 0;
+        for (cmds.items) |cmd| switch (cmd) {
+            .text => |t| {
+                try std.testing.expectEqualStrings(case.lines[line].text, t.content);
+                try std.testing.expectEqual(case.lines[line].y, t.y);
+                last = t.y + 8;
+                line += 1;
+            },
+            .image => |image| {
+                try std.testing.expectEqual([2]f32{ 0, 10 }, [2]f32{ image.x, image.y });
+                last = image.y + image.height;
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(case.lines.len, line);
+        try std.testing.expectEqual(last, tree.nodes.items[node].layout.height);
+    }
+}
+
 test "elliptical radii reach the draw command and scale with the UI" {
     var tree = ui_core.UiTree.init(std.testing.allocator);
     defer tree.deinit();

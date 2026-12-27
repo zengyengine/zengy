@@ -511,70 +511,178 @@ fn inlineIcon(name: []const u8) graphics.IconKind {
     return .info;
 }
 
-/// Positions the spans of a `rich_text` node. Lines break only at `\n`. Each line is as high as its highest item, and
-/// the items are centered on it. Positions are window pixels from the start of the text, before the DPI scale.
+/// Positions the spans of a `rich_text` node. Lines break at `\n`, and between words when the node wraps its text. Each
+/// line is as high as its highest item, and the items are centered on it. Positions are window pixels from the start of the text, before the DPI scale.
 const RichTextFlow = struct {
     tree: *const UiTree,
     node: usize,
-    spans: rich_text.Iterator,
     font_id: u64,
     scale: f32,
     /// Window pixels per UI unit.
     unit: f32,
     text_height: f32,
+    /// Widest line in window pixels. Infinite when the node does not wrap.
+    limit: f32,
     x: f32 = 0,
     y: f32 = 0,
     line_height: f32 = 0,
+    /// Next content of the current line.
+    place: Place,
+    line: Line = .{},
 
     const Item = struct { span: rich_text.RichTextSpan, x: f32, y: f32, width: f32, height: f32 };
 
-    fn init(tree: *const UiTree, idx: usize) RichTextFlow {
+    /// Position in the text: a span that is already read in part, then the rest.
+    const Place = struct {
+        spans: rich_text.Iterator,
+        rest: ?rich_text.RichTextSpan = null,
+
+        fn next(self: *Place) ?rich_text.RichTextSpan {
+            const rest = self.rest orelse return self.spans.next();
+            self.rest = null;
+            return rest;
+        }
+
+        /// Place in text span `span`, `at` bytes from its start. The rest of the text follows `self`.
+        fn inside(self: Place, span: rich_text.RichTextSpan, at: usize) Place {
+            var out = self;
+            out.rest = span;
+            out.rest.?.text.slice = span.text.slice[at..];
+            return out;
+        }
+    };
+
+    /// What a line holds: whole spans, then the first bytes of the span after them.
+    const Line = struct {
+        spans: usize = 0,
+        cut: usize = 0,
+        /// Start of the next line, or null for the last one.
+        after: ?Place = null,
+    };
+
+    /// `width` is the inner width of the node in UI units. Only a node that wraps uses it.
+    fn init(tree: *const UiTree, idx: usize, width: f32) RichTextFlow {
         const node = &tree.nodes.items[idx];
         const scale = tree.resolveFontScale(node.style);
+        const wraps = node.style.text_overflow == .wrap and width > 0;
         var self: RichTextFlow = .{
             .tree = tree,
             .node = idx,
-            .spans = .{ .input = node.text },
             .font_id = tree.resolveFontId(node.style),
             .scale = scale,
             .unit = tree.uiUnit(),
             .text_height = 8.0 * scale,
+            // A node as wide as its text must not wrap because of rounding.
+            .limit = if (wraps) width * tree.uiUnit() + 0.01 else std.math.inf(f32),
+            .place = .{ .spans = .{ .input = node.text } },
         };
         self.startLine();
         return self;
     }
 
-    /// Size of the whole text in UI units.
-    fn measure(tree: *const UiTree, idx: usize) [2]f32 {
-        var self = init(tree, idx);
-        var width: f32 = 0;
-        while (self.next()) |item| width = @max(width, item.x + item.width);
-        return .{ width / self.unit, (self.y + self.line_height) / self.unit };
+    /// Size of the whole text in UI units. See `init` for `width`.
+    fn measure(tree: *const UiTree, idx: usize, width: f32) [2]f32 {
+        var self = init(tree, idx, width);
+        var widest: f32 = 0;
+        while (self.next()) |item| widest = @max(widest, item.x + item.width);
+        return .{ widest / self.unit, (self.y + self.line_height) / self.unit };
     }
 
     fn next(self: *RichTextFlow) ?Item {
-        while (self.spans.next()) |span| {
-            if (span == .line_break) {
-                self.x = 0;
-                self.y += self.line_height + self.text_height * 0.25;
-                self.startLine();
-                continue;
+        while (true) {
+            if (self.line.spans > 0) {
+                self.line.spans -= 1;
+                return self.put(self.place.next().?);
             }
-            const height = self.heightOf(span);
-            const item: Item = .{ .span = span, .x = self.x, .y = self.y + (self.line_height - height) * 0.5, .width = self.widthOf(span), .height = height };
-            self.x += item.width;
-            return item;
+            if (self.line.cut > 0) {
+                var span = self.place.next().?;
+                span.text.slice = span.text.slice[0..self.line.cut];
+                self.line.cut = 0;
+                return self.put(span);
+            }
+            self.place = self.line.after orelse return null;
+            self.x = 0;
+            self.y += self.line_height + self.text_height * 0.25;
+            self.startLine();
         }
-        return null;
+    }
+
+    fn put(self: *RichTextFlow, span: rich_text.RichTextSpan) Item {
+        const height = self.heightOf(span);
+        const item: Item = .{ .span = span, .x = self.x, .y = self.y + (self.line_height - height) * 0.5, .width = self.widthOf(span), .height = height };
+        self.x += item.width;
+        return item;
     }
 
     fn startLine(self: *RichTextFlow) void {
+        self.line = self.planLine();
         self.line_height = self.text_height;
-        var ahead = self.spans;
-        while (ahead.next()) |span| {
-            if (span == .line_break) break;
-            self.line_height = @max(self.line_height, self.heightOf(span));
+        var ahead = self.place;
+        for (0..self.line.spans) |_| self.line_height = @max(self.line_height, self.heightOf(ahead.next().?));
+    }
+
+    /// Finds where the line that starts at `place` ends. A line breaks at a space, or next to an icon, image or node.
+    /// A word that is wider than a whole line is cut. Spans of different color can share a word.
+    fn planLine(self: *const RichTextFlow) Line {
+        var at = self.place;
+        var count: usize = 0;
+        var x: f32 = 0;
+        var best: ?Line = null;
+        while (true) {
+            const before = at;
+            const span = at.next() orelse return .{ .spans = count };
+            if (span == .line_break) return .{ .spans = count, .after = at };
+            if (self.limit == std.math.inf(f32)) {
+                count += 1;
+                continue;
+            }
+            const width = self.widthOf(span);
+            if (span != .text) {
+                if (x + width > self.limit and count > 0) return .{ .spans = count, .after = before };
+                x += width;
+                count += 1;
+                best = .{ .spans = count, .after = at };
+                continue;
+            }
+            const text = span.text.slice;
+            const fits = x + width <= self.limit;
+            var i: usize = 0;
+            while (i < text.len) {
+                const end = @min(i + (std.unicode.utf8ByteSequenceLength(text[i]) catch 1), text.len);
+                const space = text[i] == ' ' or text[i] == '\t';
+                // The space itself may pass the end of the line.
+                if (space) best = .{ .spans = count, .cut = i, .after = at.inside(span, end) };
+                if (!space and !fits and x + self.textWidth(text[0..end]) > self.limit) {
+                    if (best) |line| return self.trimEnd(line);
+                    // Each line takes at least one character.
+                    const cut = if (i == 0 and count == 0) end else i;
+                    return self.trimEnd(.{ .spans = count, .cut = cut, .after = at.inside(span, cut) });
+                }
+                i = end;
+            }
+            x += width;
+            count += 1;
         }
+    }
+
+    /// Drops the next line when nothing is left for it, and takes a `\n` that follows directly.
+    fn trimEnd(_: *const RichTextFlow, line: Line) Line {
+        var out = line;
+        var ahead = line.after.?;
+        while (true) {
+            const before = ahead;
+            const span = ahead.next() orelse {
+                out.after = null;
+                return out;
+            };
+            if (span == .text and span.text.slice.len == 0) continue;
+            out.after = if (span == .line_break) ahead else before;
+            return out;
+        }
+    }
+
+    fn textWidth(self: *const RichTextFlow, text: []const u8) f32 {
+        return self.tree.measureTextWidthForFont(self.font_id, text, self.scale);
     }
 
     /// Child node that `span` names, when it is one.
@@ -587,7 +695,7 @@ const RichTextFlow = struct {
 
     fn widthOf(self: *const RichTextFlow, span: rich_text.RichTextSpan) f32 {
         return switch (span) {
-            .text => |t| self.tree.measureTextWidthForFont(self.font_id, t.slice, self.scale),
+            .text => |t| self.textWidth(t.slice),
             .icon => self.text_height,
             .image => |image| if (image.size) |size| size[0] * self.unit else self.text_height,
             .node => width: {
@@ -1471,7 +1579,7 @@ pub const UiTree = struct {
                 }
                 if (node.kind == .label or node.kind == .button) {
                     const raw_w = if (node.rich_text)
-                        RichTextFlow.measure(self, idx)[0]
+                        RichTextFlow.measure(self, idx, 0)[0]
                     else
                         self.measureTextWidthForFont(self.resolveFontId(node.style), node.text, self.resolveUnscaledFontScale(node.style));
                     const txt_w = raw_w + pad.left + pad.right;
@@ -1826,7 +1934,7 @@ pub const UiTree = struct {
                 const child_w = if (self.resolveWidthSpec(c_style) == .auto) self.estimateIntrinsicWidth(c_idx, inner_w) else inner_w;
                 self.layoutNode(c_idx, x + pad.left, y + pad.top, child_w, inner_h);
             }
-            content_h = @max(content_h, RichTextFlow.measure(self, idx)[1] + pad.top + pad.bottom);
+            content_h = @max(content_h, RichTextFlow.measure(self, idx, inner_w)[1] + pad.top + pad.bottom);
         }
 
         const computed_h_raw: f32 = switch (h_spec) {
@@ -1923,7 +2031,7 @@ pub const UiTree = struct {
             }
         }
 
-        if (has_rich_text and children_len > 0) self.placeInlineNodes(idx, x + pad.left, y + pad.top, final_inner_h);
+        if (has_rich_text and children_len > 0) self.placeInlineNodes(idx, x + pad.left, y + pad.top, inner_w, final_inner_h);
 
         // Cross-check main-axis justification (`center` / `end`) for `.column` and `.row` containers.
         if (rel_count > 0 and (style.justify_content == .center or style.justify_content == .end)) {
@@ -1961,12 +2069,12 @@ pub const UiTree = struct {
         }
     }
 
-    /// Moves the `.in_text` children that the text names to their place in the text, which starts at `x` and is centered
-    /// in `height`.
-    fn placeInlineNodes(self: *UiTree, idx: usize, x: f32, y: f32, height: f32) void {
+    /// Moves the `.in_text` children that the text names to their place in the text, which starts at `x`, wraps at
+    /// `width` and is centered in `height`.
+    fn placeInlineNodes(self: *UiTree, idx: usize, x: f32, y: f32, width: f32, height: f32) void {
         const unit = self.uiUnit();
-        const top = y + @max(0.0, (height - RichTextFlow.measure(self, idx)[1]) * 0.5);
-        var flow = RichTextFlow.init(self, idx);
+        const top = y + @max(0.0, (height - RichTextFlow.measure(self, idx, width)[1]) * 0.5);
+        var flow = RichTextFlow.init(self, idx, width);
         while (flow.next()) |item| {
             const c_idx = flow.child(item.span) orelse continue;
             const at = self.nodes.items[c_idx].layout;
@@ -3378,8 +3486,9 @@ pub const UiTree = struct {
                     }
                 }
             }
-            const total_txt_h = if (node.rich_text) RichTextFlow.measure(self, idx)[1] * ui_s else line_h_txt + @as(f32, @floatFromInt(nl_count)) * line_step_txt;
             const pad_txt = node.style.resolvedPadding();
+            const rich_width = node.layout.width - pad_txt.left - pad_txt.right;
+            const total_txt_h = if (node.rich_text) RichTextFlow.measure(self, idx, rich_width)[1] * ui_s else line_h_txt + @as(f32, @floatFromInt(nl_count)) * line_step_txt;
             const pad_txt_left = pad_txt.left * ui_s;
             const pad_txt_top = pad_txt.top * ui_s;
             const inner_w_txt = @max(@as(f32, 0.0), (node.layout.width - pad_txt.left - pad_txt.right) * ui_s);
@@ -3428,7 +3537,7 @@ pub const UiTree = struct {
 
             if (node.text.len > 0 or has_preedit) {
                 if (node.rich_text) {
-                    var flow = RichTextFlow.init(self, idx);
+                    var flow = RichTextFlow.init(self, idx, rich_width);
                     while (flow.next()) |item| {
                         const ix = draw_rect.x + pad_txt_left + item.x;
                         const iy = base_tx_y + item.y;
