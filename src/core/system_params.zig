@@ -227,6 +227,11 @@ pub const Commands = struct {
         return self.buffer.despawn(entity);
     }
 
+    /// Queues despawning every entity of `entities` as one batch (see `CommandBuffer.despawnMany`).
+    pub fn despawnMany(self: Commands, entities: []const world_mod.EntityHandle) !void {
+        return self.buffer.despawnMany(entities);
+    }
+
     /// Queues setting component `T` on `entity`.
     pub fn set(self: Commands, entity: world_mod.EntityHandle, comptime T: type, value: T) !void {
         return self.buffer.set(entity, T, value);

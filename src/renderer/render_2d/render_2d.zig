@@ -22,6 +22,12 @@ pub const Sprite = struct {
     uv_min: [2]f32 = .{ 0.0, 0.0 },
     uv_max: [2]f32 = .{ 1.0, 1.0 },
     layer: i32 = 0,
+    /// Material registered with `Renderer2D.registerMaterial` or `registerMaterialExtension`; zero is the default one.
+    material_id: u64 = 0,
+    /// Free values the material reads as `params`. Sprites with different values draw in separate batches.
+    material_params: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Color the material reads as `tint`.
+    material_tint: graphics.Color = .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 },
 };
 
 pub const Visibility = struct {
@@ -39,6 +45,9 @@ pub const ExtractedSprite = struct {
     uv_min: [2]f32,
     uv_max: [2]f32,
     layer: i32,
+    material_id: u64 = 0,
+    material_params: [4]f32 = .{ 0, 0, 0, 0 },
+    material_tint: graphics.Color = .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 },
 };
 
 pub const Render2DFrame = struct {
@@ -73,7 +82,8 @@ pub const Render2DFrame = struct {
 
 fn lessThanSprite(_: void, a: ExtractedSprite, b: ExtractedSprite) bool {
     if (a.layer != b.layer) return a.layer < b.layer;
-    return a.texture_id < b.texture_id;
+    if (a.texture_id != b.texture_id) return a.texture_id < b.texture_id;
+    return a.material_id < b.material_id;
 }
 
 /// Converts world-space `(wx, wy)` to top-left viewport coordinates.
@@ -85,7 +95,7 @@ pub fn worldToScreen(cam_x: f32, cam_y: f32, zoom_in: f32, viewport_w: f32, view
     };
 }
 
-/// `.render_extract` system: extracts visible sprites and sorts by `(layer, texture_id)`.
+/// `.render_extract` system: extracts visible sprites and sorts by `(layer, texture_id, material_id)`.
 pub fn extract2DSystem(ctx: *engine.SystemContext) !void {
     const frame = ctx.resources.get(Render2DFrame) orelse return;
     frame.clear();
@@ -161,6 +171,9 @@ pub fn extract2DSystem(ctx: *engine.SystemContext) !void {
             .uv_min = s.uv_min,
             .uv_max = s.uv_max,
             .layer = s.layer,
+            .material_id = s.material_id,
+            .material_params = s.material_params,
+            .material_tint = s.material_tint,
         });
     }
 

@@ -107,6 +107,9 @@ pub const BehaviorKind = union(enum) {
         dismiss_on_outside: bool = true,
         match_anchor_width: bool = false,
         window_margin: f32 = 6.0,
+        /// Builds the children each time the popup opens. They are destroyed after it closes.
+        content: ?PopupContent = null,
+        content_state: enum { empty, built, closed } = .empty,
     },
     menu_trigger: struct {
         popup_node: ui_core.UiNodeId,
@@ -212,6 +215,13 @@ pub const WidgetBinding = struct {
 };
 
 /// Frame data handed to synchronization hooks registered with `WidgetManager.addSync`.
+pub const PopupContent = struct {
+    /// Passed to `build`. It must stay valid while the popup exists.
+    context: *anyopaque,
+    /// Adds the children of `popup`. After an error the popup is emptied and the error ends the frame.
+    build: *const fn (context: *anyopaque, tree: *ui_core.UiTree, mgr: *WidgetManager, popup: ui_core.UiNodeId) anyerror!void,
+};
+
 pub const SyncContext = struct {
     tree: *ui_core.UiTree,
     manager: *WidgetManager,
@@ -740,7 +750,7 @@ pub const WidgetManager = struct {
 
         if (input.wasKeyPressed(window.KeyCode.escape)) self.dismissTooltips();
         self.syncTooltips(&rt.tree, dt_ms, down, vw, vh);
-        self.syncPopovers(&rt.tree, vw, vh);
+        try self.syncPopovers(&rt.tree, vw, vh);
         self.syncScrollbars(&rt.tree);
         self.syncModalFocus(&rt.tree);
         self.syncRoles(&rt.tree);
@@ -926,7 +936,7 @@ pub const WidgetManager = struct {
         // Update popovers, tooltips, and scrollbars geometry after state updates.
         if (input.wasKeyPressed(window.KeyCode.escape)) self.dismissTooltips();
         self.syncTooltips(tree, dt_ms, down, viewport_w, viewport_h);
-        self.syncPopovers(tree, viewport_w, viewport_h);
+        try self.syncPopovers(tree, viewport_w, viewport_h);
         self.syncScrollbars(tree);
         self.syncModalFocus(tree);
         self.syncRoles(tree);
@@ -1919,10 +1929,11 @@ pub const WidgetManager = struct {
     }
 
     /// Opens `popup` if needed and focuses its first or last item.
-    fn enterMenu(self: *WidgetManager, tree: *ui_core.UiTree, trigger: ui_core.UiNodeId, group: u32, popup: ui_core.UiNodeId, move: Move) void {
+    fn enterMenu(self: *WidgetManager, tree: *ui_core.UiTree, trigger: ui_core.UiNodeId, group: u32, popup: ui_core.UiNodeId, move: Move) !void {
         const pop_b = self.findByNode(popup) orelse return;
         if (pop_b.behavior != .popover) return;
         if (!pop_b.behavior.popover.open) self.toggleMenu(tree, trigger, group, popup);
+        try self.fillPopup(tree, popup);
         _ = self.focusInGroup(tree, .{ .menu = popup }, null, move);
     }
 
@@ -1951,7 +1962,7 @@ pub const WidgetManager = struct {
     }
 
     /// Opens the context menu of the focused node from the keyboard.
-    fn openContextMenu(self: *WidgetManager, tree: *ui_core.UiTree, idx: usize) void {
+    fn openContextMenu(self: *WidgetManager, tree: *ui_core.UiTree, idx: usize) !void {
         for (self.bindings.items) |*b| {
             if (b.behavior != .popover) continue;
             const pop = &b.behavior.popover;
@@ -1960,8 +1971,11 @@ pub const WidgetManager = struct {
             const r = tree.nodes.items[idx].layout;
             pop.anchor_point = .{ r.x, r.y + r.height };
             pop.open = true;
-            if (tree.resolveId(b.node)) |pi| tree.nodes.items[pi].style.visible = true;
-            _ = self.focusInGroup(tree, .{ .menu = b.node }, null, .first);
+            const popup = b.node;
+            if (tree.resolveId(popup)) |pi| tree.nodes.items[pi].style.visible = true;
+            // Building the content can move the bindings, so `b` is not used after it.
+            try self.fillPopup(tree, popup);
+            _ = self.focusInGroup(tree, .{ .menu = popup }, null, .first);
             return;
         }
     }
@@ -2029,7 +2043,7 @@ pub const WidgetManager = struct {
         if (input.wasKeyPressed(window.KeyCode.menu) or
             (input.modifiers.shift and input.wasKeyPressed(window.KeyCode.f10)))
         {
-            self.openContextMenu(tree, idx);
+            try self.openContextMenu(tree, idx);
             return;
         }
         const b = self.findByNode(fid) orelse return;
@@ -2052,16 +2066,16 @@ pub const WidgetManager = struct {
             .menu_trigger => |mt| {
                 if (mt.submenu_of) |parent_popup| {
                     if (activationPressed(input) or input.wasKeyPressed(window.KeyCode.right)) {
-                        self.enterMenu(tree, fid, 0, mt.popup_node, .first);
+                        try self.enterMenu(tree, fid, 0, mt.popup_node, .first);
                     } else if (moveKey(input, false)) |move| {
                         _ = self.focusInGroup(tree, .{ .menu = parent_popup }, fid, move);
                     }
                 } else if (activationPressed(input)) {
                     self.toggleMenu(tree, fid, mt.menubar_group, mt.popup_node);
                 } else if (input.wasKeyPressed(window.KeyCode.down)) {
-                    self.enterMenu(tree, fid, mt.menubar_group, mt.popup_node, .first);
+                    try self.enterMenu(tree, fid, mt.menubar_group, mt.popup_node, .first);
                 } else if (input.wasKeyPressed(window.KeyCode.up)) {
-                    self.enterMenu(tree, fid, mt.menubar_group, mt.popup_node, .last);
+                    try self.enterMenu(tree, fid, mt.menubar_group, mt.popup_node, .last);
                 }
             },
             .menu_item => |mi| {
@@ -2256,7 +2270,47 @@ pub const WidgetManager = struct {
         }
     }
 
-    fn syncPopovers(self: *WidgetManager, tree: *ui_core.UiTree, vw: f32, vh: f32) void {
+    /// Builds the content of an open popup unless it already has it.
+    fn fillPopup(self: *WidgetManager, tree: *ui_core.UiTree, popup: ui_core.UiNodeId) !void {
+        const pop = &(self.findByNode(popup) orelse return).behavior.popover;
+        const content = pop.content orelse return;
+        if (pop.content_state == .built) return;
+        const idx = tree.resolveId(popup) orelse return;
+        // Reopened before the old content went away: build it again, so that it is never out of date.
+        tree.clearChildren(idx);
+        pop.content_state = .empty;
+        errdefer tree.clearChildren(idx);
+        try content.build(content.context, tree, self, popup);
+        self.findByNode(popup).?.behavior.popover.content_state = .built;
+    }
+
+    /// Fills the popups that opened and empties those that closed. Closed content stays for one more frame, so that the
+    /// nodes named by the events of the choice that closed it are still there when the application reads them.
+    fn syncPopupContent(self: *WidgetManager, tree: *ui_core.UiTree, vw: f32, vh: f32) !void {
+        var filled = false;
+        var i: usize = 0;
+        while (i < self.bindings.items.len) : (i += 1) {
+            const b = &self.bindings.items[i];
+            if (b.behavior != .popover or b.behavior.popover.content == null) continue;
+            const pop = &b.behavior.popover;
+            if (pop.open) {
+                if (pop.content_state == .built) continue;
+                try self.fillPopup(tree, b.node);
+                filled = true;
+            } else switch (pop.content_state) {
+                .empty => {},
+                .built => pop.content_state = .closed,
+                .closed => {
+                    pop.content_state = .empty;
+                    if (tree.resolveId(b.node)) |idx| tree.clearChildren(idx);
+                },
+            }
+        }
+        if (filled) tree.layoutTree(vw, vh);
+    }
+
+    fn syncPopovers(self: *WidgetManager, tree: *ui_core.UiTree, vw: f32, vh: f32) !void {
+        try self.syncPopupContent(tree, vw, vh);
         for (self.bindings.items) |*b| {
             if (b.behavior != .popover) continue;
             const pop = &b.behavior.popover;

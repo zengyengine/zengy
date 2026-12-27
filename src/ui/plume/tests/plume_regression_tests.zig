@@ -1002,3 +1002,67 @@ test "closing a dock tab keeps the visible panel and arrows keep working" {
     try dock.close(panels[2]);
     try testing.expectEqual(panels[1], group.items[group.active]);
 }
+
+const LazyEntries = struct {
+    builds: usize = 0,
+    fail: bool = false,
+    first: ?ui_core.UiNodeId = null,
+
+    fn build(raw: *anyopaque, b: ui_plume.controls.overlays.MenuBuilder) anyerror!void {
+        const self: *LazyEntries = @ptrCast(@alignCast(raw));
+        self.builds += 1;
+        // Enough entries to move the binding list while the menu opens.
+        for (0..64) |i| {
+            const id = try ui_plume.controls.overlays.menuItem(b.tree, b.manager, b.theme, b.menu, "Entry", "entry");
+            if (i == 0) self.first = id;
+        }
+        const sub = try layout.subMenu(b.tree, b.manager, b.theme, b.menu, "More");
+        _ = try ui_plume.controls.overlays.menuItem(b.tree, b.manager, b.theme, sub, "Deep", "deep");
+        if (self.fail) return error.NoEntries;
+    }
+};
+
+test "a menu with lazy content builds its entries on open and drops them after it closes" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.tree.createNode(null, .{ .id = "r", .kind = .panel });
+    const mh = try ui_plume.controls.overlays.menu(f.tree, f.mgr, f.th, root, "File", .higher);
+    var entries: LazyEntries = .{};
+    try ui_plume.controls.overlays.setMenuContent(f.mgr, f.th, mh, .{ .context = &entries, .build = LazyEntries.build });
+    f.tree.layoutTree(800, 600);
+    try f.frame();
+    const closed_nodes = f.tree.nodeCount();
+    try testing.expectEqual(@as(usize, 0), entries.builds);
+
+    // The keyboard opens the menu and lands on an entry that did not exist before.
+    f.focus(mh.trigger.node);
+    try f.press(window.KeyCode.down);
+    try testing.expectEqual(@as(usize, 1), entries.builds);
+    try testing.expect(f.node(entries.first.?).focused);
+    try testing.expect(f.node(mh.popup).layout.height > 0);
+
+    // Choosing an entry closes the menu. The node outlives that frame, for the reader of the event.
+    try f.press(window.KeyCode.enter);
+    try testing.expect(!f.mgr.findByNode(mh.popup).?.behavior.popover.open);
+    try testing.expect(f.tree.resolveId(entries.first.?) != null);
+    f.input.beginFrame();
+    try f.frame();
+    try f.frame();
+    try testing.expect(f.tree.resolveId(entries.first.?) == null);
+    try testing.expectEqual(closed_nodes, f.tree.nodeCount());
+
+    try f.click(mh.trigger.node);
+    try testing.expectEqual(@as(usize, 2), entries.builds);
+    try testing.expect(f.node(mh.popup).children.items.len == 65);
+
+    // A failed build reports its error and leaves the menu empty.
+    try f.press(window.KeyCode.escape);
+    for (0..3) |_| {
+        f.input.beginFrame();
+        try f.frame();
+    }
+    entries.fail = true;
+    try testing.expectError(error.NoEntries, f.click(mh.trigger.node));
+    try testing.expectEqual(closed_nodes, f.tree.nodeCount());
+}

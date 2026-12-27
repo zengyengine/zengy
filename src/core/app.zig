@@ -83,6 +83,11 @@ pub const AppConfig = struct {
     /// capacity; when two systems do not fit (from about 16,000 slots with the default budget) execution is serial, so
     /// raise the budget together with a very large queue. Dynamically allocated event payload bytes are excluded.
     parallel_event_buffer_budget_bytes: usize = scheduler_mod.Scheduler.default_parallel_event_buffer_budget_bytes,
+    /// Decides whether a system error stops the frame; null stops it (see `scheduler.SystemErrorHandler`).
+    system_error_handler: ?scheduler_mod.SystemErrorHandler = null,
+    /// Test aid: runs systems that no constraint orders in a random order drawn from this seed. Null keeps registration
+    /// order. See `Scheduler.setOrderSeed`.
+    system_order_seed: ?u64 = null,
 };
 
 /// Options for `App.runSchedule`.
@@ -270,6 +275,8 @@ pub const App = struct {
         sched.fixed_dt = config.fixed_dt;
         sched.max_fixed_steps = config.max_fixed_steps;
         sched.parallel_event_buffer_budget_bytes = config.parallel_event_buffer_budget_bytes;
+        sched.error_handler = config.system_error_handler;
+        sched.order_seed = config.system_order_seed;
 
         return .{
             .allocator = allocator,

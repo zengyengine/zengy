@@ -96,3 +96,32 @@ test "render_2d extracts hierarchical LocalTransform2D / GlobalTransform2D sprit
     try testing.expectApproxEqAbs(@as(f32, 515.0), sp.screen_x, 1e-3);
     try testing.expectApproxEqAbs(@as(f32, 340.0), sp.screen_y, 1e-3);
 }
+
+test "render_2d carries the sprite material and groups equal materials of one texture" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(scene.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_2d.module());
+    try app.initialize();
+    const materials = [_]u64{ 7, 0, 7, 0 };
+    for (materials, 0..) |material_id, i| {
+        const entity = try app.world.spawn();
+        try app.world.set(entity, scene.Transform2D, .{});
+        try app.world.set(entity, render_2d.Sprite, .{
+            .texture_id = 3,
+            .material_id = material_id,
+            .material_params = .{ @floatFromInt(i), 0, 0, 0 },
+            .material_tint = .{ .r = 0.5, .g = 0, .b = 0, .a = 1 },
+        });
+    }
+    try app.tick(0.016);
+    const items = app.resources.get(render_2d.Render2DFrame).?.items.items;
+    try testing.expectEqual(@as(usize, 4), items.len);
+    for ([_]u64{ 0, 0, 7, 7 }, items) |expected, item| try testing.expectEqual(expected, item.material_id);
+    try testing.expectEqual(@as(f32, 0), items[2].material_params[0]);
+    try testing.expectEqual(@as(f32, 2), items[3].material_params[0]);
+    try testing.expectEqual(@as(f32, 0.5), items[2].material_tint.r);
+}

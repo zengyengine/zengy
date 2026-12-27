@@ -2764,3 +2764,192 @@ test "ComponentRegistry.deinit and UiRuntime.onDestroyHook invoke on_unmount" {
     rt.components.unmountAll(&rt.tree);
     try std.testing.expectEqual(@as(usize, 2), hooks.unmounts);
 }
+
+test "em, rem and rem font sizes follow the font and the root size" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    const root = try tree.createNode(null, .{ .id = "root", .kind = .panel, .style = .{ .padding = 0, .width = 400, .height = 300 } });
+    const box = try tree.createNode(root, .{
+        .id = "box",
+        .kind = .panel,
+        .style = .{ .font_size_px = 20, .width_spec = .{ .em = 3 }, .height_spec = .{ .rem = 2 }, .min_height = 0 },
+    });
+    const text = try tree.createNode(root, .{ .id = "text", .kind = .label, .text = "x", .style = .{ .font_size_rem = 1.5, .width_spec = .{ .em = 1 } } });
+    tree.layoutTree(400, 300);
+    try std.testing.expectApproxEqAbs(@as(f32, 60), tree.nodes.items[box].layout.width, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 32), tree.nodes.items[box].layout.height, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 24), tree.nodes.items[text].layout.width, 1e-3);
+
+    tree.setRootFontSize(20);
+    tree.layoutTree(400, 300);
+    try std.testing.expectApproxEqAbs(@as(f32, 60), tree.nodes.items[box].layout.width, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 40), tree.nodes.items[box].layout.height, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 30), tree.nodes.items[text].layout.width, 1e-3);
+}
+
+test "a fixed node keeps its viewport place while its ancestors scroll, transform and clip" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    const list = try tree.createNode(null, .{
+        .id = "list",
+        .kind = .panel,
+        .scrollable = true,
+        .style = .{ .position = .absolute, .left = 50, .top = 50, .width = 100, .height = 100, .padding = 0, .clip_children = true, .transform = .{ .translate_x = 30, .scale_x = 2, .scale_y = 2 } },
+    });
+    const row = try tree.createNode(list, .{ .id = "row", .kind = .panel, .style = .{ .height = 400, .padding = 0 } });
+    const fixed = try tree.createNode(row, .{
+        .id = "fixed",
+        .kind = .button,
+        .style = .{ .position = .fixed, .right = 10, .bottom = 20, .width = 40, .height = 30, .bg_color = .{ .r = 1, .g = 0, .b = 0 } },
+    });
+    tree.nodes.items[list].scroll_y = 120;
+    tree.layoutTree(800, 600);
+    const r = tree.nodes.items[fixed].layout;
+    try std.testing.expectEqual(ui_core.Rect{ .x = 750, .y = 550, .width = 40, .height = 30 }, r);
+    // It does not take room in the flow of its parent, and it is hit outside the parent.
+    try std.testing.expectEqual(@as(f32, 400), tree.nodes.items[list].content_height);
+    try std.testing.expectEqual(@as(?usize, fixed), tree.hitTest(760, 560));
+    try std.testing.expectEqual(@as(f32, 1), tree.computeAccumulatedTransform(fixed).scale_x);
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(std.testing.allocator);
+    try tree.paint(std.testing.allocator, &cmds);
+    var depth: usize = 0;
+    var seen = false;
+    for (cmds.items) |cmd| switch (cmd) {
+        .clip_push => depth += 1,
+        .clip_pop => depth -= 1,
+        .rect => |rect| if (rect.color.r == 1) {
+            seen = true;
+            try std.testing.expectEqual(@as(usize, 0), depth);
+            try std.testing.expectEqual(@as(f32, 750), rect.x);
+        },
+        else => {},
+    };
+    try std.testing.expect(seen);
+
+    tree.setVisibility(row, false);
+    try std.testing.expect(tree.hitTest(760, 560) != fixed);
+}
+
+test "rich text places images and child nodes on the line" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    const text = try tree.createNode(null, .{
+        .id = "text",
+        .kind = .label,
+        .rich_text = true,
+        .text = "ab[image=7 30x40]cd[node=chip]\n[image=9]",
+        .style = .{ .position = .absolute, .left = 0, .top = 0, .width = 400, .padding = 0, .min_height = 0, .font_scale = 2 },
+    });
+    const chip = try tree.createNode(text, .{ .id = "chip", .kind = .button, .style = .{ .position = .in_text, .width = 50, .height = 20, .min_height = 0 } });
+    tree.layoutTree(800, 600);
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(std.testing.allocator);
+    try tree.paint(std.testing.allocator, &cmds);
+    var images: [2]@FieldType(graphics.DrawCommand, "image") = undefined;
+    var texts: [2]@FieldType(graphics.DrawCommand, "text") = undefined;
+    var image_count: usize = 0;
+    var text_count: usize = 0;
+    for (cmds.items) |cmd| switch (cmd) {
+        .image => |im| {
+            images[image_count] = im;
+            image_count += 1;
+        },
+        .text => |t| {
+            texts[text_count] = t;
+            text_count += 1;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 2), image_count);
+    try std.testing.expectEqual(@as(usize, 2), text_count);
+    // Text is 16 high at scale 2. The first line is as high as the image, and the rest is centered on it.
+    const two_letters = images[0].x;
+    try std.testing.expect(two_letters > 0);
+    try std.testing.expectEqual(@as(f32, 12), texts[0].y);
+    try std.testing.expectEqual(two_letters + 30, texts[1].x);
+    const at = tree.nodes.items[chip].layout;
+    try std.testing.expectApproxEqAbs(two_letters * 2 + 30, at.x, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 10), at.y, 1e-3);
+    try std.testing.expectEqual(@as(?usize, chip), tree.hitTest(at.x + 5, at.y + 5));
+    try std.testing.expectEqual(@as(f32, 44), images[1].y);
+    try std.testing.expectEqual(@as(f32, 16), images[1].height);
+    try std.testing.expectEqual(@as(f32, 60), tree.nodes.items[text].layout.height);
+
+    // Bad markup stays text.
+    var it: ui_core.rich_text.Iterator = .{ .input = "[image=x][image=1 2]" };
+    try std.testing.expectEqualStrings("[image=x][image=1 2]", it.next().?.text.slice);
+    try std.testing.expectEqual(@as(?ui_core.rich_text.RichTextSpan, null), it.next());
+}
+
+test "rich text wraps between words and keeps its colors, images and height" {
+    const a = std.testing.allocator;
+    var tree = ui_core.UiTree.init(a);
+    defer tree.deinit();
+    // Each character is 6 wide.
+    tree.measure_text_with_font_fn = struct {
+        fn width(_: ?*anyopaque, _: u64, text: []const u8, scale: f32) f32 {
+            return @as(f32, @floatFromInt(std.unicode.utf8CountCodepoints(text) catch text.len)) * 6 * scale;
+        }
+    }.width;
+    const Line = struct { y: f32, text: []const u8 };
+    const cases = [_]struct { text: []const u8, letters: f32, lines: []const Line }{
+        // Lines are 8 high with 2 between them.
+        .{ .text = "one two six", .letters = 7, .lines = &.{ .{ .y = 0, .text = "one two" }, .{ .y = 10, .text = "six" } } },
+        // A word of two colors stays whole.
+        .{ .text = "one tw[color=#FF0000]o[/color] six", .letters = 5, .lines = &.{ .{ .y = 0, .text = "one" }, .{ .y = 10, .text = "tw" }, .{ .y = 10, .text = "o" }, .{ .y = 20, .text = "six" } } },
+        // A word that is too long is cut, and always by whole characters.
+        .{ .text = "açãoaçã", .letters = 4, .lines = &.{ .{ .y = 0, .text = "ação" }, .{ .y = 10, .text = "açã" } } },
+        // A space at the end of a line passes the edge instead of starting an empty line.
+        .{ .text = "one \ntwo ", .letters = 3, .lines = &.{ .{ .y = 0, .text = "one " }, .{ .y = 10, .text = "two " } } },
+        .{ .text = "one [color=#FF0000] [/color]", .letters = 3, .lines = &.{ .{ .y = 0, .text = "one " }, .{ .y = 0, .text = " " } } },
+        // An image goes to the next line when it does not fit, and makes it higher.
+        .{ .text = "ab[image=1 8x18]", .letters = 2, .lines = &.{.{ .y = 0, .text = "ab" }} },
+    };
+    for (cases) |case| {
+        const node = try tree.createNode(null, .{
+            .id = "text",
+            .kind = .label,
+            .rich_text = true,
+            .text = case.text,
+            .style = .{ .position = .absolute, .left = 0, .top = 0, .width = case.letters * 6, .padding = 0, .min_height = 0, .font_scale = 1, .text_overflow = .wrap },
+        });
+        defer tree.removeSubtree(node);
+        tree.layoutTree(800, 600);
+        var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+        defer cmds.deinit(a);
+        try tree.paint(a, &cmds);
+        var line: usize = 0;
+        var last: f32 = 0;
+        for (cmds.items) |cmd| switch (cmd) {
+            .text => |t| {
+                try std.testing.expectEqualStrings(case.lines[line].text, t.content);
+                try std.testing.expectEqual(case.lines[line].y, t.y);
+                last = t.y + 8;
+                line += 1;
+            },
+            .image => |image| {
+                try std.testing.expectEqual([2]f32{ 0, 10 }, [2]f32{ image.x, image.y });
+                last = image.y + image.height;
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(case.lines.len, line);
+        try std.testing.expectEqual(last, tree.nodes.items[node].layout.height);
+    }
+}
+
+test "elliptical radii reach the draw command and scale with the UI" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    tree.ui_scale = 2;
+    _ = try tree.createNode(null, .{ .id = "e", .kind = .panel, .style = .{ .width = 80, .height = 40, .corner_radii = @splat(20), .corner_radii_y = @splat(5) } });
+    tree.layoutTree(800, 600);
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(std.testing.allocator);
+    try tree.paint(std.testing.allocator, &cmds);
+    try std.testing.expectEqual(@as(f32, 40), cmds.items[0].rounded_rect.corner_radii[0]);
+    try std.testing.expectEqual(@as(f32, 10), cmds.items[0].rounded_rect.corner_radii_y.?[0]);
+}

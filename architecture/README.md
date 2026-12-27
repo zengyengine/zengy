@@ -20,6 +20,7 @@ This directory holds the living architectural specification, system inventory, m
 - [implementation-tracking.md](./implementation-tracking.md) — Current 0.4 continuation evidence, SHAs, validation and explicit remaining gates.
 - [Consumer Smoke Fixture (`tests/integration/architecture-consumer/`)](../tests/integration/architecture-consumer/README.md) — **A00.4** Standalone external package/consumer smoke fixture wired into `test-core`.
 - [platform-0.5.md](./platform-0.5.md) — Window, input and audio provider changes in 0.5, with migration notes.
+- [engine-0.5.md](./engine-0.5.md) — ECS, scheduler, scene, camera, 2D, texture and UI additions in 0.5, with migration notes.
 
 ### Architecture Decision Records (ADRs)
 

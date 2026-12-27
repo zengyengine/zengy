@@ -62,6 +62,9 @@ pub const StorageTextureFormat = enum {
     bgra8_unorm,
 };
 
+/// Shape of the texture that a `sampled_texture` binding takes: the WGSL type without its `texture_` prefix.
+pub const TextureDimension = enum { d2, d2_array, cube, cube_array, d3 };
+
 /// Explicit shader binding metadata; binding numbers must be unique per group.
 pub const BindingDesc = struct {
     group: u32,
@@ -71,6 +74,8 @@ pub const BindingDesc = struct {
     visibility: ShaderVisibility = .{ .vertex = true, .fragment = true },
     texture_format: ?StorageTextureFormat = null,
     access: ?StorageAccess = null,
+    /// For `sampled_texture`. A bound texture of another shape counts as missing.
+    texture_dimension: TextureDimension = .d2,
 };
 
 /// Resource binding kind used when uploading or binding per-material custom resources.
@@ -469,6 +474,7 @@ pub const MaterialSpecializationKey = struct {
             bh.update(std.mem.asBytes(&b.visibility.vertex));
             bh.update(std.mem.asBytes(&b.visibility.fragment));
             bh.update(std.mem.asBytes(&b.visibility.compute));
+            bh.update(std.mem.asBytes(&@backingInt(b.texture_dimension)));
         }
         return .{
             .vertex_shader_id = mat_desc.shaders.vertex.id,

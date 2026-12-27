@@ -1081,6 +1081,13 @@ pub const Registry = struct {
         return false;
     }
 
+    /// Whether a registered relation has a target policy other than `.detach`. When false, no despawn cascades or is refused.
+    pub fn hasTargetPolicies(self: *const Registry) bool {
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| if (entry.target_policy != .detach) return true;
+        return false;
+    }
+
     /// Computes everything that despawning `root` removes under the target policies, and writes it to `out`: `root`
     /// first, then the sources that `.cascade` pulls in, each once, in discovery order. The cascade is transitive and
     /// terminates on cycles. Only plans: no edge, entity or mark changes, so a failed plan leaves the World unchanged.

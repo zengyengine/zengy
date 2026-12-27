@@ -161,9 +161,7 @@ pub fn addDespawnOnEnterSystem(app: *engine.App, comptime StateEnum: type, compt
     const Marker = DespawnOnEnter(StateEnum, expected);
     const run = struct {
         fn execute(ctx: *engine.SystemContext) !void {
-            var query = try ctx.query(.{ .read = .{Marker} });
-            defer query.deinit();
-            while (query.next()) |row| try ctx.commands.despawn(row.entity);
+            try ctx.commands.despawnAll(ctx.world, .{ .read = .{Marker} });
         }
     }.execute;
     try app.addSystem(.{
@@ -181,9 +179,7 @@ pub fn addDespawnOnExitSystem(app: *engine.App, comptime StateEnum: type, compti
     const Marker = DespawnOnExit(StateEnum, expected);
     const run = struct {
         fn execute(ctx: *engine.SystemContext) !void {
-            var query = try ctx.query(.{ .read = .{Marker} });
-            defer query.deinit();
-            while (query.next()) |row| try ctx.commands.despawn(row.entity);
+            try ctx.commands.despawnAll(ctx.world, .{ .read = .{Marker} });
         }
     }.execute;
     try app.addSystem(.{

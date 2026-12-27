@@ -512,7 +512,7 @@ const sample_theme =
     \\    "button": {
     \\      "radius": 8, "padding": [1, 2, 3, 4], "width": "50%",
     \\      "hover": { "bg": "token.button_primary_bg", "shadow": { "offset_y": -2, "color": "$brand" } },
-    \\      "disabled": { "opacity": 0.4 }
+    \\      "disabled": { "opacity": 0.4, "width": "1.5rem" }
     \\    }
     \\  },
     \\  "classes": { "danger": { "text_input": { "border": "$brand", "width": { "grow": 2 } } } }
@@ -546,6 +546,7 @@ test "a theme file sets every section and survives saving and loading" {
     try testing.expectEqual(@as(?f32, 8), rule.normal.radius);
     try testing.expectEqual(@as(f32, 4), rule.normal.padding.?.left);
     try testing.expectEqual(brand, rule.hover.shadow.?.color);
+    try testing.expectEqual(@as(?ui_core.SizeSpec, .{ .rem = 1.5 }), rule.disabled.width);
     try testing.expect(sheet.rule(ui_plume.style.nameHash("danger"), .text_input) != null);
 
     var text: std.Io.Writer.Allocating = .init(testing.allocator);

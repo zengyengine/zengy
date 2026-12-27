@@ -170,6 +170,12 @@ pub const GltfGpuAdapter = struct {
             return 0;
         };
 
+        if (graphics.texture_data.isContainer(bytes)) {
+            return self.graphics_svc.textures.createFromContainer(device, bytes, is_srgb) catch |err| {
+                std.log.warn("Failed to load compressed glTF image (name={s}, uri={s}): {s}", .{ img.name orelse "<unnamed>", img.uri orelse "<embedded>", @errorName(err) });
+                return 0;
+            };
+        }
         const decoded = hdr_decode.decodeImageForUpload(self.graphics_svc.textures.allocator, bytes) catch |err| {
             std.log.warn(
                 "Failed to decode glTF image (name={s}, mime={s}, uri={s}, color_space={s}): {s}",

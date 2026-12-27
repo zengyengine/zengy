@@ -155,7 +155,7 @@ pub const Batcher = struct {
             const first = self.mark();
             try tess.appendTexturedQuadVertices(&self.vertices, self.allocator, q);
             const slot: TextureSlot = if (q.texture == 0) .white else .{ .user = q.texture };
-            try self.flush(slot, q.scissor, .{}, first, 6);
+            try self.flush(slot, q.scissor, .{ .id = q.material_id, .params = q.material_params, .tint = q.material_tint }, first, 6);
         }
 
         for (commands) |cmd| switch (cmd) {
@@ -247,6 +247,7 @@ pub const Batcher = struct {
                     rr.border_color,
                     scale4(rr.border_widths, dpi),
                     scale4(rr.corner_radii, dpi),
+                    if (rr.corner_radii_y) |ry| scale4(ry, dpi) else null,
                 );
                 try self.flush(.white, active, .{ .id = rr.material_id, .params = rr.material_params, .tint = rr.material_tint }, first, self.added(first));
             },
@@ -262,6 +263,7 @@ pub const Batcher = struct {
                     gr.kind,
                     gr.stops,
                     scale4(gr.corner_radii, dpi),
+                    if (gr.corner_radii_y) |ry| scale4(ry, dpi) else null,
                 );
                 try self.flush(.white, active, .{}, first, self.added(first));
             },

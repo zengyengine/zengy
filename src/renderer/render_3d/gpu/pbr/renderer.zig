@@ -2584,7 +2584,7 @@ pub const PbrRenderer = struct {
                 }
             }
 
-            const base_entry = store.get(mat.base_color_tex);
+            const base_entry = store.get2d(mat.base_color_tex);
             const base_view = if (base_entry) |e| e.view else g.white.view;
             if (using_custom_layout) {
                 const g2 = try self.resolveCustomGroup2Shadow(g, groups, store, custom_bindings_hash, custom_bindings, custom_resources, dcd.resources_start, base_view);
@@ -2749,7 +2749,7 @@ pub const PbrRenderer = struct {
             else
                 null;
             const sc_base_view = if (sc_mat_opt) |m|
-                (if (store.get(m.base_color_tex)) |e| e.view else g.white.view)
+                (if (store.get2d(m.base_color_tex)) |e| e.view else g.white.view)
             else
                 g.white.view;
             if (sc_custom_pipe != null) {
@@ -3047,12 +3047,13 @@ pub const PbrRenderer = struct {
                 }
             },
             .sampled_texture => {
+                const white = g.whiteView(b.texture_dimension);
                 const view = if (crb) |c| blk: {
-                    if (c.texture_id == 0) break :blk g.white.view;
-                    if (store.get(c.texture_id)) |e| break :blk e.view;
-                    if (c.allow_fallback) break :blk g.white.view;
+                    if (c.texture_id == 0) break :blk white;
+                    if (customTexture(store, c.texture_id, b)) |view| break :blk view;
+                    if (c.allow_fallback) break :blk white;
                     return error.MissingCustomTexture;
-                } else g.white.view;
+                } else white;
                 try entries.append(self.allocator, .{ .binding = b.binding, .resource = .{ .texture_view = view } });
                 try key_parts.append(self.allocator, frame_res.bits(view));
             },
@@ -3073,7 +3074,7 @@ pub const PbrRenderer = struct {
             .storage_texture => {
                 const view = if (crb) |c| blk: {
                     if (c.texture_id != 0) {
-                        if (store.get(c.texture_id)) |e| break :blk e.view;
+                        if (store.get2d(c.texture_id)) |e| break :blk e.view;
                     }
                     if (c.allow_fallback) break :blk g.exposure.view;
                     return error.MissingCustomStorageTexture;
@@ -3082,6 +3083,19 @@ pub const PbrRenderer = struct {
                 try key_parts.append(self.allocator, frame_res.bits(view));
             },
         }
+    }
+
+    /// View of a texture for a custom binding, or null when it is missing or has another shape.
+    fn customTexture(store: *const graphics.textures.TextureStore, id: u64, binding: materials.BindingDesc) ?gpu.TextureViewHandle {
+        const entry = store.get(id) orelse return null;
+        const shape: graphics.texture_data.Shape = switch (binding.texture_dimension) {
+            .d2 => .d2,
+            .d2_array => .d2_array,
+            .cube => .cube,
+            .cube_array => .cube_array,
+            .d3 => .d3,
+        };
+        return if (entry.shape == shape) entry.view else null;
     }
 
     fn resolveCustomGroup0(
@@ -3710,8 +3724,8 @@ pub const PbrRenderer = struct {
                         .gpu_buffer => |bh| .{ .buffer = .{ .buffer = bh } },
                         .texture_view => |vh| .{ .texture_view = vh },
                         .sampler => |sh| .{ .sampler = sh },
-                        .sampled_texture => |tid| .{ .texture_view = if (tid != 0) (if (store.get(tid)) |e| e.view else g.white.view) else g.white.view },
-                        .storage_texture => |tid| .{ .texture_view = if (tid != 0) (if (store.get(tid)) |e| e.view else g.exposure.view) else g.exposure.view },
+                        .sampled_texture => |tid| .{ .texture_view = customTexture(store, tid, b) orelse g.whiteView(b.texture_dimension) },
+                        .storage_texture => |tid| .{ .texture_view = if (tid != 0) (if (store.get2d(tid)) |e| e.view else g.exposure.view) else g.exposure.view },
                         .sampler_id => |sid| .{ .sampler = try resolveCustomSampler(g, .{ .group = g_idx, .binding = b.binding, .kind = .sampler, .sampler_id = sid, .allow_fallback = true }) },
                         .uniform_bytes => |ub| if (ub.ubo_size > 0 and self.custom_ubo != null)
                             .{ .buffer = .{ .buffer = self.custom_ubo.?, .offset = ub.ubo_offset, .size = ub.ubo_size } }
@@ -3719,7 +3733,7 @@ pub const PbrRenderer = struct {
                             .{ .buffer = .{ .buffer = g.dummy_ubo, .offset = 0, .size = @max(b.min_size, 16) } },
                     } else switch (b.kind) {
                         .uniform_buffer => .{ .buffer = .{ .buffer = g.dummy_ubo, .offset = 0, .size = @max(b.min_size, 16) } },
-                        .sampled_texture => .{ .texture_view = g.white.view },
+                        .sampled_texture => .{ .texture_view = g.whiteView(b.texture_dimension) },
                         .sampler => .{ .sampler = g.material },
                         .read_only_storage_buffer, .storage_buffer => .{ .buffer = .{ .buffer = g.dummy_sbo } },
                         .storage_texture => .{ .texture_view = g.exposure.view },
@@ -4362,7 +4376,7 @@ pub const PbrRenderer = struct {
         var previous_probe_score: f32 = -1;
         for (self.frame_data.reflection_probes[0..pr_count], 0..) |pr, i| {
             if (pr.environment_texture == 0 or !std.math.isFinite(pr.intensity) or pr.intensity <= 0) continue;
-            const entry = input.textures.get(pr.environment_texture) orelse continue;
+            const entry = input.textures.get2d(pr.environment_texture) orelse continue;
             const cam = self.frame_data.camera_position;
             const dx = cam[0] - pr.position[0];
             const dy = cam[1] - pr.position[1];
@@ -4381,13 +4395,13 @@ pub const PbrRenderer = struct {
         if (previous_probe) |i| {
             if (best_probe_score < previous_probe_score * 1.15) {
                 authored_probe = i;
-                probe_view = input.textures.get(self.frame_data.reflection_probes[i].environment_texture).?.view;
+                probe_view = input.textures.get2d(self.frame_data.reflection_probes[i].environment_texture).?.view;
             }
         }
         self.previous_probe_texture = if (authored_probe) |i| self.frame_data.reflection_probes[i].environment_texture else 0;
         for (0..pr_count) |i| {
             const pr = self.frame_data.reflection_probes[i];
-            const available_mips = if (input.textures.get(pr.environment_texture)) |entry| @max(entry.mip_levels, 1) else 1;
+            const available_mips = if (input.textures.get2d(pr.environment_texture)) |entry| @max(entry.mip_levels, 1) else 1;
             cl_lights.probes[i] = .{
                 .pos_int = .{ pr.position[0], pr.position[1], pr.position[2], pr.intensity },
                 .half_blend = .{ pr.half_extents[0], pr.half_extents[1], pr.half_extents[2], pr.blend_distance },
@@ -6041,11 +6055,11 @@ pub const PbrRenderer = struct {
                     active_pipe = want;
                 }
                 const store = input.textures;
-                const base_v = if (store.get(mat.base_color_tex)) |e| e.view else g.white.view;
-                const norm_v = if (store.get(mat.normal_tex)) |e| e.view else g.flat_normal.view;
-                const mr_v = if (store.get(mat.metallic_roughness_tex)) |e| e.view else g.white.view;
-                const ao_v = if (store.get(mat.ao_tex)) |e| e.view else g.white.view;
-                const em_v = if (store.get(mat.emissive_tex)) |e| e.view else g.white.view;
+                const base_v = if (store.get2d(mat.base_color_tex)) |e| e.view else g.white.view;
+                const norm_v = if (store.get2d(mat.normal_tex)) |e| e.view else g.flat_normal.view;
+                const mr_v = if (store.get2d(mat.metallic_roughness_tex)) |e| e.view else g.white.view;
+                const ao_v = if (store.get2d(mat.ao_tex)) |e| e.view else g.white.view;
+                const em_v = if (store.get2d(mat.emissive_tex)) |e| e.view else g.white.view;
                 const custom_slot = if (is_custom and entry.index < self.custom_slots.items.len) self.custom_slots.items[entry.index] else CustomUniformSlot{};
                 const mat_group = if (is_custom and custom_bindings.len == 0)
                     try groups.get(frame_res.key(&.{

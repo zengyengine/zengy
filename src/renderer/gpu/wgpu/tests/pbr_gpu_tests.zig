@@ -1503,6 +1503,58 @@ test "custom material: 128-byte uniform buffer renders expected color and caches
     try std.testing.expectEqual(@as(usize, 1), f.renderer.custom_pipelines.count());
 }
 
+test "custom material: a cube map binding samples a cube map and falls back to white for another shape" {
+    const a = std.testing.allocator;
+    var f = try Fixture.init(a);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(a, 2.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 0.5, 3.2 }, 1.0);
+    data.directional_lights = &sun;
+
+    const wgsl =
+        \\struct FragOut {
+        \\    @location(0) color: vec4<f32>,
+        \\    @location(1) motion: vec4<f32>,
+        \\}
+        \\@group(0) @binding(4) var sky: texture_cube<f32>;
+        \\@group(0) @binding(5) var sky_sampler: sampler;
+        \\@fragment
+        \\fn main(@location(0) v_world_pos: vec3<f32>) -> FragOut {
+        \\    return FragOut(textureSampleLevel(sky, sky_sampler, vec3<f32>(0.0, 1.0, 0.0), 0.0), vec4<f32>(0.0));
+        \\}
+    ;
+    // The +Y face is green and the others are red.
+    var texels: [6 * 4]u8 = undefined;
+    for (0..6) |face| texels[face * 4 ..][0..4].* = if (face == 2) .{ 0, 255, 0, 255 } else .{ 255, 0, 0, 255 };
+    var sky: graphics.texture_data.TextureData = .{ .format = .rgba8_unorm, .shape = .cube, .width = 1, .height = 1, .layers = 6, .level_count = 1, .bytes = &texels };
+    const sky_id = try f.textures.create(f.g, &sky, false);
+    const flat_id = try f.textures.createRgba8(f.g, 1, 1, &.{ 255, 0, 0, 255 }, false);
+
+    const bindings = [_]render_3d.materials.BindingDesc{
+        .{ .group = 0, .binding = 4, .kind = .sampled_texture, .texture_dimension = .cube },
+        .{ .group = 0, .binding = 5, .kind = .sampler },
+    };
+    for ([_]u64{ sky_id, flat_id }, [_][3]bool{ .{ false, true, false }, .{ true, true, true } }) |id, lit| {
+        const resources = [_]render_3d.materials.CustomResourceBinding{
+            .{ .group = 0, .binding = 4, .kind = .sampled_texture, .texture_id = id, .allow_fallback = true },
+            .{ .group = 0, .binding = 5, .kind = .sampler, .allow_fallback = true },
+        };
+        try backend.beginPbrFrame(backend.ctx, &data);
+        backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x5678, 0xCBE0, .{}, &.{}, null, wgsl);
+        backend.setCustomBindings.?(backend.ctx, &bindings, &resources);
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), math3d.Mat4.identity().m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+        const pixels = try f.renderFrame(64, 64, .rgba8_unorm);
+        defer a.free(pixels);
+        const color = px(pixels, 64, 32, 32);
+        errdefer std.debug.print("center {any}\n", .{color});
+        // Tone mapping brightens the dark channels.
+        for (lit, color[0..3]) |on, value| try std.testing.expect(if (on) value > 180 else value < 120);
+    }
+}
+
 test "custom material: mixed 512-byte and 32-byte uniforms and resize with prepass copies succeed" {
     var f = try Fixture.init(std.testing.allocator);
     defer f.deinit();
