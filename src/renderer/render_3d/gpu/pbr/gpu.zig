@@ -61,35 +61,52 @@ fn expectBalanced(source: []const u8) !void {
     try std.testing.expectEqual([3]i32{ 0, 0, 0 }, depth);
 }
 
+/// Returns `text` with CRLF line endings replaced by LF. Windows checkouts with `core.autocrlf` carry CRLF
+/// into embedded shader text, and the layout checks below search for LF-delimited blocks.
+fn lfText(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+    return std.mem.replaceOwned(u8, allocator, text, "\r\n", "\n");
+}
+
 test "morph vertex shaders keep the skinned interface and morph before skinning" {
     // CPU-side checks only; the WGSL itself is compiled by the device when the first morph draw creates it.
-    try expectBalanced(sh.pbr_skinned_morph_vs);
-    try expectBalanced(sh.shadow_skinned_morph_vs);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pbr_vs = try lfText(a, sh.pbr_vs);
+    const pbr_skinned_vs = try lfText(a, sh.pbr_skinned_vs);
+    const pbr_skinned_morph_vs = try lfText(a, sh.pbr_skinned_morph_vs);
+    const shadow_vs = try lfText(a, sh.shadow_vs);
+    const shadow_skinned_vs = try lfText(a, sh.shadow_skinned_vs);
+    const shadow_skinned_morph_vs = try lfText(a, sh.shadow_skinned_morph_vs);
+    const pbr_instanced_vs = try lfText(a, sh.pbr_instanced_vs);
+
+    try expectBalanced(pbr_skinned_morph_vs);
+    try expectBalanced(shadow_skinned_morph_vs);
 
     // Same varyings as the skinned shader, so the morph pipelines pair with the unchanged PBR fragment shaders.
     try std.testing.expectEqualStrings(
-        try blockOf(sh.pbr_skinned_vs, "struct VertexOutput {"),
-        try blockOf(sh.pbr_skinned_morph_vs, "struct VertexOutput {"),
+        try blockOf(pbr_skinned_vs, "struct VertexOutput {"),
+        try blockOf(pbr_skinned_morph_vs, "struct VertexOutput {"),
     );
     try std.testing.expectEqualStrings(
-        try blockOf(sh.shadow_skinned_vs, "struct VertexOutput {"),
-        try blockOf(sh.shadow_skinned_morph_vs, "struct VertexOutput {"),
+        try blockOf(shadow_skinned_vs, "struct VertexOutput {"),
+        try blockOf(shadow_skinned_morph_vs, "struct VertexOutput {"),
     );
     // The uniform block extends the skinned one by the trailing `morph_info` that `layout.PbrVertUniforms` ends with.
-    const base_uniforms = try blockOf(sh.pbr_skinned_vs, "struct PbrVertUniforms {");
-    const morph_uniforms = try blockOf(sh.pbr_skinned_morph_vs, "struct PbrVertUniforms {");
+    const base_uniforms = try blockOf(pbr_skinned_vs, "struct PbrVertUniforms {");
+    const morph_uniforms = try blockOf(pbr_skinned_morph_vs, "struct PbrVertUniforms {");
     try std.testing.expect(std.mem.startsWith(u8, morph_uniforms, base_uniforms[0 .. base_uniforms.len - 2]));
     try std.testing.expect(std.mem.indexOf(u8, morph_uniforms, "morph_info: vec4<u32>") != null);
     try std.testing.expectEqual(@as(usize, 576), @offsetOf(layout.PbrVertUniforms, "morph_info"));
     try std.testing.expectEqual(@as(usize, 592), @sizeOf(layout.PbrVertUniforms));
     // The depth uniform block keeps the 80-byte skinned layout; skin_info.zw carry the morph weight range.
-    inline for (.{ sh.shadow_skinned_vs, sh.shadow_skinned_morph_vs }) |src| {
+    inline for (.{ shadow_skinned_vs, shadow_skinned_morph_vs }) |src| {
         const block = try blockOf(src, "struct ShadowSkinnedUniforms {");
         try std.testing.expect(std.mem.indexOf(u8, block, "light_mvp: mat4x4<f32>,\n    skin_info: vec4<u32>,") != null);
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, block, ": "));
     }
 
-    inline for (.{ sh.pbr_skinned_morph_vs, sh.shadow_skinned_morph_vs }) |src| {
+    inline for (.{ pbr_skinned_morph_vs, shadow_skinned_morph_vs }) |src| {
         try std.testing.expect(std.mem.indexOf(u8, src, "@group(1) @binding(2)") != null);
         try std.testing.expect(std.mem.indexOf(u8, src, "@group(1) @binding(3)") != null);
         try std.testing.expect(std.mem.indexOf(u8, src, "var<storage, read> morph_deltas: array<vec4<f32>>;") != null);
@@ -97,13 +114,13 @@ test "morph vertex shaders keep the skinned interface and morph before skinning"
         try std.testing.expect(std.mem.indexOf(u8, src, "@builtin(vertex_index) vertex_index: u32") != null);
     }
     // Displacements are added to the bind-pose attributes, then skinned.
-    const lit_main = sh.pbr_skinned_morph_vs[std.mem.indexOf(u8, sh.pbr_skinned_morph_vs, "@vertex").?..];
+    const lit_main = pbr_skinned_morph_vs[std.mem.indexOf(u8, pbr_skinned_morph_vs, "@vertex").?..];
     try std.testing.expect(std.mem.indexOf(u8, lit_main, "applyMorphTargets(vertex_index").? <
         std.mem.indexOf(u8, lit_main, "computeSkinMatrix(global.skin_info.x").?);
     try std.testing.expect(std.mem.indexOf(u8, lit_main, "skin_mat * vec4<f32>(morphed.position, 1.0)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sh.shadow_skinned_morph_vs, "skinPosition(morphPosition(vertex_index, in_pos)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shadow_skinned_morph_vs, "skinPosition(morphPosition(vertex_index, in_pos)") != null);
     // The base shaders, used by every mesh without morph targets, do not reference the morph bindings.
-    inline for (.{ sh.pbr_vs, sh.pbr_skinned_vs, sh.shadow_vs, sh.shadow_skinned_vs, sh.pbr_instanced_vs }) |src| {
+    inline for (.{ pbr_vs, pbr_skinned_vs, shadow_vs, shadow_skinned_vs, pbr_instanced_vs }) |src| {
         try std.testing.expect(std.mem.indexOf(u8, src, "morph") == null);
     }
 }

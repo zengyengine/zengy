@@ -1718,7 +1718,6 @@ test "UiRuntime init, step, and paint" {
     try std.testing.expect(cmds.items.len > 0);
 }
 
-
 test "UiSurfaceRegistry lifecycle, resize, and mapPlanarUvToLocal" {
     var reg = ui_core.surface.UiSurfaceRegistry.init(std.testing.allocator);
     defer reg.deinit();

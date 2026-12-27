@@ -40,19 +40,19 @@ pub const Status = enum(i32) {
 };
 
 /// C-ABI `i32` status code constant for `Status.ok`.
-pub const OK: i32 = @intFromEnum(Status.ok);
+pub const OK: i32 = @backingInt(Status.ok);
 /// C-ABI `i32` status code constant for `Status.failed`.
-pub const FAILED: i32 = @intFromEnum(Status.failed);
+pub const FAILED: i32 = @backingInt(Status.failed);
 /// C-ABI `i32` status code constant for `Status.unsupported`.
-pub const UNSUPPORTED: i32 = @intFromEnum(Status.unsupported);
+pub const UNSUPPORTED: i32 = @backingInt(Status.unsupported);
 /// C-ABI `i32` status code constant for `Status.invalid_handle`.
-pub const INVALID_HANDLE: i32 = @intFromEnum(Status.invalid_handle);
+pub const INVALID_HANDLE: i32 = @backingInt(Status.invalid_handle);
 /// C-ABI `i32` status code constant for `Status.already_attached`.
-pub const ALREADY_ATTACHED: i32 = @intFromEnum(Status.already_attached);
+pub const ALREADY_ATTACHED: i32 = @backingInt(Status.already_attached);
 /// C-ABI `i32` status code constant for `Status.invalid_owner`.
-pub const INVALID_OWNER: i32 = @intFromEnum(Status.invalid_owner);
+pub const INVALID_OWNER: i32 = @backingInt(Status.invalid_owner);
 /// C-ABI `i32` status code constant for `Status.incomplete_vtable`.
-pub const INCOMPLETE_VTABLE: i32 = @intFromEnum(Status.incomplete_vtable);
+pub const INCOMPLETE_VTABLE: i32 = @backingInt(Status.incomplete_vtable);
 
 /// Return code for `ZengyPhysicsApi.raycast` / `shape_cast` when no hit occurred (`0` = hit, `1` = miss, `< 0` = error).
 pub const QUERY_MISS: i32 = 1;
@@ -1774,10 +1774,10 @@ pub fn vtableFor(comptime B: type) *const Backend {
                     .entity_b = @bitCast(target_slice[i].entity_b),
                     .collider_entity_a = @bitCast(target_slice[i].collider_entity_a),
                     .collider_entity_b = @bitCast(target_slice[i].collider_entity_b),
-                    .phase = @intFromEnum(target_slice[i].phase),
+                    .phase = @backingInt(target_slice[i].phase),
                     .is_sensor = @intFromBool(target_slice[i].is_sensor),
                     .has_impulse = @intFromBool(target_slice[i].has_impulse),
-                    .kind = @intFromEnum(target_slice[i].kind),
+                    .kind = @backingInt(target_slice[i].kind),
                     .normal = target_slice[i].normal,
                     .point = target_slice[i].point,
                     .penetration_depth = target_slice[i].penetration_depth,

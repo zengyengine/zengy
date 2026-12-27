@@ -91,10 +91,10 @@ pub const Mat4 = struct {
         const c = @cos(rad);
         const s = @sin(rad);
         return .{ .m = .{
-            c,  0, -s, 0,
-            0,  1, 0,  0,
-            s,  0, c,  0,
-            0,  0, 0,  1,
+            c, 0, -s, 0,
+            0, 1, 0,  0,
+            s, 0, c,  0,
+            0, 0, 0,  1,
         } };
     }
 
@@ -102,10 +102,10 @@ pub const Mat4 = struct {
         const c = @cos(rad);
         const s = @sin(rad);
         return .{ .m = .{
-            1, 0, 0,  0,
-            0, c, s,  0,
+            1, 0,  0, 0,
+            0, c,  s, 0,
             0, -s, c, 0,
-            0, 0, 0,  1,
+            0, 0,  0, 1,
         } };
     }
 
@@ -142,10 +142,10 @@ pub const Mat4 = struct {
         const y_scale = 1.0 / half_tan;
         const x_scale = y_scale / asp;
         return .{ .m = .{
-            x_scale, 0,       0,                             0,
-            0,       y_scale, 0,                             0,
-            0,       0,       -far / f_len,                  -1,
-            0,       0,       -(far * near) / f_len,         0,
+            x_scale, 0,       0,                     0,
+            0,       y_scale, 0,                     0,
+            0,       0,       -far / f_len,          -1,
+            0,       0,       -(far * near) / f_len, 0,
         } };
     }
 };
@@ -180,14 +180,16 @@ pub const Frustum = struct {
         const r2 = [4]f32{ m[2], m[6], m[10], m[14] };
         const r3 = [4]f32{ m[3], m[7], m[11], m[15] };
 
-        return .{ .planes = .{
-            Plane.normalized(.{ .a = r3[0] + r0[0], .b = r3[1] + r0[1], .c = r3[2] + r0[2], .d = r3[3] + r0[3] }), // left
-            Plane.normalized(.{ .a = r3[0] - r0[0], .b = r3[1] - r0[1], .c = r3[2] - r0[2], .d = r3[3] - r0[3] }), // right
-            Plane.normalized(.{ .a = r3[0] + r1[0], .b = r3[1] + r1[1], .c = r3[2] + r1[2], .d = r3[3] + r1[3] }), // bottom
-            Plane.normalized(.{ .a = r3[0] - r1[0], .b = r3[1] - r1[1], .c = r3[2] - r1[2], .d = r3[3] - r1[3] }), // top
-            Plane.normalized(.{ .a = r2[0], .b = r2[1], .c = r2[2], .d = r2[3] }), // near (0 <= z)
-            Plane.normalized(.{ .a = r3[0] - r2[0], .b = r3[1] - r2[1], .c = r3[2] - r2[2], .d = r3[3] - r2[3] }), // far
-        } };
+        return .{
+            .planes = .{
+                Plane.normalized(.{ .a = r3[0] + r0[0], .b = r3[1] + r0[1], .c = r3[2] + r0[2], .d = r3[3] + r0[3] }), // left
+                Plane.normalized(.{ .a = r3[0] - r0[0], .b = r3[1] - r0[1], .c = r3[2] - r0[2], .d = r3[3] - r0[3] }), // right
+                Plane.normalized(.{ .a = r3[0] + r1[0], .b = r3[1] + r1[1], .c = r3[2] + r1[2], .d = r3[3] + r1[3] }), // bottom
+                Plane.normalized(.{ .a = r3[0] - r1[0], .b = r3[1] - r1[1], .c = r3[2] - r1[2], .d = r3[3] - r1[3] }), // top
+                Plane.normalized(.{ .a = r2[0], .b = r2[1], .c = r2[2], .d = r2[3] }), // near (0 <= z)
+                Plane.normalized(.{ .a = r3[0] - r2[0], .b = r3[1] - r2[1], .c = r3[2] - r2[2], .d = r3[3] - r2[3] }), // far
+            },
+        };
     }
 
     pub fn intersectsSphere(self: Frustum, center: Vec3, radius: f32) bool {

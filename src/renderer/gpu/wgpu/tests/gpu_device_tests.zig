@@ -15,12 +15,13 @@ const wgpu_gpu = @import("wgpu_gpu");
 const gpu = graphics.gpu;
 const gpu_culling = @import("render_3d").gpu_culling;
 
-const Harness = struct {
+/// Headless device plus texture readback, shared by the suites that test shaders directly.
+pub const Harness = struct {
     allocator: std.mem.Allocator,
     device: *wgpu_gpu.Device,
     g: gpu.GpuDevice,
 
-    fn init(allocator: std.mem.Allocator) !Harness {
+    pub fn init(allocator: std.mem.Allocator) !Harness {
         const device = wgpu_gpu.Device.initHeadless(allocator) catch |err| {
             if (requireGpu()) return err;
             return error.SkipZigTest;
@@ -28,12 +29,12 @@ const Harness = struct {
         return .{ .allocator = allocator, .device = device, .g = device.gpuDevice() };
     }
 
-    fn deinit(self: *Harness) void {
+    pub fn deinit(self: *Harness) void {
         self.device.deinit();
     }
 
     /// Copies a texture to a mappable buffer (honoring the 256-byte row pitch) and returns tight rows.
-    fn readTexture(self: *Harness, texture: gpu.TextureHandle, width: u32, height: u32, bytes_per_texel: u32) ![]u8 {
+    pub fn readTexture(self: *Harness, texture: gpu.TextureHandle, width: u32, height: u32, bytes_per_texel: u32) ![]u8 {
         const pitch = gpu.alignedBytesPerRow(width * bytes_per_texel);
         const staging = try self.g.createBuffer(.{ .size = @as(u64, pitch) * height, .usage = .{ .map_read = true, .copy_dst = true } });
         defer self.g.destroyBuffer(staging);
@@ -265,8 +266,8 @@ test "GPU-driven bounded sphere culling writes visible IDs and consumes its indi
     defer h.deinit();
 
     const frustum = gpu_culling.FrustumUniform{ .planes = .{
-        .{ 1, 0, 0, 1 }, .{ -1, 0, 0, 1 }, .{ 0, 1, 0, 1 },
-        .{ 0, -1, 0, 1 }, .{ 0, 0, 1, 1 }, .{ 0, 0, -1, 1 },
+        .{ 1, 0, 0, 1 },  .{ -1, 0, 0, 1 }, .{ 0, 1, 0, 1 },
+        .{ 0, -1, 0, 1 }, .{ 0, 0, 1, 1 },  .{ 0, 0, -1, 1 },
     } };
     const spheres = [_]gpu_culling.Sphere{
         .{ .x = 0, .y = 0, .z = 0, .radius = 0.1 },

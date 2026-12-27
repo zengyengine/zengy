@@ -33,8 +33,12 @@ pub const AliasTable = struct {
         // Normalize against the largest finite weight before accumulation.
         // Prevents overflow when many high-intensity lights contribute.
         var peak: f32 = 0;
-        for (weights) |w| if (std.math.isFinite(w)) { peak = @max(peak, w); };
-        for (weights) |w| if (std.math.isFinite(w) and peak > 0) { sum += @max(w, 0) / peak; };
+        for (weights) |w| if (std.math.isFinite(w)) {
+            peak = @max(peak, w);
+        };
+        for (weights) |w| if (std.math.isFinite(w) and peak > 0) {
+            sum += @max(w, 0) / peak;
+        };
 
         const entries = try allocator.alloc(AliasEntry, weights.len);
         errdefer allocator.free(entries);
@@ -112,7 +116,7 @@ pub fn misPowerHeuristic(pdf_a: f32, pdf_b: f32) f32 {
     const scale = @max(pdf_a, @max(pdf_b, 0));
     const a = pdf_a / scale;
     const b = @max(pdf_b, 0) / scale;
-    return a*a / (a*a + b*b);
+    return a * a / (a * a + b * b);
 }
 
 /// ReSTIR DI weighted reservoir storing a single resampled light candidate.

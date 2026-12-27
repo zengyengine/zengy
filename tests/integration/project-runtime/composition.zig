@@ -40,7 +40,11 @@ fn buildProvider(raw_app: *anyopaque) !void {
     const app: *zengy.App = @ptrCast(@alignCast(raw_app));
     const host = app.resources.get(host_api.ScriptingHost) orelse return error.MissingScriptingHost;
     _ = try host.registerRuntime(.{ .language_id = "fixture", .language_version = "1" }, .{
-        .create = create, .load = load, .invoke = invoke, .unload = unload, .destroy = destroy,
+        .create = create,
+        .load = load,
+        .invoke = invoke,
+        .unload = unload,
+        .destroy = destroy,
     });
 }
 

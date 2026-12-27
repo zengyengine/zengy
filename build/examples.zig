@@ -558,6 +558,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     gpu_test_mod.addImport("engine", engine_mod);
     gpu_test_mod.addImport("window_sdl3", window_sdl3_mod);
     gpu_test_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
+    gpu_test_mod.addAnonymousImport("screen_transport_composite_fs.wgsl", .{ .root_source_file = b.path("src/renderer/render_3d/gpu/shaders/screen_transport_composite_fs.wgsl") });
     const gpu_tests = b.addTest(.{ .root_module = gpu_test_mod });
     const gpu_test_step = b.step("test-wgpu-gpu", "Run wgpu GpuDevice conformance tests on a real adapter");
     // On Windows the loader needs SDL3.dll and wgpu_native.dll beside the executable, so run an

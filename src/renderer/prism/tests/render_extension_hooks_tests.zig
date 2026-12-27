@@ -198,7 +198,6 @@ test "0.5: a failed prerequisite prevents a dependent draw in the same frame" {
     try recorder.finish();
 }
 
-
 test "0.5: unregisterHook removes only the rejected composite hook" {
     var registry = prism.extensions.ExtensionRegistry.init(testing.allocator);
     defer registry.deinit();
