@@ -91,6 +91,10 @@ pub const TexturedQuad = struct {
     /// Texture key. 0 is the built-in white texture; other values are chosen by the renderer.
     texture: u64 = 0,
     scissor: ?ScissorRect = null,
+    /// Material registered with the renderer; zero is the default one.
+    material_id: u64 = 0,
+    material_params: [4]f32 = .{ 0, 0, 0, 0 },
+    material_tint: graphics.Color = .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 },
 };
 
 /// Appends 6 vertices (2 triangles) for a textured, optionally rotated quad.

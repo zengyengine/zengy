@@ -285,3 +285,56 @@ test "texture store builds a correct mip chain on the GPU" {
     try f.g.readBufferBlocking(staging2, 0, &raw2);
     try std.testing.expect(raw2[0] >= 126 and raw2[0] <= 129);
 }
+
+/// Fixture whose two texels are red and green, for the sprite material tests.
+fn spriteQuad(f: *Fixture, material_id: u64, params: [4]f32) !void {
+    const texels = [_]u8{ 255, 0, 0, 255, 0, 255, 0, 255 };
+    const id = try f.textures.createRgba8(f.g, 2, 1, &texels, false);
+    try f.r2d.queueTexturedQuad(.{
+        .x = 0,
+        .y = 0,
+        .width = 32,
+        .height = 32,
+        .texture = id,
+        .material_id = material_id,
+        .material_params = params,
+        .material_tint = .{ .r = 0, .g = 0, .b = 1, .a = 1 },
+    });
+}
+
+test "a sprite extension changes the base color and leaves the rest to the engine" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    try f.r2d.registerMaterialExtension(9,
+        \\fn extend_fragment(color: vec4<f32>, in: VsOut) -> vec4<f32> {
+        \\    return vec4<f32>(mix(color.rgb, material.tint.rgb, material.params.x), color.a);
+        \\}
+    , .alpha);
+    const black: gpu.ClearColor = .{ .r = 0, .g = 0, .b = 0, .a = 1 };
+    // params.x = 0 is the default material; the texture and vertex color come through unchanged.
+    try spriteQuad(&f, 9, .{ 0, 0, 0, 0 });
+    const plain = try f.renderFrame(&.{}, 32, 32, 1.0, .rgba8_unorm, black);
+    defer std.testing.allocator.free(plain);
+    try expectPixel(plain, 32, 4, 16, .{ 255, 0, 0, 255 }, 0);
+    try expectPixel(plain, 32, 28, 16, .{ 0, 255, 0, 255 }, 0);
+    try spriteQuad(&f, 9, .{ 1, 0, 0, 0 });
+    const tinted = try f.renderFrame(&.{}, 32, 32, 1.0, .rgba8_unorm, black);
+    defer std.testing.allocator.free(tinted);
+    try expectPixel(tinted, 32, 4, 16, .{ 0, 0, 255, 255 }, 0);
+    try std.testing.expect(!f.r2d.lastMaterialReloadFailed(9));
+}
+
+test "a sprite extension can move its vertices" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    try f.r2d.registerMaterialExtension(9,
+        \\fn extend_vertex(in: VsIn) -> vec2<f32> { return in.pos + material.params.xy; }
+        \\fn extend_fragment(color: vec4<f32>, in: VsOut) -> vec4<f32> { return color; }
+    , .alpha);
+    try spriteQuad(&f, 9, .{ 16, 0, 0, 0 });
+    const pixels = try f.renderFrame(&.{}, 48, 32, 1.0, .rgba8_unorm, blue);
+    defer std.testing.allocator.free(pixels);
+    try expectPixel(pixels, 48, 8, 16, .{ 0, 0, 255, 255 }, 0);
+    try expectPixel(pixels, 48, 20, 16, .{ 255, 0, 0, 255 }, 0);
+    try expectPixel(pixels, 48, 44, 16, .{ 0, 255, 0, 255 }, 0);
+}

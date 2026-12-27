@@ -155,7 +155,7 @@ pub const Batcher = struct {
             const first = self.mark();
             try tess.appendTexturedQuadVertices(&self.vertices, self.allocator, q);
             const slot: TextureSlot = if (q.texture == 0) .white else .{ .user = q.texture };
-            try self.flush(slot, q.scissor, .{}, first, 6);
+            try self.flush(slot, q.scissor, .{ .id = q.material_id, .params = q.material_params, .tint = q.material_tint }, first, 6);
         }
 
         for (commands) |cmd| switch (cmd) {

@@ -65,6 +65,30 @@ pub fn queueTexturedQuad(app: *engine.App, quad: TexturedQuad) !void {
     try r2d.queueTexturedQuad(quad);
 }
 
+/// Queues extracted sprites in order, with their textures and materials. `sprites` is the `items` slice of a
+/// `render_2d.Render2DFrame`, in logical pixels; `dpi_scale` turns them into physical ones. The parameter is untyped
+/// because this module does not depend on the sprite extraction module.
+pub fn queueSprites(app: *engine.App, sprites: anytype, dpi_scale: f32) !void {
+    const r2d = rendererOf(app) orelse return error.Render2DNotRegistered;
+    const dpi = if (dpi_scale > 0) dpi_scale else 1.0;
+    for (sprites) |sprite| try r2d.queueTexturedQuad(.{
+        .x = sprite.screen_x * dpi,
+        .y = sprite.screen_y * dpi,
+        .width = sprite.screen_w * dpi,
+        .height = sprite.screen_h * dpi,
+        .rotation_rad = sprite.rotation_rad,
+        .u0 = sprite.uv_min[0],
+        .v0 = sprite.uv_min[1],
+        .u1 = sprite.uv_max[0],
+        .v1 = sprite.uv_max[1],
+        .color = sprite.color,
+        .texture = sprite.texture_id,
+        .material_id = sprite.material_id,
+        .material_params = sprite.material_params,
+        .material_tint = sprite.material_tint,
+    });
+}
+
 /// Queues a colored triangle in normalized device coordinates (y up); it draws under the next command list.
 pub fn queueTriangleNdc(app: *engine.App, a: NdcVertex, b: NdcVertex, c: NdcVertex) !void {
     const r2d = rendererOf(app) orelse return error.Render2DNotRegistered;

@@ -13,6 +13,7 @@ const gpu = graphics.gpu;
 const frame = graphics.frame;
 
 const shader_source = @embedFile("textured.wgsl");
+const extension_source = @embedFile("extension.wgsl");
 const vertex_stride: u64 = @sizeOf(tess.Vertex2DTextured);
 const min_vertex_buffer_bytes: u64 = 64 * 1024;
 
@@ -185,6 +186,32 @@ pub const Renderer2D = struct {
             .wgsl_owned = wgsl_owned,
             .blend = blend_mode,
         });
+    }
+
+    /// Registers a material that extends the default one instead of replacing its shader. `source` is WGSL that defines
+    ///
+    ///     fn extend_fragment(color: vec4<f32>, in: VsOut) -> vec4<f32>
+    ///
+    /// where `color` is what the default material would output, and optionally
+    /// `fn extend_vertex(in: VsIn) -> vec2<f32>`, which returns the vertex position in physical pixels. Both can read
+    /// `material.params`, `material.tint` and `material.viewport`, and sample `tex` with `samp`. See `extension.wgsl`
+    /// for the declarations. Reload and errors work as in `registerMaterial`; line numbers of a compile error count
+    /// from the start of the composed shader.
+    pub fn registerMaterialExtension(self: *Renderer2D, id: u64, source: []const u8, blend_mode: MaterialBlendMode) !void {
+        const composed = try composeExtension(self.allocator, source);
+        defer self.allocator.free(composed);
+        try self.registerMaterial(id, composed, blend_mode);
+    }
+
+    /// Complete WGSL of an extension: the base, a pass-through `extend_vertex` when `source` has none, then `source`.
+    /// The caller owns the result. Fails with `error.MissingExtendFragment` when `source` does not define that function.
+    pub fn composeExtension(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
+        if (!definesFunction(source, "extend_fragment")) return error.MissingExtendFragment;
+        const vertex = if (definesFunction(source, "extend_vertex"))
+            ""
+        else
+            "fn extend_vertex(in: VsIn) -> vec2<f32> { return in.pos; }\n";
+        return std.mem.concat(allocator, u8, &.{ extension_source, vertex, source });
     }
 
     /// Returns `true` if the most recent hot-reload attempt for `id` failed shader or pipeline compilation.
@@ -607,6 +634,50 @@ pub const Renderer2D = struct {
         try rec.endRenderPass();
     }
 };
+
+/// Whether `source` declares a WGSL function called `name` outside comments.
+fn definesFunction(source: []const u8, name: []const u8) bool {
+    var at: usize = 0;
+    var previous_is_fn = false;
+    while (at < source.len) {
+        const rest = source[at..];
+        if (std.mem.startsWith(u8, rest, "//")) {
+            at += std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+        } else if (std.mem.startsWith(u8, rest, "/*")) {
+            // WGSL block comments nest.
+            var depth: usize = 1;
+            at += 2;
+            while (at < source.len and depth > 0) {
+                if (std.mem.startsWith(u8, source[at..], "/*")) {
+                    depth += 1;
+                    at += 2;
+                } else if (std.mem.startsWith(u8, source[at..], "*/")) {
+                    depth -= 1;
+                    at += 2;
+                } else at += 1;
+            }
+        } else if (std.ascii.isAlphanumeric(source[at]) or source[at] == '_') {
+            var end = at;
+            while (end < source.len and (std.ascii.isAlphanumeric(source[end]) or source[end] == '_')) end += 1;
+            const word = source[at..end];
+            if (previous_is_fn and std.mem.eql(u8, word, name)) return true;
+            previous_is_fn = std.mem.eql(u8, word, "fn");
+            at = end;
+        } else {
+            if (!std.ascii.isWhitespace(source[at])) previous_is_fn = false;
+            at += 1;
+        }
+    }
+    return false;
+}
+
+test "a function is found only where it is declared" {
+    try std.testing.expect(definesFunction("fn extend_vertex(in: VsIn)", "extend_vertex"));
+    try std.testing.expect(definesFunction("/* a /* b */ c */ fn\n extend_vertex ()", "extend_vertex"));
+    try std.testing.expect(!definesFunction("// fn extend_vertex()\nlet a = extend_vertex(in);", "extend_vertex"));
+    try std.testing.expect(!definesFunction("/* fn extend_vertex() */ fn my_extend_vertex() {}", "extend_vertex"));
+    try std.testing.expect(!definesFunction("fn extend_vertex2() {}", "extend_vertex"));
+}
 
 fn ensureVertexCapacity(gs: *GpuState, bytes: usize) !void {
     if (bytes <= gs.vertex_capacity) return;
