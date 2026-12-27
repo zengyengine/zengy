@@ -184,13 +184,13 @@ pub const CaptureService = struct {
                     const bb = floatToU8(rr.border_color.b);
                     const ba = floatToU8(rr.border_color.a);
 
-                    const max_r = @min(rr.width, rr.height) * 0.5;
-                    const rads = [4]f32{
-                        @min(max_r, @max(@as(f32, 0.0), rr.corner_radii[0])),
-                        @min(max_r, @max(@as(f32, 0.0), rr.corner_radii[1])),
-                        @min(max_r, @max(@as(f32, 0.0), rr.corner_radii[2])),
-                        @min(max_r, @max(@as(f32, 0.0), rr.corner_radii[3])),
-                    };
+                    const short = @min(rr.width, rr.height) * 0.5;
+                    const max_x = if (rr.corner_radii_y == null) short else rr.width * 0.5;
+                    const max_y = if (rr.corner_radii_y == null) short else rr.height * 0.5;
+                    var radii: [4][2]f32 = undefined;
+                    for (&radii, rr.corner_radii, rr.corner_radii_y orelse rr.corner_radii) |*r, rx, ry| {
+                        r.* = .{ std.math.clamp(rx, 0.0, max_x), std.math.clamp(ry, 0.0, max_y) };
+                    }
 
                     var py = y0;
                     while (py < y1) : (py += 1) {
@@ -198,25 +198,13 @@ pub const CaptureService = struct {
                         var px = x0;
                         while (px < x1) : (px += 1) {
                             const fx = @as(f32, @floatFromInt(px)) + 0.5 - rr.x;
-                            // Corner rounding test
-                            var inside = true;
-                            if (fx < rads[0] and fy < rads[0]) {
-                                const dx = rads[0] - fx;
-                                const dy = rads[0] - fy;
-                                inside = (dx * dx + dy * dy) <= rads[0] * rads[0];
-                            } else if (fx > rr.width - rads[1] and fy < rads[1]) {
-                                const dx = fx - (rr.width - rads[1]);
-                                const dy = rads[1] - fy;
-                                inside = (dx * dx + dy * dy) <= rads[1] * rads[1];
-                            } else if (fx > rr.width - rads[2] and fy > rr.height - rads[2]) {
-                                const dx = fx - (rr.width - rads[2]);
-                                const dy = fy - (rr.height - rads[2]);
-                                inside = (dx * dx + dy * dy) <= rads[2] * rads[2];
-                            } else if (fx < rads[3] and fy > rr.height - rads[3]) {
-                                const dx = rads[3] - fx;
-                                const dy = fy - (rr.height - rads[3]);
-                                inside = (dx * dx + dy * dy) <= rads[3] * rads[3];
-                            }
+                            // Distance into the corner of this quadrant, as a fraction of its radii.
+                            const right = fx > rr.width * 0.5;
+                            const bottom = fy > rr.height * 0.5;
+                            const r = radii[if (bottom) (if (right) @as(usize, 2) else 3) else @intFromBool(right)];
+                            const dx = (r[0] - if (right) rr.width - fx else fx) / @max(r[0], 1e-3);
+                            const dy = (r[1] - if (bottom) rr.height - fy else fy) / @max(r[1], 1e-3);
+                            const inside = dx <= 0 or dy <= 0 or dx * dx + dy * dy <= 1;
                             if (!inside) continue;
 
                             const is_border = ba > 0 and (fy < rr.border_widths[0] or

@@ -84,6 +84,50 @@ pub fn menu(
     return .{ .trigger = trig, .popup = popup_id, .popup_idx = popup_idx };
 }
 
+/// Everything a menu needs to add its entries.
+pub const MenuBuilder = struct {
+    tree: *ui_core.UiTree,
+    manager: *ui_widgets.WidgetManager,
+    theme: *const theme.UiTheme,
+    /// Pass it to `menuItem`, `menuItemEx`, `menuSeparator` and `subMenu`.
+    menu: MenuHandles,
+};
+
+/// Entries of a menu that is built when it opens.
+pub const MenuContent = struct {
+    /// Passed to `build`. It must stay valid while the menu exists.
+    context: *anyopaque,
+    build: *const fn (context: *anyopaque, builder: MenuBuilder) anyerror!void,
+};
+
+const LazyMenu = struct {
+    content: MenuContent,
+    theme: *const theme.UiTheme,
+    trigger: button.ButtonStyleMeta,
+
+    fn build(raw: *anyopaque, tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, popup: ui_core.UiNodeId) anyerror!void {
+        const self: *LazyMenu = @ptrCast(@alignCast(raw));
+        try self.content.build(self.content.context, .{
+            .tree = tree,
+            .manager = mgr,
+            .theme = self.theme,
+            .menu = .{ .trigger = self.trigger, .popup = popup, .popup_idx = tree.resolveId(popup).? },
+        });
+    }
+
+    /// The manager owns the state as a hook of the popup, which has nothing to do per frame.
+    fn idle(_: *LazyMenu, _: *const ui_widgets.SyncContext, _: ?ui_core.UiNodeId) void {}
+};
+
+/// Makes `content` build the entries of `mh` each time it opens, in place of entries added up front. The entries are
+/// destroyed after the menu closes, so a closed menu costs one node and its entries are never out of date. It also
+/// works for the handles of a `subMenu`.
+pub fn setMenuContent(mgr: *ui_widgets.WidgetManager, th: *const theme.UiTheme, mh: MenuHandles, content: MenuContent) !void {
+    try mgr.addSync(LazyMenu, mh.popup, .{ .content = content, .theme = th, .trigger = mh.trigger }, LazyMenu.idle);
+    const binding = mgr.findByNode(mh.popup) orelse return error.InvalidNode;
+    binding.behavior.popover.content = .{ .context = mgr.syncState(LazyMenu, mh.popup).?, .build = LazyMenu.build };
+}
+
 /// Appends a clickable item row to an existing `MenuHandles.popup_idx`.
 pub fn menuItem(
     tree: *ui_core.UiTree,

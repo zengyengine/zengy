@@ -271,9 +271,13 @@ const Reader = struct {
             .string => |text| {
                 if (std.mem.eql(u8, text, "auto")) return .auto;
                 if (std.mem.eql(u8, text, "grow")) return .{ .grow = 1 };
-                if (std.mem.endsWith(u8, text, "%")) {
-                    const amount = std.fmt.parseFloat(f32, text[0 .. text.len - 1]) catch -1;
-                    if (amount >= 0 and amount <= 1e6) return .{ .percent = amount };
+                // "rem" is tried first because it also ends in "em".
+                inline for (.{ .{ "%", "percent" }, .{ "rem", "rem" }, .{ "em", "em" } }) |unit| {
+                    if (std.mem.endsWith(u8, text, unit[0])) {
+                        const amount = std.fmt.parseFloat(f32, text[0 .. text.len - unit[0].len]) catch -1;
+                        if (amount >= 0 and amount <= 1e6) return @unionInit(ui_core.SizeSpec, unit[1], amount);
+                        break;
+                    }
                 }
             },
             .object => |map| if (map.count() == 1) {
@@ -281,7 +285,7 @@ const Reader = struct {
             },
             else => {},
         }
-        return self.fail("{s}: expected pixels, \"50%\", \"auto\", \"grow\" or {{\"grow\": n}}", .{where});
+        return self.fail("{s}: expected pixels, \"50%\", \"2em\", \"1.5rem\", \"auto\", \"grow\" or {{\"grow\": n}}", .{where});
     }
 
     fn shadow(self: *Reader, value: Value, where: []const u8) Error!ui_core.ShadowSpec {
@@ -485,6 +489,7 @@ fn writeField(json: *std.json.Stringify, sheet: *const StyleSheet, comptime name
             .px => |v| try json.write(v),
             .percent => |v| try json.print("\"{d}%\"", .{v}),
             .grow => |v| try json.write(.{ .grow = v }),
+            inline .em, .rem => |v, unit| try json.print("\"{d}{s}\"", .{ v, @tagName(unit) }),
         },
         style.Font => try json.write(value.id),
         ui_core.ShadowSpec => {

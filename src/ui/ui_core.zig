@@ -116,8 +116,16 @@ pub const JustifyContent = enum {
 
 /// Positioning mode for a node inside its parent.
 pub const PositionMode = enum {
+    /// Placed by the layout of the parent.
     relative,
+    /// Placed inside the parent box, out of its flow.
     absolute,
+    /// Placed inside the viewport, out of the flow of the parent. The parent still owns the node and passes on its
+    /// visibility and opacity, but its scroll offset, transform and clipping have no effect. Painted like a portal.
+    fixed,
+    /// Placed inside the text of a `rich_text` parent, where the markup has `[node=id]` with the ID of this node. The
+    /// line grows to its height. A node that the text does not name stays at the start of the text.
+    in_text,
 };
 
 /// Container child arrangement algorithm.
@@ -235,6 +243,18 @@ pub const CursorHint = enum {
 
 /// Dimensional sizing specification.
 pub const SizeSpec = union(enum) {
+    auto,
+    px: f32,
+    percent: f32,
+    grow: f32,
+    /// Multiple of the node's own font size (`UiTree.fontSizePx`).
+    em: f32,
+    /// Multiple of `UiTree.root_font_px`.
+    rem: f32,
+};
+
+/// `SizeSpec` with the font-relative units turned into pixels.
+const ResolvedSize = union(enum) {
     auto,
     px: f32,
     percent: f32,
@@ -405,12 +425,17 @@ pub const UiStyle = struct {
     /// Local 2D transform applied during painting and hit-testing.
     transform: UiTransform2D = .{},
     border_widths: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Corner radii: top left, top right, bottom right, bottom left.
     corner_radii: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Vertical radii of elliptical corners; `corner_radii` are then the horizontal ones. Null gives circular corners.
+    corner_radii_y: ?[4]f32 = null,
     focus_ring_color: graphics.Color = .{ .r = 0.25, .g = 0.58, .b = 0.96, .a = 0.70 },
     font_scale: f32 = 2.0,
     font_id: u64 = 0,
     font_handle: ?fonts.FontHandle = null,
     font_size_px: ?f32 = null,
+    /// Font size as a multiple of `UiTree.root_font_px`. Wins over `font_size_px` and `font_scale`.
+    font_size_rem: ?f32 = null,
     text_align: TextAlign = .left,
     /// In a row, size an `.auto` width label or button to its own text and padding even when it
     /// has children, such as an absolutely positioned close button.
@@ -430,6 +455,16 @@ pub const UiStyle = struct {
     anchor: Anchor = .none,
     nine_slice: ?NineSlice = null,
     texture_region: ?TextureRegion = null,
+
+    /// True for a node that its parent leaves out of the flow.
+    fn outOfFlow(self: UiStyle) bool {
+        return self.position != .relative;
+    }
+
+    /// True for a node painted and hit after its layer, outside the clip of its parent.
+    fn escapesParent(self: UiStyle) bool {
+        return self.is_portal or self.position == .fixed;
+    }
 
     /// Resolves effective padding edges (falling back to uniform `padding`).
     pub fn resolvedPadding(self: UiStyle) Edges {
@@ -468,6 +503,112 @@ pub const CustomRenderFn = *const fn (
     out_cmds: *std.ArrayList(graphics.DrawCommand),
     allocator: std.mem.Allocator,
 ) anyerror!void;
+
+fn inlineIcon(name: []const u8) graphics.IconKind {
+    inline for (.{ graphics.IconKind.settings, .search, .check, .plus }) |kind| {
+        if (std.mem.eql(u8, name, @tagName(kind))) return kind;
+    }
+    return .info;
+}
+
+/// Positions the spans of a `rich_text` node. Lines break only at `\n`. Each line is as high as its highest item, and
+/// the items are centered on it. Positions are window pixels from the start of the text, before the DPI scale.
+const RichTextFlow = struct {
+    tree: *const UiTree,
+    node: usize,
+    spans: rich_text.Iterator,
+    font_id: u64,
+    scale: f32,
+    /// Window pixels per UI unit.
+    unit: f32,
+    text_height: f32,
+    x: f32 = 0,
+    y: f32 = 0,
+    line_height: f32 = 0,
+
+    const Item = struct { span: rich_text.RichTextSpan, x: f32, y: f32, width: f32, height: f32 };
+
+    fn init(tree: *const UiTree, idx: usize) RichTextFlow {
+        const node = &tree.nodes.items[idx];
+        const scale = tree.resolveFontScale(node.style);
+        var self: RichTextFlow = .{
+            .tree = tree,
+            .node = idx,
+            .spans = .{ .input = node.text },
+            .font_id = tree.resolveFontId(node.style),
+            .scale = scale,
+            .unit = tree.uiUnit(),
+            .text_height = 8.0 * scale,
+        };
+        self.startLine();
+        return self;
+    }
+
+    /// Size of the whole text in UI units.
+    fn measure(tree: *const UiTree, idx: usize) [2]f32 {
+        var self = init(tree, idx);
+        var width: f32 = 0;
+        while (self.next()) |item| width = @max(width, item.x + item.width);
+        return .{ width / self.unit, (self.y + self.line_height) / self.unit };
+    }
+
+    fn next(self: *RichTextFlow) ?Item {
+        while (self.spans.next()) |span| {
+            if (span == .line_break) {
+                self.x = 0;
+                self.y += self.line_height + self.text_height * 0.25;
+                self.startLine();
+                continue;
+            }
+            const height = self.heightOf(span);
+            const item: Item = .{ .span = span, .x = self.x, .y = self.y + (self.line_height - height) * 0.5, .width = self.widthOf(span), .height = height };
+            self.x += item.width;
+            return item;
+        }
+        return null;
+    }
+
+    fn startLine(self: *RichTextFlow) void {
+        self.line_height = self.text_height;
+        var ahead = self.spans;
+        while (ahead.next()) |span| {
+            if (span == .line_break) break;
+            self.line_height = @max(self.line_height, self.heightOf(span));
+        }
+    }
+
+    /// Child node that `span` names, when it is one.
+    fn child(self: *const RichTextFlow, span: rich_text.RichTextSpan) ?usize {
+        if (span != .node) return null;
+        const idx = self.tree.findById(span.node) orelse return null;
+        const node = &self.tree.nodes.items[idx];
+        return if (node.parent == self.node and node.style.position == .in_text and node.style.visible) idx else null;
+    }
+
+    fn widthOf(self: *const RichTextFlow, span: rich_text.RichTextSpan) f32 {
+        return switch (span) {
+            .text => |t| self.tree.measureTextWidthForFont(self.font_id, t.slice, self.scale),
+            .icon => self.text_height,
+            .image => |image| if (image.size) |size| size[0] * self.unit else self.text_height,
+            .node => width: {
+                const idx = self.child(span) orelse break :width 0;
+                const node = &self.tree.nodes.items[idx];
+                // A row asks for the width before the child has a layout.
+                const known = self.tree.resolveWidthSpec(node.style) == .px or node.kind == .label or node.kind == .button;
+                break :width (if (known) self.tree.estimateIntrinsicWidth(idx, std.math.inf(f32)) else node.layout.width) * self.unit;
+            },
+            .line_break => 0,
+        };
+    }
+
+    fn heightOf(self: *const RichTextFlow, span: rich_text.RichTextSpan) f32 {
+        return switch (span) {
+            .image => |image| if (image.size) |size| size[1] * self.unit else self.text_height,
+            .node => if (self.child(span)) |idx| self.tree.nodes.items[idx].layout.height * self.unit else 0,
+            else => self.text_height,
+        };
+    }
+};
 
 /// Descriptor passed to `UiTree.createNode`.
 pub const UiNodeDescriptor = struct {
@@ -613,6 +754,10 @@ pub const UiTree = struct {
     dpi_scale: f32 = 1.0,
     /// Global UI scale multiplier applied on top of `dpi_scale`.
     ui_scale: f32 = 1.0,
+    /// Font size in logical pixels that one `rem` measures. Change it with `setRootFontSize`.
+    root_font_px: f32 = 16.0,
+    /// Size of the box that holds `.fixed` nodes and roots, in UI units. Set by `layoutTree`.
+    layout_viewport: [2]f32 = .{ 1280.0, 720.0 },
     viewport_width: f32 = 1280.0,
     viewport_height: f32 = 720.0,
     /// Opaque user context passed to optional tree lifecycle/layout/paint hooks.
@@ -715,6 +860,7 @@ pub const UiTree = struct {
                 .scale_x = acc.scale_x * tr.scale_x,
                 .scale_y = acc.scale_y * tr.scale_y,
             };
+            if (node.style.position == .fixed) break;
             cur = node.parent;
         }
         return acc;
@@ -878,21 +1024,26 @@ pub const UiTree = struct {
         self.markLayoutDirty();
     }
 
+    /// Changes the size that `rem` units are relative to and lays the tree out again.
+    pub fn setRootFontSize(self: *UiTree, px: f32) void {
+        if (px <= 0 or self.root_font_px == px) return;
+        self.root_font_px = px;
+        self.markLayoutDirty();
+    }
+
     fn resolveUnscaledFontScale(self: *const UiTree, style: UiStyle) f32 {
-        if (style.font_size_px) |px| {
-            if (px > 0.0) {
-                if (self.font_registry) |reg| {
-                    if (style.font_handle) |fh| {
-                        return reg.scaleFor(fh, px);
-                    }
-                    if (style.font_id != 0) {
-                        return reg.scaleForFontId(style.font_id, px);
-                    }
-                }
-                return px / 16.0;
-            }
-        }
+        const size_px: ?f32 = if (style.font_size_rem) |rem| rem * self.root_font_px else style.font_size_px;
+        if (size_px) |px| if (px > 0.0) return self.fontScaleForPx(style, px);
         return if (style.font_scale > 0.0) style.font_scale else 1.0;
+    }
+
+    /// Scale that draws the font of `style` at `px`.
+    fn fontScaleForPx(self: *const UiTree, style: UiStyle, px: f32) f32 {
+        if (self.font_registry) |reg| {
+            if (style.font_handle) |fh| return reg.scaleFor(fh, px);
+            if (style.font_id != 0) return reg.scaleForFontId(style.font_id, px);
+        }
+        return px / 16.0;
     }
 
     fn resolveFontId(self: *const UiTree, style: UiStyle) u64 {
@@ -1217,14 +1368,30 @@ pub const UiTree = struct {
         return alive_count;
     }
 
-    fn resolveWidthSpec(style: UiStyle) SizeSpec {
-        if (style.width_spec) |ws| return ws;
+    /// Font size of `style` in logical pixels, before `ui_scale`. It is what one `em` measures.
+    pub fn fontSizePx(self: *const UiTree, style: UiStyle) f32 {
+        return self.resolveUnscaledFontScale(style) / self.fontScaleForPx(style, 1.0);
+    }
+
+    fn resolveSize(self: *const UiTree, style: UiStyle, spec: SizeSpec) ResolvedSize {
+        return switch (spec) {
+            .auto => .auto,
+            .px => |v| .{ .px = v },
+            .percent => |v| .{ .percent = v },
+            .grow => |v| .{ .grow = v },
+            .em => |v| .{ .px = v * self.fontSizePx(style) },
+            .rem => |v| .{ .px = v * self.root_font_px },
+        };
+    }
+
+    fn resolveWidthSpec(self: *const UiTree, style: UiStyle) ResolvedSize {
+        if (style.width_spec) |ws| return self.resolveSize(style, ws);
         if (style.width) |w| return .{ .px = w };
         return .auto;
     }
 
-    fn resolveHeightSpec(style: UiStyle) SizeSpec {
-        if (style.height_spec) |hs| return hs;
+    fn resolveHeightSpec(self: *const UiTree, style: UiStyle) ResolvedSize {
+        if (style.height_spec) |hs| return self.resolveSize(style, hs);
         if (style.height) |h| return .{ .px = h };
         return .auto;
     }
@@ -1234,11 +1401,12 @@ pub const UiTree = struct {
         const ui_s: f32 = if (self.ui_scale > 0.0) self.ui_scale else 1.0;
         const vw = viewport_width / ui_s;
         const vh = viewport_height / ui_s;
+        self.layout_viewport = .{ vw, vh };
         var y_cursor: f32 = 0;
         for (self.roots.items) |root_idx| {
             const root = &self.nodes.items[root_idx];
             if (!root.alive or !root.style.visible) continue;
-            if (root.style.position == .absolute or root.style.layer != .base) {
+            if (root.style.outOfFlow() or root.style.layer != .base) {
                 self.layoutAbsoluteRoot(root_idx, vw, vh);
             } else {
                 self.layoutNode(root_idx, 0, y_cursor, vw, vh);
@@ -1249,12 +1417,12 @@ pub const UiTree = struct {
 
     fn layoutAbsoluteRoot(self: *UiTree, idx: usize, vw: f32, vh: f32) void {
         const style = self.nodes.items[idx].style;
-        const w = switch (resolveWidthSpec(style)) {
+        const w = switch (self.resolveWidthSpec(style)) {
             .px => |px_w| px_w,
             .percent => |pct| vw * (pct * 0.01),
             else => vw,
         };
-        const h_avail = switch (resolveHeightSpec(style)) {
+        const h_avail = switch (self.resolveHeightSpec(style)) {
             .px => |px_h| px_h,
             .percent => |pct| vh * (pct * 0.01),
             else => vh,
@@ -1264,7 +1432,7 @@ pub const UiTree = struct {
         const ry = style.top orelse if (style.bottom) |b| @max(0.0, vh - h_avail - b) else anchored.y;
         self.layoutNode(idx, rx, ry, vw, vh);
         // An auto-height root anchored to the bottom only knows its height after layout.
-        if (style.top == null and resolveHeightSpec(style) == .auto) {
+        if (style.top == null and self.resolveHeightSpec(style) == .auto) {
             if (style.bottom) |b| {
                 const final_y = @max(0.0, vh - self.nodes.items[idx].layout.height - b);
                 if (final_y != ry) self.layoutNode(idx, rx, final_y, vw, vh);
@@ -1289,7 +1457,7 @@ pub const UiTree = struct {
     fn estimateIntrinsicWidth(self: *const UiTree, idx: usize, avail_w: f32) f32 {
         const node = &self.nodes.items[idx];
         const pad = node.style.resolvedPadding();
-        switch (resolveWidthSpec(node.style)) {
+        switch (self.resolveWidthSpec(node.style)) {
             .px => |px_w| return clampSize(px_w, node.style.min_width, node.style.max_width),
             .percent => |pct| return clampSize(avail_w * (pct * 0.01), node.style.min_width, node.style.max_width),
             .grow => return avail_w,
@@ -1302,7 +1470,11 @@ pub const UiTree = struct {
                     }
                 }
                 if (node.kind == .label or node.kind == .button) {
-                    const txt_w = self.measureTextWidthForFont(self.resolveFontId(node.style), node.text, self.resolveUnscaledFontScale(node.style)) + pad.left + pad.right;
+                    const raw_w = if (node.rich_text)
+                        RichTextFlow.measure(self, idx)[0]
+                    else
+                        self.measureTextWidthForFont(self.resolveFontId(node.style), node.text, self.resolveUnscaledFontScale(node.style));
+                    const txt_w = raw_w + pad.left + pad.right;
                     return clampSize(@max(txt_w, node.style.min_width), node.style.min_width, @min(avail_w, node.style.max_width));
                 }
                 return clampSize(avail_w, node.style.min_width, node.style.max_width);
@@ -1312,7 +1484,7 @@ pub const UiTree = struct {
 
     fn estimateAutoRowChildWidth(self: *const UiTree, c_idx: usize, inner_w: f32) ?f32 {
         const c_node = &self.nodes.items[c_idx];
-        if (c_node.children.items.len != 0 and !c_node.style.fit_text) return null;
+        if (c_node.children.items.len != 0 and !c_node.style.fit_text and !c_node.rich_text) return null;
         if (self.measure_hook) |mh| {
             if (self.idOf(c_idx)) |nid| {
                 if (mh(self.hook_ctx, self, nid, inner_w, std.math.inf(f32))) |measured| {
@@ -1336,8 +1508,8 @@ pub const UiTree = struct {
         const pad = style.resolvedPadding();
         const gap = style.gap;
         const dir = style.direction;
-        const w_spec = resolveWidthSpec(style);
-        const h_spec = resolveHeightSpec(style);
+        const w_spec = self.resolveWidthSpec(style);
+        const h_spec = self.resolveHeightSpec(style);
         const hook_measured = if (self.measure_hook) |mh| blk: {
             if (w_spec == .auto or h_spec == .auto) {
                 if (self.idOf(idx)) |nid| {
@@ -1366,10 +1538,10 @@ pub const UiTree = struct {
         for (0..children_len) |ci| {
             const c_idx = self.nodes.items[idx].children.items[ci];
             const c_node = &self.nodes.items[c_idx];
-            if (!c_node.alive or !c_node.style.visible or c_node.style.position == .absolute) continue;
+            if (!c_node.alive or !c_node.style.visible or c_node.style.outOfFlow()) continue;
             rel_count += 1;
             if (dir == .row) {
-                switch (resolveWidthSpec(c_node.style)) {
+                switch (self.resolveWidthSpec(c_node.style)) {
                     .grow => |g| total_grow += @max(@as(f32, 0.01), g),
                     .px => |px_w| fixed_main += px_w,
                     .percent => |pct| fixed_main += inner_w * (pct * 0.01),
@@ -1382,7 +1554,7 @@ pub const UiTree = struct {
                     },
                 }
             } else {
-                switch (resolveHeightSpec(c_node.style)) {
+                switch (self.resolveHeightSpec(c_node.style)) {
                     .grow => |g| total_grow += @max(@as(f32, 0.01), g),
                     .px => |px_h| fixed_main += px_h,
                     .percent => |pct| fixed_main += inner_h * (pct * 0.01),
@@ -1428,7 +1600,7 @@ pub const UiTree = struct {
             for (0..children_len) |ci| {
                 const c_idx = self.nodes.items[idx].children.items[ci];
                 const c_node = &self.nodes.items[c_idx];
-                if (!c_node.alive or !c_node.style.visible or c_node.style.position == .absolute) continue;
+                if (!c_node.alive or !c_node.style.visible or c_node.style.outOfFlow()) continue;
 
                 const span: usize = @min(cols, @max(@as(usize, 1), @as(usize, c_node.style.col_span)));
                 const r_span: usize = @max(@as(usize, 1), @as(usize, c_node.style.row_span));
@@ -1500,7 +1672,7 @@ pub const UiTree = struct {
                 }
             }
         } else if (style.layout_mode == .radial) {
-            const h_spec_resolved: f32 = switch (resolveHeightSpec(style)) {
+            const h_spec_resolved: f32 = switch (self.resolveHeightSpec(style)) {
                 .px => |px_h| clampSize(px_h, style.min_height, style.max_height),
                 .percent => |pct| clampSize(avail_h * (pct * 0.01), style.min_height, style.max_height),
                 .grow, .auto => avail_h,
@@ -1512,18 +1684,18 @@ pub const UiTree = struct {
             for (0..children_len) |ci| {
                 const c_idx = self.nodes.items[idx].children.items[ci];
                 const c_node = &self.nodes.items[c_idx];
-                if (!c_node.alive or !c_node.style.visible or c_node.style.position == .absolute) continue;
+                if (!c_node.alive or !c_node.style.visible or c_node.style.outOfFlow()) continue;
 
                 const t: f32 = if (rel_count > 1) @as(f32, @floatFromInt(r_idx)) / @as(f32, @floatFromInt(rel_count)) else 0.0;
                 const angle = style.radial.start_angle_rad + t * style.radial.sweep_angle_rad;
-                const cw = if (c_node.style.width_spec) |ws| switch (ws) {
+                const cw = switch (self.resolveWidthSpec(c_node.style)) {
                     .px => |v| v,
                     else => 40.0,
-                } else (c_node.style.width orelse 40.0);
-                const ch = if (c_node.style.height_spec) |hs| switch (hs) {
+                };
+                const ch = switch (self.resolveHeightSpec(c_node.style)) {
                     .px => |v| v,
                     else => 40.0,
-                } else (c_node.style.height orelse 40.0);
+                };
 
                 const cx = center_x + @cos(angle) * style.radial.radius - cw * 0.5;
                 const cy = center_y + @sin(angle) * style.radial.radius - ch * 0.5;
@@ -1544,10 +1716,10 @@ pub const UiTree = struct {
             for (0..children_len) |ci| {
                 const c_idx = self.nodes.items[idx].children.items[ci];
                 const c_node = &self.nodes.items[c_idx];
-                if (!c_node.alive or !c_node.style.visible or c_node.style.position == .absolute) continue;
+                if (!c_node.alive or !c_node.style.visible or c_node.style.outOfFlow()) continue;
 
                 const slot_w: f32 = if (dir == .row) blk: {
-                    switch (resolveWidthSpec(c_node.style)) {
+                    switch (self.resolveWidthSpec(c_node.style)) {
                         .grow => |g| break :blk if (total_grow > 0) avail_for_grow * (@max(@as(f32, 0.01), g) / total_grow) else 0,
                         .px => |px_w| break :blk px_w,
                         .percent => break :blk inner_w,
@@ -1561,7 +1733,7 @@ pub const UiTree = struct {
                 } else inner_w;
 
                 const slot_h: f32 = if (dir == .column) blk: {
-                    switch (resolveHeightSpec(c_node.style)) {
+                    switch (self.resolveHeightSpec(c_node.style)) {
                         .grow => |g| break :blk if (total_grow > 0) avail_for_grow * (@max(@as(f32, 0.01), g) / total_grow) else inner_h,
                         else => break :blk inner_h,
                     }
@@ -1603,10 +1775,10 @@ pub const UiTree = struct {
             for (0..children_len) |ci| {
                 const c_idx = self.nodes.items[idx].children.items[ci];
                 const c_node = &self.nodes.items[c_idx];
-                if (!c_node.alive or !c_node.style.visible or c_node.style.position == .absolute) continue;
+                if (!c_node.alive or !c_node.style.visible or c_node.style.outOfFlow()) continue;
 
                 const slot_w: f32 = if (dir == .row) blk: {
-                    switch (resolveWidthSpec(c_node.style)) {
+                    switch (self.resolveWidthSpec(c_node.style)) {
                         .grow => |g| break :blk if (total_grow > 0) avail_for_grow * (@max(@as(f32, 0.01), g) / total_grow) else 0,
                         .px => |px_w| break :blk px_w,
                         .percent => break :blk inner_w,
@@ -1620,7 +1792,7 @@ pub const UiTree = struct {
                 } else inner_w;
 
                 const slot_h: f32 = if (dir == .column) blk: {
-                    switch (resolveHeightSpec(c_node.style)) {
+                    switch (self.resolveHeightSpec(c_node.style)) {
                         .grow => |g| break :blk if (total_grow > 0) avail_for_grow * (@max(@as(f32, 0.01), g) / total_grow) else inner_h,
                         else => break :blk inner_h,
                     }
@@ -1644,7 +1816,18 @@ pub const UiTree = struct {
         }
 
         const content_w = (max_child_right - (x + pad.left - scroll_x)) + pad.left + pad.right;
-        const content_h = (max_child_bottom - (y + pad.top - scroll_y)) + pad.top + pad.bottom;
+        var content_h = (max_child_bottom - (y + pad.top - scroll_y)) + pad.top + pad.bottom;
+        const has_rich_text = self.nodes.items[idx].rich_text and self.nodes.items[idx].text.len > 0;
+        if (has_rich_text) {
+            for (0..children_len) |ci| {
+                const c_idx = self.nodes.items[idx].children.items[ci];
+                const c_style = self.nodes.items[c_idx].style;
+                if (c_style.position != .in_text) continue;
+                const child_w = if (self.resolveWidthSpec(c_style) == .auto) self.estimateIntrinsicWidth(c_idx, inner_w) else inner_w;
+                self.layoutNode(c_idx, x + pad.left, y + pad.top, child_w, inner_h);
+            }
+            content_h = @max(content_h, RichTextFlow.measure(self, idx)[1] + pad.top + pad.bottom);
+        }
 
         const computed_h_raw: f32 = switch (h_spec) {
             .px => |px_h| px_h,
@@ -1682,13 +1865,15 @@ pub const UiTree = struct {
             const c_node = &self.nodes.items[c_idx];
             if (!c_node.alive or !c_node.style.visible) continue;
 
-            if (c_node.style.position == .absolute) {
-                const aw: f32 = switch (resolveWidthSpec(c_node.style)) {
+            if (c_node.style.position == .fixed) {
+                self.layoutAbsoluteRoot(c_idx, self.layout_viewport[0], self.layout_viewport[1]);
+            } else if (c_node.style.position == .absolute) {
+                const aw: f32 = switch (self.resolveWidthSpec(c_node.style)) {
                     .px => |px_w| px_w,
                     .percent => |pct| w * (pct * 0.01),
                     else => inner_w,
                 };
-                const ah: f32 = switch (resolveHeightSpec(c_node.style)) {
+                const ah: f32 = switch (self.resolveHeightSpec(c_node.style)) {
                     .px => |px_h| px_h,
                     .percent => |pct| computed_h * (pct * 0.01),
                     else => final_inner_h,
@@ -1706,15 +1891,17 @@ pub const UiTree = struct {
                     y + computed_h - ah - b
                 else
                     anchored.y;
-                const child_avail_w = switch (resolveWidthSpec(c_node.style)) {
+                const child_avail_w = switch (self.resolveWidthSpec(c_node.style)) {
                     .percent => w,
                     else => inner_w,
                 };
-                const child_avail_h = switch (resolveHeightSpec(c_node.style)) {
+                const child_avail_h = switch (self.resolveHeightSpec(c_node.style)) {
                     .percent => computed_h,
                     else => final_inner_h,
                 };
                 self.layoutNode(c_idx, ax, ay, child_avail_w, child_avail_h);
+            } else if (c_node.style.position == .in_text) {
+                continue;
             } else if (dir == .row) {
                 const eff_align = c_node.style.align_self orelse style.align_items;
                 if (eff_align == .center) {
@@ -1736,6 +1923,8 @@ pub const UiTree = struct {
             }
         }
 
+        if (has_rich_text and children_len > 0) self.placeInlineNodes(idx, x + pad.left, y + pad.top, final_inner_h);
+
         // Cross-check main-axis justification (`center` / `end`) for `.column` and `.row` containers.
         if (rel_count > 0 and (style.justify_content == .center or style.justify_content == .end)) {
             if (dir == .column) {
@@ -1745,7 +1934,7 @@ pub const UiTree = struct {
                 if (shift_y > 0.1) {
                     for (0..children_len) |ci| {
                         const c_idx = self.nodes.items[idx].children.items[ci];
-                        if (self.nodes.items[c_idx].alive and self.nodes.items[c_idx].style.visible and self.nodes.items[c_idx].style.position != .absolute) {
+                        if (self.nodes.items[c_idx].alive and self.nodes.items[c_idx].style.visible and !self.nodes.items[c_idx].style.outOfFlow()) {
                             self.shiftSubtree(c_idx, 0, shift_y);
                         }
                     }
@@ -1757,7 +1946,7 @@ pub const UiTree = struct {
                 if (shift_x > 0.1) {
                     for (0..children_len) |ci| {
                         const c_idx = self.nodes.items[idx].children.items[ci];
-                        if (self.nodes.items[c_idx].alive and self.nodes.items[c_idx].style.visible and self.nodes.items[c_idx].style.position != .absolute) {
+                        if (self.nodes.items[c_idx].alive and self.nodes.items[c_idx].style.visible and !self.nodes.items[c_idx].style.outOfFlow()) {
                             self.shiftSubtree(c_idx, shift_x, 0);
                         }
                     }
@@ -1772,12 +1961,30 @@ pub const UiTree = struct {
         }
     }
 
+    /// Moves the `.in_text` children that the text names to their place in the text, which starts at `x` and is centered
+    /// in `height`.
+    fn placeInlineNodes(self: *UiTree, idx: usize, x: f32, y: f32, height: f32) void {
+        const unit = self.uiUnit();
+        const top = y + @max(0.0, (height - RichTextFlow.measure(self, idx)[1]) * 0.5);
+        var flow = RichTextFlow.init(self, idx);
+        while (flow.next()) |item| {
+            const c_idx = flow.child(item.span) orelse continue;
+            const at = self.nodes.items[c_idx].layout;
+            self.shiftSubtree(c_idx, x + item.x / unit - at.x, top + item.y / unit - at.y);
+        }
+    }
+
+    /// Window pixels per UI unit, before the DPI scale.
+    fn uiUnit(self: *const UiTree) f32 {
+        return if (self.ui_scale > 0.0) self.ui_scale else 1.0;
+    }
+
     fn shiftSubtree(self: *UiTree, idx: usize, dx: f32, dy: f32) void {
         const node = &self.nodes.items[idx];
         node.layout.x += dx;
         node.layout.y += dy;
         for (node.children.items) |c_idx| {
-            self.shiftSubtree(c_idx, dx, dy);
+            if (self.nodes.items[c_idx].style.position != .fixed) self.shiftSubtree(c_idx, dx, dy);
         }
     }
 
@@ -1786,7 +1993,7 @@ pub const UiTree = struct {
         while (p_idx > 0) {
             p_idx -= 1;
             const node = &self.nodes.items[p_idx];
-            if (!node.alive or !node.style.visible or !node.style.is_portal or node.style.layer != layer) continue;
+            if (!node.alive or !node.style.visible or !node.style.escapesParent() or node.style.layer != layer) continue;
             if (!self.isEffectivelyVisible(p_idx)) continue;
             var anc_blocked = false;
             var cur = node.parent;
@@ -1803,7 +2010,7 @@ pub const UiTree = struct {
                 cur = anc.parent;
             }
             if (anc_blocked) continue;
-            const anc_tr = if (node.parent) |p| self.computeAccumulatedTransform(p) else UiTransform2D{};
+            const anc_tr = if (node.style.position == .fixed) UiTransform2D{} else if (node.parent) |p| self.computeAccumulatedTransform(p) else UiTransform2D{};
             if (self.hitTestNode(p_idx, px, py, true, anc_tr)) |hit| {
                 return hit;
             }
@@ -1866,7 +2073,7 @@ pub const UiTree = struct {
     fn hitTestNode(self: *const UiTree, idx: usize, px_raw: f32, py_raw: f32, allow_portal_self: bool, parent_tr: UiTransform2D) ?usize {
         const node = &self.nodes.items[idx];
         if (!node.alive or !node.style.visible or node.style.opacity <= 0.0 or node.style.pointer_events == .none) return null;
-        if (node.style.is_portal and !allow_portal_self) return null;
+        if (node.style.escapesParent() and !allow_portal_self) return null;
         const tr = node.style.transform;
         const cx = node.layout.x + node.layout.width * 0.5;
         const cy = node.layout.y + node.layout.height * 0.5;
@@ -2948,6 +3155,7 @@ pub const UiTree = struct {
                 node.style.corner_radii[2] * ui_s,
                 node.style.corner_radii[3] * ui_s,
             };
+            const scaled_radii_y: ?[4]f32 = if (node.style.corner_radii_y) |r| .{ r[0] * ui_s, r[1] * ui_s, r[2] * ui_s, r[3] * ui_s } else null;
             const scaled_borders = [4]f32{
                 node.style.border_widths[0] * ui_s,
                 node.style.border_widths[1] * ui_s,
@@ -2966,6 +3174,7 @@ pub const UiTree = struct {
                         .height = draw_rect.height + sh_sp * 2.0,
                         .color = withOpacity(sh.color, eff_opacity),
                         .corner_radii = scaled_radii,
+                        .corner_radii_y = scaled_radii_y,
                     },
                 });
             }
@@ -3010,6 +3219,7 @@ pub const UiTree = struct {
                         .border_color = effective_border,
                         .border_widths = scaled_borders,
                         .corner_radii = scaled_radii,
+                        .corner_radii_y = scaled_radii_y,
                         .material_id = node.style.material_id,
                         .material_params = node.style.material_params,
                         .material_tint = node.style.material_tint,
@@ -3046,6 +3256,7 @@ pub const UiTree = struct {
                             .kind = gr.kind,
                             .stops = eff_stops,
                             .corner_radii = scaled_radii,
+                            .corner_radii_y = scaled_radii_y,
                         },
                     });
                 },
@@ -3167,7 +3378,7 @@ pub const UiTree = struct {
                     }
                 }
             }
-            const total_txt_h = line_h_txt + @as(f32, @floatFromInt(nl_count)) * line_step_txt;
+            const total_txt_h = if (node.rich_text) RichTextFlow.measure(self, idx)[1] * ui_s else line_h_txt + @as(f32, @floatFromInt(nl_count)) * line_step_txt;
             const pad_txt = node.style.resolvedPadding();
             const pad_txt_left = pad_txt.left * ui_s;
             const pad_txt_top = pad_txt.top * ui_s;
@@ -3217,55 +3428,40 @@ pub const UiTree = struct {
 
             if (node.text.len > 0 or has_preedit) {
                 if (node.rich_text) {
-                    var spans: std.ArrayList(rich_text.RichTextSpan) = .empty;
-                    defer spans.deinit(allocator);
-                    try rich_text.parseRichText(allocator, node.text, &spans);
-                    var rx = draw_rect.x + pad_txt_left;
-                    var ry = base_tx_y;
-                    for (spans.items) |sp| switch (sp) {
-                        .line_break => {
-                            rx = draw_rect.x + pad_txt_left;
-                            ry += line_step_txt;
-                        },
-                        .text => |t| {
-                            if (t.slice.len == 0) continue;
-                            try out_cmds.append(allocator, .{
+                    var flow = RichTextFlow.init(self, idx);
+                    while (flow.next()) |item| {
+                        const ix = draw_rect.x + pad_txt_left + item.x;
+                        const iy = base_tx_y + item.y;
+                        switch (item.span) {
+                            // A node paints itself, and `next` never returns a line break.
+                            .node, .line_break => {},
+                            .text => |t| try out_cmds.append(allocator, .{
                                 .text = .{
-                                    .x = rx,
-                                    .y = ry,
+                                    .x = ix,
+                                    .y = iy,
                                     .content = t.slice,
-                                    .color = withOpacity(t.color orelse effective_text, eff_opacity),
+                                    .color = if (t.color) |color| withOpacity(color, eff_opacity) else effective_text,
                                     .scale = s_txt,
                                     .align_mode = .left,
                                     .box_width = 0,
                                     .font_id = effective_font_id,
                                 },
-                            });
-                            rx += self.measureTextWidthForFont(effective_font_id, t.slice, s_txt);
-                        },
-                        .icon => |name| {
-                            const icon_kind: graphics.IconKind = if (std.mem.eql(u8, name, "settings"))
-                                .settings
-                            else if (std.mem.eql(u8, name, "search"))
-                                .search
-                            else if (std.mem.eql(u8, name, "check"))
-                                .check
-                            else if (std.mem.eql(u8, name, "plus"))
-                                .plus
-                            else
-                                .info;
-                            try out_cmds.append(allocator, .{
-                                .icon = .{
-                                    .x = rx,
-                                    .y = ry,
-                                    .size = line_h_txt,
-                                    .kind = icon_kind,
-                                    .color = effective_text,
+                            }),
+                            .icon => |name| try out_cmds.append(allocator, .{
+                                .icon = .{ .x = ix, .y = iy, .size = item.height, .kind = inlineIcon(name), .color = effective_text },
+                            }),
+                            .image => |image| try out_cmds.append(allocator, .{
+                                .image = .{
+                                    .x = ix,
+                                    .y = iy,
+                                    .width = item.width,
+                                    .height = item.height,
+                                    .texture_id = image.texture_id,
+                                    .tint = withOpacity(.{ .r = 1, .g = 1, .b = 1, .a = 1 }, eff_opacity),
                                 },
-                            });
-                            rx += line_h_txt;
-                        },
-                    };
+                            }),
+                        }
+                    }
                 } else {
                     const prefix = if (has_preedit) node.text[0..preedit_cur_pos] else node.text;
                     const suffix = if (has_preedit) node.text[preedit_cur_pos..] else "";
@@ -3510,6 +3706,7 @@ pub const UiTree = struct {
                         .border_color = self.focus_ring_override orelse node.style.focus_ring_color,
                         .border_widths = .{ ring_bw, ring_bw, ring_bw, ring_bw },
                         .corner_radii = scaled_radii,
+                        .corner_radii_y = scaled_radii_y,
                     },
                 });
             }
@@ -3537,8 +3734,11 @@ pub const UiTree = struct {
             .clip = ctx.clip,
         };
         for (node.children.items) |c_idx| {
-            if (self.nodes.items[c_idx].style.is_portal) {
-                try portals.append(allocator, .{ .idx = c_idx, .ctx = child_ctx });
+            const child_style = &self.nodes.items[c_idx].style;
+            if (child_style.escapesParent()) {
+                var portal_ctx = child_ctx;
+                if (child_style.position == .fixed) portal_ctx.transform = .{};
+                try portals.append(allocator, .{ .idx = c_idx, .ctx = portal_ctx });
                 continue;
             }
             try self.paintNode(allocator, c_idx, child_ctx, out_cmds, portals);
