@@ -277,6 +277,25 @@ fn nativeFormat(f: gpu.TextureFormat) c.WGPUTextureFormat {
         .depth24_plus => c.WGPUTextureFormat_Depth24Plus,
         .depth24_plus_stencil8 => c.WGPUTextureFormat_Depth24PlusStencil8,
         .depth32_float => c.WGPUTextureFormat_Depth32Float,
+        .bc1_rgba_unorm => c.WGPUTextureFormat_BC1RGBAUnorm,
+        .bc1_rgba_unorm_srgb => c.WGPUTextureFormat_BC1RGBAUnormSrgb,
+        .bc3_rgba_unorm => c.WGPUTextureFormat_BC3RGBAUnorm,
+        .bc3_rgba_unorm_srgb => c.WGPUTextureFormat_BC3RGBAUnormSrgb,
+        .bc4_r_unorm => c.WGPUTextureFormat_BC4RUnorm,
+        .bc5_rg_unorm => c.WGPUTextureFormat_BC5RGUnorm,
+        .bc6h_rgb_ufloat => c.WGPUTextureFormat_BC6HRGBUfloat,
+        .bc7_rgba_unorm => c.WGPUTextureFormat_BC7RGBAUnorm,
+        .bc7_rgba_unorm_srgb => c.WGPUTextureFormat_BC7RGBAUnormSrgb,
+        .etc2_rgb8_unorm => c.WGPUTextureFormat_ETC2RGB8Unorm,
+        .etc2_rgb8_unorm_srgb => c.WGPUTextureFormat_ETC2RGB8UnormSrgb,
+        .etc2_rgba8_unorm => c.WGPUTextureFormat_ETC2RGBA8Unorm,
+        .etc2_rgba8_unorm_srgb => c.WGPUTextureFormat_ETC2RGBA8UnormSrgb,
+        .astc_4x4_unorm => c.WGPUTextureFormat_ASTC4x4Unorm,
+        .astc_4x4_unorm_srgb => c.WGPUTextureFormat_ASTC4x4UnormSrgb,
+        .astc_6x6_unorm => c.WGPUTextureFormat_ASTC6x6Unorm,
+        .astc_6x6_unorm_srgb => c.WGPUTextureFormat_ASTC6x6UnormSrgb,
+        .astc_8x8_unorm => c.WGPUTextureFormat_ASTC8x8Unorm,
+        .astc_8x8_unorm_srgb => c.WGPUTextureFormat_ASTC8x8UnormSrgb,
     };
 }
 
@@ -619,6 +638,7 @@ fn writeBuffer(ctx: *anyopaque, handle: gpu.BufferHandle, offset: u64, data: []c
 fn createTexture(ctx: *anyopaque, desc: gpu.TextureDesc) anyerror!gpu.TextureHandle {
     const self = dev(ctx);
     if (desc.width == 0 or desc.height == 0 or desc.depth_or_layers == 0 or desc.mip_levels == 0) return error.InvalidDescriptor;
+    if (!self.caps.features.supportsTexture(desc.format)) return error.FeatureUnsupported;
     var native = std.mem.zeroes(c.WGPUTextureDescriptor);
     native.label = sv(desc.label);
     native.usage = textureUsage(desc.usage);
@@ -657,11 +677,14 @@ fn writeTexture(ctx: *anyopaque, dst: gpu.TextureCopyLocation, data: []const u8,
     const self = dev(ctx);
     const texture = self.textures.get(dst.texture) orelse return error.InvalidHandle;
     if (!texture.usage.copy_dst) return error.MissingUsage;
-    const bpt = texture.format.bytesPerTexel();
-    if (bpt == 0) return error.InvalidDescriptor;
-    const row_bytes: u32 = if (layout.bytes_per_row != 0) layout.bytes_per_row else ext.width * bpt;
-    const rows: u32 = if (layout.rows_per_image != 0) layout.rows_per_image else ext.height;
-    const needed: u64 = layout.offset + @as(u64, row_bytes) * rows * (ext.depth_or_layers -| 1) + @as(u64, row_bytes) * (ext.height -| 1) + @as(u64, ext.width) * bpt;
+    if (texture.format.bytesPerBlock() == 0) return error.InvalidDescriptor;
+    // Rows are rows of blocks in a compressed format, and the copy covers whole blocks even past the edge of a mip.
+    const side = texture.format.blockSide();
+    const tight_row = texture.format.rowBytes(ext.width);
+    const block_rows = std.math.divCeil(u32, ext.height, side) catch unreachable;
+    const row_bytes: u32 = if (layout.bytes_per_row != 0) layout.bytes_per_row else tight_row;
+    const rows: u32 = if (layout.rows_per_image != 0) layout.rows_per_image else block_rows;
+    const needed: u64 = layout.offset + @as(u64, row_bytes) * rows * (ext.depth_or_layers -| 1) + @as(u64, row_bytes) * (block_rows -| 1) + tight_row;
     if (needed > data.len) return error.OutOfBounds;
     var destination = std.mem.zeroes(c.WGPUTexelCopyTextureInfo);
     destination.texture = texture.raw;
@@ -669,7 +692,9 @@ fn writeTexture(ctx: *anyopaque, dst: gpu.TextureCopyLocation, data: []const u8,
     destination.origin = .{ .x = dst.origin[0], .y = dst.origin[1], .z = dst.origin[2] };
     destination.aspect = aspect(dst.aspect);
     const native_layout: c.WGPUTexelCopyBufferLayout = .{ .offset = layout.offset, .bytesPerRow = row_bytes, .rowsPerImage = rows };
-    const native_extent = extent(ext);
+    var native_extent = extent(ext);
+    native_extent.width = (std.math.divCeil(u32, ext.width, side) catch unreachable) * side;
+    native_extent.height = block_rows * side;
     c.wgpuQueueWriteTexture(self.queue, &destination, data.ptr, data.len, &native_layout, &native_extent);
     try self.checkValidation(false);
 }
@@ -1254,7 +1279,7 @@ fn submit(ctx: *anyopaque, commands: []const gpu.Command) anyerror!void {
                 const dst = self.buffers.get(d.dst) orelse return error.InvalidHandle;
                 const tex = self.textures.get(d.src.texture) orelse return error.InvalidHandle;
                 const src_info = try texelCopy(self, d.src);
-                var dst_info: c.WGPUTexelCopyBufferInfo = .{ .layout = bufferLayout(d.layout, d.extent.width * tex.format.bytesPerTexel(), d.extent.height, d.extent.depth_or_layers), .buffer = dst.raw };
+                var dst_info: c.WGPUTexelCopyBufferInfo = .{ .layout = bufferLayout(d.layout, tex.format.rowBytes(d.extent.width), std.math.divCeil(u32, d.extent.height, tex.format.blockSide()) catch unreachable, d.extent.depth_or_layers), .buffer = dst.raw };
                 const ext = extent(d.extent);
                 c.wgpuCommandEncoderCopyTextureToBuffer(encoder, &src_info, &dst_info, &ext);
             },
@@ -1263,7 +1288,7 @@ fn submit(ctx: *anyopaque, commands: []const gpu.Command) anyerror!void {
                 const src = self.buffers.get(d.src) orelse return error.InvalidHandle;
                 const tex = self.textures.get(d.dst.texture) orelse return error.InvalidHandle;
                 const dst_info = try texelCopy(self, d.dst);
-                var src_info: c.WGPUTexelCopyBufferInfo = .{ .layout = bufferLayout(d.layout, d.extent.width * tex.format.bytesPerTexel(), d.extent.height, d.extent.depth_or_layers), .buffer = src.raw };
+                var src_info: c.WGPUTexelCopyBufferInfo = .{ .layout = bufferLayout(d.layout, tex.format.rowBytes(d.extent.width), std.math.divCeil(u32, d.extent.height, tex.format.blockSide()) catch unreachable, d.extent.depth_or_layers), .buffer = src.raw };
                 const ext = extent(d.extent);
                 c.wgpuCommandEncoderCopyBufferToTexture(encoder, &src_info, &dst_info, &ext);
             },

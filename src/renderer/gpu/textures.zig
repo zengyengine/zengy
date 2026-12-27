@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const gpu = @import("gpu.zig");
+const texture_data = @import("texture_data.zig");
 
 /// Stable texture id. It is the bit pattern of the generational handle, so it is never 0.
 pub const TextureId = u64;
@@ -125,6 +126,43 @@ pub const TextureStore = struct {
         errdefer device.destroyTexture(texture);
         try device.writeTexture(.{ .texture = texture }, pixels[0 .. @as(usize, width) * height * 4], .{ .bytes_per_row = width * 4, .rows_per_image = height }, .{ .width = width, .height = height });
         if (levels > 1) try self.generateMips(device, texture, format, width, height, levels);
+        return self.adopt(device, texture, width, height, format, levels);
+    }
+
+    /// Uploads a texture with the levels it has. `srgb` picks how the color channels are read, whatever the data says,
+    /// for a format that has both variants. An RGBA8 texture with one level gets a full mip chain. BC data on a device
+    /// without BC support, or with sides that are not whole blocks, is decompressed first.
+    /// Errors: `UnsupportedTextureFormat` when the device cannot sample the format and there is no CPU decoder for it.
+    pub fn create(self: *TextureStore, device: gpu.GpuDevice, data: *const texture_data.TextureData, srgb: bool) !TextureId {
+        const format = data.format.withSrgb(srgb);
+        if (data.level_count == 1 and (format == .rgba8_unorm or format == .rgba8_unorm_srgb)) {
+            return self.createRgba8(device, data.width, data.height, data.level(0), srgb);
+        }
+        const side = format.blockSide();
+        if (!device.capabilities().features.supportsTexture(format) or data.width % side != 0 or data.height % side != 0) {
+            var plain = try texture_data.decompress(self.allocator, data);
+            defer plain.deinit(self.allocator);
+            return self.create(device, &plain, srgb);
+        }
+        const texture = try device.createTexture(.{
+            .label = "texture",
+            .width = data.width,
+            .height = data.height,
+            .mip_levels = data.level_count,
+            .format = format,
+            .usage = .{ .texture_binding = true, .copy_dst = true, .copy_src = true },
+        });
+        errdefer device.destroyTexture(texture);
+        for (0..data.level_count) |i| {
+            const index: u32 = @intCast(i);
+            const size = data.levelSize(index);
+            try device.writeTexture(.{ .texture = texture, .mip_level = index }, data.level(index), .{}, .{ .width = size[0], .height = size[1] });
+        }
+        return self.adopt(device, texture, data.width, data.height, format, data.level_count);
+    }
+
+    /// Creates the default view of `texture` and registers both. On failure the caller still owns `texture`.
+    fn adopt(self: *TextureStore, device: gpu.GpuDevice, texture: gpu.TextureHandle, width: u32, height: u32, format: gpu.TextureFormat, levels: u32) !TextureId {
         const view = try device.createTextureView(.{ .texture = texture });
         errdefer device.destroyTextureView(view);
         const id: TextureId = @bitCast(texture);

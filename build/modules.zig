@@ -141,6 +141,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .optimize = optimize,
     });
     assets_mod.addImport("engine", engine_mod);
+    graphics_mod.addImport("assets", assets_mod);
 
     const scripting_host_mod = b.addModule("scripting_host", .{
         .root_source_file = b.path("src/scripting/scripting_host.zig"),

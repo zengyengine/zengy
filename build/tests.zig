@@ -435,6 +435,13 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // Zig only collects tests from the root module, so files that live inside `graphics` need their own roots here.
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/image_decode.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/image_encode.zig", target, optimize, false, &.{}, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/gpu/block_codec.zig", target, optimize, false, &.{}, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/gpu/texture_data.zig", target, optimize, false, &.{}, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/gpu/tests/texture_processor_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "assets", .mod = assets_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
+    }, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/screenshot.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/tests/graphics_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },

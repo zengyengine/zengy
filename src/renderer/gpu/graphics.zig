@@ -49,6 +49,11 @@ pub const DrawCommand = draw.DrawCommand;
 pub const frame = @import("frame.zig");
 /// PNG and baseline JPEG decoding to RGBA8 (defined in image_decode.zig).
 pub const image_decode = @import("image_decode.zig");
+/// Compressed and plain textures with mips, KTX2 and DDS files (defined in texture_data.zig).
+pub const texture_data = @import("texture_data.zig");
+pub const TextureData = texture_data.TextureData;
+/// Asset processor that cooks PNG and JPEG images into compressed textures (defined in texture_processor.zig).
+pub const texture_processor = @import("texture_processor.zig");
 /// PNG encoding of RGBA8 pixels (defined in image_encode.zig).
 pub const image_encode = @import("image_encode.zig");
 /// Capture of the presented frame to a PNG (defined in screenshot.zig).
@@ -431,7 +436,22 @@ pub fn createTextureSrgbRgba8(app: *engine.App, width: u32, height: u32, pixels:
     return service.textures.createRgba8(try service.gpuDevice(), width, height, pixels, true);
 }
 
-/// Destroys a texture created with `createTextureRgba8`/`createTextureSrgbRgba8`.
+/// Uploads the bytes of a KTX2, DDS, PNG or JPEG file. Compressed files keep their mips; PNG and JPEG get a full chain.
+/// `srgb` is true for color (albedo, emissive) and false for data (normals, roughness, UI).
+pub fn createTextureFromImage(app: *engine.App, bytes: []const u8, srgb: bool) !TextureId {
+    const service = try serviceOf(app);
+    const device = try service.gpuDevice();
+    if (texture_data.isContainer(bytes)) {
+        var data = try texture_data.parse(app.allocator, bytes);
+        defer data.deinit(app.allocator);
+        return service.textures.create(device, &data, srgb);
+    }
+    const image = try image_decode.decodeImage(app.allocator, bytes);
+    defer image.deinit(app.allocator);
+    return service.textures.createRgba8(device, image.width, image.height, image.pixels, srgb);
+}
+
+/// Destroys a texture created with one of the functions above.
 pub fn destroyTexture(app: *engine.App, id: TextureId) void {
     const service = serviceOf(app) catch return;
     service.destroyTexture(id);

@@ -584,6 +584,74 @@ test "texture upload, sampler and bind group sample exact texels" {
     try std.testing.expectEqual([4]u8{ 255, 255, 255, 255 }, pixel(pixels, size, 3, 3));
 }
 
+const mip_wgsl =
+    \\@group(0) @binding(0) var image: texture_2d<f32>;
+    \\@group(0) @binding(1) var<storage, read_write> result: array<vec4<f32>, 2>;
+    \\@compute @workgroup_size(1) fn cs_main() {
+    \\    result[0] = textureLoad(image, vec2<i32>(5, 6), 0);
+    \\    result[1] = textureLoad(image, vec2<i32>(0, 0), 3);
+    \\}
+;
+
+test "the texture store samples block-compressed textures and their mips" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a);
+    defer h.deinit();
+    var store = graphics.textures.TextureStore.init(a);
+    defer store.deinit(h.g);
+    var pixels: [8 * 8 * 4]u8 = undefined;
+    for (0..64) |i| pixels[i * 4 ..][0..4].* = .{ 200, 100, 50, 255 };
+
+    const shader = try h.g.createShaderModule(.{ .wgsl = mip_wgsl });
+    defer h.g.destroyShaderModule(shader);
+    const layout = try h.g.createBindGroupLayout(.{ .entries = &.{
+        .{ .binding = 0, .visibility = .{ .compute = true }, .kind = .{ .texture = .{} } },
+        .{ .binding = 1, .visibility = .{ .compute = true }, .kind = .{ .buffer = .{ .type = .storage } } },
+    } });
+    defer h.g.destroyBindGroupLayout(layout);
+    const pipeline_layout = try h.g.createPipelineLayout(.{ .bind_group_layouts = &.{layout} });
+    defer h.g.destroyPipelineLayout(pipeline_layout);
+    const pipeline = try h.g.createComputePipeline(.{ .layout = pipeline_layout, .shader = shader });
+    defer h.g.destroyComputePipeline(pipeline);
+    const result = try h.g.createBuffer(.{ .size = 32, .usage = .{ .storage = true, .copy_src = true } });
+    defer h.g.destroyBuffer(result);
+    const staging = try h.g.createBuffer(.{ .size = 32, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer h.g.destroyBuffer(staging);
+
+    // A device without BC gets the same colors from the decompressed copy, so the test holds on every adapter.
+    const bc = h.g.capabilities().features.texture_compression_bc;
+    for ([_]graphics.texture_data.Encoding{ .bc1, .bc3, .bc7 }) |encoding| {
+        var data = try graphics.texture_data.compress(a, 8, 8, &pixels, .{ .usage = .data, .encoding = encoding });
+        defer data.deinit(a);
+        const id = try store.create(h.g, &data, false);
+        const entry = store.get(id).?;
+        try std.testing.expectEqual(bc, entry.format.requiredFeature() != null);
+        try std.testing.expectEqual(@as(u32, 4), entry.mip_levels);
+
+        const group = try h.g.createBindGroup(.{ .layout = layout, .entries = &.{
+            .{ .binding = 0, .resource = .{ .texture_view = entry.view } },
+            .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = result } } },
+        } });
+        defer h.g.destroyBindGroup(group);
+        var rec = gpu.CommandRecorder.init(a);
+        defer rec.deinit();
+        try rec.beginComputePass(.{});
+        try rec.setComputePipeline(pipeline);
+        try rec.setBindGroup(0, group, &.{});
+        try rec.dispatch(1, 1, 1);
+        try rec.endComputePass();
+        try rec.copyBufferToBuffer(result, 0, staging, 0, 32);
+        try rec.finish();
+        try h.g.submit(rec.slice());
+        var colors: [2][4]f32 = undefined;
+        try h.g.readBufferBlocking(staging, 0, std.mem.sliceAsBytes(&colors));
+        // BC1 and BC3 store five or six bits per channel.
+        for (colors) |color| for ([4]f32{ 200, 100, 50, 255 }, color) |want, got| {
+            try std.testing.expectApproxEqAbs(want / 255.0, got, 5.0 / 255.0);
+        };
+    }
+}
+
 const depth_wgsl =
     \\struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> };
     \\@vertex fn vs_main(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>) -> VsOut {
