@@ -6,6 +6,8 @@
 //! Controls: `WASD` or left stick to move, mouse wheel to zoom, left click to select,
 //! `E` or gamepad A to interact, Space or gamepad X to use a tool on crops,
 //! `1`/`2` to switch camera projection, and `F` to enter or leave the house.
+//! `3` switches between the follow rig and the orbit controller: middle drag turns, Shift with middle drag pans,
+//! the wheel zooms towards the pointer, and `Home` frames the player.
 //!
 //! Run with: `zig build run-visual-camera` with a desktop profile.
 
@@ -62,6 +64,8 @@ const VisualCameraState = struct {
     cubes: [4]CubeItem,
     hovered_idx: ?usize = null,
     inside_house: bool = false,
+    /// Rig settings kept while the orbit controller drives the camera.
+    rig: camera.CameraRig = .{},
     elapsed: f32 = 0.0,
     hud_buf: [256]u8 = @splat(0),
     hud_len: usize = 0,
@@ -131,6 +135,26 @@ fn updateDemoSystem(ctx: *engine.SystemContext) !void {
         const room_offset: f32 = if (st.inside_house) 16 else 0;
         resident.position[0] = 3.2 + @cos(st.elapsed * 0.7) * 0.8;
         resident.position[2] = room_offset - 1.2 + @sin(st.elapsed * 0.7) * 0.6;
+    }
+
+    // Switch between the follow rig and the orbit controller (3).
+    if (keys.justPressed(.digit_3)) {
+        if (ctx.world.has(st.cam_entity, camera.OrbitCamera)) {
+            _ = try ctx.world.remove(st.cam_entity, camera.OrbitCamera);
+            try ctx.world.set(st.cam_entity, camera.CameraRig, st.rig);
+        } else if (ctx.world.get(st.cam_entity, camera.CameraRig)) |rig| {
+            st.rig = rig.*;
+            st.rig.reset();
+            _ = try ctx.world.remove(st.cam_entity, camera.CameraRig);
+            try ctx.world.set(st.cam_entity, camera.OrbitCamera, .{ .distance = 10 });
+        }
+    }
+    if (keys.justPressed(.home)) {
+        if (ctx.world.get(st.cam_entity, camera.OrbitCamera)) |orbit| {
+            const projection = ctx.world.get(st.cam_entity, camera.Projection) orelse return;
+            const view = ctx.world.getConst(st.cam_entity, camera.Camera) orelse return;
+            orbit.frame(projection, view.computed.viewport_size, player.position, 2);
+        }
     }
 
     // Switch Perspective (1) vs Orthographic (2).
