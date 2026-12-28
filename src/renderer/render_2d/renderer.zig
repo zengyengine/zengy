@@ -155,9 +155,8 @@ pub const Renderer2D = struct {
         try self.registerFontWithAxes(id, ttf_bytes, &.{});
     }
 
-    /// Same as `registerFont`, and records variation axes on the atlas.
-    /// The in-tree baker cannot interpolate outlines, so non-default axes change cache identity
-    /// and do not change the baked bitmap. `axes` is borrowed and must outlive the atlas.
+    /// Same as `registerFont`, and bakes the instance selected by `axes`.
+    /// A font that contains those axes changes the baked glyphs. `axes` is borrowed and must outlive the atlas.
     pub fn registerFontWithAxes(self: *Renderer2D, id: u64, ttf_bytes: []const u8, axes: []const text.ttf_atlas.FontAxis) !void {
         if (id == 0) return error.ReservedFontId;
         var atlas = try text.TtfAtlas.bakeWithAxes(self.allocator, ttf_bytes, 28.0, axes);

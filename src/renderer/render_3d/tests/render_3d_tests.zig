@@ -3353,6 +3353,16 @@ test "extended material defaults keep the previous surface and decals stay local
     mapped.height_tex = 5;
     mapped.height_scale = 0.2;
     try testing.expectEqual([4]f32{ 1, 1, 1, 1 }, render_3d.pbr.litFeatureFlags(mapped, 8, 9));
+    try testing.expectEqual(@as(u32, 4), render_3d.pbr.featurePointSlot(1));
+    try testing.expectEqual(@as(u32, 260), render_3d.pbr.featureSpotSlot(1));
+    try testing.expectEqual(@as(u32, 516), render_3d.pbr.featureRectSlot(1));
+    try testing.expect(render_3d.pbr.featureMapSampleable(false, false));
+    try testing.expect(!render_3d.pbr.featureMapSampleable(true, false));
+    const grid = render_3d.pbr.featureAtlasGrid(4, 32, 8192);
+    try testing.expectEqual(@as(u32, 32), grid.tile);
+    try testing.expect(grid.width >= 66 and grid.height >= 66);
+    const shrunk = render_3d.pbr.featureAtlasGrid(4, 4096, 64);
+    try testing.expect(shrunk.width <= 64 and shrunk.height <= 64);
 }
 
 test "lit material resolution maps specular and height texture ids" {

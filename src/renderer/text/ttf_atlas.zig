@@ -7,6 +7,7 @@
 const std = @import("std");
 const graphics = @import("graphics");
 const text_pkg = @import("text.zig");
+const var_font = @import("var_font.zig");
 
 const ZengyBakedChar = extern struct {
     x0: u16,
@@ -95,8 +96,8 @@ pub const FontAxis = struct {
     value: f32,
 };
 
-/// Identity of a bake. Default axes match `bake`. Different axis sets produce different keys
-/// even when the bitmap is unchanged, because this baker cannot interpolate outlines.
+/// Identity of a bake. Default axes match `bake`. A font with `fvar` and `gvar` changes the bitmap
+/// when an axis value differs from the default instance.
 pub fn variationCacheKey(ttf_bytes: []const u8, baked_px_h: f32, axes: []const FontAxis) u64 {
     var hasher = std.hash.Wyhash.init(0x747466);
     hasher.update(ttf_bytes);
@@ -165,8 +166,7 @@ pub const TtfAtlas = struct {
     extra: [extra_count]ZengyBakedChar,
     rgba_pixels: []u8,
     /// Variation axes recorded with this bake. Empty is the default instance.
-    /// `stb_truetype` in this tree cannot interpolate outlines, so non-default axes are stored
-    /// for cache identity and do not change the baked bitmap.
+    /// When the font contains the requested axes, the baked glyphs follow those values.
     axes: []const FontAxis = &.{},
 
     /// Returns the glyph drawn for `cp`: the baked glyph, or `?` when the code point is not in the
@@ -185,9 +185,30 @@ pub const TtfAtlas = struct {
         return &self.chars['?' - 32];
     }
 
-    /// Same bitmap as `bake`. Non-default axes are recorded and do not change outlines.
+    /// Bakes the instance selected by `axes`. A font without `fvar`/`gvar`, or a request that
+    /// matches the default instance, returns the same bitmap as `bake`.
     pub fn bakeWithAxes(allocator: std.mem.Allocator, ttf_bytes: []const u8, baked_px_h: f32, axes: []const FontAxis) !TtfAtlas {
-        var atlas = try bake(allocator, ttf_bytes, baked_px_h);
+        if (axes.len == 0 or !var_font.hasVariation(ttf_bytes)) {
+            var atlas = try bake(allocator, ttf_bytes, baked_px_h);
+            atlas.axes = axes;
+            return atlas;
+        }
+        const requested = try allocator.alloc(var_font.AxisValue, axes.len);
+        defer allocator.free(requested);
+        for (axes, 0..) |axis, i| requested[i] = .{ .tag = axis.tag, .value = axis.value };
+        const coords = try var_font.normalizedCoords(allocator, ttf_bytes, requested);
+        defer allocator.free(coords);
+        var any = false;
+        for (coords) |coord| if (coord != 0) {
+            any = true;
+            break;
+        };
+        if (!any) {
+            var atlas = try bake(allocator, ttf_bytes, baked_px_h);
+            atlas.axes = axes;
+            return atlas;
+        }
+        var atlas = try bakeVaried(allocator, ttf_bytes, baked_px_h, coords);
         atlas.axes = axes;
         return atlas;
     }
@@ -250,6 +271,185 @@ pub const TtfAtlas = struct {
             .extra = extra,
             .rgba_pixels = rgba,
         };
+    }
+
+    const ShapeVertex = extern struct {
+        x: i16,
+        y: i16,
+        cx: i16,
+        cy: i16,
+        cx1: i16,
+        cy1: i16,
+        kind: u8,
+        padding: u8 = 0,
+    };
+
+    extern fn zengy_ttf_raster_shape(
+        verts: [*]const ShapeVertex,
+        n: c_int,
+        scale: f32,
+        out: ?[*]u8,
+        out_cap: c_int,
+        gw: *c_int,
+        gh: *c_int,
+        xoff: *c_int,
+        yoff: *c_int,
+    ) c_int;
+
+    fn shapeFromOutline(allocator: std.mem.Allocator, outline: var_font.Outline) ![]ShapeVertex {
+        var verts: std.ArrayList(ShapeVertex) = .empty;
+        errdefer verts.deinit(allocator);
+        var start: usize = 0;
+        for (outline.ends) |end| {
+            const last: usize = end;
+            if (last < start or last >= outline.points.len) break;
+            const count = last - start + 1;
+            var first_on: ?usize = null;
+            var i: usize = 0;
+            while (i < count) : (i += 1) {
+                if (outline.points[start + i].on_curve) {
+                    first_on = i;
+                    break;
+                }
+            }
+            const origin = first_on orelse 0;
+            const first = outline.points[start + origin];
+            try verts.append(allocator, .{ .x = clampFont(first.x), .y = clampFont(first.y), .cx = 0, .cy = 0, .cx1 = 0, .cy1 = 0, .kind = 1 });
+            var step: usize = 1;
+            while (step <= count) : (step += 1) {
+                const idx = start + (origin + step) % count;
+                const point = outline.points[idx];
+                if (point.on_curve) {
+                    if (step == count) break;
+                    try verts.append(allocator, .{ .x = clampFont(point.x), .y = clampFont(point.y), .cx = 0, .cy = 0, .cx1 = 0, .cy1 = 0, .kind = 2 });
+                } else {
+                    const next_i = start + (origin + step + 1) % count;
+                    const next = outline.points[next_i];
+                    const end_x = if (next.on_curve) next.x else (point.x + next.x) * 0.5;
+                    const end_y = if (next.on_curve) next.y else (point.y + next.y) * 0.5;
+                    try verts.append(allocator, .{
+                        .x = clampFont(end_x),
+                        .y = clampFont(end_y),
+                        .cx = clampFont(point.x),
+                        .cy = clampFont(point.y),
+                        .cx1 = 0,
+                        .cy1 = 0,
+                        .kind = 3,
+                    });
+                    if (next.on_curve) step += 1;
+                    if (step >= count) break;
+                }
+            }
+            start = last + 1;
+        }
+        return verts.toOwnedSlice(allocator);
+    }
+
+    fn clampFont(value: f32) i16 {
+        const rounded = @round(value);
+        if (rounded > 32767) return 32767;
+        if (rounded < -32768) return -32768;
+        return @intFromFloat(rounded);
+    }
+
+    fn bakeVaried(allocator: std.mem.Allocator, ttf_bytes: []const u8, baked_px_h: f32, coords: []const f32) !TtfAtlas {
+        const w: u32 = 1024;
+        const h: u32 = 1024;
+        const alpha_buf = try allocator.alloc(u8, w * h);
+        defer allocator.free(alpha_buf);
+        @memset(alpha_buf, 0);
+        const ascent = try var_font.ascender(ttf_bytes);
+        const descent = try var_font.descender(ttf_bytes);
+        const scale = baked_px_h / @as(f32, @floatFromInt(ascent - descent));
+        var chars: [95]ZengyBakedChar = undefined;
+        var extra: [extra_count]ZengyBakedChar = undefined;
+        var pen_x: u32 = 1;
+        var pen_y: u32 = 1;
+        var row_h: u32 = 0;
+        for (0..95) |i| {
+            chars[i] = try bakeVariedGlyph(allocator, ttf_bytes, coords, @intCast(32 + i), scale, alpha_buf, w, h, &pen_x, &pen_y, &row_h, false);
+        }
+        for (extra_codepoints, 0..) |cp, i| {
+            extra[i] = try bakeVariedGlyph(allocator, ttf_bytes, coords, cp, scale, alpha_buf, w, h, &pen_x, &pen_y, &row_h, true);
+        }
+        const rgba = try allocator.alloc(u8, w * h * 4);
+        for (alpha_buf, 0..) |a, i| {
+            const base = i * 4;
+            rgba[base] = 255;
+            rgba[base + 1] = 255;
+            rgba[base + 2] = 255;
+            rgba[base + 3] = a;
+        }
+        return .{
+            .allocator = allocator,
+            .width = w,
+            .height = h,
+            .baked_px_h = baked_px_h,
+            .ascent_px = @as(f32, @floatFromInt(ascent)) * scale,
+            .chars = chars,
+            .extra = extra,
+            .rgba_pixels = rgba,
+        };
+    }
+
+    fn bakeVariedGlyph(
+        allocator: std.mem.Allocator,
+        ttf_bytes: []const u8,
+        coords: []const f32,
+        codepoint: c_int,
+        scale: f32,
+        alpha_buf: []u8,
+        atlas_w: u32,
+        atlas_h: u32,
+        pen_x: *u32,
+        pen_y: *u32,
+        row_h: *u32,
+        missing_negative: bool,
+    ) !ZengyBakedChar {
+        const glyph_id = try var_font.glyphIndex(ttf_bytes, @intCast(codepoint));
+        if (glyph_id == 0 and missing_negative) {
+            return .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0, .xoff = 0, .yoff = 0, .xadvance = -1 };
+        }
+        var outline = try var_font.outlineForGlyph(allocator, ttf_bytes, glyph_id, coords);
+        defer outline.deinit(allocator);
+        const verts = try shapeFromOutline(allocator, outline);
+        defer allocator.free(verts);
+        var gw: c_int = 0;
+        var gh: c_int = 0;
+        var xoff: c_int = 0;
+        var yoff: c_int = 0;
+        if (verts.len == 0 or zengy_ttf_raster_shape(verts.ptr, @intCast(verts.len), scale, null, 0, &gw, &gh, &xoff, &yoff) == 0) {
+            return .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0, .xoff = 0, .yoff = 0, .xadvance = outline.advance * scale };
+        }
+        const scratch = try allocator.alloc(u8, @intCast(gw * gh));
+        defer allocator.free(scratch);
+        _ = zengy_ttf_raster_shape(verts.ptr, @intCast(verts.len), scale, scratch.ptr, gw * gh, &gw, &gh, &xoff, &yoff);
+        const tw: u32 = @intCast(@max(gw, 0));
+        const th: u32 = @intCast(@max(gh, 0));
+        if (pen_x.* + tw + 2 > atlas_w) {
+            pen_x.* = 1;
+            pen_y.* += row_h.* + 2;
+            row_h.* = 0;
+        }
+        if (pen_y.* + th + 2 > atlas_h) return error.FontBakeFailed;
+        var row: u32 = 0;
+        while (row < th) : (row += 1) {
+            const dst = (pen_y.* + row) * atlas_w + pen_x.*;
+            const src = row * tw;
+            @memcpy(alpha_buf[dst .. dst + tw], scratch[src .. src + tw]);
+        }
+        const placed = ZengyBakedChar{
+            .x0 = @intCast(pen_x.*),
+            .y0 = @intCast(pen_y.*),
+            .x1 = @intCast(pen_x.* + tw),
+            .y1 = @intCast(pen_y.* + th),
+            .xoff = @floatFromInt(xoff),
+            .yoff = @floatFromInt(yoff),
+            .xadvance = outline.advance * scale,
+        };
+        pen_x.* += tw + 2;
+        if (th > row_h.*) row_h.* = th;
+        return placed;
     }
 
     /// Frees the baked RGBA8 pixel buffer.

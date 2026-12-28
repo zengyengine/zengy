@@ -145,7 +145,7 @@ var zengy_u_emissive_tex_image: texture_2d<f32>;
 @group(0) @binding(41) 
 var zengy_u_emissive_tex_sampler: sampler;
 @group(0) @binding(20)
-var zengy_feature_maps: texture_2d_array<f32>;
+var zengy_feature_maps: texture_2d<f32>;
 @group(0) @binding(47)
 var zengy_feature_sampler: sampler;
 @group(2) @binding(10) 
@@ -2214,7 +2214,7 @@ fn main_1() {
                             let _e535 = pl;
                             let _e538 = evalLight(_e522, _e523, _e524, _e525.xyz, _e527, _e528, _e529, (_e530.col_radius.xyz * _e533), _e535.shadow_params.z);
                             let _e539 = vis_2;
-                            Lo = (_e521 + (_e538 * _e539));
+                            Lo = (_e521 + (_e538 * _e539) * pointLightTex(_e427, v_world_pos_1, pl.pos_range.xyz));
                         }
                     }
                 }
@@ -2305,7 +2305,7 @@ fn main_1() {
                             let _e707 = cone;
                             let _e710 = evalLight(_e694, _e695, _e696, _e697.xyz, _e699, _e700, _e701, ((_e702.col_cos_outer.xyz * _e705) * _e707), 1f);
                             let _e711 = vis_3;
-                            Lo = (_e693 + (_e710 * _e711));
+                            Lo = (_e693 + (_e710 * _e711) * spotLightTex(_e565, v_world_pos_1, sl));
                         }
                     }
                 }
@@ -2345,7 +2345,7 @@ fn main_1() {
                     let _e755 = metallic_10;
                     let _e756 = roughness_18;
                     let _e757 = evalRectLight(_e749, _e750, _e751, _e752, _e753.xyz, _e755, _e756);
-                    Lo = (_e748 + _e757);
+                    Lo = (_e748 + _e757 * rectLightTex(_e737, v_world_pos_1, rl_8));
                 }
                 continuing {
                     let _e730 = i_14;
@@ -2623,50 +2623,81 @@ fn main_1() {
     return;
 }
 
-@fragment 
+
+struct FeatureRects {
+    rects: array<vec4<f32>, 579>,
+}
+@group(0) @binding(21)
+var<storage, read> zengy_feature_rects: FeatureRects;
+
+fn sampleAtlas(slot: u32, uv: vec2<f32>, repeat_uv: bool) -> vec4<f32> {
+    let rect = zengy_feature_rects.rects[slot];
+    if (rect.z <= 0.0 || rect.w <= 0.0) {
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    }
+    var local = uv;
+    if (repeat_uv) {
+        local = fract(uv);
+    } else {
+        local = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+    }
+    let atlas = vec2<f32>(textureDimensions(zengy_feature_maps));
+    let half_texel = vec2<f32>(0.5, 0.5) / atlas;
+    let span = max(rect.zw - half_texel * 2.0, vec2<f32>(0.0, 0.0));
+    let atlas_uv = rect.xy + half_texel + local * span;
+    return textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, atlas_uv, 0.0);
+}
+
+fn pointLightTex(index: u32, world: vec3<f32>, light_pos: vec3<f32>) -> f32 {
+    let slot = 3u + index;
+    if (zengy_feature_rects.rects[slot].z <= 0.0) {
+        return 1.0;
+    }
+    let dir = normalize(world - light_pos);
+    let uv = vec2<f32>(atan2(dir.z, dir.x) * 0.15915494 + 0.5, dir.y * 0.5 + 0.5);
+    return sampleAtlas(slot, uv, false).r;
+}
+
+fn spotLightTex(index: u32, world: vec3<f32>, light: GpuSpotLight) -> f32 {
+    let slot = 259u + index;
+    if (zengy_feature_rects.rects[slot].z <= 0.0) {
+        return 1.0;
+    }
+    let to_frag = world - light.pos_range.xyz;
+    let light_dir = normalize(light.dir_cos_inner.xyz);
+    let helper = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(light_dir.y) > 0.9);
+    let right = normalize(cross(light_dir, helper));
+    let up = cross(right, light_dir);
+    let cone = max(light.pos_range.w * 0.25, 0.001);
+    let uv = vec2<f32>(dot(to_frag, right), dot(to_frag, up)) / cone * 0.5 + vec2<f32>(0.5, 0.5);
+    return sampleAtlas(slot, uv, false).r;
+}
+
+fn rectLightTex(index: u32, world: vec3<f32>, rect: GpuRectLight) -> f32 {
+    let slot = 515u + index;
+    if (zengy_feature_rects.rects[slot].z <= 0.0) {
+        return 1.0;
+    }
+    let to_frag = world - rect.pos_range.xyz;
+    let u = dot(to_frag, rect.right_hx.xyz) / max(rect.right_hx.w * 2.0, 0.0001) + 0.5;
+    let v = dot(to_frag, rect.up_hy.xyz) / max(rect.up_hy.w * 2.0, 0.0001) + 0.5;
+    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+        return 1.0;
+    }
+    return sampleAtlas(slot, vec2<f32>(u, v), false).r;
+}
+
 fn applyLitFeatureMaps(shaded: vec3<f32>) -> vec3<f32> {
     var out_color = shaded;
     if (global_4.feature_flags.x > 0.5) {
-        let spec = textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, v_uv_1, 0, 0.0).r;
+        let spec = sampleAtlas(0u, v_uv_1, true).r;
         out_color = out_color * spec;
-    }
-    if (global_4.feature_flags.z > 0.5) {
-        let spot = global_4.spot_pos[0];
-        let to_frag = v_world_pos_1 - spot.xyz;
-        let dist = length(to_frag);
-        let light_dir = normalize(global_4.spot_dir[0].xyz);
-        let axis = dot(normalize(to_frag), light_dir);
-        if (dist < spot.w && axis > global_4.spot_col[0].w) {
-            let helper = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(light_dir.y) > 0.9);
-            let right = normalize(cross(light_dir, helper));
-            let up = cross(right, light_dir);
-            let cone = max(spot.w * 0.25, 0.001);
-            let uv = vec2<f32>(dot(to_frag, right), dot(to_frag, up)) / cone * 0.5 + vec2<f32>(0.5, 0.5);
-            out_color = out_color * textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 2, 0.0).r;
-        }
-    }
-    if (global_4.feature_flags.w > 0.5) {
-        let dir = normalize(v_world_pos_1 - global_4.point_pos[0].xyz);
-        let uv = vec2<f32>(atan2(dir.z, dir.x) * 0.15915494 + 0.5, dir.y * 0.5 + 0.5);
-        out_color = out_color * textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 3, 0.0).r;
-    }
-    if (global_4.uv_rotation.w > 0.5) {
-        let rect = global.c_rects[0];
-        let to_frag = v_world_pos_1 - rect.pos_range.xyz;
-        let dist = length(to_frag);
-        if (dist < rect.pos_range.w) {
-            let u = dot(to_frag, rect.right_hx.xyz) / max(rect.right_hx.w * 2.0, 0.0001) + 0.5;
-            let v = dot(to_frag, rect.up_hy.xyz) / max(rect.up_hy.w * 2.0, 0.0001) + 0.5;
-            if (u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0) {
-                out_color = out_color * textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, vec2<f32>(u, v), 5, 0.0).r;
-            }
-        }
     }
     if (global_4.decal_extents.w > 0.5) {
         let local = v_world_pos_1 - global_4.decal_center.xyz;
         if (all(abs(local) <= global_4.decal_extents.xyz)) {
             let uv = local.xz / max(global_4.decal_extents.xz * 2.0, vec2<f32>(0.0001, 0.0001)) + vec2<f32>(0.5, 0.5);
-            let texel = textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 4, 0.0);
+            let texel = sampleAtlas(2u, uv, false);
             let weight = clamp(global_4.decal_center.w * texel.a, 0.0, 1.0);
             out_color = mix(out_color, texel.rgb, weight);
         }
@@ -2688,7 +2719,7 @@ fn selectSampleUv(uv0: vec2<f32>, uv1: vec2<f32>) -> vec2<f32> {
         uv = vec2<f32>(c * scaled.x - s * scaled.y, s * scaled.x + c * scaled.y) + uv_scale.xy;
     }
     if (global_4.feature_flags.y > 0.5) {
-        let height = textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 1, 0.0).r;
+        let height = sampleAtlas(1u, uv, true).r;
         let view = normalize(global_4.camera_pos_fog.xyz - v_world_pos_1);
         let shift = (height - 0.5) * global_4.surface_ext.w;
         uv = uv - view.xy * shift;

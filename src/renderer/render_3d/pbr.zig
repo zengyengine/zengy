@@ -88,8 +88,59 @@ pub const StandardMaterial = struct {
     tex_coord: u32 = 0,
 };
 
-/// Layers in the lit-path feature array: specular, height, spot light, point light, decal, rect light.
+/// Slots in the lit-path feature atlas: specular, height, decal, then one slot per point, spot, and rect light.
+pub const feature_point_slots: u32 = 256;
+pub const feature_spot_slots: u32 = 256;
+pub const feature_rect_slots: u32 = 64;
+pub const feature_slot_count: u32 = 3 + feature_point_slots + feature_spot_slots + feature_rect_slots;
+/// Kept for callers that still size the old six-layer array. The lit path now uses `feature_slot_count`.
 pub const feature_layer_count: u32 = 6;
+
+/// Atlas slot of point light `index`.
+pub fn featurePointSlot(index: u32) u32 {
+    return 3 + index;
+}
+
+/// Atlas slot of spot light `index`.
+pub fn featureSpotSlot(index: u32) u32 {
+    return 3 + feature_point_slots + index;
+}
+
+/// Atlas slot of rectangular light `index`.
+pub fn featureRectSlot(index: u32) u32 {
+    return 3 + feature_point_slots + feature_spot_slots + index;
+}
+
+/// True when a lit-path blit can sample this format as `texture_2d<f32>`.
+pub fn featureMapSampleable(is_depth: bool, is_uint: bool) bool {
+    return !is_depth and !is_uint;
+}
+
+/// Tile grid that holds `count` maps inside `max_dim`. `tile` shrinks until the grid fits.
+pub const FeatureAtlasGrid = struct {
+    tile: u32,
+    cols: u32,
+    rows: u32,
+    width: u32,
+    height: u32,
+};
+
+pub fn featureAtlasGrid(count: u32, max_source: u32, max_dim: u32) FeatureAtlasGrid {
+    const n = @max(count, 1);
+    var cols: u32 = 1;
+    while (cols * cols < n) cols += 1;
+    const rows = (n + cols - 1) / cols;
+    var tile = @max(max_source, 1);
+    const limit = @max(max_dim, 1);
+    while (tile > 1 and (cols * (tile + 1) > limit or rows * (tile + 1) > limit)) tile -= 1;
+    return .{
+        .tile = tile,
+        .cols = cols,
+        .rows = rows,
+        .width = cols * (tile + 1),
+        .height = rows * (tile + 1),
+    };
+}
 
 /// Flags packed into the lit uniform. A zero component leaves that sample unused, so default
 /// materials and lights keep the previous result even though the array binding is always present.

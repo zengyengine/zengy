@@ -26,13 +26,14 @@ test "shared PBR WGSL source is composed before both shader variants" {
         defer std.testing.allocator.free(source);
         try std.testing.expect(std.mem.startsWith(u8, source, shader_source.common_prefix));
         try std.testing.expect(std.mem.endsWith(u8, source, body));
-        try std.testing.expect(std.mem.indexOf(u8, body, "texture_2d_array<f32>") != null);
-        try std.testing.expect(std.mem.indexOf(u8, body, "textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, v_uv_1, 0, 0.0)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, body, "textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 1, 0.0)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, body, "textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 2, 0.0)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, body, "textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 3, 0.0)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, body, "textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 4, 0.0)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, body, "textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, vec2<f32>(u, v), 5, 0.0)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "var zengy_feature_maps: texture_2d<f32>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(0u, v_uv_1, true)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(1u, uv, true)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(2u, uv, false)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "pointLightTex(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "spotLightTex(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "rectLightTex(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "spot_pos[0]") == null);
         try std.testing.expect(std.mem.indexOf(u8, body, "selectSampleUv") != null);
     }
 }
@@ -184,7 +185,7 @@ pub fn tex(binding: u32, kind: TexKind, stages: gpu.ShaderStages) gpu.BindGroupL
     } } } };
 }
 
-/// Sampled `texture_2d_array`. One binding holds the lit-path specular, height, light, and decal layers.
+/// Sampled `texture_2d_array`. Custom bindings still use this shape.
 pub fn texArray(binding: u32, stages: gpu.ShaderStages) gpu.BindGroupLayoutEntry {
     return .{ .binding = binding, .visibility = stages, .kind = .{ .texture = .{ .sample_type = .float, .view_dimension = .d2_array } } };
 }
@@ -322,6 +323,8 @@ pub const Gpu = struct {
     pbr_custom_skinned_pl: gpu.PipelineLayoutHandle = undefined,
     dummy_ubo: gpu.BufferHandle = undefined,
     dummy_sbo: gpu.BufferHandle = undefined,
+    /// Zero tile rects. Bound when a draw has no feature atlas.
+    feature_rects: gpu.BufferHandle = undefined,
     custom_bind_group_layouts: std.AutoHashMapUnmanaged(u64, gpu.BindGroupLayoutHandle) = .empty,
     custom_group_layouts: std.AutoHashMapUnmanaged(CustomGroupLayoutKey, gpu.BindGroupLayoutHandle) = .empty,
     custom_pipeline_layouts: std.AutoHashMapUnmanaged(CustomPipelineLayoutKey, gpu.PipelineLayoutHandle) = .empty,
@@ -698,7 +701,8 @@ pub const Gpu = struct {
             tex(2, .float, f), samp(34, .filtering, f),
             tex(8, .float, f), samp(40, .filtering, f),
             tex(9, .float, f), samp(41, .filtering, f),
-            texArray(20, f),   samp(47, .filtering, f),
+            tex(20, .float, f), samp(47, .filtering, f),
+            sbo(21, true, f),
         });
         self.l_material_custom = try self.newLayout(&.{
             tex(0, .float, f),                                samp(32, .filtering, f),
@@ -706,7 +710,8 @@ pub const Gpu = struct {
             tex(2, .float, f),                                samp(34, .filtering, f),
             tex(8, .float, f),                                samp(40, .filtering, f),
             tex(9, .float, f),                                samp(41, .filtering, f),
-            texArray(20, f),                                  samp(47, .filtering, f),
+            tex(20, .float, f),                               samp(47, .filtering, f),
+            sbo(21, true, f),
             ubo(3, 0, .{ .vertex = true, .fragment = true }),
         });
         self.l_vs_pbr = try self.newLayout(&.{ubo(0, @sizeOf(layout.PbrVertUniforms), vert)});
@@ -998,6 +1003,12 @@ pub const Gpu = struct {
         const zeros256 = std.mem.zeroes([256]u8);
         try self.device.writeBuffer(self.dummy_ubo, 0, &zeros256);
         try self.device.writeBuffer(self.dummy_sbo, 0, &zeros256);
+        const rect_bytes = render_3d.pbr.feature_slot_count * 16;
+        self.feature_rects = try self.newBuffer(.{ .label = "feature rects", .size = rect_bytes, .usage = .{ .storage = true, .copy_dst = true } });
+        const rect_zeros = try self.allocator.alloc(u8, rect_bytes);
+        defer self.allocator.free(rect_zeros);
+        @memset(rect_zeros, 0);
+        try self.device.writeBuffer(self.feature_rects, 0, rect_zeros);
     }
 
     /// True when the adapter can hold the five colour attachments of the transport lit pass.
@@ -1476,7 +1487,8 @@ pub const Gpu = struct {
             tex(2, .float, f), samp(34, .filtering, f),
             tex(8, .float, f), samp(40, .filtering, f),
             tex(9, .float, f), samp(41, .filtering, f),
-            texArray(20, f),   samp(47, .filtering, f),
+            tex(20, .float, f), samp(47, .filtering, f),
+            sbo(21, true, f),
         });
         var has_g0_b3 = false;
         for (bindings) |b| {

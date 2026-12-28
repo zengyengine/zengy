@@ -88,9 +88,9 @@ pub const PbrFragUniforms = extern struct {
     /// xy UV offset, zw UV scale. Defaults are identity.
     uv_offset_scale: [4]f32 = .{ 0, 0, 1, 1 },
     /// x UV rotation in radians. y is the texture-coordinate set. z is 1 when TEXCOORD_1 was uploaded.
-    /// w is 1 when the first rectangular light's texture was copied into the feature array.
+    /// w is 1 when any rectangular light texture was copied into the feature atlas.
     uv_rotation: [4]f32 = .{ 0, 0, 0, 0 },
-    /// x specular map, y height map, z spot light texture, w point light texture. Zero keeps the previous result.
+    /// x specular map, y height map, z any spot light texture, w any point light texture. Zero keeps the previous result.
     feature_flags: [4]f32 = .{ 0, 0, 0, 0 },
     /// xyz decal center, w decal alpha. w is 0 when no decal is in the frame.
     decal_center: [4]f32 = .{ 0, 0, 0, 0 },

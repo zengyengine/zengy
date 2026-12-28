@@ -1,10 +1,76 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
+#include <math.h>
+#include <string.h>
 
 typedef struct ZengyBakedChar {
     unsigned short x0, y0, x1, y1;
     float xoff, yoff, xadvance;
 } ZengyBakedChar;
+
+/* Rasterizes quadratic contours already expressed in font units. `out` holds `gw * gh` alpha bytes.
+ * Returns 0 when the shape is empty. */
+int zengy_ttf_raster_shape(
+    const stbtt_vertex *verts,
+    int n,
+    float scale,
+    unsigned char *out,
+    int out_cap,
+    int *gw,
+    int *gh,
+    int *xoff,
+    int *yoff
+) {
+    int i;
+    float min_x, min_y, max_x, max_y;
+    int ix0, iy0, ix1, iy1;
+    stbtt__bitmap bitmap;
+    if (n <= 0 || !verts) {
+        *gw = 0;
+        *gh = 0;
+        *xoff = 0;
+        *yoff = 0;
+        return 0;
+    }
+    min_x = max_x = (float)verts[0].x;
+    min_y = max_y = (float)verts[0].y;
+    for (i = 0; i < n; ++i) {
+        float xs[3];
+        float ys[3];
+        int k, count = 1;
+        xs[0] = (float)verts[i].x;
+        ys[0] = (float)verts[i].y;
+        if (verts[i].type == STBTT_vcurve) {
+            xs[1] = (float)verts[i].cx;
+            ys[1] = (float)verts[i].cy;
+            count = 2;
+        }
+        for (k = 0; k < count; ++k) {
+            if (xs[k] < min_x) min_x = xs[k];
+            if (xs[k] > max_x) max_x = xs[k];
+            if (ys[k] < min_y) min_y = ys[k];
+            if (ys[k] > max_y) max_y = ys[k];
+        }
+    }
+    ix0 = (int)floorf(min_x * scale);
+    iy0 = (int)floorf(-max_y * scale);
+    ix1 = (int)ceilf(max_x * scale);
+    iy1 = (int)ceilf(-min_y * scale);
+    *gw = ix1 - ix0;
+    *gh = iy1 - iy0;
+    *xoff = ix0;
+    *yoff = iy0;
+    if (*gw <= 0 || *gh <= 0) return 0;
+    if (!out) return 1;
+    if (*gw * *gh > out_cap) return 0;
+    memset(out, 0, (size_t)(*gw * *gh));
+    bitmap.w = *gw;
+    bitmap.h = *gh;
+    bitmap.stride = *gw;
+    bitmap.pixels = out;
+    stbtt_Rasterize(&bitmap, 0.35f, (stbtt_vertex *)verts, n, scale, scale, 0, 0, ix0, iy0, 1, NULL);
+    return 1;
+}
 
 int zengy_ttf_bake(
     const unsigned char *ttf_data,

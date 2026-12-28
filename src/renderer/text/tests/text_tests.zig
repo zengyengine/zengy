@@ -152,4 +152,201 @@ test "TrueType layout is shared and covers supported Unicode code points" {
     defer varied.deinit();
     try testing.expectEqual(atlas.measureText("Hi", 28.0).width, varied.measureText("Hi", 28.0).width);
     try testing.expect(text.ttf_atlas.variationCacheKey(text.FIRA_SANS_REGULAR, 28.0, &.{}) != text.ttf_atlas.variationCacheKey(text.FIRA_SANS_REGULAR, 28.0, &axes));
+
+    const variable = try variableWeightFont(testing.allocator);
+    defer testing.allocator.free(variable);
+    var light = try text.TtfAtlas.bakeWithAxes(testing.allocator, variable, 32.0, &.{.{ .tag = "wght".*, .value = 400 }});
+    defer light.deinit();
+    var heavy = try text.TtfAtlas.bakeWithAxes(testing.allocator, variable, 32.0, &.{.{ .tag = "wght".*, .value = 900 }});
+    defer heavy.deinit();
+    try testing.expect(!std.mem.eql(u8, light.rgba_pixels, heavy.rgba_pixels));
+    try testing.expect(heavy.measureText("A", 32.0).width != light.measureText("A", 32.0).width);
+}
+
+fn pushU16(list: *std.ArrayList(u8), value: u16) !void {
+    try list.append(std.testing.allocator, @intCast(value >> 8));
+    try list.append(std.testing.allocator, @intCast(value & 0xff));
+}
+
+fn pushI16(list: *std.ArrayList(u8), value: i16) !void {
+    try pushU16(list, @bitCast(value));
+}
+
+fn pushU32(list: *std.ArrayList(u8), value: u32) !void {
+    try list.append(std.testing.allocator, @intCast(value >> 24));
+    try list.append(std.testing.allocator, @intCast((value >> 16) & 0xff));
+    try list.append(std.testing.allocator, @intCast((value >> 8) & 0xff));
+    try list.append(std.testing.allocator, @intCast(value & 0xff));
+}
+
+fn pad4(list: *std.ArrayList(u8)) !void {
+    while (list.items.len % 4 != 0) try list.append(std.testing.allocator, 0);
+}
+
+fn variableWeightFont(allocator: std.mem.Allocator) ![]u8 {
+    _ = allocator;
+    const gpa = std.testing.allocator;
+    var glyf: std.ArrayList(u8) = .empty;
+    defer glyf.deinit(gpa);
+    // Glyph 1 is a square. The heavy instance moves the right and top edges outward.
+    try pushI16(&glyf, 1);
+    try pushI16(&glyf, 100);
+    try pushI16(&glyf, 0);
+    try pushI16(&glyf, 500);
+    try pushI16(&glyf, 400);
+    try pushU16(&glyf, 3);
+    try pushU16(&glyf, 0);
+    try glyf.appendSlice(gpa, &.{ 1, 1, 1, 1 });
+    try pushI16(&glyf, 100);
+    try pushI16(&glyf, 400);
+    try pushI16(&glyf, 0);
+    try pushI16(&glyf, -400);
+    try pushI16(&glyf, 0);
+    try pushI16(&glyf, 400);
+    try pushI16(&glyf, -400);
+    try pushI16(&glyf, 0);
+    try pad4(&glyf);
+
+    var loca: std.ArrayList(u8) = .empty;
+    defer loca.deinit(gpa);
+    try pushU16(&loca, 0);
+    try pushU16(&loca, 0);
+    try pushU16(&loca, @intCast(glyf.items.len / 2));
+
+    var head: std.ArrayList(u8) = .empty;
+    defer head.deinit(gpa);
+    try head.appendNTimes(gpa, 0, 18);
+    try pushU16(&head, 1000);
+    try head.appendNTimes(gpa, 0, 30);
+    try pushI16(&head, 0);
+    try head.appendNTimes(gpa, 0, 2);
+
+    var hhea: std.ArrayList(u8) = .empty;
+    defer hhea.deinit(gpa);
+    try hhea.appendNTimes(gpa, 0, 4);
+    try pushI16(&hhea, 800);
+    try pushI16(&hhea, -200);
+    try hhea.appendNTimes(gpa, 0, 26);
+    try pushU16(&hhea, 2);
+
+    var hmtx: std.ArrayList(u8) = .empty;
+    defer hmtx.deinit(gpa);
+    try pushU16(&hmtx, 500);
+    try pushI16(&hmtx, 0);
+    try pushU16(&hmtx, 700);
+    try pushI16(&hmtx, 100);
+
+    var maxp: std.ArrayList(u8) = .empty;
+    defer maxp.deinit(gpa);
+    try pushU32(&maxp, 0x00010000);
+    try pushU16(&maxp, 2);
+    try maxp.appendNTimes(gpa, 0, 26);
+
+    var cmap: std.ArrayList(u8) = .empty;
+    defer cmap.deinit(gpa);
+    try pushU16(&cmap, 0);
+    try pushU16(&cmap, 1);
+    try pushU16(&cmap, 3);
+    try pushU16(&cmap, 1);
+    try pushU32(&cmap, 12);
+    try pushU16(&cmap, 4);
+    try pushU16(&cmap, 32);
+    try pushU16(&cmap, 0);
+    try pushU16(&cmap, 4);
+    try pushU16(&cmap, 4);
+    try pushU16(&cmap, 1);
+    try pushU16(&cmap, 0);
+    try pushU16(&cmap, 'A');
+    try pushU16(&cmap, 0xffff);
+    try pushU16(&cmap, 0);
+    try pushU16(&cmap, 'A');
+    try pushU16(&cmap, 0xffff);
+    try pushI16(&cmap, 1 - 'A');
+    try pushI16(&cmap, 1);
+    try pushU16(&cmap, 0);
+    try pushU16(&cmap, 0);
+
+    var fvar: std.ArrayList(u8) = .empty;
+    defer fvar.deinit(gpa);
+    try pushU16(&fvar, 1);
+    try pushU16(&fvar, 0);
+    try pushU16(&fvar, 16);
+    try pushU16(&fvar, 2);
+    try pushU16(&fvar, 1);
+    try pushU16(&fvar, 20);
+    try pushU16(&fvar, 0);
+    try pushU16(&fvar, 0);
+    try fvar.appendSlice(gpa, "wght");
+    try pushU32(&fvar, 100 << 16);
+    try pushU32(&fvar, 400 << 16);
+    try pushU32(&fvar, 900 << 16);
+    try pushU16(&fvar, 0);
+    try pushU16(&fvar, 256);
+
+    var gvar: std.ArrayList(u8) = .empty;
+    defer gvar.deinit(gpa);
+    try pushU16(&gvar, 1);
+    try pushU16(&gvar, 0);
+    try pushU16(&gvar, 1);
+    try pushU16(&gvar, 0);
+    try pushU32(&gvar, 0);
+    try pushU16(&gvar, 2);
+    try pushU16(&gvar, 0);
+    const gvar_header_len: u32 = 20 + 6;
+    try pushU32(&gvar, gvar_header_len);
+    try pushU16(&gvar, 0);
+    try pushU16(&gvar, 0);
+    try pushU16(&gvar, 0);
+    var tuple_data: std.ArrayList(u8) = .empty;
+    defer tuple_data.deinit(gpa);
+    try tuple_data.append(gpa, 0); // all points, including the four phantoms
+    try tuple_data.append(gpa, 0x47); // eight X deltas stored as words
+    for ([_]i16{ 0, 200, 200, 0, 0, 200, 0, 0 }) |delta| try pushI16(&tuple_data, delta);
+    try tuple_data.append(gpa, 0x47); // eight Y deltas stored as words
+    for ([_]i16{ 0, 0, 200, 200, 0, 0, 0, 0 }) |delta| try pushI16(&tuple_data, delta);
+    if (tuple_data.items.len % 2 != 0) try tuple_data.append(gpa, 0);
+
+    const glyph_data_len: u16 = 4 + 6 + @as(u16, @intCast(tuple_data.items.len));
+    // Short offsets are stored divided by two.
+    gvar.items[gvar.items.len - 2] = @intCast(glyph_data_len >> 9);
+    gvar.items[gvar.items.len - 1] = @intCast((glyph_data_len >> 1) & 0xff);
+    try pushU16(&gvar, 1);
+    try pushU16(&gvar, 10);
+    try pushU16(&gvar, @intCast(tuple_data.items.len));
+    try pushU16(&gvar, 0xA000);
+    try pushI16(&gvar, 0x4000);
+    try gvar.appendSlice(gpa, tuple_data.items);
+    try pad4(&gvar);
+
+    const tables = [_]struct { tag: *const [4]u8, bytes: []const u8 }{
+        .{ .tag = "cmap", .bytes = cmap.items },
+        .{ .tag = "glyf", .bytes = glyf.items },
+        .{ .tag = "head", .bytes = head.items },
+        .{ .tag = "hhea", .bytes = hhea.items },
+        .{ .tag = "hmtx", .bytes = hmtx.items },
+        .{ .tag = "loca", .bytes = loca.items },
+        .{ .tag = "maxp", .bytes = maxp.items },
+        .{ .tag = "fvar", .bytes = fvar.items },
+        .{ .tag = "gvar", .bytes = gvar.items },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try pushU32(&out, 0x00010000);
+    try pushU16(&out, tables.len);
+    try pushU16(&out, 128);
+    try pushU16(&out, 3);
+    try pushU16(&out, 16);
+    var offset: u32 = 12 + tables.len * 16;
+    for (tables) |table| {
+        try out.appendSlice(gpa, table.tag);
+        try pushU32(&out, 0);
+        try pushU32(&out, offset);
+        try pushU32(&out, @intCast(table.bytes.len));
+        offset += @intCast((table.bytes.len + 3) & ~@as(usize, 3));
+    }
+    for (tables) |table| {
+        try out.appendSlice(gpa, table.bytes);
+        try pad4(&out);
+    }
+    return out.toOwnedSlice(gpa);
 }
