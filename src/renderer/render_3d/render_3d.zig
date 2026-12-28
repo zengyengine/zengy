@@ -296,6 +296,7 @@ pub const Render3DService = struct {
     point_lights: std.ArrayList(pbr.ExtractedPointLight) = .empty,
     spot_lights: std.ArrayList(pbr.ExtractedSpotLight) = .empty,
     rect_lights: std.ArrayList(pbr.ExtractedRectLight) = .empty,
+    extracted_decal: ?pbr.ExtractedDecal = null,
     reflection_probes: std.ArrayList(pbr.ExtractedReflectionProbe) = .empty,
     pbr_frame: pbr.ExtractedPbrFrame = .{},
     pbr_backend: ?pbr.PbrBackendVTable = null,
@@ -608,7 +609,19 @@ pub fn resolveMaterialTextures(mat: pbr.StandardMaterial, bridge: ?*const GltfRu
     if (resolved.emissive_tex != 0) {
         resolved.emissive_tex = b.getGpuTextureHandle(resolved.emissive_tex) orelse resolved.emissive_tex;
     }
+    if (resolved.specular_tex != 0) {
+        resolved.specular_tex = b.getGpuTextureHandle(resolved.specular_tex) orelse resolved.specular_tex;
+    }
+    if (resolved.height_tex != 0) {
+        resolved.height_tex = b.getGpuTextureHandle(resolved.height_tex) orelse resolved.height_tex;
+    }
     return resolved;
+}
+
+fn resolveLightTexture(bridge: ?*const GltfRuntimeBridge, logical: u64) u64 {
+    if (logical == 0) return 0;
+    const b = bridge orelse return logical;
+    return b.getGpuTextureHandle(logical) orelse logical;
 }
 
 fn extract3DSystem(ctx: *engine.SystemContext) !void {
@@ -677,6 +690,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
         svc.directional_lights.clearRetainingCapacity();
         svc.point_lights.clearRetainingCapacity();
         svc.spot_lights.clearRetainingCapacity();
+        svc.extracted_decal = null;
         svc.rect_lights.clearRetainingCapacity();
         svc.reflection_probes.clearRetainingCapacity();
         svc.culled_count = 0;
@@ -1063,7 +1077,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                     .radius = pl.radius,
                     .layers = pl.layers,
                     .specular_scale = pl.specular_scale,
-                    .light_texture = pl.light_texture,
+                    .light_texture = resolveLightTexture(bridge, pl.light_texture),
                     .shadows_enabled = pl.shadows_enabled,
                     .shadow_depth_bias = pl.shadow_depth_bias,
                 });
@@ -1100,6 +1114,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                     .layers = sl.layers,
                     .shadows_enabled = sl.shadows_enabled,
                     .shadow_depth_bias = sl.shadow_depth_bias,
+                    .light_texture = resolveLightTexture(bridge, sl.light_texture),
                 });
             }
         }
@@ -1131,7 +1146,30 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                     .range = rl.range,
                     .two_sided = rl.two_sided,
                     .layers = rl.layers,
+                    .light_texture = resolveLightTexture(bridge, rl.light_texture),
                 });
+            }
+        }
+        {
+            var decal_q = try ctx.query(.{
+                .read = .{pbr.Decal},
+                .optional = .{ scene.incremental.GlobalTransform3D, Transform3D },
+            });
+            defer decal_q.deinit();
+            if (decal_q.next()) |row| {
+                const decal = row.read(pbr.Decal);
+                const center: [3]f32 = if (row.optional(scene.incremental.GlobalTransform3D)) |gt|
+                    .{ gt.m[12], gt.m[13], gt.m[14] }
+                else if (row.optional(Transform3D)) |t|
+                    t.position
+                else
+                    decal.center;
+                svc.extracted_decal = .{
+                    .center = center,
+                    .half_extents = decal.half_extents,
+                    .color = decal.color,
+                    .texture = resolveLightTexture(bridge, decal.texture),
+                };
             }
         }
         {
@@ -1187,6 +1225,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             .point_lights = svc.point_lights.items,
             .spot_lights = svc.spot_lights.items,
             .rect_lights = svc.rect_lights.items,
+            .decal = svc.extracted_decal,
             .reflection_probes = svc.reflection_probes.items,
             .compute_dispatches = svc.compute_dispatches.items,
             .dt = ctx.dt,

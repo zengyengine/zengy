@@ -709,6 +709,25 @@ const RichTextFlow = struct {
         };
     }
 
+    /// Link id under a point in the same window-pixel space as `Item`. Spaces at either end of a
+    /// link piece are outside the hit region. A link that wraps yields one region per line.
+    fn linkAt(self: *RichTextFlow, x: f32, y: f32) ?[]const u8 {
+        while (self.next()) |item| {
+            if (item.span != .text) continue;
+            const link = item.span.text.link orelse continue;
+            const slice = item.span.text.slice;
+            var lead: usize = 0;
+            while (lead < slice.len and slice[lead] == ' ') lead += 1;
+            var trail: usize = slice.len;
+            while (trail > lead and slice[trail - 1] == ' ') trail -= 1;
+            if (trail == lead) continue;
+            const lead_w = self.textWidth(slice[0..lead]);
+            const hit_w = self.textWidth(slice[lead..trail]);
+            if (x >= item.x + lead_w and x < item.x + lead_w + hit_w and y >= item.y and y < item.y + item.height) return link;
+        }
+        return null;
+    }
+
     fn heightOf(self: *const RichTextFlow, span: rich_text.RichTextSpan) f32 {
         return switch (span) {
             .image => |image| if (image.size) |size| size[1] * self.unit else self.text_height,
@@ -723,6 +742,8 @@ pub const UiNodeDescriptor = struct {
     id: []const u8,
     kind: NodeKind,
     text: []const u8 = "",
+    /// Explicit accessible name copied onto the node. Empty leaves the snapshot on visible text.
+    accessible_name: []const u8 = "",
     placeholder: []const u8 = "",
     action: []const u8 = "",
     style: UiStyle = .{},
@@ -779,6 +800,8 @@ pub const UiNode = struct {
     id: []const u8,
     kind: NodeKind,
     text: []const u8,
+    /// Explicit accessible name. Empty means the snapshot uses `text`, then `id`.
+    accessible_name: []const u8 = "",
     placeholder: []const u8 = "",
     action: []const u8,
     style: UiStyle,
@@ -1202,6 +1225,7 @@ pub const UiTree = struct {
             if (node.alive) {
                 self.allocator.free(node.id);
                 self.allocator.free(node.text);
+                self.allocator.free(node.accessible_name);
                 self.allocator.free(node.action);
                 if (node.skin) |skin| skin.destroy(skin.ptr, self.allocator);
             }
@@ -1251,9 +1275,11 @@ pub const UiTree = struct {
     fn killNode(self: *UiTree, node: *UiNode) void {
         self.allocator.free(node.id);
         self.allocator.free(node.text);
+        self.allocator.free(node.accessible_name);
         self.allocator.free(node.action);
         node.id = &.{};
         node.text = &.{};
+        node.accessible_name = &.{};
         node.action = &.{};
         if (node.skin) |skin| skin.destroy(skin.ptr, self.allocator);
         node.skin = null;
@@ -1268,6 +1294,8 @@ pub const UiTree = struct {
         errdefer self.allocator.free(id_copy);
         const text_copy = try self.allocator.dupe(u8, desc.text);
         errdefer self.allocator.free(text_copy);
+        const name_copy = try self.allocator.dupe(u8, desc.accessible_name);
+        errdefer self.allocator.free(name_copy);
         const action_copy = try self.allocator.dupe(u8, desc.action);
         errdefer self.allocator.free(action_copy);
 
@@ -1293,6 +1321,7 @@ pub const UiTree = struct {
             .id = id_copy,
             .kind = desc.kind,
             .text = text_copy,
+            .accessible_name = name_copy,
             .placeholder = desc.placeholder,
             .action = action_copy,
             .style = desc.style,
@@ -2128,6 +2157,16 @@ pub const UiTree = struct {
 
     /// Hit-tests all visible roots (and portals) in exact reverse composition order:
     /// `.modal` portals -> `.modal` roots -> `.overlay` portals -> `.base` portals -> `.overlay` roots -> `.base` roots.
+    /// Link target under a point in the rich-text flow, measured from the text origin in window pixels.
+    /// Spaces beside the link text are not part of the hit region. Null when the node is not rich text
+    /// or the point misses every link piece.
+    pub fn hitRichTextLink(self: *const UiTree, idx: usize, x: f32, y: f32) ?[]const u8 {
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive or !self.nodes.items[idx].rich_text) return null;
+        const node = &self.nodes.items[idx];
+        var flow = RichTextFlow.init(self, idx, node.layout.width);
+        return flow.linkAt(x, y);
+    }
+
     pub fn hitTest(self: *const UiTree, px_screen: f32, py_screen: f32) ?usize {
         const pt = self.screenToUi(px_screen, py_screen);
         const px = pt.x;

@@ -2,6 +2,12 @@
 
 const std = @import("std");
 
+/// One font variation axis recorded on a descriptor.
+pub const VariationAxis = struct {
+    tag: [4]u8,
+    value: f32,
+};
+
 /// Generational handle referencing a registered font descriptor.
 pub const FontHandle = packed struct(u64) {
     /// Slot index inside `FontRegistry`.
@@ -20,6 +26,9 @@ pub const FontDescriptor = struct {
     line_height: f32 = 1.25,
     /// Optional raw TTF/OTF font bytes for renderer registration.
     ttf_bytes: ?[]const u8 = null,
+    /// Variation axes recorded with the font. Empty is the default instance.
+    /// The in-tree baker stores these axes for cache identity and does not interpolate outlines.
+    variation_axes: []const VariationAxis = &.{},
     /// When true and `ttf_bytes` is non-null, `FontRegistry` duplicates and owns the byte slice.
     copy_ttf_bytes: bool = false,
     /// Monotonic font identifier (0 = built-in default font; >= 1 assigned on registration).
@@ -34,6 +43,7 @@ const FontEntry = struct {
     font_id: u64,
     ttf_bytes: ?[]const u8,
     owned_bytes: ?[]u8,
+    variation_axes: []const VariationAxis,
 };
 
 /// Registry mapping `FontHandle` values to `FontDescriptor` metadata.
@@ -90,6 +100,7 @@ pub const FontRegistry = struct {
             .font_id = font_id,
             .ttf_bytes = ttf_bytes,
             .owned_bytes = owned_bytes,
+            .variation_axes = desc.variation_axes,
         });
         return .{ .index = idx, .generation = gen };
     }
@@ -104,6 +115,7 @@ pub const FontRegistry = struct {
             .base_px = entry.base_px,
             .line_height = entry.line_height,
             .ttf_bytes = entry.ttf_bytes,
+            .variation_axes = entry.variation_axes,
             .copy_ttf_bytes = entry.owned_bytes != null,
             .font_id = entry.font_id,
         };
@@ -118,6 +130,7 @@ pub const FontRegistry = struct {
             .base_px = entry.base_px,
             .line_height = entry.line_height,
             .ttf_bytes = entry.ttf_bytes,
+            .variation_axes = entry.variation_axes,
             .copy_ttf_bytes = entry.owned_bytes != null,
             .font_id = entry.font_id,
         };
@@ -148,6 +161,7 @@ pub const FontRegistry = struct {
                     .base_px = entry.base_px,
                     .line_height = entry.line_height,
                     .ttf_bytes = entry.ttf_bytes,
+                    .variation_axes = entry.variation_axes,
                     .copy_ttf_bytes = entry.owned_bytes != null,
                     .font_id = entry.font_id,
                 };

@@ -23,9 +23,14 @@ pub const MeshHandle = packed struct(u64) { index: u32, generation: u32 };
 
 pub const Mesh = struct {
     vertex_buffer: gpu.BufferHandle,
+    /// Second UV set, one `float32x2` per vertex. Meshes without `TEXCOORD_1` store a copy of UV0
+    /// so the lit pipeline can always bind this buffer; `uv1_present` stays false in that case.
+    uv1_buffer: gpu.BufferHandle,
+    uv1_present: bool = false,
     skin_buffer: ?gpu.BufferHandle = null,
     index_buffer: gpu.BufferHandle,
     index_count: u32,
+    vertex_count: u32 = 0,
     /// Bounding sphere in model space, used by shadow caster culling (grown by the morph displacements).
     bounds: shadow_cull.Sphere,
     /// Storage buffer of morph target displacements in the `gltf.MorphTargets.packGpuDisplacements` layout,
@@ -47,6 +52,16 @@ pub const QueuedMesh = struct {
 
 /// Matches `MeshUniforms` in unlit.wgsl (std140: mat4 + vec4).
 const MeshUniforms = extern struct { mvp: [16]f32, base_color: [4]f32 };
+
+/// Copies UV0 out of 32-byte vertices so a mesh without TEXCOORD_1 still binds a UV1 buffer.
+fn uv1FromVertices(allocator: std.mem.Allocator, vertex_bytes: []const u8) ![]u8 {
+    const count = vertex_bytes.len / 32;
+    const out = try allocator.alloc(u8, count * 8);
+    for (0..count) |i| {
+        @memcpy(out[i * 8 ..][0..8], vertex_bytes[i * 32 + 24 ..][0..8]);
+    }
+    return out;
+}
 const gizmo_vertex_stride: u64 = @sizeOf(gizmos.GizmoVertex);
 const min_vertex_bytes: u64 = 64 * 1024;
 const min_uniform_slots: u32 = 64;
@@ -233,6 +248,11 @@ pub const Renderer3D = struct {
         const vb = try device.createBuffer(.{ .label = "mesh vertices", .size = vertex_bytes.len, .usage = .{ .vertex = true, .copy_dst = true } });
         errdefer device.destroyBuffer(vb);
         try device.writeBuffer(vb, 0, vertex_bytes);
+        const uv1_bytes = try uv1FromVertices(self.allocator, vertex_bytes);
+        defer self.allocator.free(uv1_bytes);
+        const uv1b = try device.createBuffer(.{ .label = "mesh uv1", .size = uv1_bytes.len, .usage = .{ .vertex = true, .copy_dst = true } });
+        errdefer device.destroyBuffer(uv1b);
+        try device.writeBuffer(uv1b, 0, uv1_bytes);
         var sb: ?gpu.BufferHandle = null;
         if (skin_bytes) |s_bytes| {
             if (s_bytes.len > 0) {
@@ -248,9 +268,11 @@ pub const Renderer3D = struct {
         try device.writeBuffer(ib, 0, std.mem.sliceAsBytes(indices));
         return self.meshes.acquire(self.allocator, .{
             .vertex_buffer = vb,
+            .uv1_buffer = uv1b,
             .skin_buffer = sb,
             .index_buffer = ib,
             .index_count = @intCast(indices.len),
+            .vertex_count = @intCast(vertex_bytes.len / 32),
             // 3D vertices are 32 bytes: position, normal, uv.
             .bounds = shadow_cull.sphereFromVertices(vertex_bytes, 32),
         });
@@ -261,7 +283,21 @@ pub const Renderer3D = struct {
         device.destroyBuffer(mesh.index_buffer);
         if (mesh.morph_buffer) |mb| device.destroyBuffer(mb);
         if (mesh.skin_buffer) |sb| device.destroyBuffer(sb);
+        device.destroyBuffer(mesh.uv1_buffer);
         device.destroyBuffer(mesh.vertex_buffer);
+    }
+
+    /// Replaces the second UV set. `uv1` is tightly packed `float32x2` values, one per vertex.
+    /// An empty slice leaves the UV0 copy and marks the set absent, so texCoord 1 falls back to set 0.
+    pub fn setMeshUv1(self: *Renderer3D, device: gpu.GpuDevice, handle: MeshHandle, uv1: []const u8) !void {
+        const mesh = self.meshes.get(handle) orelse return error.InvalidMesh;
+        if (uv1.len == 0) {
+            mesh.uv1_present = false;
+            return;
+        }
+        if (uv1.len != @as(usize, mesh.vertex_count) * 8) return error.InvalidVertexData;
+        try device.writeBuffer(mesh.uv1_buffer, 0, uv1);
+        mesh.uv1_present = true;
     }
 
     pub fn queueMesh(self: *Renderer3D, draw: QueuedMesh) !void {
@@ -337,6 +373,7 @@ pub const Renderer3D = struct {
             device.destroyBuffer(slot.value.index_buffer);
             if (slot.value.morph_buffer) |mb| device.destroyBuffer(mb);
             if (slot.value.skin_buffer) |sb| device.destroyBuffer(sb);
+            device.destroyBuffer(slot.value.uv1_buffer);
             device.destroyBuffer(slot.value.vertex_buffer);
         };
         self.meshes.deinit(self.allocator);

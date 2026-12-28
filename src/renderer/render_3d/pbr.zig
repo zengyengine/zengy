@@ -73,20 +73,36 @@ pub const StandardMaterial = struct {
     anisotropy: f32 = 0,
     /// Scales the dielectric specular term. 1 keeps the previous result.
     specular_factor: f32 = 1,
-    /// Optional specular texture. 0 means none, so old materials stay unchanged.
+    /// Optional specular texture sampled by the lit path. 0 means none, so old materials stay unchanged.
     specular_tex: u64 = 0,
     /// Parallax scale. 0 disables height and keeps the previous UVs.
     height_scale: f32 = 0,
+    /// Optional height texture sampled by the lit path. 0 means none.
     height_tex: u64 = 0,
     /// `KHR_texture_transform` offset, scale, and rotation in radians. Identity keeps the previous UVs.
     uv_offset: [2]f32 = .{ 0, 0 },
     uv_scale: [2]f32 = .{ 1, 1 },
     uv_rotation: f32 = 0,
-    /// Texture coordinate set. Only set 0 is sampled; other sets are recorded for the importer.
+    /// Texture coordinate set sampled by the lit path. Set 0 is `TEXCOORD_0`. Set 1 is `TEXCOORD_1`
+    /// when the mesh uploaded that set; a missing set falls back to set 0. Other sets fall back to set 0.
     tex_coord: u32 = 0,
 };
 
-/// Projected decal. It does not change meshes that have no decal in range.
+/// Layers in the lit-path feature array: specular, height, spot light, point light, decal, rect light.
+pub const feature_layer_count: u32 = 6;
+
+/// Flags packed into the lit uniform. A zero component leaves that sample unused, so default
+/// materials and lights keep the previous result even though the array binding is always present.
+pub fn litFeatureFlags(material: StandardMaterial, spot_light_texture: u64, point_light_texture: u64) [4]f32 {
+    return .{
+        if (material.specular_tex != 0) 1 else 0,
+        if (material.height_tex != 0 and material.height_scale != 0) 1 else 0,
+        if (spot_light_texture != 0) 1 else 0,
+        if (point_light_texture != 0) 1 else 0,
+    };
+}
+
+/// Projected decal. The lit path samples `texture` inside the box. A point outside keeps the previous color.
 pub const Decal = struct {
     center: [3]f32 = .{ 0, 0, 0 },
     half_extents: [3]f32 = .{ 0.5, 0.5, 0.5 },
@@ -1020,6 +1036,8 @@ pub const ExtractedSpotLight = struct {
     shadows_enabled: bool,
     shadow_depth_bias: f32 = 0.02,
     layers: u32 = ALL_LAYERS,
+    /// Optional light texture. 0 keeps the previous untextured light.
+    light_texture: u64 = 0,
 };
 
 /// Extracted rectangular area light snapshot for backend submission.
@@ -1034,6 +1052,16 @@ pub const ExtractedRectLight = struct {
     range: f32,
     two_sided: bool,
     layers: u32 = ALL_LAYERS,
+    /// Optional light texture. 0 keeps the previous untextured light.
+    light_texture: u64 = 0,
+};
+
+/// One projected decal extracted for the lit path. The first decal in the frame is applied.
+pub const ExtractedDecal = struct {
+    center: [3]f32 = .{ 0, 0, 0 },
+    half_extents: [3]f32 = .{ 0.5, 0.5, 0.5 },
+    color: [4]f32 = .{ 1, 1, 1, 1 },
+    texture: u64 = 0,
 };
 
 /// Per-frame extracted PBR lighting, environment, and post-processing view.
@@ -1114,6 +1142,8 @@ pub const ExtractedPbrFrame = struct {
     point_lights: []const ExtractedPointLight = &.{},
     spot_lights: []const ExtractedSpotLight = &.{},
     rect_lights: []const ExtractedRectLight = &.{},
+    /// First extracted decal, or null when the frame has none. Null keeps the previous lit result.
+    decal: ?ExtractedDecal = null,
     reflection_probes: []const ExtractedReflectionProbe = &.{},
     compute_dispatches: []const materials.ComputeDispatchDesc = &.{},
     shader_buffer_bindings: []const ShaderBufferBinding = &.{},

@@ -1794,6 +1794,60 @@ test "buildSemanticSnapshot captures live nodes, roles, and states" {
     try std.testing.expect(snapshot.items[2].disabled);
 }
 
+test "accessible name follows visible text unless an explicit name is set" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    const label = try tree.createNode(null, .{ .id = "status", .kind = .label, .text = "Play" });
+    var snapshot: std.ArrayList(ui_core.accessibility.SemanticNode) = .empty;
+    defer snapshot.deinit(std.testing.allocator);
+    try ui_core.accessibility.buildSemanticSnapshot(std.testing.allocator, &tree, &snapshot);
+    try std.testing.expectEqualStrings("Play", snapshot.items[0].label);
+
+    try tree.setText(label, "Jogar");
+    snapshot.clearRetainingCapacity();
+    try ui_core.accessibility.buildSemanticSnapshot(std.testing.allocator, &tree, &snapshot);
+    try std.testing.expectEqualStrings("Jogar", snapshot.items[0].label);
+
+    const named = try tree.createNode(null, .{ .id = "named", .kind = .button, .text = "Go", .accessible_name = "Start game" });
+    _ = named;
+    snapshot.clearRetainingCapacity();
+    try ui_core.accessibility.buildSemanticSnapshot(std.testing.allocator, &tree, &snapshot);
+    try std.testing.expectEqualStrings("Start game", snapshot.items[1].label);
+}
+
+test "rich text link hit regions follow wrapped spans and ignore edge spaces" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    const node = try tree.createNode(null, .{
+        .id = "copy",
+        .kind = .label,
+        .rich_text = true,
+        .text = "see [link=docs]read me[/link] now",
+        .style = .{ .text_overflow = .wrap, .width = 40, .padding = 0 },
+    });
+    tree.layoutTree(200, 80);
+    var found_link = false;
+    var y: f32 = 0;
+    while (y < 40) : (y += 2) {
+        var x: f32 = 0;
+        while (x < 40) : (x += 2) {
+            if (tree.hitRichTextLink(node, x, y)) |id| {
+                try std.testing.expectEqualStrings("docs", id);
+                found_link = true;
+            }
+        }
+    }
+    try std.testing.expect(found_link);
+    try std.testing.expect(tree.hitRichTextLink(node, 400, 4) == null);
+    // The leading word is outside the link, so a hit on the first glyph column misses.
+    try std.testing.expect(tree.hitRichTextLink(node, 1, 2) == null);
+
+    var spans: std.ArrayList(ui_core.rich_text.RichTextSpan) = .empty;
+    defer spans.deinit(std.testing.allocator);
+    try ui_core.rich_text.parseRichText(std.testing.allocator, "[link=docs] read [/link]", &spans);
+    try std.testing.expectEqualStrings("docs", spans.items[0].text.link.?);
+}
+
 test "Milestone D: core-only UiRuntime stress (1000 create/destroy + paint cycles, zero leaks)" {
     var rt = ui_core.runtime.UiRuntime.init(std.testing.allocator);
     defer rt.deinit();

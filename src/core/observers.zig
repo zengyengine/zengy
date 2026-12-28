@@ -41,6 +41,14 @@ pub const ObserverRuntimeContext = struct {
     query_since: u64 = 0,
 };
 
+/// Mutable stop flag shared by every observer invoked during one `triggerAlong` walk.
+pub const Propagation = struct {
+    stopped: bool = false,
+};
+
+/// Walks one step of a chosen relation. Return null to end the walk.
+pub const RelationStep = *const fn (ctx: ?*anyopaque, entity: world_mod.EntityHandle) ?world_mod.EntityHandle;
+
 /// Context supplied to an observer, including its owner and registration identity.
 pub const ObserverContext = struct {
     registry: *ObserverRegistry,
@@ -48,6 +56,15 @@ pub const ObserverContext = struct {
     owner_id: u64,
     user_data: ?*anyopaque,
     runtime: ObserverRuntimeContext = .{},
+    /// Entity currently receiving a relation walk. Invalid for a plain `trigger`.
+    entity: world_mod.EntityHandle = .invalid,
+    propagation: ?*Propagation = null,
+
+    /// Stops a `triggerAlong` walk after the current entity. Later ancestors are not visited.
+    /// A plain trigger ignores this call.
+    pub fn stopPropagation(self: *ObserverContext) void {
+        if (self.propagation) |state| state.stopped = true;
+    }
 
     /// Removes this observer. During dispatch, removal is deferred until the outermost dispatch ends.
     pub fn unsubscribeSelf(self: *ObserverContext) bool {
@@ -106,7 +123,7 @@ const ObserverRecord = struct {
     type_id: ObserverTypeId,
     type_name: []const u8,
     state: *anyopaque,
-    invoke: *const fn (*anyopaque, *ObserverRegistry, ObserverId, *const anyopaque, ObserverRuntimeContext) anyerror!bool,
+    invoke: *const fn (*anyopaque, *ObserverRegistry, ObserverId, *const anyopaque, ObserverRuntimeContext, world_mod.EntityHandle, ?*Propagation) anyerror!bool,
     destroy: *const fn (std.mem.Allocator, *anyopaque) void,
     pending_remove: bool = false,
 };
@@ -125,6 +142,8 @@ fn ObserverState(comptime T: type) type {
             observer_id: ObserverId,
             raw_event: *const anyopaque,
             runtime: ObserverRuntimeContext,
+            entity: world_mod.EntityHandle,
+            propagation: ?*Propagation,
         ) anyerror!bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const event: *const T = @ptrCast(@alignCast(raw_event));
@@ -137,6 +156,8 @@ fn ObserverState(comptime T: type) type {
                 .owner_id = self.owner_id,
                 .user_data = self.user_data,
                 .runtime = runtime,
+                .entity = entity,
+                .propagation = propagation,
             };
             try self.callback(&context, event);
             return true;
@@ -317,7 +338,93 @@ pub const ObserverRegistry = struct {
             const record = self.records.items[record_index];
             if (record.pending_remove) continue;
             if (!std.mem.eql(u8, record.type_name, type_name)) return error.ObserverTypeIdCollision;
-            if (try record.invoke(record.state, self, record.id, event, runtime)) called += 1;
+            if (try record.invoke(record.state, self, record.id, event, runtime, .invalid, null)) called += 1;
+        }
+        return called;
+    }
+
+    /// Dispatches `T` at `start`, then along `step`, after copying that path.
+    /// A callback stops the walk with `stopPropagation`. Changing the relation during a callback
+    /// does not change the copied path. A cycle, a missing next entity, or 64 steps ends the walk.
+    /// Removed entities are skipped when `runtime.world` is set. The walk itself is not invalidated.
+    pub fn triggerAlong(
+        self: *ObserverRegistry,
+        comptime T: type,
+        event: *const T,
+        start: world_mod.EntityHandle,
+        step: RelationStep,
+        step_ctx: ?*anyopaque,
+        runtime: ObserverRuntimeContext,
+    ) !usize {
+        var path: [64]world_mod.EntityHandle = undefined;
+        var count: usize = 0;
+        var current = start;
+        while (count < path.len) {
+            var seen = false;
+            for (path[0..count]) |prior| {
+                if (prior.toU64() == current.toU64()) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) break;
+            path[count] = current;
+            count += 1;
+            current = step(step_ctx, current) orelse break;
+        }
+
+        var propagation = Propagation{};
+        var called: usize = 0;
+        for (path[0..count]) |entity| {
+            if (propagation.stopped) break;
+            if (runtime.world) |world| {
+                if (!world.isAlive(entity)) continue;
+            }
+            called += try self.triggerAt(T, event, runtime, entity, &propagation);
+        }
+        return called;
+    }
+
+    fn triggerAt(
+        self: *ObserverRegistry,
+        comptime T: type,
+        event: *const T,
+        runtime: ObserverRuntimeContext,
+        entity: world_mod.EntityHandle,
+        propagation: *Propagation,
+    ) !usize {
+        if (self.closing) return error.ObserverRegistryClosed;
+        if (self.dispatch_depth == std.math.maxInt(u32)) return error.ObserverDispatchDepthOverflow;
+        const type_name = @typeName(T);
+        const type_id = typeId(T);
+        const ids = self.by_type.get(type_id) orelse return 0;
+        if (ids.items.len > 0) {
+            const first_index = self.record_positions.get(ids.items[0]) orelse return error.ObserverIndexCorrupt;
+            if (!std.mem.eql(u8, self.records.items[first_index].type_name, type_name)) return error.ObserverTypeIdCollision;
+        }
+        const visible_count = ids.items.len;
+        self.dispatch_depth += 1;
+        defer {
+            self.dispatch_depth -= 1;
+            if (self.dispatch_depth == 0) {
+                if (self.closing) {
+                    self.releaseStorage();
+                } else {
+                    self.sweepTombstones();
+                }
+            }
+        }
+        var called: usize = 0;
+        var index: usize = 0;
+        while (index < visible_count) : (index += 1) {
+            if (self.closing or propagation.stopped) break;
+            const live_ids = self.by_type.get(type_id) orelse break;
+            if (index >= live_ids.items.len) break;
+            const record_index = self.record_positions.get(live_ids.items[index]) orelse continue;
+            const record = self.records.items[record_index];
+            if (record.pending_remove) continue;
+            if (!std.mem.eql(u8, record.type_name, type_name)) return error.ObserverTypeIdCollision;
+            if (try record.invoke(record.state, self, record.id, event, runtime, entity, propagation)) called += 1;
         }
         return called;
     }

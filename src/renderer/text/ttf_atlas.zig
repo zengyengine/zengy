@@ -89,6 +89,70 @@ pub const LUCIDE_TTF: []const u8 = @embedFile("assets/fonts/lucide.ttf");
 /// Line pitch as a multiple of the text height, shared by measurement and drawing.
 const line_spacing: f32 = 1.25;
 
+/// One OpenType variation axis. Values are in the font's user units.
+pub const FontAxis = struct {
+    tag: [4]u8,
+    value: f32,
+};
+
+/// Identity of a bake. Default axes match `bake`. Different axis sets produce different keys
+/// even when the bitmap is unchanged, because this baker cannot interpolate outlines.
+pub fn variationCacheKey(ttf_bytes: []const u8, baked_px_h: f32, axes: []const FontAxis) u64 {
+    var hasher = std.hash.Wyhash.init(0x747466);
+    hasher.update(ttf_bytes);
+    hasher.update(std.mem.asBytes(&baked_px_h));
+    for (axes) |axis| {
+        hasher.update(&axis.tag);
+        hasher.update(std.mem.asBytes(&axis.value));
+    }
+    return hasher.final();
+}
+
+/// One laid-out TrueType glyph. Measure, draw, and cursor all read this record.
+pub const TtfLayoutGlyph = struct {
+    codepoint: u21,
+    byte_index: usize,
+    x: f32,
+    y: f32,
+    advance: f32,
+};
+
+/// Shared TrueType layout. One entry per code point. It does not shape, kern, cluster graphemes, or reorder bidi.
+pub const TtfLayout = struct {
+    glyphs: []TtfLayoutGlyph,
+    size: text_pkg.TextSize,
+    target_px_h: f32,
+
+    pub fn deinit(self: *TtfLayout, allocator: std.mem.Allocator) void {
+        allocator.free(self.glyphs);
+        self.* = undefined;
+    }
+
+    /// Byte index of the caret nearest `x` on the line nearest `y`.
+    pub fn cursorAt(self: *const TtfLayout, x: f32, y: f32) usize {
+        if (self.glyphs.len == 0) return 0;
+        const line_h = self.target_px_h * line_spacing;
+        var best = self.glyphs[0].byte_index;
+        var best_dist: f32 = std.math.inf(f32);
+        for (self.glyphs) |glyph| {
+            const mid_y = glyph.y + line_h * 0.5;
+            const dist = @abs(y - mid_y) * 1000.0 + @abs(x - glyph.x);
+            if (dist < best_dist) {
+                best_dist = dist;
+                best = if (x > glyph.x + glyph.advance * 0.5) glyph.byte_index + utf8Len(glyph.codepoint) else glyph.byte_index;
+            }
+        }
+        return best;
+    }
+};
+
+fn utf8Len(cp: u21) usize {
+    if (cp < 0x80) return 1;
+    if (cp < 0x800) return 2;
+    if (cp < 0x10000) return 3;
+    return 4;
+}
+
 /// Baked proportional TTF glyph atlas for ASCII 32..126.
 pub const TtfAtlas = struct {
     allocator: std.mem.Allocator,
@@ -100,6 +164,10 @@ pub const TtfAtlas = struct {
     /// Glyphs for `extra_codepoints` (same order); `xadvance < 0` marks a missing glyph.
     extra: [extra_count]ZengyBakedChar,
     rgba_pixels: []u8,
+    /// Variation axes recorded with this bake. Empty is the default instance.
+    /// `stb_truetype` in this tree cannot interpolate outlines, so non-default axes are stored
+    /// for cache identity and do not change the baked bitmap.
+    axes: []const FontAxis = &.{},
 
     /// Returns the glyph drawn for `cp`: the baked glyph, or `?` when the code point is not in the
     /// atlas (outside ASCII and the extra ranges, missing from the font, or out of atlas space).
@@ -115,6 +183,13 @@ pub const TtfAtlas = struct {
             if (self.extra[i].xadvance >= 0) return &self.extra[i];
         }
         return &self.chars['?' - 32];
+    }
+
+    /// Same bitmap as `bake`. Non-default axes are recorded and do not change outlines.
+    pub fn bakeWithAxes(allocator: std.mem.Allocator, ttf_bytes: []const u8, baked_px_h: f32, axes: []const FontAxis) !TtfAtlas {
+        var atlas = try bake(allocator, ttf_bytes, baked_px_h);
+        atlas.axes = axes;
+        return atlas;
     }
 
     /// Bakes `ttf_bytes` at `baked_px_h` into a `1024x1024` white RGBA8 texture (ASCII on top,
@@ -182,26 +257,48 @@ pub const TtfAtlas = struct {
         self.allocator.free(self.rgba_pixels);
     }
 
-    /// Measures proportional text bounding box at `target_px_h`.
-    pub fn measureText(self: *const TtfAtlas, text: []const u8, target_px_h: f32) text_pkg.TextSize {
+    /// Builds the TrueType layout shared by measure, draw, and cursor.
+    pub fn layoutText(self: *const TtfAtlas, allocator: std.mem.Allocator, text: []const u8, target_px_h: f32) !TtfLayout {
         const s = target_px_h / self.baked_px_h;
+        var glyphs: std.ArrayList(TtfLayoutGlyph) = .empty;
+        errdefer glyphs.deinit(allocator);
         var max_w: f32 = 0;
-        var cur_w: f32 = 0;
-        var lines: f32 = 1;
+        var pen_x: f32 = 0;
+        var line: f32 = 0;
         var i: usize = 0;
         while (i < text.len) {
+            const start = i;
             const cp = text_pkg.nextCodepoint(text, &i);
             if (cp == '\n') {
-                if (cur_w > max_w) max_w = cur_w;
-                cur_w = 0;
-                lines += 1;
-            } else {
-                cur_w += self.glyph(cp).xadvance * s;
+                if (pen_x > max_w) max_w = pen_x;
+                pen_x = 0;
+                line += 1;
+                continue;
             }
+            const advance = self.glyph(cp).xadvance * s;
+            try glyphs.append(allocator, .{
+                .codepoint = cp,
+                .byte_index = start,
+                .x = pen_x,
+                .y = line * target_px_h * line_spacing,
+                .advance = advance,
+            });
+            pen_x += advance;
         }
-        if (cur_w > max_w) max_w = cur_w;
-        // Same line pitch (`line_spacing`) as emitTextQuads so measured and drawn heights agree.
-        return .{ .width = max_w, .height = target_px_h + (lines - 1) * target_px_h * line_spacing };
+        if (pen_x > max_w) max_w = pen_x;
+        const lines = line + 1;
+        return .{
+            .glyphs = try glyphs.toOwnedSlice(allocator),
+            .size = .{ .width = max_w, .height = target_px_h + (lines - 1) * target_px_h * line_spacing },
+            .target_px_h = target_px_h,
+        };
+    }
+
+    /// Measures proportional text bounding box at `target_px_h`.
+    pub fn measureText(self: *const TtfAtlas, text: []const u8, target_px_h: f32) text_pkg.TextSize {
+        var layout = self.layoutText(std.heap.page_allocator, text, target_px_h) catch return .{ .width = 0, .height = target_px_h };
+        defer layout.deinit(std.heap.page_allocator);
+        return layout.size;
     }
 
     /// Emits proportional textured quads for `text` at target pixel height `target_px_h`.
@@ -216,69 +313,37 @@ pub const TtfAtlas = struct {
         color: graphics.Color,
     ) !void {
         const s = target_px_h / self.baked_px_h;
-        var pen_x = x;
-        var pen_y = y + self.ascent_px * s;
+        const baseline = y + self.ascent_px * s;
         const aw: f32 = @floatFromInt(self.width);
         const ah: f32 = @floatFromInt(self.height);
-
-        var i: usize = 0;
-        while (i < text.len) {
-            const cp = text_pkg.nextCodepoint(text, &i);
-            if (cp == '\n') {
-                pen_x = x;
-                pen_y += target_px_h * line_spacing;
-                continue;
+        var layout = try self.layoutText(allocator, text, target_px_h);
+        defer layout.deinit(allocator);
+        for (layout.glyphs) |placed| {
+            if (placed.codepoint == ' ') continue;
+            const bc = self.glyph(placed.codepoint).*;
+            const gw = @as(f32, @floatFromInt(bc.x1 - bc.x0)) * s;
+            const gh = @as(f32, @floatFromInt(bc.y1 - bc.y0)) * s;
+            if (gw > 0 and gh > 0) {
+                try out_quads.append(allocator, .{
+                    .x = x + placed.x + bc.xoff * s,
+                    .y = baseline + placed.y + bc.yoff * s,
+                    .width = gw,
+                    .height = gh,
+                    .u0 = @as(f32, @floatFromInt(bc.x0)) / aw,
+                    .v0 = @as(f32, @floatFromInt(bc.y0)) / ah,
+                    .u1 = @as(f32, @floatFromInt(bc.x1)) / aw,
+                    .v1 = @as(f32, @floatFromInt(bc.y1)) / ah,
+                    .color = color,
+                });
             }
-            const bc = self.glyph(cp).*;
-            if (cp != ' ') {
-                const gw = @as(f32, @floatFromInt(bc.x1 - bc.x0)) * s;
-                const gh = @as(f32, @floatFromInt(bc.y1 - bc.y0)) * s;
-                if (gw > 0 and gh > 0) {
-                    try out_quads.append(allocator, .{
-                        .x = pen_x + bc.xoff * s,
-                        .y = pen_y + bc.yoff * s,
-                        .width = gw,
-                        .height = gh,
-                        .u0 = @as(f32, @floatFromInt(bc.x0)) / aw,
-                        .v0 = @as(f32, @floatFromInt(bc.y0)) / ah,
-                        .u1 = @as(f32, @floatFromInt(bc.x1)) / aw,
-                        .v1 = @as(f32, @floatFromInt(bc.y1)) / ah,
-                        .color = color,
-                    });
-                }
-            }
-            pen_x += bc.xadvance * s;
         }
     }
 
     /// Byte index of the caret nearest `(x, y)` for text laid out like `measureText` and `emitTextQuads`.
-    /// The walk is one glyph per code point, the same layout those two functions use.
     pub fn cursorAt(self: *const TtfAtlas, text: []const u8, target_px_h: f32, x: f32, y: f32) usize {
-        const s = target_px_h / self.baked_px_h;
-        const line_h = target_px_h * line_spacing;
-        var pen_x: f32 = 0;
-        var line: f32 = 0;
-        var best: usize = 0;
-        var best_dist: f32 = std.math.inf(f32);
-        var i: usize = 0;
-        while (i < text.len) {
-            const start = i;
-            const cp = text_pkg.nextCodepoint(text, &i);
-            if (cp == '\n') {
-                pen_x = 0;
-                line += 1;
-                continue;
-            }
-            const advance = self.glyph(cp).xadvance * s;
-            const mid_y = line * line_h + target_px_h * 0.5;
-            const dist = @abs(y - mid_y) * 1000.0 + @abs(x - pen_x);
-            if (dist < best_dist) {
-                best_dist = dist;
-                best = if (x > pen_x + advance * 0.5) i else start;
-            }
-            pen_x += advance;
-        }
-        return best;
+        var layout = self.layoutText(std.heap.page_allocator, text, target_px_h) catch return 0;
+        defer layout.deinit(std.heap.page_allocator);
+        return layout.cursorAt(x, y);
     }
 };
 

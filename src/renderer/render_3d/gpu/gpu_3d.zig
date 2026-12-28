@@ -63,6 +63,7 @@ pub const GltfGpuAdapter = struct {
         const device = self.graphics_svc.gpu_device orelse return error.MissingGraphicsDevice;
         const vertex_bytes = std.mem.sliceAsBytes(mesh.vertices);
         const handle = try self.r3d.createMesh(device, vertex_bytes, mesh.indices);
+        if (mesh.uv1) |uv| try self.r3d.setMeshUv1(device, handle, std.mem.sliceAsBytes(uv));
         return @as(u64, @bitCast(handle));
     }
 
@@ -91,6 +92,7 @@ pub const GltfGpuAdapter = struct {
             };
         }
         const handle = try self.r3d.createSkinnedMesh(device, vertex_bytes, std.mem.sliceAsBytes(skin_verts), mesh.indices);
+        if (mesh.uv1) |uv| try self.r3d.setMeshUv1(device, handle, std.mem.sliceAsBytes(uv));
         return @as(u64, @bitCast(handle));
     }
 
@@ -130,6 +132,7 @@ pub const GltfGpuAdapter = struct {
             @intCast(targets.target_count),
             targets.maxDisplacementSum(),
         );
+        if (geometry.uv1) |uv| try self.r3d.setMeshUv1(device, handle, std.mem.sliceAsBytes(uv));
         return @as(u64, @bitCast(handle));
     }
 

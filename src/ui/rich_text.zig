@@ -4,6 +4,7 @@
 //! - `[icon=name]` draws a built-in icon.
 //! - `[image=ID]` or `[image=ID WIDTHxHEIGHT]` draws a texture, as high as the text unless a size is given.
 //! - `[node=child-id]` places a child node whose position is `.in_text`.
+//! - `[link=id]` ... `[/link]` marks a clickable span. The hit region covers the glyphs, not neighboring spaces.
 //! - `\n` starts a new line.
 
 const std = @import("std");
@@ -14,6 +15,8 @@ pub const RichTextSpan = union(enum) {
     text: struct {
         slice: []const u8,
         color: ?graphics.Color = null,
+        /// Link target from `[link=id]`. Null when the span is not a link.
+        link: ?[]const u8 = null,
     },
     icon: []const u8,
     image: InlineImage,
@@ -48,6 +51,7 @@ pub const Iterator = struct {
     input: []const u8,
     pos: usize = 0,
     color: ?graphics.Color = null,
+    link: ?[]const u8 = null,
 
     pub fn next(self: *Iterator) ?RichTextSpan {
         const start = self.pos;
@@ -68,16 +72,20 @@ pub const Iterator = struct {
                     self.color = color;
                     return self.next();
                 },
+                .link => |link| {
+                    self.link = link;
+                    return self.next();
+                },
                 .span => |span| return span,
             }
         }
         if (i == start) return null;
         self.pos = i;
-        return .{ .text = .{ .slice = self.input[start..i], .color = self.color } };
+        return .{ .text = .{ .slice = self.input[start..i], .color = self.color, .link = self.link } };
     }
 
     const Tag = struct {
-        kind: union(enum) { color: ?graphics.Color, span: RichTextSpan },
+        kind: union(enum) { color: ?graphics.Color, link: ?[]const u8, span: RichTextSpan },
         end: usize,
     };
 
@@ -87,6 +95,12 @@ pub const Iterator = struct {
         const tag = self.input[start + 1 .. close];
         const end = close + 1;
         if (std.mem.eql(u8, tag, "/color")) return .{ .kind = .{ .color = null }, .end = end };
+        if (std.mem.eql(u8, tag, "/link")) return .{ .kind = .{ .link = null }, .end = end };
+        if (std.mem.startsWith(u8, tag, "link=")) {
+            const id = tag["link=".len..];
+            if (id.len == 0) return null;
+            return .{ .kind = .{ .link = id }, .end = end };
+        }
         const equals = std.mem.indexOfScalar(u8, tag, '=') orelse return null;
         const name = tag[0..equals];
         const value = tag[equals + 1 ..];

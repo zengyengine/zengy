@@ -87,6 +87,9 @@ struct PbrFragUniforms {
     surface_ext: vec4<f32>,
     uv_offset_scale: vec4<f32>,
     uv_rotation: vec4<f32>,
+    feature_flags: vec4<f32>,
+    decal_center: vec4<f32>,
+    decal_extents: vec4<f32>,
 }
 
 struct FragmentOutput {
@@ -141,6 +144,10 @@ var zengy_u_ao_tex_sampler: sampler;
 var zengy_u_emissive_tex_image: texture_2d<f32>;
 @group(0) @binding(41) 
 var zengy_u_emissive_tex_sampler: sampler;
+@group(0) @binding(20)
+var zengy_feature_maps: texture_2d_array<f32>;
+@group(0) @binding(47)
+var zengy_feature_sampler: sampler;
 @group(2) @binding(10) 
 var zengy_u_shadow_raw_image: texture_2d<f32>;
 @group(2) @binding(42) 
@@ -2607,6 +2614,7 @@ fn main_1() {
         let transmitted = global_4.ambient_sky.xyz;
         shaded = mix(shaded, transmitted, clamp(ext.x, 0.0, 1.0));
     }
+    shaded = applyLitFeatureMaps(shaded);
     let _e1224 = shaded;
     let _e1225 = global_4.layer_info;
     let _e1227 = (_e1224 * _e1225.z);
@@ -2616,18 +2624,82 @@ fn main_1() {
 }
 
 @fragment 
-fn main(@location(0) v_world_pos: vec3<f32>, @location(1) v_world_normal: vec3<f32>, @location(2) v_uv: vec2<f32>, @location(3) v_light_pos: vec4<f32>, @location(4) v_light_pos_1: vec4<f32>, @location(5) v_light_pos_2: vec4<f32>, @location(6) v_light_pos_3: vec4<f32>, @location(7) v_prev_clip_pos: vec4<f32>, @location(8) v_curr_clip_pos: vec4<f32>, @location(9) motion_history_valid: f32, @builtin(position) gl_FragCoord: vec4<f32>, @builtin(front_facing) gl_FrontFacing: bool) -> FragmentOutput {
-    v_world_pos_1 = v_world_pos;
-    v_world_normal_1 = v_world_normal;
-    v_uv_1 = v_uv;
+fn applyLitFeatureMaps(shaded: vec3<f32>) -> vec3<f32> {
+    var out_color = shaded;
+    if (global_4.feature_flags.x > 0.5) {
+        let spec = textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, v_uv_1, 0, 0.0).r;
+        out_color = out_color * spec;
+    }
+    if (global_4.feature_flags.z > 0.5) {
+        let spot = global_4.spot_pos[0];
+        let to_frag = v_world_pos_1 - spot.xyz;
+        let dist = length(to_frag);
+        let light_dir = normalize(global_4.spot_dir[0].xyz);
+        let axis = dot(normalize(to_frag), light_dir);
+        if (dist < spot.w && axis > global_4.spot_col[0].w) {
+            let helper = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(light_dir.y) > 0.9);
+            let right = normalize(cross(light_dir, helper));
+            let up = cross(right, light_dir);
+            let cone = max(spot.w * 0.25, 0.001);
+            let uv = vec2<f32>(dot(to_frag, right), dot(to_frag, up)) / cone * 0.5 + vec2<f32>(0.5, 0.5);
+            out_color = out_color * textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 2, 0.0).r;
+        }
+    }
+    if (global_4.feature_flags.w > 0.5) {
+        let dir = normalize(v_world_pos_1 - global_4.point_pos[0].xyz);
+        let uv = vec2<f32>(atan2(dir.z, dir.x) * 0.15915494 + 0.5, dir.y * 0.5 + 0.5);
+        out_color = out_color * textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 3, 0.0).r;
+    }
+    if (global_4.uv_rotation.w > 0.5) {
+        let rect = global.c_rects[0];
+        let to_frag = v_world_pos_1 - rect.pos_range.xyz;
+        let dist = length(to_frag);
+        if (dist < rect.pos_range.w) {
+            let u = dot(to_frag, rect.right_hx.xyz) / max(rect.right_hx.w * 2.0, 0.0001) + 0.5;
+            let v = dot(to_frag, rect.up_hy.xyz) / max(rect.up_hy.w * 2.0, 0.0001) + 0.5;
+            if (u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0) {
+                out_color = out_color * textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, vec2<f32>(u, v), 5, 0.0).r;
+            }
+        }
+    }
+    if (global_4.decal_extents.w > 0.5) {
+        let local = v_world_pos_1 - global_4.decal_center.xyz;
+        if (all(abs(local) <= global_4.decal_extents.xyz)) {
+            let uv = local.xz / max(global_4.decal_extents.xz * 2.0, vec2<f32>(0.0001, 0.0001)) + vec2<f32>(0.5, 0.5);
+            let texel = textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 4, 0.0);
+            let weight = clamp(global_4.decal_center.w * texel.a, 0.0, 1.0);
+            out_color = mix(out_color, texel.rgb, weight);
+        }
+    }
+    return out_color;
+}
+
+fn selectSampleUv(uv0: vec2<f32>, uv1: vec2<f32>) -> vec2<f32> {
+    var uv = uv0;
+    if (global_4.uv_rotation.y > 0.5 && global_4.uv_rotation.z > 0.5) {
+        uv = uv1;
+    }
     let uv_scale = global_4.uv_offset_scale;
     let uv_rot = global_4.uv_rotation.x;
     if (uv_scale.x != 0.0 || uv_scale.y != 0.0 || uv_scale.z != 1.0 || uv_scale.w != 1.0 || uv_rot != 0.0) {
-        let scaled = v_uv_1 * uv_scale.zw;
+        let scaled = uv * uv_scale.zw;
         let c = cos(uv_rot);
         let s = sin(uv_rot);
-        v_uv_1 = vec2<f32>(c * scaled.x - s * scaled.y, s * scaled.x + c * scaled.y) + uv_scale.xy;
+        uv = vec2<f32>(c * scaled.x - s * scaled.y, s * scaled.x + c * scaled.y) + uv_scale.xy;
     }
+    if (global_4.feature_flags.y > 0.5) {
+        let height = textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 1, 0.0).r;
+        let view = normalize(global_4.camera_pos_fog.xyz - v_world_pos_1);
+        let shift = (height - 0.5) * global_4.surface_ext.w;
+        uv = uv - view.xy * shift;
+    }
+    return uv;
+}
+
+fn main(@location(0) v_world_pos: vec3<f32>, @location(1) v_world_normal: vec3<f32>, @location(2) v_uv: vec2<f32>, @location(3) v_light_pos: vec4<f32>, @location(4) v_light_pos_1: vec4<f32>, @location(5) v_light_pos_2: vec4<f32>, @location(6) v_light_pos_3: vec4<f32>, @location(7) v_prev_clip_pos: vec4<f32>, @location(8) v_curr_clip_pos: vec4<f32>, @location(9) motion_history_valid: f32, @location(10) v_uv1: vec2<f32>, @builtin(position) gl_FragCoord: vec4<f32>, @builtin(front_facing) gl_FrontFacing: bool) -> FragmentOutput {
+    v_world_pos_1 = v_world_pos;
+    v_world_normal_1 = v_world_normal;
+    v_uv_1 = selectSampleUv(v_uv, v_uv1);
     v_light_pos_4[0] = v_light_pos;
     v_light_pos_4[1] = v_light_pos_1;
     v_light_pos_4[2] = v_light_pos_2;

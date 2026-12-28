@@ -121,3 +121,35 @@ test "bitmap layout is shared by measure, cursor, and selection" {
     try testing.expectEqual(@as(usize, 1), range.start);
     try testing.expectEqual(@as(usize, 3), range.end);
 }
+
+test "TrueType layout is shared and covers supported Unicode code points" {
+    var atlas = try text.TtfAtlas.bake(testing.allocator, text.FIRA_SANS_REGULAR, 28.0);
+    defer atlas.deinit();
+    const sample = "café Жλ\nnaïve";
+    var layout = try atlas.layoutText(testing.allocator, sample, 28.0);
+    defer layout.deinit(testing.allocator);
+    const measured = atlas.measureText(sample, 28.0);
+    try testing.expectEqual(measured.width, layout.size.width);
+    try testing.expectEqual(measured.height, layout.size.height);
+    try testing.expect(layout.glyphs.len > 8);
+    try testing.expectEqual(@as(u21, 'é'), layout.glyphs[3].codepoint);
+    try testing.expectEqual(layout.cursorAt(0, 0), atlas.cursorAt(sample, 28.0, 0, 0));
+
+    var quads: std.ArrayList(text.TextQuad) = .empty;
+    defer quads.deinit(testing.allocator);
+    try atlas.emitTextQuads(testing.allocator, &quads, 0, 0, sample, 28.0, .{ .r = 1, .g = 1, .b = 1, .a = 1 });
+    try testing.expect(quads.items.len > 0);
+    try testing.expect(quads.items[0].x < layout.size.width);
+
+    // Combining acute is its own code point. The atlas has no glyph for U+0301, so it uses '?'.
+    // Grapheme clustering is still outside this code-point contract.
+    try testing.expect(atlas.glyph(0x0301) == atlas.glyph('?'));
+    const combined = atlas.measureText("e\u{0301}", 28.0);
+    try testing.expect(combined.width > atlas.measureText("e", 28.0).width);
+
+    const axes = [_]text.ttf_atlas.FontAxis{.{ .tag = "wght".*, .value = 700 }};
+    var varied = try text.TtfAtlas.bakeWithAxes(testing.allocator, text.FIRA_SANS_REGULAR, 28.0, &axes);
+    defer varied.deinit();
+    try testing.expectEqual(atlas.measureText("Hi", 28.0).width, varied.measureText("Hi", 28.0).width);
+    try testing.expect(text.ttf_atlas.variationCacheKey(text.FIRA_SANS_REGULAR, 28.0, &.{}) != text.ttf_atlas.variationCacheKey(text.FIRA_SANS_REGULAR, 28.0, &axes));
+}

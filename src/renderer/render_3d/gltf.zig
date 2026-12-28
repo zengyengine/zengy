@@ -33,10 +33,13 @@ pub const MeshData = struct {
     indices: []u32,
     bounds_center: [3]f32,
     bounds_radius: f32,
+    /// `TEXCOORD_1`, one pair per vertex. Null when the primitive has no second UV set.
+    uv1: ?[][2]f32 = null,
 
     pub fn deinit(self: *MeshData) void {
         self.allocator.free(self.vertices);
         self.allocator.free(self.indices);
+        if (self.uv1) |uv| self.allocator.free(uv);
     }
 
     /// Deep-copies vertex and index buffers into `allocator`.
@@ -44,12 +47,15 @@ pub const MeshData = struct {
         const verts = try allocator.dupe(Vertex3D, self.vertices);
         errdefer allocator.free(verts);
         const inds = try allocator.dupe(u32, self.indices);
+        errdefer allocator.free(inds);
+        const uv1 = if (self.uv1) |uv| try allocator.dupe([2]f32, uv) else null;
         return .{
             .allocator = allocator,
             .vertices = verts,
             .indices = inds,
             .bounds_center = self.bounds_center,
             .bounds_radius = self.bounds_radius,
+            .uv1 = uv1,
         };
     }
 };
@@ -952,6 +958,13 @@ fn parsePrimitive(
         break :blk v;
     } else null;
 
+    const uv1_view: ?AccessorView = if (attrs.get("TEXCOORD_1")) |tv| blk: {
+        const v = try resolveAccessorView(scratch, accessors, buffer_views, resolved_buffers, try jsonUsize(tv));
+        if (!std.mem.eql(u8, v.type_str, "VEC2") or v.count != vert_count) return error.InvalidGltf;
+        if (v.component_type != 5126 and v.component_type != 5121 and v.component_type != 5123) return error.InvalidGltf;
+        break :blk v;
+    } else null;
+
     const vertices = try allocator.alloc(Vertex3D, vert_count);
     errdefer allocator.free(vertices);
 
@@ -980,6 +993,21 @@ fn parsePrimitive(
             v.v = try readNormalizedComponentF32(tv.bytes, base + csz, tv.component_type);
         }
         vertices[vi] = v;
+    }
+
+    var uv1: ?[][2]f32 = null;
+    errdefer if (uv1) |coords| allocator.free(coords);
+    if (uv1_view) |tv| {
+        const coords = try allocator.alloc([2]f32, vert_count);
+        uv1 = coords;
+        for (0..vert_count) |vi| {
+            const base = tv.offset + vi * tv.stride;
+            const csz = try componentByteSize(tv.component_type);
+            coords[vi] = .{
+                try readNormalizedComponentF32(tv.bytes, base + 0, tv.component_type),
+                try readNormalizedComponentF32(tv.bytes, base + csz, tv.component_type),
+            };
+        }
     }
 
     var indices: []u32 = undefined;
@@ -1107,6 +1135,7 @@ fn parsePrimitive(
             .indices = indices,
             .bounds_center = bounds.center,
             .bounds_radius = bounds.radius,
+            .uv1 = uv1,
         },
         .topology = topology,
         .material_index = material_index,
@@ -1146,13 +1175,16 @@ fn applyTextureTransform(mat: *GltfMaterial, info: std.json.ObjectMap) !void {
     if (transform.get("texCoord")) |tc| mat.tex_coord = @intCast(try jsonUsize(tc));
 }
 
-fn parseTextureInfoIndex(obj: std.json.ObjectMap, slot_name: []const u8, mat_name: ?[]const u8) !usize {
+fn parseTextureInfoIndex(mat: *GltfMaterial, obj: std.json.ObjectMap, slot_name: []const u8, mat_name: ?[]const u8) !usize {
     const idx = try jsonUsize(obj.get("index") orelse return error.InvalidGltf);
     if (obj.get("texCoord")) |tc_val| {
         const tc = try jsonUsize(tc_val);
-        if (tc != 0) {
+        // The lit path samples set 0 and set 1. A higher set is recorded only as a fallback to set 0.
+        if (tc <= 1) {
+            if (mat.tex_coord == 0) mat.tex_coord = @intCast(tc);
+        } else {
             std.log.warn(
-                "glTF material \"{s}\" {s} uses texCoord={d}, which is unsupported (using TEXCOORD_0)",
+                "glTF material \"{s}\" {s} uses texCoord={d}; the lit path samples TEXCOORD_0 or TEXCOORD_1",
                 .{ mat_name orelse "<unnamed>", slot_name, tc },
             );
         }
@@ -1285,12 +1317,12 @@ fn loadGltfSceneInternal(
                 if (pbr_obj.get("roughnessFactor")) |rf| mat.roughness_factor = try jsonFloat(rf);
                 if (pbr_obj.get("baseColorTexture")) |bct| {
                     const bct_obj = try jsonObject(bct);
-                    mat.base_color_tex = try parseTextureInfoIndex(bct_obj, "baseColorTexture", mat.name);
+                    mat.base_color_tex = try parseTextureInfoIndex(&mat, bct_obj, "baseColorTexture", mat.name);
                     try applyTextureTransform(&mat, bct_obj);
                 }
                 if (pbr_obj.get("metallicRoughnessTexture")) |mrt| {
                     const mrt_obj = try jsonObject(mrt);
-                    mat.metallic_roughness_tex = try parseTextureInfoIndex(mrt_obj, "metallicRoughnessTexture", mat.name);
+                    mat.metallic_roughness_tex = try parseTextureInfoIndex(&mat, mrt_obj, "metallicRoughnessTexture", mat.name);
                 }
             }
             if (m_obj.get("emissiveFactor")) |ef| {
@@ -1313,17 +1345,17 @@ fn loadGltfSceneInternal(
             if (m_obj.get("doubleSided")) |ds| mat.double_sided = try jsonBool(ds);
             if (m_obj.get("normalTexture")) |nt| {
                 const nt_obj = try jsonObject(nt);
-                mat.normal_tex = try parseTextureInfoIndex(nt_obj, "normalTexture", mat.name);
+                mat.normal_tex = try parseTextureInfoIndex(&mat, nt_obj, "normalTexture", mat.name);
                 if (nt_obj.get("scale")) |sc| mat.normal_scale = try jsonFloat(sc);
             }
             if (m_obj.get("occlusionTexture")) |ot| {
                 const ot_obj = try jsonObject(ot);
-                mat.occlusion_tex = try parseTextureInfoIndex(ot_obj, "occlusionTexture", mat.name);
+                mat.occlusion_tex = try parseTextureInfoIndex(&mat, ot_obj, "occlusionTexture", mat.name);
                 if (ot_obj.get("strength")) |st| mat.occlusion_strength = try jsonFloat(st);
             }
             if (m_obj.get("emissiveTexture")) |et| {
                 const et_obj = try jsonObject(et);
-                mat.emissive_tex = try parseTextureInfoIndex(et_obj, "emissiveTexture", mat.name);
+                mat.emissive_tex = try parseTextureInfoIndex(&mat, et_obj, "emissiveTexture", mat.name);
             }
             if (m_obj.get("extensions")) |ext_val| {
                 const ext = try jsonObject(ext_val);
@@ -1339,7 +1371,7 @@ fn loadGltfSceneInternal(
                     const specular = try jsonObject(specular_val);
                     if (specular.get("specularFactor")) |factor| mat.specular_factor = try jsonFloat(factor);
                     if (specular.get("specularTexture")) |tex| {
-                        mat.specular_tex = try parseTextureInfoIndex(try jsonObject(tex), "specularTexture", mat.name);
+                        mat.specular_tex = try parseTextureInfoIndex(&mat, try jsonObject(tex), "specularTexture", mat.name);
                     }
                 }
                 if (ext.get("KHR_materials_anisotropy")) |anisotropy_val| {
@@ -1818,6 +1850,57 @@ test "KHR_texture_transform is imported and absent materials stay identity" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.25), sc.materials[0].uv_offset[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 2), sc.materials[0].uv_scale[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.1), sc.materials[0].uv_rotation, 1e-6);
+}
+
+test "texCoord 1 is imported and TEXCOORD_1 is kept beside TEXCOORD_0" {
+    const allocator = std.testing.allocator;
+    var bin: [36 + 24 + 24]u8 = @splat(0);
+    // Three positions, then TEXCOORD_0, then TEXCOORD_1 with distinct values.
+    const uvs0 = [_]f32{ 0, 0, 1, 0, 0, 1 };
+    const uvs1 = [_]f32{ 0.25, 0.5, 0.75, 0.5, 0.25, 1 };
+    @memcpy(bin[36..][0..24], std.mem.sliceAsBytes(&uvs0));
+    @memcpy(bin[60..][0..24], std.mem.sliceAsBytes(&uvs1));
+    const encoded_len = std.base64.standard.Encoder.calcSize(bin.len);
+    const encoded = try allocator.alloc(u8, encoded_len);
+    defer allocator.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, &bin);
+    const json = try std.fmt.allocPrint(allocator,
+        \\{{
+        \\  "asset": {{ "version": "2.0" }},
+        \\  "buffers": [{{ "byteLength": 84, "uri": "data:application/octet-stream;base64,{s}" }}],
+        \\  "bufferViews": [
+        \\    {{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }},
+        \\    {{ "buffer": 0, "byteOffset": 36, "byteLength": 24 }},
+        \\    {{ "buffer": 0, "byteOffset": 60, "byteLength": 24 }}
+        \\  ],
+        \\  "accessors": [
+        \\    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }},
+        \\    {{ "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2" }},
+        \\    {{ "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" }}
+        \\  ],
+        \\  "meshes": [{{ "primitives": [{{ "attributes": {{ "POSITION": 0, "TEXCOORD_0": 1, "TEXCOORD_1": 2 }} }}] }}],
+        \\  "textures": [{{}}]
+        \\  ,"materials": [{{
+        \\    "pbrMetallicRoughness": {{
+        \\      "baseColorTexture": {{
+        \\        "index": 0,
+        \\        "texCoord": 1,
+        \\        "extensions": {{ "KHR_texture_transform": {{ "offset": [0.1, 0.2], "scale": [2.0, 3.0], "texCoord": 1 }} }}
+        \\      }}
+        \\    }}
+        \\  }}]
+        \\}}
+    , .{encoded});
+    defer allocator.free(json);
+    var scene = try loadGltfSceneFromMemory(allocator, json, null);
+    defer scene.deinit();
+    try std.testing.expectEqual(@as(u32, 1), scene.materials[0].tex_coord);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), scene.materials[0].uv_offset[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2), scene.materials[0].uv_scale[0], 1e-6);
+    const uv1 = scene.meshes[0].primitives[0].mesh_data.uv1 orelse return error.MissingUv1;
+    try std.testing.expectApproxEqAbs(@as(f32, 0), scene.meshes[0].primitives[0].mesh_data.vertices[0].u, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), uv1[0][0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), uv1[0][1], 1e-6);
 }
 
 test "material extensions import and an unextended material keeps the previous factors" {

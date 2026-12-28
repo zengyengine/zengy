@@ -22,6 +22,7 @@ struct VertexOutput {
     @location(7) v_prev_clip_pos: vec4<f32>,
     @location(8) v_curr_clip_pos: vec4<f32>,
     @location(9) motion_history_valid: f32,
+    @location(10) v_uv1: vec2<f32>,
 }
 
 var<private> in_pos_1: vec3<f32>;
@@ -94,7 +95,7 @@ fn main_1() {
 }
 
 @vertex 
-fn main(@location(0) in_pos: vec3<f32>, @location(1) in_normal: vec3<f32>, @location(2) in_uv: vec2<f32>) -> VertexOutput {
+fn main(@location(0) in_pos: vec3<f32>, @location(1) in_normal: vec3<f32>, @location(2) in_uv: vec2<f32>, @location(10) in_uv1: vec2<f32>) -> VertexOutput {
     in_pos_1 = in_pos;
     in_normal_1 = in_normal;
     in_uv_1 = in_uv;
@@ -110,5 +111,5 @@ fn main(@location(0) in_pos: vec3<f32>, @location(1) in_normal: vec3<f32>, @loca
     let _e51 = v_light_pos[3];
     let _e53 = v_prev_clip_pos;
     let _e54 = v_prev_clip_pos;
-    return VertexOutput(_e36, _e38, _e40, _e42, _e45, _e47, _e49, _e51, _e54, _e36, global.shadow_offset.w);
+    return VertexOutput(_e36, _e38, _e40, _e42, _e45, _e47, _e49, _e51, _e54, _e36, global.shadow_offset.w, in_uv1);
 }

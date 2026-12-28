@@ -343,3 +343,80 @@ test "observer run conditions read runtime resources, and skipped observers are 
     try testing.expectEqual(@as(usize, 2), try registry.triggerWithRuntime(Notice, &.{ .value = 5 }, runtime));
     try testing.expectEqualSlices(u32, &.{ 5, 5 }, recorder.order[0..recorder.len]);
 }
+
+const ChildOf = struct {};
+
+const Walk = struct {
+    set: *engine.RelationshipSet(ChildOf),
+    seen: [8]u32 = undefined,
+    len: usize = 0,
+    stop_at: ?u32 = null,
+    disconnect_parent: bool = false,
+    world: *engine.World,
+    parent: engine.EntityHandle = .invalid,
+};
+
+fn parentStep(ctx: ?*anyopaque, entity: engine.EntityHandle) ?engine.EntityHandle {
+    const walk: *Walk = @ptrCast(@alignCast(ctx.?));
+    var targets = walk.set.relatedTo(entity);
+    return targets.next();
+}
+
+fn recordWalk(ctx: *observers.ObserverContext, event: *const Notice) anyerror!void {
+    _ = event;
+    const walk: *Walk = @ptrCast(@alignCast(ctx.user_data.?));
+    walk.seen[walk.len] = ctx.entity.index;
+    walk.len += 1;
+    if (walk.stop_at) |stop| {
+        if (ctx.entity.index == stop) ctx.stopPropagation();
+    }
+    if (walk.disconnect_parent and walk.len == 1) {
+        _ = walk.set.disconnect(ctx.entity, walk.parent);
+    }
+}
+
+test "observers propagate along a relation, stop, and keep the copied path" {
+    var world = engine.World.init(testing.allocator, .{ .index = 1, .generation = 1 });
+    defer world.deinit();
+    var set = engine.RelationshipSet(ChildOf).init(testing.allocator);
+    defer set.deinit();
+    try set.attach(&world);
+
+    const root = try world.spawn();
+    const parent = try world.spawn();
+    const child = try world.spawn();
+    _ = try set.connect(child, parent);
+    _ = try set.connect(parent, root);
+
+    var registry = observers.ObserverRegistry.init(testing.allocator);
+    defer registry.deinit();
+    var walk = Walk{ .set = &set, .world = &world, .parent = parent };
+    _ = try registry.subscribe(Notice, 1, recordWalk, &walk);
+
+    _ = try registry.triggerAlong(Notice, &.{ .value = 1 }, child, parentStep, &walk, .{ .world = &world });
+    try testing.expectEqualSlices(u32, &.{ child.index, parent.index, root.index }, walk.seen[0..walk.len]);
+
+    walk.len = 0;
+    walk.stop_at = parent.index;
+    _ = try registry.triggerAlong(Notice, &.{ .value = 1 }, child, parentStep, &walk, .{ .world = &world });
+    try testing.expectEqualSlices(u32, &.{ child.index, parent.index }, walk.seen[0..walk.len]);
+
+    walk.len = 0;
+    walk.stop_at = null;
+    walk.disconnect_parent = true;
+    _ = try registry.triggerAlong(Notice, &.{ .value = 1 }, child, parentStep, &walk, .{ .world = &world });
+    try testing.expectEqualSlices(u32, &.{ child.index, parent.index, root.index }, walk.seen[0..walk.len]);
+
+    _ = try set.connect(child, parent);
+    _ = try set.connect(root, child);
+    walk.len = 0;
+    walk.disconnect_parent = false;
+    _ = try registry.triggerAlong(Notice, &.{ .value = 1 }, child, parentStep, &walk, .{ .world = &world });
+    try testing.expectEqual(@as(usize, 3), walk.len);
+
+    _ = try world.despawn(parent);
+    walk.len = 0;
+    _ = try registry.triggerAlong(Notice, &.{ .value = 1 }, child, parentStep, &walk, .{ .world = &world });
+    try testing.expect(walk.len >= 1);
+    try testing.expectEqual(child.index, walk.seen[0]);
+}

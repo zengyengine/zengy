@@ -23,6 +23,7 @@ struct VertexOutput {
     @location(7) v_prev_clip_pos: vec4<f32>,
     @location(8) v_curr_clip_pos: vec4<f32>,
     @location(9) motion_history_valid: f32,
+    @location(10) v_uv1: vec2<f32>,
 }
 
 @group(1) @binding(0) var<uniform> global: PbrVertUniforms;
@@ -66,6 +67,7 @@ fn main(
     @location(2) in_uv: vec2<f32>,
     @location(3) in_joints: vec4<u32>,
     @location(4) in_weights: vec4<f32>,
+    @location(10) in_uv1: vec2<f32>,
 ) -> VertexOutput {
     let skin_mat = computeSkinMatrix(global.skin_info.x, global.skin_info.y, in_joints, in_weights);
 
@@ -104,5 +106,6 @@ fn main(
         prev_clip_pos,
         clip_pos,
         select(0.0, global.shadow_offset.w, global.skin_info.w > 0u),
+        in_uv1,
     );
 }

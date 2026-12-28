@@ -28,6 +28,42 @@ const gpu_objects = @import("gpu.zig");
 const frame_res = @import("frame_res.zig");
 const base = @import("../renderer.zig");
 
+fn featureIds(self: *const PbrRenderer, material: pbr.StandardMaterial) [6]u64 {
+    const spot_tex = if (self.frame_data.spot_lights.len > 0) self.frame_data.spot_lights[0].light_texture else 0;
+    const point_tex = if (self.frame_data.point_lights.len > 0) self.frame_data.point_lights[0].light_texture else 0;
+    const decal_tex = if (self.frame_data.decal) |decal| decal.texture else 0;
+    const rect_tex = if (self.frame_data.rect_lights.len > 0) self.frame_data.rect_lights[0].light_texture else 0;
+    return .{ material.specular_tex, material.height_tex, spot_tex, point_tex, decal_tex, rect_tex };
+}
+
+fn featureFlagsForDraw(self: *const PbrRenderer, material: pbr.StandardMaterial) [4]f32 {
+    const ids = featureIds(self, material);
+    var flags = pbr.litFeatureFlags(material, ids[2], ids[3]);
+    const copied = self.featureCopied(material);
+    if ((copied & 1) == 0) flags[0] = 0;
+    if ((copied & 2) == 0) flags[1] = 0;
+    if ((copied & 4) == 0) flags[2] = 0;
+    if ((copied & 8) == 0) flags[3] = 0;
+    return flags;
+}
+
+fn rectLightSampled(self: *const PbrRenderer, material: pbr.StandardMaterial) f32 {
+    const ids = featureIds(self, material);
+    if (ids[5] == 0) return 0;
+    return if ((self.featureCopied(material) & 32) != 0) 1 else 0;
+}
+
+fn decalCenter(decal: ?pbr.ExtractedDecal) [4]f32 {
+    const value = decal orelse return .{ 0, 0, 0, 0 };
+    return .{ value.center[0], value.center[1], value.center[2], value.color[3] };
+}
+
+fn decalExtents(decal: ?pbr.ExtractedDecal, copied: u8) [4]f32 {
+    const value = decal orelse return .{ 0.5, 0.5, 0.5, 0 };
+    if ((copied & 16) == 0 and value.texture != 0) return .{ value.half_extents[0], value.half_extents[1], value.half_extents[2], 0 };
+    return .{ value.half_extents[0], value.half_extents[1], value.half_extents[2], 1 };
+}
+
 const gpu = graphics.gpu;
 const frame = graphics.frame;
 const pbr = render_3d.pbr;
@@ -351,6 +387,8 @@ pub const PbrRenderer = struct {
     custom_slots: std.ArrayList(CustomUniformSlot) = .empty,
     frame_active: bool = false,
     frame_data: pbr.ExtractedPbrFrame = .{},
+    /// Lit-path feature arrays keyed by the five source texture ids. Destroyed with the device.
+    feature_arrays: std.AutoHashMapUnmanaged(u64, FeatureArray) = .empty,
     dir_lights_copy: std.ArrayList(pbr.ExtractedDirectionalLight) = .empty,
     point_lights_copy: std.ArrayList(pbr.ExtractedPointLight) = .empty,
     spot_lights_copy: std.ArrayList(pbr.ExtractedSpotLight) = .empty,
@@ -520,6 +558,7 @@ pub const PbrRenderer = struct {
         self.spot_lights_copy.deinit(a);
         self.rect_lights_copy.deinit(a);
         self.reflection_probes_copy.deinit(a);
+        self.feature_arrays.deinit(a);
         self.model_history.deinit(a);
         self.model_history_pending.deinit(a);
         self.joint_history.deinit(a);
@@ -1670,8 +1709,93 @@ pub const PbrRenderer = struct {
         return g;
     }
 
+    const FeatureArray = struct {
+        texture: gpu.TextureHandle,
+        view: gpu.TextureViewHandle,
+        /// Bit i is set when layer i was copied from a real map of the array size and format.
+        copied: u8 = 0,
+    };
+
+    fn featureKey(ids: [6]u64) u64 {
+        var hash: u64 = 0x9e3779b97f4a7c15;
+        for (ids) |id| hash = hash *% 0x100000001b3 ^ id;
+        return hash;
+    }
+
+    fn destroyFeatureArrays(self: *PbrRenderer, device: gpu.GpuDevice) void {
+        var it = self.feature_arrays.valueIterator();
+        while (it.next()) |entry| {
+            device.destroyTextureView(entry.view);
+            device.destroyTexture(entry.texture);
+        }
+        self.feature_arrays.clearRetainingCapacity();
+    }
+
+    /// Builds one array per distinct map set before the lit pass. Copies run on `rec` while no pass is open.
+    /// A layer is copied only when the source is a 2D `rgba8_unorm` or `rgba8_unorm_srgb` texture of the
+    /// array size and the same format. An uncopied layer stays white and its flag stays 0.
+    fn prepareFeatureArrays(self: *PbrRenderer, input: *frame.FrameInput, rec: *gpu.CommandRecorder) !void {
+        const device = input.device;
+        for (self.queued_draws.items) |draw| {
+            const ids = featureIds(self, draw.material);
+            if (ids[0] == 0 and ids[1] == 0 and ids[2] == 0 and ids[3] == 0 and ids[4] == 0 and ids[5] == 0) continue;
+            const key = featureKey(ids);
+            if (self.feature_arrays.contains(key)) continue;
+            var width: u32 = 1;
+            var height: u32 = 1;
+            var format: gpu.TextureFormat = .rgba8_unorm;
+            for (ids) |id| {
+                if (input.textures.get2d(id)) |entry| {
+                    if (entry.format != .rgba8_unorm and entry.format != .rgba8_unorm_srgb) continue;
+                    width = entry.width;
+                    height = entry.height;
+                    format = entry.format;
+                    break;
+                }
+            }
+            const texture = try device.createTexture(.{
+                .label = "lit feature maps",
+                .width = width,
+                .height = height,
+                .depth_or_layers = pbr.feature_layer_count,
+                .format = format,
+                .usage = .{ .texture_binding = true, .copy_dst = true },
+            });
+            errdefer device.destroyTexture(texture);
+            const white = try self.allocator.alloc(u8, @as(usize, width) * height * 4);
+            defer self.allocator.free(white);
+            @memset(white, 255);
+            for (0..pbr.feature_layer_count) |layer| {
+                try device.writeTexture(.{ .texture = texture, .origin = .{ 0, 0, @intCast(layer) } }, white, .{ .bytes_per_row = width * 4, .rows_per_image = height }, .{ .width = width, .height = height });
+            }
+            var copied: u8 = 0;
+            for (ids, 0..) |id, layer| {
+                const entry = input.textures.get2d(id) orelse continue;
+                if (entry.width != width or entry.height != height or entry.format != format) continue;
+                try rec.copyTextureToTexture(.{ .texture = entry.texture }, .{ .texture = texture, .origin = .{ 0, 0, @intCast(layer) } }, .{ .width = width, .height = height });
+                copied |= @as(u8, 1) << @intCast(layer);
+            }
+            const view = try device.createTextureView(.{ .texture = texture, .dimension = .d2_array });
+            errdefer device.destroyTextureView(view);
+            try self.feature_arrays.put(self.allocator, key, .{ .texture = texture, .view = view, .copied = copied });
+        }
+    }
+
+    fn featureView(self: *const PbrRenderer, g: *Gpu, material: pbr.StandardMaterial) gpu.TextureViewHandle {
+        const ids = featureIds(self, material);
+        if (self.feature_arrays.get(featureKey(ids))) |entry| return entry.view;
+        return g.white_array;
+    }
+
+    fn featureCopied(self: *const PbrRenderer, material: pbr.StandardMaterial) u8 {
+        const ids = featureIds(self, material);
+        if (self.feature_arrays.get(featureKey(ids))) |entry| return entry.copied;
+        return 0;
+    }
+
     fn releaseGpu(self: *PbrRenderer, device: gpu.GpuDevice) void {
         if (self.gpu == null) return;
+        self.destroyFeatureArrays(device);
         if (self.groups) |*g| g.deinit();
         self.groups = null;
         for ([_]*DrawBuffer{ &self.draw_vs, &self.draw_fs, &self.shadow_vs, &self.mask_params }) |db| {
@@ -2579,6 +2703,7 @@ pub const PbrRenderer = struct {
                         g.white.view,
                         g.white.view,
                         g.white.view,
+                        g.white_array,
                         custom_slot.binding_size,
                     );
                     var has_g0_b3 = false;
@@ -2783,6 +2908,7 @@ pub const PbrRenderer = struct {
                         g.white.view,
                         g.white.view,
                         g.white.view,
+                        g.white_array,
                         sc_slot.binding_size,
                     );
                     try rec.setBindGroup(0, g0, &.{sc_slot.offset});
@@ -3126,6 +3252,7 @@ pub const PbrRenderer = struct {
         mr_v: gpu.TextureViewHandle,
         ao_v: gpu.TextureViewHandle,
         em_v: gpu.TextureViewHandle,
+        feature_v: gpu.TextureViewHandle,
         binding_size: u64,
     ) !gpu.BindGroupHandle {
         const custom_bgl = try g.getOrCreateCustomBindGroupLayout(bindings_hash, bindings);
@@ -3141,6 +3268,7 @@ pub const PbrRenderer = struct {
             frame_res.bits(mr_v),
             frame_res.bits(ao_v),
             frame_res.bits(em_v),
+            frame_res.bits(feature_v),
         });
         try entries.appendSlice(self.allocator, &.{
             .{ .binding = 0, .resource = .{ .texture_view = base_v } },
@@ -3153,6 +3281,8 @@ pub const PbrRenderer = struct {
             .{ .binding = 40, .resource = .{ .sampler = g.material } },
             .{ .binding = 9, .resource = .{ .texture_view = em_v } },
             .{ .binding = 41, .resource = .{ .sampler = g.material } },
+            .{ .binding = 20, .resource = .{ .texture_view = feature_v } },
+            .{ .binding = 47, .resource = .{ .sampler = g.material } },
         });
         var has_g0_b3 = false;
         for (bindings) |b| {
@@ -5685,6 +5815,7 @@ pub const PbrRenderer = struct {
     fn litPass(self: *PbrRenderer, input: *frame.FrameInput, g: *Gpu, hdr: Target, depth_view: gpu.TextureViewHandle, probe_view: gpu.TextureViewHandle, reuse_depth: bool, motion_needed: bool, lp: LitParams) !void {
         const rec = input.recorder;
         const device = input.device;
+        try self.prepareFeatureArrays(input, rec);
         const groups = &self.groups.?;
         const pp = self.frame_data.post_process;
         const dirs = self.frame_data.directional_lights;
@@ -6087,6 +6218,7 @@ pub const PbrRenderer = struct {
                 const mr_v = if (store.get2d(mat.metallic_roughness_tex)) |e| e.view else g.white.view;
                 const ao_v = if (store.get2d(mat.ao_tex)) |e| e.view else g.white.view;
                 const em_v = if (store.get2d(mat.emissive_tex)) |e| e.view else g.white.view;
+                const feature_v = self.featureView(g, mat);
                 const custom_slot = if (is_custom and entry.index < self.custom_slots.items.len) self.custom_slots.items[entry.index] else CustomUniformSlot{};
                 const mat_group = if (is_custom and custom_bindings.len == 0)
                     try groups.get(frame_res.key(&.{
@@ -6096,6 +6228,7 @@ pub const PbrRenderer = struct {
                         frame_res.bits(mr_v),
                         frame_res.bits(ao_v),
                         frame_res.bits(em_v),
+                        frame_res.bits(feature_v),
                         frame_res.bits(self.custom_ubo orelse g.dummy_ubo),
                         custom_slot.binding_size,
                     }), .{ .layout = g.l_material_custom, .entries = &.{
@@ -6109,6 +6242,8 @@ pub const PbrRenderer = struct {
                         .{ .binding = 40, .resource = .{ .sampler = g.material } },
                         .{ .binding = 9, .resource = .{ .texture_view = em_v } },
                         .{ .binding = 41, .resource = .{ .sampler = g.material } },
+                        .{ .binding = 20, .resource = .{ .texture_view = feature_v } },
+                        .{ .binding = 47, .resource = .{ .sampler = g.material } },
                         .{ .binding = 3, .resource = .{ .buffer = .{ .buffer = self.custom_ubo orelse g.dummy_ubo, .offset = 0, .size = if (self.custom_ubo != null) custom_slot.binding_size else 64 } } },
                     } })
                 else if (is_custom)
@@ -6125,10 +6260,11 @@ pub const PbrRenderer = struct {
                         mr_v,
                         ao_v,
                         em_v,
+                        feature_v,
                         custom_slot.binding_size,
                     )
                 else
-                    try groups.get(frame_res.key(&.{ 0x6d01, frame_res.bits(base_v), frame_res.bits(norm_v), frame_res.bits(mr_v), frame_res.bits(ao_v), frame_res.bits(em_v) }), .{ .layout = g.l_material, .entries = &.{
+                    try groups.get(frame_res.key(&.{ 0x6d01, frame_res.bits(base_v), frame_res.bits(norm_v), frame_res.bits(mr_v), frame_res.bits(ao_v), frame_res.bits(em_v), frame_res.bits(feature_v) }), .{ .layout = g.l_material, .entries = &.{
                         .{ .binding = 0, .resource = .{ .texture_view = base_v } },
                         .{ .binding = 32, .resource = .{ .sampler = g.material } },
                         .{ .binding = 1, .resource = .{ .texture_view = norm_v } },
@@ -6139,6 +6275,8 @@ pub const PbrRenderer = struct {
                         .{ .binding = 40, .resource = .{ .sampler = g.material } },
                         .{ .binding = 9, .resource = .{ .texture_view = em_v } },
                         .{ .binding = 41, .resource = .{ .sampler = g.material } },
+                        .{ .binding = 20, .resource = .{ .texture_view = feature_v } },
+                        .{ .binding = 47, .resource = .{ .sampler = g.material } },
                     } });
 
                 var skin_offset: u32 = 0;
@@ -6197,7 +6335,10 @@ pub const PbrRenderer = struct {
                     .cascade_info = .{ lp.cascade_count, if (has_dir) dirs[0].pcss_light_size else 0.03, shadow_q.depth_bias_floor_m, if (shadow_q.pcss) 1.0 else 0.0 },
                     .surface_ext = .{ mat.transmission, mat.anisotropy, mat.specular_factor, mat.height_scale },
                     .uv_offset_scale = .{ mat.uv_offset[0], mat.uv_offset[1], mat.uv_scale[0], mat.uv_scale[1] },
-                    .uv_rotation = .{ mat.uv_rotation, @floatFromInt(mat.tex_coord), 0, 0 },
+                    .uv_rotation = .{ mat.uv_rotation, @floatFromInt(mat.tex_coord), if (mesh.uv1_present) 1 else 0, rectLightSampled(self, mat) },
+                    .feature_flags = featureFlagsForDraw(self, mat),
+                    .decal_center = decalCenter(self.frame_data.decal),
+                    .decal_extents = decalExtents(self.frame_data.decal, self.featureCopied(mat)),
                 };
                 const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
                 const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));
@@ -6297,6 +6438,9 @@ pub const PbrRenderer = struct {
                 try rec.setVertexBuffer(0, mesh.vertex_buffer, 0, 0);
                 if (is_skinned or use_morph) {
                     try rec.setVertexBuffer(1, mesh.skin_buffer.?, 0, 0);
+                    try rec.setVertexBuffer(2, mesh.uv1_buffer, 0, 0);
+                } else {
+                    try rec.setVertexBuffer(1, mesh.uv1_buffer, 0, 0);
                 }
                 try rec.setIndexBuffer(mesh.index_buffer, .uint32, 0, 0);
                 try rec.drawIndexed(mesh.index_count, entry.batch_len, 0, 0, entry.instance_offset);

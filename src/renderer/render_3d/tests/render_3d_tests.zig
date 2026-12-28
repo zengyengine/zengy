@@ -3347,6 +3347,25 @@ test "extended material defaults keep the previous surface and decals stay local
     try testing.expectEqual(base, render_3d.pbr.applySurfaceExtension(base, mat, .{ 1, 1, 1 }));
     try testing.expectEqual([2]f32{ 0.25, 0.5 }, render_3d.pbr.parallaxUv(.{ 0.25, 0.5 }, 0.9, 0, .{ 1, 0 }));
     try testing.expectEqual([4]f32{ 0.2, 0.4, 0.6, 1 }, render_3d.pbr.applyDecal(.{ 0.2, 0.4, 0.6, 1 }, .{}, .{ 2, 0, 0 }));
+    try testing.expectEqual([4]f32{ 0, 0, 0, 0 }, render_3d.pbr.litFeatureFlags(mat, 0, 0));
+    var mapped = mat;
+    mapped.specular_tex = 4;
+    mapped.height_tex = 5;
+    mapped.height_scale = 0.2;
+    try testing.expectEqual([4]f32{ 1, 1, 1, 1 }, render_3d.pbr.litFeatureFlags(mapped, 8, 9));
+}
+
+test "lit material resolution maps specular and height texture ids" {
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+    try bridge.gpu_texture_handles.put(testing.allocator, 7, 70);
+    try bridge.gpu_texture_handles.put(testing.allocator, 8, 80);
+    const resolved = render_3d.resolveMaterialTextures(.{ .specular_tex = 7, .height_tex = 8, .height_scale = 0.1 }, &bridge);
+    try testing.expectEqual(@as(u64, 70), resolved.specular_tex);
+    try testing.expectEqual(@as(u64, 80), resolved.height_tex);
+    const unchanged = render_3d.resolveMaterialTextures(.{}, &bridge);
+    try testing.expectEqual(@as(u64, 0), unchanged.specular_tex);
+    try testing.expectEqual(@as(u64, 0), unchanged.height_tex);
 }
 
 test "mesh LOD history keeps free slots under LOD entity churn" {

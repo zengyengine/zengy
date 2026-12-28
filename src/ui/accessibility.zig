@@ -44,7 +44,9 @@ pub fn buildSemanticSnapshot(
             .virtual_list => .list,
             .custom => .custom,
         };
-        const label = if (node.text.len > 0) node.text else node.id;
+        // An explicit accessible name wins. Otherwise the label follows the visible text, so a
+        // language or text change updates the name a reader would announce.
+        const label = if (node.accessible_name.len > 0) node.accessible_name else if (node.text.len > 0) node.text else node.id;
         try out_nodes.append(allocator, .{
             .id = .{
                 .index = @intCast(idx),

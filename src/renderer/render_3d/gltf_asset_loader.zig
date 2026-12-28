@@ -78,7 +78,8 @@ const MeshDataCodec = struct {
         const mesh: *const gltf.MeshData = @ptrCast(@alignCast(raw_ptr));
         const vert_count: u32 = @intCast(mesh.vertices.len);
         const idx_count: u32 = @intCast(mesh.indices.len);
-        const out = try allocator.alloc(u8, header_size + @as(usize, vert_count) * 32 + @as(usize, idx_count) * 4);
+        const uv1_bytes: usize = if (mesh.uv1 != null) @as(usize, vert_count) * 8 else 0;
+        const out = try allocator.alloc(u8, header_size + @as(usize, vert_count) * 32 + @as(usize, idx_count) * 4 + uv1_bytes);
 
         for (mesh.bounds_center, 0..) |c, i| writeU32At(out, i * 4, @bitCast(c));
         writeU32At(out, 12, @bitCast(mesh.bounds_radius));
@@ -88,16 +89,24 @@ const MeshDataCodec = struct {
         // The payload is little-endian `f32`/`u32` words in field order: on a little-endian target that is
         // exactly the in-memory layout of the `extern struct` vertices and of the indices.
         const verts_out = out[header_size..][0 .. mesh.vertices.len * 32];
-        const inds_out = out[header_size + verts_out.len ..];
+        const inds_out = out[header_size + verts_out.len ..][0 .. mesh.indices.len * 4];
         if (native_endian == .little) {
             @memcpy(verts_out, std.mem.sliceAsBytes(mesh.vertices));
             @memcpy(inds_out, std.mem.sliceAsBytes(mesh.indices));
+            if (mesh.uv1) |uv| @memcpy(out[header_size + verts_out.len + inds_out.len ..], std.mem.sliceAsBytes(uv));
         } else {
             for (mesh.vertices, 0..) |v, vi| {
                 const fields = [8]f32{ v.x, v.y, v.z, v.nx, v.ny, v.nz, v.u, v.v };
                 for (fields, 0..) |f, fi| writeU32At(verts_out, vi * 32 + fi * 4, @bitCast(f));
             }
             for (mesh.indices, 0..) |idx, ii| writeU32At(inds_out, ii * 4, idx);
+            if (mesh.uv1) |uv| {
+                const uv_out = out[header_size + verts_out.len + inds_out.len ..];
+                for (uv, 0..) |pair, i| {
+                    writeU32At(uv_out, i * 8 + 0, @bitCast(pair[0]));
+                    writeU32At(uv_out, i * 8 + 4, @bitCast(pair[1]));
+                }
+            }
         }
         return out;
     }
@@ -118,9 +127,12 @@ const MeshDataCodec = struct {
         const inds_bytes = std.math.mul(usize, idx_count, 4) catch return error.InvalidCookedAsset;
         const payload_bytes = std.math.add(usize, verts_bytes, inds_bytes) catch return error.InvalidCookedAsset;
         const expected_len = std.math.add(usize, header_size, payload_bytes) catch return error.InvalidCookedAsset;
-        if (bytes.len != expected_len) return error.InvalidCookedAsset;
+        const uv1_bytes = std.math.mul(usize, vert_count, 8) catch return error.InvalidCookedAsset;
+        const with_uv1 = std.math.add(usize, expected_len, uv1_bytes) catch return error.InvalidCookedAsset;
+        // Older cooked meshes end after the indices. A second UV set is an optional trailing payload.
+        if (bytes.len != expected_len and bytes.len != with_uv1) return error.InvalidCookedAsset;
         const verts_in = bytes[header_size..][0..verts_bytes];
-        const inds_in = bytes[header_size + verts_bytes ..];
+        const inds_in = bytes[header_size + verts_bytes ..][0..inds_bytes];
 
         const verts = try allocator.alloc(gltf.Vertex3D, vert_count);
         errdefer allocator.free(verts);
@@ -150,6 +162,21 @@ const MeshDataCodec = struct {
             if (idx >= vert_count) return error.InvalidCookedAsset;
         }
 
+        var uv1: ?[][2]f32 = null;
+        errdefer if (uv1) |uv| allocator.free(uv);
+        if (bytes.len == with_uv1) {
+            const uv_in = bytes[expected_len..];
+            const coords = try allocator.alloc([2]f32, vert_count);
+            uv1 = coords;
+            if (native_endian == .little) {
+                @memcpy(std.mem.sliceAsBytes(coords), uv_in);
+            } else {
+                for (coords, 0..) |*pair, i| {
+                    pair.* = .{ readF32(uv_in, i * 8), readF32(uv_in, i * 8 + 4) };
+                }
+            }
+        }
+
         const ptr = try allocator.create(gltf.MeshData);
         ptr.* = .{
             .allocator = allocator,
@@ -157,6 +184,7 @@ const MeshDataCodec = struct {
             .indices = inds,
             .bounds_center = bounds_center,
             .bounds_radius = bounds_radius,
+            .uv1 = uv1,
         };
         return @ptrCast(ptr);
     }

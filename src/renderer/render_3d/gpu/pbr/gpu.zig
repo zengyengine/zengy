@@ -26,6 +26,14 @@ test "shared PBR WGSL source is composed before both shader variants" {
         defer std.testing.allocator.free(source);
         try std.testing.expect(std.mem.startsWith(u8, source, shader_source.common_prefix));
         try std.testing.expect(std.mem.endsWith(u8, source, body));
+        try std.testing.expect(std.mem.indexOf(u8, body, "texture_2d_array<f32>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, v_uv_1, 0, 0.0)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 1, 0.0)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 2, 0.0)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 3, 0.0)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, uv, 4, 0.0)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "textureSampleLevel(zengy_feature_maps, zengy_feature_sampler, vec2<f32>(u, v), 5, 0.0)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "selectSampleUv") != null);
     }
 }
 
@@ -176,6 +184,11 @@ pub fn tex(binding: u32, kind: TexKind, stages: gpu.ShaderStages) gpu.BindGroupL
     } } } };
 }
 
+/// Sampled `texture_2d_array`. One binding holds the lit-path specular, height, light, and decal layers.
+pub fn texArray(binding: u32, stages: gpu.ShaderStages) gpu.BindGroupLayoutEntry {
+    return .{ .binding = binding, .visibility = stages, .kind = .{ .texture = .{ .sample_type = .float, .view_dimension = .d2_array } } };
+}
+
 pub fn samp(binding: u32, kind: SampKind, stages: gpu.ShaderStages) gpu.BindGroupLayoutEntry {
     return .{ .binding = binding, .visibility = stages, .kind = .{ .sampler = .{ .type = switch (kind) {
         .filtering => .filtering,
@@ -208,6 +221,19 @@ const skinned_mesh_vertex_buffers = [_]gpu.VertexBufferLayout{
         .{ .format = .uint32x4, .offset = 0, .shader_location = 3 },
         .{ .format = .float32x4, .offset = 16, .shader_location = 4 },
     } },
+};
+
+const uv1_vertex_buffer = gpu.VertexBufferLayout{ .stride = 8, .attributes = &.{
+    .{ .format = .float32x2, .offset = 0, .shader_location = 10 },
+} };
+
+/// Lit meshes bind UV0 in the 32-byte vertex and TEXCOORD_1 as a second buffer at location 10.
+const lit_mesh_vertex_buffers = [_]gpu.VertexBufferLayout{ mesh_vertex_buffers[0], uv1_vertex_buffer };
+
+const lit_skinned_mesh_vertex_buffers = [_]gpu.VertexBufferLayout{
+    mesh_vertex_buffers[0],
+    skinned_mesh_vertex_buffers[1],
+    uv1_vertex_buffer,
 };
 
 /// One persistent uniform slot size: aligned to the device's dynamic offset requirement.
@@ -672,6 +698,7 @@ pub const Gpu = struct {
             tex(2, .float, f), samp(34, .filtering, f),
             tex(8, .float, f), samp(40, .filtering, f),
             tex(9, .float, f), samp(41, .filtering, f),
+            texArray(20, f),   samp(47, .filtering, f),
         });
         self.l_material_custom = try self.newLayout(&.{
             tex(0, .float, f),                                samp(32, .filtering, f),
@@ -679,6 +706,7 @@ pub const Gpu = struct {
             tex(2, .float, f),                                samp(34, .filtering, f),
             tex(8, .float, f),                                samp(40, .filtering, f),
             tex(9, .float, f),                                samp(41, .filtering, f),
+            texArray(20, f),                                  samp(47, .filtering, f),
             ubo(3, 0, .{ .vertex = true, .fragment = true }),
         });
         self.l_vs_pbr = try self.newLayout(&.{ubo(0, @sizeOf(layout.PbrVertUniforms), vert)});
@@ -754,16 +782,16 @@ pub const Gpu = struct {
         self.pbr_instanced_reuse_double_sided_no_motion = try self.pbrPipeline(pbr_instanced_pl, pbr_instanced_vs, pbr_fs, true, false, true, false, false);
         const pbr_skinned_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr_skinned, self.l_frame, self.l_fs_pbr });
         self.pbr_custom_skinned_pl = try self.newPipelineLayout(&.{ self.l_material_custom, self.l_vs_pbr_skinned, self.l_frame, self.l_fs_pbr });
-        self.pbr_skinned_opaque = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, false, false, true);
-        self.pbr_skinned_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, false, false, true);
-        self.pbr_skinned_blend = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, true, false, false, true);
-        self.pbr_skinned_reuse = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, true, false, true);
-        self.pbr_skinned_reuse_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, true, false, true);
-        self.pbr_skinned_opaque_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, false, false, false);
-        self.pbr_skinned_double_sided_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, false, false, false);
-        self.pbr_skinned_blend_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, true, false, false, false);
-        self.pbr_skinned_reuse_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, true, false, false);
-        self.pbr_skinned_reuse_double_sided_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, true, false, false);
+        self.pbr_skinned_opaque = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, false, false, false, false, true);
+        self.pbr_skinned_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, true, false, false, false, true);
+        self.pbr_skinned_blend = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, true, true, false, false, true);
+        self.pbr_skinned_reuse = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, false, false, true, false, true);
+        self.pbr_skinned_reuse_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, true, false, true, false, true);
+        self.pbr_skinned_opaque_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, false, false, false, false, false);
+        self.pbr_skinned_double_sided_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, true, false, false, false, false);
+        self.pbr_skinned_blend_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, true, true, false, false, false);
+        self.pbr_skinned_reuse_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, false, false, true, false, false);
+        self.pbr_skinned_reuse_double_sided_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, true, false, true, false, false);
 
         // --- depth-only pipelines
         const shadow_pl = try self.newPipelineLayout(&.{ self.l_empty, self.l_vs_shadow });
@@ -891,7 +919,7 @@ pub const Gpu = struct {
 
     /// `transport` adds the three screen-transport metadata targets (never blended: a blended draw rewrites them as "no data").
     fn pbrPipeline(self: *Gpu, pl: gpu.PipelineLayoutHandle, vs: gpu.ShaderModuleHandle, fs: gpu.ShaderModuleHandle, double_sided: bool, alpha_blend: bool, depth_equal_ok: bool, transport: bool, motion: bool) !gpu.RenderPipelineHandle {
-        return self.pbrPipelineWithBuffers(pl, vs, fs, &mesh_vertex_buffers, double_sided, alpha_blend, depth_equal_ok, transport, motion);
+        return self.pbrPipelineWithBuffers(pl, vs, fs, &lit_mesh_vertex_buffers, double_sided, alpha_blend, depth_equal_ok, transport, motion);
     }
 
     fn pbrPipelineWithBuffers(self: *Gpu, pl: gpu.PipelineLayoutHandle, vs: gpu.ShaderModuleHandle, fs: gpu.ShaderModuleHandle, vertex_buffers: []const gpu.VertexBufferLayout, double_sided: bool, alpha_blend: bool, depth_equal_ok: bool, transport: bool, motion: bool) !gpu.RenderPipelineHandle {
@@ -1020,7 +1048,7 @@ pub const Gpu = struct {
         const index = morphLitIndex(double_sided, alpha_blend, depth_equal_ok, transport, motion);
         if (m.lit[index]) |p| return p;
         const fs = if (transport) (self.m_pbr_screen_fs orelse return error.ScreenTransportNotReady) else self.m_pbr_fs;
-        const p = try self.pbrPipelineWithBuffers(m.pbr_pl, m.m_pbr_vs, fs, &skinned_mesh_vertex_buffers, double_sided, alpha_blend, depth_equal_ok, transport, motion);
+        const p = try self.pbrPipelineWithBuffers(m.pbr_pl, m.m_pbr_vs, fs, &lit_skinned_mesh_vertex_buffers, double_sided, alpha_blend, depth_equal_ok, transport, motion);
         m.lit[index] = p;
         return p;
     }
@@ -1092,11 +1120,11 @@ pub const Gpu = struct {
             .pbr_blend = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, true, false, true, true),
             .pbr_reuse = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, true, true, true),
             .pbr_reuse_double_sided = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, true, true, true),
-            .pbr_skinned_opaque = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, false, true, true),
-            .pbr_skinned_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, false, true, true),
-            .pbr_skinned_blend = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, true, false, true, true),
-            .pbr_skinned_reuse = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, true, true, true),
-            .pbr_skinned_reuse_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, true, true, true),
+            .pbr_skinned_opaque = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, false, false, false, true, true),
+            .pbr_skinned_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, true, false, false, true, true),
+            .pbr_skinned_blend = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, true, true, false, true, true),
+            .pbr_skinned_reuse = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, false, false, true, true, true),
+            .pbr_skinned_reuse_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &lit_skinned_mesh_vertex_buffers, true, false, true, true, true),
             .resolve = try self.newRender(.{
                 .label = "screen transport",
                 .layout = try self.newPipelineLayout(&.{ l_resolve, l_u_resolve }),
@@ -1448,6 +1476,7 @@ pub const Gpu = struct {
             tex(2, .float, f), samp(34, .filtering, f),
             tex(8, .float, f), samp(40, .filtering, f),
             tex(9, .float, f), samp(41, .filtering, f),
+            texArray(20, f),   samp(47, .filtering, f),
         });
         var has_g0_b3 = false;
         for (bindings) |b| {
@@ -1628,7 +1657,11 @@ pub const Gpu = struct {
     /// allowing callers to preserve the last valid revision on hot-reload failure.
     pub fn tryCompileCustomPipeline(self: *Gpu, opts: CustomPipelineOptions) !gpu.RenderPipelineHandle {
         const pl = if (opts.instanced) self.pbr_custom_instanced_pl else try self.getOrCreateCustomPipelineLayout(opts.bindings_hash, opts.bindings, opts.is_skinned, opts.pass_kind);
-        const vbufs = if (opts.is_skinned) &skinned_mesh_vertex_buffers else &mesh_vertex_buffers;
+        const depth_pass = opts.pass_kind == .shadow_pass or opts.pass_kind == .depth_prepass;
+        const vbufs = if (opts.is_skinned)
+            (if (depth_pass) &skinned_mesh_vertex_buffers else &lit_skinned_mesh_vertex_buffers)
+        else
+            (if (depth_pass) &mesh_vertex_buffers else &lit_mesh_vertex_buffers);
         const cull_mode: gpu.CullMode = if (opts.double_sided_fallback) .none else switch (opts.pipeline_state.cull) {
             .none => .none,
             .front => .front,
@@ -1756,7 +1789,7 @@ pub const Gpu = struct {
         bindings: []const materials.BindingDesc,
     ) !gpu.RenderPipelineHandle {
         const pl = try self.getOrCreateCustomPipelineLayout(bindings_hash, bindings, is_skinned, .forward);
-        const vbufs = if (is_skinned) &skinned_mesh_vertex_buffers else &mesh_vertex_buffers;
+        const vbufs = if (is_skinned) &lit_skinned_mesh_vertex_buffers else &lit_mesh_vertex_buffers;
         const default_vs = if (is_skinned) self.m_pbr_skinned_vs else self.m_pbr_vs;
         const err_fs = try self.newShader("custom error fs", error_fallback_fs);
         defer self.destroyTemporaryShader(err_fs);

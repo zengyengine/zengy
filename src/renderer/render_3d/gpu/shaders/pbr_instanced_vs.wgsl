@@ -29,6 +29,7 @@ struct VertexOutput {
     @location(7) v_prev_clip_pos: vec4<f32>,
     @location(8) v_curr_clip_pos: vec4<f32>,
     @location(9) motion_history_valid: f32,
+    @location(10) v_uv1: vec2<f32>,
 }
 
 @group(1) @binding(0) var<uniform> global: PbrVertUniforms;
@@ -39,6 +40,7 @@ fn main(
     @location(0) in_pos: vec3<f32>,
     @location(1) in_normal: vec3<f32>,
     @location(2) in_uv: vec2<f32>,
+    @location(10) in_uv1: vec2<f32>,
     @builtin(instance_index) instance_index: u32,
 ) -> VertexOutput {
     let instance = instances[instance_index];
@@ -71,5 +73,6 @@ fn main(
         previous_clip,
         clip,
         global.shadow_offset.w,
+        in_uv1,
     );
 }
