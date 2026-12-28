@@ -921,6 +921,47 @@ test "lighting hardening: probe directional visibility moments" {
     try testing.expectEqual(@as(f32, 1), unknown.weight(10));
 }
 
+fn mulMat4(a: [16]f32, b: [16]f32) [16]f32 {
+    var out: [16]f32 = undefined;
+    for (0..4) |col| {
+        for (0..4) |row| {
+            var sum: f32 = 0;
+            for (0..4) |k| sum += a[k * 4 + row] * b[col * 4 + k];
+            out[col * 4 + row] = sum;
+        }
+    }
+    return out;
+}
+
+test "transparent plugins keep the jittered scene camera until the temporal resolve" {
+    const identity = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    var view = identity;
+    view[14] = -5;
+    var proj = identity;
+    proj[0] = 1.2;
+    proj[5] = 1.2;
+    proj[10] = -1.002;
+    proj[11] = -1;
+    proj[14] = -0.2002;
+    proj[15] = 0;
+    const unjittered_view_proj = mulMat4(proj, view);
+    const jitter = prism.coordinates.haltonJitter(0, 96, 96);
+    const jittered_proj = prism.coordinates.applyProjectionJitter(proj, jitter.ndc);
+    const jittered_view_proj = mulMat4(jittered_proj, view);
+    try testing.expect(!std.mem.eql(f32, &unjittered_view_proj, &jittered_view_proj));
+
+    const before = prism.coordinates.extensionCamera(null, jittered_proj, jittered_view_proj);
+    try testing.expectEqual(jittered_proj, before.proj_matrix);
+    try testing.expectEqual(jittered_view_proj, before.view_proj);
+    try testing.expectEqual(jittered_view_proj, before.depth_view_proj);
+
+    const after = prism.coordinates.extensionCamera(.{ .proj = proj, .view_proj = unjittered_view_proj }, jittered_proj, jittered_view_proj);
+    try testing.expectEqual(proj, after.proj_matrix);
+    try testing.expectEqual(unjittered_view_proj, after.view_proj);
+    try testing.expectEqual(jittered_view_proj, after.depth_view_proj);
+    try testing.expect(!std.mem.eql(f32, &unjittered_view_proj, &after.depth_view_proj));
+}
+
 test "transparent plugin depths merge between renderer meshes in both camera directions" {
     const draw_phase = prism.draw_phase;
     const camera = [3]f32{ 0, 0, 0 };

@@ -375,18 +375,26 @@ test "0.5 gallery: beams may change between preparation and drawing" {
     try std.testing.expectEqual(@as(u32, 0), beams.count);
 }
 
-/// Matrices a transparent provider and a pass before the temporal resolve receive.
+/// Matrices a transparent provider, an opaque provider, and a pass after the temporal resolve receive.
 const CameraProbe = struct {
     transparent: prism.ViewData = .{},
     scene: prism.ViewData = .{},
+    after_resolve: prism.ViewData = .{},
+    after_resolve_seen: bool = false,
 
     fn queue(raw: ?*anyopaque, draws: *prism.DrawQueueContext) anyerror!void {
         const self: *CameraProbe = @ptrCast(@alignCast(raw.?));
         if (draws.phase == .transparent) self.transparent = draws.frame.view else self.scene = draws.frame.view;
     }
+
+    fn afterResolve(raw: ?*anyopaque, context: *prism.RenderExtensionContext) anyerror!void {
+        const self: *CameraProbe = @ptrCast(@alignCast(raw.?));
+        self.after_resolve = context.view;
+        self.after_resolve_seen = true;
+    }
 };
 
-test "0.5 gallery: transparent effects get the camera without temporal jitter" {
+test "0.5 gallery: transparent effects share the jittered scene camera before the temporal resolve" {
     var h = try Harness.init(.{});
     defer h.deinit();
     const service = h.service.?;
@@ -398,15 +406,31 @@ test "0.5 gallery: transparent effects get the camera without temporal jitter" {
     var probe: CameraProbe = .{};
     try service.extensions.addDrawProvider(.{ .name = "tests.transparent", .owner_id = 99, .ctx = &probe, .queue = CameraProbe.queue });
     try service.extensions.addDrawProvider(.{ .name = "tests.opaque", .owner_id = 99, .phase = .opaque_geometry, .ctx = &probe, .queue = CameraProbe.queue });
+    try service.extensions.registerHook(.{
+        .id = "tests.after_resolve_camera",
+        .owner_id = 99,
+        .point = .before_bloom,
+        .ctx = &probe,
+        .execute = CameraProbe.afterResolve,
+        .accesses = &.{.{ .resource = .scene_color, .mode = .read }},
+    });
     const camera = sceneFrame(.{ 0, 1, 5 }, 1);
     for (0..4) |i| {
+        probe.after_resolve_seen = false;
         std.testing.allocator.free(try h.render(96, 96));
         try std.testing.expectEqual(@as(u64, i + 1), h.renderer.taa_resolve_draw_count);
-        try std.testing.expectEqual(camera.view_proj, probe.transparent.view_proj);
-        try std.testing.expectEqual(camera.proj_matrix, probe.transparent.proj_matrix);
-        // Geometry drawn before the resolve must still match the jittered scene and its depth.
-        try std.testing.expect(!std.mem.eql(f32, &camera.view_proj, &probe.scene.view_proj));
+        // Transparent plugins draw with the lit transparent meshes, before the resolve, so they use the jittered camera.
+        try std.testing.expectEqual(probe.scene.view_proj, probe.transparent.view_proj);
+        try std.testing.expectEqual(probe.scene.proj_matrix, probe.transparent.proj_matrix);
+        try std.testing.expect(!std.mem.eql(f32, &camera.view_proj, &probe.transparent.view_proj));
+        try std.testing.expect(!std.mem.eql(f32, &camera.proj_matrix, &probe.transparent.proj_matrix));
+        try std.testing.expectEqual(probe.transparent.view_proj, probe.transparent.depth_view_proj);
         try std.testing.expectEqual(probe.scene.view_proj, probe.transparent.depth_view_proj);
+        // Passes after the resolve keep the plain camera. Depth stays the jittered scene matrix.
+        try std.testing.expect(probe.after_resolve_seen);
+        try std.testing.expectEqual(camera.view_proj, probe.after_resolve.view_proj);
+        try std.testing.expectEqual(camera.proj_matrix, probe.after_resolve.proj_matrix);
+        try std.testing.expectEqual(probe.scene.view_proj, probe.after_resolve.depth_view_proj);
     }
 }
 

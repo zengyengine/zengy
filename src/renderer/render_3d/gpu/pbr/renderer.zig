@@ -168,8 +168,9 @@ pub const PbrRenderer = struct {
     prism_service: ?*prism.PrismService = null,
     prism_view: ?prism.RenderViewId = null,
     /// Camera without temporal jitter, set once the temporal resolve of the frame was recorded. Extensions drawn from
-    /// there on use it, because nothing removes the jitter of what they draw.
-    prism_resolved_camera: ?struct { proj: [16]f32, view_proj: [16]f32 } = null,
+    /// there on use it, because nothing removes the jitter of what they draw. Transparent plugins draw before the
+    /// resolve, so they keep the jittered scene camera.
+    prism_resolved_camera: ?prism.coordinates.ResolvedCamera = null,
     prism_graph_epoch: ?u64 = null,
     prism_graph_pass_count: usize = 0,
     prism_graph_last_pass: ?prism.PassKind = null,
@@ -854,7 +855,11 @@ pub const PbrRenderer = struct {
     ) prism.RenderExtensionContext {
         const service = self.prism_service.?;
         const extent = input.render_extent orelse .{ input.target.width, input.target.height };
-        const resolved = self.prism_resolved_camera;
+        const camera = prism.coordinates.extensionCamera(
+            self.prism_resolved_camera,
+            self.frame_data.proj_matrix,
+            self.frame_data.view_proj,
+        );
         return .{
             .point = point,
             .view_id = active.view_id,
@@ -867,9 +872,9 @@ pub const PbrRenderer = struct {
             .depth_format = if (depth != null) gpu_objects.depth_format else null,
             .view = .{
                 .view_matrix = self.frame_data.view_matrix,
-                .proj_matrix = if (resolved) |camera| camera.proj else self.frame_data.proj_matrix,
-                .view_proj = if (resolved) |camera| camera.view_proj else self.frame_data.view_proj,
-                .depth_view_proj = self.frame_data.view_proj,
+                .proj_matrix = camera.proj_matrix,
+                .view_proj = camera.view_proj,
+                .depth_view_proj = camera.depth_view_proj,
                 .camera_position = self.frame_data.camera_position,
                 .camera_forward = self.frame_data.camera_forward,
                 .width = extent[0],

@@ -23,8 +23,9 @@ const DeferredRelease = graphics.extension_resources.DeferredRelease;
 /// Camera and target of the view being recorded. Matrices are column-major.
 ///
 /// Under temporal anti-aliasing the scene is rendered with a sub-pixel jitter that the temporal resolve removes. Before
-/// the resolve these matrices carry that jitter, like the scene. After it (the transparent phase, `.before_bloom` and
-/// later) they are the plain camera, because nothing would remove the jitter of an effect drawn there.
+/// the resolve these matrices carry that jitter, like the scene. Opaque geometry and the transparent phase are recorded
+/// there, so their items stay aligned with the jittered scene depth. After the resolve (`.before_bloom` and later) they
+/// are the plain camera, because nothing would remove the jitter of an effect drawn there.
 pub const ViewData = struct {
     view_matrix: [16]f32 = identity,
     proj_matrix: [16]f32 = identity,

@@ -44,6 +44,37 @@ pub fn applyProjectionJitter(proj: [16]f32, jitter_ndc: [2]f32) [16]f32 {
     return out;
 }
 
+/// Plain camera captured after a temporal resolve.
+pub const ResolvedCamera = struct {
+    proj: [16]f32,
+    view_proj: [16]f32,
+};
+
+/// Color and depth matrices an extension uses while recording.
+pub const ExtensionCamera = struct {
+    proj_matrix: [16]f32,
+    view_proj: [16]f32,
+    depth_view_proj: [16]f32,
+};
+
+/// Selects the camera an extension receives.
+///
+/// `resolved` is null until the temporal resolve of the frame has been recorded. Opaque geometry and
+/// transparent plugins draw before that resolve, so they receive the jittered scene camera and stay
+/// aligned with the scene depth. Passes recorded after the resolve receive the plain camera.
+/// `depth_view_proj` is always the matrix the scene depth was rendered with.
+pub fn extensionCamera(
+    resolved: ?ResolvedCamera,
+    scene_proj: [16]f32,
+    scene_view_proj: [16]f32,
+) ExtensionCamera {
+    return .{
+        .proj_matrix = if (resolved) |camera| camera.proj else scene_proj,
+        .view_proj = if (resolved) |camera| camera.view_proj else scene_view_proj,
+        .depth_view_proj = scene_view_proj,
+    };
+}
+
 /// Reconstructs positive view-space linear depth from `[0..1]` perspective NDC depth.
 pub fn linearizeDepth(ndc_z: f32, near: f32, far: f32) f32 {
     const z: f64 = ndc_z;

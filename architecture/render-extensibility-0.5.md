@@ -51,8 +51,9 @@ No milestone is closed: each still needs required CI on the candidate SHA and ma
   keeps objects per view must release them here; view ids are not reused.
 - `skip_pass` failures: the first failure of each extension and error is a warning in the App diagnostics (subsystem
   `render.extension`). An invalid `DrawItem` is refused by `DrawCollector.add`, so it fails its provider and not the frame.
-- `ViewData`: after the temporal resolve (transparent phase and later) the matrices have no jitter. `depth_view_proj`
-  is the matrix of the scene depth.
+- `ViewData`: the transparent phase is recorded before the temporal resolve, so its matrices carry the scene jitter.
+  After the resolve (`.before_bloom` and later) the matrices have no jitter. `depth_view_proj` is the matrix of the
+  scene depth.
 
 ## Migration from the earlier branch state
 
