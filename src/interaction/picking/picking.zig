@@ -227,9 +227,26 @@ pub const Pickable2D = struct {
     focus_policy: FocusPolicy = .block,
     /// When set, a bounds hit is kept only if the sampled alpha is at least `alpha_cutoff`.
     /// Null keeps the previous axis-aligned test, including fully transparent texels.
+    /// Ignored when `sprite` is set.
     alpha: ?AlphaMask = null,
-    /// Minimum alpha, in 0..1, that counts as a hit when `alpha` is set.
+    /// Sprite atlas sample. When set, picking reads the sprite texel with the atlas rectangle and flip.
+    sprite: ?SpriteAlpha = null,
+    /// Minimum alpha, in 0..1, that counts as a hit when `alpha` or `sprite` is set.
     alpha_cutoff: f32 = 0.5,
+};
+
+/// CPU sprite image used by 2D picking. `pixels` is borrowed RGBA8 of the whole atlas.
+/// `retained_alpha` is one byte per texel and stays valid after `pixels` is discarded.
+pub const SpriteAlpha = struct {
+    width: u32,
+    height: u32,
+    pixels: []const u8 = &.{},
+    /// Alpha plane kept for picking after the source pixels leave RAM. Empty means unused.
+    retained_alpha: []const u8 = &.{},
+    uv_min: [2]f32 = .{ 0, 0 },
+    uv_max: [2]f32 = .{ 1, 1 },
+    flip_x: bool = false,
+    flip_y: bool = false,
 };
 
 /// CPU alpha image used by 2D picking. `pixels` is tightly packed RGBA8 and is borrowed.
@@ -250,6 +267,42 @@ pub fn samplePickAlpha(mask: AlphaMask, local_x: f32, local_y: f32, half_extents
     const py: u32 = @min(mask.height - 1, @as(u32, @intFromFloat(v * @as(f32, @floatFromInt(mask.height)))));
     const index = (@as(usize, py) * mask.width + px) * 4 + 3;
     return @as(f32, @floatFromInt(mask.pixels[index])) / 255.0;
+}
+
+/// Copies the alpha plane of RGBA8 `pixels` into `out`. Call this before the source texture leaves RAM.
+/// `out` must hold `width * height` bytes. A short `pixels` slice leaves the remaining alpha at 0.
+pub fn retainSpriteAlpha(pixels: []const u8, width: u32, height: u32, out: []u8) void {
+    const count = @as(usize, width) * height;
+    const n = @min(count, out.len);
+    for (0..n) |i| {
+        const src = i * 4 + 3;
+        out[i] = if (src < pixels.len) pixels[src] else 0;
+    }
+}
+
+/// Samples sprite alpha at a point inside the pickable bounds, honoring atlas UVs and flip.
+/// After `pixels` is discarded, the same texel is read from `retained_alpha`. A missing sample returns 0.
+pub fn sampleSpriteAlpha(sprite: SpriteAlpha, local_x: f32, local_y: f32, half_extents: [2]f32) f32 {
+    if (sprite.width == 0 or sprite.height == 0) return 0;
+    if (half_extents[0] <= 0 or half_extents[1] <= 0) return 0;
+    var u = (local_x + half_extents[0]) / (half_extents[0] * 2);
+    var v = (local_y + half_extents[1]) / (half_extents[1] * 2);
+    if (u < 0 or v < 0 or u > 1 or v > 1) return 0;
+    if (sprite.flip_x) u = 1 - u;
+    if (sprite.flip_y) v = 1 - v;
+    const atlas_u = sprite.uv_min[0] + u * (sprite.uv_max[0] - sprite.uv_min[0]);
+    const atlas_v = sprite.uv_min[1] + v * (sprite.uv_max[1] - sprite.uv_min[1]);
+    if (atlas_u < 0 or atlas_v < 0 or atlas_u > 1 or atlas_v > 1) return 0;
+    const px: u32 = @min(sprite.width - 1, @as(u32, @intFromFloat(atlas_u * @as(f32, @floatFromInt(sprite.width)))));
+    const py: u32 = @min(sprite.height - 1, @as(u32, @intFromFloat(atlas_v * @as(f32, @floatFromInt(sprite.height)))));
+    const texel = @as(usize, py) * sprite.width + px;
+    if (sprite.pixels.len >= (texel + 1) * 4) {
+        return @as(f32, @floatFromInt(sprite.pixels[texel * 4 + 3])) / 255.0;
+    }
+    if (sprite.retained_alpha.len > texel) {
+        return @as(f32, @floatFromInt(sprite.retained_alpha[texel])) / 255.0;
+    }
+    return 0;
 }
 
 /// ECS component enabling UI-layer bounds picking (`x, y, width, height`).
@@ -554,8 +607,12 @@ fn hitTest2D(
         if (@abs(pointer_pos[0] - p2d.center[0]) <= p2d.half_extents[0] and
             @abs(pointer_pos[1] - p2d.center[1]) <= p2d.half_extents[1])
         {
-            if (p2d.alpha) |mask| {
-                const alpha = samplePickAlpha(mask, pointer_pos[0] - p2d.center[0], pointer_pos[1] - p2d.center[1], p2d.half_extents);
+            const local_x = pointer_pos[0] - p2d.center[0];
+            const local_y = pointer_pos[1] - p2d.center[1];
+            if (p2d.sprite) |sprite| {
+                if (sampleSpriteAlpha(sprite, local_x, local_y, p2d.half_extents) < p2d.alpha_cutoff) continue;
+            } else if (p2d.alpha) |mask| {
+                const alpha = samplePickAlpha(mask, local_x, local_y, p2d.half_extents);
                 if (alpha < p2d.alpha_cutoff) continue;
             }
             try out_hits.append(allocator, .{

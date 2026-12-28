@@ -413,6 +413,8 @@ const AsyncSourceLoaderContext = struct {
     read_fn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u8,
     last_modified_fn: ?*const fn (ctx: *anyopaque, path: []const u8) ?i128,
     source_ctx: *anyopaque,
+    source: AssetSourceDescriptor,
+    stream: bool,
     load_fn: *const fn (context: *AssetLoadContext, source: []const u8) anyerror!void,
     loader_ctx: ?*anyopaque,
     loader_owner_id: u64,
@@ -426,12 +428,18 @@ const AsyncSourceLoaderContext = struct {
 
 fn runAsyncSourceAndLoader(ctx: AsyncSourceLoaderContext, token: engine.CancellationToken, _: std.Io) anyerror!PreparedLoad {
     if (token.isCancelled()) return error.Canceled;
-    const raw_bytes = try ctx.read_fn(ctx.source_ctx, ctx.allocator, ctx.path);
+    const source_mtime = if (ctx.last_modified_fn) |lm| lm(ctx.source_ctx, ctx.path) else null;
+    var hasher = std.hash.Wyhash.init(0);
+    var file_len: u64 = 0;
+    const raw_bytes: []u8 = if (ctx.stream) blk: {
+        file_len = try ctx.source.vtable.length.?(ctx.source.context, ctx.path);
+        hasher.update(std.mem.asBytes(&file_len));
+        break :blk try ctx.allocator.alloc(u8, 0);
+    } else try ctx.read_fn(ctx.source_ctx, ctx.allocator, ctx.path);
     errdefer ctx.allocator.free(raw_bytes);
     if (token.isCancelled()) return error.Canceled;
 
-    const source_hash = std.hash.Wyhash.hash(0, raw_bytes);
-    const source_mtime = if (ctx.last_modified_fn) |lm| lm(ctx.source_ctx, ctx.path) else null;
+    const source_hash_whole = if (ctx.stream) 0 else std.hash.Wyhash.hash(0, raw_bytes);
 
     var arena = std.heap.ArenaAllocator.init(ctx.allocator);
     defer arena.deinit();
@@ -451,6 +459,9 @@ fn runAsyncSourceAndLoader(ctx: AsyncSourceLoaderContext, token: engine.Cancella
         .loader_context = ctx.loader_ctx,
         .host_ptr = @ptrCast(&staging),
         .host_vtable = &StagingHost.vtable,
+        .source = ctx.source,
+        .source_len = if (ctx.stream) file_len else raw_bytes.len,
+        .source_hasher = if (ctx.stream) &hasher else null,
     };
 
     ctx.load_fn(&load_ctx, raw_bytes) catch |err| {
@@ -461,7 +472,7 @@ fn runAsyncSourceAndLoader(ctx: AsyncSourceLoaderContext, token: engine.Cancella
                 .allocator = ctx.allocator,
                 .raw_bytes = raw_bytes,
                 .owns_raw_bytes = true,
-                .source_hash = source_hash,
+                .source_hash = if (ctx.stream) hasher.final() else source_hash_whole,
                 .source_last_modified = StoredMtime.from(source_mtime),
                 .needs_main_thread = true,
                 .loader_owner_id = ctx.loader_owner_id,
@@ -474,7 +485,7 @@ fn runAsyncSourceAndLoader(ctx: AsyncSourceLoaderContext, token: engine.Cancella
         .allocator = ctx.allocator,
         .raw_bytes = raw_bytes,
         .owns_raw_bytes = true,
-        .source_hash = source_hash,
+        .source_hash = if (ctx.stream) hasher.final() else source_hash_whole,
         .source_last_modified = StoredMtime.from(source_mtime),
         .needs_main_thread = false,
         .loader_owner_id = ctx.loader_owner_id,
@@ -591,7 +602,21 @@ pub const AssetRequest = struct {
             .loader => |*pl| blk: {
                 if (pl.needs_main_thread) {
                     defer pl.deinit();
-                    break :blk self.service.loadWithLoaderFromBytes(self.uri, pl.raw_bytes, pl.source_last_modified.to(), null, 0, null, 0, 0, null, null) catch |err| {
+                    const parsed_uri = AssetUri.parse(self.uri) catch |err| {
+                        self.state_cache = .failed;
+                        try self.task.deinit();
+                        return err;
+                    };
+                    const source = self.service.resolveSource(parsed_uri.scheme) orelse {
+                        self.state_cache = .failed;
+                        try self.task.deinit();
+                        return error.AssetSourceNotFound;
+                    };
+                    const stream_len = if (pl.raw_bytes.len == 0 and source.vtable.length != null)
+                        source.vtable.length.?(source.context, parsed_uri.path) catch 0
+                    else
+                        pl.raw_bytes.len;
+                    break :blk self.service.loadWithLoaderFromBytes(self.uri, pl.raw_bytes, pl.source_last_modified.to(), null, 0, null, 0, 0, null, null, source, stream_len, std.hash.Wyhash.hash(0, pl.raw_bytes)) catch |err| {
                         self.state_cache = .failed;
                         try self.task.deinit();
                         return err;
@@ -1456,13 +1481,36 @@ pub const AssetService = struct {
                 self.event_queue.emit(self.event_bus, .failed, .{ .index = 0, .generation = 0 }, base_uri, 0, "AssetSourceNotFound");
                 return error.AssetSourceNotFound;
             };
+            const mtime = if (source.vtable.last_modified) |lm| lm(source.context, parsed.path) else null;
+            const stream_loader = if (self.resolveLoader(base_uri)) |ldr| ldr.vtable.streams else false;
+            const can_stream = stream_loader and source.vtable.length != null and source.vtable.read_range != null;
+
+            if (can_stream) {
+                const file_len = source.vtable.length.?(source.context, parsed.path) catch |err| {
+                    self.event_queue.emit(self.event_bus, .failed, .{ .index = 0, .generation = 0 }, base_uri, 0, @errorName(err));
+                    return err;
+                };
+                _ = try self.loadWithLoaderFromBytes(
+                    base_uri,
+                    &.{},
+                    mtime,
+                    settings_ptr,
+                    settings_type_id,
+                    settings_type_name,
+                    settings_hash,
+                    settings_owner_id,
+                    settings_clone,
+                    settings_destroy,
+                    source,
+                    file_len,
+                    0,
+                );
+            } else {
             const raw_bytes = source.vtable.read(source.context, self.allocator, parsed.path) catch |err| {
                 self.event_queue.emit(self.event_bus, .failed, .{ .index = 0, .generation = 0 }, base_uri, 0, @errorName(err));
                 return err;
             };
             defer self.allocator.free(raw_bytes);
-
-            const mtime = if (source.vtable.last_modified) |lm| lm(source.context, parsed.path) else null;
 
             if (self.resolveLoader(base_uri) != null) {
                 _ = try self.loadWithLoaderFromBytes(
@@ -1476,6 +1524,9 @@ pub const AssetService = struct {
                     settings_owner_id,
                     settings_clone,
                     settings_destroy,
+                    source,
+                    raw_bytes.len,
+                    std.hash.Wyhash.hash(0, raw_bytes),
                 );
             } else if (self.resolveImporter(base_uri)) |importer| {
                 const artifact = importer.import_fn(self.allocator, base_uri, raw_bytes) catch |err| {
@@ -1492,6 +1543,7 @@ pub const AssetService = struct {
             } else {
                 self.event_queue.emit(self.event_bus, .failed, .{ .index = 0, .generation = 0 }, base_uri, 0, "ImporterNotFound");
                 return error.ImporterNotFound;
+            }
             }
         }
 
@@ -1520,6 +1572,9 @@ pub const AssetService = struct {
         settings_owner_id: u64,
         settings_clone: ?SettingsCloneFn,
         settings_destroy: ?SettingsDestroyFn,
+        source: AssetSourceDescriptor,
+        source_len: u64,
+        source_hash: u64,
     ) !AssetHandle {
         const ldr = self.resolveLoader(base_uri) orelse return error.LoaderNotFound;
         const parsed = try AssetUri.parse(base_uri);
@@ -1535,6 +1590,9 @@ pub const AssetService = struct {
         var staging_transferred = false;
         defer if (!staging_transferred) staging.deinit();
 
+        var hasher = std.hash.Wyhash.init(0);
+        const streaming = raw_bytes.len == 0 and ldr.vtable.streams;
+        if (streaming) hasher.update(std.mem.asBytes(&source_len));
         var ctx = AssetLoadContext{
             .uri = base_uri,
             .scheme = parsed.scheme,
@@ -1547,6 +1605,9 @@ pub const AssetService = struct {
             .settings_type_name = settings_type_name,
             .host_ptr = @ptrCast(&staging),
             .host_vtable = &StagingHost.vtable,
+            .source = source,
+            .source_len = source_len,
+            .source_hasher = if (streaming) &hasher else null,
         };
 
         ldr.vtable.load(&ctx, raw_bytes) catch |err| {
@@ -1559,7 +1620,7 @@ pub const AssetService = struct {
             .allocator = self.allocator,
             .raw_bytes = &.{},
             .owns_raw_bytes = false,
-            .source_hash = std.hash.Wyhash.hash(0, raw_bytes),
+            .source_hash = if (streaming) hasher.final() else source_hash,
             .source_last_modified = StoredMtime.from(source_mtime),
             .needs_main_thread = false,
             .loader_owner_id = ldr.owner_id,
@@ -2040,6 +2101,8 @@ pub const AssetService = struct {
                 .read_fn = source.vtable.read,
                 .last_modified_fn = source.vtable.last_modified,
                 .source_ctx = source.context,
+                .source = source,
+                .stream = ldr.vtable.streams and source.vtable.length != null and source.vtable.read_range != null,
                 .load_fn = ldr.vtable.load,
                 .loader_ctx = ldr.context,
                 .loader_owner_id = ldr.owner_id,
@@ -2654,11 +2717,25 @@ pub const AssetService = struct {
             self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_version, "AssetSourceNotFound");
             return error.AssetSourceNotFound;
         };
-        const raw_bytes = source.vtable.read(source.context, self.allocator, parsed.path) catch |err| {
-            self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_version, @errorName(err));
-            return err;
-        };
-        defer self.allocator.free(raw_bytes);
+        const can_stream = if (self.resolveLoader(base_uri)) |ldr| ldr.vtable.streams and source.vtable.length != null and source.vtable.read_range != null else false;
+        var raw_bytes: []u8 = &.{};
+        var raw_owned = false;
+        defer if (raw_owned) self.allocator.free(raw_bytes);
+        var source_hash: u64 = 0;
+        var file_len: u64 = 0;
+        if (can_stream) {
+            file_len = source.vtable.length.?(source.context, parsed.path) catch |err| {
+                self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_version, @errorName(err));
+                return err;
+            };
+        } else {
+            raw_bytes = source.vtable.read(source.context, self.allocator, parsed.path) catch |err| {
+                self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_version, @errorName(err));
+                return err;
+            };
+            raw_owned = true;
+            source_hash = std.hash.Wyhash.hash(0, raw_bytes);
+        }
         if (self.reload_trace) |trace| trace.source_read = true;
         const mtime = if (source.vtable.last_modified) |lm| lm(source.context, parsed.path) else null;
 
@@ -2672,6 +2749,8 @@ pub const AssetService = struct {
                 .allow_main_thread_deps = true,
             };
 
+            var hasher = std.hash.Wyhash.init(0);
+            if (can_stream) hasher.update(std.mem.asBytes(&file_len));
             var ctx = AssetLoadContext{
                 .uri = base_uri,
                 .scheme = parsed.scheme,
@@ -2684,6 +2763,9 @@ pub const AssetService = struct {
                 .settings_type_name = existing_slot.settings_type_name,
                 .host_ptr = @ptrCast(&staging),
                 .host_vtable = &StagingHost.vtable,
+                .source = source,
+                .source_len = if (can_stream) file_len else raw_bytes.len,
+                .source_hasher = if (can_stream) &hasher else null,
             };
 
             ldr.vtable.load(&ctx, raw_bytes) catch |err| {
@@ -2692,8 +2774,9 @@ pub const AssetService = struct {
                 self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_version, @errorName(err));
                 return err;
             };
+            if (can_stream) source_hash = hasher.final();
 
-            self.swapReloadedLoaderContext(handle, &ctx, &staging, ldr.owner_id, std.hash.Wyhash.hash(0, raw_bytes), mtime) catch |err| {
+            self.swapReloadedLoaderContext(handle, &ctx, &staging, ldr.owner_id, source_hash, mtime) catch |err| {
                 ctx.rollback();
                 staging.deinit();
                 self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_version, @errorName(err));

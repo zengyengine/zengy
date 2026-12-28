@@ -11,6 +11,7 @@ pub const clusters = @import("clusters.zig");
 pub const TtfAtlas = ttf_atlas.TtfAtlas;
 pub const IconAtlas = ttf_atlas.IconAtlas;
 pub const FIRA_SANS_REGULAR = ttf_atlas.FIRA_SANS_REGULAR;
+pub const UNICODE_FIXTURE = ttf_atlas.UNICODE_FIXTURE;
 
 pub const GLYPH_W: u32 = 8;
 pub const GLYPH_H: u32 = 8;

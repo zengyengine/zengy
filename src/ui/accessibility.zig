@@ -1,4 +1,7 @@
 //! Headless semantic accessibility snapshot builder for `UiTree`.
+//!
+//! A platform adapter outside this module publishes the snapshot to the operating system
+//! and returns assistive actions. Headless tests apply those actions directly.
 
 const std = @import("std");
 const ui_core = @import("ui_core.zig");
@@ -26,6 +29,8 @@ pub const SemanticNode = struct {
     expanded: bool,
     /// Text of the tooltip describing the node, if any.
     description: []const u8,
+    /// Current slider or range value when the node publishes one. Null when the role has no value.
+    value: ?f64 = null,
 };
 
 /// Build a flat semantic accessibility snapshot of all live nodes in `tree`, appending entries to `out_nodes`.
@@ -60,8 +65,32 @@ pub fn buildSemanticSnapshot(
             .selected = node.selected,
             .expanded = node.expanded,
             .description = describedBy(tree, idx),
+            .value = null,
         });
     }
+}
+
+/// Platform adapter that delivers semantic changes and returns assistive actions.
+/// A headless test can supply a recorder. The Linux adapter lives outside this module.
+pub const Adapter = struct {
+    ctx: *anyopaque,
+    publish: *const fn (ctx: *anyopaque, nodes: []const SemanticNode) void,
+    poll: *const fn (ctx: *anyopaque) ?IncomingAction,
+};
+
+/// Action received from an adapter.
+pub const IncomingAction = struct {
+    id: ui_core.UiNodeId,
+    action: AssistiveAction,
+    value: []const u8,
+};
+
+/// Publishes the current semantic snapshot through `adapter`.
+pub fn publishSnapshot(allocator: std.mem.Allocator, tree: *const ui_core.UiTree, adapter: Adapter) !void {
+    var snapshot: std.ArrayList(SemanticNode) = .empty;
+    defer snapshot.deinit(allocator);
+    try buildSemanticSnapshot(allocator, tree, &snapshot);
+    adapter.publish(adapter.ctx, snapshot.items);
 }
 
 /// Assistive action a reader or a headless test can apply to one node.

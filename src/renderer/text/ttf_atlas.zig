@@ -82,8 +82,47 @@ pub const extra_codepoints: [extra_count]c_int = blk: {
 };
 const extra_count: usize = (0x180 - 0xA0) + 10 + (0x3CA - 0x391) + (0x460 - 0x400);
 
+/// Code points baked for international text: combining marks, Arabic and Arabic presentation forms,
+/// Devanagari, the zero-width joiner, and the emoji used by the composed-emoji check.
+/// A font that lacks a code point leaves that slot empty, and `glyph` falls back to `?`.
+pub const unicode_codepoints: [unicode_count]c_int = blk: {
+    @setEvalBranchQuota(20_000);
+    var out: [unicode_count]c_int = undefined;
+    var n: usize = 0;
+    for (0x0300..0x0370) |c| {
+        out[n] = @intCast(c);
+        n += 1;
+    }
+    for (0x0600..0x0700) |c| {
+        out[n] = @intCast(c);
+        n += 1;
+    }
+    for (0x0900..0x0980) |c| {
+        out[n] = @intCast(c);
+        n += 1;
+    }
+    out[n] = 0x200D;
+    n += 1;
+    for (0xFE70..0xFF00) |c| {
+        out[n] = @intCast(c);
+        n += 1;
+    }
+    for ([_]c_int{ 0x1F467, 0x1F468, 0x1F469, 0x1F600 }) |c| {
+        out[n] = c;
+        n += 1;
+    }
+    std.debug.assert(n == unicode_count);
+    for (1..n) |i| std.debug.assert(out[i - 1] < out[i]);
+    break :blk out;
+};
+const unicode_count: usize = (0x0370 - 0x0300) + (0x0700 - 0x0600) + (0x0980 - 0x0900) + 1 + (0xFF00 - 0xFE70) + 4;
+
 /// Embedded Fira Sans Regular TTF bytes (SIL Open Font License 1.1).
 pub const FIRA_SANS_REGULAR: []const u8 = @embedFile("assets/fonts/FiraSans-Regular.ttf");
+
+/// Outline fixture with Arabic, Arabic presentation forms, Devanagari, a combining mark, and emoji.
+/// The in-tree baker draws these code points from this font. `FIRA_SANS_REGULAR` does not contain them.
+pub const UNICODE_FIXTURE: []const u8 = @embedFile("assets/fonts/ZengyUnicodeFixture.ttf");
 
 /// Embedded official Lucide Icons TTF bytes (ISC License).
 pub const LUCIDE_TTF: []const u8 = @embedFile("assets/fonts/lucide.ttf");
@@ -171,23 +210,29 @@ pub const TtfAtlas = struct {
     chars: [95]ZengyBakedChar,
     /// Glyphs for `extra_codepoints` (same order); `xadvance < 0` marks a missing glyph.
     extra: [extra_count]ZengyBakedChar,
+    /// Glyphs for `unicode_codepoints` (same order); `xadvance < 0` marks a missing glyph.
+    unicode: [unicode_count]ZengyBakedChar,
     rgba_pixels: []u8,
     /// Variation axes recorded with this bake. Empty is the default instance.
     /// When the font contains the requested axes, the baked glyphs follow those values.
     axes: []const FontAxis = &.{},
 
     /// Returns the glyph drawn for `cp`: the baked glyph, or `?` when the code point is not in the
-    /// atlas (outside ASCII and the extra ranges, missing from the font, or out of atlas space).
+    /// atlas (outside ASCII, the extra ranges, and the international ranges, missing from the font,
+    /// or out of atlas space).
     pub fn glyph(self: *const TtfAtlas, cp: u21) *const ZengyBakedChar {
         if (cp >= 32 and cp <= 126) return &self.chars[cp - 32];
         const key: c_int = @intCast(cp);
-        const idx = std.sort.binarySearch(c_int, &extra_codepoints, key, struct {
-            fn order(k: c_int, item: c_int) std.math.Order {
+        const order = struct {
+            fn cmp(k: c_int, item: c_int) std.math.Order {
                 return std.math.order(k, item);
             }
-        }.order);
-        if (idx) |i| {
+        }.cmp;
+        if (std.sort.binarySearch(c_int, &extra_codepoints, key, order)) |i| {
             if (self.extra[i].xadvance >= 0) return &self.extra[i];
+        }
+        if (std.sort.binarySearch(c_int, &unicode_codepoints, key, order)) |i| {
+            if (self.unicode[i].xadvance >= 0) return &self.unicode[i];
         }
         return &self.chars['?' - 32];
     }
@@ -259,6 +304,21 @@ pub const TtfAtlas = struct {
             &extra,
         );
 
+        var unicode_bottom: u32 = ascii_bottom;
+        for (extra) |c| unicode_bottom = @max(unicode_bottom, c.y1);
+        var unicode: [unicode_count]ZengyBakedChar = undefined;
+        _ = zengy_ttf_bake_extra(
+            ttf_bytes.ptr,
+            baked_px_h,
+            alpha_buf.ptr,
+            @intCast(w),
+            @intCast(h),
+            @intCast(unicode_bottom + 3),
+            &unicode_codepoints,
+            @intCast(unicode_count),
+            &unicode,
+        );
+
         const rgba = try allocator.alloc(u8, w * h * 4);
         for (alpha_buf, 0..) |a, i| {
             const base = i * 4;
@@ -276,6 +336,7 @@ pub const TtfAtlas = struct {
             .ascent_px = ascent_px,
             .chars = chars,
             .extra = extra,
+            .unicode = unicode,
             .rgba_pixels = rgba,
         };
     }
@@ -370,6 +431,7 @@ pub const TtfAtlas = struct {
         const scale = baked_px_h / @as(f32, @floatFromInt(ascent - descent));
         var chars: [95]ZengyBakedChar = undefined;
         var extra: [extra_count]ZengyBakedChar = undefined;
+        var unicode: [unicode_count]ZengyBakedChar = undefined;
         var pen_x: u32 = 1;
         var pen_y: u32 = 1;
         var row_h: u32 = 0;
@@ -378,6 +440,9 @@ pub const TtfAtlas = struct {
         }
         for (extra_codepoints, 0..) |cp, i| {
             extra[i] = try bakeVariedGlyph(allocator, ttf_bytes, coords, cp, scale, alpha_buf, w, h, &pen_x, &pen_y, &row_h, true);
+        }
+        for (unicode_codepoints, 0..) |cp, i| {
+            unicode[i] = try bakeVariedGlyph(allocator, ttf_bytes, coords, cp, scale, alpha_buf, w, h, &pen_x, &pen_y, &row_h, true);
         }
         const rgba = try allocator.alloc(u8, w * h * 4);
         for (alpha_buf, 0..) |a, i| {
@@ -395,6 +460,7 @@ pub const TtfAtlas = struct {
             .ascent_px = @as(f32, @floatFromInt(ascent)) * scale,
             .chars = chars,
             .extra = extra,
+            .unicode = unicode,
             .rgba_pixels = rgba,
         };
     }

@@ -446,6 +446,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "assets", .mod = assets_mod },
         .{ .name = "graphics", .mod = graphics_mod },
     }, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/gpu/tests/texture_stream_tests.zig", target, optimize, false, &.{
+        .{ .name = "assets", .mod = assets_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
+    }, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/screenshot.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/gpu/tests/graphics_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
@@ -1009,6 +1013,45 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "input_haptics", .mod = input_haptics_mod },
     }, null);
+
+    // Linux AT-SPI bridge. Skipped when the ATK headers are not installed so a headless
+    // `zig build test` still runs. Core never imports this adapter.
+    if (target.result.os.tag == .linux) {
+        const a11y_mod = b.createModule(.{
+            .root_source_file = b.path("src/platform/accessibility/atk_linux.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        const atk_includes = [_][]const u8{
+            "/usr/include/atk-1.0",
+            "/usr/include/glib-2.0",
+            "/usr/lib/x86_64-linux-gnu/glib-2.0/include",
+            "/usr/include/at-spi2-atk/2.0",
+            "/usr/include/at-spi-2.0",
+            "/usr/include/dbus-1.0",
+            "/usr/lib/x86_64-linux-gnu/dbus-1.0/include",
+        };
+        for (atk_includes) |include| a11y_mod.addIncludePath(.{ .cwd_relative = include });
+        a11y_mod.addCSourceFile(.{ .file = b.path("src/platform/accessibility/atk_linux.c"), .flags = &.{"-std=c11"} });
+        a11y_mod.addCSourceFile(.{ .file = b.path("src/platform/accessibility/atk_client.c"), .flags = &.{"-std=c11"} });
+        a11y_mod.linkSystemLibrary("atk-1.0", .{});
+        a11y_mod.linkSystemLibrary("atk-bridge-2.0", .{});
+        a11y_mod.linkSystemLibrary("atspi", .{});
+        a11y_mod.linkSystemLibrary("gobject-2.0", .{});
+        a11y_mod.linkSystemLibrary("glib-2.0", .{});
+        const a11y_test_mod = b.createModule(.{
+            .root_source_file = b.path("src/platform/accessibility/tests/atk_linux_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        a11y_test_mod.addImport("ui_core", ui_core_mod);
+        a11y_test_mod.addImport("ui_widgets", ui_widgets_mod);
+        a11y_test_mod.addImport("a11y_linux", a11y_mod);
+        const a11y_tests = b.addTest(.{ .root_module = a11y_test_mod });
+        platform_tests_step.dependOn(&b.addRunArtifact(a11y_tests).step);
+    }
     addModuleTest(b, core_tests_step, "src/core/state/tests/state_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "state", .mod = state_mod },

@@ -56,6 +56,8 @@ pub const block_codec = @import("block_codec.zig");
 pub const TextureData = texture_data.TextureData;
 /// Asset processor that cooks PNG and JPEG images into compressed textures (defined in texture_processor.zig).
 pub const texture_processor = @import("texture_processor.zig");
+/// Streaming KTX2 loader that reads the index and each mip through source ranges.
+pub const texture_stream = @import("texture_stream.zig");
 /// PNG encoding of RGBA8 pixels (defined in image_encode.zig).
 pub const image_encode = @import("image_encode.zig");
 /// Capture of the presented frame to a PNG (defined in screenshot.zig).

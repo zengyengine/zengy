@@ -24,6 +24,10 @@ pub const AssetDiagnostic = struct {
 /// Virtual table implemented by asset loaders.
 pub const AssetLoaderVTable = struct {
     load: *const fn (context: *AssetLoadContext, source: []const u8) anyerror!void,
+    /// When true and the source can read ranges, `loadUri` does not allocate the whole file.
+    /// `load` then receives an empty slice and reads through `AssetLoadContext.readSourceRange`.
+    /// Older loaders leave this false and still receive the whole file.
+    streams: bool = false,
 };
 
 /// Registration descriptor for an extension-matched asset loader.
@@ -166,6 +170,12 @@ pub const AssetLoadContext = struct {
     settings_type_name: ?[]const u8 = null,
     host_ptr: *anyopaque,
     host_vtable: *const HostVTable,
+    /// Source of the file being loaded. Set for both whole-file and streaming loads.
+    source: ?sources.AssetSourceDescriptor = null,
+    /// Byte length of that file. Zero when the length is unknown.
+    source_len: u64 = 0,
+    /// When set, `readSourceRange` hashes the bytes the loader actually requested.
+    source_hasher: ?*std.hash.Wyhash = null,
 
     primary_kind: ?[]u8 = null,
     primary_bytes: ?[]u8 = null,
@@ -248,6 +258,15 @@ pub const AssetLoadContext = struct {
         var buf: [1024]u8 = undefined;
         const resolved_path = try self.resolveRelativePath(rel_path, &buf);
         return std.fmt.allocPrint(allocator, "{s}://{s}", .{ self.scheme, resolved_path });
+    }
+
+    /// Reads `[offset, offset + dest.len)` from the file being loaded.
+    /// A streaming loader uses this instead of the `source` slice passed to `load`.
+    /// Errors: `RangeUnsupported` when no source was attached, plus the source's range errors.
+    pub fn readSourceRange(self: *const AssetLoadContext, offset: u64, dest: []u8) !void {
+        const source = self.source orelse return error.RangeUnsupported;
+        try sources.readRange(source, self.allocator, self.path, offset, dest, null, null);
+        if (self.source_hasher) |hasher| hasher.update(dest);
     }
 
     /// Loads `dep_uri` through the host `AssetService` and records it as a dependency of this asset.

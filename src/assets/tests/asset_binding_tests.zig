@@ -505,40 +505,78 @@ test "binding scope lookups stay correct across despawn churn that purges map to
     try testing.expectEqual(live.len, table.liveCount());
 }
 
+const labelled_mesh_uri = "project://models/house.scn";
+const labelled_sub_uri = "project://models/house.scn#Main";
+
+fn destroyLabelledMesh(allocator: std.mem.Allocator, value: *Mesh) void {
+    allocator.destroy(value);
+}
+
+const LabelledMeshLoader = struct {
+    fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+        const parent = try ctx.allocator.create(Mesh);
+        parent.* = .{ .vertices = @intCast(source.len) };
+        errdefer destroyLabelledMesh(ctx.allocator, parent);
+        try ctx.setPrimaryTyped(Mesh, "mesh", parent.*);
+        ctx.allocator.destroy(parent);
+        const child = try ctx.allocator.create(Mesh);
+        child.* = .{ .vertices = 7 };
+        _ = try ctx.addTypedSubAsset(Mesh, "Main", "mesh", child, null, destroyLabelledMeshErased);
+    }
+
+    fn destroyLabelledMeshErased(allocator: std.mem.Allocator, erased: *anyopaque) void {
+        destroyLabelledMesh(allocator, @ptrCast(@alignCast(erased)));
+    }
+};
+
+const labelled_loader_vtable = assets.AssetLoaderVTable{ .load = LabelledMeshLoader.load };
+
+fn configureLabelled(svc: *assets.AssetService, mem: *assets.MemoryAssetSource) !void {
+    try mem.put("models/house.scn", "house");
+    try mem.put("textures/brick.bin", "texture-bytes");
+    try svc.registerSource(mem.descriptor("mem", "project", 100, 0));
+    try svc.registerLoader(.{ .id = "scn", .extension = ".scn", .vtable = &labelled_loader_vtable });
+    try svc.registerImporter(.{ .id = "test-raw", .extension = ".bin", .import_fn = rawImport });
+}
+
 test "a restarted service keeps URI, label, and type when load order changes" {
+    var first_mem = assets.MemoryAssetSource.init(testing.allocator);
+    defer first_mem.deinit();
     var first = assets.AssetService.init(testing.allocator);
     defer first.deinit();
-    try configure(&first);
-    _ = try loadMesh(&first, mesh_uri);
+    try configureLabelled(&first, &first_mem);
+    _ = try first.load(Mesh, labelled_sub_uri);
     _ = try loadTexture(&first, texture_uri);
 
     var table = assets.LeaseTable.init(testing.allocator);
     defer _ = table.deinit(&first);
-    const mesh_lease = try table.acquire(&first, owner, assets.AssetRef(Mesh).init(mesh_uri));
+    const mesh_lease = try table.acquire(&first, owner, assets.AssetRef(Mesh).init(labelled_sub_uri));
     const texture_lease = try table.acquire(&first, owner, assets.AssetRef(Texture).init(texture_uri));
-    var saved_mesh = mesh_lease.unbound();
-    // The persisted identity is the URI, including a label. The runtime handle is dropped.
-    saved_mesh.uri = try assets.FixedUri.normalized("project://models/house.bin#Main");
+    const saved_mesh = mesh_lease.unbound();
     const saved_texture = texture_lease.unbound();
+    try testing.expectEqualStrings(labelled_sub_uri, saved_mesh.assetUri());
     try table.release(&first, mesh_lease);
     try table.release(&first, texture_lease);
 
+    var second_mem = assets.MemoryAssetSource.init(testing.allocator);
+    defer second_mem.deinit();
     var second = assets.AssetService.init(testing.allocator);
     defer second.deinit();
-    try configure(&second);
-    // Reverse load order. Transient indices are not part of the saved lease.
-    _ = try loadTexture(&second, texture_uri);
-    _ = try loadMesh(&second, mesh_uri);
+    try configureLabelled(&second, &second_mem);
+    // Reverse load order. The saved lease keeps the labelled URI, not a transient index.
+    _ = try loadTexture(&second, saved_texture.assetUri());
+    _ = try second.load(Mesh, saved_mesh.assetUri());
     var table2 = assets.LeaseTable.init(testing.allocator);
     defer _ = table2.deinit(&second);
-    const mesh_again = try table2.acquire(&second, owner, assets.AssetRef(Mesh).init(mesh_uri));
+    const mesh_again = try table2.acquire(&second, owner, assets.AssetRef(Mesh).init(saved_mesh.assetUri()));
     const texture_again = try table2.acquire(&second, owner, assets.AssetRef(Texture).init(saved_texture.assetUri()));
-    try testing.expectEqualStrings(mesh_uri, mesh_again.assetUri());
+    try testing.expectEqualStrings(labelled_sub_uri, mesh_again.assetUri());
     try testing.expectEqualStrings(texture_uri, texture_again.assetUri());
-    const parsed = try assets.AssetUri.parse(saved_mesh.assetUri());
+    const parsed = try assets.AssetUri.parse(mesh_again.assetUri());
     try testing.expectEqualStrings("Main", parsed.label.?);
-    try testing.expectEqualStrings("models/house.bin", parsed.path);
+    try testing.expectEqualStrings("models/house.scn", parsed.path);
     try testing.expect(mesh_again.get(&second) != null);
+    try testing.expectEqual(@as(u32, 7), mesh_again.get(&second).?.vertices);
     try testing.expect(texture_again.get(&second) != null);
     try testing.expectEqualStrings(@typeName(Mesh), assets.AssetRef(Mesh).type_name);
     try testing.expectEqualStrings(@typeName(Texture), assets.AssetRef(Texture).type_name);

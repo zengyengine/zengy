@@ -75,7 +75,7 @@ test "TtfAtlas bakes Latin, Greek, and Cyrillic glyphs and falls back to '?' for
     // Not baked (CJK, emoji) -> the visible '?' glyph, never a blank or garbage.
     try testing.expect(atlas.glyph(0x4E2D) == atlas.glyph('?'));
     try testing.expect(atlas.glyph(0x1F600) == atlas.glyph('?'));
-    try testing.expect(atlas.glyph(0x0627) == atlas.glyph('?')); // Arabic is not shaped or present in this atlas.
+    try testing.expect(atlas.glyph(0x0627) == atlas.glyph('?')); // Fira Sans has no Arabic glyphs.
     try testing.expect(atlas.glyph(0x7F) == atlas.glyph('?'));
 
     // Extended cells never overlap ASCII cells and lie inside the texture.
@@ -141,8 +141,8 @@ test "TrueType layout is shared and covers supported Unicode code points" {
     try testing.expect(quads.items.len > 0);
     try testing.expect(quads.items[0].x < layout.size.width);
 
-    // Combining acute has no atlas glyph. It stays in the base grapheme and adds no width.
-    try testing.expect(atlas.glyph(0x0301) == atlas.glyph('?'));
+    // Fira Sans contains the combining acute. It stays in the base grapheme and adds no width.
+    try testing.expect(atlas.glyph(0x0301) != atlas.glyph('?'));
     const combined = atlas.measureText("e\u{0301}", 28.0);
     try testing.expectEqual(atlas.measureText("e", 28.0).width, combined.width);
     var combined_layout = try atlas.layoutText(testing.allocator, "e\u{0301}", 28.0);
@@ -412,6 +412,66 @@ test "grapheme cursor, Arabic shaping, Indic clusters, and bidi order" {
     var provided = try text.layoutWith(.{ .layout = Provider.provide }, testing.allocator, .{ .text = "ab", .scale = 1 });
     defer provided.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 2), provided.clusters.len);
+}
+
+fn glyphHasInk(atlas: *const text.TtfAtlas, cp: u21) bool {
+    const g = atlas.glyph(cp);
+    if (g.xadvance < 0 or g.x1 <= g.x0 or g.y1 <= g.y0) return false;
+    var y: u32 = g.y0;
+    while (y < g.y1) : (y += 1) {
+        var x: u32 = g.x0;
+        while (x < g.x1) : (x += 1) {
+            const i = (@as(usize, y) * atlas.width + x) * 4 + 3;
+            if (atlas.rgba_pixels[i] != 0) return true;
+        }
+    }
+    return false;
+}
+
+test "unicode fixture draws Arabic, Devanagari, combining marks, and composed emoji" {
+    var fira = try text.TtfAtlas.bake(testing.allocator, text.FIRA_SANS_REGULAR, 16.0);
+    defer fira.deinit();
+    try testing.expectEqual(fira.glyph('?').x0, fira.glyph(0x0628).x0);
+    try testing.expectEqual(fira.glyph('?').y0, fira.glyph(0x0628).y0);
+
+    var atlas = try text.TtfAtlas.bake(testing.allocator, text.UNICODE_FIXTURE, 16.0);
+    defer atlas.deinit();
+    const beh_initial = text.clusters.shapeArabic(null, 0x0628, 0x0628);
+    try testing.expect(atlas.glyph(0x0628) != atlas.glyph('?'));
+    try testing.expect(atlas.glyph(beh_initial) != atlas.glyph('?'));
+    try testing.expect(atlas.glyph(0x0661) != atlas.glyph('?'));
+    try testing.expect(atlas.glyph(0x0915) != atlas.glyph('?'));
+    try testing.expect(atlas.glyph(0x094D) != atlas.glyph('?'));
+    try testing.expect(atlas.glyph(0x0937) != atlas.glyph('?'));
+    try testing.expect(atlas.glyph(0x0301) != atlas.glyph('?'));
+    try testing.expect(atlas.glyph(0x1F468) != atlas.glyph('?'));
+    try testing.expect(atlas.glyph(0x1F469) != atlas.glyph('?'));
+    try testing.expect(atlas.glyph(0x1F467) != atlas.glyph('?'));
+    try testing.expect(glyphHasInk(&atlas, 0x0628));
+    try testing.expect(glyphHasInk(&atlas, beh_initial));
+    try testing.expect(glyphHasInk(&atlas, 0x0661));
+    try testing.expect(glyphHasInk(&atlas, 0x0915));
+    try testing.expect(glyphHasInk(&atlas, 0x094D));
+    try testing.expect(glyphHasInk(&atlas, 0x0301));
+    try testing.expect(glyphHasInk(&atlas, 0x1F468));
+    try testing.expect(glyphHasInk(&atlas, 0x1F469));
+    try testing.expect(glyphHasInk(&atlas, 0x1F467));
+
+    const arabic = "ب١";
+    var quads: std.ArrayList(text.TextQuad) = .empty;
+    defer quads.deinit(testing.allocator);
+    try atlas.emitTextQuads(testing.allocator, &quads, 0, 0, arabic, 16.0, .{ .r = 1, .g = 1, .b = 1, .a = 1 });
+    try testing.expect(quads.items.len >= 2);
+
+    var layout = try atlas.layoutText(testing.allocator, "e\u{0301}", 16.0);
+    defer layout.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), layout.clusters.len);
+    const family = "👨\u{200D}👩\u{200D}👧";
+    try testing.expectEqual(family.len, text.clusters.nextGrapheme(family, 0));
+    var emoji_quads: std.ArrayList(text.TextQuad) = .empty;
+    defer emoji_quads.deinit(testing.allocator);
+    try atlas.emitTextQuads(testing.allocator, &emoji_quads, 0, 0, family, 16.0, .{ .r = 1, .g = 1, .b = 1, .a = 1 });
+    try testing.expect(emoji_quads.items.len >= 3);
 }
 
 test "TrueType cursor treats a combining mark as part of its base" {

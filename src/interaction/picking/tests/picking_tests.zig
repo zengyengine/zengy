@@ -439,6 +439,51 @@ test "alpha picking rejects a transparent texel and keeps an opaque one" {
     try testing.expect(picking.samplePickAlpha(mask, 0.5, 0, .{ 1, 1 }) >= 0.5);
 }
 
+test "a sprite hole hits the object behind, including atlas UVs, flip, and discarded pixels" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try initPickingApp(&app);
+    const svc = app.resources.get(picking.PickingService).?;
+
+    const behind = try app.world.spawn();
+    try app.world.set(behind, picking.Pickable2D, .{ .center = .{ 10, 10 }, .half_extents = .{ 10, 10 }, .z_order = 0 });
+
+    // 4x1 atlas. The leaf occupies the right half: hole, then opaque.
+    var pixels = [_]u8{
+        0, 0, 0, 255,
+        0, 0, 0, 255,
+        255, 255, 255, 0,
+        255, 255, 255, 255,
+    };
+    var retained = [_]u8{ 255, 255, 0, 255 };
+    const front = try app.world.spawn();
+    try app.world.set(front, picking.Pickable2D, .{
+        .center = .{ 10, 10 },
+        .half_extents = .{ 10, 10 },
+        .z_order = 1,
+        .sprite = .{
+            .width = 4,
+            .height = 1,
+            .pixels = &pixels,
+            .retained_alpha = &retained,
+            .uv_min = .{ 0.5, 0 },
+            .uv_max = .{ 1, 1 },
+        },
+    });
+    try testing.expectEqual(behind, (try svc.pickTop(&app.world, &app.resources, .{ 5, 10 })).?.entity);
+    try testing.expectEqual(front, (try svc.pickTop(&app.world, &app.resources, .{ 15, 10 })).?.entity);
+
+    app.world.get(front, picking.Pickable2D).?.sprite.?.flip_x = true;
+    try testing.expectEqual(front, (try svc.pickTop(&app.world, &app.resources, .{ 5, 10 })).?.entity);
+    try testing.expectEqual(behind, (try svc.pickTop(&app.world, &app.resources, .{ 15, 10 })).?.entity);
+
+    // Discard the source pixels. The retained alpha plane keeps the hole and the opaque texel.
+    app.world.get(front, picking.Pickable2D).?.sprite.?.pixels = &.{};
+    app.world.get(front, picking.Pickable2D).?.sprite.?.flip_x = false;
+    try testing.expectEqual(behind, (try svc.pickTop(&app.world, &app.resources, .{ 5, 10 })).?.entity);
+    try testing.expectEqual(front, (try svc.pickTop(&app.world, &app.resources, .{ 15, 10 })).?.entity);
+}
+
 test "a transparent hole hits the object behind, including after the mask pixels are discarded" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();

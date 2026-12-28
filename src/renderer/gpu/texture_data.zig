@@ -737,6 +737,58 @@ pub const RangeSource = struct {
     }
 };
 
+/// Reads a KTX2 file through `source` without allocating the whole file.
+/// Each level is fetched on its own. Basis Universal (`vkFormat` 0) is rejected here; use `parse` on the whole file.
+/// The caller calls `TextureData.deinit`. Errors match `parse`, plus `UnsupportedTextureFormat` for Basis.
+pub fn parseKtx2Range(allocator: std.mem.Allocator, source: RangeSource) !TextureData {
+    if (source.len < ktx2_header_size) return error.InvalidTextureData;
+    var header: [ktx2_header_size]u8 = undefined;
+    try source.read(0, &header);
+    if (!std.mem.startsWith(u8, &header, &ktx2_identifier)) return error.InvalidTextureData;
+    const vk_format = int(u32, &header, 12);
+    if (vk_format == 0) return error.UnsupportedTextureFormat;
+    const height = int(u32, &header, 24);
+    const depth = int(u32, &header, 28);
+    const array_size = int(u32, &header, 32);
+    const faces = int(u32, &header, 36);
+    if (height == 0 or (depth != 0 and (array_size != 0 or faces != 1)) or (faces != 1 and faces != 6)) return error.UnsupportedTextureLayout;
+    const size: Extent = .{
+        .shape = if (depth != 0) .d3 else if (faces == 6) (if (array_size != 0) .cube_array else .cube) else if (array_size != 0) .d2_array else .d2,
+        .width = int(u32, &header, 20),
+        .height = height,
+        .depth = @max(depth, 1),
+        .layers = std.math.mul(u32, @max(array_size, 1), faces) catch return error.InvalidTextureSize,
+    };
+    const level_count = @max(int(u32, &header, 40), 1);
+    if (level_count > MAX_LEVELS) return error.InvalidTextureData;
+    const index_len = @as(u64, level_count) * 24;
+    const index = try allocator.alloc(u8, @intCast(index_len));
+    defer allocator.free(index);
+    try source.read(ktx2_header_size, index);
+    const supercompression = int(u32, &header, 44);
+    const format = for (vk_formats) |entry| {
+        if (entry[0] == vk_format) break entry[1];
+    } else return error.UnsupportedTextureFormat;
+    var out = try TextureData.alloc(allocator, format, size, level_count);
+    errdefer out.deinit(allocator);
+    for (0..level_count) |i| {
+        const stored = try readStoredLevel(allocator, source, index, i);
+        defer allocator.free(stored);
+        try inflate(allocator, supercompression, stored, out.levelMut(@intCast(i)));
+    }
+    return out;
+}
+
+fn readStoredLevel(allocator: std.mem.Allocator, source: RangeSource, index: []const u8, i: usize) ![]u8 {
+    const offset = int(u64, index, i * 24);
+    const byte_length = int(u64, index, i * 24 + 8);
+    if (byte_length > MAX_BYTES or byte_length > source.len) return error.InvalidTextureData;
+    const out = try allocator.alloc(u8, @intCast(byte_length));
+    errdefer allocator.free(out);
+    try source.read(offset, out);
+    return out;
+}
+
 /// Reads one stored KTX2 mip without copying the rest of the file.
 /// The returned bytes are the level as stored. Supercompression must be none.
 /// The caller frees the slice. Errors: `InvalidTextureData`, `UnsupportedTextureFormat`, `OutOfMemory`.
