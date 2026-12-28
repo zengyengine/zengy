@@ -2766,6 +2766,7 @@ fn selectSampleUv(uv0: vec2<f32>, uv1: vec2<f32>) -> vec2<f32> {
     return uv;
 }
 
+@fragment
 fn main(@location(0) v_world_pos: vec3<f32>, @location(1) v_world_normal: vec3<f32>, @location(2) v_uv: vec2<f32>, @location(3) v_light_pos: vec4<f32>, @location(4) v_light_pos_1: vec4<f32>, @location(5) v_light_pos_2: vec4<f32>, @location(6) v_light_pos_3: vec4<f32>, @location(7) v_prev_clip_pos: vec4<f32>, @location(8) v_curr_clip_pos: vec4<f32>, @location(9) motion_history_valid: f32, @location(10) v_uv1: vec2<f32>, @builtin(position) gl_FragCoord: vec4<f32>, @builtin(front_facing) gl_FrontFacing: bool) -> FragmentOutput {
     v_world_pos_1 = v_world_pos;
     v_world_normal_1 = v_world_normal;

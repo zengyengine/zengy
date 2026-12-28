@@ -43,6 +43,9 @@ test "shared PBR WGSL source is composed before both shader variants" {
         try std.testing.expect(std.mem.indexOf(u8, body, "zengy_scene_color_tex") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "0.15 * clamp(ext.y") == null);
         try std.testing.expect(std.mem.indexOf(u8, body, "let transmitted = global_4.ambient_sky.xyz") == null);
+        const main_at = std.mem.indexOf(u8, body, "\nfn main(") orelse return error.MissingFragmentMain;
+        const before_main = std.mem.trimEnd(u8, body[0..main_at], " \t\r");
+        try std.testing.expect(std.mem.endsWith(u8, before_main, "@fragment"));
     }
 }
 
