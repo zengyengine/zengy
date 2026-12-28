@@ -603,6 +603,9 @@ fn appendTransformed(allocator: std.mem.Allocator, dst_pts: *std.ArrayList(Point
 }
 
 /// Varied outline for `glyph`. Caller frees the result.
+/// Compound components whose arguments are point indices are matched after the child outline is
+/// varied, scaled, and rotated. The component is then translated so the child point lands on the
+/// already placed parent point. XY-offset components keep the varied offset.
 pub fn outlineForGlyph(allocator: std.mem.Allocator, data: []const u8, glyph: u16, coords: []const f32) !Outline {
     var raw = try readGlyph(allocator, data, glyph);
     defer raw.deinit(allocator);
@@ -630,7 +633,19 @@ pub fn outlineForGlyph(allocator: std.mem.Allocator, data: []const u8, glyph: u1
         const index = u16be(glyf, cursor + 2) orelse return error.BadFont;
         cursor += 4;
         const args_words = (flags & 1) != 0;
-        cursor += if (args_words) 4 else 2;
+        const args_xy = (flags & 2) != 0;
+        var arg1: u16 = 0;
+        var arg2: u16 = 0;
+        if (args_words) {
+            arg1 = u16be(glyf, cursor) orelse return error.BadFont;
+            arg2 = u16be(glyf, cursor + 2) orelse return error.BadFont;
+            cursor += 4;
+        } else {
+            if (cursor + 2 > glyf.len) return error.BadFont;
+            arg1 = glyf[cursor];
+            arg2 = glyf[cursor + 1];
+            cursor += 2;
+        }
         var xx: f32 = 1;
         var xy: f32 = 0;
         var yx: f32 = 0;
@@ -652,8 +667,22 @@ pub fn outlineForGlyph(allocator: std.mem.Allocator, data: []const u8, glyph: u1
         }
         var child = try outlineForGlyph(allocator, data, index, coords);
         defer child.deinit(allocator);
-        const dx = if (component < raw.xs.items.len) raw.xs.items[component] else 0;
-        const dy = if (component < raw.ys.items.len) raw.ys.items[component] else 0;
+        var dx: f32 = 0;
+        var dy: f32 = 0;
+        if (args_xy) {
+            dx = if (component < raw.xs.items.len) raw.xs.items[component] else 0;
+            dy = if (component < raw.ys.items.len) raw.ys.items[component] else 0;
+        } else {
+            // Point matching uses the original indices. The child point is transformed first,
+            // then the component is translated so that point lands on the parent point.
+            if (arg1 >= pts.items.len or arg2 >= child.points.len) return error.BadFont;
+            const parent = pts.items[arg1];
+            const child_pt = child.points[arg2];
+            const placed_x = child_pt.x * xx + child_pt.y * yx;
+            const placed_y = child_pt.x * xy + child_pt.y * yy;
+            dx = parent.x - placed_x;
+            dy = parent.y - placed_y;
+        }
         try appendTransformed(allocator, &pts, &ends, child, xx, xy, yx, yy, dx, dy);
         component += 1;
         if ((flags & 32) == 0) break;
@@ -712,4 +741,232 @@ pub fn ascender(data: []const u8) !i16 {
 pub fn descender(data: []const u8) !i16 {
     const hhea = tableBytes(data, "hhea") orelse return error.BadFont;
     return i16be(hhea, 6) orelse error.BadFont;
+}
+
+fn testU16(list: *std.ArrayList(u8), value: u16) !void {
+    try list.append(std.testing.allocator, @intCast(value >> 8));
+    try list.append(std.testing.allocator, @intCast(value & 0xff));
+}
+
+fn testI16(list: *std.ArrayList(u8), value: i16) !void {
+    try testU16(list, @bitCast(value));
+}
+
+fn testU32(list: *std.ArrayList(u8), value: u32) !void {
+    try list.append(std.testing.allocator, @intCast(value >> 24));
+    try list.append(std.testing.allocator, @intCast((value >> 16) & 0xff));
+    try list.append(std.testing.allocator, @intCast((value >> 8) & 0xff));
+    try list.append(std.testing.allocator, @intCast(value & 0xff));
+}
+
+fn testPad(list: *std.ArrayList(u8)) !void {
+    while (list.items.len % 4 != 0) try list.append(std.testing.allocator, 0);
+}
+
+fn pointMatchedFont() ![]u8 {
+    const gpa = std.testing.allocator;
+    var square: std.ArrayList(u8) = .empty;
+    defer square.deinit(gpa);
+    try testI16(&square, 1);
+    try testI16(&square, 100);
+    try testI16(&square, 0);
+    try testI16(&square, 500);
+    try testI16(&square, 400);
+    try testU16(&square, 3);
+    try testU16(&square, 0);
+    try square.appendSlice(gpa, &.{ 1, 1, 1, 1 });
+    try testI16(&square, 100);
+    try testI16(&square, 400);
+    try testI16(&square, 0);
+    try testI16(&square, -400);
+    try testI16(&square, 0);
+    try testI16(&square, 0);
+    try testI16(&square, 400);
+    try testI16(&square, 0);
+    try testPad(&square);
+
+    var compound: std.ArrayList(u8) = .empty;
+    defer compound.deinit(gpa);
+    try testI16(&compound, -1);
+    try testI16(&compound, 0);
+    try testI16(&compound, 0);
+    try testI16(&compound, 0);
+    try testI16(&compound, 0);
+    // First component: glyph 1 at XY offset 0,0.
+    try testU16(&compound, 0x0023);
+    try testU16(&compound, 1);
+    try testI16(&compound, 0);
+    try testI16(&compound, 0);
+    // Second component: point match parent point 2 to child point 0, then rotate 90 degrees.
+    try testU16(&compound, 0x0080);
+    try testU16(&compound, 1);
+    try compound.appendSlice(gpa, &.{ 2, 0 });
+    try testI16(&compound, 0);
+    try testI16(&compound, 0x4000);
+    try testI16(&compound, @bitCast(@as(u16, 0xC000)));
+    try testI16(&compound, 0);
+    try testPad(&compound);
+
+    var glyf: std.ArrayList(u8) = .empty;
+    defer glyf.deinit(gpa);
+    try glyf.appendSlice(gpa, square.items);
+    const compound_at = glyf.items.len;
+    try glyf.appendSlice(gpa, compound.items);
+
+    var loca: std.ArrayList(u8) = .empty;
+    defer loca.deinit(gpa);
+    try testU16(&loca, 0);
+    try testU16(&loca, 0);
+    try testU16(&loca, @intCast(square.items.len / 2));
+    try testU16(&loca, @intCast((compound_at + compound.items.len) / 2));
+
+    var head: std.ArrayList(u8) = .empty;
+    defer head.deinit(gpa);
+    try head.appendNTimes(gpa, 0, 18);
+    try testU16(&head, 1000);
+    try head.appendNTimes(gpa, 0, 30);
+    try testI16(&head, 0);
+    try head.appendNTimes(gpa, 0, 2);
+
+    var hhea: std.ArrayList(u8) = .empty;
+    defer hhea.deinit(gpa);
+    try hhea.appendNTimes(gpa, 0, 4);
+    try testI16(&hhea, 800);
+    try testI16(&hhea, -200);
+    try hhea.appendNTimes(gpa, 0, 26);
+    try testU16(&hhea, 3);
+
+    var hmtx: std.ArrayList(u8) = .empty;
+    defer hmtx.deinit(gpa);
+    try testU16(&hmtx, 500);
+    try testI16(&hmtx, 0);
+    try testU16(&hmtx, 700);
+    try testI16(&hmtx, 100);
+    try testU16(&hmtx, 900);
+    try testI16(&hmtx, 0);
+
+    var maxp: std.ArrayList(u8) = .empty;
+    defer maxp.deinit(gpa);
+    try testU32(&maxp, 0x00010000);
+    try testU16(&maxp, 3);
+    try maxp.appendNTimes(gpa, 0, 26);
+
+    var cmap: std.ArrayList(u8) = .empty;
+    defer cmap.deinit(gpa);
+    try testU16(&cmap, 0);
+    try testU16(&cmap, 1);
+    try testU16(&cmap, 3);
+    try testU16(&cmap, 1);
+    try testU32(&cmap, 12);
+    try testU16(&cmap, 4);
+    try testU16(&cmap, 32);
+    try testU16(&cmap, 0);
+    try testU16(&cmap, 4);
+    try testU16(&cmap, 4);
+    try testU16(&cmap, 1);
+    try testU16(&cmap, 0);
+    try testU16(&cmap, 'A');
+    try testU16(&cmap, 0xffff);
+    try testU16(&cmap, 0);
+    try testU16(&cmap, 'A');
+    try testU16(&cmap, 0xffff);
+    try testI16(&cmap, 1 - 'A');
+    try testI16(&cmap, 1);
+    try testU16(&cmap, 0);
+    try testU16(&cmap, 0);
+
+    var fvar: std.ArrayList(u8) = .empty;
+    defer fvar.deinit(gpa);
+    try testU16(&fvar, 1);
+    try testU16(&fvar, 0);
+    try testU16(&fvar, 16);
+    try testU16(&fvar, 2);
+    try testU16(&fvar, 1);
+    try testU16(&fvar, 20);
+    try testU16(&fvar, 0);
+    try testU16(&fvar, 0);
+    try fvar.appendSlice(gpa, "wght");
+    try testU32(&fvar, 100 << 16);
+    try testU32(&fvar, 400 << 16);
+    try testU32(&fvar, 900 << 16);
+    try testU16(&fvar, 0);
+    try testU16(&fvar, 256);
+
+    var tuple: std.ArrayList(u8) = .empty;
+    defer tuple.deinit(gpa);
+    try tuple.append(gpa, 0);
+    try tuple.append(gpa, 0x47);
+    for ([_]i16{ 0, 200, 200, 0, 0, 200, 0, 0 }) |delta| try testI16(&tuple, delta);
+    try tuple.append(gpa, 0x47);
+    for ([_]i16{ 0, 0, 200, 200, 0, 0, 0, 0 }) |delta| try testI16(&tuple, delta);
+    if (tuple.items.len % 2 != 0) try tuple.append(gpa, 0);
+
+    var gvar: std.ArrayList(u8) = .empty;
+    defer gvar.deinit(gpa);
+    try testU16(&gvar, 1);
+    try testU16(&gvar, 0);
+    try testU16(&gvar, 1);
+    try testU16(&gvar, 0);
+    try testU32(&gvar, 0);
+    try testU16(&gvar, 3);
+    try testU16(&gvar, 0);
+    try testU32(&gvar, 28);
+    try testU16(&gvar, 0);
+    try testU16(&gvar, 0);
+    const glyph_len: u16 = 10 + @as(u16, @intCast(tuple.items.len));
+    try testU16(&gvar, glyph_len / 2);
+    try testU16(&gvar, glyph_len / 2);
+    try testU16(&gvar, 1);
+    try testU16(&gvar, 10);
+    try testU16(&gvar, @intCast(tuple.items.len));
+    try testU16(&gvar, 0xA000);
+    try testI16(&gvar, 0x4000);
+    try gvar.appendSlice(gpa, tuple.items);
+    try testPad(&gvar);
+
+    const tables = [_]struct { tag: *const [4]u8, bytes: []const u8 }{
+        .{ .tag = "cmap", .bytes = cmap.items },
+        .{ .tag = "glyf", .bytes = glyf.items },
+        .{ .tag = "head", .bytes = head.items },
+        .{ .tag = "hhea", .bytes = hhea.items },
+        .{ .tag = "hmtx", .bytes = hmtx.items },
+        .{ .tag = "loca", .bytes = loca.items },
+        .{ .tag = "maxp", .bytes = maxp.items },
+        .{ .tag = "fvar", .bytes = fvar.items },
+        .{ .tag = "gvar", .bytes = gvar.items },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try testU32(&out, 0x00010000);
+    try testU16(&out, tables.len);
+    try testU16(&out, 128);
+    try testU16(&out, 3);
+    try testU16(&out, 16);
+    var offset: u32 = 12 + tables.len * 16;
+    for (tables) |table| {
+        try out.appendSlice(gpa, table.tag);
+        try testU32(&out, 0);
+        try testU32(&out, offset);
+        try testU32(&out, @intCast(table.bytes.len));
+        offset += @intCast((table.bytes.len + 3) & ~@as(usize, 3));
+    }
+    for (tables) |table| {
+        try out.appendSlice(gpa, table.bytes);
+        try testPad(&out);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "compound point matching follows varied child points after rotation" {
+    const font = try pointMatchedFont();
+    defer std.testing.allocator.free(font);
+    const coords = [_]f32{1};
+    var outline = try outlineForGlyph(std.testing.allocator, font, 2, &coords);
+    defer outline.deinit(std.testing.allocator);
+    try std.testing.expect(outline.points.len >= 8);
+    // Weight 900 moves parent point 2 to (700, 600). The rotated child point 0 must land there.
+    try std.testing.expectApproxEqAbs(@as(f32, 700), outline.points[2].x, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 600), outline.points[2].y, 0.01);
+    try std.testing.expectApproxEqAbs(outline.points[2].x, outline.points[4].x, 0.01);
+    try std.testing.expectApproxEqAbs(outline.points[2].y, outline.points[4].y, 0.01);
 }

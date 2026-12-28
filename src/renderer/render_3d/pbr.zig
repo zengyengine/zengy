@@ -88,10 +88,13 @@ pub const StandardMaterial = struct {
     tex_coord: u32 = 0,
 };
 
-/// Slots in the lit-path feature atlas: specular, height, decal, then one slot per point, spot, and rect light.
+/// Point-light slots reserved in the atlas. The lit path uploads at most this many point lights.
 pub const feature_point_slots: u32 = 256;
+/// Spot-light slots reserved in the atlas. The lit path uploads at most this many spot lights.
 pub const feature_spot_slots: u32 = 256;
+/// Rectangular-light slots reserved in the atlas. The lit path uploads at most this many rect lights.
 pub const feature_rect_slots: u32 = 64;
+/// Total atlas slots: specular, height, decal, then every reserved point, spot, and rect slot.
 pub const feature_slot_count: u32 = 3 + feature_point_slots + feature_spot_slots + feature_rect_slots;
 /// Kept for callers that still size the old six-layer array. The lit path now uses `feature_slot_count`.
 pub const feature_layer_count: u32 = 6;
@@ -118,13 +121,19 @@ pub fn featureMapSampleable(is_depth: bool, is_uint: bool) bool {
 
 /// Tile grid that holds `count` maps inside `max_dim`. `tile` shrinks until the grid fits.
 pub const FeatureAtlasGrid = struct {
+    /// Side of one map tile, in texels. One extra texel separates neighboring tiles.
     tile: u32,
+    /// Tiles across the atlas.
     cols: u32,
+    /// Tiles down the atlas.
     rows: u32,
+    /// Atlas width in texels, `cols * (tile + 1)`.
     width: u32,
+    /// Atlas height in texels, `rows * (tile + 1)`.
     height: u32,
 };
 
+/// Chooses a tile grid for `count` maps. `max_source` is the largest source side, and `max_dim` is the device limit.
 pub fn featureAtlasGrid(count: u32, max_source: u32, max_dim: u32) FeatureAtlasGrid {
     const n = @max(count, 1);
     var cols: u32 = 1;

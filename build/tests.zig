@@ -913,6 +913,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     addModuleTest(b, rendering_tests_step, "src/renderer/text/tests/text_tests.zig", target, optimize, false, &.{
         .{ .name = "text", .mod = text_mod },
     }, null);
+    addModuleTest(b, rendering_tests_step, "src/renderer/text/var_font.zig", target, optimize, false, &.{}, null);
 
     addModuleTest(b, rendering_tests_step, "src/renderer/render_2d/draw_2d.zig", target, optimize, true, &.{
         .{ .name = "engine", .mod = engine_mod },

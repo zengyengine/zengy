@@ -163,6 +163,23 @@ test "TrueType layout is shared and covers supported Unicode code points" {
     try testing.expect(heavy.measureText("A", 32.0).width != light.measureText("A", 32.0).width);
 }
 
+extern fn stbtt_InitFont(info: *anyopaque, data: [*]const u8, offset: c_int) c_int;
+
+test "in-tree baker does not load a CFF2 outline table" {
+    // stb_truetype looks up `CFF ` and never `CFF2`. A font with only `CFF2` cannot initialize.
+    var font: [12 + 16 + 8]u8 = @splat(0);
+    font[0] = 'O';
+    font[1] = 'T';
+    font[2] = 'T';
+    font[3] = 'O';
+    font[5] = 1;
+    @memcpy(font[12..16], "CFF2");
+    font[23] = 28;
+    font[27] = 4;
+    var info: [256]u8 align(8) = @splat(0);
+    try testing.expectEqual(@as(c_int, 0), stbtt_InitFont(&info, &font, 0));
+}
+
 fn pushU16(list: *std.ArrayList(u8), value: u16) !void {
     try list.append(std.testing.allocator, @intCast(value >> 8));
     try list.append(std.testing.allocator, @intCast(value & 0xff));
