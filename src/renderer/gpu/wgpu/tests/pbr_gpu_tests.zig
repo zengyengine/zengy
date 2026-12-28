@@ -1960,3 +1960,298 @@ test "R16: a particle between two glasses keeps depth order when the camera reve
         try expectR16Direction(glasses, particle_only, both, eye[2] >= 0);
     }
 }
+
+const lit_size = 128;
+
+fn litFrame(eye: [3]f32) pbr.ExtractedPbrFrame {
+    var data = sceneFrame(eye, 1.0);
+    data.post_process.bloom.enabled = false;
+    data.post_process.tonemap_mode = .neutral;
+    return data;
+}
+
+fn litCenter(pixels: []const u8) [4]u8 {
+    return px(pixels, lit_size, lit_size / 2, lit_size / 2);
+}
+
+fn changedPixels(a: []const u8, b: []const u8, threshold: u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < a.len) : (i += 4) {
+        const dr = @abs(@as(i16, a[i]) - @as(i16, b[i]));
+        const dg = @abs(@as(i16, a[i + 1]) - @as(i16, b[i + 1]));
+        const db = @abs(@as(i16, a[i + 2]) - @as(i16, b[i + 2]));
+        if (dr > threshold or dg > threshold or db > threshold) count += 1;
+    }
+    return count;
+}
+
+/// Writes the captured RGBA frame as a PPM when `ZENGY_LIT_DUMP_DIR` is set, so a GPU run can keep a print.
+fn dumpLitCapture(name: []const u8, pixels: []const u8) !void {
+    const dir = getenv("ZENGY_LIT_DUMP_DIR") orelse return;
+    var path_buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.ppm", .{ std.mem.span(dir), name });
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try bytes.print(std.testing.allocator, "P6\n{d} {d}\n255\n", .{ lit_size, lit_size });
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) try bytes.appendSlice(std.testing.allocator, pixels[i..][0..3]);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = bytes.items });
+}
+
+fn captureLit(
+    f: *Fixture,
+    backend: pbr.PbrBackendVTable,
+    mesh: gpu_3d.MeshHandle,
+    data: *const pbr.ExtractedPbrFrame,
+    model: math3d.Mat4,
+    material: pbr.StandardMaterial,
+    dump_name: []const u8,
+) ![]u8 {
+    try backend.beginPbrFrame(backend.ctx, data);
+    try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, material, .{ 1, 1, 1, 1 });
+    const pixels = try f.renderFrame(lit_size, lit_size, .rgba8_unorm);
+    errdefer std.testing.allocator.free(pixels);
+    try dumpLitCapture(dump_name, pixels);
+    return pixels;
+}
+
+fn solidRgba(allocator: std.mem.Allocator, width: u32, height: u32, rgba: [4]u8) ![]u8 {
+    const pixels = try allocator.alloc(u8, @as(usize, width) * height * 4);
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) @memcpy(pixels[i..][0..4], &rgba);
+    return pixels;
+}
+
+fn splitColumns(allocator: std.mem.Allocator, width: u32, height: u32, left: [4]u8, right: [4]u8) ![]u8 {
+    const pixels = try allocator.alloc(u8, @as(usize, width) * height * 4);
+    for (0..height) |y| {
+        for (0..width) |x| {
+            const rgba = if (x < width / 2) left else right;
+            const i = (y * width + x) * 4;
+            @memcpy(pixels[i..][0..4], &rgba);
+        }
+    }
+    return pixels;
+}
+
+fn stripeColumns(allocator: std.mem.Allocator, width: u32, height: u32) ![]u8 {
+    const pixels = try allocator.alloc(u8, @as(usize, width) * height * 4);
+    for (0..height) |y| {
+        for (0..width) |x| {
+            const rgba: [4]u8 = if ((x / 2) % 2 == 0) .{ 220, 30, 30, 255 } else .{ 30, 200, 40, 255 };
+            const i = (y * width + x) * 4;
+            @memcpy(pixels[i..][0..4], &rgba);
+        }
+    }
+    return pixels;
+}
+
+test "0.6 lit: specular map darkens the lit surface" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const black = try solidRgba(std.testing.allocator, 4, 4, .{ 0, 0, 0, 255 });
+    defer std.testing.allocator.free(black);
+    const spec = try f.textures.createRgba8(f.g, 4, 4, black, false);
+    var data = litFrame(.{ 0, 0.4, 3.4 });
+    data.directional_lights = &sun;
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    const plain = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.85, 0.85, 0.85, 1 }, .roughness = 0.6 }, "0.6-lit-specular-plain");
+    defer std.testing.allocator.free(plain);
+    const mapped = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.85, 0.85, 0.85, 1 }, .roughness = 0.6, .specular_tex = spec }, "0.6-lit-specular-map");
+    defer std.testing.allocator.free(mapped);
+    const plain_c = litCenter(plain);
+    const mapped_c = litCenter(mapped);
+    errdefer std.debug.print("specular centers plain {any} mapped {any}\n", .{ plain_c, mapped_c });
+    try std.testing.expect(luma(plain_c) > luma(mapped_c) + 40);
+    try std.testing.expect(luma(mapped_c) < 40);
+}
+
+test "0.6 lit: height map shifts the sampled albedo" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const albedo = try stripeColumns(std.testing.allocator, 32, 8);
+    defer std.testing.allocator.free(albedo);
+    const height_px = try solidRgba(std.testing.allocator, 8, 8, .{ 255, 255, 255, 255 });
+    defer std.testing.allocator.free(height_px);
+    const albedo_id = try f.textures.createRgba8(f.g, 32, 8, albedo, false);
+    const height_id = try f.textures.createRgba8(f.g, 8, 8, height_px, false);
+    var data = litFrame(.{ 2.4, 0.3, 3.2 });
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    const flat = try captureLit(f, backend, mesh, &data, model, .{ .unlit = true, .base_color_tex = albedo_id, .height_tex = height_id, .height_scale = 0 }, "0.6-lit-height-flat");
+    defer std.testing.allocator.free(flat);
+    const raised = try captureLit(f, backend, mesh, &data, model, .{ .unlit = true, .base_color_tex = albedo_id, .height_tex = height_id, .height_scale = 0.45 }, "0.6-lit-height-raised");
+    defer std.testing.allocator.free(raised);
+    const changed = changedPixels(flat, raised, 12);
+    errdefer std.debug.print("height changed pixels {d}\n", .{changed});
+    try std.testing.expect(changed >= 12);
+}
+
+test "0.6 lit: decal tints the surface inside its box" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const red = try solidRgba(std.testing.allocator, 4, 4, .{ 255, 16, 16, 255 });
+    defer std.testing.allocator.free(red);
+    const decal_tex = try f.textures.createRgba8(f.g, 4, 4, red, false);
+    var data = litFrame(.{ 0, 0.3, 3.4 });
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    data.directional_lights = &sun;
+    const plain = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.2, 0.7, 0.25, 1 }, .roughness = 0.7 }, "0.6-lit-decal-plain");
+    defer std.testing.allocator.free(plain);
+    data.decal = .{ .center = .{ 0, 0, 0 }, .half_extents = .{ 2, 2, 2 }, .color = .{ 1, 1, 1, 1 }, .texture = decal_tex };
+    const stamped = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.2, 0.7, 0.25, 1 }, .roughness = 0.7 }, "0.6-lit-decal-stamped");
+    defer std.testing.allocator.free(stamped);
+    const plain_c = litCenter(plain);
+    const stamped_c = litCenter(stamped);
+    errdefer std.debug.print("decal centers plain {any} stamped {any}\n", .{ plain_c, stamped_c });
+    try std.testing.expect(stamped_c[0] > plain_c[0] + 40);
+    try std.testing.expect(stamped_c[1] + 30 < plain_c[1]);
+}
+
+test "0.6 lit: a black point-light map removes that light" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const white = try solidRgba(std.testing.allocator, 8, 8, .{ 255, 255, 255, 255 });
+    defer std.testing.allocator.free(white);
+    const black = try solidRgba(std.testing.allocator, 8, 8, .{ 0, 0, 0, 255 });
+    defer std.testing.allocator.free(black);
+    const white_id = try f.textures.createRgba8(f.g, 8, 8, white, false);
+    const black_id = try f.textures.createRgba8(f.g, 8, 8, black, false);
+    var open_light = [_]pbr.ExtractedPointLight{.{
+        .position = .{ 0, 0, 2.4 },
+        .color = .{ 1, 1, 1 },
+        .intensity_lumens = 8000,
+        .range = 12,
+        .radius = 0.05,
+        .shadows_enabled = false,
+        .light_texture = white_id,
+    }};
+    var masked_light = open_light;
+    masked_light[0].light_texture = black_id;
+    var data = litFrame(.{ 0, 0.2, 3.6 });
+    data.ambient.brightness = 0.02;
+    data.point_lights = &open_light;
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    const open = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.7 }, "0.6-lit-lightmap-open");
+    defer std.testing.allocator.free(open);
+    data.point_lights = &masked_light;
+    const masked = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.7 }, "0.6-lit-lightmap-masked");
+    defer std.testing.allocator.free(masked);
+    const open_c = litCenter(open);
+    const masked_c = litCenter(masked);
+    errdefer std.debug.print("light map centers open {any} masked {any}\n", .{ open_c, masked_c });
+    try std.testing.expect(luma(open_c) > luma(masked_c) + 25);
+}
+
+test "0.6 lit: TEXCOORD_1 samples the second UV set" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const split = try splitColumns(std.testing.allocator, 16, 4, .{ 240, 20, 20, 255 }, .{ 20, 220, 40, 255 });
+    defer std.testing.allocator.free(split);
+    const albedo = try f.textures.createRgba8(f.g, 16, 4, split, false);
+    const uv1 = try std.testing.allocator.alloc(f32, cube.vertices.len * 2);
+    defer std.testing.allocator.free(uv1);
+    for (0..cube.vertices.len) |i| {
+        uv1[i * 2] = 0.85;
+        uv1[i * 2 + 1] = 0.5;
+    }
+    try f.r3d.setMeshUv1(f.g, mesh, std.mem.sliceAsBytes(uv1));
+    var data = litFrame(.{ 0, 0, 3.4 });
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    const set0 = try captureLit(f, backend, mesh, &data, model, .{ .unlit = true, .base_color_tex = albedo, .tex_coord = 0 }, "0.6-lit-texcoord-0");
+    defer std.testing.allocator.free(set0);
+    const set1 = try captureLit(f, backend, mesh, &data, model, .{ .unlit = true, .base_color_tex = albedo, .tex_coord = 1 }, "0.6-lit-texcoord-1");
+    defer std.testing.allocator.free(set1);
+    const set0_c = litCenter(set0);
+    const set1_c = litCenter(set1);
+    errdefer std.debug.print("texcoord centers set0 {any} set1 {any}\n", .{ set0_c, set1_c });
+    try std.testing.expect(set1_c[1] > set1_c[0] + 40);
+    try std.testing.expect(changedPixels(set0, set1, 12) >= 20);
+}
+
+test "0.6 lit: anisotropy moves the metal highlight" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    var data = litFrame(.{ 0.8, 1.2, 3.2 });
+    data.directional_lights = &sun;
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    const iso = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.9, 0.75, 0.35, 1 }, .metallic = 1, .roughness = 0.18, .anisotropy = 0 }, "0.6-lit-anisotropy-iso");
+    defer std.testing.allocator.free(iso);
+    const aniso = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.9, 0.75, 0.35, 1 }, .metallic = 1, .roughness = 0.18, .anisotropy = 0.85 }, "0.6-lit-anisotropy-stretched");
+    defer std.testing.allocator.free(aniso);
+    const changed = changedPixels(iso, aniso, 8);
+    errdefer std.debug.print("anisotropy changed pixels {d}\n", .{changed});
+    try std.testing.expect(changed >= 8);
+}
+
+test "0.6 lit: IOR bends the transmitted background" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var back_mesh_data = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.6);
+    defer back_mesh_data.deinit();
+    var glass_mesh_data = try render_3d.gltf.createCubeMesh(std.testing.allocator, 0.7);
+    defer glass_mesh_data.deinit();
+    const back = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(back_mesh_data.vertices), back_mesh_data.indices);
+    const glass = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(glass_mesh_data.vertices), glass_mesh_data.indices);
+    const stripes = try stripeColumns(std.testing.allocator, 32, 8);
+    defer std.testing.allocator.free(stripes);
+    const albedo = try f.textures.createRgba8(f.g, 32, 8, stripes, false);
+    var data = litFrame(.{ 2.2, 0.4, 3.6 });
+    data.directional_lights = &sun;
+    const backend = f.renderer.vtable();
+    const back_model = math3d.Mat4.translation(0, 0, -2.2);
+    const glass_model = math3d.Mat4.identity();
+    const background_mat = pbr.StandardMaterial{ .unlit = true, .base_color_tex = albedo };
+    const opaque_mat = pbr.StandardMaterial{ .base_color = .{ 0.75, 0.75, 0.78, 1 }, .roughness = 0.4 };
+
+    const Pair = struct {
+        fn draw(fixture: *Fixture, vt: pbr.PbrBackendVTable, back_mesh: gpu_3d.MeshHandle, glass_mesh: gpu_3d.MeshHandle, frame_data: *const pbr.ExtractedPbrFrame, back_m: math3d.Mat4, glass_m: math3d.Mat4, back_mat: pbr.StandardMaterial, front_mat: pbr.StandardMaterial, dump_name: []const u8) ![]u8 {
+            try vt.beginPbrFrame(vt.ctx, frame_data);
+            try vt.submitLitMesh(vt.ctx, @bitCast(back_mesh), @bitCast(back_mesh), back_m.m, frame_data.view_proj, back_mat, .{ 1, 1, 1, 1 });
+            try vt.submitLitMesh(vt.ctx, @bitCast(glass_mesh), @bitCast(glass_mesh), glass_m.m, frame_data.view_proj, front_mat, .{ 1, 1, 1, 1 });
+            const pixels = try fixture.renderFrame(lit_size, lit_size, .rgba8_unorm);
+            errdefer std.testing.allocator.free(pixels);
+            try dumpLitCapture(dump_name, pixels);
+            return pixels;
+        }
+    };
+
+    // Depth exists after the first frame, which is when the scene-color copy used by transmission is prepared.
+    const warmup = try Pair.draw(f, backend, back, glass, &data, back_model, glass_model, background_mat, opaque_mat, "0.6-lit-ior-warmup");
+    std.testing.allocator.free(warmup);
+    const solid = try Pair.draw(f, backend, back, glass, &data, back_model, glass_model, background_mat, opaque_mat, "0.6-lit-ior-opaque");
+    defer std.testing.allocator.free(solid);
+    const low = try Pair.draw(f, backend, back, glass, &data, back_model, glass_model, background_mat, .{ .base_color = .{ 1, 1, 1, 1 }, .roughness = 0.2, .transmission = 1, .ior = 1.05 }, "0.6-lit-ior-low");
+    defer std.testing.allocator.free(low);
+    const high = try Pair.draw(f, backend, back, glass, &data, back_model, glass_model, background_mat, .{ .base_color = .{ 1, 1, 1, 1 }, .roughness = 0.2, .transmission = 1, .ior = 2.4 }, "0.6-lit-ior-high");
+    defer std.testing.allocator.free(high);
+    const shown = changedPixels(solid, low, 12);
+    const bent = changedPixels(low, high, 8);
+    errdefer std.debug.print("ior transmission pixels {d} bend pixels {d} opaque {any} low {any} high {any}\n", .{ shown, bent, litCenter(solid), litCenter(low), litCenter(high) });
+    try std.testing.expect(shown >= 12);
+    try std.testing.expect(bent >= 6);
+}

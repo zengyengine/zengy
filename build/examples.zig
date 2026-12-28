@@ -676,8 +676,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // Focused GPU checks. Filters are compile-time: the default test runner rejects `--test-filter`.
     const r16_gpu_tests = b.addTest(.{ .name = "r16-gpu-tests", .root_module = gpu_test_mod, .filters = &.{"R16:"} });
     const plan12_gpu_tests = b.addTest(.{ .name = "plan12-gpu-tests", .root_module = gpu_test_mod, .filters = &.{"plan 12:"} });
+    const lit_features_gpu_tests = b.addTest(.{ .name = "lit-features-gpu-tests", .root_module = gpu_test_mod, .filters = &.{"0.6 lit:"} });
     const r16_gpu_step = b.step("test-r16-gpu", "R16: particle between two glasses in both camera directions");
     const plan12_gpu_step = b.step("test-plan12-gpu", "Plan 12: GPU visible set versus the CPU oracle");
+    const lit_features_gpu_step = b.step("test-lit-features-gpu", "0.6 lit path: specular, height, decal, light maps, TEXCOORD_1, anisotropy, IOR");
     if (target.result.os.tag == .windows) {
         const install_r16_gpu_tests = b.addInstallArtifact(r16_gpu_tests, .{ .dest_sub_path = "r16-gpu-tests.exe" });
         const run_r16 = b.addSystemCommand(&.{"zig-out/bin/r16-gpu-tests.exe"});
@@ -699,9 +701,20 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             run_plan12.step.dependOn(&install_sdl.step);
         }
         plan12_gpu_step.dependOn(&run_plan12.step);
+        const install_lit_features_gpu_tests = b.addInstallArtifact(lit_features_gpu_tests, .{ .dest_sub_path = "lit-features-gpu-tests.exe" });
+        const run_lit_features = b.addSystemCommand(&.{"zig-out/bin/lit-features-gpu-tests.exe"});
+        run_lit_features.setCwd(b.path("."));
+        run_lit_features.step.dependOn(&install_lit_features_gpu_tests.step);
+        run_lit_features.step.dependOn(&wgpu_dll.step);
+        if (b.lazyDependency("sdl3_win64", .{})) |sdl3_win64| {
+            const install_sdl = b.addInstallBinFile(sdl3_win64.path("SDL3.dll"), "SDL3.dll");
+            run_lit_features.step.dependOn(&install_sdl.step);
+        }
+        lit_features_gpu_step.dependOn(&run_lit_features.step);
     } else {
         r16_gpu_step.dependOn(&b.addRunArtifact(r16_gpu_tests).step);
         plan12_gpu_step.dependOn(&b.addRunArtifact(plan12_gpu_tests).step);
+        lit_features_gpu_step.dependOn(&b.addRunArtifact(lit_features_gpu_tests).step);
     }
     // Compile the full GPU integration test in the normal WGPU example build.
     // Hosted Windows runners may not have a working native GPU adapter, but
