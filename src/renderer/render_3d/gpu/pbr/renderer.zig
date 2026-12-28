@@ -6023,7 +6023,7 @@ pub const PbrRenderer = struct {
             self.draw_order.appendAssumeCapacity(.{
                 .index = @intCast(i),
                 .depth = dx * dx + dy * dy + dz * dz,
-                .blend = qm.material.alpha_mode == .blend or qm.pipeline_state.phase == .transparent or qm.pipeline_state.blend != .none,
+                .blend = qm.material.alpha_mode == .blend or qm.material.transmission > 0 or qm.pipeline_state.phase == .transparent or qm.pipeline_state.blend != .none,
                 .double_sided = qm.material.double_sided or qm.pipeline_state.cull == .none,
                 .batchable = batchable,
                 .batch_key = if (batchable) batchOrderKey(qm) else 0,
@@ -6100,7 +6100,7 @@ pub const PbrRenderer = struct {
 
         var needs_prepass_copy = false;
         for (self.queued_draws.items) |qm| {
-            if (qm.pipeline_state.needs_scene_color or qm.pipeline_state.needs_scene_depth) {
+            if (qm.pipeline_state.needs_scene_color or qm.pipeline_state.needs_scene_depth or qm.material.transmission > 0) {
                 needs_prepass_copy = true;
                 break;
             }
@@ -6211,7 +6211,7 @@ pub const PbrRenderer = struct {
                 const qm = self.queued_draws.items[entry.index];
                 const mat = qm.material;
                 const is_instanced = entry.batch_len > 1;
-                const draw_is_trans = mat.alpha_mode == .blend or qm.pipeline_state.phase == .transparent or qm.pipeline_state.blend != .none;
+                const draw_is_trans = mat.alpha_mode == .blend or mat.transmission > 0 or qm.pipeline_state.phase == .transparent or qm.pipeline_state.blend != .none;
                 if (needs_prepass_copy and draw_is_trans != pass_is_transparent) continue;
                 const mesh = self.base.meshes.get(@bitCast(qm.mesh_asset)) orelse continue;
                 const is_skinned = qm.joint_matrices != null and qm.joint_matrices.?.len > 0 and mesh.skin_buffer != null;
@@ -6475,6 +6475,7 @@ pub const PbrRenderer = struct {
                     .feature_flags = featureFlagsForDraw(self, mat),
                     .decal_center = decalCenter(self.frame_data.decal),
                     .decal_extents = decalExtents(self.frame_data.decal, self.featureCopied(mat)),
+                    .surface_ior = .{ mat.ior, if (pass_is_transparent and needs_prepass_copy) 1 else 0, 0, 0 },
                 };
                 const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
                 const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));

@@ -65,11 +65,13 @@ pub const StandardMaterial = struct {
     metallic_roughness_tex: u64 = 0,
     ao_tex: u64 = 0,
     emissive_tex: u64 = 0,
-    /// 0 keeps the previous opaque result. Values above 0 mix toward the transmitted background.
+    /// 0 keeps the previous opaque result. Values above 0 mix toward the refracted background.
     transmission: f32 = 0,
-    /// Index of refraction used only when `transmission` is above 0. 1.5 is glass.
+    /// Index of refraction used when `transmission` is above 0. 1.5 is glass. A different IOR
+    /// bends the transmitted sample, so the background lookup moves.
     ior: f32 = 1.5,
-    /// 0 keeps the isotropic lobe. The magnitude stretches roughness along the tangent.
+    /// 0 keeps the isotropic lobe. The lit BRDF stretches roughness along the surface tangent,
+    /// so rotating that tangent moves the highlight.
     anisotropy: f32 = 0,
     /// Scales the dielectric specular term. 1 keeps the previous result.
     specular_factor: f32 = 1,
@@ -642,14 +644,12 @@ pub fn lightTextureGain(light_texture: u64, sampled: f32) f32 {
 }
 
 /// Applies the optional surface terms. Default material values return `color` unchanged.
+/// Anisotropy is not applied here: it changes the specular lobe in `anisotropicSpecular`.
+/// `transmitted` is the already sampled background. IOR selects that sample through `transmissionUv`.
 pub fn applySurfaceExtension(color: [3]f32, material: StandardMaterial, transmitted: [3]f32) [3]f32 {
     var shaded = color;
     if (material.specular_factor != 1) {
         shaded = .{ shaded[0] * material.specular_factor, shaded[1] * material.specular_factor, shaded[2] * material.specular_factor };
-    }
-    if (material.anisotropy != 0) {
-        const scale = 1.0 - 0.15 * std.math.clamp(material.anisotropy, -1, 1);
-        shaded = .{ shaded[0] * scale, shaded[1] * scale, shaded[2] * scale };
     }
     if (material.transmission > 0) {
         const t = std.math.clamp(material.transmission, 0, 1);
@@ -660,6 +660,70 @@ pub fn applySurfaceExtension(color: [3]f32, material: StandardMaterial, transmit
         };
     }
     return shaded;
+}
+
+fn dot3(a: [3]f32, b: [3]f32) f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+fn normalize3(v: [3]f32) [3]f32 {
+    const len = @sqrt(@max(dot3(v, v), 1e-12));
+    return .{ v[0] / len, v[1] / len, v[2] / len };
+}
+
+/// Specular GGX term for one light. Anisotropy 0 matches the isotropic lobe.
+/// A non-zero value stretches the lobe along `tangent`, so a rotated tangent changes the highlight.
+pub fn anisotropicSpecular(normal: [3]f32, tangent: [3]f32, bitangent: [3]f32, view: [3]f32, light: [3]f32, roughness: f32, anisotropy: f32) f32 {
+    const n = normalize3(normal);
+    const v = normalize3(view);
+    const l = normalize3(light);
+    const h = normalize3(.{ v[0] + l[0], v[1] + l[1], v[2] + l[2] });
+    const ndoth = @max(dot3(n, h), 0);
+    const r = std.math.clamp(roughness, 0.045, 1);
+    const aniso = std.math.clamp(anisotropy, -1, 1);
+    if (aniso == 0) {
+        const a = r * r;
+        const one_minus = 1.0 - ndoth * ndoth;
+        const denom = one_minus + (ndoth * a) * (ndoth * a);
+        const k = a / @max(denom, 1e-12);
+        return @min((k * k) / std.math.pi, 1e6);
+    }
+    const t = normalize3(tangent);
+    const b = normalize3(bitangent);
+    const alpha = r * r;
+    const at = @max(alpha * (1.0 + aniso), 0.001);
+    const ab = @max(alpha * (1.0 - aniso), 0.001);
+    const tdh = dot3(t, h) / at;
+    const bdh = dot3(b, h) / ab;
+    const denom = tdh * tdh + bdh * bdh + ndoth * ndoth;
+    return @min(1.0 / @max(std.math.pi * at * ab * denom * denom, 1e-12), 1e6);
+}
+
+/// Refracts the view ray with `ior` and offsets `screen_uv` by the tangent-plane bend.
+/// IOR 1 leaves the sample on the unrefracted pixel. A higher IOR moves the sample.
+pub fn transmissionUv(screen_uv: [2]f32, normal: [3]f32, tangent: [3]f32, bitangent: [3]f32, view: [3]f32, ior: f32) [2]f32 {
+    const n = normalize3(normal);
+    const v = normalize3(view);
+    const incident = [3]f32{ -v[0], -v[1], -v[2] };
+    const eta = 1.0 / @max(ior, 1.0);
+    const cosi = std.math.clamp(-dot3(incident, n), -1, 1);
+    const k = 1.0 - eta * eta * (1.0 - cosi * cosi);
+    var refr = incident;
+    if (k >= 0) {
+        const scale = eta * cosi - @sqrt(k);
+        refr = normalize3(.{
+            eta * incident[0] + scale * n[0],
+            eta * incident[1] + scale * n[1],
+            eta * incident[2] + scale * n[2],
+        });
+    }
+    const t = normalize3(tangent);
+    const b = normalize3(bitangent);
+    const bend = (@max(ior, 1.0) - 1.0) * 0.12;
+    return .{
+        screen_uv[0] + dot3(refr, t) * bend,
+        screen_uv[1] + dot3(refr, b) * bend,
+    };
 }
 
 /// Offsets `uv` by a sampled height. Scale 0 or a missing sample leaves `uv` unchanged.

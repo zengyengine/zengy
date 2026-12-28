@@ -52,6 +52,29 @@ pub const common_prefix =
     \\    let base = max(ndotv + ao, 0.0001);
     \\    return clamp(pow(base, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
     \\}
+    \\fn zengyDistributionAniso(n: vec3<f32>, t: vec3<f32>, b: vec3<f32>, h: vec3<f32>, roughness_in: f32, anisotropy_in: f32) -> f32 {
+    \\    let anisotropy = clamp(anisotropy_in, -1.0, 1.0);
+    \\    if (anisotropy == 0.0) {
+    \\        return zengyDistributionGGX(max(dot(n, h), 0.0), roughness_in);
+    \\    }
+    \\    let roughness = zengyPerceptualRoughness(roughness_in);
+    \\    let alpha = roughness * roughness;
+    \\    let at = max(alpha * (1.0 + anisotropy), 0.001);
+    \\    let ab = max(alpha * (1.0 - anisotropy), 0.001);
+    \\    let tdh = dot(t, h) / at;
+    \\    let bdh = dot(b, h) / ab;
+    \\    let ndh = dot(n, h);
+    \\    let denom = tdh * tdh + bdh * bdh + ndh * ndh;
+    \\    return min(1.0 / max(3.14159265 * at * ab * denom * denom, 1e-12), 1e6);
+    \\}
+    \\fn zengyRefract(incident: vec3<f32>, normal: vec3<f32>, eta: f32) -> vec3<f32> {
+    \\    let cosi = clamp(dot(-incident, normal), -1.0, 1.0);
+    \\    let k = 1.0 - eta * eta * (1.0 - cosi * cosi);
+    \\    if (k < 0.0) {
+    \\        return reflect(incident, normal);
+    \\    }
+    \\    return normalize(eta * incident + (eta * cosi - sqrt(k)) * normal);
+    \\}
 ;
 
 /// Allocates a WGSL module source with `common` placed before the stage-specific `body`.

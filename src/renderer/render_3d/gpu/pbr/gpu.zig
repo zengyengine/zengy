@@ -35,6 +35,14 @@ test "shared PBR WGSL source is composed before both shader variants" {
         try std.testing.expect(std.mem.indexOf(u8, body, "rectLightTex(") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "spot_pos[0]") == null);
         try std.testing.expect(std.mem.indexOf(u8, body, "selectSampleUv") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "zengyDistributionAniso") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "zengyBuildFrame") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "sampleTransmission") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "zengyRefract") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "surface_ior.x") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "zengy_scene_color_tex") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "0.15 * clamp(ext.y") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "let transmitted = global_4.ambient_sky.xyz") == null);
     }
 }
 

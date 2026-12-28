@@ -90,6 +90,7 @@ struct PbrFragUniforms {
     feature_flags: vec4<f32>,
     decal_center: vec4<f32>,
     decal_extents: vec4<f32>,
+    surface_ior: vec4<f32>,
 }
 
 struct FragmentOutput {
@@ -175,8 +176,14 @@ var<storage> global_1: ClusterGridBuffer;
 var<storage> global_2: ClusterIndicesBuffer;
 @group(2) @binding(17) 
 var<storage> global_3: LocalShadowBuffer;
+@group(2) @binding(18)
+var zengy_scene_color_tex: texture_2d<f32>;
+@group(2) @binding(46)
+var zengy_scene_color_samp: sampler;
 @group(3) @binding(0) 
 var<uniform> global_4: PbrFragUniforms;
+var<private> zengy_tangent: vec3<f32>;
+var<private> zengy_bitangent: vec3<f32>;
 var<private> frag_color: vec4<f32>;
 var<private> out_surface: vec4<f32>;
 var<private> out_diffuse: vec4<f32>;
@@ -315,7 +322,41 @@ fn packRgb(v_16: vec3<f32>) -> f32 {
 }
 
 fn distributionGGX(N: vec3<f32>, H: vec3<f32>, roughness: f32) -> f32 {
-    return zengyDistributionGGX(max(dot(N, H), 0.0), roughness);
+    return zengyDistributionAniso(N, zengy_tangent, zengy_bitangent, H, roughness, global_4.surface_ext.y);
+}
+
+fn zengyBuildFrame(N: vec3<f32>, uv: vec2<f32>) {
+    let dp1 = dpdx(v_world_pos_1);
+    let dp2 = dpdy(v_world_pos_1);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, N);
+    let dp1perp = cross(N, dp1);
+    var T = dp2perp * duv1.x + dp1perp * duv2.x;
+    var B = dp2perp * duv1.y + dp1perp * duv2.y;
+    let invmax = inverseSqrt(max(dot(T, T), dot(B, B)) + 0.00000001);
+    T = T * invmax;
+    B = B * invmax;
+    if (dot(T, T) < 0.0001) {
+        let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(N.y) > 0.999);
+        T = normalize(cross(up, N));
+        B = cross(N, T);
+    }
+    zengy_tangent = normalize(T);
+    zengy_bitangent = normalize(B);
+}
+
+fn sampleTransmission(N: vec3<f32>, V: vec3<f32>) -> vec3<f32> {
+    let ior = max(global_4.surface_ior.x, 1.0);
+    let refr = zengyRefract(-V, N, 1.0 / ior);
+    if (global_4.surface_ior.y > 0.5) {
+        let dims = vec2<f32>(textureDimensions(zengy_scene_color_tex));
+        let screen = gl_FragCoord_1.xy / max(dims, vec2<f32>(1.0, 1.0));
+        let bend = (ior - 1.0) * 0.12;
+        let suv = clamp(screen + vec2<f32>(dot(refr, zengy_tangent), dot(refr, zengy_bitangent)) * bend, vec2<f32>(0.001, 0.001), vec2<f32>(0.999, 0.999));
+        return textureSampleLevel(zengy_scene_color_tex, zengy_scene_color_samp, suv, 0.0).rgb;
+    }
+    return textureSampleLevel(zengy_u_prefilter_env_image, zengy_u_prefilter_env_sampler, equirectUv(normalize(refr)), 0.0).rgb;
 }
 
 fn fresnelSchlick(cosTheta: f32, F0_: vec3<f32>) -> vec3<f32> {
@@ -2085,6 +2126,7 @@ fn main_1() {
             N_22 = _e220;
         }
     }
+    zengyBuildFrame(N_22, v_uv_1);
     let _e223 = global_4.sh_coeffs[4];
     if (_e223.w > 0.5f) {
         {
@@ -2688,11 +2730,8 @@ fn main_1() {
     if (ext.z != 1.0) {
         shaded = shaded * ext.z;
     }
-    if (ext.y != 0.0) {
-        shaded = shaded * (1.0 - 0.15 * clamp(ext.y, -1.0, 1.0));
-    }
     if (ext.x > 0.0) {
-        let transmitted = global_4.ambient_sky.xyz;
+        let transmitted = sampleTransmission(N_22, V_14);
         shaded = mix(shaded, transmitted, clamp(ext.x, 0.0, 1.0));
     }
     shaded = applyLitFeatureMaps(shaded);

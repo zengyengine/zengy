@@ -96,6 +96,8 @@ pub const PbrFragUniforms = extern struct {
     decal_center: [4]f32 = .{ 0, 0, 0, 0 },
     /// xyz decal half extents, w 1 when a decal is present.
     decal_extents: [4]f32 = .{ 0.5, 0.5, 0.5, 0 },
+    /// x IOR. y is 1 when the lit pass bound the scene-color copy. Defaults keep the previous shading.
+    surface_ior: [4]f32 = .{ 1.5, 0, 0, 0 },
 };
 
 pub const SsaoParams = extern struct {
