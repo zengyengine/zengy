@@ -507,9 +507,18 @@ pub const CommandBuffer = struct {
     }
 };
 
-/// Command buffers that apply after a number of frames. Each entry owns its buffer until it applies or fails.
-/// `advance` runs once per frame, from a system or the caller, and applies ready entries in the order they were
-/// scheduled.
+/// Which clock a time delay reads. `frame` uses the visual frame delta, `fixed` uses the fixed
+/// step, and `named` uses a `ClockRegistry` clock. Pause on that clock freezes the delay.
+pub const DelayClock = enum { frame, fixed, named };
+
+/// Command buffers that apply after a number of frames or after a duration. Each entry owns its
+/// buffer until it applies or fails.
+///
+/// Advance point: `App.tick` advances time delays on a registered `DelayedCommands` resource once,
+/// after message channels close. Frame-count delays still advance only when the caller calls `advance`.
+/// `App.tickFixed` and `App.runSchedule` do not advance time delays. A fixed-only or schedule-only
+/// loop calls `App.advanceDelayedCommands` at the same logical frame boundary it chooses for
+/// `closeMessageFrame`.
 pub const DelayedCommands = struct {
     allocator: std.mem.Allocator,
     entries: std.ArrayList(Entry) = .empty,
@@ -517,9 +526,15 @@ pub const DelayedCommands = struct {
     waiting: usize = 0,
     /// Nested `advance` calls: a hook that runs during an apply can call `advance` again.
     advancing: u32 = 0,
+    /// Clock used by `scheduleAfter` time delays. Frame-count delays ignore it.
+    clock: DelayClock = .frame,
+    /// Clock name when `clock` is `.named`. Borrowed; the caller keeps it alive.
+    clock_name: []const u8 = "",
 
     const Entry = struct {
-        frames_left: u32,
+        frames_left: u32 = 0,
+        seconds_left: f32 = 0,
+        timed: bool = false,
         /// Null once `advance` has taken the buffer to apply it.
         buffer: ?CommandBuffer,
     };
@@ -544,6 +559,18 @@ pub const DelayedCommands = struct {
         self.waiting += 1;
     }
 
+    /// Takes ownership of `buffer`. It applies once `seconds` of the selected clock have elapsed
+    /// across `advanceTimed` calls. A non-positive or non-finite duration applies on the next
+    /// advance. Pause (`dt == 0`) does not reduce the remaining time. On failure the buffer is
+    /// released and the queue is unchanged.
+    pub fn scheduleAfter(self: *DelayedCommands, seconds: f32, buffer: CommandBuffer) !void {
+        var owned = buffer;
+        errdefer owned.deinit();
+        const delay = if (std.math.isFinite(seconds) and seconds > 0) seconds else 0;
+        try self.entries.append(self.allocator, .{ .timed = true, .seconds_left = delay, .buffer = owned });
+        self.waiting += 1;
+    }
+
     /// Number of buffers still waiting to apply.
     pub fn pendingCount(self: *const DelayedCommands) usize {
         return self.waiting;
@@ -564,8 +591,33 @@ pub const DelayedCommands = struct {
         while (i < self.entries.items.len) : (i += 1) {
             const entry = &self.entries.items[i];
             if (entry.buffer == null) continue;
+            if (entry.timed) continue;
             entry.frames_left -|= 1;
             if (entry.frames_left > 0) continue;
+            var ready = entry.buffer.?;
+            entry.buffer = null;
+            self.waiting -= 1;
+            defer ready.deinit();
+            try ready.apply(world, events);
+        }
+    }
+
+    /// Advances time entries by `dt` seconds. Frame-count entries stay put, so `App.tick` can close
+    /// a time delay without also counting a frame that the caller still advances with `advance`.
+    /// A non-finite or negative `dt` is treated as zero, which is the paused case.
+    pub fn advanceTimed(self: *DelayedCommands, world: *World, events: *EventBus, dt: f32) !void {
+        const step = if (std.math.isFinite(dt) and dt > 0) dt else 0;
+        self.advancing += 1;
+        defer {
+            self.advancing -= 1;
+            if (self.advancing == 0) self.dropTaken();
+        }
+        var i: usize = 0;
+        while (i < self.entries.items.len) : (i += 1) {
+            const entry = &self.entries.items[i];
+            if (entry.buffer == null or !entry.timed) continue;
+            entry.seconds_left -= step;
+            if (entry.seconds_left > 0) continue;
             var ready = entry.buffer.?;
             entry.buffer = null;
             self.waiting -= 1;

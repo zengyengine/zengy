@@ -1063,6 +1063,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                     .radius = pl.radius,
                     .layers = pl.layers,
                     .specular_scale = pl.specular_scale,
+                    .light_texture = pl.light_texture,
                     .shadows_enabled = pl.shadows_enabled,
                     .shadow_depth_bias = pl.shadow_depth_bias,
                 });
@@ -1192,6 +1193,11 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
         };
 
         if (svc.pbr_backend) |be| {
+            if (be.noteCullingDiagnostics) |note| {
+                const mode: u8 = @intFromEnum(cam_culling.effective_execution_mode);
+                const reason: u8 = @intFromEnum(cam_culling.effective_fallback_reason);
+                note(be.ctx, mode, reason);
+            }
             const mat_reg = ctx.resources.getConst(pbr.MaterialRegistry);
             try be.beginPbrFrame(be.ctx, &svc.pbr_frame);
             if (be.dispatchCompute) |dc| {

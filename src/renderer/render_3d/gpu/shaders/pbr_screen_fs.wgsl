@@ -84,6 +84,9 @@ struct PbrFragUniforms {
     probe_volumetric: vec4<f32>,
     layer_info: vec4<f32>,
     cascade_info: vec4<f32>,
+    surface_ext: vec4<f32>,
+    uv_offset_scale: vec4<f32>,
+    uv_rotation: vec4<f32>,
 }
 
 struct FragmentOutput {
@@ -2686,6 +2689,14 @@ fn main(@location(0) v_world_pos: vec3<f32>, @location(1) v_world_normal: vec3<f
     v_world_pos_1 = v_world_pos;
     v_world_normal_1 = v_world_normal;
     v_uv_1 = v_uv;
+    let uv_scale = global_4.uv_offset_scale;
+    let uv_rot = global_4.uv_rotation.x;
+    if (uv_scale.x != 0.0 || uv_scale.y != 0.0 || uv_scale.z != 1.0 || uv_scale.w != 1.0 || uv_rot != 0.0) {
+        let scaled = v_uv_1 * uv_scale.zw;
+        let c = cos(uv_rot);
+        let s = sin(uv_rot);
+        v_uv_1 = vec2<f32>(c * scaled.x - s * scaled.y, s * scaled.x + c * scaled.y) + uv_scale.xy;
+    }
     v_light_pos_4[0] = v_light_pos;
     v_light_pos_4[1] = v_light_pos_1;
     v_light_pos_4[2] = v_light_pos_2;

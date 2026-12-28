@@ -38,6 +38,8 @@ const Shader = struct {
     source: []u8,
     owner_id: u64,
     revision: u64 = 1,
+    /// Dependency URIs or names whose change invalidates this shader. Owned copies.
+    dependencies: [][]u8 = &.{},
 };
 
 const Variant = struct {
@@ -92,6 +94,48 @@ pub const ShaderRegistry = struct {
             }
         }
         try self.shaders.append(self.allocator, shader);
+    }
+
+    /// Records the dependencies of `name`. A later `invalidateDependency` bumps this shader's revision
+    /// without replacing its source. The last good pipeline stays until the next successful rebuild.
+    /// Errors: `UnknownShader`, `OutOfMemory`.
+    pub fn setDependencies(self: *ShaderRegistry, name: []const u8, dependencies: []const []const u8) !void {
+        const index = self.indexOf(name) orelse return error.UnknownShader;
+        const shader = &self.shaders.items[index].?;
+        const copies = try self.allocator.alloc([]u8, dependencies.len);
+        var filled: usize = 0;
+        errdefer {
+            for (copies[0..filled]) |dep| self.allocator.free(dep);
+            self.allocator.free(copies);
+        }
+        for (dependencies, 0..) |dep, i| {
+            copies[i] = try self.allocator.dupe(u8, dep);
+            filled += 1;
+        }
+        self.freeDependencies(shader);
+        shader.dependencies = copies;
+    }
+
+    /// Bumps the revision of every shader that lists `dependency`. Unrelated shaders keep their revision.
+    /// Returns how many shaders were invalidated.
+    pub fn invalidateDependency(self: *ShaderRegistry, dependency: []const u8) usize {
+        var changed: usize = 0;
+        for (self.shaders.items) |*slot| {
+            const shader = if (slot.*) |*entry| entry else continue;
+            var hit = std.mem.eql(u8, shader.name, dependency);
+            if (!hit) {
+                for (shader.dependencies) |dep| {
+                    if (std.mem.eql(u8, dep, dependency)) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!hit) continue;
+            shader.revision += 1;
+            changed += 1;
+        }
+        return changed;
     }
 
     /// Publishes new source for `name`. Identical source changes nothing. Errors: `UnknownShader`, `OutOfMemory`.
@@ -227,8 +271,16 @@ pub const ShaderRegistry = struct {
         return null;
     }
 
+    fn freeDependencies(self: *ShaderRegistry, shader: *Shader) void {
+        for (shader.dependencies) |dep| self.allocator.free(dep);
+        if (shader.dependencies.len > 0) self.allocator.free(shader.dependencies);
+        shader.dependencies = &.{};
+    }
+
     fn freeShader(self: *ShaderRegistry, shader: Shader) void {
-        self.allocator.free(shader.name);
-        self.allocator.free(shader.source);
+        var owned = shader;
+        self.freeDependencies(&owned);
+        self.allocator.free(owned.name);
+        self.allocator.free(owned.source);
     }
 };

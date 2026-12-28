@@ -135,6 +135,10 @@ pub const FallbackReason = enum(u8) {
     storage_buffer_limit_exceeded = 4,
     candidate_capacity_overflow = 5,
     bin_capacity_overflow = 6,
+    /// The plan resolved to a GPU mode, but the recorder still submits CPU draws.
+    recorder_uses_cpu_draws = 7,
+    /// A GPU visible set disagreed with the CPU oracle, so the frame fell back.
+    visible_set_mismatch = 8,
 };
 
 /// Result of resolving the culling execution mode against config, adapter limits, and workload size.
@@ -521,10 +525,14 @@ pub const CameraCullingBuffer = struct {
     frame_index: u64 = 0,
     /// Six normalized frustum planes `[nx, ny, nz, d]` for the owning camera.
     frustum_planes: [6][4]f32 = @splat(.{ 0, 0, 1, 1000 }),
-    /// Resolved execution mode from the most recent `buildPlan`.
+    /// Resolved execution mode from the most recent `buildPlan`. This is the plan's capability result.
     execution_mode: CullingExecutionMode = .cpu_fallback,
     /// Fallback diagnostic reason from the most recent `buildPlan`.
     fallback_reason: FallbackReason = .feature_disabled,
+    /// Mode the recorder actually used. Stays `.cpu_fallback` until `acceptGpuVisibleSet` matches the CPU oracle.
+    effective_execution_mode: CullingExecutionMode = .cpu_fallback,
+    /// Why `effective_execution_mode` is `.cpu_fallback`.
+    effective_fallback_reason: FallbackReason = .feature_disabled,
     /// Compute-to-render synchronization contract for this camera and frame.
     barrier: ComputeToRenderBarrier = .{},
     /// All candidate draws extracted for this camera before culling.
@@ -599,6 +607,8 @@ pub const CameraCullingBuffer = struct {
         self.frustum_planes = frustum_planes;
         self.execution_mode = .cpu_fallback;
         self.fallback_reason = .feature_disabled;
+        self.effective_execution_mode = .cpu_fallback;
+        self.effective_fallback_reason = .feature_disabled;
         self.barrier = .{
             .camera_key = self.camera_key,
             .frame_index = frame_index,
@@ -719,6 +729,13 @@ pub const CameraCullingBuffer = struct {
         const resolution = resolveExecutionMode(config, caps, self.candidates.items.len, self.plan_bins.items.len);
         self.execution_mode = resolution.mode;
         self.fallback_reason = resolution.fallback_reason;
+        // Production recording still submits the CPU-visible draws. The plan mode is kept separately
+        // so a later GPU submission can adopt it only after the visible set matches this oracle.
+        self.effective_execution_mode = .cpu_fallback;
+        self.effective_fallback_reason = if (resolution.mode == .cpu_fallback)
+            resolution.fallback_reason
+        else
+            .recorder_uses_cpu_draws;
 
         // Lay the bins out contiguously in `bin_candidate_indices`, members in candidate order.
         var total_binned_candidates: u32 = 0;
@@ -788,6 +805,31 @@ pub const CameraCullingBuffer = struct {
             .indirect_args_size_bytes = @as(u64, self.bins.items.len) * @sizeOf(DrawIndexedIndirectArgs),
             .visible_ids_size_bytes = @as(u64, total_binned_candidates) * @sizeOf(u32),
         };
+    }
+
+    /// Adopts `gpu_visible` as the submitted set only when it matches the CPU oracle exactly.
+    /// A mismatch forces `.cpu_fallback` with `.visible_set_mismatch`. Returns whether the GPU set was accepted.
+    pub fn acceptGpuVisibleSet(self: *CameraCullingBuffer, gpu_visible: []const StableDrawId) bool {
+        if (self.execution_mode == .cpu_fallback) {
+            self.effective_execution_mode = .cpu_fallback;
+            self.effective_fallback_reason = self.fallback_reason;
+            return false;
+        }
+        if (gpu_visible.len != self.visible_stable_ids.items.len) {
+            self.effective_execution_mode = .cpu_fallback;
+            self.effective_fallback_reason = .visible_set_mismatch;
+            return false;
+        }
+        for (gpu_visible, self.visible_stable_ids.items) |gpu_id, cpu_id| {
+            if (!std.meta.eql(gpu_id, cpu_id)) {
+                self.effective_execution_mode = .cpu_fallback;
+                self.effective_fallback_reason = .visible_set_mismatch;
+                return false;
+            }
+        }
+        self.effective_execution_mode = self.execution_mode;
+        self.effective_fallback_reason = .none;
+        return true;
     }
 
     /// Returns the slice of visible candidate indices belonging to `bin`.
@@ -1321,4 +1363,44 @@ test "Transparent depth sort keeps finite draws back-to-front around a NaN camer
     for (expected, buf.transparent_draws.items) |entity, draw| {
         try std.testing.expectEqual(entity, draw.stable_id.entity_key);
     }
+}
+
+test "GPU culling keeps the CPU visible set and records the effective fallback" {
+    var buf = CameraCullingBuffer.init(std.testing.allocator, 3);
+    defer buf.deinit();
+    buf.resetForFrame(1, .{
+        .{ 1, 0, 0, 10 },
+        .{ -1, 0, 0, 10 },
+        .{ 0, 1, 0, 10 },
+        .{ 0, -1, 0, 10 },
+        .{ 0, 0, 1, 10 },
+        .{ 0, 0, -1, 10 },
+    });
+    _ = try buf.addCandidate(.{
+        .stable_id = .{ .camera_key = 3, .entity_key = 1 },
+        .world_bound_center = .{ 0, 0, 0 },
+        .world_bound_radius = 1,
+        .has_bounds = true,
+        .mesh_range = .{ .index_count = 3 },
+        .batch_key = .{ .mesh_asset = 1 },
+        .routing = .gpu_indirect_bin,
+    });
+    const caps = AdapterCullingCapabilities{
+        .compute_shaders = true,
+        .indirect_draw = true,
+        .indirect_first_instance = true,
+        .max_storage_buffer_binding_size = 1024 * 1024,
+    };
+    try buf.buildPlan(.{ .enabled = true }, caps);
+    try std.testing.expectEqual(CullingExecutionMode.gpu_indirect_first_instance, buf.execution_mode);
+    try std.testing.expectEqual(CullingExecutionMode.cpu_fallback, buf.effective_execution_mode);
+    try std.testing.expectEqual(FallbackReason.recorder_uses_cpu_draws, buf.effective_fallback_reason);
+
+    const wrong = [_]StableDrawId{.{ .camera_key = 3, .entity_key = 99 }};
+    try std.testing.expect(!buf.acceptGpuVisibleSet(&wrong));
+    try std.testing.expectEqual(FallbackReason.visible_set_mismatch, buf.effective_fallback_reason);
+
+    try std.testing.expect(buf.acceptGpuVisibleSet(buf.visible_stable_ids.items));
+    try std.testing.expectEqual(CullingExecutionMode.gpu_indirect_first_instance, buf.effective_execution_mode);
+    try std.testing.expectEqual(FallbackReason.none, buf.effective_fallback_reason);
 }

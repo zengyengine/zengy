@@ -329,6 +329,11 @@ pub const SystemDescriptor = struct {
     after_sets: []const []const u8 = &.{},
     /// Systems in these sets run after this system in the same stage.
     before_sets: []const []const u8 = &.{},
+    /// Weak order: systems in these sets run before this system only when the two systems
+    /// conflict, or when either side declares no access. Non-conflicting pairs stay unordered.
+    weak_after_sets: []const []const u8 = &.{},
+    /// Weak order: systems in these sets run after this system only on a conflict or unknown access.
+    weak_before_sets: []const []const u8 = &.{},
     /// Plugin or subsystem that registered this system; zero denotes an unowned system.
     owner_id: u64 = 0,
     stage: Stage = .update,
@@ -359,6 +364,8 @@ const StoredSystem = struct {
     sets: []const []const u8,
     after_sets: []const []const u8,
     before_sets: []const []const u8,
+    weak_after_sets: []const []const u8,
+    weak_before_sets: []const []const u8,
     owner_id: u64,
     stage: Stage,
     run: SystemFn,
@@ -740,6 +747,10 @@ pub const Scheduler = struct {
         errdefer freeStringSlice(self.allocator, after_sets_copy);
         const before_sets_copy = try dupeStringSlice(self.allocator, desc.before_sets);
         errdefer freeStringSlice(self.allocator, before_sets_copy);
+        const weak_after_sets_copy = try dupeStringSlice(self.allocator, desc.weak_after_sets);
+        errdefer freeStringSlice(self.allocator, weak_after_sets_copy);
+        const weak_before_sets_copy = try dupeStringSlice(self.allocator, desc.weak_before_sets);
+        errdefer freeStringSlice(self.allocator, weak_before_sets_copy);
         const reads_copy = try dupeStringSlice(self.allocator, desc.reads);
         errdefer freeStringSlice(self.allocator, reads_copy);
         const writes_copy = try dupeStringSlice(self.allocator, desc.writes);
@@ -757,6 +768,8 @@ pub const Scheduler = struct {
             .sets = sets_copy,
             .after_sets = after_sets_copy,
             .before_sets = before_sets_copy,
+            .weak_after_sets = weak_after_sets_copy,
+            .weak_before_sets = weak_before_sets_copy,
             .owner_id = desc.owner_id,
             .stage = desc.stage,
             .run = desc.run,
@@ -939,6 +952,33 @@ pub const Scheduler = struct {
                     return error.UnknownSystemSet;
                 }
             }
+            // Weak set order is applied after strong edges, and only between pairs that cannot
+            // share a parallel batch. Strong `before`/`after`, thread affinity and command
+            // barriers stay outside this pass.
+            for (sys.weak_after_sets) |set_id| {
+                var found = false;
+                for (systems, 0..) |other, j| {
+                    if (j == i or !containsName(other.sets, set_id)) continue;
+                    found = true;
+                    if (weakOrderApplies(other, sys)) try addEdge(allocator, adj, indegree, j, i);
+                }
+                if (!found) {
+                    if (self.setElsewhere(systems, set_id)) return error.InvalidCrossStageDependency;
+                    return error.UnknownSystemSet;
+                }
+            }
+            for (sys.weak_before_sets) |set_id| {
+                var found = false;
+                for (systems, 0..) |other, j| {
+                    if (j == i or !containsName(other.sets, set_id)) continue;
+                    found = true;
+                    if (weakOrderApplies(sys, other)) try addEdge(allocator, adj, indegree, i, j);
+                }
+                if (!found) {
+                    if (self.setElsewhere(systems, set_id)) return error.InvalidCrossStageDependency;
+                    return error.UnknownSystemSet;
+                }
+            }
         }
 
         // Kahn's algorithm, preserving insertion order for zero-indegree nodes unless `order_seed` picks one at random
@@ -1097,6 +1137,8 @@ pub const Scheduler = struct {
             .sets = sys.sets,
             .after_sets = sys.after_sets,
             .before_sets = sys.before_sets,
+            .weak_after_sets = sys.weak_after_sets,
+            .weak_before_sets = sys.weak_before_sets,
             .owner_id = sys.owner_id,
             .stage = sys.stage,
             .run = sys.run,
@@ -1121,7 +1163,27 @@ pub const Scheduler = struct {
         for (b.after_sets) |set_id| if (containsName(a.sets, set_id)) return true;
         for (b.before_sets) |set_id| if (containsName(a.sets, set_id)) return true;
         for (a.after_sets) |set_id| if (containsName(b.sets, set_id)) return true;
+        if (weakOrderApplies(a, b) or weakOrderApplies(b, a)) {
+            if (weakSetOrders(a, b) or weakSetOrders(b, a)) return true;
+        }
         return false;
+    }
+
+    /// True when a weak set constraint must order `earlier` before `later`.
+    fn weakSetOrders(earlier: StoredSystem, later: StoredSystem) bool {
+        for (later.weak_after_sets) |set_id| if (containsName(earlier.sets, set_id)) return true;
+        for (earlier.weak_before_sets) |set_id| if (containsName(later.sets, set_id)) return true;
+        return false;
+    }
+
+    /// Weak order inserts an edge only for a read/write conflict or for undeclared access.
+    fn weakOrderApplies(a: StoredSystem, b: StoredSystem) bool {
+        if (accessUnknown(a) or accessUnknown(b)) return true;
+        return hasWriteConflict(asDescriptor(a), asDescriptor(b));
+    }
+
+    fn accessUnknown(sys: StoredSystem) bool {
+        return sys.reads.len == 0 and sys.writes.len == 0 and !sys.exclusive and !sys.triggers_observers;
     }
 
     /// Plans safe concurrency for `stage` (building the schedule first if needed). This is analysis
@@ -1881,6 +1943,8 @@ fn freeStoredSystem(allocator: std.mem.Allocator, system: StoredSystem) void {
     Scheduler.freeStringSlice(allocator, system.sets);
     Scheduler.freeStringSlice(allocator, system.after_sets);
     Scheduler.freeStringSlice(allocator, system.before_sets);
+    Scheduler.freeStringSlice(allocator, system.weak_after_sets);
+    Scheduler.freeStringSlice(allocator, system.weak_before_sets);
     Scheduler.freeStringSlice(allocator, system.reads);
     Scheduler.freeStringSlice(allocator, system.writes);
     Scheduler.freeStringSlice(allocator, system.before);

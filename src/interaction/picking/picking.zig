@@ -225,7 +225,32 @@ pub const Pickable2D = struct {
     z_order: f32 = 0.0,
     enabled: bool = true,
     focus_policy: FocusPolicy = .block,
+    /// When set, a bounds hit is kept only if the sampled alpha is at least `alpha_cutoff`.
+    /// Null keeps the previous axis-aligned test, including fully transparent texels.
+    alpha: ?AlphaMask = null,
+    /// Minimum alpha, in 0..1, that counts as a hit when `alpha` is set.
+    alpha_cutoff: f32 = 0.5,
 };
+
+/// CPU alpha image used by 2D picking. `pixels` is tightly packed RGBA8 and is borrowed.
+pub const AlphaMask = struct {
+    width: u32,
+    height: u32,
+    pixels: []const u8,
+};
+
+/// Samples the alpha of `mask` at a point inside the pickable bounds. Outside the image returns 0.
+pub fn samplePickAlpha(mask: AlphaMask, local_x: f32, local_y: f32, half_extents: [2]f32) f32 {
+    if (mask.width == 0 or mask.height == 0 or mask.pixels.len < mask.width * mask.height * 4) return 0;
+    if (half_extents[0] <= 0 or half_extents[1] <= 0) return 0;
+    const u = (local_x + half_extents[0]) / (half_extents[0] * 2);
+    const v = (local_y + half_extents[1]) / (half_extents[1] * 2);
+    if (u < 0 or v < 0 or u > 1 or v > 1) return 0;
+    const px: u32 = @min(mask.width - 1, @as(u32, @intFromFloat(u * @as(f32, @floatFromInt(mask.width)))));
+    const py: u32 = @min(mask.height - 1, @as(u32, @intFromFloat(v * @as(f32, @floatFromInt(mask.height)))));
+    const index = (@as(usize, py) * mask.width + px) * 4 + 3;
+    return @as(f32, @floatFromInt(mask.pixels[index])) / 255.0;
+}
 
 /// ECS component enabling UI-layer bounds picking (`x, y, width, height`).
 pub const PickableUi = struct {
@@ -529,6 +554,10 @@ fn hitTest2D(
         if (@abs(pointer_pos[0] - p2d.center[0]) <= p2d.half_extents[0] and
             @abs(pointer_pos[1] - p2d.center[1]) <= p2d.half_extents[1])
         {
+            if (p2d.alpha) |mask| {
+                const alpha = samplePickAlpha(mask, pointer_pos[0] - p2d.center[0], pointer_pos[1] - p2d.center[1], p2d.half_extents);
+                if (alpha < p2d.alpha_cutoff) continue;
+            }
             try out_hits.append(allocator, .{
                 .entity = row.entity,
                 .backend_kind = .world_2d,

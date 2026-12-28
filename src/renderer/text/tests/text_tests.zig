@@ -108,3 +108,16 @@ test "TtfAtlas bakes Latin, Greek, and Cyrillic glyphs and falls back to '?' for
     }
     try testing.expect(ink > 20);
 }
+
+test "bitmap layout is shared by measure, cursor, and selection" {
+    var layout = try text.layoutText(testing.allocator, "ab\ncd", 1.0);
+    defer layout.deinit(testing.allocator);
+    const size = text.measureText("ab\ncd", 1.0);
+    try testing.expectEqual(size.width, layout.size.width);
+    try testing.expectEqual(size.height, layout.size.height);
+    try testing.expectEqual(@as(usize, 4), layout.glyphs.len);
+    try testing.expectEqual(@as(usize, 0), layout.cursorAt(0, 0));
+    const range = text.TextLayout.selection(3, 1);
+    try testing.expectEqual(@as(usize, 1), range.start);
+    try testing.expectEqual(@as(usize, 3), range.end);
+}

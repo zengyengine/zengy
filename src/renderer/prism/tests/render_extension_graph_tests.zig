@@ -270,6 +270,61 @@ test "shader replacement keeps the last good pipeline and rebuilds per device ge
     try testing.expectError(error.UnknownShader, shaders.pipeline(request, device, 2, &release));
 }
 
+test "dependency invalidation rebuilds only dependents and keeps the last good pipeline" {
+    var fake: FakeDevice = .{};
+    const device = fake.device();
+    var release = DeferredRelease.init(testing.allocator);
+    defer release.deinit();
+    var shaders = prism.ShaderRegistry.init(testing.allocator);
+    defer shaders.deinit();
+    var builds: Builds = .{};
+    const request: prism.shader_registry.PipelineRequest = .{ .shader = "tests.lit", .ctx = &builds, .build = Builds.build };
+
+    try shaders.register(3, "tests.lit", "v1");
+    try shaders.register(3, "tests.other", "other");
+    try shaders.setDependencies("tests.lit", &.{"lib://noise"});
+    const first = try shaders.pipeline(request, device, 1, &release);
+    try testing.expectEqual(@as(usize, 0), shaders.invalidateDependency("lib://unrelated"));
+    try testing.expectEqual(@as(?u64, 1), shaders.revision("tests.lit"));
+    try testing.expectEqual(@as(usize, 1), shaders.invalidateDependency("lib://noise"));
+    try testing.expectEqual(@as(?u64, 2), shaders.revision("tests.lit"));
+    try testing.expectEqual(@as(?u64, 1), shaders.revision("tests.other"));
+
+    try shaders.update("tests.lit", "broken");
+    try testing.expectEqual(first, try shaders.pipeline(request, device, 1, &release));
+    try testing.expectEqual(error.GpuValidation, shaders.last_error.?);
+}
+
+test "plugin unload waits for pending frames and device loss drops cached pipelines" {
+    var fake: FakeDevice = .{};
+    const device = fake.device();
+    var release = DeferredRelease.init(testing.allocator);
+    defer release.deinit();
+    release.live = true;
+    var recorder = gpu.CommandRecorder.init(testing.allocator);
+    defer recorder.deinit();
+    var shaders = prism.ShaderRegistry.init(testing.allocator);
+    defer shaders.deinit();
+    var builds: Builds = .{};
+    const request: prism.shader_registry.PipelineRequest = .{ .shader = "tests.plugin", .ctx = &builds, .build = Builds.build };
+
+    try shaders.register(9, "tests.plugin", "v1");
+    _ = try shaders.pipeline(request, device, 1, &release);
+    try testing.expectEqual(@as(usize, 1), shaders.unregisterByOwner(9, &release));
+    try testing.expect(release.pendingCount() > 0);
+    release.recordFence(device, &recorder);
+    release.frameResult(false);
+    release.poll(device);
+    try testing.expect(release.pendingCount() > 0);
+
+    try shaders.register(9, "tests.plugin", "v1");
+    _ = try shaders.pipeline(request, device, 1, &release);
+    shaders.releaseDevice(&release);
+    // Sources stay registered. A new device generation rebuilds instead of reusing the lost pipeline.
+    _ = try shaders.pipeline(request, device, 2, &release);
+    try testing.expect(builds.count >= 2);
+}
+
 const PreparePlugin = struct {
     pub const id = "tests.prepare";
     pub const required_capabilities = &.{"engine.render.prism/1"};

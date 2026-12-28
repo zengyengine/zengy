@@ -428,6 +428,29 @@ pub fn buildClusters(
     };
 }
 
+/// True when a GPU cluster assignment lists the same lights in the same order as the CPU reference.
+/// A caller that gets `false` must keep the CPU grid and record the fallback.
+pub fn clustersMatch(cpu: ClusterView, gpu_entries: []const ClusterEntry, gpu_indices: []const u32) bool {
+    if (cpu.entries.len != gpu_entries.len or cpu.indices.len != gpu_indices.len) return false;
+    for (cpu.entries, gpu_entries) |left, right| {
+        if (!std.meta.eql(left, right)) return false;
+    }
+    return std.mem.eql(u32, cpu.indices, gpu_indices);
+}
+
+test "clustersMatch accepts the CPU grid and rejects a different assignment" {
+    const identity = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const near: f32 = 0.1;
+    const far: f32 = 100.0;
+    const proj = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, far / (near - far), -1, 0, 0, near * far / (near - far), 0 };
+    const light = pbr.ExtractedPointLight{ .position = .{ 0, 0, -5 }, .color = .{ 1, 1, 1 }, .intensity_lumens = 100, .range = 2, .radius = 0.1, .shadows_enabled = false };
+    var scratch: ClusterScratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+    const view = try buildClustersInto(&scratch, std.testing.allocator, identity, proj, near, far, &.{light}, &.{}, &.{});
+    try std.testing.expect(clustersMatch(view, view.entries, view.indices));
+    try std.testing.expect(!clustersMatch(view, view.entries, &.{}));
+}
+
 test "buildClustersInto keeps the scratch owning live buffers when growing fails" {
     const identity = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
     const near: f32 = 0.1;

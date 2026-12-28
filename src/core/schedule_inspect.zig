@@ -48,6 +48,10 @@ pub const SystemInfo = struct {
     after: []const []const u8,
     /// Names of the sets this one declared it must run before.
     before_sets: []const []const u8,
+    /// Weak set order: after these sets only when the pair conflicts or access is unknown.
+    weak_after_sets: []const []const u8 = &.{},
+    /// Weak set order: before these sets only when the pair conflicts or access is unknown.
+    weak_before_sets: []const []const u8 = &.{},
     /// Names of the sets this one declared it must run after.
     after_sets: []const []const u8,
     /// Declared shared-data reads, as access keys.
@@ -143,6 +147,8 @@ fn captureLane(
             .after = try dupeStrings(a, sys.after),
             .before_sets = try dupeStrings(a, sys.before_sets),
             .after_sets = try dupeStrings(a, sys.after_sets),
+            .weak_after_sets = try dupeStrings(a, sys.weak_after_sets),
+            .weak_before_sets = try dupeStrings(a, sys.weak_before_sets),
             .reads = try dupeStrings(a, sys.reads),
             .writes = try dupeStrings(a, sys.writes),
         };

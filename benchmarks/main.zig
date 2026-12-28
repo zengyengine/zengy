@@ -113,6 +113,42 @@ pub fn main(init: std.process.Init) !void {
         .{ @as(f64, @floatFromInt(query_ns)) / 1_000_000.0, @divTrunc(query_ns, 1_000_000) },
     );
 
+    // 2b. Same Position-only update through a query and through the dense pool. A public slice API
+    // is added only when the dense walk wins and matches the query on sparse membership.
+    const t_pos_query0 = std.Io.Clock.now(.awake, io);
+    var pos_query_checksum: f64 = 0;
+    for (0..100) |_| {
+        var q = try world.query(.{ .write = .{Position} });
+        defer q.deinit();
+        while (q.next()) |row| {
+            const p = row.write(Position);
+            p.x += 0.016;
+            pos_query_checksum += p.x;
+        }
+    }
+    const pos_query_ns = elapsedNs(io, t_pos_query0);
+    std.mem.doNotOptimizeAway(pos_query_checksum);
+
+    const t_slice0 = std.Io.Clock.now(.awake, io);
+    var slice_checksum: f64 = 0;
+    for (0..100) |_| {
+        const slice = world.componentSlice(Position).?;
+        for (slice) |*pos| {
+            pos.x += 0.016;
+            slice_checksum += pos.x;
+        }
+    }
+    const slice_ns = elapsedNs(io, t_slice0);
+    std.mem.doNotOptimizeAway(slice_checksum);
+    std.debug.print(
+        "2b. Position query (10k x 100): {d:.3} ms; dense slice walk: {d:.3} ms; mixed query was {d:.3} ms\n",
+        .{
+            @as(f64, @floatFromInt(pos_query_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(slice_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(query_ns)) / 1_000_000.0,
+        },
+    );
+
     // 3. EventBus post + drain (10,000 events)
     var bus = engine.EventBus.init(allocator, 16_384, .drop_newest);
     defer bus.deinit();

@@ -482,6 +482,11 @@ test "MemoryAssetSource, FilesystemAssetSource path traversal rejection, and sou
     const fs_bytes = try fs_desc.vtable.read(fs_desc.context, testing.allocator, "hello.txt");
     defer testing.allocator.free(fs_bytes);
     try testing.expectEqualStrings("fs-content", fs_bytes);
+    try testing.expectEqual(@as(u64, 10), try fs_desc.vtable.length.?(fs_desc.context, "hello.txt"));
+    var span: [2]u8 = undefined;
+    try assets.sources.readRange(fs_desc, testing.allocator, "hello.txt", 3, &span, null, null);
+    try testing.expectEqualStrings("co", &span);
+    try testing.expect(fs_desc.vtable.revision.?(fs_desc.context, "hello.txt") != null);
 
     // MemoryAssetSource + priority + owner cleanup
     var mem_src = assets.MemoryAssetSource.init(testing.allocator);
@@ -2118,4 +2123,45 @@ test "a generated asset is cooked to a file and loaded back by a later run" {
     try testing.expectEqual(@as(u32, 34), value.y);
 
     try testing.expectError(error.FileNotFound, second.loadCookedFile(testing.io, "memory://gone.zast", missing, 1 << 20));
+}
+
+test "range reads copy only the requested span and the saver keeps the previous file on failure" {
+    var mem = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem.deinit();
+    try mem.put("pack.bin", "abcdefgh");
+    const desc = mem.descriptor("mem", "memory", 100, 0);
+    var span: [3]u8 = undefined;
+    try assets.sources.readRange(desc, testing.allocator, "pack.bin", 2, &span, null, null);
+    try testing.expectEqualStrings("cde", &span);
+    const Cancel = struct {
+        fn always(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    try testing.expectError(error.ReadCancelled, assets.sources.readRange(desc, testing.allocator, "pack.bin", 0, &span, Cancel.always, null));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &path_buf);
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/saved.bin", .{path_buf[0..dir_len]});
+    defer testing.allocator.free(path);
+
+    const Write = struct {
+        bytes: []const u8,
+        fail: bool = false,
+        fn serialize(ctx: ?*anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.fail) return error.SerializeFailed;
+            return allocator.dupe(u8, self.bytes);
+        }
+    };
+    var first: Write = .{ .bytes = "one" };
+    try assets.saver.save(testing.allocator, Write.serialize, &first, .{ .io = testing.io, .path = path }, .replace);
+    var failed: Write = .{ .bytes = "two", .fail = true };
+    try testing.expectError(error.SerializeFailed, assets.saver.save(testing.allocator, Write.serialize, &failed, .{ .io = testing.io, .path = path }, .replace));
+    const kept = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(16));
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("one", kept);
+    try testing.expectError(error.DestinationExists, assets.saver.save(testing.allocator, Write.serialize, &first, .{ .io = testing.io, .path = path }, .keep_existing));
 }

@@ -64,6 +64,10 @@ pub const Options = struct {
     sets: []const []const u8 = &.{},
     before_sets: []const []const u8 = &.{},
     after_sets: []const []const u8 = &.{},
+    /// See `SystemDescriptor.weak_before_sets`.
+    weak_before_sets: []const []const u8 = &.{},
+    /// See `SystemDescriptor.weak_after_sets`.
+    weak_after_sets: []const []const u8 = &.{},
     before: []const []const u8 = &.{},
     after: []const []const u8 = &.{},
     run_if: ?scheduler_mod.RunConditionFn = null,
@@ -658,6 +662,8 @@ pub fn descriptor(comptime func: anytype, options: Options) scheduler_mod.System
         .sets = options.sets,
         .before_sets = options.before_sets,
         .after_sets = options.after_sets,
+        .weak_before_sets = options.weak_before_sets,
+        .weak_after_sets = options.weak_after_sets,
         .before = options.before,
         .after = options.after,
         .stage = options.stage,

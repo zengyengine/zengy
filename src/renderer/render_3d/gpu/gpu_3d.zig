@@ -267,6 +267,9 @@ const TimingBridge = struct {
             .instanced_batches = stats.instanced_batches,
             .instanced_objects = stats.instanced_objects,
             .instance_buffer_bytes = stats.instance_buffer_bytes,
+            .instance_bytes_transmitted = stats.instance_bytes_transmitted,
+            .culling_execution_mode = stats.culling_execution_mode,
+            .culling_fallback_reason = stats.culling_fallback_reason,
         };
     }
 

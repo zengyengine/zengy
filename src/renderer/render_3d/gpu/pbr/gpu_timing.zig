@@ -27,6 +27,12 @@ pub const SubmissionStats = struct {
     instanced_objects: u32 = 0,
     /// Capacity of the reusable instance-transform storage buffer.
     instance_buffer_bytes: u64 = 0,
+    /// Bytes written to the instance buffer for this submission. Zero when the previous upload was reused.
+    instance_bytes_transmitted: u64 = 0,
+    /// Culling mode the recorder actually used. `0` is CPU fallback. See `culling_contracts.CullingExecutionMode`.
+    culling_execution_mode: u8 = 0,
+    /// Why the effective mode is CPU fallback. `1` is feature disabled. See `culling_contracts.FallbackReason`.
+    culling_fallback_reason: u8 = 1,
 };
 
 /// Receives one completed frame of GPU timings. `frame_ns` is the wall-clock frame interval.

@@ -131,3 +131,31 @@ test "a composition instance reports its nodes" {
     try instance.despawn(&f.world);
     try testing.expectEqual(@as(usize, 0), try instance.announceReady(&f.world, &f.observers, .{}));
 }
+
+test "ready orchestration waits for declared dependencies and does not need a GPU" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    const parent = try world.spawn();
+    const child = try world.spawn();
+
+    const Probe = struct {
+        child_ready: bool = false,
+        fn isReady(ctx: ?*anyopaque, uri: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, uri, "memory://door.png")) return self.child_ready;
+            return true;
+        }
+    };
+    var probe: Probe = .{};
+    const waits = [_]ready.ReadyWait{
+        .{ .entity = parent },
+        .{ .entity = child, .dependencies = &.{"memory://door.png"} },
+    };
+    try testing.expectEqual(@as(usize, 1), try ready.announceWhenReady(testing.allocator, &world, &waits, .{ .ctx = &probe, .is_ready = Probe.isReady }, null, .{}));
+    try testing.expect(world.has(parent, ready.Ready));
+    try testing.expect(!world.has(child, ready.Ready));
+
+    probe.child_ready = true;
+    try testing.expectEqual(@as(usize, 1), try ready.announceWhenReady(testing.allocator, &world, &waits, .{ .ctx = &probe, .is_ready = Probe.isReady }, null, .{}));
+    try testing.expect(world.has(child, ready.Ready));
+}

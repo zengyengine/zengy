@@ -304,4 +304,15 @@ test "AxisDrag keeps the start coordinate, follows the pointer, and stops after 
 
     drag.end();
     try std.testing.expectEqual(@as(?f32, null), drag.update(cam, .{ 450, 300 }));
+
+    var session = gizmos.TransformGizmoSession{ .center = .{ 0, 0, 0 }, .size = 1, .snap = 0.5 };
+    const identity = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const picked = session.pickAxis(identity, .{ 800, 600 }, .{ 500, 300 });
+    try std.testing.expect(picked == 0 or picked <= 3);
+    session.begin(cam, 1, center, 2.0);
+    const snapped = session.update(cam, .{ 450, 300 }).?;
+    try std.testing.expectApproxEqAbs(snapped, @round(snapped / 0.5) * 0.5, 1e-4);
+    const undo = session.end(snapped).?;
+    try std.testing.expectEqual(@as(u8, 1), undo.axis);
+    try std.testing.expectEqual(@as(f32, 2), undo.before);
 }

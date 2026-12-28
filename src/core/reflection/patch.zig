@@ -250,7 +250,8 @@ pub fn patchExposedComponent(
     entries: []const Entry,
 ) !void {
     if (comptime native.containsManaged(T)) return error.ManagedWriteRequired;
-    const current = (world.get(entity, T) orelse return error.ComponentNotFound).*;
+    // `get` refuses immutable components. Patch copies the current value and replaces it with `World.set`.
+    const current = (world.getConst(entity, T) orelse return error.ComponentNotFound).*;
     var tree = try native.toValue(T, allocator, current);
     defer tree.deinit(allocator);
     for (entries) |*entry| {
@@ -286,7 +287,8 @@ pub fn patchComponentFrom(
     comptime T: type,
     entries: []const Entry,
 ) !void {
-    const current = world.get(entity, T) orelse return error.ComponentNotFound;
+    // `get` refuses immutable components. Patch copies the current value and replaces it with `World.set`.
+    const current = world.getConst(entity, T) orelse return error.ComponentNotFound;
     const next = try applyFrom(T, origin, allocator, current.*, entries);
     try world.set(entity, T, next);
 }

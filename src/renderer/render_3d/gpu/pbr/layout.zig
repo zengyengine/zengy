@@ -83,6 +83,12 @@ pub const PbrFragUniforms = extern struct {
     /// x = receiver layer mask, y = sun layer mask.
     layer_info: [4]f32,
     cascade_info: [4]f32,
+    /// x transmission, y anisotropy, z specular factor, w height scale. Defaults keep the previous shading.
+    surface_ext: [4]f32 = .{ 0, 0, 1, 0 },
+    /// xy UV offset, zw UV scale. Defaults are identity.
+    uv_offset_scale: [4]f32 = .{ 0, 0, 1, 1 },
+    /// x UV rotation in radians. yzw reserved and zero.
+    uv_rotation: [4]f32 = .{ 0, 0, 0, 0 },
 };
 
 pub const SsaoParams = extern struct {

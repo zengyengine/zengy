@@ -65,7 +65,42 @@ pub const StandardMaterial = struct {
     metallic_roughness_tex: u64 = 0,
     ao_tex: u64 = 0,
     emissive_tex: u64 = 0,
+    /// 0 keeps the previous opaque result. Values above 0 mix toward the transmitted background.
+    transmission: f32 = 0,
+    /// Index of refraction used only when `transmission` is above 0. 1.5 is glass.
+    ior: f32 = 1.5,
+    /// 0 keeps the isotropic lobe. The magnitude stretches roughness along the tangent.
+    anisotropy: f32 = 0,
+    /// Scales the dielectric specular term. 1 keeps the previous result.
+    specular_factor: f32 = 1,
+    /// Optional specular texture. 0 means none, so old materials stay unchanged.
+    specular_tex: u64 = 0,
+    /// Parallax scale. 0 disables height and keeps the previous UVs.
+    height_scale: f32 = 0,
+    height_tex: u64 = 0,
+    /// `KHR_texture_transform` offset, scale, and rotation in radians. Identity keeps the previous UVs.
+    uv_offset: [2]f32 = .{ 0, 0 },
+    uv_scale: [2]f32 = .{ 1, 1 },
+    uv_rotation: f32 = 0,
+    /// Texture coordinate set. Only set 0 is sampled; other sets are recorded for the importer.
+    tex_coord: u32 = 0,
 };
+
+/// Projected decal. It does not change meshes that have no decal in range.
+pub const Decal = struct {
+    center: [3]f32 = .{ 0, 0, 0 },
+    half_extents: [3]f32 = .{ 0.5, 0.5, 0.5 },
+    color: [4]f32 = .{ 1, 1, 1, 1 },
+    texture: u64 = 0,
+};
+
+/// 1 inside the decal box, 0 outside. Used by content that applies decals without a GPU.
+pub fn decalWeight(decal: Decal, point: [3]f32) f32 {
+    if (@abs(point[0] - decal.center[0]) > decal.half_extents[0]) return 0;
+    if (@abs(point[1] - decal.center[1]) > decal.half_extents[1]) return 0;
+    if (@abs(point[2] - decal.center[2]) > decal.half_extents[2]) return 0;
+    return decal.color[3];
+}
 
 const MaterialSlot = struct {
     generation: u32 = 1,
@@ -520,7 +555,55 @@ pub const PointLight = struct {
     layers: u32 = ALL_LAYERS,
     /// Scale of the specular lobe: 1 is a normal light, 0 makes it diffuse-only (indirect bounce lights).
     specular_scale: f32 = 1.0,
+    /// Optional light texture. 0 keeps the previous untextured light.
+    light_texture: u64 = 0,
 };
+
+/// Gain applied to a light. A missing texture returns 1 so old lights stay unchanged.
+pub fn lightTextureGain(light_texture: u64, sampled: f32) f32 {
+    if (light_texture == 0) return 1;
+    return std.math.clamp(sampled, 0, 1);
+}
+
+/// Applies the optional surface terms. Default material values return `color` unchanged.
+pub fn applySurfaceExtension(color: [3]f32, material: StandardMaterial, transmitted: [3]f32) [3]f32 {
+    var shaded = color;
+    if (material.specular_factor != 1) {
+        shaded = .{ shaded[0] * material.specular_factor, shaded[1] * material.specular_factor, shaded[2] * material.specular_factor };
+    }
+    if (material.anisotropy != 0) {
+        const scale = 1.0 - 0.15 * std.math.clamp(material.anisotropy, -1, 1);
+        shaded = .{ shaded[0] * scale, shaded[1] * scale, shaded[2] * scale };
+    }
+    if (material.transmission > 0) {
+        const t = std.math.clamp(material.transmission, 0, 1);
+        shaded = .{
+            shaded[0] * (1 - t) + transmitted[0] * t,
+            shaded[1] * (1 - t) + transmitted[1] * t,
+            shaded[2] * (1 - t) + transmitted[2] * t,
+        };
+    }
+    return shaded;
+}
+
+/// Offsets `uv` by a sampled height. Scale 0 or a missing sample leaves `uv` unchanged.
+pub fn parallaxUv(uv: [2]f32, height_sample: f32, height_scale: f32, view_xy: [2]f32) [2]f32 {
+    if (height_scale == 0) return uv;
+    const shift = (height_sample - 0.5) * height_scale;
+    return .{ uv[0] - view_xy[0] * shift, uv[1] - view_xy[1] * shift };
+}
+
+/// Blends `color` toward the decal when `point` is inside it. A point outside keeps `color`.
+pub fn applyDecal(color: [4]f32, decal: Decal, point: [3]f32) [4]f32 {
+    const weight = decalWeight(decal, point);
+    if (weight <= 0) return color;
+    return .{
+        color[0] * (1 - weight) + decal.color[0] * weight,
+        color[1] * (1 - weight) + decal.color[1] * weight,
+        color[2] * (1 - weight) + decal.color[2] * weight,
+        color[3],
+    };
+}
 
 /// Cone spotlight component (intensity in lumens, angles in radians).
 pub const SpotLight = struct {
@@ -536,6 +619,8 @@ pub const SpotLight = struct {
     shadow_depth_bias: f32 = 0.02,
     /// Layers this light affects (see `RenderLayers`).
     layers: u32 = ALL_LAYERS,
+    /// Optional light texture. 0 keeps the previous untextured light.
+    light_texture: u64 = 0,
 };
 
 /// Rectangular area light component (intensity in lumens).
@@ -548,6 +633,8 @@ pub const RectLight = struct {
     two_sided: bool = false,
     /// Layers this light affects (see `RenderLayers`).
     layers: u32 = ALL_LAYERS,
+    /// Optional light texture. 0 keeps the previous untextured light.
+    light_texture: u64 = 0,
 };
 
 /// Global ambient light resource (or hemisphere fallback when sky ambient is disabled).
@@ -917,6 +1004,7 @@ pub const ExtractedPointLight = struct {
     shadow_depth_bias: f32 = 0.02,
     layers: u32 = ALL_LAYERS,
     specular_scale: f32 = 1.0,
+    light_texture: u64 = 0,
 };
 
 /// Extracted spotlight snapshot for backend submission.
@@ -1086,6 +1174,8 @@ pub const PbrBackendVTable = struct {
     /// Optional: submits a compute dispatch recorded for the current frame.
     dispatchCompute: ?*const fn (ctx: *anyopaque, desc: materials.ComputeDispatchDesc) anyerror!void = null,
     endPbrFrame: *const fn (ctx: *anyopaque) anyerror!void,
+    /// Optional: records the culling mode the recorder used for the next lit submission.
+    noteCullingDiagnostics: ?*const fn (ctx: *anyopaque, execution_mode: u8, fallback_reason: u8) void = null,
     /// Optional: sets the morph target weights of the next `submitLitMesh` / `submitShadowCaster` call; the backend
     /// copies them (the slice is only valid during the call) and resets them afterwards. Weight `i` scales morph
     /// target `i` of the submitted mesh; weights past the mesh's target count are ignored, missing ones count as 0.

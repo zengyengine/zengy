@@ -72,3 +72,43 @@ pub fn announce(
     }
     return reported;
 }
+
+/// Caller-supplied check for one declared dependency URI. Headless scenes answer from CPU load state.
+pub const DependencyProbe = struct {
+    ctx: ?*anyopaque = null,
+    /// True when `uri` is loaded far enough for the scene. A headless probe must not require GPU residency.
+    is_ready: *const fn (ctx: ?*anyopaque, uri: []const u8) bool,
+};
+
+/// One entity and the dependency URIs that must be ready before it is announced.
+pub const ReadyWait = struct {
+    entity: EntityHandle,
+    dependencies: []const []const u8 = &.{},
+};
+
+/// Announces only the waits whose declared dependencies are ready. Entities still waiting stay unmarked.
+/// `announce` remains the explicit path and does not consult dependencies.
+///
+/// Returns how many entities this call reported. An entity with an empty dependency list is ready immediately.
+pub fn announceWhenReady(
+    allocator: std.mem.Allocator,
+    world: *engine.World,
+    waits: []const ReadyWait,
+    probe: DependencyProbe,
+    observers: ?*engine.observers.ObserverRegistry,
+    runtime: engine.observers.ObserverRuntimeContext,
+) !usize {
+    var ready_entities: std.ArrayList(EntityHandle) = .empty;
+    defer ready_entities.deinit(allocator);
+    for (waits) |wait| {
+        var blocked = false;
+        for (wait.dependencies) |uri| {
+            if (!probe.is_ready(probe.ctx, uri)) {
+                blocked = true;
+                break;
+            }
+        }
+        if (!blocked) try ready_entities.append(allocator, wait.entity);
+    }
+    return announce(allocator, world, ready_entities.items, observers, runtime);
+}

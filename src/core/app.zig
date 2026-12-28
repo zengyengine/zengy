@@ -135,6 +135,10 @@ const OwnedSystemDescriptor = struct {
         errdefer freeStringList(allocator, after_sets);
         const before_sets = try cloneStringList(allocator, source.before_sets);
         errdefer freeStringList(allocator, before_sets);
+        const weak_after_sets = try cloneStringList(allocator, source.weak_after_sets);
+        errdefer freeStringList(allocator, weak_after_sets);
+        const weak_before_sets = try cloneStringList(allocator, source.weak_before_sets);
+        errdefer freeStringList(allocator, weak_before_sets);
         const reads = try cloneStringList(allocator, source.reads);
         errdefer freeStringList(allocator, reads);
         const writes = try cloneStringList(allocator, source.writes);
@@ -147,6 +151,8 @@ const OwnedSystemDescriptor = struct {
         descriptor.sets = sets;
         descriptor.after_sets = after_sets;
         descriptor.before_sets = before_sets;
+        descriptor.weak_after_sets = weak_after_sets;
+        descriptor.weak_before_sets = weak_before_sets;
         descriptor.reads = reads;
         descriptor.writes = writes;
         descriptor.before = before;
@@ -159,6 +165,8 @@ const OwnedSystemDescriptor = struct {
         freeStringList(self.allocator, self.descriptor.sets);
         freeStringList(self.allocator, self.descriptor.after_sets);
         freeStringList(self.allocator, self.descriptor.before_sets);
+        freeStringList(self.allocator, self.descriptor.weak_after_sets);
+        freeStringList(self.allocator, self.descriptor.weak_before_sets);
         freeStringList(self.allocator, self.descriptor.reads);
         freeStringList(self.allocator, self.descriptor.writes);
         freeStringList(self.allocator, self.descriptor.before);
@@ -934,7 +942,8 @@ pub const App = struct {
 
     /// Runs manual schedule `id` once, outside the automatic frame loop, with `options.delta_seconds` as its delta.
     /// It uses the same executor as the default stages: sets, `run_if`, typed parameters, parallel batches and the
-    /// command barrier. Message channels are not advanced here; they advance once per `tick`. Fails with
+    /// command barrier. Message channels are not advanced here; they advance once per `tick`, or when
+    /// a schedule-only loop calls `closeMessageFrame`. Fails with
     /// `InvalidAppState` unless the app is initialized or running, `InvalidDeltaTime` for a bad delta, `UnknownSchedule`
     /// or `StaleScheduleId` for an id that is not live, `AutomaticScheduleRunNotAllowed` for an automatic schedule, and
     /// `ReentrantScheduleRun` when called from a running system or from inside another run. Event callbacks drained
@@ -1129,7 +1138,9 @@ pub const App = struct {
 
     /// Registers the message channel for `T` (see `core/messages.zig`) so that
     /// `system_params.MessageReader(T)` and `MessageWriter(T)` can be used. Channels advance once per
-    /// `tick`, after all stages; `tickFixed` does not advance them. Calling this again does nothing.
+    /// `tick`, after all stages. `tickFixed` and `runSchedule` do not advance them, so a mixed loop
+    /// keeps the two-frame window across fixed substeps. A loop that never calls `tick` closes the
+    /// logical frame with `closeMessageFrame`. Calling this again does nothing.
     pub fn addMessageChannel(self: *App, comptime T: type) !void {
         const Channel = messages_mod.Messages(T);
         const advance = advanceMessageChannel(T);
@@ -1257,6 +1268,8 @@ pub const App = struct {
             sameStringList(a.sets, b.sets) and
             sameStringList(a.after_sets, b.after_sets) and
             sameStringList(a.before_sets, b.before_sets) and
+            sameStringList(a.weak_after_sets, b.weak_after_sets) and
+            sameStringList(a.weak_before_sets, b.weak_before_sets) and
             sameStringList(a.reads, b.reads) and
             sameStringList(a.writes, b.writes) and
             sameStringList(a.before, b.before) and
@@ -1455,7 +1468,8 @@ pub const App = struct {
         var fixed_loop = self.sub_apps.fixedLoop(&self.resources);
         _ = try self.scheduler.stepFrameHooked(frame_dt, &ctx, fixed_loop.hook());
         // Advance after every stage so the window does not depend on the order of systems.
-        for (self.message_advancers.items) |advance| advance(&self.resources);
+        self.advanceMessageChannels();
+        try self.advanceDelayedCommands(frame_dt);
         self.diagnostics.frame_count += 1;
         if (std.math.isFinite(frame_dt) and frame_dt >= 0.0) {
             self.diagnostics.last_frame_ns = @intFromFloat(frame_dt * 1_000_000_000.0);
@@ -1466,6 +1480,10 @@ pub const App = struct {
     /// child ticks once after that block, since this call is one parent fixed step. A child whose plugin unload was
     /// deferred during the call is destroyed when the call ends. Refused with `error.SubAppBusy` while a child is inside
     /// a tick or an extract (see `tick`).
+    ///
+    /// Message channels are not closed here. A mixed loop that also calls `tick` must leave closure to `tick`.
+    /// A fixed-only loop calls `closeMessageFrame` after the logical frame it chooses, which may contain several
+    /// `tickFixed` calls when presentation is absent. Delayed commands are not advanced here for the same reason.
     pub fn tickFixed(self: *App) !void {
         try validateFixedDelta(self.scheduler.fixed_dt);
         if (self.scheduler.isExecuting()) return error.ReentrantScheduleRun;
@@ -1502,6 +1520,61 @@ pub const App = struct {
         var fixed_loop = self.sub_apps.fixedLoop(&self.resources);
         try self.scheduler.stepFixedTickWith(self.scheduler.fixed_dt, &ctx, fixed_loop.hook());
         self.diagnostics.frame_count += 1;
+    }
+
+    /// Ends the current logical message frame: drops messages older than the two-frame window and
+    /// opens the next frame on every registered channel. `tick` already calls this once after all
+    /// stages. Call it from a loop that uses only `tickFixed` or only `runSchedule`. Do not call it
+    /// after each `tickFixed` of a mixed loop that also calls `tick`.
+    pub fn closeMessageFrame(self: *App) void {
+        self.advanceMessageChannels();
+    }
+
+    fn advanceMessageChannels(self: *App) void {
+        for (self.message_advancers.items) |advance| advance(&self.resources);
+    }
+
+    /// Inserts the `DelayedCommands` resource if it is absent. `tick` then advances it once per
+    /// visual frame. Safe to call again.
+    pub fn enableDelayedCommands(self: *App) !void {
+        if (self.resources.contains(commands_mod.DelayedCommands)) return;
+        try self.resources.insert(commands_mod.DelayedCommands, commands_mod.DelayedCommands.init(self.allocator));
+    }
+
+    /// Advances time delays on the registered `DelayedCommands` resource by `frame_dt` seconds.
+    /// Frame-count delays are left for `DelayedCommands.advance`. `tick` calls this after closing
+    /// messages. `tickFixed` does not. A fixed-only loop calls this at the same boundary as
+    /// `closeMessageFrame`. A paused `Time` or named clock contributes a zero delta, so time delays
+    /// stay frozen. Missing resource is a no-op.
+    pub fn advanceDelayedCommands(self: *App, frame_dt: f64) !void {
+        const queue = self.resources.get(commands_mod.DelayedCommands) orelse return;
+        const dt = self.delayDelta(queue, frame_dt);
+        try queue.advanceTimed(&self.world, &self.events, dt);
+    }
+
+    fn delayDelta(self: *App, queue: *const commands_mod.DelayedCommands, frame_dt: f64) f32 {
+        switch (queue.clock) {
+            .frame => {
+                if (self.resources.get(time_mod.Time)) |time| {
+                    if (time.paused) return 0;
+                }
+                if (!std.math.isFinite(frame_dt) or frame_dt < 0) return 0;
+                return @floatCast(frame_dt);
+            },
+            .fixed => {
+                if (self.resources.get(time_mod.Time)) |time| {
+                    if (time.paused) return 0;
+                    return time.fixed_delta_s;
+                }
+                return @floatCast(self.scheduler.fixed_dt);
+            },
+            .named => {
+                const clocks = self.resources.get(time_mod.ClockRegistry) orelse return 0;
+                const clock = clocks.get(queue.clock_name) orelse return 0;
+                if (clock.paused) return 0;
+                return clock.delta_s;
+            },
+        }
     }
 
     /// Initializes the app and runs the deterministic headless loop until `quit()` or `config.max_frames` is reached.

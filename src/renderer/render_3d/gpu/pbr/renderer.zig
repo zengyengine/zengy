@@ -164,6 +164,10 @@ pub const PbrRenderer = struct {
     instance_buffer: ?gpu.BufferHandle = null,
     instance_buffer_capacity: u64 = 0,
     instance_scratch: std.ArrayList(layout.PbrInstanceData) = .empty,
+    /// Last instance payload written to `instance_buffer`. Reused when the next payload is identical.
+    instance_uploaded: std.ArrayList(u8) = .empty,
+    pending_culling_mode: u8 = 0,
+    pending_culling_fallback: u8 = 1,
     draw_fs: DrawBuffer = .{},
     shadow_vs: DrawBuffer = .{},
     mask_params: DrawBuffer = .{},
@@ -551,6 +555,7 @@ pub const PbrRenderer = struct {
         self.joint_palette_scratch.deinit(a);
         self.joint_palette_offsets.deinit(a);
         self.instance_scratch.deinit(a);
+        self.instance_uploaded.deinit(a);
         self.fs_scratch.deinit(a);
         self.shadow_scratch.deinit(a);
         self.mask_scratch.deinit(a);
@@ -1072,6 +1077,7 @@ pub const PbrRenderer = struct {
             .setCustomMaterial = setCustomMaterial,
             .setCustomShaderEntries = setCustomShaderEntries,
             .endPbrFrame = endPbrFrame,
+            .noteCullingDiagnostics = noteCullingDiagnostics,
         };
         if (@hasField(pbr.PbrBackendVTable, "setCustomPassShaders")) {
             vt.setCustomPassShaders = setCustomPassShaders;
@@ -1227,9 +1233,17 @@ pub const PbrRenderer = struct {
         self.prism_view = null;
     }
 
+    fn noteCullingDiagnostics(raw: *anyopaque, execution_mode: u8, fallback_reason: u8) void {
+        const owner: *PbrRenderer = @ptrCast(@alignCast(raw));
+        owner.pending_culling_mode = execution_mode;
+        owner.pending_culling_fallback = fallback_reason;
+    }
+
     fn beginPbrFrame(raw: *anyopaque, data: *const pbr.ExtractedPbrFrame) anyerror!void {
         const owner: *PbrRenderer = @ptrCast(@alignCast(raw));
         const self = try owner.getViewRenderer(data.camera_key);
+        self.pending_culling_mode = owner.pending_culling_mode;
+        self.pending_culling_fallback = owner.pending_culling_fallback;
         owner.active_view_renderer = self;
         owner.submission_count += 1;
         self.submission_order = owner.submission_count;
@@ -5721,6 +5735,8 @@ pub const PbrRenderer = struct {
         self.instance_scratch.clearRetainingCapacity();
         self.submission_stats = .{};
         self.submission_stats.instance_buffer_bytes = self.instance_buffer_capacity;
+        self.submission_stats.culling_execution_mode = self.pending_culling_mode;
+        self.submission_stats.culling_fallback_reason = self.pending_culling_fallback;
         const cam_p = self.frame_data.camera_position;
         for (self.queued_draws.items, 0..) |qm, i| {
             const dx = qm.model_matrix[12] - cam_p[0];
@@ -5795,8 +5811,19 @@ pub const PbrRenderer = struct {
         if (self.instance_scratch.items.len > 0) {
             const instance_bytes = std.mem.sliceAsBytes(self.instance_scratch.items);
             try self.ensureInstanceBuffer(instance_bytes.len);
-            try device.writeBuffer(self.instance_buffer.?, 0, instance_bytes);
+            // A static camera and unchanged instances reuse the previous upload. View-dependent mvp
+            // bytes change whenever the camera moves, so a moving camera still transmits the payload.
+            const unchanged = self.instance_uploaded.items.len == instance_bytes.len and
+                std.mem.eql(u8, self.instance_uploaded.items, instance_bytes);
+            if (!unchanged) {
+                try device.writeBuffer(self.instance_buffer.?, 0, instance_bytes);
+                self.instance_uploaded.clearRetainingCapacity();
+                try self.instance_uploaded.appendSlice(self.allocator, instance_bytes);
+                self.submission_stats.instance_bytes_transmitted = instance_bytes.len;
+            }
             self.submission_stats.instance_buffer_bytes = self.instance_buffer_capacity;
+        } else {
+            self.instance_uploaded.clearRetainingCapacity();
         }
 
         // Per-draw uniform buffers must be big enough before recording (their bind groups are referenced below).
@@ -6168,6 +6195,9 @@ pub const PbrRenderer = struct {
                     .probe_volumetric = .{ @floatFromInt(lp.pr_count), pcss_on, vol_on, self.frame_data.fog.volumetric.scattering },
                     .layer_info = .{ @floatFromInt(qm.layers & pbr.ALL_LAYERS), @floatFromInt(lp.sun_layers & pbr.ALL_LAYERS), lp.pre_gain, if (pp.quality.ltc_area_lights and g.ltc != null) 2.0 else if (pp.quality.area_light_quadrature) 1.0 else 0.0 },
                     .cascade_info = .{ lp.cascade_count, if (has_dir) dirs[0].pcss_light_size else 0.03, shadow_q.depth_bias_floor_m, if (shadow_q.pcss) 1.0 else 0.0 },
+                    .surface_ext = .{ mat.transmission, mat.anisotropy, mat.specular_factor, mat.height_scale },
+                    .uv_offset_scale = .{ mat.uv_offset[0], mat.uv_offset[1], mat.uv_scale[0], mat.uv_scale[1] },
+                    .uv_rotation = .{ mat.uv_rotation, @floatFromInt(mat.tex_coord), 0, 0 },
                 };
                 const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
                 const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));

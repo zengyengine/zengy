@@ -90,7 +90,10 @@ fn opsFor(comptime T: type, comptime kind: Kind) *const Ops {
         fn pointer(app: *App, entity: world_mod.EntityHandle) !*T {
             if (kind == .resource) return app.resources.get(T) orelse error.ResourceNotFound;
             if (!app.world.isAlive(entity)) return error.EntityNotAlive;
-            return app.world.get(entity, T) orelse error.ComponentNotFound;
+            // Mutable `get` refuses immutable components. Introspection reads through the const path
+            // and replaces the whole value on patch, which fires the replace hook with the previous bytes.
+            const value = app.world.getConst(entity, T) orelse return error.ComponentNotFound;
+            return @constCast(value);
         }
 
         fn exists(app: *App, entity: world_mod.EntityHandle) bool {

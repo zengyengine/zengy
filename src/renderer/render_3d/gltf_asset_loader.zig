@@ -640,6 +640,14 @@ pub const GltfRuntimeBridge = struct {
             .alpha_mode = gmat.alpha_mode,
             .alpha_cutoff = gmat.alpha_cutoff,
             .double_sided = gmat.double_sided,
+            .uv_offset = gmat.uv_offset,
+            .uv_scale = gmat.uv_scale,
+            .uv_rotation = gmat.uv_rotation,
+            .tex_coord = gmat.tex_coord,
+            .transmission = gmat.transmission,
+            .ior = gmat.ior,
+            .specular_factor = gmat.specular_factor,
+            .anisotropy = gmat.anisotropy,
         };
     }
 
@@ -696,6 +704,7 @@ pub const GltfRuntimeBridge = struct {
         std_mat.normal_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.normal_tex, .linear);
         std_mat.ao_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.occlusion_tex, .linear);
         std_mat.emissive_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.emissive_tex, .srgb);
+        std_mat.specular_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.specular_tex, .linear);
         return std_mat;
     }
 

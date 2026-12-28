@@ -428,3 +428,13 @@ test "PickingService counts multi-clicks on the same entity within time and radi
     try testing.expect(app.world.isAlive(other_e));
     app.shutdown();
 }
+
+test "alpha picking rejects a transparent texel and keeps an opaque one" {
+    const pixels = [_]u8{
+        255, 255, 255, 0,
+        255, 255, 255, 255,
+    };
+    const mask = picking.AlphaMask{ .width = 2, .height = 1, .pixels = &pixels };
+    try testing.expect(picking.samplePickAlpha(mask, -0.5, 0, .{ 1, 1 }) < 0.5);
+    try testing.expect(picking.samplePickAlpha(mask, 0.5, 0, .{ 1, 1 }) >= 0.5);
+}

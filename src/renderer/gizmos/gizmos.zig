@@ -123,6 +123,94 @@ pub const AxisDrag = struct {
     }
 };
 
+/// One finished gizmo edit. The host stores `before` and can restore it to undo the drag.
+pub const GizmoUndo = struct {
+    axis: u8,
+    before: f32,
+    after: f32,
+};
+
+/// Interactive translate session over the public gizmo API. It picks an axis, drags, snaps, and returns undo data.
+/// It does not draw and does not install a system, so a headless host can drive it.
+pub const TransformGizmoSession = struct {
+    center: [3]f32 = .{ 0, 0, 0 },
+    size: f32 = 1,
+    snap: f32 = 0,
+    drag: AxisDrag = .{},
+    axis: u8 = 0,
+    before: f32 = 0,
+
+    /// Returns the axis under `pointer_px`, or 0. `view_proj` maps world positions to clip space.
+    pub fn pickAxis(self: *const TransformGizmoSession, view_proj: [16]f32, viewport: [2]f32, pointer_px: [2]f32) u8 {
+        const axes = [_][3]f32{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+        var best: u8 = 0;
+        var best_dist: f32 = 12;
+        for (axes, 0..) |axis, index| {
+            const tip = [3]f32{
+                self.center[0] + axis[0] * self.size,
+                self.center[1] + axis[1] * self.size,
+                self.center[2] + axis[2] * self.size,
+            };
+            const a = projectPoint(view_proj, viewport, self.center) orelse continue;
+            const b = projectPoint(view_proj, viewport, tip) orelse continue;
+            const dist = distanceToSegment(pointer_px, a, b);
+            if (dist < best_dist) {
+                best_dist = dist;
+                best = @intCast(index + 1);
+            }
+        }
+        return best;
+    }
+
+    /// Starts a drag on `axis` (`1=X, 2=Y, 3=Z`) from the current coordinate.
+    pub fn begin(self: *TransformGizmoSession, cam: camera.Camera, axis: u8, pointer_px: [2]f32, coordinate: f32) void {
+        const dirs = [_][3]f32{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+        if (axis < 1 or axis > 3) return;
+        self.axis = axis;
+        self.before = coordinate;
+        self.drag.begin(self.center, dirs[axis - 1], pointer_px, coordinate);
+        _ = cam;
+    }
+
+    /// Updated coordinate, snapped when `snap` is positive. Null when the drag cannot be resolved.
+    pub fn update(self: *const TransformGizmoSession, cam: camera.Camera, pointer_px: [2]f32) ?f32 {
+        const raw = self.drag.update(cam, pointer_px) orelse return null;
+        if (self.snap > 0) return @round(raw / self.snap) * self.snap;
+        return raw;
+    }
+
+    /// Ends the drag and returns the undo record. Null when no axis was active.
+    pub fn end(self: *TransformGizmoSession, after: f32) ?GizmoUndo {
+        if (self.axis == 0) return null;
+        const undo = GizmoUndo{ .axis = self.axis, .before = self.before, .after = after };
+        self.drag.end();
+        self.axis = 0;
+        return undo;
+    }
+};
+
+fn projectPoint(view_proj: [16]f32, viewport: [2]f32, point: [3]f32) ?[2]f32 {
+    const x = view_proj[0] * point[0] + view_proj[4] * point[1] + view_proj[8] * point[2] + view_proj[12];
+    const y = view_proj[1] * point[0] + view_proj[5] * point[1] + view_proj[9] * point[2] + view_proj[13];
+    const w = view_proj[3] * point[0] + view_proj[7] * point[1] + view_proj[11] * point[2] + view_proj[15];
+    if (!(w > 1e-6)) return null;
+    return .{
+        (x / w * 0.5 + 0.5) * viewport[0],
+        (1.0 - (y / w * 0.5 + 0.5)) * viewport[1],
+    };
+}
+
+fn distanceToSegment(p: [2]f32, a: [2]f32, b: [2]f32) f32 {
+    const ab = [2]f32{ b[0] - a[0], b[1] - a[1] };
+    const len2 = ab[0] * ab[0] + ab[1] * ab[1];
+    if (len2 < 1e-8) return @sqrt((p[0] - a[0]) * (p[0] - a[0]) + (p[1] - a[1]) * (p[1] - a[1]));
+    var t = ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len2;
+    t = std.math.clamp(t, 0, 1);
+    const dx = p[0] - (a[0] + ab[0] * t);
+    const dy = p[1] - (a[1] + ab[1] * t);
+    return @sqrt(dx * dx + dy * dy);
+}
+
 /// Editor transform gizmo mode (`translate`, `rotate`, `scale`).
 pub const TransformGizmoMode = enum {
     translate,

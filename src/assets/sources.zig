@@ -124,12 +124,46 @@ pub const AssetUri = struct {
     }
 };
 
+/// Optional cancel check for a range read. A source stops with `error.ReadCancelled` when it returns true.
+pub const CancelFn = *const fn (ctx: ?*anyopaque) bool;
+
 /// Virtual table implemented by asset source backends.
+///
+/// `read` stays the whole-file entry point. The range fields are optional and append-only: a source
+/// that leaves them null still loads through `read`. `readRange` allocates only the requested span.
 pub const AssetSourceVTable = struct {
     read: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u8,
     last_modified: ?*const fn (ctx: *anyopaque, path: []const u8) ?i128 = null,
     exists: ?*const fn (ctx: *anyopaque, path: []const u8) bool = null,
+    /// Byte length of `path`, or `error.AssetNotFound`.
+    length: ?*const fn (ctx: *anyopaque, path: []const u8) anyerror!u64 = null,
+    /// Reads `dest.len` bytes starting at `offset`. A short file fails with `error.RangeOutOfBounds`.
+    read_range: ?*const fn (ctx: *anyopaque, path: []const u8, offset: u64, dest: []u8, cancel: ?CancelFn, cancel_ctx: ?*anyopaque) anyerror!void = null,
+    /// Content revision. Built-in sources use the modification timestamp.
+    revision: ?*const fn (ctx: *anyopaque, path: []const u8) ?u64 = null,
 };
+
+/// Reads `[offset, offset + dest.len)` when the source implements ranges. Otherwise reads the whole
+/// file and copies the span, so older sources keep working. The fallback allocation is the whole file.
+pub fn readRange(
+    source: AssetSourceDescriptor,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    offset: u64,
+    dest: []u8,
+    cancel: ?CancelFn,
+    cancel_ctx: ?*anyopaque,
+) !void {
+    if (cancel) |check| if (check(cancel_ctx)) return error.ReadCancelled;
+    if (source.vtable.read_range) |read_range| {
+        return read_range(source.context, path, offset, dest, cancel, cancel_ctx);
+    }
+    const bytes = try source.vtable.read(source.context, allocator, path);
+    defer allocator.free(bytes);
+    const start: usize = std.math.cast(usize, offset) orelse return error.RangeOutOfBounds;
+    if (start > bytes.len or dest.len > bytes.len - start) return error.RangeOutOfBounds;
+    @memcpy(dest, bytes[start..][0..dest.len]);
+}
 
 /// Registration descriptor for a scheme-backed asset source.
 pub const AssetSourceDescriptor = struct {
@@ -283,12 +317,35 @@ pub const MemoryAssetSource = struct {
         .read = readImpl,
         .last_modified = lastModifiedImpl,
         .exists = existsImpl,
+        .length = lengthImpl,
+        .read_range = readRangeImpl,
+        .revision = revisionImpl,
     };
 
     fn readImpl(ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u8 {
         const self: *MemoryAssetSource = @ptrCast(@alignCast(ctx));
         const entry = self.entries.get(path) orelse return error.AssetNotFound;
         return allocator.dupe(u8, entry.bytes);
+    }
+
+    fn lengthImpl(ctx: *anyopaque, path: []const u8) anyerror!u64 {
+        const self: *MemoryAssetSource = @ptrCast(@alignCast(ctx));
+        const entry = self.entries.get(path) orelse return error.AssetNotFound;
+        return entry.bytes.len;
+    }
+
+    fn readRangeImpl(ctx: *anyopaque, path: []const u8, offset: u64, dest: []u8, cancel: ?CancelFn, cancel_ctx: ?*anyopaque) anyerror!void {
+        if (cancel) |check| if (check(cancel_ctx)) return error.ReadCancelled;
+        const self: *MemoryAssetSource = @ptrCast(@alignCast(ctx));
+        const entry = self.entries.get(path) orelse return error.AssetNotFound;
+        const start: usize = std.math.cast(usize, offset) orelse return error.RangeOutOfBounds;
+        if (start > entry.bytes.len or dest.len > entry.bytes.len - start) return error.RangeOutOfBounds;
+        @memcpy(dest, entry.bytes[start..][0..dest.len]);
+    }
+
+    fn revisionImpl(ctx: *anyopaque, path: []const u8) ?u64 {
+        const modified = lastModifiedImpl(ctx, path) orelse return null;
+        return @truncate(@as(u128, @bitCast(modified)));
     }
 
     fn lastModifiedImpl(ctx: *anyopaque, path: []const u8) ?i128 {
@@ -436,6 +493,9 @@ pub const FilesystemAssetSource = struct {
         .read = readImpl,
         .last_modified = lastModifiedImpl,
         .exists = existsImpl,
+        .length = lengthImpl,
+        .read_range = readRangeImpl,
+        .revision = revisionImpl,
     };
 
     fn readImpl(ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u8 {
@@ -443,6 +503,32 @@ pub const FilesystemAssetSource = struct {
         const real_path = try self.resolveConfinedPath(allocator, path);
         defer allocator.free(real_path);
         return std.Io.Dir.cwd().readFileAlloc(self.io, real_path, allocator, .limited(self.max_file_bytes));
+    }
+
+    fn lengthImpl(ctx: *anyopaque, path: []const u8) anyerror!u64 {
+        const self: *FilesystemAssetSource = @ptrCast(@alignCast(ctx));
+        const real_path = try self.resolveConfinedPath(self.allocator, path);
+        defer self.allocator.free(real_path);
+        const file = std.Io.Dir.cwd().openFile(self.io, real_path, .{}) catch return error.AssetNotFound;
+        defer file.close(self.io);
+        return file.length(self.io);
+    }
+
+    fn readRangeImpl(ctx: *anyopaque, path: []const u8, offset: u64, dest: []u8, cancel: ?CancelFn, cancel_ctx: ?*anyopaque) anyerror!void {
+        if (cancel) |check| if (check(cancel_ctx)) return error.ReadCancelled;
+        const self: *FilesystemAssetSource = @ptrCast(@alignCast(ctx));
+        const real_path = try self.resolveConfinedPath(self.allocator, path);
+        defer self.allocator.free(real_path);
+        const file = std.Io.Dir.cwd().openFile(self.io, real_path, .{}) catch return error.AssetNotFound;
+        defer file.close(self.io);
+        const size = try file.length(self.io);
+        if (offset > size or dest.len > size - offset) return error.RangeOutOfBounds;
+        if (try file.readPositionalAll(self.io, dest, offset) != dest.len) return error.RangeOutOfBounds;
+    }
+
+    fn revisionImpl(ctx: *anyopaque, path: []const u8) ?u64 {
+        const modified = lastModifiedImpl(ctx, path) orelse return null;
+        return @truncate(@as(u128, @bitCast(modified)));
     }
 
     fn lastModifiedImpl(ctx: *anyopaque, path: []const u8) ?i128 {

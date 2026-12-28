@@ -9,9 +9,13 @@
 //! A reader that does not read a message within that window misses it. Its cursor moves forward
 //! to the oldest retained message the next time it reads.
 //!
-//! Apps that drive only `App.tickFixed` never advance channels, so their messages are retained
-//! without limit. Scheduler rollback restores reader cursors but not channel contents, so messages
-//! read after a checkpoint may be delivered again.
+//! Apps that drive only `App.tickFixed` or only `App.runSchedule` never advance channels on those
+//! calls. Mixed visual loops stay on `App.tick`, which closes the frame once after every fixed
+//! substep so presentation readers still see the two-frame window. A fixed-only or schedule-only
+//! loop closes the logical frame with `App.closeMessageFrame`. Do not close after every
+//! `tickFixed` of a mixed loop: that would expire messages before the visual frame reads them.
+//! Scheduler rollback restores reader cursors but not channel contents, so messages read after a
+//! checkpoint may be delivered again.
 
 const std = @import("std");
 

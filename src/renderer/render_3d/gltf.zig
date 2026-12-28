@@ -240,6 +240,19 @@ pub const GltfMaterial = struct {
     normal_scale: f32 = 1.0,
     /// Scalar multiplier controlling ambient occlusion influence (`occlusionTexture.strength`).
     occlusion_strength: f32 = 1.0,
+    /// `KHR_texture_transform` of the base-color texture. Identity when the extension is absent.
+    uv_offset: [2]f32 = .{ 0, 0 },
+    uv_scale: [2]f32 = .{ 1, 1 },
+    uv_rotation: f32 = 0,
+    tex_coord: u32 = 0,
+    transmission: f32 = 0,
+    /// `KHR_materials_ior`. 1.5 when the extension is absent.
+    ior: f32 = 1.5,
+    specular_factor: f32 = 1,
+    /// `KHR_materials_specular.specularTexture` index. Null when absent.
+    specular_tex: ?usize = null,
+    /// `KHR_materials_anisotropy.anisotropyStrength`. 0 when the extension is absent.
+    anisotropy: f32 = 0,
 
     pub fn deinit(self: *GltfMaterial, allocator: std.mem.Allocator) void {
         if (self.name) |n| allocator.free(n);
@@ -1114,6 +1127,25 @@ pub fn loadGltfSceneFromMemory(
     return loadGltfSceneInternal(allocator, bytes, external_buffers, null);
 }
 
+fn applyTextureTransform(mat: *GltfMaterial, info: std.json.ObjectMap) !void {
+    const extensions = info.get("extensions") orelse return;
+    const ext_obj = try jsonObject(extensions);
+    const transform_val = ext_obj.get("KHR_texture_transform") orelse return;
+    const transform = try jsonObject(transform_val);
+    if (transform.get("offset")) |off| {
+        const arr = try jsonArray(off);
+        if (arr.len != 2) return error.InvalidGltf;
+        mat.uv_offset = .{ try jsonFloat(arr[0]), try jsonFloat(arr[1]) };
+    }
+    if (transform.get("scale")) |sc| {
+        const arr = try jsonArray(sc);
+        if (arr.len != 2) return error.InvalidGltf;
+        mat.uv_scale = .{ try jsonFloat(arr[0]), try jsonFloat(arr[1]) };
+    }
+    if (transform.get("rotation")) |rot| mat.uv_rotation = try jsonFloat(rot);
+    if (transform.get("texCoord")) |tc| mat.tex_coord = @intCast(try jsonUsize(tc));
+}
+
 fn parseTextureInfoIndex(obj: std.json.ObjectMap, slot_name: []const u8, mat_name: ?[]const u8) !usize {
     const idx = try jsonUsize(obj.get("index") orelse return error.InvalidGltf);
     if (obj.get("texCoord")) |tc_val| {
@@ -1254,6 +1286,7 @@ fn loadGltfSceneInternal(
                 if (pbr_obj.get("baseColorTexture")) |bct| {
                     const bct_obj = try jsonObject(bct);
                     mat.base_color_tex = try parseTextureInfoIndex(bct_obj, "baseColorTexture", mat.name);
+                    try applyTextureTransform(&mat, bct_obj);
                 }
                 if (pbr_obj.get("metallicRoughnessTexture")) |mrt| {
                     const mrt_obj = try jsonObject(mrt);
@@ -1291,6 +1324,28 @@ fn loadGltfSceneInternal(
             if (m_obj.get("emissiveTexture")) |et| {
                 const et_obj = try jsonObject(et);
                 mat.emissive_tex = try parseTextureInfoIndex(et_obj, "emissiveTexture", mat.name);
+            }
+            if (m_obj.get("extensions")) |ext_val| {
+                const ext = try jsonObject(ext_val);
+                if (ext.get("KHR_materials_transmission")) |transmission_val| {
+                    const transmission = try jsonObject(transmission_val);
+                    if (transmission.get("transmissionFactor")) |factor| mat.transmission = try jsonFloat(factor);
+                }
+                if (ext.get("KHR_materials_ior")) |ior_val| {
+                    const ior = try jsonObject(ior_val);
+                    if (ior.get("ior")) |factor| mat.ior = try jsonFloat(factor);
+                }
+                if (ext.get("KHR_materials_specular")) |specular_val| {
+                    const specular = try jsonObject(specular_val);
+                    if (specular.get("specularFactor")) |factor| mat.specular_factor = try jsonFloat(factor);
+                    if (specular.get("specularTexture")) |tex| {
+                        mat.specular_tex = try parseTextureInfoIndex(try jsonObject(tex), "specularTexture", mat.name);
+                    }
+                }
+                if (ext.get("KHR_materials_anisotropy")) |anisotropy_val| {
+                    const anisotropy = try jsonObject(anisotropy_val);
+                    if (anisotropy.get("anisotropyStrength")) |factor| mat.anisotropy = try jsonFloat(factor);
+                }
             }
             materials[mi] = mat;
         }
@@ -1739,6 +1794,58 @@ test "loadGltfSceneFromMemory parses normalTexture.scale, occlusionTexture.stren
     const defaults = sc.materials[1];
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), defaults.normal_scale, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), defaults.occlusion_strength, 1e-6);
+    try std.testing.expectEqual(@as(f32, 0), defaults.uv_offset[0]);
+    try std.testing.expectEqual(@as(f32, 1), defaults.uv_scale[0]);
+}
+
+test "KHR_texture_transform is imported and absent materials stay identity" {
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "textures": [{}],
+        \\  "materials": [{
+        \\    "pbrMetallicRoughness": {
+        \\      "baseColorTexture": {
+        \\        "index": 0,
+        \\        "extensions": { "KHR_texture_transform": { "offset": [0.25, 0.5], "scale": [2.0, 3.0], "rotation": 0.1 } }
+        \\      }
+        \\    }
+        \\  }]
+        \\}
+    ;
+    var sc = try loadGltfSceneFromMemory(std.testing.allocator, json, null);
+    defer sc.deinit();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), sc.materials[0].uv_offset[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2), sc.materials[0].uv_scale[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), sc.materials[0].uv_rotation, 1e-6);
+}
+
+test "material extensions import and an unextended material keeps the previous factors" {
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "textures": [{}],
+        \\  "materials": [
+        \\    { "extensions": {
+        \\        "KHR_materials_transmission": { "transmissionFactor": 0.4 },
+        \\        "KHR_materials_ior": { "ior": 1.3 },
+        \\        "KHR_materials_specular": { "specularFactor": 0.5, "specularTexture": { "index": 0 } },
+        \\        "KHR_materials_anisotropy": { "anisotropyStrength": 0.25 }
+        \\    } },
+        \\    {}
+        \\  ]
+        \\}
+    ;
+    var sc = try loadGltfSceneFromMemory(std.testing.allocator, json, null);
+    defer sc.deinit();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), sc.materials[0].transmission, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.3), sc.materials[0].ior, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), sc.materials[0].specular_factor, 1e-6);
+    try std.testing.expectEqual(@as(?usize, 0), sc.materials[0].specular_tex);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), sc.materials[0].anisotropy, 1e-6);
+    try std.testing.expectEqual(@as(f32, 0), sc.materials[1].transmission);
+    try std.testing.expectEqual(@as(f32, 1), sc.materials[1].specular_factor);
+    try std.testing.expectEqual(@as(?usize, null), sc.materials[1].specular_tex);
 }
 
 test "loadGltfSceneFromMemory frees node and skin names when a later field is invalid" {

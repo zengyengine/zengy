@@ -165,6 +165,9 @@ pub const ComponentDescriptor = struct {
     /// removes the other. Typed components declare `pub const exclusive_group = Marker;`, where `Marker` is any
     /// type, and its `World.comptimeTypeId` is the group.
     exclusive_group: ?ComponentTypeId = null,
+    /// When true, the component may be replaced with `set` / `setRaw` but not mutated in place.
+    /// Typed components declare `pub const immutable = true`.
+    immutable: bool = false,
 };
 
 fn typedSetBytes(comptime T: type) ComponentSetBytesFn {
@@ -215,6 +218,11 @@ const ComponentPool = struct {
     set_bytes_fn: ?ComponentSetBytesFn = null,
     /// See `ComponentDescriptor.exclusive_group`.
     exclusive_group: ?ComponentTypeId = null,
+    /// See `ComponentDescriptor.immutable`.
+    immutable: bool = false,
+    /// True after `World.retireDynamicComponent`. The pool stays in `pool_list` so membership bit
+    /// positions of later pools do not move, and it is omitted from `pools`.
+    retired: bool = false,
 
     fn init(
         allocator: std.mem.Allocator,
@@ -496,6 +504,9 @@ pub const World = struct {
     /// App relations share this one registry. Owned by the World: `deinit` detaches and frees it.
     relations: relationships.Registry,
     active_queries: u32,
+    /// Open `DynamicQuery` iterators. They count toward `active_queries`, and `retireDynamicComponent`
+    /// may run while only these queries are open: the next read then fails with `QuerySchemaInvalid`.
+    dynamic_queries: u32 = 0,
     entity_count: usize,
     /// True while the scheduler runs systems concurrently: every mutating `World` API (including
     /// `set` over existing components) fails with `error.MutationDuringParallelPhase`, so parallel
@@ -507,6 +518,9 @@ pub const World = struct {
     gen_tag: u32,
     /// Monotonic change-detection clock; see `advanceTick`.
     tick: u64 = 1,
+    /// Bumped when a component schema is registered or retired. Dynamic queries capture it and
+    /// refuse to iterate after a schema they named disappears.
+    schema_epoch: u64 = 1,
     /// Tick after which `.added`/`.changed` query filters match. The scheduler sets this to the
     /// running system's previous run tick; outside systems it is 0 (everything counts as new).
     query_since: u64 = 0,
@@ -548,10 +562,9 @@ pub const World = struct {
         self.relations.deinit();
         std.debug.assert(self.despawn_observer_dispatch_depth == 0);
         std.debug.assert(self.despawn_observers.items.len == 0);
-        var it = self.pools.valueIterator();
-        while (it.next()) |pool_ptr| {
-            pool_ptr.*.deinit(self.allocator);
-            self.allocator.destroy(pool_ptr.*);
+        for (self.pool_list.items) |pool_ptr| {
+            pool_ptr.deinit(self.allocator);
+            self.allocator.destroy(pool_ptr);
         }
         self.pools.deinit(self.allocator);
         self.pool_list.deinit(self.allocator);
@@ -741,6 +754,7 @@ pub const World = struct {
             },
             .set_bytes_fn = typedSetBytes(T),
             .exclusive_group = if (@hasDecl(T, "exclusive_group")) comptimeTypeId(T.exclusive_group) else null,
+            .immutable = @hasDecl(T, "immutable") and T.immutable,
         };
     }
 
@@ -772,6 +786,8 @@ pub const World = struct {
             if (existing.elem_size != desc.size or existing.elem_align != safe_align or existing.schema_version != desc.schema_version) {
                 return error.ComponentLayoutMismatch;
             }
+            if (existing.immutable != desc.immutable) return error.ComponentLayoutMismatch;
+            if (existing.retired) return error.ComponentNotRegistered;
             const existing_has_hooks = !std.meta.eql(existing.hooks, .{});
             const requested_has_hooks = !std.meta.eql(desc.hooks, .{});
             if (existing_has_hooks and requested_has_hooks and !std.meta.eql(existing.hooks, desc.hooks)) {
@@ -804,6 +820,7 @@ pub const World = struct {
         pool_ptr.* = try ComponentPool.init(self.allocator, tid, desc.name, desc.size, safe_align, desc.schema_version, desc.hooks, desc.set_bytes_fn);
         errdefer pool_ptr.deinit(self.allocator);
         pool_ptr.exclusive_group = desc.exclusive_group;
+        pool_ptr.immutable = desc.immutable;
 
         try self.pools.ensureUnusedCapacity(self.allocator, 1);
         try self.pool_list.ensureUnusedCapacity(self.allocator, 1);
@@ -815,6 +832,7 @@ pub const World = struct {
         self.pool_list.appendAssumeCapacity(pool_ptr);
         self.pools.putAssumeCapacity(tid, pool_ptr);
         self.name_to_type.putAssumeCapacity(key_copy, tid);
+        self.schema_epoch +%= 1;
         return tid;
     }
 
@@ -1847,9 +1865,11 @@ pub const World = struct {
     }
 
     /// Mutable access that records changes at an explicit system tick.
+    /// Returns null for an immutable component: replace it with `set` instead of writing through the pointer.
     pub fn getAtTick(self: *World, entity: EntityHandle, comptime T: type, tick: u64) ?*T {
         if (!self.isAlive(entity)) return null;
         const pool = self.pools.get(comptimeTypeId(T)) orelse return null;
+        if (pool.immutable) return null;
         const bytes = pool.getBytes(entity) orelse return null;
         self.touch(pool, entity, tick); // mutable access counts as a change; use getConst to read
         return @ptrCast(@alignCast(bytes.ptr));
@@ -1877,11 +1897,19 @@ pub const World = struct {
     }
 
     /// Raw mutable access that records changes at an explicit system tick.
+    /// Returns null for an immutable component. `setRaw` still replaces the value.
     pub fn getRawAtTick(self: *World, entity: EntityHandle, tid: ComponentTypeId, tick: u64) ?[]u8 {
         if (!self.isAlive(entity)) return null;
         const pool = self.pools.get(tid) orelse return null;
+        if (pool.immutable) return null;
         self.touch(pool, entity, tick);
         return pool.getBytes(entity);
+    }
+
+    /// True when `tid` was registered as immutable. Unknown ids are not immutable.
+    pub fn isImmutable(self: *const World, tid: ComponentTypeId) bool {
+        const pool = self.pools.get(tid) orelse return false;
+        return pool.immutable;
     }
 
     /// Returns `true` if `entity` is alive and holds component `T`.
@@ -1952,11 +1980,74 @@ pub const World = struct {
         return true;
     }
 
+    /// Contiguous `T` values in dense pool order, or null when a slice would not be a packed `[]T`.
+    ///
+    /// The slice is returned only when the component is registered, its size is nonzero, and the pool
+    /// stride equals `@sizeOf(T)` with storage aligned for `T`. It lists every live entity that has `T`.
+    /// Entities without `T` are absent from the pool, so the dense array has no holes; a removal
+    /// swap-fills the gap and changes order. A join that also requires another component is not this
+    /// slice. The pointer is invalid after the next structural mutation or pool growth.
+    /// Change ticks are not stamped: use `get` or a write query when change detection must see the edit.
+    /// Immutable types return null here; read them with `componentSliceConst`.
+    pub fn componentSlice(self: *World, comptime T: type) ?[]T {
+        if (comptime @hasDecl(T, "immutable") and T.immutable) return null;
+        const slice = self.packedSlice(T) orelse return null;
+        return @constCast(slice);
+    }
+
+    /// Read-only dense slice. See `componentSlice` for when the slice is valid.
+    pub fn componentSliceConst(self: *const World, comptime T: type) ?[]const T {
+        return self.packedSlice(T);
+    }
+
+    fn packedSlice(self: *const World, comptime T: type) ?[]const T {
+        if (@sizeOf(T) == 0) return null;
+        const pool = self.pools.get(comptimeTypeId(T)) orelse return null;
+        if (pool.retired or pool.stride != @sizeOf(T)) return null;
+        if (pool.dense_bytes.items.len == 0) return &.{};
+        if (@intFromPtr(pool.dense_bytes.items.ptr) % @alignOf(T) != 0) return null;
+        const count = pool.dense_entities.items.len;
+        const bytes = pool.dense_bytes.items[0 .. count * pool.stride];
+        const ptr: [*]const T = @ptrCast(@alignCast(bytes.ptr));
+        return ptr[0..count];
+    }
+
     /// Opens a `Query(spec)` scoped to `self.query_since` .. `self.tick`; caller must call `deinit()`
     /// before structurally mutating the world. Fails with `error.QueryDuringDespawnObserver` inside despawn observers.
     pub fn query(self: *World, comptime spec: anytype) !Query(spec) {
         if (self.despawn_observer_dispatch_depth > 0) return error.QueryDuringDespawnObserver;
         return Query(spec).init(self);
+    }
+
+    /// Retires a runtime-registered component. Typed Zig components stay registered for the life of
+    /// the world. Every live instance is removed first, with remove hooks. The schema epoch advances,
+    /// so a `DynamicQuery` opened before the call fails with `error.QuerySchemaInvalid` on the next read.
+    /// A typed `Query` still blocks the call, because its rows hold pointers into the pool.
+    /// Errors: `ComponentNotRegistered`, `TypedComponentCannotRetire`, `MutationDuringParallelPhase`,
+    /// `MutationDuringActiveQuery`, `OutOfMemory`.
+    pub fn retireDynamicComponent(self: *World, tid: ComponentTypeId) !void {
+        if (@atomicLoad(bool, &self.parallel_phase, .acquire)) return error.MutationDuringParallelPhase;
+        const open = @atomicLoad(u32, &self.active_queries, .acquire);
+        const dynamic_open = @atomicLoad(u32, &self.dynamic_queries, .acquire);
+        if (open > dynamic_open) return error.MutationDuringActiveQuery;
+        const pool = self.pools.get(tid) orelse return error.ComponentNotRegistered;
+        if (pool.set_bytes_fn != null) return error.TypedComponentCannotRetire;
+        while (pool.dense_entities.items.len > 0) {
+            const entity = pool.dense_entities.items[pool.dense_entities.items.len - 1];
+            _ = try self.removeFromPool(entity, pool);
+        }
+        _ = self.pools.remove(tid);
+        if (self.name_to_type.fetchRemove(pool.name)) |entry| self.allocator.free(entry.key);
+        pool.retired = true;
+        self.schema_epoch +%= 1;
+    }
+
+    /// Opens a read-only query over component ids chosen at runtime. The result owns its entity list
+    /// and must be released with `deinit`. Iteration fails with `error.QuerySchemaInvalid` when a
+    /// named schema is retired or the world's schema epoch no longer matches the plan.
+    pub fn dynamicQuery(self: *World, allocator: std.mem.Allocator, type_ids: []const ComponentTypeId) !DynamicQuery {
+        if (self.despawn_observer_dispatch_depth > 0) return error.QueryDuringDespawnObserver;
+        return DynamicQuery.open(self, allocator, type_ids);
     }
 
     /// Clones `plan.roots`, and their descendants when requested, with the components and relationships the plan
@@ -2388,6 +2479,13 @@ pub fn Query(comptime spec: anytype) type {
     // `.allow = .{T, ...}` lifts the default filter for each listed disabling component, or for visibility
     // gates when it lists `VisibilityGate`, without requiring or excluding anything.
     const allow_types = if (@hasField(@TypeOf(spec), "allow")) spec.allow else .{};
+    comptime {
+        for (write_types) |T| {
+            if (@hasDecl(T, "immutable") and T.immutable) {
+                @compileError("Query cannot write immutable component " ++ @typeName(T) ++ "; read it and replace it with World.set");
+            }
+        }
+    }
     const total_terms = write_types.len + read_types.len;
     const mentioned_types = write_types ++ read_types ++ without_types ++ added_types ++ changed_types ++
         optional_types ++ any_of_types ++ allow_types;
@@ -2988,3 +3086,107 @@ pub fn Query(comptime spec: anytype) type {
         }
     };
 }
+
+/// Read-only join over component schemas selected at runtime.
+///
+/// The plan records the world's schema epoch and the requested type ids. `next` returns
+/// `error.QuerySchemaInvalid` if any of those schemas was retired, so a tool cannot keep reading
+/// bytes of a plugin component after the plugin removed the schema. Rows expose const bytes only.
+pub const DynamicQuery = struct {
+    world: *World,
+    allocator: std.mem.Allocator,
+    type_ids: []ComponentTypeId,
+    entities: []EntityHandle,
+    epoch: u64,
+    cursor: usize = 0,
+    active: bool = true,
+
+    /// One matching entity. Component bytes stay valid until the next structural mutation.
+    pub const Row = struct {
+        query: *DynamicQuery,
+        entity: EntityHandle,
+
+        /// Const bytes of `tid` on this entity, or null when the row's query did not request it or the entity lost it.
+        pub fn read(self: Row, tid: ComponentTypeId) ?[]const u8 {
+            for (self.query.type_ids) |wanted| {
+                if (wanted == tid) return self.query.world.getRawConst(self.entity, tid);
+            }
+            return null;
+        }
+    };
+
+    fn open(world: *World, allocator: std.mem.Allocator, type_ids: []const ComponentTypeId) !DynamicQuery {
+        if (type_ids.len == 0) return error.EmptyDynamicQuery;
+        const owned_ids = try allocator.dupe(ComponentTypeId, type_ids);
+        errdefer allocator.free(owned_ids);
+        for (owned_ids) |tid| {
+            const pool = world.pools.get(tid) orelse return error.ComponentNotRegistered;
+            if (pool.retired) return error.ComponentNotRegistered;
+        }
+        var matched: std.ArrayList(EntityHandle) = .empty;
+        errdefer matched.deinit(allocator);
+        // Drive from the smallest pool so a sparse join does not scan the whole world.
+        var driver = world.pools.get(owned_ids[0]).?;
+        for (owned_ids[1..]) |tid| {
+            const pool = world.pools.get(tid).?;
+            if (pool.dense_entities.items.len < driver.dense_entities.items.len) driver = pool;
+        }
+        for (driver.dense_entities.items) |entity| {
+            if (!world.isAlive(entity)) continue;
+            var matches = true;
+            for (owned_ids) |tid| {
+                if (!world.hasRaw(entity, tid)) {
+                    matches = false;
+                    break;
+                }
+            }
+            if (matches) try matched.append(allocator, entity);
+        }
+        const entities = try matched.toOwnedSlice(allocator);
+        _ = @atomicRmw(u32, &world.active_queries, .Add, 1, .acq_rel);
+        _ = @atomicRmw(u32, &world.dynamic_queries, .Add, 1, .acq_rel);
+        return .{
+            .world = world,
+            .allocator = allocator,
+            .type_ids = owned_ids,
+            .entities = entities,
+            .epoch = world.schema_epoch,
+        };
+    }
+
+    /// Releases the entity list and the type-id copy, and ends the structural-mutation lock.
+    pub fn deinit(self: *DynamicQuery) void {
+        if (!self.active) return;
+        self.active = false;
+        _ = @atomicRmw(u32, &self.world.active_queries, .Sub, 1, .acq_rel);
+        _ = @atomicRmw(u32, &self.world.dynamic_queries, .Sub, 1, .acq_rel);
+        self.allocator.free(self.type_ids);
+        self.allocator.free(self.entities);
+        self.* = undefined;
+    }
+
+    /// Next matching row, or null at the end. Fails with `error.QuerySchemaInvalid` when the plan is stale.
+    pub fn next(self: *DynamicQuery) !?Row {
+        if (!self.active) return error.InactiveQuery;
+        if (self.world.schema_epoch != self.epoch) return error.QuerySchemaInvalid;
+        for (self.type_ids) |tid| {
+            const pool = self.world.pools.get(tid) orelse return error.QuerySchemaInvalid;
+            if (pool.retired) return error.QuerySchemaInvalid;
+        }
+        while (self.cursor < self.entities.len) {
+            const entity = self.entities[self.cursor];
+            self.cursor += 1;
+            if (!self.world.isAlive(entity)) continue;
+            var matches = true;
+            for (self.type_ids) |tid| {
+                if (!self.world.hasRaw(entity, tid)) {
+                    matches = false;
+                    break;
+                }
+            }
+            if (!matches) continue;
+            return .{ .query = self, .entity = entity };
+        }
+        return null;
+    }
+};

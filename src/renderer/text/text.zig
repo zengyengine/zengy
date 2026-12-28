@@ -221,6 +221,90 @@ pub fn glyphUv(ch: u8) UvRect {
     };
 }
 
+/// One laid-out glyph. Measure, draw, cursor, and selection all read this record.
+pub const LayoutGlyph = struct {
+    codepoint: u21,
+    byte_index: usize,
+    x: f32,
+    y: f32,
+    advance: f32,
+};
+
+/// Shared code-point layout for the bitmap atlas. It does not shape, kern, or reorder text.
+pub const TextLayout = struct {
+    glyphs: []LayoutGlyph,
+    size: TextSize,
+    scale: f32,
+
+    pub fn deinit(self: *TextLayout, allocator: std.mem.Allocator) void {
+        allocator.free(self.glyphs);
+        self.* = undefined;
+    }
+
+    /// Byte index of the caret nearest `x` on the line nearest `y`.
+    pub fn cursorAt(self: *const TextLayout, x: f32, y: f32) usize {
+        if (self.glyphs.len == 0) return 0;
+        const line_h = lineAdvance(self.scale);
+        var best = self.glyphs[0].byte_index;
+        var best_dist: f32 = std.math.inf(f32);
+        for (self.glyphs) |glyph| {
+            const mid_y = glyph.y + line_h * 0.5;
+            const dist = @abs(y - mid_y) * 1000.0 + @abs(x - glyph.x);
+            if (dist < best_dist) {
+                best_dist = dist;
+                best = if (x > glyph.x + glyph.advance * 0.5) glyph.byte_index + utf8Len(glyph.codepoint) else glyph.byte_index;
+            }
+        }
+        return best;
+    }
+
+    /// Inclusive-exclusive byte range between two caret positions.
+    pub fn selection(start: usize, end: usize) struct { start: usize, end: usize } {
+        return if (start <= end) .{ .start = start, .end = end } else .{ .start = end, .end = start };
+    }
+};
+
+fn utf8Len(cp: u21) usize {
+    if (cp < 0x80) return 1;
+    if (cp < 0x800) return 2;
+    if (cp < 0x10000) return 3;
+    return 4;
+}
+
+/// Builds the bitmap layout used by `measureText`, `emitTextQuads`, cursor, and selection.
+pub fn layoutText(allocator: std.mem.Allocator, text: []const u8, scale: f32) !TextLayout {
+    const s = if (scale > 0.0) scale else 1.0;
+    const advance = @as(f32, @floatFromInt(GLYPH_W)) * s;
+    const step_y = lineAdvance(s);
+    var glyphs: std.ArrayList(LayoutGlyph) = .empty;
+    errdefer glyphs.deinit(allocator);
+    var x: f32 = 0;
+    var y: f32 = 0;
+    var max_w: f32 = 0;
+    var lines: f32 = 1;
+    var i: usize = 0;
+    while (i < text.len) {
+        const start = i;
+        const cp = nextCodepoint(text, &i);
+        if (cp == '\n') {
+            if (x > max_w) max_w = x;
+            x = 0;
+            y += step_y;
+            lines += 1;
+            continue;
+        }
+        try glyphs.append(allocator, .{ .codepoint = cp, .byte_index = start, .x = x, .y = y, .advance = advance });
+        x += advance;
+    }
+    if (x > max_w) max_w = x;
+    const line_h = @as(f32, @floatFromInt(GLYPH_H)) * s;
+    return .{
+        .glyphs = try glyphs.toOwnedSlice(allocator),
+        .size = .{ .width = max_w, .height = lines * line_h + (lines - 1) * 2.0 * s },
+        .scale = s,
+    };
+}
+
 /// Measures the bounding box of `text` at the given `scale` (1.0 = 8px, 2.0 = 16px).
 pub fn measureText(text: []const u8, scale: f32) TextSize {
     const s = if (scale > 0.0) scale else 1.0;
@@ -229,7 +313,6 @@ pub fn measureText(text: []const u8, scale: f32) TextSize {
     var max_w: f32 = 0;
     var cur_w: f32 = 0;
     var lines: f32 = 1;
-
     var i: usize = 0;
     while (i < text.len) {
         const cp = nextCodepoint(text, &i);
@@ -242,7 +325,6 @@ pub fn measureText(text: []const u8, scale: f32) TextSize {
         }
     }
     if (cur_w > max_w) max_w = cur_w;
-    // Same line pitch as emitTextQuads, so measured and drawn blocks have identical height.
     return .{
         .width = max_w,
         .height = lines * line_h + (lines - 1) * 2.0 * s,
@@ -282,31 +364,21 @@ pub fn emitTextQuads(
     const s = if (scale > 0.0) scale else 1.0;
     const gw = @as(f32, @floatFromInt(GLYPH_W)) * s;
     const gh = @as(f32, @floatFromInt(GLYPH_H)) * s;
-    var cx = x;
-    var cy = y;
-
-    var ti: usize = 0;
-    while (ti < text.len) {
-        const cp = nextCodepoint(text, &ti);
-        if (cp == '\n') {
-            cx = x;
-            cy += gh + 2.0 * s;
-            continue;
-        }
-        if (cp != ' ') {
-            const uv = glyphUv(atlasChar(cp));
-            try out_quads.append(allocator, .{
-                .x = cx,
-                .y = cy,
-                .width = gw,
-                .height = gh,
-                .u0 = uv.u0,
-                .v0 = uv.v0,
-                .u1 = uv.u1,
-                .v1 = uv.v1,
-                .color = color,
-            });
-        }
-        cx += gw;
+    var layout = try layoutText(allocator, text, s);
+    defer layout.deinit(allocator);
+    for (layout.glyphs) |glyph| {
+        if (glyph.codepoint == ' ') continue;
+        const uv = glyphUv(atlasChar(glyph.codepoint));
+        try out_quads.append(allocator, .{
+            .x = x + glyph.x,
+            .y = y + glyph.y,
+            .width = gw,
+            .height = gh,
+            .u0 = uv.u0,
+            .v0 = uv.v0,
+            .u1 = uv.u1,
+            .v1 = uv.v1,
+            .color = color,
+        });
     }
 }

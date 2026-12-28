@@ -46,6 +46,8 @@ pub const normalizeUri = sources.AssetUri.normalize;
 pub const reference = @import("reference.zig");
 /// A05 asset templates instanced into a World (see `template.zig`).
 pub const template = @import("template.zig");
+/// Serializer, destination, and replace policy for a runtime save (see `saver.zig`).
+pub const saver = @import("saver.zig");
 /// A05.4 canonical text cook and validating reader for asset templates (see `template_format.zig`).
 pub const template_format = @import("template_format.zig");
 /// Assets as entities that systems can query (see `entities.zig`).
@@ -3602,9 +3604,16 @@ pub const AssetService = struct {
     /// Cooks the asset behind `handle` and writes the bytes to `path` atomically, creating parent folders. Use it
     /// to keep an asset that a loader generated at run time, so a later run can load it with `loadCookedFile`.
     pub fn saveCookedFile(self: *const AssetService, io: std.Io, handle: AssetHandle, path: []const u8) !void {
-        const bytes = try self.cookAsset(self.allocator, handle);
-        defer self.allocator.free(bytes);
-        try writeFileAtomic(io, path, bytes);
+        const CookJob = struct {
+            service: *const AssetService,
+            handle: AssetHandle,
+            fn serialize(ctx: ?*anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
+                const job: *@This() = @ptrCast(@alignCast(ctx.?));
+                return job.service.cookAsset(allocator, job.handle);
+            }
+        };
+        var job: CookJob = .{ .service = self, .handle = handle };
+        try saver.save(self.allocator, CookJob.serialize, &job, .{ .io = io, .path = path }, .replace);
     }
 
     /// Reads cooked bytes written by `saveCookedFile` and registers them under `uri`. Files larger than `max_bytes`

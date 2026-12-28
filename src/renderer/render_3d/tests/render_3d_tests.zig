@@ -3328,6 +3328,25 @@ test "glTF material conversion preserves normal and occlusion factors" {
     const converted = render_3d.GltfRuntimeBridge.toStandardMaterial(&material);
     try testing.expectApproxEqAbs(@as(f32, 0.35), converted.normal_scale, 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 0.65), converted.ao_strength, 1e-6);
+    try testing.expectEqual(@as(f32, 0), converted.transmission);
+    try testing.expectEqual(@as(f32, 1), converted.specular_factor);
+    try testing.expectEqual(@as(f32, 1), converted.uv_scale[0]);
+}
+
+test "extended material defaults keep the previous surface and decals stay local" {
+    const mat = render_3d.pbr.StandardMaterial{};
+    try testing.expectEqual(@as(f32, 0), mat.transmission);
+    try testing.expectEqual(@as(f32, 0), mat.anisotropy);
+    try testing.expectEqual(@as(f32, 1), mat.specular_factor);
+    try testing.expectEqual(@as(f32, 0), mat.height_scale);
+    try testing.expectEqual(@as(u64, 0), mat.specular_tex);
+    try testing.expectEqual(@as(f32, 1), render_3d.pbr.lightTextureGain(0, 0.2));
+    try testing.expectEqual(@as(f32, 0), render_3d.pbr.decalWeight(.{}, .{ 2, 0, 0 }));
+    try testing.expect(render_3d.pbr.decalWeight(.{}, .{ 0, 0, 0 }) > 0);
+    const base = [3]f32{ 0.2, 0.4, 0.6 };
+    try testing.expectEqual(base, render_3d.pbr.applySurfaceExtension(base, mat, .{ 1, 1, 1 }));
+    try testing.expectEqual([2]f32{ 0.25, 0.5 }, render_3d.pbr.parallaxUv(.{ 0.25, 0.5 }, 0.9, 0, .{ 1, 0 }));
+    try testing.expectEqual([4]f32{ 0.2, 0.4, 0.6, 1 }, render_3d.pbr.applyDecal(.{ 0.2, 0.4, 0.6, 1 }, .{}, .{ 2, 0, 0 }));
 }
 
 test "mesh LOD history keeps free slots under LOD entity churn" {

@@ -100,6 +100,8 @@ pub const FrameBoundaryHook = app.FrameBoundaryHook;
 pub const AppState = app.AppState;
 
 pub const World = world.World;
+/// Read-only runtime query; see `World.dynamicQuery`.
+pub const DynamicQuery = world.DynamicQuery;
 /// Shared visibility gate for entities staged before atomic region activation.
 pub const VisibilityGate = world.VisibilityGate;
 /// Marker component that hides an entity from default queries; see `World.registerDisablingComponent`.
@@ -141,6 +143,8 @@ pub const Transform = animation.Transform;
 
 pub const CommandBuffer = commands.CommandBuffer;
 pub const DelayedCommands = commands.DelayedCommands;
+/// Clock selected by `DelayedCommands.clock` for time delays.
+pub const DelayClock = commands.DelayClock;
 pub const EventBus = events.EventBus;
 pub const EventEnvelope = events.EventEnvelope;
 pub const ObserverRegistry = observers.ObserverRegistry;

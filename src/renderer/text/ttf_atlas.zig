@@ -250,6 +250,36 @@ pub const TtfAtlas = struct {
             pen_x += bc.xadvance * s;
         }
     }
+
+    /// Byte index of the caret nearest `(x, y)` for text laid out like `measureText` and `emitTextQuads`.
+    /// The walk is one glyph per code point, the same layout those two functions use.
+    pub fn cursorAt(self: *const TtfAtlas, text: []const u8, target_px_h: f32, x: f32, y: f32) usize {
+        const s = target_px_h / self.baked_px_h;
+        const line_h = target_px_h * line_spacing;
+        var pen_x: f32 = 0;
+        var line: f32 = 0;
+        var best: usize = 0;
+        var best_dist: f32 = std.math.inf(f32);
+        var i: usize = 0;
+        while (i < text.len) {
+            const start = i;
+            const cp = text_pkg.nextCodepoint(text, &i);
+            if (cp == '\n') {
+                pen_x = 0;
+                line += 1;
+                continue;
+            }
+            const advance = self.glyph(cp).xadvance * s;
+            const mid_y = line * line_h + target_px_h * 0.5;
+            const dist = @abs(y - mid_y) * 1000.0 + @abs(x - pen_x);
+            if (dist < best_dist) {
+                best_dist = dist;
+                best = if (x > pen_x + advance * 0.5) i else start;
+            }
+            pen_x += advance;
+        }
+        return best;
+    }
 };
 
 /// Official Lucide icon codepoints matching `graphics.IconKind` order.
