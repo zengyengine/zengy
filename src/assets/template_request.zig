@@ -157,9 +157,14 @@ pub fn TemplateRequest(comptime T: type) type {
 
         /// Advances the request from the owner thread without waiting. Finished loads are completed, and every slot
         /// whose asset is available takes its lease. Returns the state after the pass. A finished or cancelled
-        /// request is returned unchanged.
+        /// request is returned unchanged. When the task pool cannot run work in the background, each call runs one
+        /// queued task itself; see `engine.TaskPool.pump`.
         pub fn poll(self: *Self) TemplateRequestState {
             if (self.state_value != .pending) return self.state_value;
+
+            for (&self.slots) |*slot| {
+                if (slot.load) |*load| if (load.pump()) break;
+            }
 
             const info = @typeInfo(T).@"struct";
             var waiting = false;

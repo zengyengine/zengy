@@ -14,6 +14,8 @@ const engine = @import("engine");
 
 /// Backend-neutral GPU resource, pipeline and command contract implemented by providers.
 pub const gpu = @import("gpu.zig");
+/// Per-plugin GPU resource scope with reverse-order destruction and explicit device loss.
+pub const extension_resources = @import("extension_resources.zig");
 
 /// Stable module owner identifier used when registering graphics services.
 pub const MODULE_OWNER_ID: u64 = 2002;
@@ -45,6 +47,19 @@ pub const DrawCommand = draw.DrawCommand;
 
 /// Frame renderer extension point (defined in frame.zig).
 pub const frame = @import("frame.zig");
+/// PNG and baseline JPEG decoding to RGBA8 (defined in image_decode.zig).
+pub const image_decode = @import("image_decode.zig");
+/// Compressed and plain textures with mips, KTX2 and DDS files (defined in texture_data.zig).
+pub const texture_data = @import("texture_data.zig");
+/// CPU encoder and decoder for block-compressed formats.
+pub const block_codec = @import("block_codec.zig");
+pub const TextureData = texture_data.TextureData;
+/// Asset processor that cooks PNG and JPEG images into compressed textures (defined in texture_processor.zig).
+pub const texture_processor = @import("texture_processor.zig");
+/// PNG encoding of RGBA8 pixels (defined in image_encode.zig).
+pub const image_encode = @import("image_encode.zig");
+/// Capture of the presented frame to a PNG (defined in screenshot.zig).
+pub const screenshot = @import("screenshot.zig");
 
 /// Shared GPU texture store (defined in textures.zig).
 pub const textures = @import("textures.zig");
@@ -343,6 +358,35 @@ fn stopModule(raw_app: *anyopaque) void {
     _ = app.resources.remove(GraphicsDeviceService);
 }
 
+/// Publishes the live GPU resources of `service` as `gpu/*` metrics when the app has a `MetricsRegistry`.
+/// Device providers call it from their module start and call `MetricsRegistry.unregisterByOwner(owner_id)` in stop.
+pub fn attachMetrics(app: *engine.App, service: *GraphicsDeviceService, owner_id: u64) !void {
+    const registry = app.resources.get(engine.MetricsRegistry) orelse return;
+    try registry.addSource(.{ .context = service, .owner_id = owner_id, .min_interval_s = metrics_interval_s, .sample = sampleMetrics });
+}
+
+/// Providers count their live objects by visiting them, so `sampleMetrics` does not run each frame.
+const metrics_interval_s = 0.25;
+
+fn sampleMetrics(context: *anyopaque, registry: *engine.MetricsRegistry) void {
+    const service: *GraphicsDeviceService = @ptrCast(@alignCast(context));
+    const device = service.gpu_device orelse return;
+    const usage = device.resourceUsage() orelse return;
+    // Metrics registered at run time belong to the application, so they outlive a provider that is replaced.
+    const values = .{
+        .{ "gpu/buffers", .count, usage.buffers },
+        .{ "gpu/buffer_memory", .bytes, usage.buffer_bytes },
+        .{ "gpu/textures", .count, usage.textures },
+        .{ "gpu/texture_memory", .bytes, usage.texture_bytes },
+        .{ "gpu/render_pipelines", .count, usage.render_pipelines },
+        .{ "gpu/compute_pipelines", .count, usage.compute_pipelines },
+        .{ "gpu/bind_groups", .count, usage.bind_groups },
+    };
+    inline for (values) |entry| {
+        if (registry.getOrRegister(.{ .name = entry[0], .unit = entry[1] })) |id| registry.recordCount(id, entry[2]) else |_| {}
+    }
+}
+
 /// Returns the `official.graphics` `engine.Module` descriptor providing `"engine.graphics.device/1"`.
 pub fn module() engine.Module {
     return .{
@@ -394,7 +438,18 @@ pub fn createTextureSrgbRgba8(app: *engine.App, width: u32, height: u32, pixels:
     return service.textures.createRgba8(try service.gpuDevice(), width, height, pixels, true);
 }
 
-/// Destroys a texture created with `createTextureRgba8`/`createTextureSrgbRgba8`.
+/// Uploads the bytes of a KTX2, DDS, PNG or JPEG file. Compressed files keep their mips; PNG and JPEG get a full chain.
+/// `srgb` is true for color (albedo, emissive) and false for data (normals, roughness, UI).
+pub fn createTextureFromImage(app: *engine.App, bytes: []const u8, srgb: bool) !TextureId {
+    const service = try serviceOf(app);
+    const device = try service.gpuDevice();
+    if (texture_data.isContainer(bytes)) return service.textures.createFromContainer(device, bytes, srgb);
+    const image = try image_decode.decodeImage(app.allocator, bytes);
+    defer image.deinit(app.allocator);
+    return service.textures.createRgba8(device, image.width, image.height, image.pixels, srgb);
+}
+
+/// Destroys a texture created with one of the functions above.
 pub fn destroyTexture(app: *engine.App, id: TextureId) void {
     const service = serviceOf(app) catch return;
     service.destroyTexture(id);

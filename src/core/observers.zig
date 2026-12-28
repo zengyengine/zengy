@@ -22,6 +22,12 @@ pub fn ObserverFn(comptime T: type) type {
     return *const fn (context: *ObserverContext, event: *const T) anyerror!void;
 }
 
+/// Optional gate checked before an observer callback. Returning false skips that observer for this trigger.
+/// It sees the same runtime handles as the callback, so it can read resources.
+pub fn ObserverCondition(comptime T: type) type {
+    return *const fn (runtime: ObserverRuntimeContext, event: *const T) bool;
+}
+
 /// Runtime handles borrowed by observers triggered inside a scheduled system.
 pub const ObserverRuntimeContext = struct {
     world: ?*world_mod.World = null,
@@ -100,7 +106,7 @@ const ObserverRecord = struct {
     type_id: ObserverTypeId,
     type_name: []const u8,
     state: *anyopaque,
-    invoke: *const fn (*anyopaque, *ObserverRegistry, ObserverId, *const anyopaque, ObserverRuntimeContext) anyerror!void,
+    invoke: *const fn (*anyopaque, *ObserverRegistry, ObserverId, *const anyopaque, ObserverRuntimeContext) anyerror!bool,
     destroy: *const fn (std.mem.Allocator, *anyopaque) void,
     pending_remove: bool = false,
 };
@@ -108,18 +114,23 @@ const ObserverRecord = struct {
 fn ObserverState(comptime T: type) type {
     return struct {
         callback: ObserverFn(T),
+        condition: ?ObserverCondition(T),
         owner_id: u64,
         user_data: ?*anyopaque,
 
+        /// Returns true when the callback ran, so `trigger` counts only observers that were invoked.
         fn invoke(
             raw: *anyopaque,
             registry: *ObserverRegistry,
             observer_id: ObserverId,
             raw_event: *const anyopaque,
             runtime: ObserverRuntimeContext,
-        ) anyerror!void {
+        ) anyerror!bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const event: *const T = @ptrCast(@alignCast(raw_event));
+            if (self.condition) |condition| {
+                if (!condition(runtime, event)) return false;
+            }
             var context = ObserverContext{
                 .registry = registry,
                 .observer_id = observer_id,
@@ -128,6 +139,7 @@ fn ObserverState(comptime T: type) type {
                 .runtime = runtime,
             };
             try self.callback(&context, event);
+            return true;
         }
 
         fn destroy(allocator: std.mem.Allocator, raw: *anyopaque) void {
@@ -139,6 +151,7 @@ fn ObserverState(comptime T: type) type {
 /// Synchronous typed observer registry with deterministic order and lifecycle-safe removal.
 pub const ObserverRegistry = struct {
     allocator: std.mem.Allocator,
+    /// In no particular order: removal moves the last record into the hole. `by_type` holds the dispatch order.
     records: std.ArrayList(ObserverRecord) = .empty,
     by_type: std.AutoHashMapUnmanaged(ObserverTypeId, std.ArrayListUnmanaged(ObserverId)) = .empty,
     record_positions: std.AutoHashMapUnmanaged(ObserverId, usize) = .empty,
@@ -165,6 +178,18 @@ pub const ObserverRegistry = struct {
         self: *ObserverRegistry,
         comptime T: type,
         owner_id: u64,
+        callback: ObserverFn(T),
+        user_data: ?*anyopaque,
+    ) !ObserverId {
+        return self.subscribeWhen(T, owner_id, null, callback, user_data);
+    }
+
+    /// Like `subscribe`, but the callback runs only when `condition` returns true for the trigger.
+    pub fn subscribeWhen(
+        self: *ObserverRegistry,
+        comptime T: type,
+        owner_id: u64,
+        condition: ?ObserverCondition(T),
         callback: ObserverFn(T),
         user_data: ?*anyopaque,
     ) !ObserverId {
@@ -196,7 +221,7 @@ pub const ObserverRegistry = struct {
 
         const state = try self.allocator.create(ObserverState(T));
         errdefer self.allocator.destroy(state);
-        state.* = .{ .callback = callback, .owner_id = owner_id, .user_data = user_data };
+        state.* = .{ .callback = callback, .condition = condition, .owner_id = owner_id, .user_data = user_data };
         self.records.appendAssumeCapacity(.{
             .id = id,
             .owner_id = owner_id,
@@ -235,14 +260,13 @@ pub const ObserverRegistry = struct {
             }
             return removed;
         }
-        var index: usize = 0;
-        while (index < self.records.items.len) {
-            if (self.records.items[index].owner_id == owner_id) {
-                self.removeAt(index);
-                removed += 1;
-            } else {
-                index += 1;
-            }
+        // From the back, so `removeAt` moves only records that were already checked.
+        var index = self.records.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (self.records.items[index].owner_id != owner_id) continue;
+            self.removeAt(index);
+            removed += 1;
         }
         return removed;
     }
@@ -293,8 +317,7 @@ pub const ObserverRegistry = struct {
             const record = self.records.items[record_index];
             if (record.pending_remove) continue;
             if (!std.mem.eql(u8, record.type_name, type_name)) return error.ObserverTypeIdCollision;
-            try record.invoke(record.state, self, record.id, event, runtime);
-            called += 1;
+            if (try record.invoke(record.state, self, record.id, event, runtime)) called += 1;
         }
         return called;
     }
@@ -305,15 +328,12 @@ pub const ObserverRegistry = struct {
     }
 
     fn removeAt(self: *ObserverRegistry, index: usize) void {
-        const record = self.records.orderedRemove(index);
+        const record = self.records.swapRemove(index);
         _ = self.record_positions.remove(record.id);
-        for (self.records.items[index..], index..) |shifted, shifted_index| {
-            self.record_positions.getPtr(shifted.id).?.* = shifted_index;
-        }
+        if (index < self.records.items.len) self.record_positions.getPtr(self.records.items[index].id).?.* = index;
         const ids = self.by_type.getPtr(record.type_id).?;
-        var id_index: usize = 0;
-        while (id_index < ids.items.len and ids.items[id_index] != record.id) : (id_index += 1) {}
-        std.debug.assert(id_index < ids.items.len);
+        // Ids only grow and are appended, so each list is sorted.
+        const id_index = std.sort.binarySearch(ObserverId, ids.items, record.id, compareIds).?;
         _ = ids.orderedRemove(id_index);
         if (ids.items.len == 0) {
             ids.deinit(self.allocator);
@@ -322,14 +342,15 @@ pub const ObserverRegistry = struct {
         record.destroy(self.allocator, record.state);
     }
 
+    fn compareIds(wanted: ObserverId, id: ObserverId) std.math.Order {
+        return std.math.order(wanted, id);
+    }
+
     fn sweepTombstones(self: *ObserverRegistry) void {
-        var index: usize = 0;
-        while (index < self.records.items.len) {
-            if (self.records.items[index].pending_remove) {
-                self.removeAt(index);
-            } else {
-                index += 1;
-            }
+        var index = self.records.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (self.records.items[index].pending_remove) self.removeAt(index);
         }
     }
 

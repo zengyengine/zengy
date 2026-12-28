@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "base": "dark",
+  "accent": "#d9822b",
+  "custom": {
+    "brand": "#ff9f43"
+  },
+  "metrics": {
+    "corner_radius": 5,
+    "spacing": 1.1
+  },
+  "tokens": {
+    "slider_bar": "$brand"
+  },
+  "styles": {
+    "button": {
+      "border_width": 1,
+      "hover": { "border": "$brand" }
+    }
+  }
+}

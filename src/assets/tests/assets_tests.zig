@@ -2050,3 +2050,72 @@ test "ZG-036: readiness uses sparse map branch above dense threshold and handles
     try svc.assets.items[dag[1].index].dependencies.append(failing.allocator(), root);
     try testing.expect(!svc.isLoadedWithDependencies(root));
 }
+
+const SaveVec2 = struct { x: u32, y: u32 };
+
+const SaveVec2Codec = struct {
+    fn encode(allocator: std.mem.Allocator, raw: *const anyopaque) anyerror![]u8 {
+        const v: *const SaveVec2 = @ptrCast(@alignCast(raw));
+        var out: [8]u8 = undefined;
+        std.mem.writeInt(u32, out[0..4], v.x, .little);
+        std.mem.writeInt(u32, out[4..8], v.y, .little);
+        return allocator.dupe(u8, &out);
+    }
+    fn decode(allocator: std.mem.Allocator, bytes: []const u8) anyerror!*anyopaque {
+        if (bytes.len != 8) return error.InvalidSaveVec2;
+        const v = try allocator.create(SaveVec2);
+        v.* = .{ .x = std.mem.readInt(u32, bytes[0..4], .little), .y = std.mem.readInt(u32, bytes[4..8], .little) };
+        return @ptrCast(v);
+    }
+    fn destroy(allocator: std.mem.Allocator, raw: *anyopaque) void {
+        allocator.destroy(@as(*SaveVec2, @ptrCast(@alignCast(raw))));
+    }
+};
+
+test "a generated asset is cooked to a file and loaded back by a later run" {
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    const path = try std.fs.path.join(testing.allocator, &.{ ".zig-cache/tmp", &temp.sub_path, "generated", "gen.zast" });
+    defer testing.allocator.free(path);
+    const missing = try std.fs.path.join(testing.allocator, &.{ ".zig-cache/tmp", &temp.sub_path, "generated", "missing.zast" });
+    defer testing.allocator.free(missing);
+
+    const GenLoader = struct {
+        fn load(ctx: *assets.AssetLoadContext, _: []const u8) !void {
+            try ctx.setPrimaryTyped(SaveVec2, "typed/save_vec2", .{ .x = 12, .y = 34 });
+        }
+    };
+    const vtable = assets.AssetLoaderVTable{ .load = GenLoader.load };
+    const codec = assets.AssetCodec{
+        .id = "save_vec2.codec",
+        .type_id = std.hash.Wyhash.hash(0, @typeName(SaveVec2)),
+        .type_name = @typeName(SaveVec2),
+        .kind = "typed/save_vec2",
+        .encode = SaveVec2Codec.encode,
+        .decode = SaveVec2Codec.decode,
+        .destroy = SaveVec2Codec.destroy,
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("gen.v2", "x");
+
+    var first = assets.AssetService.init(testing.allocator);
+    defer first.deinit();
+    try first.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try first.registerLoader(.{ .id = "gen", .extension = ".v2", .vtable = &vtable });
+    try first.registerCodec(codec);
+    const generated = try first.loadUri("memory://gen.v2");
+    try first.saveCookedFile(testing.io, generated, path);
+
+    // A second service with only the codec registered reads the saved file, without the loader or the source.
+    var second = assets.AssetService.init(testing.allocator);
+    defer second.deinit();
+    try second.registerCodec(codec);
+    const loaded = try second.loadCookedFile(testing.io, "memory://gen.zast", path, 1 << 20);
+    const value = second.getTyped(SaveVec2, loaded).?;
+    try testing.expectEqual(@as(u32, 12), value.x);
+    try testing.expectEqual(@as(u32, 34), value.y);
+
+    try testing.expectError(error.FileNotFound, second.loadCookedFile(testing.io, "memory://gone.zast", missing, 1 << 20));
+}

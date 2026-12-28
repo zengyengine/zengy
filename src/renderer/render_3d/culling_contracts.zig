@@ -83,6 +83,9 @@ pub const DrawRouting = enum(u8) {
 pub const CullingConfig = struct {
     /// Master feature gate. When `false`, execution always resolves to `.cpu_fallback`.
     enabled: bool = false,
+    /// Builds the per-camera plan on the CPU even while `enabled` is `false`, for tools and tests that read it.
+    /// Without either flag extraction records no candidates, because nothing consumes them.
+    plan_when_disabled: bool = false,
     /// Maximum candidate draws per camera before falling back to CPU culling.
     max_candidates_per_camera: u32 = default_max_candidates_per_camera,
     /// Maximum indirect bins per camera before falling back to CPU culling.
@@ -93,6 +96,11 @@ pub const CullingConfig = struct {
     allow_custom_material_gpu_culling: bool = false,
     /// True when an active screen-space transport pass requires non-batched CPU submission.
     screen_transport_active: bool = false,
+
+    /// Returns whether extraction must record candidates and shadow casters and build a plan for each camera.
+    pub fn needsPlan(self: CullingConfig) bool {
+        return self.enabled or self.plan_when_disabled;
+    }
 };
 
 /// Adapter capabilities queried from the active GPU device (or zeroed in headless builds).

@@ -101,21 +101,7 @@ fn render2DSystem(ctx: *engine.SystemContext) !void {
         .{ .clear = .{ .r = 0.06, .g = 0.08, .b = 0.12, .a = 1.0 } },
     });
 
-    for (frame.items.items) |item| {
-        try draw_2d.queueTexturedQuad(st.app, .{
-            .x = item.screen_x * dpi,
-            .y = item.screen_y * dpi,
-            .width = item.screen_w * dpi,
-            .height = item.screen_h * dpi,
-            .rotation_rad = item.rotation_rad,
-            .u0 = item.uv_min[0],
-            .v0 = item.uv_min[1],
-            .u1 = item.uv_max[0],
-            .v1 = item.uv_max[1],
-            .color = item.color,
-            .texture = item.texture_id,
-        });
-    }
+    try draw_2d.queueSprites(st.app, frame.items.items, dpi);
 
     _ = try st.gfx.present(st.rt);
 }
@@ -177,6 +163,16 @@ pub fn main() !void {
     }
     const checker_tex = try graphics.createTextureRgba8(&app, 32, 32, &tex_pixels);
 
+    // The orbiter's material keeps the default sprite color and adds diagonal stripes in the material tint.
+    const stripes: u64 = 1;
+    const r2d = draw_2d.rendererOf(&app) orelse return error.Render2DNotRegistered;
+    try r2d.registerMaterialExtension(stripes,
+        \\fn extend_fragment(color: vec4<f32>, in: VsOut) -> vec4<f32> {
+        \\    let stripe = step(0.5, fract((in.uv.x + in.uv.y) * material.params.x));
+        \\    return vec4<f32>(mix(color.rgb, material.tint.rgb, stripe * material.tint.a), color.a);
+        \\}
+    , .alpha);
+
     const cam = try app.world.spawn();
     try app.world.set(cam, camera.Camera, .{});
     try app.world.set(cam, camera.CameraPose, .{ .position = .{ 0.0, 0.0, 0.0 } });
@@ -199,6 +195,9 @@ pub fn main() !void {
         .color = .{ .r = 0.25, .g = 0.85, .b = 0.65, .a = 0.85 },
         .texture_id = checker_tex,
         .layer = 2,
+        .material_id = stripes,
+        .material_params = .{ 4.0, 0, 0, 0 },
+        .material_tint = .{ .r = 1.0, .g = 0.9, .b = 0.35, .a = 0.6 },
     });
 
     try app.resources.insert(Demo2DState, .{

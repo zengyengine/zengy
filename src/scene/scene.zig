@@ -22,6 +22,9 @@ pub const authoring = @import("authoring.zig");
 /// Scene composition IR (A06): builder, patches, validation, fingerprint and lowering into a World.
 pub const composition = @import("composition/composition.zig");
 
+/// Reports the entities of a spawned scene as ready, children first (see `ready.zig`).
+pub const ready = @import("ready.zig");
+
 /// Skeletal skinning components and joint matrix palette computation (see `skin.zig`).
 pub const skin = @import("skin.zig");
 

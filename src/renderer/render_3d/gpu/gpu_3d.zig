@@ -13,7 +13,9 @@ const dev_tools = @import("dev_tools");
 const prism = @import("prism");
 
 pub const renderer = @import("renderer.zig");
-pub const image_decode = @import("image_decode.zig");
+pub const image_decode = graphics.image_decode;
+pub const hdr_decode = @import("hdr_decode.zig");
+pub const image_encode = graphics.image_encode;
 pub const pbr_gpu = @import("pbr/gpu.zig");
 pub const pbr_renderer = @import("pbr/renderer.zig");
 pub const PbrRenderer = pbr_renderer.PbrRenderer;
@@ -168,7 +170,13 @@ pub const GltfGpuAdapter = struct {
             return 0;
         };
 
-        const decoded = image_decode.decodeImage(self.graphics_svc.textures.allocator, bytes) catch |err| {
+        if (graphics.texture_data.isContainer(bytes)) {
+            return self.graphics_svc.textures.createFromContainer(device, bytes, is_srgb) catch |err| {
+                std.log.warn("Failed to load compressed glTF image (name={s}, uri={s}): {s}", .{ img.name orelse "<unnamed>", img.uri orelse "<embedded>", @errorName(err) });
+                return 0;
+            };
+        }
+        const decoded = hdr_decode.decodeImageForUpload(self.graphics_svc.textures.allocator, bytes) catch |err| {
             std.log.warn(
                 "Failed to decode glTF image (name={s}, mime={s}, uri={s}, color_space={s}): {s}",
                 .{
@@ -221,33 +229,51 @@ fn buildModule(raw_app: *anyopaque) !void {
     errdefer _ = app.resources.remove(GltfGpuAdapter);
 }
 
-fn profilerBegin(ctx: *anyopaque) void {
-    const prof: *dev_tools.FrameProfilerService = @ptrCast(@alignCast(ctx));
-    prof.beginFrame(0);
-}
+/// Forwards GPU timings to the consumers the app has: pass totals to `FrameProfilerService`, single passes to
+/// `engine.Profiler`.
+const TimingBridge = struct {
+    totals: ?*dev_tools.FrameProfilerService,
+    spans: ?*engine.Profiler,
 
-fn profilerRecord(ctx: *anyopaque, name: []const u8, category: pbr_renderer.TimingCategory, duration_ns: u64) void {
-    const prof: *dev_tools.FrameProfilerService = @ptrCast(@alignCast(ctx));
-    // The categories share their names with the profiler's, so the mapping cannot drift silently.
-    const mapped = std.meta.stringToEnum(dev_tools.PassCategory, @tagName(category)) orelse .other;
-    prof.recordPass(name, mapped, duration_ns);
-}
+    fn from(ctx: *anyopaque) *TimingBridge {
+        return @ptrCast(@alignCast(ctx));
+    }
 
-fn profilerEnd(ctx: *anyopaque, frame_ns: u64) void {
-    const prof: *dev_tools.FrameProfilerService = @ptrCast(@alignCast(ctx));
-    prof.endFrame(frame_ns);
-}
+    fn sink(self: *TimingBridge) pbr_renderer.TimingSink {
+        return .{ .ctx = self, .begin_frame = begin, .record = record, .end_frame = end, .submission = submission, .pass = pass };
+    }
 
-fn profilerSubmission(ctx: *anyopaque, stats: pbr_renderer.SubmissionStats) void {
-    const prof: *dev_tools.FrameProfilerService = @ptrCast(@alignCast(ctx));
-    prof.submission = .{
-        .visible_objects = stats.visible_objects,
-        .recorded_draw_calls = stats.recorded_draw_calls,
-        .instanced_batches = stats.instanced_batches,
-        .instanced_objects = stats.instanced_objects,
-        .instance_buffer_bytes = stats.instance_buffer_bytes,
-    };
-}
+    fn begin(ctx: *anyopaque) void {
+        if (from(ctx).totals) |prof| prof.beginFrame(0);
+    }
+
+    fn record(ctx: *anyopaque, name: []const u8, category: pbr_renderer.TimingCategory, duration_ns: u64) void {
+        const prof = from(ctx).totals orelse return;
+        // The categories share their names with the profiler's, so the mapping cannot drift silently.
+        const mapped = std.meta.stringToEnum(dev_tools.PassCategory, @tagName(category)) orelse .other;
+        prof.recordPass(name, mapped, duration_ns);
+    }
+
+    fn end(ctx: *anyopaque, frame_ns: u64) void {
+        if (from(ctx).totals) |prof| prof.endFrame(frame_ns);
+    }
+
+    fn submission(ctx: *anyopaque, stats: pbr_renderer.SubmissionStats) void {
+        const prof = from(ctx).totals orelse return;
+        prof.submission = .{
+            .visible_objects = stats.visible_objects,
+            .recorded_draw_calls = stats.recorded_draw_calls,
+            .submitted_triangles = stats.submitted_triangles,
+            .instanced_batches = stats.instanced_batches,
+            .instanced_objects = stats.instanced_objects,
+            .instance_buffer_bytes = stats.instance_buffer_bytes,
+        };
+    }
+
+    fn pass(ctx: *anyopaque, label: []const u8, category: pbr_renderer.TimingCategory, offset_ns: u64, duration_ns: u64) void {
+        if (from(ctx).spans) |profiler| profiler.recordGpuSpan(label, @tagName(category), offset_ns, duration_ns);
+    }
+};
 
 fn prismBeginFrame(ctx: ?*anyopaque, epoch: u64) !void {
     const pbr: *PbrRenderer = @ptrCast(@alignCast(ctx.?));
@@ -280,14 +306,13 @@ fn startModule(raw_app: *anyopaque) !void {
     }
     if (app.resources.get(PbrRenderer)) |pbr| {
         pbr.setMaterialRegistry(app.resources.get(render_3d.pbr.MaterialRegistry));
-        if (app.resources.get(dev_tools.FrameProfilerService)) |prof| {
-            pbr.setTimingSink(.{
-                .ctx = prof,
-                .begin_frame = profilerBegin,
-                .record = profilerRecord,
-                .end_frame = profilerEnd,
-                .submission = profilerSubmission,
-            });
+        const bridge: TimingBridge = .{
+            .totals = app.resources.get(dev_tools.FrameProfilerService),
+            .spans = app.resources.get(engine.Profiler),
+        };
+        if (bridge.totals != null or bridge.spans != null) {
+            try app.resources.insert(TimingBridge, bridge);
+            pbr.setTimingSink(app.resources.get(TimingBridge).?.sink());
         }
     }
     // The PBR renderer consumes Prism's compiled schedule at each live recording group. Capabilities describe what
@@ -325,6 +350,7 @@ fn stopModule(raw_app: *anyopaque) void {
     if (app.resources.get(render_3d.Render3DService)) |frontend| frontend.setPbrBackend(null);
     if (app.resources.get(PbrRenderer)) |pbr| {
         pbr.setTimingSink(null);
+        _ = app.resources.remove(TimingBridge);
         pbr.setShaderBufferRegistry(null);
         pbr.setMaterialRegistry(null);
     }
@@ -384,6 +410,8 @@ pub fn queueMeshDraw(app: *engine.App, mesh: MeshHandle, mvp: [16]f32, color: [4
 test "public API compiles" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(image_decode);
+    std.testing.refAllDecls(hdr_decode);
+    std.testing.refAllDecls(image_encode);
     std.testing.refAllDecls(renderer);
     // Force analysis of the PBR GPU graph so type errors surface even before the renderer uses it.
     std.testing.refAllDecls(pbr_gpu);

@@ -384,3 +384,62 @@ test "watering two beds shares one source with independent spatial voices" {
     try testing.expect(service.unloadSource(source));
     try testing.expectEqual(@as(usize, 0), backend.active_sources);
 }
+
+const VoiceFeed = audio.voice_feed.VoiceFeed;
+
+test "VoiceFeed hands out whole frames in blocks and ends once" {
+    // Two bytes of an incomplete frame at the end.
+    var feed: VoiceFeed = .init("aaaabbbbccccdd", 4, false);
+    try testing.expectEqualStrings("aaaa", feed.next(7));
+    try testing.expectEqualStrings("", feed.next(3));
+    try testing.expect(!feed.atEnd());
+    try testing.expectEqualStrings("bbbbcccc", feed.next(100));
+    try testing.expect(feed.atEnd());
+    try testing.expectEqualStrings("", feed.next(100));
+
+    var empty: VoiceFeed = .init("dd", 4, true);
+    try testing.expect(empty.atEnd());
+    try testing.expectEqualStrings("", empty.next(100));
+}
+
+test "VoiceFeed loops without a gap at the seam" {
+    var feed: VoiceFeed = .init("aabbcc", 2, true);
+    try testing.expectEqualStrings("aabb", feed.next(4));
+    try testing.expectEqualStrings("cc", feed.next(4));
+    try testing.expect(!feed.atEnd());
+    try testing.expectEqualStrings("aabb", feed.next(4));
+}
+
+test "SilentClock moves a voice in real time, wraps loops and keeps fractions" {
+    const samples: [100]u8 = @splat(0);
+    const SilentClock = audio.voice_feed.SilentClock;
+    // 50 frames per second in steps that are not whole frames.
+    var feed: VoiceFeed = .init(&samples, 2, false);
+    var clock: SilentClock = .init(0);
+    for (1..100) |step| clock.advance(&feed, step * 5 * std.time.ns_per_ms, 50);
+    try testing.expectEqual(@as(usize, 24 * 2), feed.offset);
+    clock.advance(&feed, 10 * std.time.ns_per_s, 50);
+    try testing.expect(feed.atEnd());
+
+    var loop: VoiceFeed = .init(&samples, 2, true);
+    clock = .init(0);
+    clock.advance(&loop, 2100 * std.time.ns_per_ms, 50);
+    try testing.expectEqual(@as(usize, 5 * 2), loop.offset);
+    clock.advance(&loop, std.math.maxInt(u64), 1e30);
+    try testing.expect(!loop.atEnd());
+}
+
+test "DeviceRetry waits longer after each expensive failure" {
+    const s = std.time.ns_per_s;
+    var retry: audio.voice_feed.DeviceRetry = .init(0);
+    try testing.expect(!retry.due(s));
+    try testing.expect(retry.due(2 * s));
+    retry.failed(2 * s, false);
+    try testing.expect(!retry.due(5 * s));
+    try testing.expect(retry.due(6 * s));
+    for (0..10) |_| retry.failed(0, false);
+    try testing.expect(!retry.due(31 * s));
+    try testing.expect(retry.due(32 * s));
+    retry.failed(40 * s, true);
+    try testing.expect(retry.due(42 * s));
+}

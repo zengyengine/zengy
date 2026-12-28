@@ -18,6 +18,12 @@ pub fn run(allocator: std.mem.Allocator) !void {
     _ = try ui_plume.controls.inputs.slider(&ctx.rt.tree, &ctx.widgets, &th, grp.body, .{ .value = 40, .min = 0, .max = 100 });
     _ = try ui_plume.display.label(&ctx.rt.tree, grp.body, &th, .highest, "Ready", .dim);
 
+    const Mode = enum { move, rotate, scale };
+    _ = try ui_plume.controls.editor.enumSelector(Mode, &ctx.rt.tree, &ctx.widgets, &th, grp.body, .move, "mode", .highest);
+    var tabs = try ui_plume.controls.layout.tabView(&ctx.rt.tree, &ctx.widgets, &th, grp.body, &.{ "Scene", "Game" }, 0, "view", .highest);
+    _ = try ui_plume.controls.layout.addTabCloseButton(&ctx.rt.tree, &ctx.widgets, &th, &tabs, 1);
+    try ui_plume.controls.layout.enableTabReorder(&ctx.widgets, &tabs);
+
     ctx.step(1.0 / 60.0);
     _ = try ctx.paint();
     try ctx.assertCommandsNonEmpty();

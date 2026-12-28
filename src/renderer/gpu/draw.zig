@@ -116,6 +116,8 @@ pub const DrawCommand = union(enum) {
         border_widths: [4]f32 = .{ 0, 0, 0, 0 },
         /// Corner radii in logical pixels: top_left, top_right, bottom_right, bottom_left.
         corner_radii: [4]f32 = .{ 0, 0, 0, 0 },
+        /// Vertical radii of elliptical corners; `corner_radii` are then the horizontal ones. Null gives circles.
+        corner_radii_y: ?[4]f32 = null,
         material_id: u64 = 0,
         material_params: [4]f32 = .{ 0, 0, 0, 0 },
         material_tint: Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
@@ -133,6 +135,8 @@ pub const DrawCommand = union(enum) {
             .{ .r = 0, .g = 0, .b = 0, .a = 1 },
         },
         corner_radii: [4]f32 = .{ 0, 0, 0, 0 },
+        /// Vertical radii of elliptical corners; `corner_radii` are then the horizontal ones. Null gives circles.
+        corner_radii_y: ?[4]f32 = null,
     },
     color_wheel: struct {
         x: f32,

@@ -25,8 +25,10 @@ const observers_mod = @import("observers.zig");
 const resources_mod = @import("resources.zig");
 const service_mod = @import("service_registry.zig");
 const module_mod = @import("module_registry.zig");
+const introspection_mod = @import("introspection.zig");
 const reflection_mod = @import("reflection.zig");
 const diagnostics_mod = @import("diagnostics.zig");
+const metrics_mod = @import("metrics.zig");
 const sub_app_mod = @import("sub_app.zig");
 const time_mod = @import("time.zig");
 const abi_mod = @import("abi.zig");
@@ -76,9 +78,16 @@ pub const AppConfig = struct {
     enable_parallel: bool = false,
     /// Optional worker limit when `enable_parallel` is true (`null` uses default CPU-scaled limit).
     parallel_threads: ?usize = null,
-    /// Maximum inline event-buffer storage used by one parallel system batch before it falls back
-    /// to serial execution. Dynamically allocated event payload bytes are excluded from this budget.
+    /// Maximum inline event-buffer storage of the systems that run at once. A batch that needs more is split into
+    /// smaller parallel groups. A system needs twice `event_queue_capacity` slots, about 0.5 MiB at the default
+    /// capacity; when two systems do not fit (from about 16,000 slots with the default budget) execution is serial, so
+    /// raise the budget together with a very large queue. Dynamically allocated event payload bytes are excluded.
     parallel_event_buffer_budget_bytes: usize = scheduler_mod.Scheduler.default_parallel_event_buffer_budget_bytes,
+    /// Decides whether a system error stops the frame; null stops it (see `scheduler.SystemErrorHandler`).
+    system_error_handler: ?scheduler_mod.SystemErrorHandler = null,
+    /// Test aid: runs systems that no constraint orders in a random order drawn from this seed. Null keeps registration
+    /// order. See `Scheduler.setOrderSeed`.
+    system_order_seed: ?u64 = null,
 };
 
 /// Options for `App.runSchedule`.
@@ -96,6 +105,16 @@ const PluginCleanup = struct {
     fn run(self: PluginCleanup) void {
         self.callback(self.context, self.owner_id);
     }
+};
+
+/// Work that must change the world or resources from outside the schedule, such as edits that arrived from a tool.
+pub const FrameBoundaryHook = struct {
+    /// The hook is removed with this owner. Zero is the application.
+    owner_id: u64 = 0,
+    context: *anyopaque,
+    /// Runs on the app's thread at the start of `tick` and `tickFixed`, before any system. Systems are not executing,
+    /// so the world may be changed directly. It must not tick or shut down the app.
+    run: *const fn (context: *anyopaque, app: *App) void,
 };
 
 const PluginRegistration = struct {
@@ -225,6 +244,8 @@ pub const App = struct {
     services: service_mod.ServiceRegistry,
     modules: module_mod.ModuleRegistry,
     types: reflection_mod.TypeRegistry,
+    /// Reflected components and resources by name, for tools. See `core/introspection.zig`.
+    introspection: introspection_mod.Registry,
     /// Child containers created with `createSubApp`. Destroyed first in `deinit`.
     sub_apps: sub_app_mod.Registry,
     /// Read-only metadata blobs that children may attach. Freed after `sub_apps` in `deinit`.
@@ -234,6 +255,10 @@ pub const App = struct {
     active_plugin_owner_id: u64 = 0,
     active_plugin_hook_phase: PluginHookPhase = .none,
     plugin_cleanups: std.ArrayList(PluginCleanup) = .empty,
+    /// Run in registration order. Change it with `addFrameBoundaryHook` and `removeFrameBoundaryHooks`.
+    frame_hooks: std.ArrayList(FrameBoundaryHook) = .empty,
+    /// Index of the hook that `runFrameBoundary` runs next. Removals move it along with the list.
+    next_frame_hook: usize = 0,
     pending_system_overrides: std.ArrayList(PendingSystemOverride) = .empty,
     plugin_registrations: std.ArrayList(PluginRegistration) = .empty,
     /// One entry per registered message channel type, advanced after every `tick`.
@@ -250,6 +275,8 @@ pub const App = struct {
         sched.fixed_dt = config.fixed_dt;
         sched.max_fixed_steps = config.max_fixed_steps;
         sched.parallel_event_buffer_budget_bytes = config.parallel_event_buffer_budget_bytes;
+        sched.error_handler = config.system_error_handler;
+        sched.order_seed = config.system_order_seed;
 
         return .{
             .allocator = allocator,
@@ -264,6 +291,7 @@ pub const App = struct {
             .services = service_mod.ServiceRegistry.init(allocator),
             .modules = module_mod.ModuleRegistry.init(allocator),
             .types = reflection_mod.TypeRegistry.init(allocator),
+            .introspection = introspection_mod.Registry.init(allocator),
             .sub_apps = sub_app_mod.Registry.init(allocator),
             .shared_metadata = sub_app_mod.SharedMetadataRegistry.init(allocator),
             .diagnostics = diagnostics_mod.Diagnostics.init(allocator, config.log_capacity),
@@ -291,12 +319,14 @@ pub const App = struct {
         self.deinitPluginHost();
         self.modules.deinit();
         self.plugin_cleanups.deinit(self.allocator);
+        self.frame_hooks.deinit(self.allocator);
         self.clearPendingSystemOverrides();
         self.pending_system_overrides.deinit(self.allocator);
         self.plugin_registrations.deinit(self.allocator);
         self.message_advancers.deinit(self.allocator);
         self.services.deinit();
         self.types.deinit();
+        self.introspection.deinit();
         self.observers.deinit();
         self.resources.deinit();
         self.events.deinit();
@@ -611,6 +641,9 @@ pub const App = struct {
         _ = self.events.unsubscribeByOwner(owner_id);
         _ = self.observers.unsubscribeByOwner(owner_id);
         _ = self.types.unregisterByOwner(owner_id);
+        _ = self.introspection.unregisterByOwner(owner_id);
+        _ = self.removeFrameBoundaryHooks(owner_id);
+        if (self.resources.get(metrics_mod.MetricsRegistry)) |registry| _ = registry.unregisterByOwner(owner_id);
         var i = self.plugin_cleanups.items.len;
         while (i > 0) {
             i -= 1;
@@ -650,6 +683,68 @@ pub const App = struct {
         });
     }
 
+    /// Adds a hook that runs before every frame. `hook.context` must stay valid until the hook is removed. Without an
+    /// owner, a hook added while a plugin is built or started belongs to that plugin.
+    pub fn addFrameBoundaryHook(self: *App, hook: FrameBoundaryHook) !void {
+        var owned = hook;
+        if (owned.owner_id == 0) owned.owner_id = self.active_plugin_owner_id;
+        try self.frame_hooks.append(self.allocator, owned);
+    }
+
+    /// Removes the hooks of one owner and returns how many there were. Zero is ignored.
+    pub fn removeFrameBoundaryHooks(self: *App, owner_id: u64) usize {
+        if (owner_id == 0) return 0;
+        const before = self.frame_hooks.items.len;
+        var i = before;
+        while (i > 0) {
+            i -= 1;
+            if (self.frame_hooks.items[i].owner_id != owner_id) continue;
+            _ = self.frame_hooks.orderedRemove(i);
+            if (i < self.next_frame_hook) self.next_frame_hook -= 1;
+        }
+        return before - self.frame_hooks.items.len;
+    }
+
+    fn runFrameBoundary(self: *App) void {
+        _ = self.introspection.applyQueued(self);
+        // By index: a hook may add or remove hooks.
+        self.next_frame_hook = 0;
+        defer self.next_frame_hook = 0;
+        while (self.next_frame_hook < self.frame_hooks.items.len) {
+            const hook = self.frame_hooks.items[self.next_frame_hook];
+            self.next_frame_hook += 1;
+            hook.run(hook.context, self);
+        }
+    }
+
+    /// Returns the application's `MetricsRegistry` resource, inserting an empty one when there is none. The registry
+    /// only stores what is recorded into it; the `observability` module adds the engine's own metrics.
+    pub fn ensureMetrics(self: *App) !*metrics_mod.MetricsRegistry {
+        if (self.resources.get(metrics_mod.MetricsRegistry)) |registry| return registry;
+        try self.resources.insert(metrics_mod.MetricsRegistry, metrics_mod.MetricsRegistry.init(self.allocator));
+        return self.resources.get(metrics_mod.MetricsRegistry).?;
+    }
+
+    /// Registers a metric owned by the plugin being built or started, creating the registry when needed.
+    /// `desc.owner_id` is ignored. The metric is removed with the plugin.
+    pub fn registerPluginMetric(self: *App, desc: metrics_mod.MetricDescriptor) !metrics_mod.MetricId {
+        const owner_id = try self.requirePluginRegistrationOwner();
+        const registry = try self.ensureMetrics();
+        var owned = desc;
+        owned.owner_id = owner_id;
+        return registry.register(owned);
+    }
+
+    /// Adds a metric source owned by the plugin being built or started, creating the registry when needed.
+    /// `source.owner_id` is ignored. The source is removed right after the plugin's `stop` hook.
+    pub fn registerPluginMetricSource(self: *App, source: metrics_mod.MetricSource) !void {
+        const owner_id = try self.requirePluginRegistrationOwner();
+        const registry = try self.ensureMetrics();
+        var owned = source;
+        owned.owner_id = owner_id;
+        try registry.addSource(owned);
+    }
+
     /// Pre-registers a Zig component type in the `World`.
     pub fn registerComponent(self: *App, comptime T: type) !world_mod.ComponentTypeId {
         return self.world.registerComponent(T);
@@ -661,6 +756,7 @@ pub const App = struct {
     /// Shutdown and module rollback destroy the world's entities before plugin stop hooks run, so the
     /// removal never leaves a live component without its schema.
     /// Outside plugin hooks the schema is owned by the core (owner 0) and lives until `TypeRegistry.deinit`.
+    /// The type is also added to `introspection`, so tools can read and patch it by name.
     /// The registration is transactional: when the World rejects the component, the schema this call
     /// created (with its owner association) is removed again and the World error is returned. An identical
     /// schema that was already registered is left in place, because this call did not create it.
@@ -668,10 +764,30 @@ pub const App = struct {
         const identity = comptime reflection_mod.native.identityOf(T);
         const existed = self.types.getVersion(identity.stable_id, identity.version) != null;
         const schema = try reflection_mod.native.registerFlatSchema(&self.types, self.currentPluginOwnerId() orelse 0, T);
-        return self.world.registerComponent(T) catch |err| {
-            if (!existed) _ = self.types.unregisterSchema(schema.schema_id);
-            return err;
+        errdefer if (!existed) {
+            _ = self.types.unregisterSchema(schema.schema_id);
         };
+        const type_id = try self.world.registerComponent(T);
+        try self.introspection.register(T, .component, self.currentPluginOwnerId() orelse 0);
+        return type_id;
+    }
+
+    /// Registers a native component declaring `reflection` metadata in the `World` and in `introspection`, without a
+    /// flat schema. Use it for components with nested structs, optionals, unions or arrays, which
+    /// `registerReflectedComponent` rejects: tools can read and patch them, but world snapshots do not store them.
+    /// Ownership is the same as for `registerReflectedComponent`.
+    pub fn registerInspectableComponent(self: *App, comptime T: type) !world_mod.ComponentTypeId {
+        const type_id = try self.world.registerComponent(T);
+        try self.introspection.register(T, .component, self.currentPluginOwnerId() orelse 0);
+        return type_id;
+    }
+
+    /// Makes the resource type `T`, which declares `reflection` metadata, readable and patchable by name through
+    /// `introspection`. The resource may be inserted before or after. Ownership is the same as for
+    /// `registerReflectedComponent`.
+    pub fn registerReflectedResource(self: *App, comptime T: type) !void {
+        comptime requireReflectedResource(T);
+        try self.introspection.register(T, .resource, self.currentPluginOwnerId() orelse 0);
     }
 
     /// Saves the resource `T` with the versioned reflection codec. Only types that declare `reflection`
@@ -1317,6 +1433,14 @@ pub const App = struct {
         }
         if (self.state != .running) return error.InvalidAppState;
 
+        // Before any system, so every system of the frame sees the same values.
+        self.runFrameBoundary();
+
+        // Copied, so removing the probe during the frame cannot unbalance it. Ends after child removals are flushed.
+        const frame_probe = self.scheduler.probe;
+        const frame_token = if (frame_probe) |p| p.begin(p.context, .frame, "frame") else 0;
+        defer if (frame_probe) |p| p.end(p.context, .frame, "frame", frame_token);
+
         if (self.resources.get(time_mod.Time)) |t| {
             t.advance(@floatCast(frame_dt), @floatCast(self.scheduler.fixed_dt));
         }
@@ -1356,6 +1480,14 @@ pub const App = struct {
             self.state = .running;
         }
         if (self.state != .running) return error.InvalidAppState;
+
+        // Before any system, so every system of the frame sees the same values.
+        self.runFrameBoundary();
+
+        // Copied, so removing the probe during the frame cannot unbalance it. Ends after child removals are flushed.
+        const frame_probe = self.scheduler.probe;
+        const frame_token = if (frame_probe) |p| p.begin(p.context, .frame, "frame") else 0;
+        defer if (frame_probe) |p| p.end(p.context, .frame, "frame", frame_token);
 
         if (self.resources.get(time_mod.Time)) |t| {
             t.advance(@floatCast(self.scheduler.fixed_dt), @floatCast(self.scheduler.fixed_dt));

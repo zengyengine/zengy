@@ -7,6 +7,9 @@
 const std = @import("std");
 const engine = @import("engine");
 
+/// Helpers for audio providers that feed voices in blocks.
+pub const voice_feed = @import("voice_feed.zig");
+
 /// Encoded audio container/stream format hint passed to backends.
 pub const AudioFormat = enum {
     auto,

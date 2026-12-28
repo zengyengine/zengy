@@ -30,6 +30,10 @@ pub const ResourceDesc = struct {
     /// True when the host fills the resource before the graph runs (for example an imported depth buffer). A read of
     /// an imported resource does not need a writer inside the graph.
     imported: bool = false,
+    /// True for an accumulating attachment (blended color). Passes of different plugins may then write it
+    /// without an `after` / `before` edge between them, and are ordered by name. They still have to be
+    /// ordered against every host writer.
+    shared_writes: bool = false,
 };
 
 /// One stored resource. `name` is owned by the registry.
@@ -38,6 +42,7 @@ pub const ResourceRecord = struct {
     owner_id: u64,
     kind: ResourceKind,
     imported: bool,
+    shared_writes: bool = false,
     /// True once the owner was torn down while a remaining pass still uses the resource. The resource is removed by the
     /// first teardown or unload after no pass refers to it.
     orphaned: bool = false,
@@ -74,6 +79,7 @@ pub const RenderResourceRegistry = struct {
             .owner_id = desc.owner_id,
             .kind = desc.kind,
             .imported = desc.imported,
+            .shared_writes = desc.shared_writes,
         });
     }
 

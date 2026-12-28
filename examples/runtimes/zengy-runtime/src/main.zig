@@ -88,7 +88,7 @@ fn runtimeUpdateSystem(ctx: *engine.SystemContext) !void {
         if (st.input.last_text_len > 0) {
             _ = try st.tree.handleTextInput(st.input.last_text[0..st.input.last_text_len]);
         }
-        if (st.input.wasKeyPressed(42)) {
+        if (st.input.wasKeyPressedOrRepeated(42)) {
             _ = try st.tree.handleBackspace();
         }
     }

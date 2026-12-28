@@ -495,3 +495,156 @@ test "task group slot with exhausted generation is retired instead of failing cr
     _ = pool.cancelAndWaitGroup(second);
     try testing.expectEqual(@as(usize, 1), pool.free_group_slots.items.len);
 }
+
+/// Task context that records the thread and the order it ran in.
+const ThreadProbe = struct {
+    var order: [8]u32 = undefined;
+    var order_len: usize = 0;
+
+    id: u32 = 0,
+    thread: *std.atomic.Value(std.Thread.Id),
+
+    fn run(self: @This(), token: tasks.CancellationToken, _: std.Io) anyerror!u32 {
+        if (token.isCancelled()) return error.Canceled;
+        self.thread.store(std.Thread.getCurrentId(), .release);
+        order[order_len] = self.id;
+        order_len += 1;
+        return self.id;
+    }
+};
+
+test "submitting never runs the task on the submitting thread, even with one processor" {
+    // `async_limit` is what `std.Io.Threaded` derives from the processor count: one processor gives `.nothing`.
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    var pool = try tasks.TaskPool.init(testing.allocator, threaded.io(), .{ .worker_count = 1 });
+    defer pool.deinit();
+    try pool.startWorkers();
+    ThreadProbe.order_len = 0;
+    for (0..4) |i| {
+        var ran_on: std.atomic.Value(std.Thread.Id) = .init(std.Thread.getCurrentId());
+        var task = try pool.submit(u32, ThreadProbe{ .id = @intCast(i), .thread = &ran_on }, ThreadProbe.run, .{}, null);
+        try task.wait();
+        try testing.expect(ran_on.load(.acquire) != std.Thread.getCurrentId());
+        try task.deinit();
+    }
+}
+
+test "a pool without any concurrency keeps tasks queued until pump, wait or shutdown runs them" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    var pool = try tasks.TaskPool.init(testing.allocator, threaded.io(), .{ .worker_count = 2 });
+    errdefer pool.deinit();
+    try pool.startWorkers();
+    ThreadProbe.order_len = 0;
+    var ran_on: std.atomic.Value(std.Thread.Id) = .init(0);
+
+    var low = try pool.submit(u32, ThreadProbe{ .id = 1, .thread = &ran_on }, ThreadProbe.run, .{ .priority = .low }, null);
+    var high = try pool.submit(u32, ThreadProbe{ .id = 2, .thread = &ran_on }, ThreadProbe.run, .{ .priority = .high }, null);
+    try testing.expectEqual(tasks.TaskState.queued, low.state());
+    try testing.expectEqual(tasks.TaskState.queued, high.state());
+    try testing.expectEqual(@as(usize, 2), pool.pendingCount());
+    try testing.expectEqual(@as(usize, 0), pool.inFlightCount());
+
+    // One task per pump, in priority order, on the calling thread.
+    try testing.expect(pool.pump());
+    try testing.expectEqual(tasks.TaskState.succeeded, high.state());
+    try testing.expectEqual(tasks.TaskState.queued, low.state());
+    try testing.expectEqual(std.Thread.getCurrentId(), ran_on.load(.acquire));
+    try testing.expect(low.pump());
+    try testing.expect(!low.pump());
+    try testing.expectEqualSlices(u32, &.{ 2, 1 }, ThreadProbe.order[0..2]);
+    try low.deinit();
+    try high.deinit();
+
+    var waited = try pool.submit(u32, ThreadProbe{ .id = 3, .thread = &ran_on }, ThreadProbe.run, .{}, null);
+    try waited.wait();
+    try testing.expectEqual(@as(u32, 3), try waited.take());
+    try waited.deinit();
+    var idle = try pool.submit(u32, ThreadProbe{ .id = 4, .thread = &ran_on }, ThreadProbe.run, .{}, null);
+    try pool.waitIdle();
+    try testing.expectEqual(@as(u32, 4), try idle.take());
+    try idle.deinit();
+
+    const group = try pool.createGroup();
+    var grouped = try pool.submit(u32, ThreadProbe{ .id = 5, .thread = &ran_on }, ThreadProbe.run, .{ .group = group }, null);
+    try testing.expectEqual(@as(usize, 1), pool.cancelAndWaitGroup(group));
+    try testing.expectError(error.Canceled, grouped.take());
+    try grouped.deinit();
+
+    var drained = try pool.submit(u32, ThreadProbe{ .id = 6, .thread = &ran_on }, ThreadProbe.run, .{}, null);
+    try pool.shutdown(.drain);
+    try testing.expectEqual(@as(u32, 6), try drained.take());
+    try drained.deinit();
+    pool.deinit();
+}
+
+test "a waiting thread runs work that is submitted later without any concurrency" {
+    const Waiter = struct {
+        fn run(first: *tasks.TaskHandle(u32), entered: *std.atomic.Value(bool)) void {
+            entered.store(true, .release);
+            first.wait() catch unreachable;
+        }
+    };
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    for (0..50) |_| {
+        var pool = try tasks.TaskPool.init(testing.allocator, threaded.io(), .{ .worker_count = 1 });
+        defer pool.deinit();
+        try pool.startWorkers();
+        var first = try pool.submit(u32, @as(u32, 1), multiply, .{}, null);
+        var entered: std.atomic.Value(bool) = .init(false);
+        const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &first, &entered });
+        while (!entered.load(.acquire)) std.atomic.spinLoopHint();
+        // Both threads may help, and neither may lose a wake-up.
+        var second = try pool.submit(u32, @as(u32, 2), multiply, .{}, null);
+        try second.wait();
+        waiter.join();
+        try testing.expectEqual(@as(u32, 6), try second.take());
+        try first.deinit();
+        try second.deinit();
+    }
+}
+
+test "queued work moves to a worker once concurrency becomes available" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    var pool = try tasks.TaskPool.init(testing.allocator, threaded.io(), .{ .worker_count = 1 });
+    defer pool.deinit();
+    try pool.startWorkers();
+    ThreadProbe.order_len = 0;
+    var ran_on: std.atomic.Value(std.Thread.Id) = .init(0);
+    var task = try pool.submit(u32, ThreadProbe{ .thread = &ran_on }, ThreadProbe.run, .{}, null);
+    threaded.concurrent_limit = .limited(1);
+    try testing.expect(!pool.pump());
+    try task.wait();
+    try testing.expect(ran_on.load(.acquire) != std.Thread.getCurrentId());
+    try task.deinit();
+}
+
+test "a worker callback can join a group that is still queued behind it" {
+    const Joiner = struct {
+        pool: *tasks.TaskPool,
+        group: tasks.TaskGroup,
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This(), _: tasks.CancellationToken, _: std.Io) anyerror!usize {
+            while (!self.release.load(.acquire)) std.Thread.yield() catch {};
+            return self.pool.cancelAndWaitGroup(self.group);
+        }
+    };
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    var pool = try tasks.TaskPool.init(testing.allocator, threaded.io(), .{ .worker_count = 1 });
+    defer pool.deinit();
+    try pool.startWorkers();
+    var joiner = Joiner{ .pool = &pool, .group = try pool.createGroup() };
+    var joining = try pool.submit(usize, &joiner, Joiner.run, .{}, null);
+    var queued = try pool.submit(u32, @as(u32, 2), multiply, .{ .group = joiner.group }, null);
+    joiner.release.store(true, .release);
+    try joining.wait();
+    try testing.expectEqual(@as(usize, 1), try joining.take());
+    try testing.expectError(error.Canceled, queued.take());
+    try joining.deinit();
+    try queued.deinit();
+}

@@ -47,72 +47,47 @@ pub fn RelationshipSet(comptime Relation: type) type {
         pub const Edge = struct {
             source: EntityHandle,
             target: EntityHandle,
-            source_position: u32,
-            target_position: u32,
+            /// Neighbours in the source's list of outgoing edges and in the target's list of incoming edges, both in attach
+            /// order. `none` marks an end.
+            next_outgoing: u32 = none,
+            previous_outgoing: u32 = none,
+            next_incoming: u32 = none,
+            previous_incoming: u32 = none,
+
+            const none = std.math.maxInt(u32);
+        };
+
+        const Direction = enum { outgoing, incoming };
+
+        /// The edges of one entity in one direction: a doubly linked list through `edges`. Any edge leaves in O(1) and the
+        /// others keep their attach order, so despawning the sources of one target costs the same in every order.
+        const Bucket = struct {
+            head: u32 = Edge.none,
+            tail: u32 = Edge.none,
+            count: u32 = 0,
         };
 
         const Index = struct {
-            entries: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(u32)) = .empty,
+            entries: std.AutoHashMapUnmanaged(u64, Bucket) = .empty,
             /// Buckets removed from `entries` since its last tombstone purge (see `putAssumeCapacity`).
             tombstones: usize = 0,
 
-            const PreparedBucket = union(enum) {
-                existing: *std.ArrayListUnmanaged(u32),
-                fresh: std.ArrayListUnmanaged(u32),
-
-                fn deinit(self: *PreparedBucket, allocator: std.mem.Allocator) void {
-                    switch (self.*) {
-                        .existing => {},
-                        .fresh => |*indices| indices.deinit(allocator),
-                    }
-                }
-            };
-
-            fn prepare(self: *Index, allocator: std.mem.Allocator, entity: EntityHandle, extra: usize) !PreparedBucket {
-                if (self.entries.getPtr(entity.toU64())) |indices| {
-                    try indices.ensureUnusedCapacity(allocator, extra);
-                    return .{ .existing = indices };
-                } else {
-                    try self.entries.ensureUnusedCapacity(allocator, 1);
-                    var indices: std.ArrayListUnmanaged(u32) = .empty;
-                    errdefer indices.deinit(allocator);
-                    try indices.ensureUnusedCapacity(allocator, extra);
-                    return .{ .fresh = indices };
-                }
+            /// Makes room for the bucket of `entity` without creating it.
+            fn reserve(self: *Index, allocator: std.mem.Allocator, entity: EntityHandle) !void {
+                if (self.entries.contains(entity.toU64())) return;
+                try self.entries.ensureUnusedCapacity(allocator, 1);
             }
 
-            fn commitAssumeCapacity(self: *Index, entity: EntityHandle, prepared: *PreparedBucket) *std.ArrayListUnmanaged(u32) {
+            /// Returns the bucket of `entity`, creating an empty one in the capacity that `reserve` made.
+            fn getOrCreateAssumeCapacity(self: *Index, entity: EntityHandle) *Bucket {
                 const key = entity.toU64();
-                switch (prepared.*) {
-                    .existing => |indices| return indices,
-                    .fresh => |*indices| {
-                        self.putAssumeCapacity(key, indices.*);
-                        indices.* = .empty;
-                    },
-                }
+                if (self.entries.getPtr(key)) |bucket| return bucket;
+                self.putAssumeCapacity(key, .{});
                 return self.entries.getPtr(key).?;
             }
 
-            /// Removes the entry at `position` of `entity`'s bucket. The later entries shift left, so the bucket keeps attach
-            /// order, and the position field of each shifted edge (`position_field`) is updated. Never allocates; costs the
-            /// shift of the entries after `position`.
-            fn removeEntry(self: *Index, edges: []Edge, entity: EntityHandle, position: u32, comptime position_field: []const u8) void {
-                const indices = self.entries.getPtr(entity.toU64()).?;
-                const slot: usize = position;
-                std.debug.assert(slot < indices.items.len);
-                _ = indices.orderedRemove(slot);
-                for (indices.items[slot..], slot..) |edge_index, index| {
-                    @field(edges[edge_index], position_field) = @intCast(index);
-                }
-            }
-
-            fn removeEmpty(self: *Index, allocator: std.mem.Allocator, entity: EntityHandle) void {
-                const key = entity.toU64();
-                const indices = self.entries.getPtr(key).?;
-                if (indices.items.len != 0) return;
-                indices.deinit(allocator);
-                _ = self.entries.remove(key);
-                self.tombstones += 1;
+            fn get(self: *const Index, entity: EntityHandle) Bucket {
+                return self.entries.get(entity.toU64()) orelse .{};
             }
 
             /// Inserts a new bucket; the caller reserved the capacity. Keys embed the entity generation, so despawn
@@ -120,36 +95,21 @@ pub fn RelationshipSet(comptime Relation: type) type {
             /// with every free slot a tombstone and every insert or lookup of an absent bucket probing the whole table.
             /// Before an insert, rehash in place (no allocation, same capacity) once tombstones reach half of the slots
             /// without a live bucket; the amortized cost per removal stays O(1). Invalidates pointers into `entries`.
-            fn putAssumeCapacity(self: *Index, key: u64, indices: std.ArrayListUnmanaged(u32)) void {
+            fn putAssumeCapacity(self: *Index, key: u64, bucket: Bucket) void {
                 if (self.tombstones != 0 and self.tombstones * 2 >= self.entries.capacity() - self.entries.count()) {
                     self.entries.rehash(std.hash_map.AutoContext(u64){});
                     self.tombstones = 0;
                 }
-                self.entries.putAssumeCapacity(key, indices);
+                self.entries.putAssumeCapacity(key, bucket);
             }
 
-            /// Frees the bucket of `entity` when it exists and is empty. Never allocates.
-            fn dropIfEmpty(self: *Index, allocator: std.mem.Allocator, entity: EntityHandle) void {
-                const indices = self.entries.getPtr(entity.toU64()) orelse return;
-                if (indices.items.len == 0) self.removeEmpty(allocator, entity);
-            }
-
-            /// Makes room for `extra` more indices in the bucket of `entity`, creating an empty bucket when none exists.
-            fn reserveBucket(self: *Index, allocator: std.mem.Allocator, entity: EntityHandle, extra: usize) !void {
-                if (self.entries.getPtr(entity.toU64())) |indices| {
-                    try indices.ensureUnusedCapacity(allocator, extra);
-                    return;
-                }
-                try self.entries.ensureUnusedCapacity(allocator, 1);
-                var indices: std.ArrayListUnmanaged(u32) = .empty;
-                try indices.ensureTotalCapacity(allocator, extra);
-                self.putAssumeCapacity(entity.toU64(), indices);
-            }
-
-            fn deinit(self: *Index, allocator: std.mem.Allocator) void {
-                var values = self.entries.valueIterator();
-                while (values.next()) |indices| indices.deinit(allocator);
-                self.entries.deinit(allocator);
+            /// Drops the bucket of `entity` when it exists and is empty. Never allocates.
+            fn dropIfEmpty(self: *Index, entity: EntityHandle) void {
+                const key = entity.toU64();
+                const bucket = self.entries.get(key) orelse return;
+                if (bucket.count != 0) return;
+                _ = self.entries.remove(key);
+                self.tombstones += 1;
             }
         };
 
@@ -164,19 +124,17 @@ pub fn RelationshipSet(comptime Relation: type) type {
             set: *const Self,
             entity: EntityHandle,
             reverse: bool,
-            cursor: usize = 0,
+            /// Next edge to return; `Edge.none` when none is left.
+            cursor: u32,
             /// `set.generation` when the iterator was created.
             generation: u64,
 
             /// Returns the next target, or source when iterating incoming edges. Null when none is left.
             pub fn next(self: *Iterator) ?EntityHandle {
                 std.debug.assert(self.generation == self.set.generation);
-                const index = if (self.reverse) &self.set.incoming else &self.set.outgoing;
-                const indices = index.entries.get(self.entity.toU64()) orelse return null;
-                if (self.cursor >= indices.items.len) return null;
-                const edge_index = indices.items[self.cursor];
-                self.cursor += 1;
-                const edge = self.set.edges.items[edge_index];
+                if (self.cursor == Edge.none) return null;
+                const edge = self.set.edges.items[self.cursor];
+                self.cursor = if (self.reverse) edge.next_incoming else edge.next_outgoing;
                 return if (self.reverse) edge.source else edge.target;
             }
         };
@@ -210,8 +168,8 @@ pub fn RelationshipSet(comptime Relation: type) type {
         pub fn deinit(self: *Self) void {
             self.detach();
             self.edges.deinit(self.allocator);
-            self.outgoing.deinit(self.allocator);
-            self.incoming.deinit(self.allocator);
+            self.outgoing.entries.deinit(self.allocator);
+            self.incoming.entries.deinit(self.allocator);
             self.detached.deinit(self.allocator);
         }
 
@@ -243,36 +201,28 @@ pub fn RelationshipSet(comptime Relation: type) type {
 
         /// Whether an edge starts or ends at `entity`, so that despawning it would remove that edge. Never allocates.
         pub fn hasEdgesOf(self: *const Self, entity: EntityHandle) bool {
-            if (self.outgoing.entries.get(entity.toU64())) |indices| {
-                if (indices.items.len != 0) return true;
-            }
-            if (self.incoming.entries.get(entity.toU64())) |indices| {
-                if (indices.items.len != 0) return true;
-            }
-            return false;
+            return self.outgoing.get(entity).count != 0 or self.incoming.get(entity).count != 0;
         }
 
         /// Whether an edge ends at `entity`, so that despawning it would affect that target's sources. Never allocates.
         pub fn hasIncoming(self: *const Self, entity: EntityHandle) bool {
-            const indices = self.incoming.entries.get(entity.toU64()) orelse return false;
-            return indices.items.len != 0;
+            return self.incoming.get(entity).count != 0;
         }
 
         /// Appends the source of every edge that ends at `entity`, in attach order. Allocates only for `out`.
         fn appendSources(self: *const Self, allocator: std.mem.Allocator, entity: EntityHandle, out: *std.ArrayList(EntityHandle)) std.mem.Allocator.Error!void {
-            const indices = self.incoming.entries.get(entity.toU64()) orelse return;
-            try out.ensureUnusedCapacity(allocator, indices.items.len);
-            for (indices.items) |index| out.appendAssumeCapacity(self.edges.items[index].source);
+            const bucket = self.incoming.get(entity);
+            try out.ensureUnusedCapacity(allocator, bucket.count);
+            var index = bucket.head;
+            while (index != Edge.none) : (index = self.edges.items[index].next_incoming) {
+                out.appendAssumeCapacity(self.edges.items[index].source);
+            }
         }
 
-        /// Returns whether the directed edge exists.
+        /// Returns whether the directed edge exists. Costs the smaller of the source's outgoing and the target's incoming
+        /// edge counts.
         pub fn contains(self: *const Self, source: EntityHandle, target: EntityHandle) bool {
-            const indices = self.outgoing.entries.get(source.toU64()) orelse return false;
-            for (indices.items) |index| {
-                const edge = self.edges.items[index];
-                if (edge.target.toU64() == target.toU64()) return true;
-            }
-            return false;
+            return self.findEdgeIndex(source, target) != null;
         }
 
         /// Adds a directed edge. Returns false when it already exists.
@@ -284,29 +234,20 @@ pub fn RelationshipSet(comptime Relation: type) type {
         pub fn connect(self: *Self, source: EntityHandle, target: EntityHandle) !bool {
             try self.checkEndpoints(source, target);
             if (self.contains(source, target)) return false;
-            if (self.edges.items.len > std.math.maxInt(u32)) return error.RelationshipCapacityExceeded;
+            if (self.edges.items.len >= Edge.none) return error.RelationshipCapacityExceeded;
 
             // Reserve every fallible allocation before changing the logical graph.
             try self.edges.ensureUnusedCapacity(self.allocator, 1);
             try self.reserveMark(source.index);
-            var outgoing_bucket = try self.outgoing.prepare(self.allocator, source, 1);
-            defer outgoing_bucket.deinit(self.allocator);
-            var incoming_bucket = try self.incoming.prepare(self.allocator, target, 1);
-            defer incoming_bucket.deinit(self.allocator);
+            try self.outgoing.reserve(self.allocator, source);
+            try self.incoming.reserve(self.allocator, target);
 
             const edge_index: u32 = @intCast(self.edges.items.len);
-            const source_indices = self.outgoing.commitAssumeCapacity(source, &outgoing_bucket);
-            const target_indices = self.incoming.commitAssumeCapacity(target, &incoming_bucket);
-            const source_position: u32 = @intCast(source_indices.items.len);
-            const target_position: u32 = @intCast(target_indices.items.len);
-            self.edges.appendAssumeCapacity(.{
-                .source = source,
-                .target = target,
-                .source_position = source_position,
-                .target_position = target_position,
-            });
-            source_indices.appendAssumeCapacity(edge_index);
-            target_indices.appendAssumeCapacity(edge_index);
+            _ = self.outgoing.getOrCreateAssumeCapacity(source);
+            _ = self.incoming.getOrCreateAssumeCapacity(target);
+            self.edges.appendAssumeCapacity(.{ .source = source, .target = target });
+            self.link(.outgoing, edge_index);
+            self.link(.incoming, edge_index);
             self.generation += 1;
             return true;
         }
@@ -314,28 +255,21 @@ pub fn RelationshipSet(comptime Relation: type) type {
         /// Removes a directed edge, returning whether it was present. The index buckets of both endpoints are kept,
         /// so `restoreEdge` can re-add the edge without allocating. Buckets are freed when their entity is removed.
         pub fn disconnect(self: *Self, source: EntityHandle, target: EntityHandle) bool {
-            const indices = self.outgoing.entries.get(source.toU64()) orelse return false;
-            var edge_index: ?u32 = null;
-            for (indices.items) |index| {
-                if (self.edges.items[index].target.toU64() == target.toU64()) {
-                    edge_index = index;
-                    break;
-                }
-            }
-            if (edge_index) |index| {
-                self.removeAt(index, false);
-                return true;
-            }
-            return false;
+            const index = self.findEdgeIndex(source, target) orelse return false;
+            self.removeAt(index, false);
+            return true;
         }
 
         /// Reserves room so that `restoreEdge` for `source -> target` cannot allocate, for up to `extra` restores that
         /// touch the same buckets. Requires both endpoints to be alive; a bucket that does not exist is created empty.
         pub fn reserveRestore(self: *Self, source: EntityHandle, target: EntityHandle, extra: usize) !void {
             try self.edges.ensureUnusedCapacity(self.allocator, extra);
-            try self.outgoing.reserveBucket(self.allocator, source, extra);
-            try self.incoming.reserveBucket(self.allocator, target, extra);
+            try self.outgoing.reserve(self.allocator, source);
+            try self.incoming.reserve(self.allocator, target);
             try self.reserveMark(source.index);
+            // The buckets exist from here on, so other inserts cannot use up the room reserved for them.
+            _ = self.outgoing.getOrCreateAssumeCapacity(source);
+            _ = self.incoming.getOrCreateAssumeCapacity(target);
         }
 
         /// Re-adds an edge that a journaled `disconnect` removed. The cycle check is the caller's business: an edge
@@ -352,21 +286,20 @@ pub fn RelationshipSet(comptime Relation: type) type {
         pub fn removeEntity(self: *Self, entity: EntityHandle) usize {
             self.clearMark(entity);
             var removed: usize = 0;
-            while (self.outgoing.entries.get(entity.toU64())) |indices| {
-                if (indices.items.len == 0) break;
-                self.removeAt(indices.items[indices.items.len - 1], true);
-                removed += 1;
+            while (true) : (removed += 1) {
+                const edge_index = self.outgoing.get(entity).tail;
+                if (edge_index == Edge.none) break;
+                self.removeAt(edge_index, true);
             }
-            while (self.incoming.entries.get(entity.toU64())) |indices| {
-                if (indices.items.len == 0) break;
-                const edge_index = indices.items[indices.items.len - 1];
+            while (true) : (removed += 1) {
+                const edge_index = self.incoming.get(entity).tail;
+                if (edge_index == Edge.none) break;
                 const source = self.edges.items[edge_index].source;
                 self.removeAt(edge_index, true);
                 self.markDetached(source);
-                removed += 1;
             }
-            self.outgoing.dropIfEmpty(self.allocator, entity);
-            self.incoming.dropIfEmpty(self.allocator, entity);
+            self.outgoing.dropIfEmpty(entity);
+            self.incoming.dropIfEmpty(entity);
             return removed;
         }
 
@@ -433,13 +366,13 @@ pub fn RelationshipSet(comptime Relation: type) type {
         /// Iterates targets of edges that start at `source`, in attach order. The gate is not applied: hidden targets are
         /// returned. The iterator borrows the set and is invalidated by any structural change (see `Iterator`).
         pub fn relatedTo(self: *const Self, source: EntityHandle) Iterator {
-            return .{ .set = self, .entity = source, .reverse = false, .generation = self.generation };
+            return .{ .set = self, .entity = source, .reverse = false, .cursor = self.outgoing.get(source).head, .generation = self.generation };
         }
 
         /// Iterates sources of edges that end at `target`, in attach order. The gate is not applied: hidden sources are
         /// returned. The iterator borrows the set and is invalidated by any structural change (see `Iterator`).
         pub fn relatedFrom(self: *const Self, target: EntityHandle) Iterator {
-            return .{ .set = self, .entity = target, .reverse = true, .generation = self.generation };
+            return .{ .set = self, .entity = target, .reverse = true, .cursor = self.incoming.get(target).head, .generation = self.generation };
         }
 
         /// Fails with `error.InvalidEntity` when a handle is invalid or, for an attached set, not alive in its World.
@@ -451,12 +384,63 @@ pub fn RelationshipSet(comptime Relation: type) type {
         }
 
         fn findEdgeIndex(self: *const Self, source: EntityHandle, target: EntityHandle) ?u32 {
-            const indices = self.outgoing.entries.get(source.toU64()) orelse return null;
-            for (indices.items) |index| {
-                const edge = self.edges.items[index];
-                if (edge.target.toU64() == target.toU64()) return index;
+            const outgoing = self.outgoing.get(source);
+            const incoming = self.incoming.get(target);
+            // An edge is in both lists, so the shorter one decides: a source with many targets, or a target with many
+            // sources, does not make each `connect` scan all of them.
+            if (outgoing.count <= incoming.count) {
+                var index = outgoing.head;
+                while (index != Edge.none) : (index = self.edges.items[index].next_outgoing) {
+                    if (self.edges.items[index].target.toU64() == target.toU64()) return index;
+                }
+            } else {
+                var index = incoming.head;
+                while (index != Edge.none) : (index = self.edges.items[index].next_incoming) {
+                    if (self.edges.items[index].source.toU64() == source.toU64()) return index;
+                }
             }
             return null;
+        }
+
+        /// Appends the stored edge `edge_index` to the end of its endpoint's list. The bucket must exist.
+        fn link(self: *Self, comptime direction: Direction, edge_index: u32) void {
+            const names = comptime linkNames(direction);
+            const edge = &self.edges.items[edge_index];
+            const bucket = @field(self, @tagName(direction)).entries.getPtr(@field(edge, names.end).toU64()).?;
+            @field(edge, names.next) = Edge.none;
+            @field(edge, names.previous) = bucket.tail;
+            if (bucket.tail == Edge.none) bucket.head = edge_index else @field(self.edges.items[bucket.tail], names.next) = edge_index;
+            bucket.tail = edge_index;
+            bucket.count += 1;
+        }
+
+        /// Takes the edge `edge_index` out of its endpoint's list; the other edges keep their order.
+        fn unlink(self: *Self, comptime direction: Direction, edge_index: u32) void {
+            const names = comptime linkNames(direction);
+            const edge = self.edges.items[edge_index];
+            self.pointNeighboursAt(direction, edge_index, @field(edge, names.next), @field(edge, names.previous));
+            @field(self, @tagName(direction)).entries.getPtr(@field(edge, names.end).toU64()).?.count -= 1;
+        }
+
+        /// Replaces every reference to the edge `edge_index` in one list: what follows it becomes `next`, what precedes it
+        /// `previous`. Passing one new index for both moves the edge there.
+        fn pointNeighboursAt(self: *Self, comptime direction: Direction, edge_index: u32, next: u32, previous: u32) void {
+            const names = comptime linkNames(direction);
+            const edge = self.edges.items[edge_index];
+            const bucket = @field(self, @tagName(direction)).entries.getPtr(@field(edge, names.end).toU64()).?;
+            const before = @field(edge, names.previous);
+            const after = @field(edge, names.next);
+            if (before == Edge.none) bucket.head = next else @field(self.edges.items[before], names.next) = next;
+            if (after == Edge.none) bucket.tail = previous else @field(self.edges.items[after], names.previous) = previous;
+        }
+
+        const LinkNames = struct { end: []const u8, next: []const u8, previous: []const u8 };
+
+        fn linkNames(comptime direction: Direction) LinkNames {
+            return switch (direction) {
+                .outgoing => .{ .end = "source", .next = "next_outgoing", .previous = "previous_outgoing" },
+                .incoming => .{ .end = "target", .next = "next_incoming", .previous = "previous_incoming" },
+            };
         }
 
         fn onEntityDespawn(user_data: ?*anyopaque, entity: EntityHandle) void {
@@ -469,20 +453,19 @@ pub fn RelationshipSet(comptime Relation: type) type {
             self.generation += 1;
             const removed_edge = self.edges.items[edge_index];
             const last_index: u32 = @intCast(self.edges.items.len - 1);
-            // Bucket positions are fixed first, so the edge moved into `edge_index` below carries correct positions.
-            self.outgoing.removeEntry(self.edges.items, removed_edge.source, removed_edge.source_position, "source_position");
-            self.incoming.removeEntry(self.edges.items, removed_edge.target, removed_edge.target_position, "target_position");
+            // Unlinked first, so the edge moved into `edge_index` below no longer refers to the removed one.
+            self.unlink(.outgoing, edge_index);
+            self.unlink(.incoming, edge_index);
 
             if (edge_index != last_index) {
-                const moved = self.edges.items[last_index];
-                self.edges.items[edge_index] = moved;
-                self.outgoing.entries.getPtr(moved.source.toU64()).?.items[moved.source_position] = edge_index;
-                self.incoming.entries.getPtr(moved.target.toU64()).?.items[moved.target_position] = edge_index;
+                self.pointNeighboursAt(.outgoing, last_index, edge_index, edge_index);
+                self.pointNeighboursAt(.incoming, last_index, edge_index, edge_index);
+                self.edges.items[edge_index] = self.edges.items[last_index];
             }
             _ = self.edges.pop();
             if (release_empty) {
-                self.outgoing.dropIfEmpty(self.allocator, removed_edge.source);
-                self.incoming.dropIfEmpty(self.allocator, removed_edge.target);
+                self.outgoing.dropIfEmpty(removed_edge.source);
+                self.incoming.dropIfEmpty(removed_edge.target);
             }
         }
     };
@@ -852,8 +835,8 @@ fn opsFor(comptime T: type) *const EntryOps {
         }
 
         /// Undoes a frozen tick. Removals are refused while frozen, so the captured edges are still the first edges of the
-        /// set, in the same order and at the same bucket positions. The edges past them are the ones the tick added: they
-        /// are removed from the end, last added first, which leaves the bucket positions of the captured edges unchanged.
+        /// set, in the same order. The edges past them are the ones the tick added: they
+        /// are removed from the end, last added first, which leaves the order of the captured edges unchanged.
         /// Then the marks are restored. Never allocates: the buckets of removed edges are freed, not created, and the marks
         /// fit the capacity that the set has kept since the capture. A safe build checks the prefix; a live edge missing from
         /// the captured list means a removal happened outside the freeze, which this restore cannot undo without allocating.
@@ -1029,6 +1012,53 @@ pub const Registry = struct {
         self.bound_world = world;
     }
 
+    /// Describes one registered relation, for tools.
+    pub const RelationInfo = struct {
+        /// Stable relation id, valid while the relation is registered.
+        id: []const u8,
+        owner: u64,
+        edge_count: usize,
+    };
+
+    /// Lists every relation, sorted by id. The caller frees the slice.
+    pub fn listRelations(self: *const Registry, allocator: std.mem.Allocator) std.mem.Allocator.Error![]RelationInfo {
+        const out = try allocator.alloc(RelationInfo, self.entries.count());
+        var it = self.entries.valueIterator();
+        for (out) |*info| {
+            const entry = it.next().?;
+            info.* = .{ .id = entry.id, .owner = entry.owner, .edge_count = entry.ops.edge_count(entry.set) };
+        }
+        std.mem.sort(RelationInfo, out, {}, struct {
+            fn less(_: void, a: RelationInfo, b: RelationInfo) bool {
+                return std.mem.lessThan(u8, a.id, b.id);
+            }
+        }.less);
+        return out;
+    }
+
+    /// Appends the entities that relation `id` connects to `entity`: the targets of its edges, or the sources that
+    /// point to it. For the scene hierarchy, targets are parents and sources are children. An unknown id appends
+    /// nothing. Finding targets visits every edge of the relation; typed code should use `relatedTo`.
+    pub fn appendRelated(
+        self: *const Registry,
+        allocator: std.mem.Allocator,
+        id: []const u8,
+        entity: EntityHandle,
+        direction: enum { targets, sources },
+        out: *std.ArrayList(EntityHandle),
+    ) std.mem.Allocator.Error!void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| {
+            if (!std.mem.eql(u8, entry.id, id)) continue;
+            if (direction == .sources) return entry.ops.append_sources(entry.set, allocator, entity, out);
+            for (0..entry.ops.edge_count(entry.set)) |index| {
+                const edge = entry.ops.edge_endpoints(entry.set, index);
+                if (edge.source.toU64() == entity.toU64()) try out.append(allocator, edge.target);
+            }
+            return;
+        }
+    }
+
     /// Returns whether this registry has no bound world or belongs to `world`.
     /// An empty, never-registered registry is safe to use with any world because it contains no handles.
     pub fn belongsTo(self: *const Registry, world: *const world_mod.World) bool {
@@ -1048,6 +1078,13 @@ pub const Registry = struct {
         while (it.next()) |entry| {
             if (entry.target_policy != .detach and entry.ops.has_sources(entry.set, entity)) return true;
         }
+        return false;
+    }
+
+    /// Whether a registered relation has a target policy other than `.detach`. When false, no despawn cascades or is refused.
+    pub fn hasTargetPolicies(self: *const Registry) bool {
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| if (entry.target_policy != .detach) return true;
         return false;
     }
 
@@ -1075,6 +1112,8 @@ pub const Registry = struct {
         out.clearRetainingCapacity();
         if (already_removed.contains(root.toU64())) return;
         try out.append(allocator, root);
+        // Most entities have no source whose policy matters, and then the plan is the entity itself.
+        if (!self.hasTargetPolicyEdges(root)) return;
         // Relations are visited in stable-id order, so the plan does not follow the hash order of `entries`, which depends
         // on the addresses of the relation types.
         var ordered: std.ArrayList(*const Entry) = .empty;
@@ -1321,7 +1360,6 @@ pub const Registry = struct {
     /// relationship, one `SetCopy` per relationship in registry order, each tagged with its stable id. The copies keep
     /// their buffers between captures. Errors: `OutOfMemory`.
     pub fn captureState(self: *const Registry, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(SetCopy)) std.mem.Allocator.Error!void {
-        // Relationships are never unregistered, so the copy list only grows to match the registry.
         var it = self.entries.iterator();
         var index: usize = 0;
         while (it.next()) |entry| : (index += 1) {
@@ -1331,7 +1369,9 @@ pub const Registry = struct {
             copy.id = entry.value_ptr.id;
             try entry.value_ptr.ops.capture(entry.value_ptr.set, allocator, copy);
         }
-        std.debug.assert(index == out.items.len);
+        // `unloadOwner` can have removed relations since the last capture; their copies must not be restored.
+        for (out.items[index..]) |*stale| stale.deinit(allocator);
+        out.shrinkRetainingCapacity(index);
     }
 
     /// Undoes the changes that a frozen tick made since `captureState` produced `copies`: removes the edges it added and

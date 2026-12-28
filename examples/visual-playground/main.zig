@@ -189,21 +189,7 @@ fn renderPlaygroundSystem(ctx: *engine.SystemContext) !void {
     try st.gfx.beginFrame(st.rt);
 
     // Queue 2D sprites (scaled from logical to physical pixels).
-    for (frame.items.items) |item| {
-        try draw_2d.queueTexturedQuad(st.app, .{
-            .x = item.screen_x * dpi,
-            .y = item.screen_y * dpi,
-            .width = item.screen_w * dpi,
-            .height = item.screen_h * dpi,
-            .rotation_rad = item.rotation_rad,
-            .u0 = item.uv_min[0],
-            .v0 = item.uv_min[1],
-            .u1 = item.uv_max[0],
-            .v1 = item.uv_max[1],
-            .color = item.color,
-            .texture = item.texture_id,
-        });
-    }
+    try draw_2d.queueSprites(st.app, frame.items.items, dpi);
 
     // Paint UI overlay on top of the 2D scene.
     try st.tree.paint(st.allocator, &st.cmds);

@@ -91,6 +91,10 @@ pub const TexturedQuad = struct {
     /// Texture key. 0 is the built-in white texture; other values are chosen by the renderer.
     texture: u64 = 0,
     scissor: ?ScissorRect = null,
+    /// Material registered with the renderer; zero is the default one.
+    material_id: u64 = 0,
+    material_params: [4]f32 = .{ 0, 0, 0, 0 },
+    material_tint: graphics.Color = .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 },
 };
 
 /// Appends 6 vertices (2 triangles) for a textured, optionally rotated quad.
@@ -200,8 +204,11 @@ fn lerpColor(a: graphics.Color, b: graphics.Color, t: f32) graphics.Color {
     };
 }
 
+/// Most checkerboard cells along one axis: 8192 pixels at the largest regular cell size.
+const max_checker_cells: f32 = 1024.0;
+
 fn hueDegToRgb(hue_deg: f32) graphics.Color {
-    const h = @mod(hue_deg, 360.0) / 60.0;
+    const h = if (std.math.isFinite(hue_deg)) @mod(hue_deg, 360.0) / 60.0 else 0.0;
     const f = h - @floor(h);
     const sector: u32 = @intFromFloat(@floor(h));
     return switch (sector) {
@@ -214,14 +221,56 @@ fn hueDegToRgb(hue_deg: f32) graphics.Color {
     };
 }
 
-fn clampCornerRadii(w: f32, h: f32, radii: [4]f32) [4]f32 {
-    const max_r = @max(@as(f32, 0.0), @min(w, h) * 0.5);
-    return .{
-        @min(max_r, @max(@as(f32, 0.0), radii[0])),
-        @min(max_r, @max(@as(f32, 0.0), radii[1])),
-        @min(max_r, @max(@as(f32, 0.0), radii[2])),
-        @min(max_r, @max(@as(f32, 0.0), radii[3])),
-    };
+/// Largest number of points `Outline` holds: eight segments per corner.
+const max_outline_points = 4 * 9;
+
+/// Outline of a rectangle with circular or elliptical corners, clockwise from the left end of the top left corner.
+const Outline = struct {
+    points: [max_outline_points][2]f32 = undefined,
+    count: usize = 0,
+
+    /// `inset` moves the outline inwards by that much on the top, right, bottom and left. A corner becomes square once
+    /// the inset uses up one of its radii, but keeps its number of points, so that outlines of one shape pair up.
+    fn build(x: f32, y: f32, w: f32, h: f32, radii: [4][2]f32, inset: [4]f32, segments: usize) Outline {
+        const quarter = std.math.pi * 0.5;
+        var self: Outline = .{};
+        for (radii, 0..) |r, i| {
+            const right = i == 1 or i == 2;
+            const bottom = i >= 2;
+            const side_x = if (right) inset[1] else inset[3];
+            const side_y = if (bottom) inset[2] else inset[0];
+            const rx = @max(0.0, r[0] - side_x);
+            const ry = @max(0.0, r[1] - side_y);
+            const center_x = if (right) x + w - @max(r[0], side_x) else x + @max(r[0], side_x);
+            const center_y = if (bottom) y + h - @max(r[1], side_y) else y + @max(r[1], side_y);
+            const steps = if (isRound(r)) segments else 0;
+            for (0..steps + 1) |step| {
+                const t = @as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(@max(steps, 1)));
+                const angle = std.math.pi + (@as(f32, @floatFromInt(i)) + t) * quarter;
+                self.points[self.count] = .{ center_x + @cos(angle) * rx, center_y + @sin(angle) * ry };
+                self.count += 1;
+            }
+        }
+        return self;
+    }
+};
+
+fn isRound(radius: [2]f32) bool {
+    return radius[0] > 0.5 and radius[1] > 0.5;
+}
+
+/// Horizontal and vertical radius of each corner, at most half of the shorter side for circles and half of the
+/// matching side for ellipses.
+fn clampCornerRadii(w: f32, h: f32, radii: [4]f32, radii_y: ?[4]f32) [4][2]f32 {
+    const short = @min(w, h) * 0.5;
+    const max_x = if (radii_y == null) short else w * 0.5;
+    const max_y = if (radii_y == null) short else h * 0.5;
+    var out: [4][2]f32 = undefined;
+    for (&out, radii, radii_y orelse radii) |*o, rx, ry| {
+        o.* = .{ std.math.clamp(rx, 0.0, @max(max_x, 0.0)), std.math.clamp(ry, 0.0, @max(max_y, 0.0)) };
+        if (!isRound(o.*)) o.* = .{ 0, 0 };
+    }
+    return out;
 }
 
 /// Tessellates a rounded rectangle (fill + per-side borders) into `Vertex2DTextured` triangles.
@@ -236,10 +285,11 @@ pub fn appendRoundedRectVertices(
     border_color: graphics.Color,
     border_widths: [4]f32,
     corner_radii: [4]f32,
+    corner_radii_y: ?[4]f32,
 ) !void {
     if (w <= 0.0 or h <= 0.0) return;
-    const r = clampCornerRadii(w, h, corner_radii);
-    const has_radius = (r[0] > 0.5 or r[1] > 0.5 or r[2] > 0.5 or r[3] > 0.5);
+    const r = clampCornerRadii(w, h, corner_radii, corner_radii_y);
+    const has_radius = isRound(r[0]) or isRound(r[1]) or isRound(r[2]) or isRound(r[3]);
 
     if (color.a > 0.0) {
         if (!has_radius) {
@@ -247,32 +297,10 @@ pub fn appendRoundedRectVertices(
         } else {
             const cx = x + w * 0.5;
             const cy = y + h * 0.5;
-            const segs: usize = 6;
-            const corners = [4]struct { ox: f32, oy: f32, rad: f32, a0: f32 }{
-                .{ .ox = x + r[0], .oy = y + r[0], .rad = r[0], .a0 = std.math.pi }, // TL
-                .{ .ox = x + w - r[1], .oy = y + r[1], .rad = r[1], .a0 = 1.5 * std.math.pi }, // TR
-                .{ .ox = x + w - r[2], .oy = y + h - r[2], .rad = r[2], .a0 = 0.0 }, // BR
-                .{ .ox = x + r[3], .oy = y + h - r[3], .rad = r[3], .a0 = 0.5 * std.math.pi }, // BL
-            };
-
-            var pts: [32][2]f32 = undefined;
-            var count: usize = 0;
-            for (corners) |cn| {
-                if (cn.rad <= 0.5) {
-                    pts[count] = .{ cn.ox, cn.oy };
-                    count += 1;
-                } else {
-                    for (0..segs + 1) |si| {
-                        const t = @as(f32, @floatFromInt(si)) / @as(f32, @floatFromInt(segs));
-                        const ang = cn.a0 + t * (std.math.pi * 0.5);
-                        pts[count] = .{ cn.ox + @cos(ang) * cn.rad, cn.oy + @sin(ang) * cn.rad };
-                        count += 1;
-                    }
-                }
-            }
-            for (0..count) |pi| {
-                const p0 = pts[pi];
-                const p1 = pts[(pi + 1) % count];
+            const outline = Outline.build(x, y, w, h, r, @splat(0), 6);
+            const pts = outline.points[0..outline.count];
+            for (pts, 0..) |p0, pi| {
+                const p1 = pts[(pi + 1) % pts.len];
                 try pushTri(list, allocator, cx, cy, color, p0[0], p0[1], color, p1[0], p1[1], color);
             }
         }
@@ -289,41 +317,16 @@ pub fn appendRoundedRectVertices(
             if (bl > 0.0) try pushSolidQuad(list, allocator, x, y + bt, bl, @max(0.0, h - bt - bb), border_color);
             if (br > 0.0) try pushSolidQuad(list, allocator, x + w - br, y + bt, br, @max(0.0, h - bt - bb), border_color);
         } else if (bt > 0.0 or br > 0.0 or bb > 0.0 or bl > 0.0) {
-            const avg_b = @max(bt, @max(br, @max(bb, bl)));
-            const segs: usize = 6;
-            const corners = [4]struct { ox: f32, oy: f32, rad: f32, a0: f32 }{
-                .{ .ox = x + r[0], .oy = y + r[0], .rad = r[0], .a0 = std.math.pi },
-                .{ .ox = x + w - r[1], .oy = y + r[1], .rad = r[1], .a0 = 1.5 * std.math.pi },
-                .{ .ox = x + w - r[2], .oy = y + h - r[2], .rad = r[2], .a0 = 0.0 },
-                .{ .ox = x + r[3], .oy = y + h - r[3], .rad = r[3], .a0 = 0.5 * std.math.pi },
-            };
-            var outer: [32][2]f32 = undefined;
-            var inner: [32][2]f32 = undefined;
-            var count: usize = 0;
-            for (corners, 0..) |cn, ci| {
-                const ir = @max(@as(f32, 0.0), cn.rad - avg_b);
-                const ix_off: f32 = if (ci == 0 or ci == 3) bl else -br;
-                const iy_off: f32 = if (ci == 0 or ci == 1) bt else -bb;
-                if (cn.rad <= 0.5) {
-                    outer[count] = .{ cn.ox, cn.oy };
-                    inner[count] = .{ cn.ox + ix_off, cn.oy + iy_off };
-                    count += 1;
-                } else {
-                    for (0..segs + 1) |si| {
-                        const t = @as(f32, @floatFromInt(si)) / @as(f32, @floatFromInt(segs));
-                        const ang = cn.a0 + t * (std.math.pi * 0.5);
-                        const ca = @cos(ang);
-                        const sa = @sin(ang);
-                        outer[count] = .{ cn.ox + ca * cn.rad, cn.oy + sa * cn.rad };
-                        inner[count] = .{ cn.ox + ca * ir, cn.oy + sa * ir };
-                        count += 1;
-                    }
-                }
-            }
-            for (0..count) |pi| {
-                const ni = (pi + 1) % count;
-                try pushTri(list, allocator, outer[pi][0], outer[pi][1], border_color, outer[ni][0], outer[ni][1], border_color, inner[ni][0], inner[ni][1], border_color);
-                try pushTri(list, allocator, outer[pi][0], outer[pi][1], border_color, inner[ni][0], inner[ni][1], border_color, inner[pi][0], inner[pi][1], border_color);
+            const outer = Outline.build(x, y, w, h, r, @splat(0), 6);
+            const inner = Outline.build(x, y, w, h, r, .{ bt, br, bb, bl }, 6);
+            for (0..outer.count) |pi| {
+                const ni = (pi + 1) % outer.count;
+                const o0 = outer.points[pi];
+                const o1 = outer.points[ni];
+                const in0 = inner.points[pi];
+                const in1 = inner.points[ni];
+                try pushTri(list, allocator, o0[0], o0[1], border_color, o1[0], o1[1], border_color, in1[0], in1[1], border_color);
+                try pushTri(list, allocator, o0[0], o0[1], border_color, in1[0], in1[1], border_color, in0[0], in0[1], border_color);
             }
         }
     }
@@ -340,36 +343,17 @@ pub fn appendGradientRectVertices(
     kind: graphics.GradientKind,
     stops: [4]graphics.Color,
     corner_radii: [4]f32,
+    corner_radii_y: ?[4]f32,
 ) !void {
     if (w <= 0.0 or h <= 0.0) return;
-    const rads = clampCornerRadii(w, h, corner_radii);
-    const has_radius = (rads[0] > 0.5 or rads[1] > 0.5 or rads[2] > 0.5 or rads[3] > 0.5);
+    const rads = clampCornerRadii(w, h, corner_radii, corner_radii_y);
+    const has_radius = isRound(rads[0]) or isRound(rads[1]) or isRound(rads[2]) or isRound(rads[3]);
 
     if (has_radius and kind != .checkerboard) {
         const cx = x + w * 0.5;
         const cy = y + h * 0.5;
-        const segs: usize = 8;
-        const corners = [4]struct { ox: f32, oy: f32, rad: f32, a0: f32 }{
-            .{ .ox = x + rads[0], .oy = y + rads[0], .rad = rads[0], .a0 = std.math.pi },
-            .{ .ox = x + w - rads[1], .oy = y + rads[1], .rad = rads[1], .a0 = 1.5 * std.math.pi },
-            .{ .ox = x + w - rads[2], .oy = y + h - rads[2], .rad = rads[2], .a0 = 0.0 },
-            .{ .ox = x + rads[3], .oy = y + h - rads[3], .rad = rads[3], .a0 = 0.5 * std.math.pi },
-        };
-        var pts: [40][2]f32 = undefined;
-        var count: usize = 0;
-        for (corners) |cn| {
-            if (cn.rad <= 0.5) {
-                pts[count] = .{ cn.ox, cn.oy };
-                count += 1;
-            } else {
-                for (0..segs + 1) |si| {
-                    const t = @as(f32, @floatFromInt(si)) / @as(f32, @floatFromInt(segs));
-                    const ang = cn.a0 + t * (std.math.pi * 0.5);
-                    pts[count] = .{ cn.ox + @cos(ang) * cn.rad, cn.oy + @sin(ang) * cn.rad };
-                    count += 1;
-                }
-            }
-        }
+        const outline = Outline.build(x, y, w, h, rads, @splat(0), 8);
+        const pts = outline.points[0..outline.count];
         const sampleAt = struct {
             fn eval(px: f32, py: f32, rx: f32, ry: f32, rw: f32, rh: f32, k: graphics.GradientKind, st: [4]graphics.Color) graphics.Color {
                 const tx = std.math.clamp((px - rx) / rw, 0.0, 1.0);
@@ -386,9 +370,8 @@ pub fn appendGradientRectVertices(
         }.eval;
 
         const c_mid = sampleAt(cx, cy, x, y, w, h, kind, stops);
-        for (0..count) |pi| {
-            const p0 = pts[pi];
-            const p1 = pts[(pi + 1) % count];
+        for (pts, 0..) |p0, pi| {
+            const p1 = pts[(pi + 1) % pts.len];
             const c0 = sampleAt(p0[0], p0[1], x, y, w, h, kind, stops);
             const c1 = sampleAt(p1[0], p1[1], x, y, w, h, kind, stops);
             try pushTri(list, allocator, cx, cy, c_mid, p0[0], p0[1], c0, p1[0], p1[1], c1);
@@ -432,7 +415,9 @@ pub fn appendGradientRectVertices(
             }
         },
         .checkerboard => {
-            const cell: f32 = @max(@as(f32, 4.0), @min(@as(f32, 8.0), h * 0.5));
+            if (!std.math.isFinite(w) or !std.math.isFinite(h)) return;
+            // Cells grow on oversized boards so the quad count stays bounded.
+            const cell: f32 = @max(@max(@as(f32, 4.0), @min(@as(f32, 8.0), h * 0.5)), @max(w, h) / max_checker_cells);
             const cols: usize = @intFromFloat(@ceil(w / cell));
             const rows: usize = @intFromFloat(@ceil(h / cell));
             for (0..rows) |ry| {
@@ -844,15 +829,15 @@ test "rounded rect, gradient, color wheel and every icon tessellate to finite tr
     defer list.deinit(testing.allocator);
     const c: graphics.Color = .{ .r = 0.2, .g = 0.4, .b = 0.6 };
 
-    try appendRoundedRectVertices(&list, testing.allocator, 0, 0, 100, 40, c, .{ .r = 1, .g = 1, .b = 1 }, .{ 2, 2, 2, 2 }, .{ 8, 8, 8, 8 });
+    try appendRoundedRectVertices(&list, testing.allocator, 0, 0, 100, 40, c, .{ .r = 1, .g = 1, .b = 1 }, .{ 2, 2, 2, 2 }, .{ 8, 8, 8, 8 }, null);
     try testing.expect(list.items.len >= 6 and list.items.len % 3 == 0);
     const after_rr = list.items.len;
 
     // Radii larger than the box are clamped instead of producing NaNs.
-    try appendRoundedRectVertices(&list, testing.allocator, 0, 0, 10, 10, c, c, .{ 0, 0, 0, 0 }, .{ 500, 500, 500, 500 });
+    try appendRoundedRectVertices(&list, testing.allocator, 0, 0, 10, 10, c, c, .{ 0, 0, 0, 0 }, .{ 500, 500, 500, 500 }, null);
     try testing.expect(list.items.len > after_rr);
 
-    try appendGradientRectVertices(&list, testing.allocator, 0, 0, 64, 16, .linear_horizontal, .{ c, c, c, c }, .{ 0, 0, 0, 0 });
+    try appendGradientRectVertices(&list, testing.allocator, 0, 0, 64, 16, .linear_horizontal, .{ c, c, c, c }, .{ 0, 0, 0, 0 }, null);
     try appendColorWheelVertices(&list, testing.allocator, 0, 0, 64, 120, 8);
     for (std.enums.values(graphics.IconKind)) |kind| {
         try appendIconVertices(&list, testing.allocator, 0, 0, 24, kind, c);
@@ -861,10 +846,59 @@ test "rounded rect, gradient, color wheel and every icon tessellate to finite tr
     try testing.expect(allFinite(list.items));
 }
 
+test "non-finite hues and oversized checkerboards tessellate without overflowing" {
+    var list = std.ArrayList(Vertex2DTextured).empty;
+    defer list.deinit(std.testing.allocator);
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+    for ([_]f32{ nan, inf, -inf }) |hue| {
+        try std.testing.expectEqual(graphics.Color{ .r = 1, .g = 0, .b = 0, .a = 1 }, hueDegToRgb(hue));
+    }
+
+    const stops: [4]graphics.Color = @splat(.{ .r = 1, .g = 1, .b = 1 });
+    // Normal sizes keep their 4..8 pixel cells: 64 x 32 is 8 x 4 cells.
+    try appendGradientRectVertices(&list, std.testing.allocator, 0, 0, 64, 32, .checkerboard, stops, .{ 0, 0, 0, 0 }, null);
+    try std.testing.expectEqual(@as(usize, 8 * 4 * 6), list.items.len);
+    list.clearRetainingCapacity();
+    // Oversized boards grow their cells instead of emitting billions of quads, and still span the rectangle.
+    try appendGradientRectVertices(&list, std.testing.allocator, 0, 0, 1e20, 8, .checkerboard, stops, .{ 0, 0, 0, 0 }, null);
+    try std.testing.expect(list.items.len > 0 and list.items.len <= 1100 * 6);
+    var right: f32 = 0;
+    for (list.items) |v| right = @max(right, v.x);
+    try std.testing.expectApproxEqRel(@as(f32, 1e20), right, 1e-3);
+    list.clearRetainingCapacity();
+    for ([_][2]f32{ .{ inf, 8 }, .{ 8, inf }, .{ nan, 8 }, .{ 8, nan } }) |size| {
+        try appendGradientRectVertices(&list, std.testing.allocator, 0, 0, size[0], size[1], .checkerboard, stops, .{ 0, 0, 0, 0 }, null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), list.items.len);
+}
+
 test "invisible or tiny icons emit nothing" {
     var list: std.ArrayList(Vertex2DTextured) = .empty;
     defer list.deinit(testing.allocator);
     try appendIconVertices(&list, testing.allocator, 0, 0, 0.5, .check, .{ .r = 1, .g = 1, .b = 1 });
     try appendIconVertices(&list, testing.allocator, 0, 0, 24, .check, .{ .r = 1, .g = 1, .b = 1, .a = 0 });
     try testing.expectEqual(@as(usize, 0), list.items.len);
+}
+
+test "elliptical corners use both radii and borders follow each side" {
+    var list: std.ArrayList(Vertex2DTextured) = .empty;
+    defer list.deinit(testing.allocator);
+    const c = graphics.Color{ .r = 1, .g = 0, .b = 0 };
+    const none = graphics.Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    // Radii that reach half of each side turn the rectangle into an ellipse.
+    try appendRoundedRectVertices(&list, testing.allocator, 0, 0, 100, 40, c, none, @splat(0), @splat(50), @as([4]f32, @splat(20)));
+    for (list.items) |v| {
+        const dx = (v.x - 50) / 50;
+        const dy = (v.y - 20) / 20;
+        const d = dx * dx + dy * dy;
+        try testing.expect(d < 1e-3 or @abs(d - 1) < 1e-3);
+    }
+    // The inner edge of a border keeps the width of its own side.
+    list.clearRetainingCapacity();
+    try appendRoundedRectVertices(&list, testing.allocator, 0, 0, 100, 60, none, c, .{ 2, 6, 4, 8 }, @splat(10), null);
+    for (list.items) |v| {
+        const inside = v.x > 8.01 and v.x < 93.99 and v.y > 2.01 and v.y < 55.99;
+        try testing.expect(!inside or v.x < 10.01 or v.x > 89.99);
+    }
 }

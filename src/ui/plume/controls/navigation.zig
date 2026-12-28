@@ -5,6 +5,8 @@ const window = @import("window");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
+const skin = @import("../skin.zig");
+const sync = @import("../sync.zig");
 const rounded = @import("../rounded_corners.zig");
 const overlays = @import("overlays.zig");
 const inputs = @import("inputs.zig");
@@ -17,20 +19,21 @@ pub fn menubar(
     parent: ?usize,
     level: theme.SurfaceLevel,
 ) !usize {
-    return tree.createNode(parent, .{
+    return skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
             .direction = .row,
-            .min_height = theme.Metrics.header_height,
             .padding_edges = ui_core.Edges.xy(6, 2),
             .gap = 4,
             .align_items = .center,
             .bg_color = th.color(.pane_header_bg, level),
+            .bg_ref = theme.ref(.pane_header_bg, level),
             .border_color = th.color(.group_border, level),
+            .border_ref = theme.ref(.group_border, level),
             .border_widths = .{ 0, 0, 1, 0 },
         },
-    });
+    }, .{ .part = .menubar, .min_height = .{ .metric = .header_height } });
 }
 
 /// Appends a hover-switchable `Menubar` menu trigger (`File`, `Edit`, `View`, `Help`) sharing `menubar_group`.
@@ -53,7 +56,7 @@ pub fn menubarMenu(
 /// Handles for a clickable `Breadcrumb` trail (`Assets > Characters > Hero.gltf`).
 pub const BreadcrumbHandles = struct {
     root: usize,
-    items: [12]?ui_core.UiNodeId = @splat(null),
+    items: [16]?ui_core.UiNodeId = @splat(null),
     count: usize = 0,
 };
 
@@ -67,7 +70,8 @@ pub fn breadcrumb(
     tag: []const u8,
     level: theme.SurfaceLevel,
 ) !BreadcrumbHandles {
-    const root = try tree.createNode(parent, .{
+    if (segments.len > 16) return error.TooManyItems;
+    const root = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -78,22 +82,22 @@ pub fn breadcrumb(
             .min_height = 20,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{ .part = .breadcrumb });
     var handles = BreadcrumbHandles{ .root = root };
-    const n = @min(segments.len, 12);
+    const n = segments.len;
     handles.count = n;
     for (0..n) |i| {
         if (i > 0) {
-            _ = try tree.createNode(root, .{
+            _ = try skin.create(tree, th, root, .{
                 .id = "",
                 .kind = .custom,
                 .pickable = false,
-                .style = .{ .width = 10, .height = 10, .min_height = 10, .padding = 0, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } },
+                .style = .{ .icon_ref = theme.ref(.text_dim, level), .width = 10, .height = 10, .min_height = 10, .padding = 0, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } },
                 .paint_extra = .{ .icon = .{ .kind = .chevron_right, .size = 9, .color = th.color(.text_dim, level) } },
-            });
+            }, .{ .part = .icon });
         }
         const is_last = (i + 1 == n);
-        const btn = try tree.createNode(root, .{
+        const btn = try skin.create(tree, th, root, .{
             .id = "",
             .kind = .button,
             .text = segments[i],
@@ -102,14 +106,15 @@ pub fn breadcrumb(
             .style = .{
                 .min_height = 18,
                 .padding_edges = ui_core.Edges.xy(4, 2),
-                .font_scale = theme.Metrics.font_small,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(if (is_last) .text_main else .text_dim, level),
+                .text_ref = theme.ref(if (is_last) .text_main else .text_dim, level),
             },
-        });
+        }, .{ .part = .breadcrumb_item, .font = .font_small });
         const bid = tree.idOf(btn).?;
         handles.items[i] = bid;
         _ = try mgr.attach(bid, tag, .{ .button = .{} });
+        try sync.bind(mgr, th, tree, bid, .{ .surface = .{ .level = level, .bg_hover = .item_hover } });
     }
     return handles;
 }
@@ -125,11 +130,14 @@ pub const CommandEntry = struct {
 pub const CommandPaletteHandles = struct {
     backdrop: ui_core.UiNodeId,
     search_input: ui_core.UiNodeId,
-    row_nodes: [24]?ui_core.UiNodeId = @splat(null),
-    btn_nodes: [24]?ui_core.UiNodeId = @splat(null),
+    row_nodes: [64]?ui_core.UiNodeId = @splat(null),
+    btn_nodes: [64]?ui_core.UiNodeId = @splat(null),
     count: usize = 0,
     dismiss_on_outside: bool = true,
     open: bool = false,
+    /// Position of the keyboard highlight among the visible commands.
+    highlighted: usize = 0,
+    was_open: bool = false,
 };
 
 /// Creates a centered `CommandPalette` modal (`Ctrl+K` to toggle, real-time fuzzy filter, `Esc` to close).
@@ -140,7 +148,8 @@ pub fn commandPalette(
     entries: []const CommandEntry,
     visible: bool,
 ) !CommandPaletteHandles {
-    const backdrop_idx = try tree.createNode(null, .{
+    if (entries.len > 64) return error.TooManyItems;
+    const backdrop_idx = try skin.create(tree, th, null, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -154,10 +163,11 @@ pub fn commandPalette(
             .padding_edges = .{ .top = 60, .bottom = 0, .left = 0, .right = 0 },
             .align_items = .center,
             .justify_content = .start,
-            .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0.45 },
+            .bg_color = th.color(.scrim, .floating),
+            .bg_ref = theme.ref(.scrim, .floating),
         },
-    });
-    const panel_idx = try tree.createNode(backdrop_idx, .{
+    }, .{ .part = .dialog_scrim });
+    const panel_idx = try skin.create(tree, th, backdrop_idx, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -166,17 +176,18 @@ pub fn commandPalette(
             .padding = 8,
             .gap = 6,
             .bg_color = th.color(.menu_bg, .floating),
+            .bg_ref = theme.ref(.menu_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .palette_panel, .radius = .{ .metric = .corner_radius } });
     const search_id = try inputs.textInput(tree, mgr, th, panel_idx, .{
         .text = "",
         .tag = "cmd_search",
         .level = .floating,
     });
-    const list_idx = try tree.createNode(panel_idx, .{
+    const list_idx = try skin.create(tree, th, panel_idx, .{
         .id = "",
         .kind = .panel,
         .scrollable = true,
@@ -187,18 +198,18 @@ pub fn commandPalette(
             .gap = 2,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{});
 
     var handles = CommandPaletteHandles{
         .backdrop = tree.idOf(backdrop_idx).?,
         .search_input = search_id,
         .open = visible,
     };
-    const n = @min(entries.len, 24);
+    const n = entries.len;
     handles.count = n;
     for (0..n) |i| {
         const e = entries[i];
-        const row_idx = try tree.createNode(list_idx, .{
+        const row_idx = try skin.create(tree, th, list_idx, .{
             .id = "",
             .kind = .panel,
             .style = .{
@@ -206,24 +217,22 @@ pub fn commandPalette(
                 .align_items = .center,
                 .justify_content = .space_between,
                 .padding_edges = ui_core.Edges.xy(8, 3),
-                .min_height = theme.Metrics.row_height,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             },
-        });
+        }, .{ .part = .palette_row, .min_height = .{ .metric = .row_height } });
         const btn_meta = try button.button(tree, mgr, th, row_idx, .{
             .label = e.label,
-            .variant = .normal,
+            .variant = .plain,
             .tag = e.tag,
             .level = .floating,
         });
         if (tree.resolveId(btn_meta.node)) |bi| {
             tree.nodes.items[bi].style.width_spec = .{ .grow = 1.0 };
             tree.nodes.items[bi].style.text_align = .left;
-            tree.nodes.items[bi].style.bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-            tree.nodes.items[bi].style.border_widths = .{ 0, 0, 0, 0 };
+            skin.rebase(tree, bi);
         }
         if (e.shortcut.len > 0) {
-            _ = try tree.createNode(row_idx, .{
+            _ = try skin.create(tree, th, row_idx, .{
                 .id = "",
                 .kind = .label,
                 .pickable = false,
@@ -231,11 +240,11 @@ pub fn commandPalette(
                 .style = .{
                     .padding = 0,
                     .min_height = 14,
-                    .font_scale = theme.Metrics.font_small,
                     .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                     .text_color = th.color(.text_dim, .floating),
+                    .text_ref = theme.ref(.text_dim, .floating),
                 },
-            });
+            }, .{ .part = .palette_text, .font = .font_small });
         }
         handles.row_nodes[i] = tree.idOf(row_idx).?;
         handles.btn_nodes[i] = btn_meta.node;
@@ -246,15 +255,19 @@ pub fn commandPalette(
 /// Handles `Ctrl+K` toggle, `Esc` dismiss, and real-time fuzzy filtering on `CommandPalette`.
 pub fn syncCommandPalette(
     tree: *ui_core.UiTree,
-    mgr: *const ui_widgets.WidgetManager,
+    mgr: *ui_widgets.WidgetManager,
     input: *const window.InputService,
     th: *const theme.UiTheme,
     cp: *CommandPaletteHandles,
 ) void {
-    if (input.modifiers.ctrl and input.wasKeyPressed(window.KeyCode.a + 10)) { // 'K' = 4 + 10 = 14
+    if (input.modifiers.isShortcut() and input.wasKeyPressed(window.KeyCode.a + 10)) { // 'K' = 4 + 10 = 14
         cp.open = !cp.open;
-        if (cp.open) {
-            if (tree.resolveId(cp.search_input)) |si| tree.setFocus(si, false);
+    }
+    if (cp.open and !cp.was_open) {
+        cp.highlighted = 0;
+        if (tree.resolveId(cp.search_input)) |si| {
+            tree.setNodeText(si, "") catch {};
+            tree.setFocus(si, false);
         }
     }
     if (cp.open and input.wasKeyPressed(window.KeyCode.escape)) cp.open = false;
@@ -268,6 +281,30 @@ pub fn syncCommandPalette(
 
     if (cp.open) {
         const query = if (tree.resolveId(cp.search_input)) |si| tree.nodes.items[si].text else "";
+        var matches: [64]usize = undefined;
+        var match_count: usize = 0;
+        for (0..cp.count) |i| {
+            const bid = cp.btn_nodes[i] orelse continue;
+            const bi = tree.resolveId(bid) orelse continue;
+            if (!fuzzyMatch(tree.nodes.items[bi].text, query)) continue;
+            matches[match_count] = i;
+            match_count += 1;
+        }
+        if (match_count > 0) {
+            if (input.wasKeyPressedOrRepeated(window.KeyCode.down)) cp.highlighted = (cp.highlighted + 1) % match_count;
+            if (input.wasKeyPressedOrRepeated(window.KeyCode.up)) cp.highlighted = (cp.highlighted + match_count - 1) % match_count;
+            cp.highlighted = @min(cp.highlighted, match_count - 1);
+        }
+        const active: ?usize = if (match_count > 0) matches[cp.highlighted] else null;
+        // `Enter` in the search field runs the highlighted command, reported like a click.
+        const searching = tree.focused_node != null and tree.focused_node == tree.resolveId(cp.search_input);
+        if (searching and input.wasKeyPressed(window.KeyCode.enter)) {
+            if (active) |i| {
+                const bid = cp.btn_nodes[i].?;
+                const tag = if (mgr.findByNode(bid)) |b| b.tag else "";
+                mgr.event_queue.push(.{ .node = bid, .tag = tag, .payload = .{ .activate = {} } }) catch {};
+            }
+        }
         for (0..cp.count) |i| {
             if (cp.row_nodes[i]) |rid| {
                 if (tree.resolveId(rid)) |ri| {
@@ -276,13 +313,14 @@ pub fn syncCommandPalette(
                     else
                         "";
                     const vis = fuzzyMatch(label, query);
-                    tree.nodes.items[ri].style.visible = vis;
+                    tree.setVisibility(ri, vis);
                     if (cp.btn_nodes[i]) |bid| {
                         if (tree.resolveId(bid)) |bi| {
-                            tree.nodes.items[ri].style.bg_color = if (tree.nodes.items[bi].hovered)
-                                th.color(.item_hover, .floating)
-                            else
-                                .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+                            var s: skin.States = .of(&tree.nodes.items[bi]);
+                            s.hovered = s.hovered or active == i;
+                            skin.open(tree, ri);
+                            skin.paint(tree, ri, th, .bg, if (s.hovered) .item_hover else null, .floating);
+                            skin.close(tree, ri, s);
                         }
                     }
                 }
@@ -298,7 +336,8 @@ pub fn syncCommandPalette(
         }
     }
 
-    if (tree.resolveId(cp.backdrop)) |bi| tree.nodes.items[bi].style.visible = cp.open;
+    if (tree.resolveId(cp.backdrop)) |bi| tree.setVisibility(bi, cp.open);
+    cp.was_open = cp.open;
 }
 
 fn fuzzyMatch(haystack: []const u8, query: []const u8) bool {

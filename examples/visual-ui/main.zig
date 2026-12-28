@@ -1222,13 +1222,13 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
         }
     }
 
-    const dir_opt: ?ui_core.focus.FocusDirection = if (st.input.wasKeyPressed(79))
+    const dir_opt: ?ui_core.focus.FocusDirection = if (st.input.wasKeyPressedOrRepeated(79))
         .right
-    else if (st.input.wasKeyPressed(80))
+    else if (st.input.wasKeyPressedOrRepeated(80))
         .left
-    else if (st.input.wasKeyPressed(81))
+    else if (st.input.wasKeyPressedOrRepeated(81))
         .down
-    else if (st.input.wasKeyPressed(82))
+    else if (st.input.wasKeyPressedOrRepeated(82))
         .up
     else
         null;
@@ -1267,7 +1267,7 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
         .middle_clicked = st.input.wasMouseClicked(.middle),
         .middle_released = st.input.wasMouseReleased(.middle),
         .wheel_dy = st.input.scroll_y,
-        .key_down_code = if (st.input.wasKeyPressed(42)) 42 else 0,
+        .key_down_code = if (st.input.wasKeyPressedOrRepeated(42)) 42 else 0,
         .shift = shift_down,
         .ctrl = ctrl_down,
         .alt = alt_down,

@@ -64,7 +64,9 @@ pub const EntityHandle = packed struct(u64) {
 };
 
 /// Shared query-visibility gate for entities staged as one logical activation group.
-/// The gate filters ECS queries only. Relationship edges, relationship traversal, cycle checks and entity clones
+/// It is one of the two default query filters, beside disabling components such as `Disabled`: a gate hides a
+/// whole group and opens it with one store, a disabling component hides one entity. A query that lists
+/// `VisibilityGate` in `.allow` also sees entities behind inactive gates. The gate filters ECS queries only. Relationship edges, relationship traversal, cycle checks and entity clones
 /// ignore it, so a hidden entity keeps and traverses its edges. Change `active` only at a scheduler boundary;
 /// query readers use acquire loads.
 pub const VisibilityGate = struct {
@@ -80,6 +82,19 @@ pub const VisibilityGate = struct {
         return @atomicLoad(bool, &self.active, .acquire);
     }
 };
+
+/// Marker component that disables an entity: default queries skip every entity holding it.
+///
+/// Insert it (`World.set(entity, Disabled, .{})` or `CommandBuffer`) to take an entity out of every system
+/// that does not ask for disabled entities, and remove it to bring the entity back. The entity stays alive:
+/// handles, direct access (`get`, `getConst`, `has`), relationships, clones and world serialization are not
+/// affected, and its children are not disabled with it. A query sees disabled entities only when it names
+/// `Disabled` in a term (`read`, `write`, `optional`, `any_of`, `without`, `added`, `changed`) or in `allow`.
+/// `Disabled` is the built-in disabling component; `World.registerDisablingComponent` adds others.
+pub const Disabled = struct {};
+
+/// Most disabling components a World tracks, `Disabled` included.
+pub const max_disabling_components = 8;
 
 /// Persistent 128-bit entity identifier preserved across scene snapshots.
 pub const EntityGuid = u128;
@@ -146,6 +161,10 @@ pub const ComponentDescriptor = struct {
     schema_version: u32 = 1,
     hooks: ComponentHooks = .{},
     set_bytes_fn: ?ComponentSetBytesFn = null,
+    /// Components with the same group are mutually exclusive: an entity holds at most one of them, and writing one
+    /// removes the other. Typed components declare `pub const exclusive_group = Marker;`, where `Marker` is any
+    /// type, and its `World.comptimeTypeId` is the group.
+    exclusive_group: ?ComponentTypeId = null,
 };
 
 fn typedSetBytes(comptime T: type) ComponentSetBytesFn {
@@ -185,10 +204,17 @@ const ComponentPool = struct {
     tracked: bool = false,
     added_ticks: std.ArrayList(u64) = .empty,
     changed_ticks: std.ArrayList(u64) = .empty,
+    /// Upper bound of `added_ticks`. A query with an `.added` term skips the pool when nothing was added since.
+    last_added_tick: u64 = 0,
+    /// Upper bound of `changed_ticks`, kept by `stampChanged`. It may stay above the real maximum after a removal, a
+    /// rollback or a restore, which costs one scan and never hides a change.
+    last_changed_tick: u64 = 0,
     /// Components removed (or despawned) while tracked; consumed through `World.removedSince`.
     removed_log: std.ArrayList(RemovedRecord) = .empty,
     hooks: ComponentHooks = .{},
     set_bytes_fn: ?ComponentSetBytesFn = null,
+    /// See `ComponentDescriptor.exclusive_group`.
+    exclusive_group: ?ComponentTypeId = null,
 
     fn init(
         allocator: std.mem.Allocator,
@@ -247,6 +273,14 @@ const ComponentPool = struct {
         self.added_ticks.deinit(allocator);
         self.changed_ticks.deinit(allocator);
         self.removed_log.deinit(allocator);
+    }
+
+    /// Records a change of dense slot `dense` at `tick`, in the slot and in the pool summary. Rows of one query may be
+    /// written by several tasks at once (`Query.parIter`), so the summary is atomic; after the first write of a tick
+    /// it is only read.
+    inline fn stampChanged(self: *ComponentPool, dense: usize, tick: u64) void {
+        self.changed_ticks.items[dense] = tick;
+        if (@atomicLoad(u64, &self.last_changed_tick, .monotonic) < tick) _ = @atomicRmw(u64, &self.last_changed_tick, .Max, tick, .monotonic);
     }
 
     /// Reserves room for one removal record so `remove` itself can never fail.
@@ -315,6 +349,16 @@ const ComponentPool = struct {
         return self.dense_bytes.items[start .. start + self.elem_size];
     }
 
+    /// Position of `bytes` inside the dense storage, or null when it lives elsewhere.
+    fn offsetInStorage(self: *const ComponentPool, bytes: []const u8) ?usize {
+        const base = @intFromPtr(self.dense_bytes.items.ptr);
+        const start = @intFromPtr(bytes.ptr);
+        if (start < base or start - base >= self.dense_bytes.items.len) return null;
+        return start - base;
+    }
+
+    /// Stores `bytes` for `entity`. `bytes` may be a slice of this pool: growing the storage can move it, so an
+    /// insert finds the source again by position.
     fn setBytes(self: *ComponentPool, allocator: std.mem.Allocator, entity: EntityHandle, bytes: []const u8, tick: u64) !void {
         if (bytes.len != self.elem_size) return error.ComponentSizeMismatch;
         try self.ensureSparse(allocator, entity.index);
@@ -323,9 +367,9 @@ const ComponentPool = struct {
         if (existing != ABSENT_INDEX and self.dense_entities.items[existing].generation == entity.generation) {
             if (self.stride > 0) {
                 const start = @as(usize, existing) * self.stride;
-                @memcpy(self.dense_bytes.items[start .. start + self.elem_size], bytes);
+                @memmove(self.dense_bytes.items[start .. start + self.elem_size], bytes);
             }
-            if (self.tracked) self.changed_ticks.items[existing] = tick;
+            if (self.tracked) self.stampChanged(existing, tick);
             return;
         }
 
@@ -340,14 +384,18 @@ const ComponentPool = struct {
         if (self.stride > 0) {
             const old_len = self.dense_bytes.items.len;
             const new_len = std.math.add(usize, old_len, self.stride) catch return error.ComponentSizeOverflow;
+            const aliased = self.offsetInStorage(bytes);
             try self.dense_bytes.resize(allocator, new_len);
+            const source = if (aliased) |offset| self.dense_bytes.items[offset..][0..self.elem_size] else bytes;
             @memset(self.dense_bytes.items[old_len..new_len], 0);
-            @memcpy(self.dense_bytes.items[old_len .. old_len + self.elem_size], bytes);
+            @memcpy(self.dense_bytes.items[old_len .. old_len + self.elem_size], source);
         }
 
         if (self.tracked) {
             self.added_ticks.appendAssumeCapacity(tick);
             self.changed_ticks.appendAssumeCapacity(tick);
+            self.last_added_tick = @max(self.last_added_tick, tick);
+            self.stampChanged(new_dense, tick);
         }
         self.sparse.items[entity.index] = new_dense;
     }
@@ -424,7 +472,15 @@ pub const World = struct {
     /// Entries removed from `guid_to_entity` since its last tombstone purge (see `putGuidEntryAssumeCapacity`).
     guid_tombstones: usize = 0,
     next_guid: u128,
+    /// References in arrival order. A forgotten one has owner GUID 0 until the next `compactPendingReferences`.
     pending_entity_references: std.ArrayList(PendingEntityReference) = .empty,
+    /// For each reference, the next one of the same owner, or `no_pending_reference`.
+    pending_reference_links: std.ArrayList(u32) = .empty,
+    pending_reference_owners: std.AutoHashMapUnmanaged(EntityGuid, PendingReferenceChain) = .empty,
+    forgotten_pending_references: usize = 0,
+    /// Pending references dropped because their owner lost the component or the field does not fit in it
+    /// (see `resolvePendingEntityReferences`).
+    dropped_entity_references: u64 = 0,
     pools: std.AutoHashMapUnmanaged(ComponentTypeId, *ComponentPool),
     /// Pools in registration order; index == `ComponentPool.pool_index`.
     pool_list: std.ArrayList(*ComponentPool),
@@ -454,6 +510,10 @@ pub const World = struct {
     /// Tick after which `.added`/`.changed` query filters match. The scheduler sets this to the
     /// running system's previous run tick; outside systems it is 0 (everything counts as new).
     query_since: u64 = 0,
+    /// Components that hide an entity from default queries (`registerDisablingComponent`). `Disabled` is
+    /// always the first entry. Pools are looked up when a query opens, so a type need not be registered yet.
+    disabling_components: [max_disabling_components]ComponentTypeId = initialDisablingComponents(),
+    disabling_component_count: usize = 1,
 
     /// Initializes an empty `World` tagged with `id.index & 0xFF` and starting at tick `1`.
     pub fn init(allocator: std.mem.Allocator, id: WorldId) World {
@@ -511,6 +571,8 @@ pub const World = struct {
         self.guids.deinit(self.allocator);
         self.guid_to_entity.deinit(self.allocator);
         self.pending_entity_references.deinit(self.allocator);
+        self.pending_reference_links.deinit(self.allocator);
+        self.pending_reference_owners.deinit(self.allocator);
     }
 
     /// Runs removal/despawn hooks for every live entity while its services are still available.
@@ -520,6 +582,7 @@ pub const World = struct {
         std.debug.assert(@atomicLoad(u32, &self.active_queries, .acquire) == 0);
         std.debug.assert(!@atomicLoad(bool, &self.parallel_phase, .acquire));
         std.debug.assert(self.despawn_observer_dispatch_depth == 0);
+        self.forgetPendingReferencesOfVisibleOwners();
         // Make each subsequent despawn allocation-free. This API is used for terminal cleanup
         // and cannot report allocation failure, so preserve the invariant or fail loudly.
         self.reserveDespawns(self.entity_count) catch {
@@ -677,6 +740,7 @@ pub const World = struct {
                 .on_despawn = typedComponentHook(T, "onDespawn"),
             },
             .set_bytes_fn = typedSetBytes(T),
+            .exclusive_group = if (@hasDecl(T, "exclusive_group")) comptimeTypeId(T.exclusive_group) else null,
         };
     }
 
@@ -723,6 +787,14 @@ pub const World = struct {
                 try self.checkMutable();
                 existing.set_bytes_fn = requested_set;
             }
+            if (desc.exclusive_group) |requested_group| {
+                if (existing.exclusive_group) |group| {
+                    if (group != requested_group) return error.ComponentExclusiveGroupMismatch;
+                } else {
+                    try self.checkMutable();
+                    existing.exclusive_group = requested_group;
+                }
+            }
             return tid;
         }
         try self.checkMutable();
@@ -731,6 +803,7 @@ pub const World = struct {
         errdefer self.allocator.destroy(pool_ptr);
         pool_ptr.* = try ComponentPool.init(self.allocator, tid, desc.name, desc.size, safe_align, desc.schema_version, desc.hooks, desc.set_bytes_fn);
         errdefer pool_ptr.deinit(self.allocator);
+        pool_ptr.exclusive_group = desc.exclusive_group;
 
         try self.pools.ensureUnusedCapacity(self.allocator, 1);
         try self.pool_list.ensureUnusedCapacity(self.allocator, 1);
@@ -774,7 +847,7 @@ pub const World = struct {
         self.membership_words = needed;
     }
 
-    fn membershipRow(self: *World, entity_index: u32) []u64 {
+    fn membershipRow(self: *const World, entity_index: u32) []u64 {
         return self.membership.items[@as(usize, entity_index) * self.membership_words ..][0..self.membership_words];
     }
 
@@ -796,11 +869,70 @@ pub const World = struct {
     fn storeBytesWithHooks(self: *World, entity: EntityHandle, pool: *ComponentPool, bytes: []const u8) !void {
         if (bytes.len != pool.elem_size) return error.ComponentSizeMismatch;
         const was_present = pool.has(entity);
-        if (was_present) pool.invokeHook(self, entity, .replace, pool.getBytes(entity).?);
+        if (was_present) {
+            pool.invokeHook(self, entity, .replace, pool.getBytes(entity).?);
+        } else if (pool.exclusive_group != null) {
+            try pool.reserve(self.allocator, 1, entity.index);
+            try self.reserveRivalRemoval(entity, pool);
+            self.removeRivals(entity, pool);
+        }
         try self.storeBytes(entity, pool, bytes);
         const stored = pool.getBytes(entity).?;
         if (!was_present) pool.invokeHook(self, entity, .add, stored);
         pool.invokeHook(self, entity, .insert, stored);
+    }
+
+    /// First pool that shares `pool`'s exclusive group and holds a component of `entity`, `pool` itself excluded.
+    fn rivalOf(self: *const World, entity: EntityHandle, pool: *const ComponentPool) ?*ComponentPool {
+        const group = pool.exclusive_group orelse return null;
+        for (self.membershipRow(entity.index), 0..) |word, wi| {
+            var bits = word;
+            while (bits != 0) {
+                const other = self.pool_list.items[wi * 64 + @ctz(bits)];
+                bits &= bits - 1;
+                if (other != pool and other.exclusive_group == group and other.has(entity)) return other;
+            }
+        }
+        return null;
+    }
+
+    /// Makes room for the removal record of the component that writing `pool` on `entity` will remove. An entity holds at
+    /// most one, unless a pool joined its group after it already had components.
+    fn reserveRivalRemoval(self: *World, entity: EntityHandle, pool: *const ComponentPool) !void {
+        const group = pool.exclusive_group orelse return;
+        for (self.membershipRow(entity.index), 0..) |word, wi| {
+            var bits = word;
+            while (bits != 0) {
+                const other = self.pool_list.items[wi * 64 + @ctz(bits)];
+                bits &= bits - 1;
+                if (other != pool and other.exclusive_group == group) try other.reserveRemoval(self.allocator);
+            }
+        }
+    }
+
+    /// Removes the components of `entity` that exclude `pool`. `reserveRivalRemoval` made room for the records.
+    fn removeRivals(self: *World, entity: EntityHandle, pool: *const ComponentPool) void {
+        while (self.rivalOf(entity, pool)) |rival| {
+            const removed = self.removeFromPool(entity, rival) catch unreachable;
+            std.debug.assert(removed);
+        }
+    }
+
+    /// Whether `entity` holds the component `tid`, or one of the same exclusive group. A default that would only fill a
+    /// missing component is not written then, because it would replace a value the application chose.
+    pub fn hasRawOrRival(self: *const World, entity: EntityHandle, tid: ComponentTypeId) bool {
+        if (!self.isAlive(entity)) return false;
+        const pool = self.pools.get(tid) orelse return false;
+        return pool.has(entity) or self.rivalOf(entity, pool) != null;
+    }
+
+    /// Reserves `additional` removal records in every tracked pool with an exclusive group, so that writes of such
+    /// components cannot run out of memory while they remove the previous one.
+    pub fn reserveExclusiveRemovals(self: *World, additional: usize) !void {
+        try self.checkMutable();
+        for (self.pool_list.items) |pool| {
+            if (pool.tracked and pool.exclusive_group != null) try pool.removed_log.ensureUnusedCapacity(self.allocator, additional);
+        }
     }
 
     /// Enables `.added`/`.changed` filtering for `T` (registering it if needed). Existing
@@ -839,7 +971,7 @@ pub const World = struct {
 
     fn touch(_: *World, pool: *ComponentPool, entity: EntityHandle, tick: u64) void {
         if (!pool.tracked or !pool.has(entity)) return;
-        pool.changed_ticks.items[pool.sparse.items[entity.index]] = tick;
+        pool.stampChanged(pool.sparse.items[entity.index], tick);
     }
 
     /// Pre-allocates room for `extra` more components of type `tid` on entities up to slot
@@ -885,20 +1017,28 @@ pub const World = struct {
     /// Iterator over entities whose tracked component `T` was removed (or whose entity was
     /// despawned) after the current query threshold. Yields stale handles: use them as ids only.
     pub const RemovedIterator = struct {
+        /// The records after the threshold.
         records: []const RemovedRecord,
         since: u64,
         pos: usize = 0,
 
         /// Returns the next stale `EntityHandle` removed after `since`, or `null` when exhausted.
         pub fn next(self: *RemovedIterator) ?EntityHandle {
-            while (self.pos < self.records.len) {
-                const r = self.records[self.pos];
-                self.pos += 1;
-                if (r.tick > self.since) return r.entity;
-            }
-            return null;
+            if (self.pos >= self.records.len) return null;
+            defer self.pos += 1;
+            return self.records[self.pos].entity;
         }
     };
+
+    /// Index of the first record after `tick`. Records are appended at the world tick, which never goes back, so the log
+    /// is sorted.
+    fn firstRecordAfter(records: []const RemovedRecord, tick: u64) usize {
+        return std.sort.partitionPoint(RemovedRecord, records, tick, recordIsAtOrBefore);
+    }
+
+    fn recordIsAtOrBefore(tick: u64, record: RemovedRecord) bool {
+        return record.tick <= tick;
+    }
 
     /// Removal events for `T` after `World.query_since`. Scheduled systems should use
     /// `SystemContext.removedSince` for their per-system cursor. Requires change tracking.
@@ -909,23 +1049,31 @@ pub const World = struct {
     /// Removal events for `T` after an explicit per-system cursor.
     pub fn removedSinceFrom(self: *const World, comptime T: type, since: u64) RemovedIterator {
         const pool = self.pools.get(comptimeTypeId(T)) orelse return .{ .records = &.{}, .since = since };
-        return .{ .records = pool.removed_log.items, .since = since };
+        const records = pool.removed_log.items;
+        return .{ .records = records[firstRecordAfter(records, since)..], .since = since };
     }
 
     /// Drops removal records at or before `tick`. The scheduler uses the oldest recurring-stage
     /// consumer cursor; startup and shutdown systems do not retain gameplay history. Call this
     /// yourself when driving a world without a scheduler, otherwise logs can grow without bound.
     pub fn pruneRemoved(self: *World, tick: u64) void {
+        self.pruneRemovedKeeping(tick, tick, 0);
+    }
+
+    /// Like `pruneRemoved(tick)`, but keeps records after the older `held_tick` for a consumer that may never come back.
+    /// Such records are bounded: when a component has more than `limit` of them, the oldest go until half of `limit` is
+    /// left. Records after `tick` always stay.
+    pub fn pruneRemovedKeeping(self: *World, tick: u64, held_tick: u64, limit: usize) void {
         for (self.pool_list.items) |pool| {
-            if (!pool.tracked) continue;
-            var kept: usize = 0;
-            for (pool.removed_log.items) |r| {
-                if (r.tick > tick) {
-                    pool.removed_log.items[kept] = r;
-                    kept += 1;
-                }
-            }
-            pool.removed_log.shrinkRetainingCapacity(kept);
+            const records = pool.removed_log.items;
+            if (records.len == 0) continue;
+            const required = firstRecordAfter(records, tick);
+            var first = firstRecordAfter(records, @min(held_tick, tick));
+            // Half, so a long wait does not move the log on every call.
+            if (required - first > limit) first = required - limit / 2;
+            if (first == 0) continue;
+            std.mem.copyForwards(RemovedRecord, records[0 .. records.len - first], records[first..]);
+            pool.removed_log.shrinkRetainingCapacity(records.len - first);
         }
     }
 
@@ -993,8 +1141,70 @@ pub const World = struct {
         return self.despawnWithTargetPolicies(entity);
     }
 
+    /// Despawns every live entity of `entities` and returns how many entities were removed, including the sources that
+    /// `.cascade` relations pull in. Dead and repeated handles are skipped. Storage is reserved once for the whole
+    /// batch, so this is faster than one `despawn` per entity.
+    ///
+    /// The batch is planned as one: a `.reject` relation between two listed entities does not block it when its
+    /// source comes first. Hooks and observers run as in `despawn`. Any error, `error.RelationshipTargetInUse`,
+    /// `error.RelationRemovalRefused` and `error.OutOfMemory` included, is returned before the first change.
+    pub fn despawnMany(self: *World, entities: []const EntityHandle) !usize {
+        try self.checkMutable();
+        var planned: std.ArrayList(EntityHandle) = .empty;
+        defer planned.deinit(self.allocator);
+        var batch = entities;
+        if (self.relations.hasTargetPolicies()) {
+            var removed: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer removed.deinit(self.allocator);
+            var plan: std.ArrayList(EntityHandle) = .empty;
+            defer plan.deinit(self.allocator);
+            for (entities) |entity| {
+                if (!self.isAlive(entity)) continue;
+                try self.relations.planTargetDespawnAfter(self.allocator, entity, &removed, &plan);
+                try removed.ensureUnusedCapacity(self.allocator, @intCast(plan.items.len));
+                try planned.ensureUnusedCapacity(self.allocator, plan.items.len);
+                // A plan lists each source after its target, so its reverse removes sources first.
+                var index = plan.items.len;
+                while (index > 0) {
+                    index -= 1;
+                    removed.putAssumeCapacity(plan.items[index].toU64(), {});
+                    planned.appendAssumeCapacity(plan.items[index]);
+                }
+            }
+            batch = planned.items;
+        }
+        if (self.relations.removals_frozen) {
+            for (batch) |entity| {
+                if (self.isAlive(entity) and self.relations.hasEdgesOf(entity)) return error.RelationRemovalRefused;
+            }
+        }
+        try self.reserveDespawns(batch.len);
+        var count: usize = 0;
+        for (batch) |entity| {
+            if (try self.despawnUnchecked(entity)) count += 1;
+        }
+        return count;
+    }
+
+    /// Despawns every entity that `World.query(spec)` matches, in one `despawnMany` batch, and returns how many entities
+    /// were removed. Default query filters apply, so disabled and gated entities stay unless `spec` allows them.
+    pub fn despawnAll(self: *World, comptime spec: anytype) !usize {
+        try self.checkMutable();
+        var matched: std.ArrayList(EntityHandle) = .empty;
+        defer matched.deinit(self.allocator);
+        try self.collectMatches(spec, self.allocator, &matched);
+        return self.despawnMany(matched.items);
+    }
+
+    /// Appends the entities that `World.query(spec)` matches now to `out`, in query order.
+    pub fn collectMatches(self: *World, comptime spec: anytype, allocator: std.mem.Allocator, out: *std.ArrayList(EntityHandle)) !void {
+        var matches = try self.query(spec);
+        defer matches.deinit();
+        while (matches.next()) |row| try out.append(allocator, row.entity);
+    }
+
     /// Commits one handle from a relationship-aware despawn plan after the caller has validated
-    /// the complete command batch and reserved its storage. The caller must preserve the plan's
+    /// the complete command batch and reserved its storage with `reserveDespawns`. The caller must preserve the plan's
     /// source-before-target order and must not interleave structural world mutations.
     pub fn despawnPrepared(self: *World, entity: EntityHandle) !bool {
         try self.checkMutable();
@@ -1042,6 +1252,7 @@ pub const World = struct {
                 const bit = @ctz(bits);
                 bits &= bits - 1;
                 const pool = self.pool_list.items[wi * 64 + bit];
+                if (pool.hooks.on_remove == null and pool.hooks.on_despawn == null) continue;
                 const bytes = pool.getBytes(entity).?;
                 pool.invokeHook(self, entity, .remove, bytes);
                 pool.invokeHook(self, entity, .despawn, bytes);
@@ -1058,6 +1269,9 @@ pub const World = struct {
             word.* = 0;
         }
 
+        if (self.pending_entity_references.items.len != 0 and self.isVisible(entity)) {
+            self.forgetPendingReferencesOf(self.guids.items[entity.index]);
+        }
         self.removeGuidEntry(self.guids.items[entity.index]);
         self.alive_flags.items[entity.index] = false;
         self.visibility_gates.items[entity.index] = null;
@@ -1083,6 +1297,57 @@ pub const World = struct {
         if (!self.isAlive(entity)) return false;
         const gate = self.visibility_gates.items[entity.index] orelse return true;
         return gate.isActive();
+    }
+
+    fn initialDisablingComponents() [max_disabling_components]ComponentTypeId {
+        var ids: [max_disabling_components]ComponentTypeId = @splat(0);
+        ids[0] = comptimeTypeId(Disabled);
+        return ids;
+    }
+
+    /// Adds `T` to the components that hide an entity from default queries, like `Disabled`. Use it for
+    /// marker components such as a prefab prototype or an editor-only entity. Registering a type twice is a
+    /// no-op. Fails with `error.TooManyDisablingComponents` past `max_disabling_components`. Change it only
+    /// when no query is open: it is read when a query opens.
+    pub fn registerDisablingComponent(self: *World, comptime T: type) !void {
+        try self.registerDisablingComponentRaw(comptimeTypeId(T));
+    }
+
+    /// Type-id variant of `registerDisablingComponent` for dynamically registered components.
+    pub fn registerDisablingComponentRaw(self: *World, tid: ComponentTypeId) !void {
+        try self.checkMutable();
+        if (self.isDisablingComponent(tid)) return;
+        if (self.disabling_component_count == max_disabling_components) return error.TooManyDisablingComponents;
+        self.disabling_components[self.disabling_component_count] = tid;
+        self.disabling_component_count += 1;
+    }
+
+    /// Returns whether `tid` hides entities from default queries.
+    pub fn isDisablingComponent(self: *const World, tid: ComponentTypeId) bool {
+        return std.mem.indexOfScalar(ComponentTypeId, self.disablingComponents(), tid) != null;
+    }
+
+    /// Component types that hide an entity from default queries, `Disabled` first.
+    pub fn disablingComponents(self: *const World) []const ComponentTypeId {
+        return self.disabling_components[0..self.disabling_component_count];
+    }
+
+    /// Returns true when a live entity holds `Disabled` or another disabling component. Does not look at
+    /// visibility gates; see `isQueryable`.
+    pub fn isDisabled(self: *const World, entity: EntityHandle) bool {
+        if (!self.isAlive(entity)) return false;
+        for (self.disablingComponents()) |tid| {
+            const pool = self.pools.get(tid) orelse continue;
+            if (pool.has(entity)) return true;
+        }
+        return false;
+    }
+
+    /// Returns true when a default query (one that allows nothing) can match a live entity: its visibility gate,
+    /// if any, is active and it holds no disabling component. Both are default query filters: a gate hides a
+    /// group of staged entities at once, a disabling component hides one entity.
+    pub fn isQueryable(self: *const World, entity: EntityHandle) bool {
+        return self.isVisible(entity) and !self.isDisabled(entity);
     }
 
     /// Reassigns a live entity to a visibility gate, or detaches it with null.
@@ -1163,6 +1428,9 @@ pub const World = struct {
         field_offset: usize,
     };
 
+    const PendingReferenceChain = struct { first: u32, last: u32 };
+    const no_pending_reference = std.math.maxInt(u32);
+
     /// Atomically restores persistent GUIDs for live entities, rejecting zero or duplicate IDs.
     /// Handles remain local to this world; GUIDs are the cross-world save identity. An optional
     /// high-water mark preserves IDs consumed by entities omitted from a filtered snapshot.
@@ -1209,25 +1477,103 @@ pub const World = struct {
 
     /// Returns the target GUID for a reflected entity-reference field awaiting region load.
     pub fn pendingEntityReference(self: *const World, owner_guid: EntityGuid, component_type_id: ComponentTypeId, field_offset: usize) ?EntityGuid {
-        for (self.pending_entity_references.items) |reference| {
-            if (reference.owner_guid == owner_guid and
-                reference.component_type_id == component_type_id and
-                reference.field_offset == field_offset)
-            {
-                return reference.target_guid;
-            }
+        const chain = self.pending_reference_owners.get(owner_guid) orelse return null;
+        var index = chain.first;
+        while (index != no_pending_reference) : (index = self.pending_reference_links.items[index]) {
+            const reference = self.pending_entity_references.items[index];
+            if (reference.component_type_id == component_type_id and reference.field_offset == field_offset) return reference.target_guid;
         }
         return null;
     }
 
-    /// Appends unresolved references captured by a partial world or region snapshot.
+    /// Appends unresolved references captured by a partial world or region snapshot. On failure none is added.
+    /// Fails with `error.InvalidEntityGuid` for an owner GUID of zero, which no entity has.
     pub fn appendPendingEntityReferences(self: *World, references: []const PendingEntityReference) !void {
         try self.checkMutable();
-        try self.pending_entity_references.appendSlice(self.allocator, references);
+        for (references) |reference| if (reference.owner_guid == 0) return error.InvalidEntityGuid;
+        const total = std.math.add(usize, self.pending_entity_references.items.len, references.len) catch return error.PendingReferenceCapacityExceeded;
+        if (total >= no_pending_reference) return error.PendingReferenceCapacityExceeded;
+        try self.pending_entity_references.ensureUnusedCapacity(self.allocator, references.len);
+        try self.pending_reference_links.ensureTotalCapacity(self.allocator, total);
+        try self.pending_reference_owners.ensureUnusedCapacity(self.allocator, @intCast(references.len));
+        for (references) |reference| {
+            self.pending_entity_references.appendAssumeCapacity(reference);
+            self.linkPendingReference(self.pending_entity_references.items.len - 1);
+        }
+    }
+
+    /// Number of references waiting for their owner or target.
+    pub fn pendingEntityReferenceCount(self: *const World) usize {
+        return self.pending_entity_references.items.len - self.forgotten_pending_references;
+    }
+
+    /// Takes back every reference that `appendPendingEntityReferences` added after `mark`, a copy of
+    /// `pending_entity_references.items.len`. No entity may have been despawned in between.
+    pub fn rollbackPendingEntityReferences(self: *World, mark: usize) void {
+        if (mark >= self.pending_entity_references.items.len) return;
+        self.pending_entity_references.shrinkRetainingCapacity(mark);
+        self.compactPendingReferences();
+    }
+
+    /// Adds record `index` to the end of its owner's chain, in capacity reserved by the caller.
+    fn linkPendingReference(self: *World, index: usize) void {
+        const position: u32 = @intCast(index);
+        std.debug.assert(self.pending_reference_links.items.len == index);
+        self.pending_reference_links.appendAssumeCapacity(no_pending_reference);
+        const chain = self.pending_reference_owners.getOrPutAssumeCapacity(self.pending_entity_references.items[index].owner_guid);
+        if (chain.found_existing) {
+            self.pending_reference_links.items[chain.value_ptr.last] = position;
+            chain.value_ptr.last = position;
+        } else {
+            chain.value_ptr.* = .{ .first = position, .last = position };
+        }
+    }
+
+    /// Removes forgotten records, keeps the others in order and rebuilds the owner chains. Never allocates: the list
+    /// only got shorter since `appendPendingEntityReferences` reserved room for it.
+    fn compactPendingReferences(self: *World) void {
+        const records = self.pending_entity_references.items;
+        self.pending_reference_links.clearRetainingCapacity();
+        self.pending_reference_owners.clearRetainingCapacity();
+        self.forgotten_pending_references = 0;
+        var kept: usize = 0;
+        for (records) |reference| {
+            if (reference.owner_guid == 0) continue;
+            records[kept] = reference;
+            self.linkPendingReference(kept);
+            kept += 1;
+        }
+        self.pending_entity_references.shrinkRetainingCapacity(kept);
+    }
+
+    /// Drops the pending references owned by `owner_guid`, for an entity that is gone for good. Costs the references of
+    /// that owner; the list is compacted once half of it is forgotten, so a mass despawn stays linear.
+    fn forgetPendingReferencesOf(self: *World, owner_guid: EntityGuid) void {
+        const removed = self.pending_reference_owners.fetchRemove(owner_guid) orelse return;
+        var index = removed.value.first;
+        while (index != no_pending_reference) : (index = self.pending_reference_links.items[index]) {
+            self.pending_entity_references.items[index].owner_guid = 0;
+            self.forgotten_pending_references += 1;
+        }
+        if (self.forgotten_pending_references * 2 >= self.pending_entity_references.items.len) self.compactPendingReferences();
+    }
+
+    /// Single-pass form of `forgetPendingReferencesOf` for a call that despawns every entity.
+    fn forgetPendingReferencesOfVisibleOwners(self: *World) void {
+        for (self.pending_entity_references.items) |*reference| {
+            const owner = self.findByGuid(reference.owner_guid) orelse continue;
+            if (self.isVisible(owner)) reference.owner_guid = 0;
+        }
+        self.compactPendingReferences();
     }
 
     /// Resolves pending references whose owner and target GUIDs are now resident in this world.
     /// Unresolved links remain queued for later region loads. Returns the number of links resolved.
+    ///
+    /// A reference whose owner no longer has the component, or whose field does not fit in it, can never resolve. It is
+    /// dropped, counted in `dropped_entity_references` and reported once in the log, and the others still resolve.
+    /// Despawning a visible owner also drops its references. An owner despawned behind an inactive gate keeps them,
+    /// because an unloaded region can come back with the same GUIDs.
     pub fn resolvePendingEntityReferences(self: *World) !usize {
         return self.resolvePendingEntityReferencesForGate(null);
     }
@@ -1254,11 +1600,18 @@ pub const World = struct {
         const Resolution = struct { owner: EntityHandle, target: EntityHandle, reference: PendingEntityReference };
         var resolutions: std.ArrayList(Resolution) = .empty;
         defer resolutions.deinit(self.allocator);
+        var dropped: usize = 0;
         for (self.pending_entity_references.items) |reference| {
             const owner = by_guid.get(reference.owner_guid) orelse continue;
             const target = by_guid.get(reference.target_guid) orelse continue;
-            const raw = self.getRawConst(owner, reference.component_type_id) orelse return error.PendingReferenceOwnerComponentMissing;
-            if (reference.field_offset > raw.len or raw.len - reference.field_offset < @sizeOf(EntityHandle)) return error.PendingReferenceFieldOutOfBounds;
+            const raw = self.getRawConst(owner, reference.component_type_id) orelse {
+                dropped += 1;
+                continue;
+            };
+            if (reference.field_offset > raw.len or raw.len - reference.field_offset < @sizeOf(EntityHandle)) {
+                dropped += 1;
+                continue;
+            }
             try resolutions.append(self.allocator, .{ .owner = owner, .target = target, .reference = reference });
         }
 
@@ -1268,13 +1621,15 @@ pub const World = struct {
         }
 
         const resolved: usize = resolutions.items.len;
-        var write_index: usize = 0;
-        for (self.pending_entity_references.items) |reference| {
-            if (by_guid.contains(reference.owner_guid) and by_guid.contains(reference.target_guid)) continue;
-            self.pending_entity_references.items[write_index] = reference;
-            write_index += 1;
+        if (dropped != 0) {
+            self.dropped_entity_references += dropped;
+            std.log.warn("dropped {d} pending entity reference(s): the owner has no such component or field", .{dropped});
         }
-        self.pending_entity_references.items.len = write_index;
+        // Every reference with both ends resident was either resolved or dropped above.
+        for (self.pending_entity_references.items) |*reference| {
+            if (by_guid.contains(reference.owner_guid) and by_guid.contains(reference.target_guid)) reference.owner_guid = 0;
+        }
+        self.compactPendingReferences();
         return resolved;
     }
 
@@ -1312,50 +1667,54 @@ pub const World = struct {
     /// Spawns one entity with the components in a struct bundle.
     pub fn spawnBundle(self: *World, bundle: anytype) !EntityHandle {
         const Bundle = @TypeOf(bundle);
-        const one = [_]Bundle{bundle};
-        const entities = try self.spawnBatch(Bundle, &one);
-        defer self.allocator.free(entities);
-        return entities[0];
+        var entity: [1]EntityHandle = undefined;
+        try self.spawnBatchInto(Bundle, &.{bundle}, &entity);
+        return entity[0];
     }
 
     /// Atomically spawns a batch of entities from struct bundles. On success, the returned handles
     /// are owned by the caller and must be freed with this World's allocator. A failed call leaves
     /// no spawned entities or component changes; component type registrations may remain.
     pub fn spawnBatch(self: *World, comptime Bundle: type, values: []const Bundle) ![]EntityHandle {
-        validateComponentBundle(Bundle);
-        try self.checkMutable();
-
         const handles = try self.allocator.alloc(EntityHandle, values.len);
         errdefer self.allocator.free(handles);
-        if (values.len == 0) return handles;
+        try self.spawnBatchInto(Bundle, values, handles);
+        return handles;
+    }
 
-        var plan_arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer plan_arena.deinit();
-        const plan_allocator = plan_arena.allocator();
-        const plans = try self.allocator.alloc(ComponentWritePlan, values.len);
-        defer {
-            for (plans) |*plan| plan.deinit();
-            self.allocator.free(plans);
+    /// Writes one handle per value to `handles`, which has the length of `values`.
+    fn spawnBatchInto(self: *World, comptime Bundle: type, values: []const Bundle, handles: []EntityHandle) !void {
+        validateComponentBundle(Bundle);
+        try self.checkMutable();
+        if (values.len == 0) return;
+
+        // Holds the plan of a small bundle and the bookkeeping of a small batch without the heap.
+        var scratch_buffer: [1024]u8 = undefined;
+        var scratch = std.heap.BufferFirstAllocator.init(&scratch_buffer, self.allocator);
+        const scratch_allocator = scratch.allocator();
+
+        // Every value has the same bundle layout and requirements, and required components take their defaults. One
+        // plan therefore serves the whole batch: only the bytes of the bundle's own components change per entity.
+        var plan = ComponentWritePlan.init(scratch_allocator);
+        defer plan.deinit();
+        try plan.collectBundle(self, values[0]);
+        for (plan.entries.items) |*entry| {
+            entry.was_present = false;
+            entry.will_write = true;
         }
-        for (plans) |*plan| plan.* = ComponentWritePlan.init(plan_allocator);
-        for (values, 0..) |value, i| try plans[i].collectBundle(self, value);
 
         const new_slots = try self.reserveSpawnCapacity(values.len);
         const reused = @min(values.len, self.free_indices.items.len);
         const max_entity_index = self.maxSpawnIndex(values.len, reused, new_slots);
-
-        // Every value has the same compile-time bundle layout and transitive requirements. The
-        // first prepared plan therefore names every pool exactly once; scan it once rather than
-        // comparing every entry against every preceding entity plan.
-        for (plans[0].entries.items) |entry| {
-            const pool = self.pools.get(entry.type_id) orelse return error.ComponentNotRegistered;
+        for (plan.entries.items) |*entry| {
+            const pool = try entry.resolvePool(self);
             try pool.reserve(self.allocator, values.len, max_entity_index);
         }
 
         const old_next_guid = self.next_guid;
         var spawned: usize = 0;
-        var reused_guids = try self.allocator.alloc(EntityGuid, reused);
-        defer self.allocator.free(reused_guids);
+        var reused_guids = try scratch_allocator.alloc(EntityGuid, reused);
+        defer scratch_allocator.free(reused_guids);
         for (0..reused) |i| {
             const index = self.free_indices.items[self.free_indices.items.len - 1 - i];
             reused_guids[i] = self.guids.items[index];
@@ -1368,25 +1727,20 @@ pub const World = struct {
             spawned += 1;
         }
 
-        var written_plans: usize = 0;
-        for (plans, 0..) |*plan, i| {
-            for (plan.entries.items) |*entry| {
-                entry.was_present = false;
-                entry.will_write = true;
-            }
-            plan.writePrepared(self, handles[i]) catch |err| {
-                var rollback_index = written_plans;
-                while (rollback_index > 0) {
-                    rollback_index -= 1;
-                    plans[rollback_index].rollback(self, handles[rollback_index]);
+        for (values, handles, 0..) |value, entity, i| {
+            plan.setBundleBytes(value);
+            plan.writePrepared(self, entity) catch |err| {
+                var written = i;
+                while (written > 0) {
+                    written -= 1;
+                    for (plan.entries.items) |*entry| entry.wrote = true;
+                    plan.rollback(self, handles[written]);
                 }
                 self.rollbackSpawnBatch(handles, reused, reused_guids, old_next_guid);
                 return err;
             };
-            written_plans += 1;
         }
-        for (plans, 0..) |*plan, i| plan.notifyPrepared(self, handles[i]);
-        return handles;
+        for (handles) |entity| plan.notifyPrepared(self, entity);
     }
 
     fn reserveSpawnCapacity(self: *World, count: usize) !usize {
@@ -1466,7 +1820,8 @@ pub const World = struct {
     }
 
     /// Writes raw component bytes for `tid` on a live entity, routing through typed setters when
-    /// available to enforce required components and invoking lifecycle hooks.
+    /// available to enforce required components and invoking lifecycle hooks. `bytes` may come from `getRawConst`
+    /// on this World, even for the same component type.
     pub fn setRaw(self: *World, entity: EntityHandle, tid: ComponentTypeId, bytes: []const u8) !void {
         try self.checkMutable();
         if (!self.isAlive(entity)) return error.InvalidEntity;
@@ -1642,6 +1997,7 @@ pub const World = struct {
         guids: std.ArrayList(EntityGuid) = .empty,
         next_guid: u128 = 1,
         pending_entity_references: std.ArrayList(PendingEntityReference) = .empty,
+        dropped_entity_references: u64 = 0,
         entity_count: usize = 0,
         /// One copy per pool, indexed by `ComponentPool.pool_index`.
         pools: std.ArrayList(PoolCopy) = .empty,
@@ -1699,6 +2055,7 @@ pub const World = struct {
             try copyItems(allocator, &self.guids, world.guids.items);
             self.next_guid = world.next_guid;
             try copyItems(allocator, &self.pending_entity_references, world.pending_entity_references.items);
+            self.dropped_entity_references = world.dropped_entity_references;
             self.entity_count = world.entity_count;
             try world.relations.captureState(allocator, &self.relation_sets);
 
@@ -1736,6 +2093,8 @@ pub const World = struct {
             world.rebuildGuidIndexAssumeCapacity();
             world.next_guid = self.next_guid;
             restoreItems(&world.pending_entity_references, self.pending_entity_references.items);
+            world.compactPendingReferences();
+            world.dropped_entity_references = self.dropped_entity_references;
             world.entity_count = self.entity_count;
             world.rebuildMembership();
         }
@@ -1798,6 +2157,8 @@ pub const World = struct {
 
 const PlannedComponentWrite = struct {
     type_id: ComponentTypeId,
+    /// Set while storage is reserved. Pools are never moved or removed.
+    pool: ?*ComponentPool = null,
     bytes: []u8,
     explicit: bool = false,
     was_present: bool = false,
@@ -1806,6 +2167,12 @@ const PlannedComponentWrite = struct {
     backup_bytes: ?[]u8 = null,
     backup_added_tick: u64 = 0,
     backup_changed_tick: u64 = 0,
+
+    fn resolvePool(self: *PlannedComponentWrite, world: *World) !*ComponentPool {
+        const pool = world.pools.get(self.type_id) orelse return error.ComponentNotRegistered;
+        self.pool = pool;
+        return pool;
+    }
 };
 
 /// Prepares a set of typed components before mutating an entity. All fallible allocation occurs
@@ -1849,7 +2216,25 @@ const ComponentWritePlan = struct {
                 try self.collect(world, Required, required_value, false, stack, depth + 1);
             }
         }
+        if (@hasDecl(T, "exclusive_group")) {
+            if (!try self.admitExclusive(world, type_id, explicit)) return;
+        }
         try self.add(type_id, std.mem.asBytes(&value), explicit);
+    }
+
+    /// Keeps at most one component of an exclusive group in the plan. An explicit value replaces a required default,
+    /// and a required default is dropped (returns false) next to any other member. Two explicit members fail.
+    fn admitExclusive(self: *ComponentWritePlan, world: *World, type_id: ComponentTypeId, explicit: bool) !bool {
+        const group = world.pools.get(type_id).?.exclusive_group;
+        for (self.entries.items, 0..) |entry, index| {
+            if (entry.type_id == type_id or world.pools.get(entry.type_id).?.exclusive_group != group) continue;
+            if (!explicit) return false;
+            if (entry.explicit) return error.ExclusiveComponentConflict;
+            self.allocator.free(entry.bytes);
+            _ = self.entries.orderedRemove(index);
+            return true;
+        }
+        return true;
     }
 
     fn add(self: *ComponentWritePlan, type_id: ComponentTypeId, bytes: []const u8, explicit: bool) !void {
@@ -1882,12 +2267,26 @@ const ComponentWritePlan = struct {
         }
     }
 
+    /// Replaces the bytes of the bundle's own components in a plan that `collectBundle` built for the same type.
+    fn setBundleBytes(self: *ComponentWritePlan, bundle: anytype) void {
+        const struct_info = @typeInfo(@TypeOf(bundle)).@"struct";
+        inline for (struct_info.field_names, struct_info.field_types) |field_name, Component| {
+            const type_id = World.comptimeTypeId(Component);
+            const entry = for (self.entries.items) |*candidate| {
+                if (candidate.type_id == type_id) break candidate;
+            } else unreachable;
+            const value: Component = @field(bundle, field_name);
+            @memcpy(entry.bytes, std.mem.asBytes(&value));
+        }
+    }
+
     fn reserveForEntity(self: *ComponentWritePlan, world: *World, entity: EntityHandle) !void {
         for (self.entries.items) |*entry| {
-            const pool = world.pools.get(entry.type_id) orelse return error.ComponentNotRegistered;
+            const pool = try entry.resolvePool(world);
             entry.was_present = pool.has(entity);
-            entry.will_write = entry.explicit or !entry.was_present;
+            entry.will_write = entry.explicit or (!entry.was_present and world.rivalOf(entity, pool) == null);
             if (!entry.will_write) continue;
+            if (!entry.was_present) try world.reserveRivalRemoval(entity, pool);
             if (entry.was_present) {
                 const current = pool.getBytes(entity).?;
                 entry.backup_bytes = try self.allocator.dupe(u8, current);
@@ -1908,7 +2307,7 @@ const ComponentWritePlan = struct {
             i -= 1;
             const entry = &self.entries.items[i];
             if (!entry.wrote) continue;
-            const pool = world.pools.get(entry.type_id).?;
+            const pool = entry.pool.?;
             if (entry.was_present) {
                 pool.setBytes(world.allocator, entity, entry.backup_bytes.?, world.tick) catch unreachable;
                 if (pool.tracked) {
@@ -1928,13 +2327,13 @@ const ComponentWritePlan = struct {
         // Replacements report the previous bytes before any value in the set is changed.
         for (self.entries.items) |entry| {
             if (!entry.will_write or !entry.was_present) continue;
-            const pool = world.pools.get(entry.type_id).?;
+            const pool = entry.pool.?;
             pool.invokeHook(world, entity, .replace, entry.backup_bytes.?);
         }
 
         for (self.entries.items) |*entry| {
             if (!entry.will_write) continue;
-            const pool = world.pools.get(entry.type_id).?;
+            const pool = entry.pool.?;
             world.storeBytes(entity, pool, entry.bytes) catch |err| {
                 self.rollback(world, entity);
                 return err;
@@ -1944,10 +2343,14 @@ const ComponentWritePlan = struct {
     }
 
     fn notifyPrepared(self: *ComponentWritePlan, world: *World, entity: EntityHandle) void {
+        // A component that the new values exclude leaves first, so no onAdd sees both.
+        for (self.entries.items) |*entry| {
+            if (entry.will_write and !entry.was_present) world.removeRivals(entity, entry.pool.?);
+        }
         // onInsert runs after every insertion and replacement; onAdd runs only for new values.
         for (self.entries.items) |*entry| {
             if (!entry.will_write) continue;
-            const pool = world.pools.get(entry.type_id).?;
+            const pool = entry.pool.?;
             const current = pool.getBytes(entity).?;
             if (!entry.was_present) pool.invokeHook(world, entity, .add, current);
             pool.invokeHook(world, entity, .insert, current);
@@ -1962,8 +2365,13 @@ const ComponentWritePlan = struct {
     }
 };
 
-/// Builds an ECS query iterator type over `spec` (`write`, `read`, `without`, `added`, `changed`, `optional`, `any_of`).
-/// Active queries increment `World.active_queries` until `deinit()`, blocking structural world mutations.
+/// Builds an ECS query iterator type over `spec` (`write`, `read`, `without`, `added`, `changed`, `optional`, `any_of`,
+/// `allow`). Active queries increment `World.active_queries` until `deinit()`, blocking structural world mutations.
+///
+/// Default filters: a query skips entities behind an inactive `VisibilityGate` and entities holding `Disabled` or
+/// another disabling component (`World.registerDisablingComponent`). Naming a disabling component in any term
+/// lifts its filter. `.allow = .{T, ...}` lifts filters without other effect: list a disabling component to see
+/// entities that hold it, or `VisibilityGate` to also see entities behind inactive gates.
 pub fn Query(comptime spec: anytype) type {
     const write_types = if (@hasField(@TypeOf(spec), "write")) spec.write else .{};
     const read_types = if (@hasField(@TypeOf(spec), "read")) spec.read else .{};
@@ -1977,7 +2385,25 @@ pub fn Query(comptime spec: anytype) type {
     const optional_types = if (@hasField(@TypeOf(spec), "optional")) spec.optional else .{};
     // `.any_of = .{A, B}` matches when the entity has at least one listed component.
     const any_of_types = if (@hasField(@TypeOf(spec), "any_of")) spec.any_of else .{};
+    // `.allow = .{T, ...}` lifts the default filter for each listed disabling component, or for visibility
+    // gates when it lists `VisibilityGate`, without requiring or excluding anything.
+    const allow_types = if (@hasField(@TypeOf(spec), "allow")) spec.allow else .{};
     const total_terms = write_types.len + read_types.len;
+    const mentioned_types = write_types ++ read_types ++ without_types ++ added_types ++ changed_types ++
+        optional_types ++ any_of_types ++ allow_types;
+    const allows_hidden = comptime blk: {
+        for (allow_types) |T| {
+            if (T == VisibilityGate) break :blk true;
+        }
+        break :blk false;
+    };
+    // Type ids of every component the query names; a disabling component among them is not filtered.
+    const mentioned_ids = comptime blk: {
+        var ids: [mentioned_types.len]ComponentTypeId = undefined;
+        for (mentioned_types, 0..) |T, i| ids[i] = World.comptimeTypeId(T);
+        const frozen = ids;
+        break :blk frozen;
+    };
 
     return struct {
         const Self = @This();
@@ -2049,7 +2475,7 @@ pub fn Query(comptime spec: anytype) type {
                             return &Zst.dummy;
                         }
                         const pool = self.query_ptr.write_pools[idx].?;
-                        if (pool.tracked) pool.changed_ticks.items[self.w_dense[idx]] = self.query_ptr.write_tick;
+                        if (pool.tracked) pool.stampChanged(self.w_dense[idx], self.query_ptr.write_tick);
                         const start = @as(usize, self.w_dense[idx]) * pool.stride;
                         return @ptrCast(@alignCast(pool.dense_bytes.items[start .. start + pool.elem_size].ptr));
                     }
@@ -2087,7 +2513,13 @@ pub fn Query(comptime spec: anytype) type {
         write_tick: u64,
         cursor: usize,
         active: bool = true,
+        /// True when `disabled_pools` holds at least one pool; `next` reads it once per call.
+        has_disabled_pools: bool = false,
         any_of_pool_cursor: usize = 0,
+        /// Number of entries of `disabled_pools` in use. Zero in the common case.
+        disabled_pool_count: usize = 0,
+        /// Non-empty pools of disabling components this query filters out; see `World.disablingComponents`.
+        disabled_pools: [max_disabling_components]*ComponentPool = undefined,
 
         /// Opens a query using `world`'s current `query_since` and `tick`. Caller must call `deinit()`.
         pub fn init(world: *World) !Self {
@@ -2153,8 +2585,23 @@ pub fn Query(comptime spec: anytype) type {
                 any_pools[idx] = world.pools.get(World.comptimeTypeId(T));
             }
 
+            // Resolved once per query. Membership cannot change while the query is open (structural
+            // mutation is rejected), so an empty pool here stays empty and can be skipped.
+            var dis_pools: [max_disabling_components]*ComponentPool = undefined;
+            var dis_count: usize = 0;
+            for (world.disablingComponents()) |tid| {
+                if (std.mem.indexOfScalar(ComponentTypeId, &mentioned_ids, tid) != null) continue;
+                const pool = world.pools.get(tid) orelse continue;
+                if (pool.dense_entities.items.len == 0) continue;
+                dis_pools[dis_count] = pool;
+                dis_count += 1;
+            }
+
             _ = @atomicRmw(u32, &world.active_queries, .Add, 1, .acq_rel);
             return .{
+                .disabled_pools = dis_pools,
+                .disabled_pool_count = dis_count,
+                .has_disabled_pools = dis_count != 0,
                 .world = world,
                 .driver_pool = if (missing) null else smallest,
                 .write_pools = w_pools,
@@ -2186,8 +2633,29 @@ pub fn Query(comptime spec: anytype) type {
             return pool.changed_ticks.items[d] > self.since;
         }
 
+        /// Whether an `.added` or `.changed` term names a pool without any such component since `since`. Then no row can
+        /// match, and `next` returns without visiting an entity.
+        inline fn nothingNew(self: *const Self) bool {
+            inline for (0..added_types.len) |idx| {
+                const pool = self.added_pools[idx] orelse return true;
+                if (pool.last_added_tick <= self.since) return true;
+            }
+            inline for (0..changed_types.len) |idx| {
+                const pool = self.changed_pools[idx] orelse return true;
+                if (@atomicLoad(u64, &pool.last_changed_tick, .monotonic) <= self.since) return true;
+            }
+            return false;
+        }
+
         fn filtersMatch(self: *const Self, entity: EntityHandle) bool {
-            if (!self.world.isVisible(entity)) return false;
+            if (self.has_disabled_pools and self.anyDisabledPoolHas(entity)) return false;
+            return self.filtersMatchExceptDisabled(entity);
+        }
+
+        inline fn filtersMatchExceptDisabled(self: *const Self, entity: EntityHandle) bool {
+            if (comptime allows_hidden) {
+                if (!self.world.isAlive(entity)) return false;
+            } else if (!self.world.isVisible(entity)) return false;
             inline for (0..without_types.len) |idx| {
                 if (self.without_pools[idx]) |pool| {
                     if (pool.has(entity)) return false;
@@ -2209,6 +2677,14 @@ pub fn Query(comptime spec: anytype) type {
                 if (!has_any) return false;
             }
             return true;
+        }
+
+        // Inline: an out-of-line call on the row path measured slower for every row, even when it was never taken.
+        inline fn anyDisabledPoolHas(self: *const Self, entity: EntityHandle) bool {
+            for (self.disabled_pools[0..self.disabled_pool_count]) |pool| {
+                if (pool.has(entity)) return true;
+            }
+            return false;
         }
 
         fn rowForEntity(self: *Self, entity: EntityHandle) ?Row {
@@ -2310,6 +2786,9 @@ pub fn Query(comptime spec: anytype) type {
         /// row storage is bounded by the number of outstanding task handles, not the query size.
         /// The query must stay active until this call returns, and callback context must be safe
         /// to share between workers.
+        ///
+        /// A task of `pool` cannot wait for other tasks of the same pool, so a call from inside one runs every row on the
+        /// calling thread. It stops with `error.Canceled` when that task is cancelled.
         pub fn parIter(
             self: *Self,
             pool: *tasks_mod.TaskPool,
@@ -2320,6 +2799,13 @@ pub fn Query(comptime spec: anytype) type {
         ) anyerror!void {
             if (!self.active) return error.InactiveQuery;
             if (chunk_size == 0) return error.InvalidChunkSize;
+            if (pool.callerToken()) |token| {
+                while (self.next()) |row| {
+                    if (token.isCancelled()) return error.Canceled;
+                    try callback(context, row);
+                }
+                return;
+            }
             var handles: std.ArrayList(tasks_mod.TaskHandle(void)) = .empty;
             defer handles.deinit(allocator);
             const configured_limit = std.math.add(usize, pool.config.queue_capacity, pool.config.worker_count) catch return error.BatchCapacityOverflow;
@@ -2439,6 +2925,9 @@ pub fn Query(comptime spec: anytype) type {
                 return self.nextAnyOfOnly();
             }
             const driver = self.driver_pool orelse return null;
+            if (self.nothingNew()) return null;
+            // Read once per call: the common case has no disabled pool, so skipped rows test a local, not the query.
+            const check_disabled = self.has_disabled_pools;
 
             while (self.cursor < driver.dense_entities.items.len) {
                 const driver_dense: u32 = @intCast(self.cursor);
@@ -2447,7 +2936,8 @@ pub fn Query(comptime spec: anytype) type {
 
                 var w_dense: [write_types.len]u32 = undefined;
                 var r_dense: [read_types.len]u32 = undefined;
-                if (!self.filtersMatch(entity)) continue;
+                if (!self.filtersMatchExceptDisabled(entity)) continue;
+                if (check_disabled and self.anyDisabledPoolHas(entity)) continue;
 
                 var matches = true;
 

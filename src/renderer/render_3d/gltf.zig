@@ -617,6 +617,18 @@ fn optName(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !?[]u8 {
     return null;
 }
 
+/// Image of a texture. The core `source` wins, because it is a PNG or JPEG that always decodes. A texture without one
+/// uses the KTX2 or DDS image of its extension.
+fn textureSource(texture: std.json.ObjectMap) !?usize {
+    if (texture.get("source")) |s| return try jsonUsize(s);
+    const extensions = try jsonObject(texture.get("extensions") orelse return null);
+    for ([_][]const u8{ "KHR_texture_basisu", "MSFT_texture_dds" }) |name| {
+        const extension = try jsonObject(extensions.get(name) orelse continue);
+        if (extension.get("source")) |s| return try jsonUsize(s);
+    }
+    return null;
+}
+
 const AccessorView = struct {
     bytes: []const u8,
     offset: usize,
@@ -1338,7 +1350,7 @@ fn loadGltfSceneInternal(
             const t_obj = try jsonObject(t_val);
             textures[ti] = .{
                 .name = try optName(allocator, t_obj),
-                .source = if (t_obj.get("source")) |s| try jsonUsize(s) else null,
+                .source = try textureSource(t_obj),
                 .sampler = if (t_obj.get("sampler")) |s| try jsonUsize(s) else null,
             };
         }
@@ -1832,4 +1844,21 @@ test "sparse accessor without bufferView starts from zeros and rejects out-of-ra
 
     bin[0] = 3; // index == count
     try std.testing.expectError(error.InvalidGltf, loadGltfFromMemory(allocator, json, &bin));
+}
+
+test "a texture without a core source uses its KTX2 or DDS extension image" {
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "textures": [
+        \\    { "source": 0, "extensions": { "MSFT_texture_dds": { "source": 1 } } },
+        \\    { "extensions": { "MSFT_texture_dds": { "source": 1 } } },
+        \\    { "extensions": { "KHR_texture_basisu": { "source": 2 } } },
+        \\    { "extensions": {} }
+        \\  ]
+        \\}
+    ;
+    var sc = try loadGltfSceneFromMemory(std.testing.allocator, json, null);
+    defer sc.deinit();
+    for ([_]?usize{ 0, 1, 2, null }, sc.textures) |want, texture| try std.testing.expectEqual(want, texture.source);
 }

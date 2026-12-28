@@ -28,6 +28,7 @@ pub fn main() !void {
         .width = 1280,
         .height = 720,
         .resizable = true,
+        .close_on_escape = true,
     });
 
     try app.initialize();
@@ -35,7 +36,7 @@ pub fn main() !void {
         std.debug.print("[visual-hello] pixels {d}x{d}, dpi scale {d:.2}\n", .{ px.width, px.height, px.dpi_scale });
     }
 
-    // Owns the OS loop until the window closes. Escape also closes it.
+    // Owns the OS loop until the window closes. `close_on_escape` makes Escape close it too.
     try window_sdl3.runVisualLoop(&app);
 
     std.debug.print("[visual-hello] window closed after {d} frames\n", .{app.diagnostics.frame_count});

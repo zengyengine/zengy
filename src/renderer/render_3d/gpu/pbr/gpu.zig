@@ -61,35 +61,52 @@ fn expectBalanced(source: []const u8) !void {
     try std.testing.expectEqual([3]i32{ 0, 0, 0 }, depth);
 }
 
+/// Returns `text` with CRLF line endings replaced by LF. Windows checkouts with `core.autocrlf` carry CRLF
+/// into embedded shader text, and the layout checks below search for LF-delimited blocks.
+fn lfText(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+    return std.mem.replaceOwned(u8, allocator, text, "\r\n", "\n");
+}
+
 test "morph vertex shaders keep the skinned interface and morph before skinning" {
     // CPU-side checks only; the WGSL itself is compiled by the device when the first morph draw creates it.
-    try expectBalanced(sh.pbr_skinned_morph_vs);
-    try expectBalanced(sh.shadow_skinned_morph_vs);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pbr_vs = try lfText(a, sh.pbr_vs);
+    const pbr_skinned_vs = try lfText(a, sh.pbr_skinned_vs);
+    const pbr_skinned_morph_vs = try lfText(a, sh.pbr_skinned_morph_vs);
+    const shadow_vs = try lfText(a, sh.shadow_vs);
+    const shadow_skinned_vs = try lfText(a, sh.shadow_skinned_vs);
+    const shadow_skinned_morph_vs = try lfText(a, sh.shadow_skinned_morph_vs);
+    const pbr_instanced_vs = try lfText(a, sh.pbr_instanced_vs);
+
+    try expectBalanced(pbr_skinned_morph_vs);
+    try expectBalanced(shadow_skinned_morph_vs);
 
     // Same varyings as the skinned shader, so the morph pipelines pair with the unchanged PBR fragment shaders.
     try std.testing.expectEqualStrings(
-        try blockOf(sh.pbr_skinned_vs, "struct VertexOutput {"),
-        try blockOf(sh.pbr_skinned_morph_vs, "struct VertexOutput {"),
+        try blockOf(pbr_skinned_vs, "struct VertexOutput {"),
+        try blockOf(pbr_skinned_morph_vs, "struct VertexOutput {"),
     );
     try std.testing.expectEqualStrings(
-        try blockOf(sh.shadow_skinned_vs, "struct VertexOutput {"),
-        try blockOf(sh.shadow_skinned_morph_vs, "struct VertexOutput {"),
+        try blockOf(shadow_skinned_vs, "struct VertexOutput {"),
+        try blockOf(shadow_skinned_morph_vs, "struct VertexOutput {"),
     );
     // The uniform block extends the skinned one by the trailing `morph_info` that `layout.PbrVertUniforms` ends with.
-    const base_uniforms = try blockOf(sh.pbr_skinned_vs, "struct PbrVertUniforms {");
-    const morph_uniforms = try blockOf(sh.pbr_skinned_morph_vs, "struct PbrVertUniforms {");
+    const base_uniforms = try blockOf(pbr_skinned_vs, "struct PbrVertUniforms {");
+    const morph_uniforms = try blockOf(pbr_skinned_morph_vs, "struct PbrVertUniforms {");
     try std.testing.expect(std.mem.startsWith(u8, morph_uniforms, base_uniforms[0 .. base_uniforms.len - 2]));
     try std.testing.expect(std.mem.indexOf(u8, morph_uniforms, "morph_info: vec4<u32>") != null);
     try std.testing.expectEqual(@as(usize, 576), @offsetOf(layout.PbrVertUniforms, "morph_info"));
     try std.testing.expectEqual(@as(usize, 592), @sizeOf(layout.PbrVertUniforms));
     // The depth uniform block keeps the 80-byte skinned layout; skin_info.zw carry the morph weight range.
-    inline for (.{ sh.shadow_skinned_vs, sh.shadow_skinned_morph_vs }) |src| {
+    inline for (.{ shadow_skinned_vs, shadow_skinned_morph_vs }) |src| {
         const block = try blockOf(src, "struct ShadowSkinnedUniforms {");
         try std.testing.expect(std.mem.indexOf(u8, block, "light_mvp: mat4x4<f32>,\n    skin_info: vec4<u32>,") != null);
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, block, ": "));
     }
 
-    inline for (.{ sh.pbr_skinned_morph_vs, sh.shadow_skinned_morph_vs }) |src| {
+    inline for (.{ pbr_skinned_morph_vs, shadow_skinned_morph_vs }) |src| {
         try std.testing.expect(std.mem.indexOf(u8, src, "@group(1) @binding(2)") != null);
         try std.testing.expect(std.mem.indexOf(u8, src, "@group(1) @binding(3)") != null);
         try std.testing.expect(std.mem.indexOf(u8, src, "var<storage, read> morph_deltas: array<vec4<f32>>;") != null);
@@ -97,13 +114,13 @@ test "morph vertex shaders keep the skinned interface and morph before skinning"
         try std.testing.expect(std.mem.indexOf(u8, src, "@builtin(vertex_index) vertex_index: u32") != null);
     }
     // Displacements are added to the bind-pose attributes, then skinned.
-    const lit_main = sh.pbr_skinned_morph_vs[std.mem.indexOf(u8, sh.pbr_skinned_morph_vs, "@vertex").?..];
+    const lit_main = pbr_skinned_morph_vs[std.mem.indexOf(u8, pbr_skinned_morph_vs, "@vertex").?..];
     try std.testing.expect(std.mem.indexOf(u8, lit_main, "applyMorphTargets(vertex_index").? <
         std.mem.indexOf(u8, lit_main, "computeSkinMatrix(global.skin_info.x").?);
     try std.testing.expect(std.mem.indexOf(u8, lit_main, "skin_mat * vec4<f32>(morphed.position, 1.0)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sh.shadow_skinned_morph_vs, "skinPosition(morphPosition(vertex_index, in_pos)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shadow_skinned_morph_vs, "skinPosition(morphPosition(vertex_index, in_pos)") != null);
     // The base shaders, used by every mesh without morph targets, do not reference the morph bindings.
-    inline for (.{ sh.pbr_vs, sh.pbr_skinned_vs, sh.shadow_vs, sh.shadow_skinned_vs, sh.pbr_instanced_vs }) |src| {
+    inline for (.{ pbr_vs, pbr_skinned_vs, shadow_vs, shadow_skinned_vs, pbr_instanced_vs }) |src| {
         try std.testing.expect(std.mem.indexOf(u8, src, "morph") == null);
     }
 }
@@ -227,6 +244,11 @@ pub const Gpu = struct {
 
     // Static textures (with default views).
     white: Image = undefined,
+    /// White textures for custom bindings of the other shapes. Read them with `whiteView`.
+    white_array: gpu.TextureViewHandle = undefined,
+    white_cube: gpu.TextureViewHandle = undefined,
+    white_cube_array: gpu.TextureViewHandle = undefined,
+    white_volume: gpu.TextureViewHandle = undefined,
     black: Image = undefined,
     flat_normal: Image = undefined,
     brdf_lut: Image = undefined,
@@ -592,6 +614,44 @@ pub const Gpu = struct {
         return image;
     }
 
+    fn buildWhiteShapes(self: *Gpu) !void {
+        const usage: gpu.TextureUsage = .{ .texture_binding = true, .copy_dst = true };
+        const texels: [6 * 4]u8 = @splat(255);
+        const layers = try self.device.createTexture(.{ .label = "white layers", .width = 1, .height = 1, .depth_or_layers = 6, .format = .rgba8_unorm, .usage = usage });
+        try self.trackTexture(layers);
+        try self.device.writeTexture(.{ .texture = layers }, &texels, .{}, .{ .width = 1, .height = 1, .depth_or_layers = 6 });
+        const volume = try self.device.createTexture(.{ .label = "white volume", .dimension = .d3, .width = 1, .height = 1, .format = .rgba8_unorm, .usage = usage });
+        try self.trackTexture(volume);
+        try self.device.writeTexture(.{ .texture = volume }, texels[0..4], .{}, .{ .width = 1, .height = 1 });
+        self.white_array = try self.trackedView(.{ .texture = layers, .dimension = .d2_array });
+        self.white_cube = try self.trackedView(.{ .texture = layers, .dimension = .cube });
+        self.white_cube_array = try self.trackedView(.{ .texture = layers, .dimension = .cube_array });
+        self.white_volume = try self.trackedView(.{ .texture = volume, .dimension = .d3 });
+    }
+
+    fn trackTexture(self: *Gpu, texture: gpu.TextureHandle) !void {
+        errdefer self.device.destroyTexture(texture);
+        try self.tracked.append(self.allocator, .{ .texture = texture });
+    }
+
+    fn trackedView(self: *Gpu, desc: gpu.TextureViewDesc) !gpu.TextureViewHandle {
+        const view = try self.device.createTextureView(desc);
+        errdefer self.device.destroyTextureView(view);
+        try self.tracked.append(self.allocator, .{ .view = view });
+        return view;
+    }
+
+    /// View of a white texture that a custom binding of this shape accepts.
+    pub fn whiteView(self: *const Gpu, dimension: materials.TextureDimension) gpu.TextureViewHandle {
+        return switch (dimension) {
+            .d2 => self.white.view,
+            .d2_array => self.white_array,
+            .cube => self.white_cube,
+            .cube_array => self.white_cube_array,
+            .d3 => self.white_volume,
+        };
+    }
+
     // ----------------------------------------------------------------- build
 
     fn build(self: *Gpu) !void {
@@ -870,6 +930,7 @@ pub const Gpu = struct {
     /// Persistent GPU data that never changes after startup.
     fn buildStatic(self: *Gpu) !void {
         self.white = try self.solid(.{ 255, 255, 255, 255 });
+        try self.buildWhiteShapes();
         self.black = try self.solid(.{ 0, 0, 0, 255 });
         self.flat_normal = try self.solid(.{ 128, 128, 255, 255 });
 
@@ -1267,6 +1328,7 @@ pub const Gpu = struct {
             bh.update(std.mem.asBytes(&b.visibility.vertex));
             bh.update(std.mem.asBytes(&b.visibility.fragment));
             bh.update(std.mem.asBytes(&b.visibility.compute));
+            bh.update(std.mem.asBytes(&@backingInt(b.texture_dimension)));
         }
         return bh.final();
     }
@@ -1295,7 +1357,13 @@ pub const Gpu = struct {
             } },
             .sampled_texture => .{ .texture = .{
                 .sample_type = .float,
-                .view_dimension = .d2,
+                .view_dimension = switch (b.texture_dimension) {
+                    .d2 => .d2,
+                    .d2_array => .d2_array,
+                    .cube => .cube,
+                    .cube_array => .cube_array,
+                    .d3 => .d3,
+                },
                 .multisampled = false,
             } },
             .sampler => .{ .sampler = .{ .type = .filtering } },

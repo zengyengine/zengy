@@ -5,7 +5,8 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const theme = @import("../theme.zig");
-const rounded = @import("../rounded_corners.zig");
+const skin = @import("../skin.zig");
+const sync = @import("../sync.zig");
 
 const color_math = ui_widgets.color;
 
@@ -69,7 +70,7 @@ pub fn colorSwatch(
     width_px: f32,
     height_px: f32,
 ) !ColorSwatchHandles {
-    const root_idx = try tree.createNode(parent, .{
+    const root_idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .custom,
         .style = .{
@@ -79,8 +80,8 @@ pub fn colorSwatch(
             .padding = 0,
             .clip_children = true,
             .border_color = th.color(.field_border, .higher),
+            .border_ref = theme.ref(.field_border, .higher),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
         .paint_extra = .{
             .gradient = .{
@@ -93,9 +94,9 @@ pub fn colorSwatch(
                 },
             },
         },
-    });
+    }, .{ .part = .color_swatch, .radius = .{ .metric = .corner_radius } });
 
-    const fill_idx = try tree.createNode(root_idx, .{
+    const fill_idx = try skin.create(tree, th, root_idx, .{
         .id = "",
         .kind = .custom,
         .style = .{
@@ -108,7 +109,7 @@ pub fn colorSwatch(
             .padding = 0,
             .bg_color = col,
         },
-    });
+    }, .{});
 
     return .{
         .root = tree.idOf(root_idx).?,
@@ -135,7 +136,7 @@ pub fn colorSlider(
 ) !ColorSliderHandles {
     const max_val: f64 = if (channel == .hsl_hue) 360.0 else 1.0;
     const h: f32 = 16.0;
-    const root_idx = try tree.createNode(parent, .{
+    const root_idx = try skin.createInherited(tree, parent, .{
         .id = "",
         .kind = .custom,
         .focusable = true,
@@ -145,13 +146,12 @@ pub fn colorSlider(
             .height = h,
             .min_height = h,
             .padding = 0,
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
         .paint_extra = makeChannelGradient(channel, base_color),
-    });
+    }, .{ .part = .color_track, .radius = .{ .metric = .corner_radius } });
 
-    const thumb_idx = try tree.createNode(root_idx, .{
+    const thumb_idx = try skin.createInherited(tree, root_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
@@ -165,10 +165,11 @@ pub fn colorSlider(
             .padding = 0,
             .bg_color = base_color,
             .border_color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+            .border_ref = theme.ref(.color_handle_border, .floating),
             .border_widths = .{ 2, 2, 2, 2 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(7.0),
+            .corner_radii = @splat(7),
         },
-    });
+    }, .{ .part = .color_thumb });
 
     const root_id = tree.idOf(root_idx).?;
     const thumb_id = tree.idOf(thumb_idx).?;
@@ -245,7 +246,7 @@ pub fn colorPlane(
     fixed_blue: f32,
     tag: []const u8,
 ) !ui_core.UiNodeId {
-    const idx = try tree.createNode(parent, .{
+    const idx = try skin.createInherited(tree, parent, .{
         .id = "",
         .kind = .custom,
         .focusable = true,
@@ -254,7 +255,6 @@ pub fn colorPlane(
             .height = height_px,
             .min_height = height_px,
             .padding = 0,
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
         .paint_extra = .{
@@ -268,8 +268,34 @@ pub fn colorPlane(
                 },
             },
         },
-    });
-    const thumb_idx = try tree.createNode(idx, .{
+    }, .{ .part = .color_track, .radius = .{ .metric = .corner_radius } });
+    _ = try skin.createInherited(tree, idx, .{
+        .id = "",
+        .kind = .custom,
+        .pickable = false,
+        .user_tag = saturation_overlay_tag,
+        .style = .{
+            .position = .absolute,
+            .left = 0,
+            .top = 0,
+            .width_spec = .{ .percent = 100 },
+            .height = height_px,
+            .min_height = height_px,
+            .padding = 0,
+            .visible = false,
+            .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+        },
+        .paint_extra = .{ .gradient = .{
+            .kind = .bilinear,
+            .stops = .{
+                .{ .r = 0.5, .g = 0.5, .b = 0.5, .a = 0 },
+                .{ .r = 0.5, .g = 0.5, .b = 0.5, .a = 0 },
+                .{ .r = 0.5, .g = 0.5, .b = 0.5, .a = 1 },
+                .{ .r = 0.5, .g = 0.5, .b = 0.5, .a = 1 },
+            },
+        } },
+    }, .{});
+    const thumb_idx = try skin.createInherited(tree, idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
@@ -283,10 +309,11 @@ pub fn colorPlane(
             .padding = 0,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0.2 },
             .border_color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+            .border_ref = theme.ref(.color_handle_border, .floating),
             .border_widths = .{ 2, 2, 2, 2 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(6.0),
+            .corner_radii = @splat(6),
         },
-    });
+    }, .{ .part = .color_thumb });
     const nid = tree.idOf(idx).?;
     const tid = tree.idOf(thumb_idx).?;
     _ = try mgr.attach(nid, tag, .{ .color_plane = .{ .thumb_node = tid } });
@@ -307,6 +334,7 @@ pub fn syncColorPlane(
     const p_idx = tree.resolveId(plane_id) orelse return;
     b.behavior.color_plane.x_val = x_val;
     b.behavior.color_plane.y_val = y_val;
+    setSaturationOverlay(tree, p_idx, false);
     tree.nodes.items[p_idx].paint_extra = .{
         .gradient = .{
             .kind = .bilinear,
@@ -327,6 +355,27 @@ pub fn syncColorPlane(
     }
 }
 
+/// Repaints a `ColorPlane` as hue (x) by saturation (y) at 50% lightness.
+fn syncHueSaturationPlane(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, plane_id: ui_core.UiNodeId, hue_0_1: f32, saturation: f32) void {
+    syncColorPlane(tree, mgr, plane_id, hue_0_1, saturation, 0.5);
+    const p_idx = tree.resolveId(plane_id) orelse return;
+    tree.nodes.items[p_idx].paint_extra = .{ .gradient = .{
+        .kind = .hue_horizontal,
+        .stops = @splat(.{ .r = 1, .g = 0, .b = 0, .a = 1 }),
+    } };
+    setSaturationOverlay(tree, p_idx, true);
+}
+
+/// Shows the mid-grey fade that turns the hue strip into a hue/saturation plane. At 50% lightness
+/// HSL saturation is a linear blend between mid grey and the pure hue, so the overlay is exact.
+fn setSaturationOverlay(tree: *ui_core.UiTree, plane_idx: usize, visible: bool) void {
+    for (tree.nodes.items[plane_idx].children.items) |c| {
+        if (tree.nodes.items[c].user_tag == saturation_overlay_tag) tree.setVisibility(c, visible);
+    }
+}
+
+const saturation_overlay_tag: u64 = 0x706c756d655f7361;
+
 /// Creates the HWB `ColorWheel` widget (hue ring + inner HWB triangle).
 pub fn colorWheel(
     tree: *ui_core.UiTree,
@@ -337,7 +386,7 @@ pub fn colorWheel(
     tag: []const u8,
 ) !ui_core.UiNodeId {
     const hwb = color_math.srgbaToHwba(initial_color);
-    const idx = try tree.createNode(parent, .{
+    const idx = try skin.createInherited(tree, parent, .{
         .id = "",
         .kind = .custom,
         .focusable = true,
@@ -355,7 +404,7 @@ pub fn colorWheel(
                 .ring_width = 12.0,
             },
         },
-    });
+    }, .{});
     const nid = tree.idOf(idx).?;
     _ = try mgr.attach(nid, tag, .{
         .color_wheel = .{
@@ -366,6 +415,23 @@ pub fn colorWheel(
         },
     });
     return nid;
+}
+
+/// Moves a `ColorWheel`'s indicator to `col`, unless the user is dragging it. Hue is kept for
+/// greys, where it is undefined.
+pub fn syncColorWheel(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, wheel_id: ui_core.UiNodeId, col: graphics.Color) void {
+    const b = mgr.findByNode(wheel_id) orelse return;
+    if (b.behavior != .color_wheel) return;
+    const cw = &b.behavior.color_wheel;
+    if (cw.drag_part != .none) return;
+    const hwb = color_math.srgbaToHwba(col);
+    if (hwb.w + hwb.b < 0.999) cw.hue_deg = hwb.h;
+    cw.whiteness = hwb.w;
+    cw.blackness = hwb.b;
+    const idx = tree.resolveId(wheel_id) orelse return;
+    if (tree.nodes.items[idx].paint_extra == .color_wheel) {
+        tree.nodes.items[idx].paint_extra.color_wheel.hue_deg = cw.hue_deg;
+    }
 }
 
 /// Handles for a `colorSwatchGrid` (root panel + 24 recent-color cell node IDs).
@@ -383,7 +449,7 @@ pub fn colorSwatchGrid(
     settings: *const ColorInputSettings,
     tag_prefix: []const u8,
 ) !ColorSwatchGridHandles {
-    const grid = try tree.createNode(parent, .{
+    const grid = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -392,11 +458,11 @@ pub fn colorSwatchGrid(
             .gap = 3,
             .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
         },
-    });
+    }, .{});
 
     var cells: [24]ui_core.UiNodeId = undefined;
     for (0..2) |row_i| {
-        const row = try tree.createNode(grid, .{
+        const row = try skin.create(tree, th, grid, .{
             .id = "",
             .kind = .panel,
             .style = .{
@@ -405,12 +471,12 @@ pub fn colorSwatchGrid(
                 .gap = 3,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             },
-        });
+        }, .{});
         for (0..12) |col_i| {
             const slot = row_i * 12 + col_i;
             const maybe_col = settings.recent_colors[slot];
-            const col = maybe_col orelse graphics.Color{ .r = 0.16, .g = 0.17, .b = 0.19, .a = 1.0 };
-            const cell = try tree.createNode(row, .{
+            const col = maybe_col orelse th.color(.swatch_empty, .floating);
+            const cell = try skin.create(tree, th, row, .{
                 .id = "",
                 .kind = .button,
                 .focusable = true,
@@ -421,11 +487,12 @@ pub fn colorSwatchGrid(
                     .min_height = 16,
                     .padding = 0,
                     .bg_color = col,
+                    .bg_ref = if (maybe_col == null) theme.ref(.swatch_empty, .floating) else 0,
                     .border_color = th.color(.field_border, .floating),
+                    .border_ref = theme.ref(.field_border, .floating),
                     .border_widths = .{ 1, 1, 1, 1 },
-                    .corner_radii = rounded.RoundedCorners.all.toRadii(2.0),
                 },
-            });
+            }, .{ .part = .color_swatch, .radius = .{ .metric = .detail_radius } });
             const cell_id = tree.idOf(cell).?;
             cells[slot] = cell_id;
             _ = try mgr.attach(cell_id, tag_prefix, .{ .button = .{} });
@@ -467,7 +534,7 @@ pub fn colorInput(
     const tooling = @import("tooling.zig");
     const inputs = @import("inputs.zig");
 
-    const trig_idx = try tree.createNode(parent, .{
+    const trig_idx = try skin.create(tree, th, parent, .{
         .id = "",
         .kind = .panel,
         .focusable = true,
@@ -475,27 +542,26 @@ pub fn colorInput(
         .style = .{
             .direction = .row,
             .width = 56,
-            .height = theme.Metrics.row_height,
-            .min_height = theme.Metrics.row_height,
             .padding = 3,
             .gap = 4,
             .align_items = .center,
             .bg_color = th.color(.button_bg, level),
+            .bg_ref = theme.ref(.button_bg, level),
             .border_color = th.color(.field_border, level),
+            .border_ref = theme.ref(.field_border, level),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .color_swatch, .min_height = .{ .metric = .row_height }, .height = .{ .metric = .row_height }, .radius = .{ .metric = .corner_radius } });
     const sw = try colorSwatch(tree, trig_idx, th, initial_color, 30, 18);
-    _ = try tree.createNode(trig_idx, .{
+    _ = try skin.create(tree, th, trig_idx, .{
         .id = "",
         .kind = .custom,
         .pickable = false,
-        .style = .{ .width = 12, .height = 12, .min_height = 12, .padding = 0, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } },
+        .style = .{ .icon_ref = theme.ref(.text_main, level), .width = 12, .height = 12, .min_height = 12, .padding = 0, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } },
         .paint_extra = .{ .icon = .{ .kind = .chevron_down, .size = 10, .color = th.color(.text_main, level) } },
-    });
+    }, .{ .part = .icon });
 
-    const popup_idx = try tree.createNode(null, .{
+    const popup_idx = try skin.create(tree, th, null, .{
         .id = "",
         .kind = .panel,
         .style = .{
@@ -507,11 +573,12 @@ pub fn colorInput(
             .padding = 8,
             .gap = 6,
             .bg_color = th.color(.menu_bg, .floating),
+            .bg_ref = theme.ref(.menu_bg, .floating),
             .border_color = th.color(.menu_border, .floating),
+            .border_ref = theme.ref(.menu_border, .floating),
             .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .color_popup, .radius = .{ .metric = .corner_radius } });
 
     const active_tab: usize = switch (settings.mode) {
         .wheel => 0,
@@ -522,12 +589,12 @@ pub fn colorInput(
 
     const wheel_id = try colorWheel(tree, mgr, popup_idx, 180, initial_color, tag);
     if (tree.resolveId(wheel_id)) |wi| {
-        tree.nodes.items[wi].style.visible = (settings.mode == .wheel);
+        tree.setVisibility(wi, settings.mode == .wheel);
     }
 
     const plane_id = try colorPlane(tree, mgr, popup_idx, 180, initial_color.b, tag);
     if (tree.resolveId(plane_id)) |pi| {
-        tree.nodes.items[pi].style.visible = (settings.mode != .wheel);
+        tree.setVisibility(pi, settings.mode != .wheel);
     }
 
     const hsla = color_math.srgbaToHsla(initial_color);
@@ -541,7 +608,7 @@ pub fn colorInput(
     var ch_nums: [4]ui_core.UiNodeId = undefined;
 
     for (0..4) |ci| {
-        const row = try tree.createNode(popup_idx, .{
+        const row = try skin.create(tree, th, popup_idx, .{
             .id = "",
             .kind = .panel,
             .style = .{
@@ -552,8 +619,8 @@ pub fn colorInput(
                 .min_height = 20,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
             },
-        });
-        const lbl_idx = try tree.createNode(row, .{
+        }, .{});
+        const lbl_idx = try skin.create(tree, th, row, .{
             .id = "",
             .kind = .label,
             .text = ch_names[ci],
@@ -561,11 +628,11 @@ pub fn colorInput(
                 .width = 14,
                 .padding = 0,
                 .min_height = 16,
-                .font_scale = theme.Metrics.font_small,
                 .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
                 .text_color = th.color(.text_dim, .floating),
+                .text_ref = theme.ref(.text_dim, .floating),
             },
-        });
+        }, .{ .part = .color_label, .font = .font_small });
         ch_labels[ci] = tree.idOf(lbl_idx).?;
         sliders[ci] = try colorSlider(tree, mgr, row, ch_kinds[ci], initial_color, ch_vals[ci], tag);
         ch_nums[ci] = try inputs.numberInput(tree, mgr, th, row, .{
@@ -577,7 +644,7 @@ pub fn colorInput(
         });
     }
 
-    const preview_idx = try tree.createNode(popup_idx, .{
+    const preview_idx = try skin.create(tree, th, popup_idx, .{
         .id = "",
         .kind = .custom,
         .style = .{
@@ -585,14 +652,21 @@ pub fn colorInput(
             .min_height = 18,
             .padding = 0,
             .bg_color = initial_color,
-            .corner_radii = rounded.RoundedCorners.all.toRadii(theme.Metrics.corner_radius),
         },
-    });
+    }, .{ .part = .color_swatch, .radius = .{ .metric = .corner_radius } });
 
     const swatch_grid = try colorSwatchGrid(tree, mgr, th, popup_idx, settings, tag);
 
     const trig_id = tree.idOf(trig_idx).?;
     const popup_id = tree.idOf(popup_idx).?;
+    skin.setOwner(tree, popup_idx, trig_idx);
+    try sync.bind(mgr, th, tree, trig_id, .{ .surface = .{
+        .level = level,
+        .bg = .button_bg,
+        .bg_hover = .button_bg_hover,
+        .border = .field_border,
+        .border_hover = .field_border_hover,
+    } });
     _ = try mgr.attach(trig_id, tag, .{ .menu_trigger = .{ .popup_node = popup_id } });
     _ = try mgr.attach(popup_id, "", .{ .popover = .{ .anchor = trig_id } });
 
@@ -626,7 +700,8 @@ pub fn syncColorInput(
     for (mgr.eventsSlice()) |ev| {
         for (ci.mode_tabs.tab_buttons, 0..) |maybe_tb, ti| {
             if (maybe_tb) |tb| {
-                if (std.meta.eql(ev.node, tb.node) and ev.payload == .activate) {
+                const by_key = ev.payload == .value_index and ev.payload.value_index == ti and std.meta.eql(ev.node, ci.mode_tabs.root);
+                if (by_key or (std.meta.eql(ev.node, tb.node) and ev.payload == .activate)) {
                     ci.mode = switch (ti) {
                         0 => .wheel,
                         1 => .rgb,
@@ -634,8 +709,8 @@ pub fn syncColorInput(
                     };
                     ci.settings.mode = ci.mode;
                     tooling.setActiveTab(tree, th, &ci.mode_tabs, ti);
-                    if (tree.resolveId(ci.wheel)) |wi| tree.nodes.items[wi].style.visible = (ci.mode == .wheel);
-                    if (tree.resolveId(ci.plane)) |pi| tree.nodes.items[pi].style.visible = (ci.mode != .wheel);
+                    if (tree.resolveId(ci.wheel)) |wi| tree.setVisibility(wi, ci.mode == .wheel);
+                    if (tree.resolveId(ci.plane)) |pi| tree.setVisibility(pi, ci.mode != .wheel);
                 }
             }
         }
@@ -719,29 +794,25 @@ pub fn syncColorInput(
     for (ci.swatch_cells, 0..) |cell_id, slot| {
         if (tree.resolveId(cell_id)) |cell_idx| {
             const maybe_col = ci.settings.recent_colors[slot];
-            tree.nodes.items[cell_idx].style.bg_color = maybe_col orelse graphics.Color{ .r = 0.16, .g = 0.17, .b = 0.19, .a = 1.0 };
             tree.nodes.items[cell_idx].cursor = if (maybe_col != null) .pointer else .default;
-            const is_selected = if (maybe_col) |c|
+            var s: skin.States = .of(&tree.nodes.items[cell_idx]);
+            s.checked = if (maybe_col) |c|
                 (@abs(c.r - ci.color.r) < 0.005 and @abs(c.g - ci.color.g) < 0.005 and
                     @abs(c.b - ci.color.b) < 0.005 and @abs(c.a - ci.color.a) < 0.005)
             else
                 false;
-            tree.nodes.items[cell_idx].style.border_color = if (tree.nodes.items[cell_idx].hovered and maybe_col != null)
-                color_math.lighter(th.color(.field_border, .floating), 0.35)
-            else if (is_selected)
-                graphics.Color{ .r = 1, .g = 1, .b = 1, .a = 1 }
-            else
-                th.color(.field_border, .floating);
+            skin.open(tree, cell_idx);
+            skin.paint(tree, cell_idx, th, .bg, .swatch_empty, .floating);
+            if (maybe_col) |c| {
+                tree.nodes.items[cell_idx].style.bg_color = c;
+                tree.nodes.items[cell_idx].style.bg_ref = 0;
+            }
+            skin.paint(tree, cell_idx, th, .border, if (s.hovered and maybe_col != null)
+                .field_border_hover
+            else if (s.checked) .color_handle_border else .field_border, .floating);
+            if (s.checked) skin.emphasize(tree, cell_idx, &.{.border});
+            skin.close(tree, cell_idx, s);
         }
-    }
-
-    if (tree.resolveId(ci.trigger)) |ti| {
-        const hov = tree.nodes.items[ti].hovered;
-        tree.nodes.items[ti].style.bg_color = th.color(if (hov) .button_bg_hover else .button_bg, .base);
-        tree.nodes.items[ti].style.border_color = if (hov)
-            color_math.lighter(th.color(.field_border, .base), 0.25)
-        else
-            th.color(.field_border, .base);
     }
     if (tree.resolveId(ci.swatch_fill)) |sfi| tree.nodes.items[sfi].style.bg_color = ci.color;
     if (tree.resolveId(ci.preview_bar)) |pbi| tree.nodes.items[pbi].style.bg_color = ci.color;
@@ -750,8 +821,9 @@ pub fn syncColorInput(
     if (ci.mode == .rgb) {
         syncColorPlane(tree, mgr, ci.plane, ci.color.r, ci.color.g, ci.color.b);
     } else if (ci.mode == .hsl) {
-        syncColorPlane(tree, mgr, ci.plane, hsla.h / 360.0, hsla.s, 0.5);
+        syncHueSaturationPlane(tree, mgr, ci.plane, hsla.h / 360.0, hsla.s);
     }
+    syncColorWheel(tree, mgr, ci.wheel, ci.color);
     const lbls = if (ci.mode == .rgb) [4][]const u8{ "R", "G", "B", "A" } else [4][]const u8{ "H", "S", "L", "A" };
     const kinds = if (ci.mode == .rgb)
         [4]ColorChannel{ .red, .green, .blue, .alpha }

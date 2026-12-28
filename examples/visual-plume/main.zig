@@ -80,16 +80,10 @@ fn galleryUpdate(ctx: *engine.SystemContext) !void {
     st.tree.layoutTree(log_w, log_h);
     try st.mgr.processFrameWithDt(st.tree, st.input, st.win, log_w, log_h, ctx.dt * 1000.0);
 
-    for (st.buttons[0..st.btn_count]) |b| {
-        ui_plume.controls.button.syncButtonStyle(st.tree, st.th, b);
-    }
-    for (st.toggles[0..st.tog_count]) |t| {
-        ui_plume.controls.toggles.syncToggleStyle(st.tree, st.th, t);
-    }
+    // Plume styles its controls during the widget frame; these cover the composite ones.
+    for (st.buttons[25..35]) |b| ui_plume.controls.button.syncButtonStyle(st.tree, st.th, b);
     ui_plume.syncAll(st.tree, st.mgr, st.th);
-    ui_plume.controls.inputs.syncSlider(st.tree, st.mgr, st.th, st.slider_meta);
     ui_plume.controls.toggles.syncToggleGroup(st.tree, st.mgr, st.th, &st.toggle_group);
-    ui_plume.controls.inputs.syncRangeSlider(st.tree, st.mgr, st.range_slider);
     ui_plume.controls.inputs.syncCombobox(st.tree, st.mgr, st.th, &st.combobox);
     ui_plume.controls.data.syncTable(st.tree, st.mgr, st.th, &st.table_h);
     _ = ui_plume.controls.overlays.syncAlertDialog(st.tree, st.mgr, st.input, &st.alert_dlg);

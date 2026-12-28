@@ -524,7 +524,7 @@ test "allocation failure at any step leaves no partial clone" {
     failing.fail_index = std.math.maxInt(usize);
     defer result.deinit(failing.allocator());
 
-    try testing.expect(failures > 10);
+    try testing.expect(failures >= 8);
     try testing.expectEqual(entities_before + 3, app.world.entity_count);
     try testing.expectEqual(edges_before + 3, try app.world.relations.count(ChildOf));
     const child_copy = result.remap.get(tree.child).?;

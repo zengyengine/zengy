@@ -48,6 +48,8 @@ pub const reference = @import("reference.zig");
 pub const template = @import("template.zig");
 /// A05.4 canonical text cook and validating reader for asset templates (see `template_format.zig`).
 pub const template_format = @import("template_format.zig");
+/// Assets as entities that systems can query (see `entities.zig`).
+pub const entities = @import("entities.zig");
 /// A05 entity-scoped lease release on despawn (see `bindings.zig`).
 pub const bindings = @import("bindings.zig");
 /// A05.4 cook cache keys, dependency diagnostics, versioned publishing and relocatable export (see `cook.zig`).
@@ -520,8 +522,11 @@ pub const AssetRequest = struct {
     owner_identity: ?OwnerTaskIdentity = null,
     secondary_owner_id: u64 = 0,
     pending_owned: bool = true,
+    /// Load clock at creation; see `AssetService.load_clock`.
+    started_ns: ?u64 = null,
 
-    /// Returns the request state without waiting for worker completion.
+    /// Returns the request state without waiting for worker completion. It does no work: call `complete` to advance
+    /// the request, also on a machine where no worker can run.
     pub fn state(self: *const AssetRequest) AssetRequestState {
         if (self.state_cache) |cached_state| return cached_state;
         if (self.service.isRequestInvalidated(self.pending_token)) return .cancelled;
@@ -539,7 +544,14 @@ pub const AssetRequest = struct {
         return self.task.cancel();
     }
 
-    /// Commits a finished import or load into the asset cache; null means it is still loading.
+    /// Runs queued work on the calling thread when the task pool cannot run it in the background, and returns whether
+    /// it did. See `engine.TaskPool.pump`.
+    pub fn pump(self: *AssetRequest) bool {
+        if (self.state() != .loading) return false;
+        return self.task.pump();
+    }
+
+    /// Commits a finished import or load into the asset cache; null means it is still loading. Calls `pump` first.
     pub fn complete(self: *AssetRequest) !?AssetHandle {
         if (self.state_cache) |cached_state| {
             if (cached_state == .loaded) return self.result_handle;
@@ -550,6 +562,7 @@ pub const AssetRequest = struct {
             self.state_cache = .cancelled;
             return error.Canceled;
         }
+        _ = self.pump();
         const task_state = self.task.state();
         if (task_state == .queued or task_state == .running) return null;
         defer self.finishPending();
@@ -593,6 +606,7 @@ pub const AssetRequest = struct {
         try self.task.deinit();
         self.result_handle = handle;
         self.state_cache = .loaded;
+        self.service.finishLoadTiming(self.started_ns);
         return handle;
     }
 
@@ -627,6 +641,24 @@ fn freeArtifact(fallback: std.mem.Allocator, artifact: *AssetArtifact) void {
     artifact.* = undefined;
 }
 
+/// Identifies a decoded type in `AssetInfo.type_id`.
+pub fn typeIdOf(comptime T: type) u64 {
+    return std.hash.Wyhash.hash(0, @typeName(T));
+}
+
+/// Summary of a live asset. The slices are borrowed from the service until the asset is reloaded or unloaded.
+pub const AssetInfo = struct {
+    handle: AssetHandle,
+    uri: []const u8,
+    kind: []const u8,
+    version: u32,
+    state: AssetLoadState,
+    gpu_state: GpuResidencyState,
+    ref_count: u32,
+    /// `typeIdOf` the decoded value, or 0 for an asset of raw bytes.
+    type_id: u64,
+};
+
 const AssetSlot = struct {
     uri: []const u8,
     kind: []const u8,
@@ -660,6 +692,40 @@ const AssetSlot = struct {
     typed_destroy: ?*const fn (std.mem.Allocator, *anyopaque) void = null,
     /// Error of the most recent failed reload attempt; cleared by a successful one. The version stays live while set.
     reload_error: ?anyerror = null,
+    /// What the last failed hot reload depended on, so polling does not repeat it. Null when a retry is allowed.
+    failed_reload: ?*FailedReload = null,
+};
+
+/// One URI a reload asked for, with a hash of its state just before the request.
+const ReloadInput = struct { uri: []u8, state: u64 };
+
+/// URIs requested while a hot reload runs, nested loads included. A read outside the service is not seen.
+const ReloadTrace = struct {
+    inputs: std.ArrayList(ReloadInput) = .empty,
+    /// The source was read, so the outcome says something about its content.
+    source_read: bool = false,
+    /// An input could not be recorded.
+    incomplete: bool = false,
+
+    fn deinit(self: *ReloadTrace, allocator: std.mem.Allocator) void {
+        for (self.inputs.items) |input| allocator.free(input.uri);
+        self.inputs.deinit(allocator);
+    }
+};
+
+/// Everything that can change the outcome of a failed hot reload.
+const FailedReload = struct {
+    source_modified: i128,
+    /// Hash of the slot version and of the retains that can refuse a reload.
+    slot_state: u64,
+    registration_epoch: u64,
+    inputs: []ReloadInput,
+
+    fn destroy(self: *FailedReload, allocator: std.mem.Allocator) void {
+        for (self.inputs) |input| allocator.free(input.uri);
+        allocator.free(self.inputs);
+        allocator.destroy(self);
+    }
 };
 
 /// Whether a payload of type (`new_type_id`, `new_name`) differs from the payload `old_value` currently holds.
@@ -706,6 +772,15 @@ fn hasLabel(normalized_uri: []const u8) bool {
     return std.mem.indexOfScalar(u8, normalized_uri, '#') != null;
 }
 
+fn writeFileAtomic(io: std.Io, path: []const u8, bytes: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
+    var atomic_file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+    defer atomic_file.deinit(io);
+    try atomic_file.file.writeStreamingAll(io, bytes);
+    try atomic_file.file.sync(io);
+    try atomic_file.replace(io);
+}
+
 /// Optional asset registry, source/loader/importer/processor resolver, and artifact cache.
 pub const AssetService = struct {
     allocator: std.mem.Allocator,
@@ -728,7 +803,69 @@ pub const AssetService = struct {
     next_request_token: u64 = 1,
     next_owner_generation: u64 = 1,
     hot_reload_cursor: usize = 0,
+    /// Changes when a source, loader or importer is registered or removed.
+    registration_epoch: u64 = 0,
+    /// Set while a polled reload runs.
+    reload_trace: ?*ReloadTrace = null,
     owner_task_groups: std.AutoHashMapUnmanaged(u64, OwnerTaskGroup),
+    /// Clock used to time loads. Null, the default, measures nothing. The module sets it when the app has metrics.
+    load_clock: ?engine.profiling.Clock = null,
+    timed_loads: u64 = 0,
+    timed_load_ns: u64 = 0,
+    last_load_ns: u64 = 0,
+
+    /// Totals since creation. `load_ns` covers loads that finished while `load_clock` was set. A load includes the
+    /// dependencies it loads itself, and an asynchronous request includes the wait until `complete`.
+    pub const Statistics = struct {
+        live: usize,
+        ready: usize,
+        /// Imports and loads currently in flight.
+        pending: usize,
+        added: u64,
+        modified: u64,
+        removed: u64,
+        failed: u64,
+        timed_loads: u64,
+        load_ns: u64,
+        last_load_ns: u64,
+    };
+
+    /// Counts assets and lifecycle events. Walks every slot, so call it at a diagnostic rate.
+    pub fn statistics(self: *const AssetService) Statistics {
+        var live: usize = 0;
+        var ready: usize = 0;
+        for (self.assets.items) |*slot| {
+            if (!slot.alive) continue;
+            live += 1;
+            if (slot.load_state == .ready) ready += 1;
+        }
+        const emitted = &self.event_queue.emitted;
+        return .{
+            .live = live,
+            .ready = ready,
+            .pending = self.pending_imports.count(),
+            .added = emitted.get(.added),
+            .modified = emitted.get(.modified),
+            .removed = emitted.get(.removed),
+            .failed = emitted.get(.failed),
+            .timed_loads = self.timed_loads,
+            .load_ns = self.timed_load_ns,
+            .last_load_ns = self.last_load_ns,
+        };
+    }
+
+    fn loadClockNow(self: *const AssetService) ?u64 {
+        const clock = self.load_clock orelse return null;
+        return clock.now(clock.context);
+    }
+
+    fn finishLoadTiming(self: *AssetService, started_ns: ?u64) void {
+        const started = started_ns orelse return;
+        const now = self.loadClockNow() orelse return;
+        self.last_load_ns = now -| started;
+        self.timed_loads += 1;
+        self.timed_load_ns +|= self.last_load_ns;
+    }
 
     /// Initializes an empty `AssetService` and its source, loader, processor, and codec registries.
     pub fn init(allocator: std.mem.Allocator) AssetService {
@@ -812,6 +949,7 @@ pub const AssetService = struct {
             for (slot.diagnostics.items) |d| self.allocator.free(d.message);
         }
         for (self.assets.items) |*slot| {
+            if (slot.failed_reload) |failed| failed.destroy(self.allocator);
             slot.dependencies.deinit(self.allocator);
             slot.sub_assets.deinit(self.allocator);
             slot.diagnostics.deinit(self.allocator);
@@ -845,11 +983,13 @@ pub const AssetService = struct {
     /// Registers an asset source for a URI scheme (e.g. `"project"`, `"memory"`).
     pub fn registerSource(self: *AssetService, desc: AssetSourceDescriptor) !void {
         try self.source_registry.registerSource(desc);
+        self.registration_epoch += 1;
     }
 
     /// Unregisters all sources owned by `owner_id` and waits for any in-flight tasks using them.
     pub fn unregisterSourcesByOwner(self: *AssetService, owner_id: u64) usize {
         const removed = self.source_registry.unregisterSourcesByOwner(owner_id);
+        self.registration_epoch += 1;
         self.cancelAndWaitOwnerTasks(owner_id);
         if (owner_id != 0) self.invalidatePendingRequestsByOwner(owner_id);
         return removed;
@@ -863,12 +1003,14 @@ pub const AssetService = struct {
     /// Registers an extension-matched `AssetLoaderDescriptor`.
     pub fn registerLoader(self: *AssetService, desc: AssetLoaderDescriptor) !void {
         try self.loader_registry.registerLoader(desc);
+        self.registration_epoch += 1;
     }
 
     /// Unregisters all loaders owned by `owner_id`, cancels any owned async tasks,
     /// destroys any unconsumed async results, and retires typed/settings callbacks belonging to `owner_id`.
     pub fn unregisterLoadersByOwner(self: *AssetService, owner_id: u64) usize {
         const removed = self.loader_registry.unregisterLoadersByOwner(owner_id);
+        self.registration_epoch += 1;
         self.cancelAndWaitOwnerTasks(owner_id);
         if (owner_id != 0) {
             self.invalidatePendingRequestsByOwner(owner_id);
@@ -929,11 +1071,13 @@ pub const AssetService = struct {
             .owner_id = desc.owner_id,
             .import_fn = desc.import_fn,
         });
+        self.registration_epoch += 1;
     }
 
     /// Unregisters all importers owned by `owner_id` (safe module/plugin unload).
     /// Keep this service and each request's task pool alive until its `AssetRequest` is deinitialized.
     pub fn unregisterImportersByOwner(self: *AssetService, owner_id: u64) usize {
+        self.registration_epoch += 1;
         var removed: usize = 0;
         var i: usize = 0;
         while (i < self.importers.items.len) {
@@ -1257,6 +1401,7 @@ pub const AssetService = struct {
     ) !AssetHandle {
         const norm_uri = try normalizeUri(self.allocator, uri);
         defer self.allocator.free(norm_uri);
+        self.noteReloadInput(norm_uri);
 
         const parsed = try AssetUri.parse(norm_uri);
 
@@ -1292,6 +1437,8 @@ pub const AssetService = struct {
             if (self.in_flight_uris.contains(base_uri)) {
                 return error.CyclicAssetDependency;
             }
+            const load_started = self.loadClockNow();
+            defer self.finishLoadTiming(load_started);
             const in_flight_key = try self.allocator.dupe(u8, base_uri);
             var in_flight_inserted = false;
             errdefer if (!in_flight_inserted) self.allocator.free(in_flight_key);
@@ -1795,6 +1942,7 @@ pub const AssetService = struct {
             .source_hash = std.hash.Wyhash.hash(0, raw_source),
             .task = task,
             .pending_token = token,
+            .started_ns = self.loadClockNow(),
             .owner_identity = owner_identity,
         };
     }
@@ -1918,6 +2066,7 @@ pub const AssetService = struct {
                 .source_hash = 0,
                 .task = task,
                 .pending_token = token,
+                .started_ns = self.loadClockNow(),
                 .owner_identity = owner_identity,
                 .secondary_owner_id = secondary_owner_id,
             };
@@ -1980,6 +2129,7 @@ pub const AssetService = struct {
             .source_hash = 0,
             .task = task,
             .pending_token = token,
+            .started_ns = self.loadClockNow(),
             .owner_identity = owner_identity,
             .secondary_owner_id = secondary_owner_id,
         };
@@ -2340,6 +2490,41 @@ pub const AssetService = struct {
         return slot.typed_name;
     }
 
+    /// Summary of `handle`, or null when it is stale.
+    pub fn infoOf(self: *const AssetService, handle: AssetHandle) ?AssetInfo {
+        const slot = self.liveSlot(handle) orelse return null;
+        return .{
+            .handle = handle,
+            .uri = slot.uri,
+            .kind = slot.kind,
+            .version = slot.version,
+            .state = slot.load_state,
+            .gpu_state = slot.gpu_state,
+            .ref_count = slot.ref_count,
+            .type_id = slot.typed_type_id,
+        };
+    }
+
+    /// Visits the live assets, sub-assets included, by handle index. Loading or unloading ends its validity.
+    pub const Iterator = struct {
+        service: *const AssetService,
+        index: usize = 0,
+
+        pub fn next(self: *Iterator) ?AssetInfo {
+            const slots = self.service.assets.items;
+            while (self.index < slots.len) {
+                const index = self.index;
+                self.index += 1;
+                if (slots[index].alive) return self.service.infoOf(.{ .index = @intCast(index), .generation = slots[index].generation });
+            }
+            return null;
+        }
+    };
+
+    pub fn iterator(self: *const AssetService) Iterator {
+        return .{ .service = self };
+    }
+
     /// Number of live asset slots, including sub-assets. Returns zero once everything is unloaded.
     pub fn liveCount(self: *const AssetService) usize {
         var count: usize = 0;
@@ -2362,7 +2547,7 @@ pub const AssetService = struct {
             self.recordReloadError(handle, err);
             return err;
         };
-        if (self.getSlotMut(handle)) |slot| slot.reload_error = null;
+        self.clearReloadFailure(handle);
     }
 
     fn reloadBody(self: *AssetService, handle: AssetHandle, new_source: []const u8) !void {
@@ -2419,7 +2604,10 @@ pub const AssetService = struct {
     ///   way with `error.RetainedSubAssetRemoved`.
     /// - Type changed with no retain: applied in place. Typed handles of the old type then stop resolving through `getTyped`.
     /// - Any failure: the previous version stays live, `.failed` is emitted and `getReloadError` reports the error.
-    /// The next poll retries the same source change, because the recorded modification time does not move on failure.
+    /// Polling does not repeat a failed reload until something it depends on changes: the source or a dependency it
+    /// asked for (one that is missing or does not load counts), a retain, or a registered source, loader or importer.
+    /// A source that cannot be read and `error.OutOfMemory` are tried again on every poll. Calling this function always
+    /// tries again, which is the way out when a loader depends on something the service cannot see.
     /// Success bumps the version, reconciles sub-assets and dependencies, and invalidates dependents.
     pub fn reloadUri(self: *AssetService, uri: []const u8) !void {
         var target: ?AssetHandle = null;
@@ -2427,9 +2615,7 @@ pub const AssetService = struct {
             if (target) |handle| self.recordReloadError(handle, err);
             return err;
         };
-        if (target) |handle| {
-            if (self.getSlotMut(handle)) |slot| slot.reload_error = null;
-        }
+        if (target) |handle| self.clearReloadFailure(handle);
     }
 
     /// Body of `reloadUri`. Sets `target` as soon as the live asset is found, so the caller can record a failure against it.
@@ -2471,6 +2657,7 @@ pub const AssetService = struct {
             return err;
         };
         defer self.allocator.free(raw_bytes);
+        if (self.reload_trace) |trace| trace.source_read = true;
         const mtime = if (source.vtable.last_modified) |lm| lm(source.context, parsed.path) else null;
 
         if (self.resolveLoader(base_uri)) |ldr| {
@@ -2532,6 +2719,95 @@ pub const AssetService = struct {
         if (self.getSlotMut(handle)) |slot| slot.reload_error = err;
     }
 
+    fn clearReloadFailure(self: *AssetService, handle: AssetHandle) void {
+        const slot = self.getSlotMut(handle) orelse return;
+        slot.reload_error = null;
+        self.forgetFailedReload(slot);
+    }
+
+    fn forgetFailedReload(self: *AssetService, slot: *AssetSlot) void {
+        const failed = slot.failed_reload orelse return;
+        slot.failed_reload = null;
+        failed.destroy(self.allocator);
+    }
+
+    /// Records `uri` as an input of the hot reload that is running, if any.
+    fn noteReloadInput(self: *AssetService, uri: []const u8) void {
+        const trace = self.reload_trace orelse return;
+        const owned = self.allocator.dupe(u8, uri) catch {
+            trace.incomplete = true;
+            return;
+        };
+        trace.inputs.append(self.allocator, .{ .uri = owned, .state = self.inputState(uri) }) catch {
+            self.allocator.free(owned);
+            trace.incomplete = true;
+        };
+    }
+
+    /// Hash of the modification time of `uri` and of the asset currently loaded from it.
+    fn inputState(self: *const AssetService, uri: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        const modified: ?i128 = blk: {
+            const parsed = AssetUri.parse(uri) catch break :blk null;
+            const source = self.resolveSource(parsed.scheme) orelse break :blk null;
+            const last_modified = source.vtable.last_modified orelse break :blk null;
+            break :blk last_modified(source.context, parsed.path);
+        };
+        hasher.update(&.{@intFromBool(modified != null)});
+        const stamp: i128 = modified orelse 0;
+        hasher.update(std.mem.asBytes(&stamp));
+        if (self.uri_to_index.get(uri)) |index| {
+            const slot = &self.assets.items[index];
+            if (slot.alive) {
+                hasher.update(std.mem.asBytes(&slot.generation));
+                hasher.update(std.mem.asBytes(&slot.version));
+            }
+        }
+        return hasher.final();
+    }
+
+    /// Hash of the slot state that can refuse a reload: retains of the asset and of its sub-assets.
+    fn reloadSlotState(self: *const AssetService, slot: *const AssetSlot) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(std.mem.asBytes(&slot.version));
+        hasher.update(std.mem.asBytes(&slot.ref_count));
+        for (slot.sub_assets.items) |sub| {
+            const refs = self.refCount(sub);
+            hasher.update(std.mem.asBytes(&refs));
+        }
+        return hasher.final();
+    }
+
+    /// Whether repeating the last failed hot reload of `slot` would only fail the same way.
+    fn reloadWouldRepeat(self: *const AssetService, slot: *const AssetSlot, source_modified: i128) bool {
+        const failed = slot.failed_reload orelse return false;
+        if (failed.source_modified != source_modified) return false;
+        if (failed.registration_epoch != self.registration_epoch) return false;
+        if (failed.slot_state != self.reloadSlotState(slot)) return false;
+        for (failed.inputs) |input| {
+            if (input.state != self.inputState(input.uri)) return false;
+        }
+        return true;
+    }
+
+    /// Remembers a failed hot reload and takes the inputs of `trace`. If memory runs out, the next poll tries again.
+    fn rememberFailedReload(self: *AssetService, handle: AssetHandle, source_modified: i128, trace: *ReloadTrace) void {
+        const slot = self.getSlotMut(handle) orelse return;
+        self.forgetFailedReload(slot);
+        const failed = self.allocator.create(FailedReload) catch return;
+        const inputs = trace.inputs.toOwnedSlice(self.allocator) catch {
+            self.allocator.destroy(failed);
+            return;
+        };
+        failed.* = .{
+            .source_modified = source_modified,
+            .slot_state = self.reloadSlotState(slot),
+            .registration_epoch = self.registration_epoch,
+            .inputs = inputs,
+        };
+        slot.failed_reload = failed;
+    }
+
     fn swapReloadedLoaderContext(
         self: *AssetService,
         handle: AssetHandle,
@@ -2588,7 +2864,10 @@ pub const AssetService = struct {
             matched_new_to_old[new_i] = found_old;
             if (found_old == null) {
                 if (self.uri_to_index.get(entry.sub_uri)) |existing_idx| {
-                    if (self.assets.items[existing_idx].alive) return error.DuplicateSubAsset;
+                    if (self.assets.items[existing_idx].alive) {
+                        self.noteReloadInput(entry.sub_uri);
+                        return error.DuplicateSubAsset;
+                    }
                 }
                 new_sub_count += 1;
             }
@@ -2899,7 +3178,7 @@ pub const AssetService = struct {
     }
 
     /// Polls `AssetSource.last_modified` for all live source-backed assets and reloads any whose
-    /// timestamp changed. Applies the policy of `reloadUri`. Returns the number of applied reloads.
+    /// timestamp changed, except a reload that failed and would fail again. Applies the policy of `reloadUri`. Returns the number of applied reloads.
     /// Call it from the owner thread at a frame boundary: a reload retires the old payload, which stays
     /// readable until `collectGarbage()`, and new reads should query the service again afterwards.
     pub fn pollHotReload(self: *AssetService) !usize {
@@ -2944,9 +3223,23 @@ pub const AssetService = struct {
         const current_mtime = lm_fn(source.context, parsed.path) orelse return false;
 
         if (current_mtime != recorded_mtime) {
+            if (self.reloadWouldRepeat(slot, current_mtime)) return false;
+            const handle: AssetHandle = .{ .index = @intCast(idx), .generation = slot.generation };
             const uri_copy = try self.allocator.dupe(u8, slot.uri);
             defer self.allocator.free(uri_copy);
-            self.reloadUri(uri_copy) catch return false;
+
+            var trace: ReloadTrace = .{};
+            defer trace.deinit(self.allocator);
+            const outer_trace = self.reload_trace;
+            self.reload_trace = &trace;
+            defer self.reload_trace = outer_trace;
+            self.reloadUri(uri_copy) catch |err| {
+                // `current_mtime` was taken before the read, so an edit made meanwhile counts as a new change.
+                if (trace.source_read and !trace.incomplete and err != error.OutOfMemory) {
+                    self.rememberFailedReload(handle, current_mtime, &trace);
+                }
+                return false;
+            };
             return true;
         }
         return false;
@@ -3045,6 +3338,7 @@ pub const AssetService = struct {
         slot.codec_owner_id = 0;
         slot.ref_count = 0;
         slot.source_last_modified = null;
+        self.forgetFailedReload(slot);
         slot.alive = false;
         slot.generation +%= 1;
         if (slot.generation == 0) slot.generation = 1;
@@ -3305,6 +3599,22 @@ pub const AssetService = struct {
         return slot;
     }
 
+    /// Cooks the asset behind `handle` and writes the bytes to `path` atomically, creating parent folders. Use it
+    /// to keep an asset that a loader generated at run time, so a later run can load it with `loadCookedFile`.
+    pub fn saveCookedFile(self: *const AssetService, io: std.Io, handle: AssetHandle, path: []const u8) !void {
+        const bytes = try self.cookAsset(self.allocator, handle);
+        defer self.allocator.free(bytes);
+        try writeFileAtomic(io, path, bytes);
+    }
+
+    /// Reads cooked bytes written by `saveCookedFile` and registers them under `uri`. Files larger than `max_bytes`
+    /// are refused. A missing file is an error, not an empty asset.
+    pub fn loadCookedFile(self: *AssetService, io: std.Io, uri: []const u8, path: []const u8, max_bytes: usize) !AssetHandle {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(max_bytes));
+        defer self.allocator.free(bytes);
+        return self.loadCookedBytes(uri, bytes);
+    }
+
     /// Deserializes a `"ZAST"` cooked asset buffer, validates/loads all listed dependencies
     /// (returning `error.MissingCookedDependency` if any cannot be resolved or are not `.ready`),
     /// decodes typed payloads via any registered `AssetCodec`, and commits into `AssetService`.
@@ -3557,8 +3867,42 @@ fn buildModule(raw_app: *anyopaque) !void {
     });
 }
 
+fn startModule(raw_app: *anyopaque) !void {
+    const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    const registry = app.resources.get(engine.MetricsRegistry) orelse return;
+    const service = app.resources.get(AssetService).?;
+    try registry.addSource(.{ .context = service, .owner_id = MODULE_OWNER_ID, .min_interval_s = metrics_interval_s, .sample = sampleMetrics });
+    service.load_clock = .system;
+}
+
+/// `sampleMetrics` visits every asset slot, so it does not run each frame.
+const metrics_interval_s = 0.25;
+
+fn sampleMetrics(context: *anyopaque, registry: *engine.MetricsRegistry) void {
+    const service: *AssetService = @ptrCast(@alignCast(context));
+    const stats = service.statistics();
+    const publish = struct {
+        registry: *engine.MetricsRegistry,
+        fn put(self: @This(), name: []const u8, unit: engine.metrics.MetricUnit, value: f64) void {
+            // A metric that cannot be registered is skipped; measuring must not stop the frame.
+            const id = self.registry.getOrRegister(.{ .name = name, .unit = unit, .owner_id = MODULE_OWNER_ID }) catch return;
+            self.registry.record(id, value);
+        }
+    }{ .registry = registry };
+    publish.put("assets/live", .count, @floatFromInt(stats.live));
+    publish.put("assets/ready", .count, @floatFromInt(stats.ready));
+    publish.put("assets/pending", .count, @floatFromInt(stats.pending));
+    publish.put("assets/failures", .count, @floatFromInt(stats.failed));
+    publish.put("assets/last_load_time", .milliseconds, @as(f64, @floatFromInt(stats.last_load_ns)) / 1e6);
+    if (stats.timed_loads > 0) {
+        const total: f64 = @floatFromInt(stats.load_ns);
+        publish.put("assets/average_load_time", .milliseconds, total / @as(f64, @floatFromInt(stats.timed_loads)) / 1e6);
+    }
+}
+
 fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    if (app.resources.get(engine.MetricsRegistry)) |registry| _ = registry.unregisterByOwner(MODULE_OWNER_ID);
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
     _ = app.resources.remove(AssetService);
 }
@@ -3572,6 +3916,7 @@ pub fn module() engine.Module {
             .provides_capabilities = &.{"engine.assets/1"},
         },
         .build = buildModule,
+        .start = startModule,
         .stop = stopModule,
     };
 }

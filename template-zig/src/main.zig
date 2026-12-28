@@ -65,7 +65,7 @@ pub fn main(init: std.process.Init) !void {
     var app = engine.App.init(init.gpa, .{});
     defer app.deinit();
     try app.registerModule(window.module());
-    try app.resources.insert(window.WindowConfig, .{ .title = "My Game", .width = 960, .height = 540 });
+    try app.resources.insert(window.WindowConfig, .{ .title = "My Game", .width = 960, .height = 540, .close_on_escape = true });
     try app.registerModule(audio.module());
     try app.registerModule(@import("audio_sdl3").module());
     try app.registerModule(@import("input").module());

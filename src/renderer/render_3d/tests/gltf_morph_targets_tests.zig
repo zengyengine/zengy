@@ -342,6 +342,10 @@ test "spawnGltfScene binds multi-primitive morph meshes to the node's MorphWeigh
     var inst = try render_3d.spawnGltfScene(testing.allocator, &app.world, &svc, &bridge, scene_h.raw, .{});
     defer inst.deinit(&app.world, &svc);
 
+    // The two primitive entities are ready before the node that owns them.
+    try testing.expectEqual(inst.entities.len, try inst.announceReady(&app.world, &app.observers, .{}));
+    for (inst.entities) |entity| try testing.expect(app.world.has(entity, scene.ready.Ready));
+
     const face = inst.getNodeEntity(0).?;
     const mw = app.world.getConst(face, animation.MorphWeights).?;
     try testing.expectEqualSlices(f32, &.{ 0.5, 1.0 }, mw.slice());

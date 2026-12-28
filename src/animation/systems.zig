@@ -29,8 +29,19 @@ pub const GraphHandle = u64;
 
 const GraphEntry = struct {
     instance: *graph_instance_mod.GraphInstance,
+    /// Animator entity this instance is bound to, or `null` before its first use.
     owner_entity: ?u64 = null,
+    /// `true` when the instance belongs to `owner_entity`'s Animator and is released with it.
+    animator_owned: bool = false,
     generation: u64 = 1,
+};
+
+/// Why the graph of an Animator was skipped on its last advance; see `AnimationService.graphFailure`.
+pub const GraphFailure = struct {
+    /// `Animator.graph_handle` at that advance.
+    handle: GraphHandle,
+    /// For example `UnknownGraphHandle`, `GraphHandleAlreadyBound` or an evaluation error of the graph.
+    err: anyerror,
 };
 
 /// Event payload posted to `EventBus` under `"animation.event"` when a clip event is crossed.
@@ -136,6 +147,10 @@ pub const AnimationService = struct {
         /// extracted). A different value resets the extractor so it never differences two bones, or a pose
         /// from before a pause in extraction.
         root_extractor_target: clip_mod.TargetId = 0,
+        /// Failure of the graph on the last advance, or `null` when it ran or the Animator has none.
+        graph_failure: ?GraphFailure = null,
+        /// Graph handle and generation of the last logged failure, so a persistent failure is logged once.
+        logged_graph_failure: ?struct { handle: GraphHandle, generation: u64 } = null,
 
         /// Initializes an empty `AnimatorRuntime` with pose buffers backed by `allocator`.
         pub fn init(allocator: std.mem.Allocator) AnimatorRuntime {
@@ -205,6 +220,8 @@ pub const AnimationService = struct {
     scratch_gather: std.AutoHashMapUnmanaged(u64, std.ArrayList(TargetGatherEntry)) = .empty,
     graph_instances: std.AutoHashMapUnmanaged(GraphHandle, GraphEntry) = .empty,
     next_graph_handle: GraphHandle = 1,
+    /// Entities whose Animator was removed since the last advance. Reused; filled only when one was.
+    removed_animators: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Extensible node descriptors used to validate and compile loaded graph assets.
     graph_nodes: graph_node_registry.NodeRegistry,
     plugin_node_lifetimes: std.AutoHashMapUnmanaged(u64, *graph_node_registry.NodeLifetime) = .empty,
@@ -282,8 +299,8 @@ pub const AnimationService = struct {
     }
 
     /// Loads and assigns a `.zanim` graph to an Animator in one operation.
-    /// The entity must already have an Animator with no graph handle. The asset service must outlive
-    /// the assigned graph instance and this AnimationService. Errors include `NoAnimator`,
+    /// The entity must already have an Animator with no graph handle. The Animator owns the graph, as described at
+    /// `assignGraphInstance`. The asset service must outlive the assigned graph instance and this AnimationService. Errors include `NoAnimator`,
     /// `AnimatorAlreadyHasGraph`, asset source/loader errors, graph format/compile errors and `OutOfMemory`.
     pub fn loadAndAssignGraph(
         self: *AnimationService,
@@ -310,6 +327,7 @@ pub const AnimationService = struct {
             self.allocator.destroy(entry.instance);
         }
         self.graph_instances.deinit(self.allocator);
+        self.removed_animators.deinit(self.allocator);
 
         var rit = self.animator_runtimes.valueIterator();
         while (rit.next()) |rt| rt.deinit(self.allocator);
@@ -339,6 +357,9 @@ pub const AnimationService = struct {
     /// Registers and takes ownership of one graph `instance`, returning its stable handle.
     /// Each handle may be bound to at most one Animator entity. On allocation failure `instance` stays caller-owned;
     /// on success it is invalidated and released with this service or `unregisterGraphInstance`.
+    /// The handle belongs to the caller: storing it in `Animator.graph_handle` lends it, and removing that Animator only
+    /// ends the binding, so the caller can attach it elsewhere or must unregister it. Use `assignGraphInstance` to give
+    /// the graph to the Animator instead.
     /// The graph instance's AssetService must outlive this service. Errors: `OutOfMemory`, `GraphHandleCapacityExceeded`.
     pub fn registerGraphInstance(self: *AnimationService, instance: *graph_instance_mod.GraphInstance) !GraphHandle {
         if (self.next_graph_handle == 0 or self.next_graph_handle == std.math.maxInt(GraphHandle)) return error.GraphHandleCapacityExceeded;
@@ -354,8 +375,13 @@ pub const AnimationService = struct {
 
     /// Registers `instance` and assigns it to an Animator in one operation. The instance remains caller-owned if
     /// `entity` has no Animator or already has a graph. This convenience installs a compiled instance; it does not
-    /// resolve an asset reference or compile a graph asset. Errors: `NoAnimator`, `AnimatorAlreadyHasGraph`, and
-    /// the errors of `registerGraphInstance`.
+    /// resolve an asset reference or compile a graph asset.
+    ///
+    /// The Animator owns the graph: the next Animator advance after the component is removed or the entity is despawned
+    /// releases it. Clearing or replacing `graph_handle` does not release it. The caller may release it earlier with
+    /// `unregisterGraphInstance`. Handles are never reused, so unregistering a handle that was already released returns
+    /// `UnknownGraphHandle` and does nothing.
+    /// Errors: `NoAnimator`, `AnimatorAlreadyHasGraph`, and the errors of `registerGraphInstance`.
     pub fn assignGraphInstance(
         self: *AnimationService,
         world: *engine.World,
@@ -365,6 +391,9 @@ pub const AnimationService = struct {
         const animator = world.get(entity, assets_mod.Animator) orelse return error.NoAnimator;
         if (animator.graph_handle != null) return error.AnimatorAlreadyHasGraph;
         const handle = try self.registerGraphInstance(instance);
+        const entry = self.graph_instances.getPtr(handle).?;
+        entry.owner_entity = @bitCast(entity);
+        entry.animator_owned = true;
         animator.graph_handle = handle;
         return handle;
     }
@@ -375,6 +404,29 @@ pub const AnimationService = struct {
         const entry = self.graph_instances.fetchRemove(handle) orelse return error.UnknownGraphHandle;
         _ = entry.value.instance.deinit();
         self.allocator.destroy(entry.value.instance);
+    }
+
+    /// Ends the graph bindings of every entity in `removed_animators`: releases the graphs their Animators owned and
+    /// unbinds the graphs the caller owns. An Animator that was added again keeps the graph its `graph_handle` names.
+    fn releaseRemovedAnimatorGraphs(self: *AnimationService, world: *const engine.World) void {
+        if (self.removed_animators.count() == 0) return;
+        defer self.removed_animators.clearRetainingCapacity();
+        var it = self.graph_instances.iterator();
+        while (it.next()) |entry| {
+            const key = entry.value_ptr.owner_entity orelse continue;
+            if (!self.removed_animators.contains(key)) continue;
+            if (world.getConst(@bitCast(key), assets_mod.Animator)) |animator| {
+                if (animator.graph_handle == entry.key_ptr.*) continue;
+            }
+            if (!entry.value_ptr.animator_owned) {
+                entry.value_ptr.owner_entity = null;
+                continue;
+            }
+            _ = entry.value_ptr.instance.deinit();
+            self.allocator.destroy(entry.value_ptr.instance);
+            // Removing the current entry does not move the others, so the iteration stays valid.
+            self.graph_instances.removeByPtr(entry.key_ptr);
+        }
     }
 
     /// Atomically replaces a registered graph plan while retaining its stable handle and Animator binding.
@@ -411,6 +463,34 @@ pub const AnimationService = struct {
     pub fn graphGeneration(self: *const AnimationService, handle: GraphHandle) ?u64 {
         const entry = self.graph_instances.get(handle) orelse return null;
         return entry.generation;
+    }
+
+    /// Returns why `entity`'s Animator graph was skipped on its last advance, or `null` when the graph ran or the
+    /// Animator has none. The Animator keeps its controller pose while its graph fails.
+    pub fn graphFailure(self: *const AnimationService, entity: engine.EntityHandle) ?GraphFailure {
+        const rt = self.getAnimatorRuntime(entity) orelse return null;
+        return rt.graph_failure;
+    }
+
+    /// Records a graph failure and logs it once per Animator, handle and graph generation.
+    fn recordGraphFailure(
+        self: *const AnimationService,
+        diagnostics: *engine.Diagnostics,
+        rt: *AnimatorRuntime,
+        entity: engine.EntityHandle,
+        failure: GraphFailure,
+    ) void {
+        rt.graph_failure = failure;
+        const generation = self.graphGeneration(failure.handle) orelse 0;
+        if (rt.logged_graph_failure) |logged| {
+            if (logged.handle == failure.handle and logged.generation == generation) return;
+        }
+        rt.logged_graph_failure = .{ .handle = failure.handle, .generation = generation };
+        var buffer: [192]u8 = undefined;
+        const message = std.fmt.bufPrint(&buffer, "graph {d} of Animator {d}:{d} skipped, controller pose kept: {s}", .{
+            failure.handle, entity.index, entity.generation, @errorName(failure.err),
+        }) catch "Animator graph skipped, controller pose kept";
+        diagnostics.log(.warn, "animation", message) catch {};
     }
 
     /// Binds a graph instance to its first Animator and returns its mutable runtime.
@@ -819,28 +899,47 @@ fn parseConditionOp(s: []const u8) !state_machine_mod.ConditionOp {
     return error.InvalidAnimCtrlJson;
 }
 
-fn resolveClipRef(obj: std.json.ObjectMap, svc: ?*const AnimationService) !u64 {
-    if (obj.get("clip_id")) |cv| {
-        return switch (cv) {
-            .integer => try jsonAsU64(cv),
-            .string => |s| if (svc) |service|
-                service.findClipByName(s) orelse error.InvalidAnimCtrlJson
-            else
-                error.InvalidAnimCtrlJson,
-            else => error.InvalidAnimCtrlJson,
-        };
+/// Clip named by an `.animctrl` document, waiting for its registered ID. `target` points into the parsed asset.
+const PendingClipRef = struct {
+    name: []const u8,
+    target: *u64,
+};
+
+/// Placeholder of a clip ID that is still a `PendingClipRef`. JSON integers never reach this value.
+const UNRESOLVED_CLIP_ID: u64 = std.math.maxInt(u64);
+
+/// Parsed `.animctrl` document. All memory belongs to the allocator passed to `parseAnimCtrlJson`.
+const ParsedController = struct {
+    asset: assets_mod.AnimationControllerAsset,
+    pending_clips: []const PendingClipRef,
+};
+
+/// Stores the integer clip ID of `obj` in `target`, or records its clip name in `pending`.
+fn readClipRef(
+    alloc: std.mem.Allocator,
+    pending: *std.ArrayList(PendingClipRef),
+    obj: std.json.ObjectMap,
+    target: *u64,
+) !void {
+    const value = obj.get("clip_id") orelse obj.get("clip_uri") orelse return error.InvalidAnimCtrlJson;
+    if (value == .integer and obj.get("clip_id") != null) {
+        target.* = try jsonAsU64(value);
+        return;
     }
-    if (obj.get("clip_uri")) |uv| {
-        const uri = try jsonAsString(uv);
-        if (svc) |service| {
-            return service.findClipByName(uri) orelse error.InvalidAnimCtrlJson;
-        }
-        return error.InvalidAnimCtrlJson;
-    }
-    return error.InvalidAnimCtrlJson;
+    target.* = UNRESOLVED_CLIP_ID;
+    try pending.append(alloc, .{ .name = try jsonAsString(value), .target = target });
 }
 
-fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const AnimationService) !assets_mod.AnimationControllerAsset {
+/// Replaces every pending clip name with the ID registered in `svc`. Owner thread only: it reads the clip table.
+/// Errors: `InvalidAnimCtrlJson` when a name is not registered.
+fn resolvePendingClips(svc: *const AnimationService, pending: []const PendingClipRef) error{InvalidAnimCtrlJson}!void {
+    for (pending) |ref| ref.target.* = svc.findClipByName(ref.name) orelse return error.InvalidAnimCtrlJson;
+}
+
+/// Parses an `.animctrl` document without touching any service, so it may run on a worker thread. Clip names stay in
+/// `pending_clips` until `resolvePendingClips` runs. Memory is not freed on error, so `alloc` must be an arena.
+fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8) !ParsedController {
+    var pending: std.ArrayList(PendingClipRef) = .empty;
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, source, .{});
     if (parsed.value != .object) return error.InvalidAnimCtrlJson;
     const root = parsed.value.object;
@@ -897,8 +996,9 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
                     const sobj = sitem.object;
                     samples[si] = .{
                         .position = try jsonAsF32(sobj.get("position") orelse return error.InvalidAnimCtrlJson),
-                        .clip_id = try resolveClipRef(sobj, svc),
+                        .clip_id = 0,
                     };
+                    try readClipRef(alloc, &pending, sobj, &samples[si].clip_id);
                 }
             }
             bs1_list[i] = .{ .id = id, .name = bname, .param_x_id = px, .samples = samples };
@@ -926,8 +1026,9 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
                     samples[si] = .{
                         .x = try jsonAsF32(sobj.get("x") orelse return error.InvalidAnimCtrlJson),
                         .y = try jsonAsF32(sobj.get("y") orelse return error.InvalidAnimCtrlJson),
-                        .clip_id = try resolveClipRef(sobj, svc),
+                        .clip_id = 0,
                     };
+                    try readClipRef(alloc, &pending, sobj, &samples[si].clip_id);
                 }
             }
             bs2_list[i] = .{ .id = id, .name = bname, .param_x_id = px, .param_y_id = py, .samples = samples };
@@ -956,7 +1057,7 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
                     const speed = if (sobj.get("speed")) |spv| try jsonAsF32(spv) else 1.0;
 
                     const kind: state_machine_mod.StateKind = if (sobj.get("clip_id") != null or sobj.get("clip_uri") != null)
-                        .{ .clip = try resolveClipRef(sobj, svc) }
+                        .{ .clip = 0 }
                     else if (sobj.get("blend_space_1d")) |bsv|
                         .{ .blend_space_1d = try jsonAsU32(bsv) }
                     else if (sobj.get("blend_space_2d")) |bsv2|
@@ -971,6 +1072,7 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
                         .looping = looping,
                         .speed = speed,
                     };
+                    if (kind == .clip) try readClipRef(alloc, &pending, sobj, &states[si].kind.clip);
                 }
             }
 
@@ -1062,21 +1164,27 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const 
     }
 
     return .{
-        .name = name,
-        .version = version,
-        .parameters = params,
-        .state_machines = sm_list,
-        .blend_spaces_1d = bs1_list,
-        .blend_spaces_2d = bs2_list,
+        .asset = .{
+            .name = name,
+            .version = version,
+            .parameters = params,
+            .state_machines = sm_list,
+            .blend_spaces_1d = bs1_list,
+            .blend_spaces_2d = bs2_list,
+        },
+        .pending_clips = pending.items,
     };
 }
 
-/// Self-contained `.animctrl` asset payload staged on worker threads and registered with
-/// `AnimationService` on the host thread during `AssetService` commit.
+/// Self-contained `.animctrl` asset payload staged on worker threads. Its clip names are resolved and the controller is
+/// registered with `AnimationService` on the host thread during `AssetService` commit, so a clip only has to be
+/// registered by then.
 pub const LoadedControllerAsset = struct {
     arena: std.heap.ArenaAllocator,
     asset: assets_mod.AnimationControllerAsset,
     anim_svc: *AnimationService,
+    /// Clip names still to be resolved. Empty after a successful commit.
+    pending_clips: []const PendingClipRef = &.{},
     controller_id: u64 = 0,
     registered: bool = false,
 
@@ -1092,6 +1200,10 @@ pub const LoadedControllerAsset = struct {
 
 /// Registers asset loaders for `.animctrl` controllers and `.zanim` graph assets with `AssetsMod.AssetService`
 /// without introducing a compile-time dependency from `animation` on `assets`.
+///
+/// The loaders may run on worker threads: they only parse. Clip names, node types and declared pins are checked against
+/// `anim_svc` when the asset commits on the owner thread. An unknown name fails that commit, so the error comes from
+/// `loadUri`, `AssetRequest.complete` or the reload call, and no controller or asset version is published.
 pub fn registerWithAssetService(
     comptime AssetsMod: type,
     asset_svc: *AssetsMod.AssetService,
@@ -1111,24 +1223,36 @@ pub fn registerWithAssetService(
             var arena = std.heap.ArenaAllocator.init(load_ctx.allocator);
             errdefer arena.deinit();
 
-            const asset = try parseAnimCtrlJson(arena.allocator(), source, svc);
-            try asset.validate();
+            const parsed = try parseAnimCtrlJson(arena.allocator(), source);
+            try parsed.asset.validate();
 
             try load_ctx.setPrimaryTyped(LoadedControllerAsset, "animation.controller", .{
                 .arena = arena,
-                .asset = asset,
+                .asset = parsed.asset,
                 .anim_svc = svc,
+                .pending_clips = parsed.pending_clips,
             });
             load_ctx.setOnCommitRemap(onCommitRemapFn, svc);
         }
 
         fn loadGraphFn(load_ctx: *AssetsMod.AssetLoadContext, source: []const u8) anyerror!void {
             const svc: *AnimationService = @ptrCast(@alignCast(load_ctx.loader_context orelse return error.MissingLoaderContext));
-            var parsed = try graph_format.read(load_ctx.allocator, &svc.graph_nodes, source, null);
+            var parsed = try graph_format.parse(load_ctx.allocator, source, null);
             var transferred = false;
             errdefer if (!transferred) parsed.deinit();
             try load_ctx.setPrimaryTyped(graph_asset_mod.AnimationGraphAsset, "animation.graph", parsed);
             transferred = true;
+            load_ctx.setOnCommitRemap(onCommitGraphFn, svc);
+        }
+
+        fn onCommitGraphFn(
+            user_data: ?*anyopaque,
+            primary_typed_value: ?*anyopaque,
+            _: AssetsMod.loader.HandleRemapTable,
+        ) anyerror!void {
+            const svc: *AnimationService = @ptrCast(@alignCast(user_data orelse return error.MissingAnimationService));
+            const asset: *graph_asset_mod.AnimationGraphAsset = @ptrCast(@alignCast(primary_typed_value orelse return error.MissingGraphPayload));
+            try graph_format.validate(svc.allocator, &svc.graph_nodes, asset);
         }
 
         fn onCommitRemapFn(
@@ -1138,6 +1262,8 @@ pub fn registerWithAssetService(
         ) anyerror!void {
             const svc: *AnimationService = @ptrCast(@alignCast(user_data orelse return error.MissingAnimationService));
             const payload: *LoadedControllerAsset = @ptrCast(@alignCast(primary_typed_value orelse return error.MissingControllerPayload));
+            try resolvePendingClips(svc, payload.pending_clips);
+            payload.pending_clips = &.{};
             const ctrl_id = try svc.registerController(payload.asset);
             payload.controller_id = ctrl_id;
             payload.registered = true;
@@ -2142,14 +2268,20 @@ fn syncRuntimeBones(
 /// Advances all `Animator` ECS components: steps per-layer state machines, handles transition
 /// interruption composite pose snapshotting, samples clips and blend spaces, composes
 /// `.override` and `.additive` layers with masks, extracts root motion, and emits clip events.
+///
+/// A graph that cannot run (unknown or already bound handle, evaluation error) is skipped for that Animator only: it
+/// keeps its controller pose, the failure is logged once and `AnimationService.graphFailure` returns it. Running out of
+/// memory still fails the system.
 pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(AnimationService) orelse return;
 
     // Clean up runtimes for removed or despawned Animator entities.
     var rem = ctx.removedSince(assets_mod.Animator);
     while (rem.next()) |entity| {
+        try svc.removed_animators.put(svc.allocator, @bitCast(entity), {});
         svc.removeAnimatorRuntime(entity);
     }
+    svc.releaseRemovedAnimatorGraphs(ctx.world);
 
     // Reuse scratch_gather across frames for zero steady-state allocations.
     var sit = svc.scratch_gather.valueIterator();
@@ -2402,29 +2534,49 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
 
         // An optional graph is the final pose producer for this Animator. It runs in this same advance system,
         // exactly once, so the ordinary apply system observes the final pose without a second graph schedule.
+        rt.graph_failure = null;
         if (anim.graph_handle) |handle| {
-            const graph_instance = try svc.graphForAnimator(handle, row.entity);
-            for (anim.layers, 0..) |layer, index| {
-                _ = graph_instance.setRuntimeMask(index, if (index < anim.layer_count) layer.mask else null);
-            }
-            try updateAnimatorGraphState(graph_instance, anim, controller, &graph_transition_contexts);
-            // The graph combines the loop-aware deltas of its clip samplers by its own weights, so its delta is
-            // used directly instead of differencing the final root pose (which would jump back at each wrap).
-            const root_index: ?usize = if (anim.root_bone_target != 0) rt.binding.target_map.get(anim.root_bone_target) else null;
-            graph_instance.root_motion_target = if (root_index != null) anim.root_bone_target else null;
-            try evaluateRegisteredGraph(graph_instance, &rt.pose_buffer, &rt.blend_pose_a, eff_dt);
-            try drainGraphEvents(ctx, graph_instance, row.entity);
-            if (root_index) |root| {
-                const rest = rt.pose_buffer.rest_poses[root];
-                const graph_delta = graph_instance.root_motion;
-                for (0..3) |axis| anim.root_motion.translation[axis] += graph_delta.translation[axis];
-                anim.root_motion.rotation = pose_mod.normalizeQuat(pose_mod.quatMul(
-                    graph_delta.rotation,
-                    anim.root_motion.rotation,
-                ));
-                root_motion_mod.RootMotionExtractor.zeroVisualRoot(&rt.pose_buffer.poses[root], rest);
-            }
+            advanceAnimatorGraph(ctx, svc, rt, anim, controller, &graph_transition_contexts, handle, row.entity, eff_dt) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => svc.recordGraphFailure(ctx.diagnostics, rt, row.entity, .{ .handle = handle, .err = err }),
+            };
         }
+    }
+}
+
+/// Runs the graph `handle` of one Animator over its composed controller pose. An evaluation error leaves the pose and
+/// the root motion as the controller produced them.
+fn advanceAnimatorGraph(
+    ctx: *engine.SystemContext,
+    svc: *AnimationService,
+    rt: *AnimationService.AnimatorRuntime,
+    anim: *assets_mod.Animator,
+    controller: *const assets_mod.AnimationControllerAsset,
+    transition_contexts: *const [assets_mod.Animator.MAX_LAYERS]?graph_instance_mod.GraphInstance.TransitionContext,
+    handle: GraphHandle,
+    entity: engine.EntityHandle,
+    dt: f32,
+) !void {
+    const graph_instance = try svc.graphForAnimator(handle, entity);
+    for (anim.layers, 0..) |layer, index| {
+        _ = graph_instance.setRuntimeMask(index, if (index < anim.layer_count) layer.mask else null);
+    }
+    try updateAnimatorGraphState(graph_instance, anim, controller, transition_contexts);
+    // The graph combines the loop-aware deltas of its clip samplers by its own weights, so its delta is
+    // used directly instead of differencing the final root pose (which would jump back at each wrap).
+    const root_index: ?usize = if (anim.root_bone_target != 0) rt.binding.target_map.get(anim.root_bone_target) else null;
+    graph_instance.root_motion_target = if (root_index != null) anim.root_bone_target else null;
+    try evaluateRegisteredGraph(graph_instance, &rt.pose_buffer, &rt.blend_pose_a, dt);
+    try drainGraphEvents(ctx, graph_instance, entity);
+    if (root_index) |root| {
+        const rest = rt.pose_buffer.rest_poses[root];
+        const graph_delta = graph_instance.root_motion;
+        for (0..3) |axis| anim.root_motion.translation[axis] += graph_delta.translation[axis];
+        anim.root_motion.rotation = pose_mod.normalizeQuat(pose_mod.quatMul(
+            graph_delta.rotation,
+            anim.root_motion.rotation,
+        ));
+        root_motion_mod.RootMotionExtractor.zeroVisualRoot(&rt.pose_buffer.poses[root], rest);
     }
 }
 
@@ -2682,7 +2834,7 @@ test "syncRuntimeBones detects parent hierarchy changes" {
     try std.testing.expectEqual(@as(usize, 0), rt.binding.topo_order.items[1]);
 }
 
-test "parseAnimCtrlJson resolves clip_uri and string clip_id via AnimationService" {
+test "parsed .animctrl clip names resolve via AnimationService" {
     const alloc = std.testing.allocator;
     var svc = AnimationService.init(alloc);
     defer svc.deinit();
@@ -2718,7 +2870,9 @@ test "parseAnimCtrlJson resolves clip_uri and string clip_id via AnimationServic
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const asset = try parseAnimCtrlJson(arena.allocator(), json_src, &svc);
+    const parsed = try parseAnimCtrlJson(arena.allocator(), json_src);
+    try resolvePendingClips(&svc, parsed.pending_clips);
+    const asset = parsed.asset;
     try std.testing.expectEqual(walk_id, asset.blend_spaces_1d[0].samples[0].clip_id);
     try std.testing.expectEqual(run_id, asset.blend_spaces_1d[0].samples[1].clip_id);
     try std.testing.expectEqual(walk_id, asset.state_machines[0].states[0].kind.clip);

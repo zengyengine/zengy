@@ -37,6 +37,7 @@ pub const Modules = struct {
     gizmos_mod: *std.Build.Module,
     shapes_mod: *std.Build.Module,
     dev_tools_mod: *std.Build.Module,
+    observability_mod: *std.Build.Module,
     picking_mod: *std.Build.Module,
     log_mod: *std.Build.Module,
     window_sdl3_mod: *std.Build.Module,
@@ -140,6 +141,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .optimize = optimize,
     });
     assets_mod.addImport("engine", engine_mod);
+    graphics_mod.addImport("assets", assets_mod);
 
     const scripting_host_mod = b.addModule("scripting_host", .{
         .root_source_file = b.path("src/scripting/scripting_host.zig"),
@@ -352,6 +354,13 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     dev_tools_mod.addImport("engine", engine_mod);
 
+    const observability_mod = b.addModule("observability", .{
+        .root_source_file = b.path("src/diagnostics/observability.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    observability_mod.addImport("engine", engine_mod);
+
     const picking_mod = b.addModule("picking", .{
         .root_source_file = b.path("src/interaction/picking/picking.zig"),
         .target = target,
@@ -369,7 +378,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     log_mod.addImport("engine", engine_mod);
 
-    const prism_mod = b.createModule(.{
+    const prism_mod = b.addModule("prism", .{
         .root_source_file = b.path("src/renderer/prism/prism.zig"),
         .target = target,
         .optimize = optimize,
@@ -630,6 +639,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     zengy_mod.addImport("gizmos", gizmos_mod);
     zengy_mod.addImport("shapes", shapes_mod);
     zengy_mod.addImport("dev_tools", dev_tools_mod);
+    zengy_mod.addImport("observability", observability_mod);
     zengy_mod.addImport("picking", picking_mod);
     zengy_mod.addImport("log", log_mod);
     zengy_mod.addImport("testing", testing_sdk_mod);
@@ -682,6 +692,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .gizmos_mod = gizmos_mod,
         .shapes_mod = shapes_mod,
         .dev_tools_mod = dev_tools_mod,
+        .observability_mod = observability_mod,
         .picking_mod = picking_mod,
         .log_mod = log_mod,
         .window_sdl3_mod = window_sdl3_mod,

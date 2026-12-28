@@ -314,3 +314,32 @@ test "systems declaring synchronous observers stay off parallel workers" {
     try app.tick(1.0 / 60.0);
     try testing.expectEqual(@as(u32, 1), forbidden_observer_calls);
 }
+
+const Gate = struct { open: bool };
+
+fn gateOpen(runtime: observers.ObserverRuntimeContext, event: *const Notice) bool {
+    _ = event;
+    const resources = runtime.resources orelse return false;
+    const gate = resources.get(Gate) orelse return false;
+    return gate.open;
+}
+
+test "observer run conditions read runtime resources, and skipped observers are not counted" {
+    var registry = observers.ObserverRegistry.init(testing.allocator);
+    defer registry.deinit();
+    var resources = engine.ResourceRegistry.init(testing.allocator);
+    defer resources.deinit();
+    try resources.insert(Gate, .{ .open = false });
+    var recorder = Recorder{};
+    _ = try registry.subscribeWhen(Notice, 1, gateOpen, recordNotice, &recorder);
+    _ = try registry.subscribe(Notice, 1, recordNotice, &recorder);
+
+    const runtime = observers.ObserverRuntimeContext{ .resources = &resources };
+    try testing.expectEqual(@as(usize, 1), try registry.triggerWithRuntime(Notice, &.{ .value = 4 }, runtime));
+    try testing.expectEqualSlices(u32, &.{4}, recorder.order[0..recorder.len]);
+
+    resources.get(Gate).?.open = true;
+    recorder.len = 0;
+    try testing.expectEqual(@as(usize, 2), try registry.triggerWithRuntime(Notice, &.{ .value = 5 }, runtime));
+    try testing.expectEqualSlices(u32, &.{ 5, 5 }, recorder.order[0..recorder.len]);
+}

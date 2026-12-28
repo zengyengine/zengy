@@ -11,6 +11,8 @@
 //! - Topological module lifecycle (`ModuleRegistry`, `ModuleDescriptor`, `Module`)
 //! - Runtime reflection schemas (`TypeRegistry`, `ComponentSchema`, `FieldDescriptor`)
 //! - Structured diagnostics (`Diagnostics`, `LogLevel`)
+//! - Metrics and span profiling (`MetricsRegistry`, `Profiler`)
+//! - Runtime introspection of reflected types (`App.introspection`)
 //! - Versioned C ABI host (`abi`)
 //!
 //! Architectural invariant: `src/core/` never imports optional packages (window, graphics,
@@ -22,6 +24,8 @@ pub const relationships = @import("core/relationships.zig");
 /// Type-derived scheduler access identifiers for components and resources.
 pub const access = @import("core/access.zig");
 pub const scheduler = @import("core/scheduler.zig");
+/// Run condition combinators (`all`, `any`, `not`, `xor`) and common conditions for `SystemDescriptor.run_if`.
+pub const conditions = @import("core/schedule/conditions.zig");
 /// Typed system parameters (`Res`, `ResMut`, `Query`, `Commands`) for `App.addTypedSystem`.
 pub const system_params = @import("core/system_params.zig");
 /// Read-only schedule graph inspection; see `App.scheduleSnapshot`.
@@ -75,6 +79,12 @@ pub const service_registry = @import("core/service_registry.zig");
 pub const module_registry = @import("core/module_registry.zig");
 pub const reflection = @import("core/reflection.zig");
 pub const diagnostics = @import("core/diagnostics.zig");
+/// Named runtime metrics with bounded history, and an allocator wrapper that counts memory.
+pub const metrics = @import("core/metrics.zig");
+/// Span recording, the scheduler and frame probe, and trace export.
+pub const profiling = @import("core/profiling.zig");
+/// Reflected components and resources by name, for inspectors and remote tools.
+pub const introspection = @import("core/introspection.zig");
 pub const time = @import("core/time.zig");
 pub const curves = @import("core/curves.zig");
 pub const spatial = @import("core/spatial.zig");
@@ -85,11 +95,15 @@ pub const allocateRuntimeOwner = @import("core/runtime_owner.zig").allocate;
 
 pub const App = app.App;
 pub const AppConfig = app.AppConfig;
+/// Work that runs before every frame, outside the schedule.
+pub const FrameBoundaryHook = app.FrameBoundaryHook;
 pub const AppState = app.AppState;
 
 pub const World = world.World;
 /// Shared visibility gate for entities staged before atomic region activation.
 pub const VisibilityGate = world.VisibilityGate;
+/// Marker component that hides an entity from default queries; see `World.registerDisablingComponent`.
+pub const Disabled = world.Disabled;
 pub const WorldId = world.WorldId;
 pub const EntityHandle = world.EntityHandle;
 pub const EntityGuid = world.EntityGuid;
@@ -109,6 +123,10 @@ pub const Stage = scheduler.Stage;
 pub const SystemContext = scheduler.SystemContext;
 pub const SystemDescriptor = scheduler.SystemDescriptor;
 pub const RunConditionFn = scheduler.RunConditionFn;
+/// Decides what a system error does to the frame; see `AppConfig.system_error_handler`.
+pub const SystemErrorHandler = scheduler.SystemErrorHandler;
+pub const SystemErrorAction = scheduler.SystemErrorAction;
+pub const SystemFailure = scheduler.SystemFailure;
 pub const Time = time.Time;
 pub const Clock = time.Clock;
 pub const ClockRegistry = time.ClockRegistry;
@@ -122,6 +140,7 @@ pub const Skeleton = animation.Skeleton;
 pub const Transform = animation.Transform;
 
 pub const CommandBuffer = commands.CommandBuffer;
+pub const DelayedCommands = commands.DelayedCommands;
 pub const EventBus = events.EventBus;
 pub const EventEnvelope = events.EventEnvelope;
 pub const ObserverRegistry = observers.ObserverRegistry;
@@ -152,3 +171,15 @@ pub const FieldDescriptor = reflection.FieldDescriptor;
 pub const ReflectValue = reflection.ReflectValue;
 pub const Diagnostics = diagnostics.Diagnostics;
 pub const LogLevel = diagnostics.LogLevel;
+/// Store of named metrics that the engine, packages and plugins publish to; see `App.ensureMetrics`.
+pub const MetricsRegistry = metrics.MetricsRegistry;
+/// Stable handle of a registered metric.
+pub const MetricId = metrics.MetricId;
+/// Registration request of a metric.
+pub const MetricDescriptor = metrics.MetricDescriptor;
+/// Allocator wrapper that counts live bytes, peak bytes and operations.
+pub const TrackingAllocator = metrics.TrackingAllocator;
+/// Ring of recorded frames and spans.
+pub const Profiler = profiling.Profiler;
+/// Observer of frames, schedules and systems, installed in `Scheduler.probe`.
+pub const Probe = profiling.Probe;

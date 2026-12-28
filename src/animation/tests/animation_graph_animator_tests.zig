@@ -1000,7 +1000,8 @@ test "Animator graph_handle evaluates once in the runtime advance and owns one e
 
     const second_owner = try h.app.world.spawn();
     try h.app.world.set(second_owner, animation.Animator, .{ .controller_id = h.clip_ctrl, .graph_handle = handle });
-    try testing.expectError(error.GraphHandleAlreadyBound, h.tick());
+    try h.tick();
+    try testing.expectEqual(@as(?animation.GraphFailure, .{ .handle = handle, .err = error.GraphHandleAlreadyBound }), h.service().graphFailure(second_owner));
     // The first Animator still receives its one evaluation; the rejected second owner cannot advance the shared graph.
     try testing.expectEqual(@as(f64, 2 * dt), h.service().graphTime(handle).?);
 }

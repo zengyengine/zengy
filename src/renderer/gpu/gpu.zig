@@ -125,6 +125,29 @@ pub const TextureFormat = enum {
     depth24_plus,
     depth24_plus_stencil8,
     depth32_float,
+    // Block-compressed formats. A device samples them only with the matching feature (see `requiredFeature`).
+    bc1_rgba_unorm,
+    bc1_rgba_unorm_srgb,
+    bc3_rgba_unorm,
+    bc3_rgba_unorm_srgb,
+    bc4_r_unorm,
+    bc5_rg_unorm,
+    bc6h_rgb_ufloat,
+    bc7_rgba_unorm,
+    bc7_rgba_unorm_srgb,
+    etc2_rgb8_unorm,
+    etc2_rgb8_unorm_srgb,
+    etc2_rgba8_unorm,
+    etc2_rgba8_unorm_srgb,
+    astc_4x4_unorm,
+    astc_4x4_unorm_srgb,
+    astc_6x6_unorm,
+    astc_6x6_unorm_srgb,
+    astc_8x8_unorm,
+    astc_8x8_unorm_srgb,
+
+    /// Optional device feature of the block-compressed formats.
+    pub const Compression = enum { bc, etc2, astc };
 
     pub fn isDepth(self: TextureFormat) bool {
         return switch (self) {
@@ -135,10 +158,68 @@ pub const TextureFormat = enum {
 
     /// Returns true if the texture format uses sRGB color encoding/decoding.
     pub fn isSrgb(self: TextureFormat) bool {
-        return self == .rgba8_unorm_srgb or self == .bgra8_unorm_srgb;
+        return self != self.withSrgb(false);
     }
 
-    /// Bytes per texel for uncompressed color formats; 0 for depth formats (not directly copyable).
+    /// The same storage read as sRGB (`srgb`) or as linear values. A format without the other variant is returned as is.
+    pub fn withSrgb(self: TextureFormat, srgb: bool) TextureFormat {
+        const pairs = [_][2]TextureFormat{
+            .{ .rgba8_unorm, .rgba8_unorm_srgb },
+            .{ .bgra8_unorm, .bgra8_unorm_srgb },
+            .{ .bc1_rgba_unorm, .bc1_rgba_unorm_srgb },
+            .{ .bc3_rgba_unorm, .bc3_rgba_unorm_srgb },
+            .{ .bc7_rgba_unorm, .bc7_rgba_unorm_srgb },
+            .{ .etc2_rgb8_unorm, .etc2_rgb8_unorm_srgb },
+            .{ .etc2_rgba8_unorm, .etc2_rgba8_unorm_srgb },
+            .{ .astc_4x4_unorm, .astc_4x4_unorm_srgb },
+            .{ .astc_6x6_unorm, .astc_6x6_unorm_srgb },
+            .{ .astc_8x8_unorm, .astc_8x8_unorm_srgb },
+        };
+        for (pairs) |pair| {
+            if (self == pair[0] or self == pair[1]) return pair[@intFromBool(srgb)];
+        }
+        return self;
+    }
+
+    /// The feature a device needs for this format, or null for an uncompressed format.
+    pub fn requiredFeature(self: TextureFormat) ?Compression {
+        return switch (self) {
+            .bc1_rgba_unorm, .bc1_rgba_unorm_srgb, .bc3_rgba_unorm, .bc3_rgba_unorm_srgb, .bc4_r_unorm, .bc5_rg_unorm, .bc6h_rgb_ufloat, .bc7_rgba_unorm, .bc7_rgba_unorm_srgb => .bc,
+            .etc2_rgb8_unorm, .etc2_rgb8_unorm_srgb, .etc2_rgba8_unorm, .etc2_rgba8_unorm_srgb => .etc2,
+            .astc_4x4_unorm, .astc_4x4_unorm_srgb, .astc_6x6_unorm, .astc_6x6_unorm_srgb, .astc_8x8_unorm, .astc_8x8_unorm_srgb => .astc,
+            else => null,
+        };
+    }
+
+    /// Side in texels of the square block that is the smallest copyable unit: 1 for uncompressed formats.
+    pub fn blockSide(self: TextureFormat) u32 {
+        return switch (self) {
+            .astc_6x6_unorm, .astc_6x6_unorm_srgb => 6,
+            .astc_8x8_unorm, .astc_8x8_unorm_srgb => 8,
+            else => if (self.requiredFeature() != null) 4 else 1,
+        };
+    }
+
+    /// Bytes of one block, or of one texel for uncompressed formats; 0 for depth formats (not directly copyable).
+    pub fn bytesPerBlock(self: TextureFormat) u32 {
+        return switch (self) {
+            .bc1_rgba_unorm, .bc1_rgba_unorm_srgb, .bc4_r_unorm, .etc2_rgb8_unorm, .etc2_rgb8_unorm_srgb => 8,
+            else => if (self.requiredFeature() != null) 16 else self.bytesPerTexel(),
+        };
+    }
+
+    /// Bytes of a tightly packed row that covers `width` texels.
+    pub fn rowBytes(self: TextureFormat, width: u32) u32 {
+        return (std.math.divCeil(u32, width, self.blockSide()) catch unreachable) * self.bytesPerBlock();
+    }
+
+    /// Bytes of one tightly packed image. Partial blocks at the edges count whole.
+    pub fn imageByteSize(self: TextureFormat, width: u32, height: u32) u64 {
+        return @as(u64, self.rowBytes(width)) * (std.math.divCeil(u32, height, self.blockSide()) catch unreachable);
+    }
+
+    /// Bytes per texel for uncompressed color formats; 0 for depth formats (not directly copyable) and for
+    /// block-compressed formats (see `bytesPerBlock`).
     pub fn bytesPerTexel(self: TextureFormat) u32 {
         return switch (self) {
             .r8_unorm => 1,
@@ -146,10 +227,29 @@ pub const TextureFormat = enum {
             .rgba8_unorm, .rgba8_unorm_srgb, .bgra8_unorm, .bgra8_unorm_srgb, .rg16_float, .r32_float, .r32_uint, .rg11b10_ufloat, .rgb10a2_unorm => 4,
             .rgba16_float, .rg32_float => 8,
             .rgba32_float => 16,
-            .depth16_unorm, .depth24_plus, .depth24_plus_stencil8, .depth32_float => 0,
+            else => 0,
         };
     }
 };
+
+/// Storage a texture with these dimensions needs, over every mip level, layer and sample. Depth formats count
+/// their nominal size (4 bytes for `depth24_plus`, 5 for `depth24_plus_stencil8`).
+pub fn textureByteSize(format: TextureFormat, width: u32, height: u32, layers: u32, mip_levels: u32, samples: u32) u64 {
+    const block: u64 = switch (format) {
+        .depth16_unorm => 2,
+        .depth24_plus, .depth32_float => 4,
+        .depth24_plus_stencil8 => 5,
+        else => format.bytesPerBlock(),
+    };
+    const side = format.blockSide();
+    var blocks: u64 = 0;
+    for (0..@min(mip_levels, 32)) |level| {
+        const shift: u5 = @intCast(level);
+        const columns = std.math.divCeil(u64, @max(width >> shift, 1), side) catch unreachable;
+        blocks += columns * (std.math.divCeil(u64, @max(height >> shift, 1), side) catch unreachable);
+    }
+    return blocks * block * @max(layers, 1) * @max(samples, 1);
+}
 
 pub const BufferUsage = packed struct {
     map_read: bool = false,
@@ -424,6 +524,15 @@ pub const Features = packed struct {
     texture_compression_astc: bool = false,
     /// Ray queries inside shaders. This is NOT hardware ray tracing: see `Capabilities.acceleration_structures`.
     ray_query: bool = false,
+
+    /// True when the device can sample `format`.
+    pub fn supportsTexture(self: Features, format: TextureFormat) bool {
+        return switch (format.requiredFeature() orelse return true) {
+            .bc => self.texture_compression_bc,
+            .etc2 => self.texture_compression_etc2,
+            .astc => self.texture_compression_astc,
+        };
+    }
 };
 
 pub const Limits = struct {
@@ -769,6 +878,18 @@ pub const CommandRecorder = struct {
     }
 };
 
+/// Live resource counts of a device. Byte sizes are what the engine asked for; drivers may allocate more.
+pub const ResourceUsage = struct {
+    buffers: u32 = 0,
+    buffer_bytes: u64 = 0,
+    textures: u32 = 0,
+    /// Sum over every mip level, layer and sample.
+    texture_bytes: u64 = 0,
+    render_pipelines: u32 = 0,
+    compute_pipelines: u32 = 0,
+    bind_groups: u32 = 0,
+};
+
 /// Provider-implemented device. All methods are callable from the render thread only.
 pub const GpuDevice = struct {
     ctx: *anyopaque,
@@ -809,7 +930,16 @@ pub const GpuDevice = struct {
         poll: *const fn (ctx: *anyopaque, wait: bool) void,
         /// Monotonic clock in nanoseconds, used for deadlines. Providers without one leave it null.
         now_ns: ?*const fn (ctx: *anyopaque) u64 = null,
+        /// Counts live resources. Providers that do not track them leave it null.
+        resource_usage: ?*const fn (ctx: *anyopaque) ResourceUsage = null,
     };
+
+    /// Live resources of the device, or null when the provider does not count them. It may walk every resource, so
+    /// call it at a diagnostic rate, not per draw.
+    pub fn resourceUsage(self: GpuDevice) ?ResourceUsage {
+        const usage = self.vtable.resource_usage orelse return null;
+        return usage(self.ctx);
+    }
 
     pub fn capabilities(self: GpuDevice) *const Capabilities {
         return self.vtable.capabilities(self.ctx);
@@ -1017,4 +1147,21 @@ test "aligned row pitch and format sizes" {
     try std.testing.expect(!TextureFormat.rgba8_unorm.isSrgb());
     try std.testing.expect(!TextureFormat.bgra8_unorm.isSrgb());
     try std.testing.expect(!TextureFormat.rgba16_float.isSrgb());
+}
+
+test "block formats count whole blocks and pair their color spaces" {
+    try std.testing.expectEqual(@as(u32, 0), TextureFormat.bc7_rgba_unorm.bytesPerTexel());
+    try std.testing.expectEqual(@as(u32, 32), TextureFormat.bc7_rgba_unorm.rowBytes(5));
+    try std.testing.expectEqual(@as(u64, 8), TextureFormat.bc1_rgba_unorm.imageByteSize(1, 1));
+    try std.testing.expectEqual(@as(u64, 4 * 16), TextureFormat.astc_6x6_unorm.imageByteSize(7, 12));
+    try std.testing.expectEqual(@as(u64, 20 * 4), TextureFormat.rgba8_unorm.imageByteSize(5, 4));
+    // 8x8, 4x4, 2x2 and 1x1 are 4, 1, 1 and 1 blocks.
+    try std.testing.expectEqual(@as(u64, 7 * 16), textureByteSize(.bc7_rgba_unorm, 8, 8, 1, 4, 1));
+    try std.testing.expectEqual(TextureFormat.bc7_rgba_unorm_srgb, TextureFormat.bc7_rgba_unorm.withSrgb(true));
+    try std.testing.expectEqual(TextureFormat.bc4_r_unorm, TextureFormat.bc4_r_unorm.withSrgb(true));
+    try std.testing.expect(TextureFormat.astc_8x8_unorm_srgb.isSrgb());
+    const features: Features = .{ .texture_compression_bc = true };
+    try std.testing.expect(features.supportsTexture(.bc5_rg_unorm));
+    try std.testing.expect(features.supportsTexture(.rgba8_unorm));
+    try std.testing.expect(!features.supportsTexture(.etc2_rgba8_unorm));
 }

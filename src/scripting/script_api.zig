@@ -362,6 +362,7 @@ const SubscriptionRecord = struct {
 
 const SubscriptionCtx = struct {
     registry: *ApiRegistry,
+    handle: SubscriptionHandle,
     event_id: u64,
     sink: EventSink,
     user_data: ?*anyopaque,
@@ -719,10 +720,12 @@ pub const ApiRegistry = struct {
 
     /// Validates and executes function `id`. All temporary allocations come from `arena`; on any
     /// outcome the caller may reset it. Never returns Zig errors: failures are structured.
+    /// The handler may register and unregister functions, including its own.
     pub fn call(self: *ApiRegistry, arena: std.mem.Allocator, info: CallInfo, id: u64, args: []const Value) CallOutcome {
         const entry = self.entries.getPtr(id) orelse return fail(arena, .unknown_function, "", null, "unknown or revoked function id {d}", .{id});
+        // A copy: the handler can grow the registry or unregister this entry. `name` is copied for the same reason.
         const f = switch (entry.payload) {
-            .function => |*d| d,
+            .function => |d| d,
             else => return fail(arena, .unknown_function, entry.qualified, null, "'{s}' is not a function", .{entry.qualified}),
         };
         const name = entry.qualified;
@@ -768,26 +771,39 @@ pub const ApiRegistry = struct {
             .arena = arena,
             .info = info,
             .registry = self,
-            .function = f,
+            .function = &f,
             .user_data = f.user_data,
         };
+        const revision = self.revision;
+        var name_storage: [256]u8 = undefined;
+        const saved_name = name_storage[0..@min(name.len, name_storage.len)];
+        @memcpy(saved_name, name[0..saved_name.len]);
         self.call_depth += 1;
         defer self.call_depth -= 1;
         const result = f.handler(&ctx, full) catch |err| {
+            const failed_name = self.nameAfterCall(arena, revision, name, saved_name);
             if (ctx.failure) |failure| {
                 var out = failure;
-                out.function = name;
+                out.function = failed_name;
                 return .{ .err = out };
             }
-            return fail(arena, .handler_failed, name, null, "'{s}' failed: {s}", .{ name, @errorName(err) });
+            return fail(arena, .handler_failed, failed_name, null, "'{s}' failed: {s}", .{ failed_name, @errorName(err) });
         };
-        var result_checker = Checker{ .registry = self, .arena = arena, .function = name };
+        var result_checker = Checker{ .registry = self, .arena = arena, .function = "" };
         if (!result_checker.check(f.returns, result, 0, null)) {
             var out = result_checker.failure.?;
             out.code = .invalid_result;
+            out.function = self.nameAfterCall(arena, revision, name, saved_name);
             return .{ .err = out };
         }
         return .{ .ok = result };
+    }
+
+    /// Function name for a failure reported after the handler ran. The registry frees `name` when the handler
+    /// unregisters the function, so a changed registry gives a copy of `saved` in `arena` instead.
+    fn nameAfterCall(self: *const ApiRegistry, arena: std.mem.Allocator, revision: u64, name: []const u8, saved: []const u8) []const u8 {
+        if (self.revision == revision) return name;
+        return arena.dupe(u8, saved) catch "";
     }
 
     // ------------------------------------------------------------------ events
@@ -800,11 +816,11 @@ pub const ApiRegistry = struct {
 
         const ctx = try self.allocator.create(SubscriptionCtx);
         errdefer self.allocator.destroy(ctx);
-        ctx.* = .{ .registry = self, .event_id = entry.id, .sink = sink, .user_data = user_data };
+        const handle = self.next_subscription;
+        ctx.* = .{ .registry = self, .handle = handle, .event_id = entry.id, .sink = sink, .user_data = user_data };
 
         try self.subscriptions.ensureUnusedCapacity(self.allocator, 1);
         const bus_id = try self.app.events.subscribe(owner_id, qualified, eventTrampoline, ctx);
-        const handle = self.next_subscription;
         self.next_subscription += 1;
         self.subscriptions.appendAssumeCapacity(.{ .handle = handle, .owner_id = owner_id, .event_id = entry.id, .bus_id = bus_id, .ctx = ctx });
         return handle;
@@ -850,13 +866,21 @@ pub const ApiRegistry = struct {
         self.allocator.destroy(rec.ctx);
     }
 
+    fn isSubscribed(self: *const ApiRegistry, handle: SubscriptionHandle) bool {
+        for (self.subscriptions.items) |rec| {
+            if (rec.handle == handle) return true;
+        }
+        return false;
+    }
+
     pub fn subscriptionCount(self: *const ApiRegistry) usize {
         return self.subscriptions.items.len;
     }
 };
 
 fn eventTrampoline(raw: ?*anyopaque, event: engine.events.EventEnvelope) void {
-    const ctx: *SubscriptionCtx = @ptrCast(@alignCast(raw.?));
+    // A copy: the decoder can drop this subscription.
+    const ctx = @as(*const SubscriptionCtx, @ptrCast(@alignCast(raw.?))).*;
     const registry = ctx.registry;
     const entry = registry.entries.getPtr(ctx.event_id) orelse return;
     const desc = switch (entry.payload) {
@@ -875,11 +899,12 @@ fn eventTrampoline(raw: ?*anyopaque, event: engine.events.EventEnvelope) void {
     else
         .{ .string = arena.dupe(u8, event.payload) catch return };
 
-    var checker = Checker{ .registry = registry, .arena = arena, .function = entry.qualified };
+    var checker = Checker{ .registry = registry, .arena = arena, .function = "" };
     if (!checker.check(desc.payload, value, 0, null)) {
         registry.app.diagnostics.log(.warn, "script.api", "event payload does not match its descriptor; event dropped") catch {};
         return;
     }
+    if (desc.decode != null and !registry.isSubscribed(ctx.handle)) return;
     ctx.sink(ctx.user_data, ctx.event_id, value);
 }
 

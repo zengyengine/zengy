@@ -394,3 +394,32 @@ test "runFrame applies each pass failure policy" {
     _ = try strict_extracts.extractFrame(&world);
     try testing.expectError(error.InjectedFailure, strict.runFrame());
 }
+
+test "disabled and gated entities are not extracted unless the extractor names the component" {
+    var world = newWorld();
+    defer world.deinit();
+    var gate: engine.VisibilityGate = .{};
+    const shown = try world.spawn();
+    const disabled = try world.spawn();
+    const gated = try world.spawn();
+    for ([_]engine.EntityHandle{ shown, disabled, gated }) |entity| try world.set(entity, WindSettings, .{ .direction = 1, .strength = 2 });
+    try world.set(disabled, engine.Disabled, .{});
+    try world.setVisibilityGate(gated, &gate);
+    const Plain = extract.ComponentExtractor(WindSettings, WindUniform, extractWind, .{});
+    const OnlyDisabled = extract.ComponentExtractor(WindSettings, WindUniform, extractWind, .{ .with = &.{engine.Disabled} });
+
+    var registry = ExtractRegistry.init(testing.allocator);
+    defer registry.deinit();
+    try registry.register(Plain.descriptor("wind", 7));
+    try registry.register(OnlyDisabled.descriptor("wind.disabled", 7));
+    _ = try registry.extractFrame(&world);
+    const rows = registry.lane("wind").?.rows(WindUniform).?;
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqual(world.getGuid(shown).?, rows[0].entity_guid);
+    const hidden = registry.lane("wind.disabled").?.rows(WindUniform).?;
+    try testing.expectEqual(@as(usize, 1), hidden.len);
+    try testing.expectEqual(world.getGuid(disabled).?, hidden[0].entity_guid);
+    _ = world.remove(disabled, engine.Disabled) catch unreachable;
+    _ = try registry.extractFrame(&world);
+    try testing.expectEqual(@as(usize, 2), registry.lane("wind").?.count());
+}

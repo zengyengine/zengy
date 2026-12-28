@@ -45,6 +45,8 @@ pub const EventQueue = struct {
     publication_failures: u64 = 0,
     max_queued_events: usize = 4096,
     dropped_events: u64 = 0,
+    /// Events emitted since creation by kind, whether or not they were queued.
+    emitted: std.EnumArray(AssetEventKind, u64) = .initFill(0),
 
     pub fn init(allocator: std.mem.Allocator) EventQueue {
         return .{ .allocator = allocator };
@@ -66,6 +68,7 @@ pub const EventQueue = struct {
         version: u32,
         error_name: ?[]const u8,
     ) void {
+        self.emitted.getPtr(kind).* +|= 1;
         self.appendOwned(kind, handle, uri, version, error_name) catch {
             self.dropped_events += 1;
         };

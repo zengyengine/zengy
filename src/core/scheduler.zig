@@ -30,6 +30,7 @@ const diagnostics_mod = @import("diagnostics.zig");
 const observers_mod = @import("observers.zig");
 const registry_mod = @import("schedule/registry.zig");
 const plan_mod = @import("schedule/plan.zig");
+const profiling_mod = @import("profiling.zig");
 
 /// Stable identifier of a schedule: a reserved stage or a custom schedule (see `schedule/registry.zig`).
 pub const ScheduleId = registry_mod.ScheduleId;
@@ -97,6 +98,101 @@ pub const LocalState = []align(local_state_alignment) u8;
 /// can name the system in its diagnostic. Release builds use `void`: the field and its stores vanish.
 pub const DebugSystemName = if (builtin.mode == .debug) []const u8 else void;
 
+/// Text that explains why a system failed. A Zig error carries no payload, so a system adds what it knows with
+/// `SystemContext.fail` and `SystemContext.addErrorContext`, and the scheduler hands the text on with the error.
+/// Notes are kept in the order they were added, which is innermost first when callers add theirs in an `errdefer`.
+pub const ErrorNotes = struct {
+    /// Bytes kept per system run; later text is cut.
+    pub const capacity = 512;
+    const separator = "; ";
+
+    buffer: [capacity]u8 = undefined,
+    len: usize = 0,
+
+    /// Appends one note. Never fails: text that does not fit is cut at a character boundary.
+    pub fn add(self: *ErrorNotes, comptime fmt: []const u8, args: anytype) void {
+        const start = self.len;
+        if (start > 0) {
+            if (capacity - start <= separator.len) return;
+            @memcpy(self.buffer[start..][0..separator.len], separator);
+            self.len += separator.len;
+        }
+        var writer = std.Io.Writer.fixed(self.buffer[self.len..]);
+        const cut = if (writer.print(fmt, args)) |_| false else |_| true;
+        self.len += writer.end;
+        if (cut) {
+            while (self.len > start and !std.unicode.utf8ValidateSlice(self.buffer[start..self.len])) self.len -= 1;
+        }
+    }
+
+    /// The notes added since the system started; empty when there are none.
+    pub fn text(self: *const ErrorNotes) []const u8 {
+        return self.buffer[0..self.len];
+    }
+};
+
+/// A system that returned an error. Every slice is valid only during the handler call.
+pub const SystemFailure = struct {
+    /// Name of the system that failed.
+    system: []const u8,
+    /// Name of the stage or custom schedule it ran in.
+    schedule: []const u8,
+    err: anyerror,
+    /// Text the system attached (`ErrorNotes`); may be empty.
+    context: []const u8,
+    /// Log of the app that runs the schedule.
+    diagnostics: *diagnostics_mod.Diagnostics,
+
+    /// Writes one error record for this failure to `diagnostics`. A log that cannot allocate is ignored.
+    pub fn log(self: *const SystemFailure) void {
+        var buffer: [ErrorNotes.capacity + 512]u8 = undefined;
+        const message = std.fmt.bufPrint(&buffer, "system '{s}' in '{s}' failed: {s}{s}{s}", .{
+            self.system,
+            self.schedule,
+            @errorName(self.err),
+            if (self.context.len > 0) ": " else "",
+            self.context,
+        }) catch buffer[0..];
+        self.diagnostics.log(.err, "scheduler", message) catch {};
+    }
+};
+
+/// What the scheduler does after a system failed.
+pub const SystemErrorAction = enum {
+    /// Stop the frame and return the error to the caller. The commands of the whole schedule run are dropped.
+    propagate,
+    /// Go on with the next system. The failed system runs again on the next frame.
+    skip,
+    /// Go on, and disable the failed system as `setSystemEnabled(name, false)` does.
+    disable,
+};
+
+/// Decides what a system error does to the frame (`Scheduler.error_handler`). It runs on the thread that drives the
+/// schedule, after a parallel group finished, once per failed system and in schedule order.
+///
+/// With `.skip` and `.disable`, the commands the failed system queued are dropped. World writes, events and messages it
+/// made before the error stay, because they are visible at once. A panic is not an error: Zig cannot resume after
+/// one, so `unreachable`, a failed assertion or an out-of-bounds access still ends the process.
+pub const SystemErrorHandler = struct {
+    context: ?*anyopaque = null,
+    handle: *const fn (context: ?*anyopaque, failure: *const SystemFailure) SystemErrorAction,
+
+    /// Logs the failure and goes on with the next system.
+    pub const log_and_skip: SystemErrorHandler = .{ .handle = logAndSkip };
+    /// Logs the failure and disables the system, so a broken system reports once instead of every frame.
+    pub const log_and_disable: SystemErrorHandler = .{ .handle = logAndDisable };
+
+    fn logAndSkip(_: ?*anyopaque, failure: *const SystemFailure) SystemErrorAction {
+        failure.log();
+        return .skip;
+    }
+
+    fn logAndDisable(_: ?*anyopaque, failure: *const SystemFailure) SystemErrorAction {
+        failure.log();
+        return .disable;
+    }
+};
+
 /// Per-invocation view passed to every system function, exposing world, commands, events,
 /// resources, diagnostics, and current/fixed delta time.
 pub const SystemContext = struct {
@@ -118,6 +214,21 @@ pub const SystemContext = struct {
     local_state: ?LocalState = null,
     /// Name of the system being run; empty outside a run. Exists only in Debug builds (`DebugSystemName`).
     debug_system_name: DebugSystemName = if (builtin.mode == .debug) "" else {},
+    /// Notes of the running system (`fail`, `addErrorContext`); null outside a scheduled run.
+    error_notes: ?*ErrorNotes = null,
+
+    /// Attaches a note to the error this system is about to return, and returns that error:
+    /// `return ctx.fail(error.MissingMesh, "entity {d}", .{entity.index});`. See `SystemErrorHandler`.
+    pub fn fail(self: *SystemContext, err: anytype, comptime fmt: []const u8, args: anytype) @TypeOf(err) {
+        self.addErrorContext(fmt, args);
+        return err;
+    }
+
+    /// Attaches a note without choosing the error. In an `errdefer` it says what the system was doing when a call failed:
+    /// `errdefer ctx.addErrorContext("loading {s}", .{path});`. A note of a system that succeeds is dropped.
+    pub fn addErrorContext(self: *SystemContext, comptime fmt: []const u8, args: anytype) void {
+        if (self.error_notes) |notes| notes.add(fmt, args);
+    }
 
     /// Returns the step's delta time in seconds (`fixed_dt` during `.fixed_update`).
     pub fn deltaSeconds(self: *const SystemContext) f32 {
@@ -342,9 +453,12 @@ pub const FixedStepHook = struct {
 
 /// Deterministic stage-based system scheduler with fixed-timestep accumulator.
 pub const Scheduler = struct {
-    /// Default budget for inline event storage and growth headroom in one parallel system batch.
-    /// Batches that exceed it use serial execution, preserving EventBus semantics without buffers.
+    /// Default budget for the inline event storage, growth headroom included, of the systems that run at once.
+    /// A batch that exceeds it is split into smaller parallel groups.
     pub const default_parallel_event_buffer_budget_bytes = 16 * 1024 * 1024;
+    /// Removal records kept per tracked component for manual schedules that have run before. A schedule that stays idle
+    /// for longer sees only the latest removals on its next run.
+    pub const manual_removed_record_limit = 16 * 1024;
 
     /// Storage of one custom schedule. Lane `i` belongs to registry record `i`.
     const CustomLane = struct {
@@ -396,10 +510,21 @@ pub const Scheduler = struct {
     /// Per-run arrays and command buffers of `runParallelRun`, kept between runs so a parallel run
     /// allocates only while they grow. Lanes never run concurrently (`executing`), so one set suffices.
     parallel_scratch: ParallelScratch = .{},
+    /// Observer of schedule, system and command-flush runs; see `profiling.Probe`. `App` also reports its frames
+    /// through it. Change it only while no schedule runs. Sub apps have their own scheduler and probe.
+    probe: ?profiling_mod.Probe = null,
+    /// Decides what a system error does. Null stops the frame with the error, as `.propagate` does, after logging it to
+    /// the app's diagnostics. Change it only while no schedule runs.
+    error_handler: ?SystemErrorHandler = null,
+    /// See `setOrderSeed`.
+    order_seed: ?u64 = null,
+    /// Notes of the system that runs serially; each parallel task has its own in `parallel_scratch`.
+    serial_notes: ErrorNotes = .{},
 
     const ParallelScratch = struct {
         ctxs: std.ArrayList(SystemContext) = .empty,
         errs: std.ArrayList(?anyerror) = .empty,
+        notes: std.ArrayList(ErrorNotes) = .empty,
         ticks: std.ArrayList(u64) = .empty,
         active: std.ArrayList(bool) = .empty,
         /// Initialized buffers, empty between runs (cleared with their capacity kept).
@@ -412,6 +537,7 @@ pub const Scheduler = struct {
             for (self.commands.items) |*buffer| buffer.deinit();
             self.ctxs.deinit(allocator);
             self.errs.deinit(allocator);
+            self.notes.deinit(allocator);
             self.ticks.deinit(allocator);
             self.active.deinit(allocator);
             self.commands.deinit(allocator);
@@ -423,6 +549,7 @@ pub const Scheduler = struct {
         fn prepare(self: *ParallelScratch, allocator: std.mem.Allocator, n: usize) !void {
             try self.ctxs.resize(allocator, n);
             try self.errs.resize(allocator, n);
+            try self.notes.resize(allocator, n);
             try self.ticks.resize(allocator, n);
             try self.active.resize(allocator, n);
             try self.event_buffers.resize(allocator, n);
@@ -495,7 +622,9 @@ pub const Scheduler = struct {
 
     /// Registers a system in `desc.stage` (copying all slices) and marks that stage dirty.
     /// Returns `error.DuplicateSystem` if `desc.name` is already registered in any stage.
+    /// Fails with `ScheduleMutationDuringRun` while a lane runs.
     pub fn addSystem(self: *Scheduler, desc: SystemDescriptor) !void {
+        if (self.executing) return error.ScheduleMutationDuringRun;
         if (self.hasSystem(desc.name)) return error.DuplicateSystem;
         const s_idx = @backingInt(desc.stage);
         const stored = try self.copySystem(desc);
@@ -507,7 +636,9 @@ pub const Scheduler = struct {
 
     /// Replaces the complete descriptor of a registered system.
     /// The replacement must stay in the original stage; its change-detection tick is reset.
+    /// Fails with `ScheduleMutationDuringRun` while a lane runs.
     pub fn replaceSystem(self: *Scheduler, desc: SystemDescriptor) !void {
+        if (self.executing) return error.ScheduleMutationDuringRun;
         const old_stage = desc.stage;
         const index = self.findSystemIndex(old_stage, desc.name) orelse {
             if (self.findSystemStage(desc.name) != null) return error.SystemStageMismatch;
@@ -523,7 +654,9 @@ pub const Scheduler = struct {
     }
 
     /// Replaces only a system callback while retaining ownership and all scheduling metadata.
+    /// Fails with `ScheduleMutationDuringRun` while a lane runs.
     pub fn replaceSystemCallback(self: *Scheduler, name: []const u8, run: SystemFn) !void {
+        if (self.executing) return error.ScheduleMutationDuringRun;
         const stage = self.findSystemStage(name) orelse return error.UnknownSystem;
         const stage_index = @backingInt(stage);
         const index = self.findSystemIndex(stage, name).?;
@@ -533,8 +666,10 @@ pub const Scheduler = struct {
         self.dropBatchPlan(stage_index);
     }
 
-    /// Removes a registered system and invalidates its compiled stage and parallel plan.
+    /// Removes a registered system and invalidates its compiled stage and parallel plan. While a lane runs nothing is
+    /// removed: the call returns false and logs a warning, because the executor still uses the system list.
     pub fn removeSystem(self: *Scheduler, name: []const u8) bool {
+        if (self.refusesRemoval()) return false;
         const stage = self.findSystemStage(name) orelse return false;
         const stage_index = @backingInt(stage);
         const index = self.findSystemIndex(stage, name).?;
@@ -546,8 +681,10 @@ pub const Scheduler = struct {
     }
 
     /// Removes every system registered by `owner_id` in stages and custom schedules, returning the number removed.
+    /// While a lane runs nothing is removed: the call returns 0 and logs a warning. Check `isExecuting` before unloading
+    /// the code of an owner.
     pub fn removeSystemsByOwner(self: *Scheduler, owner_id: u64) usize {
-        if (owner_id == 0) return 0;
+        if (owner_id == 0 or self.refusesRemoval()) return 0;
         var removed_count: usize = 0;
         for (0..Stage.count) |stage_index| {
             removed_count += self.removeOwnedFromLane(self.stageLaneAt(stage_index), owner_id);
@@ -556,6 +693,11 @@ pub const Scheduler = struct {
             removed_count += self.removeOwnedFromLane(self.customLaneAt(index), owner_id);
         }
         return removed_count;
+    }
+
+    fn refusesRemoval(self: *const Scheduler) bool {
+        if (self.executing) std.log.warn("scheduler: systems cannot be removed while a schedule runs", .{});
+        return self.executing;
     }
 
     fn removeOwnedFromLane(self: *Scheduler, lane: LaneRef, owner_id: u64) usize {
@@ -639,32 +781,35 @@ pub const Scheduler = struct {
     /// Returns whether a system with this identifier is registered in any stage or custom schedule.
     /// System names are unique across all schedules of one scheduler.
     pub fn hasSystem(self: *const Scheduler, name: []const u8) bool {
+        return self.findSystem(name) != null;
+    }
+
+    /// Finds a system in the stages and custom schedules. The pointer is valid until systems are added or removed.
+    fn findSystem(self: *const Scheduler, name: []const u8) ?*StoredSystem {
         for (self.stages) |stage| {
-            for (stage.items) |system| {
-                if (std.mem.eql(u8, system.name, name)) return true;
+            for (stage.items) |*system| {
+                if (std.mem.eql(u8, system.name, name)) return system;
             }
         }
         for (self.custom.items) |lane| {
-            for (lane.systems.items) |system| {
-                if (std.mem.eql(u8, system.name, name)) return true;
+            for (lane.systems.items) |*system| {
+                if (std.mem.eql(u8, system.name, name)) return system;
             }
         }
-        return false;
+        return null;
     }
 
-    /// Returns whether a registered system is enabled for execution.
+    /// Returns whether a system of any stage or custom schedule is enabled, or null when the name is unknown.
     pub fn isSystemEnabled(self: *const Scheduler, name: []const u8) ?bool {
-        const stage = self.findSystemStage(name) orelse return null;
-        const index = self.findSystemIndex(stage, name).?;
-        return self.stages[@backingInt(stage)].items[index].enabled;
+        const system = self.findSystem(name) orelse return null;
+        return system.enabled;
     }
 
-    /// Enables or disables a system without removing its ordering node from the schedule graph.
+    /// Enables or disables a system of any stage or custom schedule without removing its ordering node from the
+    /// schedule graph.
     pub fn setSystemEnabled(self: *Scheduler, name: []const u8, enabled: bool) !void {
-        const stage = self.findSystemStage(name) orelse return error.UnknownSystem;
-        const stage_index = @backingInt(stage);
-        const index = self.findSystemIndex(stage, name).?;
-        self.stages[stage_index].items[index].enabled = enabled;
+        const system = self.findSystem(name) orelse return error.UnknownSystem;
+        system.enabled = enabled;
     }
 
     fn containsName(names: []const []const u8, name: []const u8) bool {
@@ -699,6 +844,24 @@ pub const Scheduler = struct {
     /// `buildStageSchedule` when the constraints are invalid. Result slices use `allocator`.
     pub fn computeStageGraph(self: *const Scheduler, stage: Stage, allocator: std.mem.Allocator) !StageGraph {
         return self.computeLaneGraph(self.stages[@backingInt(stage)].items, allocator);
+    }
+
+    /// Chooses a random order for systems that no constraint orders, from `seed`; null restores registration order. The
+    /// same seed and systems always give the same order, so a failure can be repeated. `before`, `after` and set
+    /// constraints still hold. Run tests under several seeds to find systems that depend on registration order without
+    /// declaring it. Fails with `ScheduleMutationDuringRun` while a schedule runs.
+    pub fn setOrderSeed(self: *Scheduler, seed: ?u64) !void {
+        if (self.executing) return error.ScheduleMutationDuringRun;
+        self.order_seed = seed;
+        for (0..Stage.count) |i| {
+            self.dirty[i] = true;
+            self.dropBatchPlan(i);
+        }
+        for (0..self.custom.items.len) |index| {
+            const lane = self.customLaneAt(index);
+            lane.dirty.* = true;
+            dropLaneBatchPlan(lane);
+        }
     }
 
     /// Resolves the serial order, batch boundaries and ordering edges of one schedule's `systems`. The
@@ -778,7 +941,8 @@ pub const Scheduler = struct {
             }
         }
 
-        // Kahn's algorithm preserving insertion order for zero-indegree nodes
+        // Kahn's algorithm, preserving insertion order for zero-indegree nodes unless `order_seed` picks one at random
+        var random: ?std.Random.DefaultPrng = if (self.order_seed) |seed| .init(seed) else null;
         const visited = try allocator.alloc(bool, n);
         defer allocator.free(visited);
         @memset(visited, false);
@@ -788,11 +952,16 @@ pub const Scheduler = struct {
         var processed: usize = 0;
         while (processed < n) {
             var picked: ?usize = null;
+            var ready: usize = 0;
             for (0..n) |i| {
-                if (!visited[i] and indegree[i] == 0) {
+                if (visited[i] or indegree[i] != 0) continue;
+                ready += 1;
+                const prng = if (random) |*r| r else {
                     picked = i;
                     break;
-                }
+                };
+                // Reservoir sampling: each of the ready systems is chosen with the same probability.
+                if (prng.random().uintLessThan(usize, ready) == 0) picked = i;
             }
             const u = picked orelse return error.DependencyCycle;
             visited[u] = true;
@@ -1191,7 +1360,7 @@ pub const Scheduler = struct {
     }
 
     /// Runs one system serially with its own change-detection tick.
-    fn runOne(self: *Scheduler, ctx: *SystemContext, sys: *StoredSystem) !void {
+    fn runOne(self: *Scheduler, ctx: *SystemContext, sys: *StoredSystem, lane_name: []const u8) !void {
         // Skipped systems observe the current cursor: re-enabling them does not replay removals
         // from the time they were disabled or gated off.
         if (!sys.enabled) {
@@ -1220,19 +1389,54 @@ pub const Scheduler = struct {
         defer ctx.local_state = null;
         setDebugName(ctx, sys.name);
         defer setDebugName(ctx, "");
-        try sys.run(ctx);
+        self.serial_notes.len = 0;
+        ctx.error_notes = &self.serial_notes;
+        defer ctx.error_notes = null;
+        const queued = ctx.commands.mark();
+        probedRun(self.probe, sys.name, sys.run, ctx) catch |err| {
+            try self.handleFailure(ctx, sys, lane_name, err, &self.serial_notes);
+            ctx.commands.rollbackTo(queued);
+        };
         sys.last_run_tick = run_tick;
     }
 
-    fn runTask(run: SystemFn, c: *SystemContext, err: *?anyerror) void {
-        run(c) catch |e| {
+    /// Asks `error_handler` what to do about `err`. Returns when the schedule goes on, and `err` when it stops.
+    fn handleFailure(self: *Scheduler, ctx: *SystemContext, sys: *StoredSystem, lane_name: []const u8, err: anyerror, notes: *const ErrorNotes) !void {
+        const failure: SystemFailure = .{
+            .system = sys.name,
+            .schedule = lane_name,
+            .err = err,
+            .context = notes.text(),
+            .diagnostics = ctx.diagnostics,
+        };
+        const handler = self.error_handler orelse {
+            failure.log();
+            return err;
+        };
+        switch (handler.handle(handler.context, &failure)) {
+            .propagate => return err,
+            .skip => {},
+            .disable => sys.enabled = false,
+        }
+    }
+
+    /// Runs one system callback, reported to `probe` on the calling thread.
+    fn probedRun(probe: ?profiling_mod.Probe, name: []const u8, run: SystemFn, ctx: *SystemContext) !void {
+        const p = probe orelse return run(ctx);
+        const token = p.begin(p.context, .system, name);
+        defer p.end(p.context, .system, name, token);
+        return run(ctx);
+    }
+
+    fn runTask(probe: ?profiling_mod.Probe, name: []const u8, run: SystemFn, c: *SystemContext, err: *?anyerror) void {
+        probedRun(probe, name, run, c) catch |e| {
             err.* = e;
         };
     }
 
     /// Walks the lane's batches; consecutive eligible systems inside a batch run concurrently, all
     /// others run serially in their original position.
-    fn runLaneParallel(self: *Scheduler, lane: LaneRef, ctx: *SystemContext) !void {
+    fn runLaneParallel(self: *Scheduler, lane: LaneRef, lane_name: []const u8, ctx: *SystemContext) !void {
         if (lane.batch_plan.* == null) lane.batch_plan.* = try self.laneBatchPlan(lane);
         const plan = &lane.batch_plan.*.?;
         const systems = lane.systems.items;
@@ -1243,27 +1447,36 @@ pub const Scheduler = struct {
                 var j = i;
                 while (j < members.len and isParallelEligible(systems[members[j]])) j += 1;
                 if (j - i >= 2) {
-                    if (self.canBufferParallelEvents(j - i, ctx.events.max_queue_len)) {
-                        try self.runParallelRun(members[i..j], systems, ctx);
-                    } else {
-                        for (members[i..j]) |sys_idx| try self.runOne(ctx, &systems[sys_idx]);
+                    // The event budget bounds how many systems run at once, so a long run is split instead of going serial.
+                    const width = self.parallelRunWidth(ctx.events.max_queue_len);
+                    while (i < j) {
+                        // Groups of even size: a full group followed by a single system would waste a turn on it.
+                        const groups = std.math.divCeil(usize, j - i, width) catch unreachable;
+                        const end = i + (std.math.divCeil(usize, j - i, groups) catch unreachable);
+                        if (end - i >= 2) {
+                            try self.runParallelRun(members[i..end], systems, lane_name, ctx);
+                        } else {
+                            try self.runOne(ctx, &systems[members[i]], lane_name);
+                        }
+                        i = end;
                     }
-                    i = j;
                 } else {
-                    try self.runOne(ctx, &systems[members[i]]);
+                    try self.runOne(ctx, &systems[members[i]], lane_name);
                     i += 1;
                 }
             }
         }
     }
 
-    fn canBufferParallelEvents(self: *const Scheduler, system_count: usize, queue_capacity: usize) bool {
-        if (queue_capacity == 0) return true;
+    /// Most systems that may run at once when each can fill an event buffer of `queue_capacity` slots; at least 1. Half of
+    /// the budget is left for the copy made while a buffer grows.
+    fn parallelRunWidth(self: *const Scheduler, queue_capacity: usize) usize {
+        if (queue_capacity == 0) return std.math.maxInt(usize);
         const max_slots = self.parallel_event_buffer_budget_bytes / events_mod.EventPostBuffer.queued_event_storage_size / 2;
-        return queue_capacity <= max_slots and system_count <= max_slots / queue_capacity;
+        return @max(1, max_slots / queue_capacity);
     }
 
-    fn runParallelRun(self: *Scheduler, idxs: []const usize, systems: []StoredSystem, ctx: *SystemContext) !void {
+    fn runParallelRun(self: *Scheduler, idxs: []const usize, systems: []StoredSystem, lane_name: []const u8, ctx: *SystemContext) !void {
         const io = self.io.?;
         self.stats.parallel_runs += 1;
         self.stats.parallel_systems += idxs.len;
@@ -1273,6 +1486,7 @@ pub const Scheduler = struct {
         const ctxs = scratch.ctxs.items[0..n];
         const bufs = scratch.commands.items[0..n];
         const errs = scratch.errs.items[0..n];
+        const notes = scratch.notes.items[0..n];
         const ticks = scratch.ticks.items[0..n];
         const active = scratch.active.items[0..n];
         // Event storage is still allocated on first post and freed after the run; only the array is retained.
@@ -1315,24 +1529,29 @@ pub const Scheduler = struct {
             // Each system owns its state block, so parallel runs never share `Local` storage.
             ctxs[k].local_state = systems[sys_idx].local_state;
             setDebugName(&ctxs[k], systems[sys_idx].name);
+            notes[k].len = 0;
+            ctxs[k].error_notes = &notes[k];
         }
 
         @atomicStore(bool, &ctx.world.parallel_phase, true, .release);
         var group: std.Io.Group = .init;
         for (idxs, 0..) |sys_idx, k| {
             if (!active[k]) continue;
-            group.async(io, runTask, .{ systems[sys_idx].run, &ctxs[k], &errs[k] });
+            group.async(io, runTask, .{ self.probe, systems[sys_idx].name, systems[sys_idx].run, &ctxs[k], &errs[k] });
         }
         const awaited = group.await(io);
         @atomicStore(bool, &ctx.world.parallel_phase, false, .release);
         awaited catch return error.Canceled;
 
-        // Deterministic outcome: the first failing system in schedule order wins; commands are
-        // merged in schedule order, so results never depend on thread timing.
-        for (errs) |e| if (e) |err| return err;
+        // Deterministic outcome: failures are handled and commands merged in schedule order, so results never depend on
+        // thread timing. The first failure that is not handled stops the frame.
+        for (idxs, 0..) |sys_idx, k| {
+            if (errs[k]) |err| try self.handleFailure(ctx, &systems[sys_idx], lane_name, err, &notes[k]);
+        }
         for (idxs, 0..) |sys_idx, k| {
             if (!active[k]) continue;
             systems[sys_idx].last_run_tick = ticks[k];
+            if (errs[k] != null) continue;
             try ctx.commands.append(&ctxs[k].commands.*);
         }
         for (0..n) |k| try ctx.events.mergePostBuffer(&event_buffers[k]);
@@ -1341,10 +1560,13 @@ pub const Scheduler = struct {
     /// Runs one lane once: rebuilds its order when dirty, runs its enabled systems (serially or on `io`),
     /// applies `ctx.commands`, advances world ticks and prunes stale removal records. Every stage and every
     /// custom schedule runs through here. Fails with `error.ReentrantScheduleRun` when another lane is running.
-    fn runLane(self: *Scheduler, lane: LaneRef, ctx: *SystemContext) !void {
+    fn runLane(self: *Scheduler, lane: LaneRef, name: []const u8, ctx: *SystemContext) !void {
         if (self.executing) return error.ReentrantScheduleRun;
         self.executing = true;
         defer self.executing = false;
+        const probe = self.probe;
+        const lane_token = if (probe) |p| p.begin(p.context, .schedule, name) else 0;
+        defer if (probe) |p| p.end(p.context, .schedule, name, lane_token);
 
         const was_dirty = lane.dirty.*;
         if (was_dirty) try self.buildLane(lane);
@@ -1358,37 +1580,48 @@ pub const Scheduler = struct {
             }
             if (was_dirty) dropLaneBatchPlan(lane);
             if (self.io != null) {
-                try self.runLaneParallel(lane, ctx);
+                try self.runLaneParallel(lane, name, ctx);
             } else {
-                for (lane.order.items) |sys_idx| try self.runOne(ctx, &lane.systems.items[sys_idx]);
+                for (lane.order.items) |sys_idx| try self.runOne(ctx, &lane.systems.items[sys_idx], name);
             }
         }
         // Give out-of-system writes and the command flush fresh ticks of their own.
         ctx.world.advanceTick();
-        try ctx.commands.apply(ctx.world, ctx.events);
+        {
+            // An empty flush is not reported: it would add a span per schedule that says nothing.
+            const flush = if (ctx.commands.pendingCount() == 0) null else probe;
+            const token = if (flush) |p| p.begin(p.context, .commands, name) else 0;
+            defer if (flush) |p| p.end(p.context, .commands, name, token);
+            try ctx.commands.apply(ctx.world, ctx.events);
+        }
         ctx.world.advanceTick();
         self.pruneRemovedRecords(ctx.world);
     }
 
     /// Drops removal records that every system has already observed. Stage `startup` and `shutdown` systems
-    /// are excluded, as they run once. A custom schedule that has never run keeps every record alive.
+    /// are excluded, as they run once.
+    ///
+    /// Nothing says when a manual schedule runs again, so it cannot hold the log without a bound. Its systems start to
+    /// hold records at their first run, and at most `manual_removed_record_limit` per component.
     fn pruneRemovedRecords(self: *const Scheduler, world: *world_mod.World) void {
         var oldest: u64 = std.math.maxInt(u64);
-        var any = false;
+        var oldest_manual: u64 = std.math.maxInt(u64);
         for (self.stages, 0..) |stage_systems, stage_index| {
             if (stage_index == @backingInt(Stage.startup) or stage_index == @backingInt(Stage.shutdown)) continue;
             for (stage_systems.items) |sys| {
                 oldest = @min(oldest, sys.last_run_tick);
-                any = true;
             }
         }
-        for (self.custom.items) |lane| {
+        for (self.custom.items, self.schedules.records.items) |lane, record| {
             for (lane.systems.items) |sys| {
-                oldest = @min(oldest, sys.last_run_tick);
-                any = true;
+                if (record.execution == .automatic) {
+                    oldest = @min(oldest, sys.last_run_tick);
+                } else if (sys.last_run_tick != 0) {
+                    oldest_manual = @min(oldest_manual, sys.last_run_tick);
+                }
             }
         }
-        world.pruneRemoved(if (any) oldest else std.math.maxInt(u64));
+        world.pruneRemovedKeeping(oldest, oldest_manual, manual_removed_record_limit);
     }
 
     /// Rebuilds `stage` if dirty, runs enabled systems (serially or via `io`), applies `ctx.commands`,
@@ -1398,7 +1631,7 @@ pub const Scheduler = struct {
             advanceLane(self.stageLaneAt(@backingInt(stage)), ctx.world.tick);
             return;
         }
-        try self.runLane(self.stageLaneAt(@backingInt(stage)), ctx);
+        try self.runLane(self.stageLaneAt(@backingInt(stage)), @tagName(stage), ctx);
     }
 
     /// Runs the manual custom schedule `id` once with `ctx`. Fails with `UnknownSchedule` or `StaleScheduleId`
@@ -1408,7 +1641,7 @@ pub const Scheduler = struct {
         if (self.executing) return error.ReentrantScheduleRun;
         const index = try self.schedules.indexOf(id);
         if (self.schedules.records.items[index].execution != .manual) return error.AutomaticScheduleRunNotAllowed;
-        try self.runLane(self.customLaneAt(index), ctx);
+        try self.runLane(self.customLaneAt(index), self.schedules.records.items[index].name, ctx);
     }
 
     /// Runs each entry of a frame-plan slice in order: a stage through `runStage`, a custom schedule through its lane.
@@ -1418,7 +1651,7 @@ pub const Scheduler = struct {
                 try self.runStage(stage, ctx);
             } else {
                 const index = try self.schedules.indexOf(id);
-                try self.runLane(self.customLaneAt(index), ctx);
+                try self.runLane(self.customLaneAt(index), self.schedules.records.items[index].name, ctx);
             }
         }
     }

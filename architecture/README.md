@@ -19,6 +19,8 @@ This directory holds the living architectural specification, system inventory, m
 - [baseline.md](./baseline.md) — **A00.3** Quantitative toolchain, test, doc-check, and multi-run `ReleaseFast` benchmark baseline plus A10 expansion targets.
 - [implementation-tracking.md](./implementation-tracking.md) — Current 0.4 continuation evidence, SHAs, validation and explicit remaining gates.
 - [Consumer Smoke Fixture (`tests/integration/architecture-consumer/`)](../tests/integration/architecture-consumer/README.md) — **A00.4** Standalone external package/consumer smoke fixture wired into `test-core`.
+- [platform-0.5.md](./platform-0.5.md) — Window, input and audio provider changes in 0.5, with migration notes.
+- [engine-0.5.md](./engine-0.5.md) — ECS, scheduler, scene, camera, 2D, texture and UI additions in 0.5, with migration notes.
 
 ### Architecture Decision Records (ADRs)
 
@@ -34,6 +36,10 @@ This directory holds the living architectural specification, system inventory, m
 | [ADR-0008](./decisions/ADR-0008-animation-and-ui-reactivity.md) | Animation, UI Core, Styling, and Reactivity | A00 / A08 | Accepted (A00 Baseline) |
 | [ADR-0009](./decisions/ADR-0009-remote-inspection-diagnostics-and-benchmarking.md) | Remote Inspection, Diagnostics, and Benchmarking | A00 / A09 / A10 | Accepted (A00 Baseline) |
 | [ADR-0010](./decisions/ADR-0010-sdk-abi-compatibility-and-release-governance.md) | SDK Compatibility, C ABI, Packaging, and Release Governance | A00–A11 | Accepted (A00 Baseline) |
+| [ADR-0011](./decisions/ADR-0011-render-plugin-extensibility.md) | Render Plugin Extensibility | 0.5 M01 | Proposed |
+| [ADR-0012](./decisions/ADR-0012-plume-editor-widget-foundation.md) | Plume Editor Widget Foundation | 0.5 | Proposed |
+| [ADR-0013](./decisions/ADR-0013-observability-and-introspection.md) | Observability and Introspection | 0.5 M02–M06 | Proposed |
+| [ADR-0014](./decisions/ADR-0014-plume-styling-layers.md) | Plume Styling Layers | 0.5 | Accepted |
 
 ## Milestone Roadmap & Verification Status (`A00`–`A11`)
 

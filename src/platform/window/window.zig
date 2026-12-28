@@ -11,6 +11,9 @@
 const std = @import("std");
 const engine = @import("engine");
 
+/// Frame pacing decision used by window providers that own the application loop.
+pub const frame_pacing = @import("frame_pacing.zig");
+
 pub const MODULE_OWNER_ID: u64 = 2001;
 
 pub const WindowHandle = packed struct(u64) {
@@ -57,6 +60,7 @@ pub const CursorShape = enum {
     ns_resize,
     grab,
     crosshair,
+    nwse_resize,
 };
 
 /// Window-relative geometry used to place the platform IME candidate window.
@@ -77,6 +81,12 @@ pub const KeyModifiers = packed struct(u8) {
     alt: bool = false,
     super: bool = false,
     _pad: u4 = 0,
+
+    /// Whether these modifiers mean a `Ctrl` shortcut. `AltGr` reports as `Ctrl+Alt` on Windows
+    /// and types characters, so it is not one.
+    pub fn isShortcut(self: KeyModifiers) bool {
+        return self.ctrl and !self.alt;
+    }
 };
 
 /// Standard SDL-aligned physical scancode constants for cross-package UI navigation.
@@ -89,6 +99,9 @@ pub const KeyCode = struct {
     pub const z: u8 = 29;
     pub const enter: u8 = 40;
     pub const escape: u8 = 41;
+    pub const f10: u8 = 67;
+    /// The "context menu" key next to the right control key.
+    pub const menu: u8 = 101;
     pub const backspace: u8 = 42;
     pub const tab: u8 = 43;
     pub const space: u8 = 44;
@@ -143,6 +156,8 @@ pub const InputService = struct {
     /// empty event that ends composition. False means no preedit update;
     /// retained editors must not interpret frame reset alone as cancellation.
     text_editing_updated: bool = false,
+    /// Held keys for which the platform sent its keyboard auto-repeat this frame.
+    keys_repeated: [256]bool = @splat(false),
 
     pub fn beginFrame(self: *InputService) void {
         self.mouse_clicked = .{ false, false, false };
@@ -153,6 +168,7 @@ pub const InputService = struct {
         self.scroll_y = 0;
         @memset(&self.keys_pressed, false);
         @memset(&self.keys_released, false);
+        @memset(&self.keys_repeated, false);
         self.transition_count = 0;
         self.last_text_len = 0;
         self.text_editing_len = 0;
@@ -195,6 +211,12 @@ pub const InputService = struct {
             self.appendTransition(.{ .key = key_code }, false);
         }
         self.keys_down[key_code] = down;
+    }
+
+    /// Records one platform auto-repeat of a held key. It is neither a press edge nor a transition, and it is ignored
+    /// for a key that is up, for example one released by `releaseAll` when the window lost focus.
+    pub fn injectKeyRepeat(self: *InputService, key_code: u8) void {
+        if (self.keys_down[key_code]) self.keys_repeated[key_code] = true;
     }
 
     /// Releases all held keyboard and mouse controls, for example when the window loses focus.
@@ -276,8 +298,15 @@ pub const InputService = struct {
         return self.keys_down[key_code];
     }
 
+    /// Returns whether `key_code` went down during the current frame. Auto-repeat of a held key does not count.
     pub fn wasKeyPressed(self: *const InputService, key_code: u8) bool {
         return self.keys_pressed[key_code];
+    }
+
+    /// Returns whether `key_code` went down or auto-repeated during the current frame, with the delay and rate of the
+    /// user's system settings. Meant for editing text and for moving through lists; use `wasKeyPressed` for actions.
+    pub fn wasKeyPressedOrRepeated(self: *const InputService, key_code: u8) bool {
+        return self.keys_pressed[key_code] or self.keys_repeated[key_code];
     }
 
     /// Returns whether `key_code` was released during the current frame.

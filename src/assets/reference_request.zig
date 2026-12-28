@@ -145,10 +145,15 @@ pub fn ReferenceRequest(comptime T: type) type {
 
         /// Advances the request from the owner thread without waiting. Finished loads are completed in reference order,
         /// and each completed reference takes its lease. Returns the state after the pass. A finished or
-        /// cancelled request is returned unchanged.
+        /// cancelled request is returned unchanged. When the task pool cannot run work in the background, each
+        /// call runs one queued task itself; see `engine.TaskPool.pump`.
         pub fn poll(self: *Self) ReferenceRequestState {
             if (self.state_value != .pending) return self.state_value;
             const service = self.scope.service;
+
+            for (self.entries.items) |*entry| {
+                if (entry.load) |*load| if (load.pump()) break;
+            }
 
             var waiting = false;
             for (self.entries.items) |*entry| {

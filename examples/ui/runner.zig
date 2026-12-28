@@ -1,4 +1,4 @@
-//! Unified headless runner and test suite for all 53 `examples/ui/` demonstrations.
+//! Unified headless runner and test suite for all 54 `examples/ui/` demonstrations.
 const std = @import("std");
 
 const ExampleEntry = struct {
@@ -60,6 +60,7 @@ const EXAMPLES = [_]ExampleEntry{
     .{ .name = "51-timeline", .run_fn = @import("51-timeline/main.zig").run },
     .{ .name = "52-cozy-interface", .run_fn = @import("52-cozy-interface/main.zig").run },
     .{ .name = "53-stress-test", .run_fn = @import("53-stress-test/main.zig").run },
+    .{ .name = "54-plume-styling", .run_fn = @import("54-plume-styling/main.zig").run },
 };
 
 fn findExample(selector: []const u8) ?ExampleEntry {
@@ -99,7 +100,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("[pass] {s}\n", .{entry.name});
 }
 
-test "all 53 ui examples run cleanly" {
+test "all 54 ui examples run cleanly" {
     for (EXAMPLES) |entry| {
         try entry.run_fn(std.testing.allocator);
     }

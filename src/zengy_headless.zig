@@ -86,6 +86,8 @@ pub const diagnostics = struct {
     pub const logging = @import("log");
     /// Runtime development diagnostics.
     pub const tools = @import("dev_tools");
+    /// Optional plugin that records frames and publishes engine metrics.
+    pub const observability = @import("observability");
 };
 /// Serialization formats.
 pub const serialization = struct {
@@ -114,6 +116,8 @@ pub const AppConfig = core.AppConfig;
 pub const World = core.World;
 /// Shared visibility gate for entities staged before atomic region activation.
 pub const VisibilityGate = core.VisibilityGate;
+/// Marker component that hides an entity from default queries.
+pub const Disabled = core.Disabled;
 /// Entity handle type.
 pub const EntityHandle = core.EntityHandle;
 /// Scheduler system context.
@@ -123,6 +127,8 @@ pub const TaskPool = core.TaskPool;
 pub const ReflectValue = core.ReflectValue;
 pub const Clock = core.Clock;
 pub const ClockRegistry = core.ClockRegistry;
+/// Run condition combinators and common conditions for `run_if`.
+pub const conditions = core.conditions;
 pub const curves = core.curves;
 pub const spatial = core.spatial;
 pub const animation = core.animation;

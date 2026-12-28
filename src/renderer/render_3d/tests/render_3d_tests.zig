@@ -3273,6 +3273,56 @@ test "Render3D A07 culling contracts isolate multiple cameras, group bins, sort 
     try testing.expect(found_merged_opaque_bin);
 }
 
+test "extraction builds a culling plan only when something consumes it" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    inline for (.{ window, graphics, scene, camera, render_3d }) |m| try app.registerModule(m.module());
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{});
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 10 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+    // Two visible meshes and one behind the camera.
+    for ([_]f32{ -1, 1, 50 }) |z| {
+        const e = try app.world.spawn();
+        try app.world.set(e, render_3d.Transform3D, .{ .position = .{ 0, 0, z } });
+        try app.world.set(e, render_3d.MeshRef, .{ .mesh_asset = 1, .bounds_radius = 1.0 });
+    }
+    try app.initialize();
+    const r3d = app.resources.get(render_3d.Render3DService).?;
+    const key: u64 = @bitCast(cam);
+
+    // Nobody reads the plan: draws and statistics are complete, the plan stays empty.
+    try app.tick(1.0 / 60.0);
+    const buffer = r3d.cameraCullingBuffer(key).?;
+    try testing.expectEqual(@as(usize, 2), r3d.drawCount());
+    try testing.expectEqual(@as(usize, 1), r3d.culled_count);
+    try testing.expectEqual(@as(usize, 1), buffer.culled_camera_count);
+    try testing.expectEqual(render_3d.culling_contracts.FallbackReason.feature_disabled, buffer.fallback_reason);
+    try testing.expectEqual(@as(usize, 0), buffer.candidates.items.len);
+    try testing.expectEqual(@as(usize, 0), buffer.shadow_casters.items.len);
+    try testing.expectEqual(@as(usize, 0), buffer.bins.items.len);
+
+    // A tool can ask for the CPU plan without enabling GPU culling.
+    r3d.setCullingConfig(.{ .plan_when_disabled = true });
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(render_3d.culling_contracts.CullingExecutionMode.cpu_fallback, buffer.execution_mode);
+    try testing.expectEqual(render_3d.culling_contracts.FallbackReason.feature_disabled, buffer.fallback_reason);
+    try testing.expectEqual(@as(usize, 3), buffer.candidates.items.len);
+    try testing.expectEqual(@as(usize, 3), buffer.shadow_casters.items.len);
+    try testing.expectEqual(@as(usize, 1), buffer.offCameraShadowCasterCount());
+    try testing.expectEqual(@as(usize, 2), buffer.cpu_fallback_draws.items.len);
+    try testing.expectEqual(@as(usize, 1), buffer.culled_camera_count);
+
+    // Dropping the request leaves no stale plan behind.
+    r3d.setCullingConfig(.{});
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(usize, 0), buffer.candidates.items.len);
+    try testing.expectEqual(@as(usize, 0), buffer.cpu_fallback_draws.items.len);
+    try testing.expectEqual(@as(usize, 1), buffer.culled_camera_count);
+    try testing.expectEqual(@as(usize, 2), r3d.drawCount());
+}
+
 test "glTF material conversion preserves normal and occlusion factors" {
     const material = render_3d.gltf.GltfMaterial{ .normal_scale = 0.35, .occlusion_strength = 0.65 };
     const converted = render_3d.GltfRuntimeBridge.toStandardMaterial(&material);

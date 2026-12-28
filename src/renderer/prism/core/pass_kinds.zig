@@ -46,7 +46,7 @@ pub const resources = [_]render_resources.ResourceDesc{
     .{ .name = "shadow_atlas" },
     .{ .name = "depth_prepass" },
     .{ .name = "ssao_blur" },
-    .{ .name = "hdr_color" },
+    .{ .name = "hdr_color", .shared_writes = true },
     .{ .name = "bloom_mip0" },
     .{ .name = "swapchain_color", .kind = .host },
     .{ .name = "exposure" },

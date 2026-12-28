@@ -58,6 +58,7 @@
 - Primary verification commands:
   - `zig build test --summary all` (and `-Doptimize=ReleaseSafe`)
   - `zig build test-wgpu-gpu` (real adapter; skips without one) and `zig build build-wgpu-examples`
+  - `zig build test-sdl3` (SDL3 providers on SDL's dummy drivers; needs the SDL3 library)
   - `zig build run-headless`
   - `zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe --summary all`
 

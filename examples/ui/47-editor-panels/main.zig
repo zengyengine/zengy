@@ -1,4 +1,4 @@
-//! Example 47: Multi-pane editor layout built with ui_plume containers, tabs, and inspector fields.
+//! Example 47: Multi-pane editor layout built with ui_plume containers, tabs, and inspector property rows.
 const std = @import("std");
 const ui_core = @import("ui_core");
 const ui_plume = @import("ui_plume");
@@ -22,8 +22,11 @@ pub fn run(allocator: std.mem.Allocator) !void {
     _ = try ui_plume.display.label(&ctx.rt.tree, left_pane.body, &th, .base, "RootNode", .main);
 
     const right_pane = try ui_plume.containers.pane(&ctx.rt.tree, shell, &th, "Inspector");
-    _ = try ui_plume.controls.tooling.tabStrip(&ctx.rt.tree, &ctx.widgets, &th, right_pane.body, &.{ "Transform", "Material" }, 0, "tab", .higher);
-    _ = try ui_plume.controls.button.button(&ctx.rt.tree, &ctx.widgets, &th, right_pane.body, .{ .label = "Reset", .variant = .normal });
+    const tabs = try ui_plume.controls.layout.tabView(&ctx.rt.tree, &ctx.widgets, &th, right_pane.body, &.{ "Transform", "Material" }, 0, "tab", .higher);
+    const transform = tabs.panels[0];
+    const position = try ui_plume.controls.editor.propertyRow(&ctx.rt.tree, &ctx.widgets, &th, transform, "Position", .higher);
+    _ = try ui_plume.controls.editor.vectorInput(3, &ctx.rt.tree, &ctx.widgets, &th, position.value, .{ 0, 1, 0 }, "position", .higher);
+    _ = try ui_plume.controls.editor.numberProperty(&ctx.rt.tree, &ctx.widgets, &th, transform, "Mass", 4, 1, "mass", .higher);
 
     ctx.step(1.0 / 60.0);
     _ = try ctx.paint();

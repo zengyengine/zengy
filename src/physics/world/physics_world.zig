@@ -57,12 +57,37 @@ pub const FailureReason = enum {
     invalid_hierarchy_or_scale,
     invalid_descriptor,
     backend_failure,
+    /// The joint had already broken when one of its bodies was rebuilt, so it is not created again.
+    joint_broken,
 };
 
 /// Record tracking why an entity or joint failed creation/sync in `epoch`.
 pub const FailedEntityRecord = struct {
     epoch: u32,
     reason: FailureReason,
+};
+
+/// Events posted on `EventBus` during the current frame, bounded by `PhysicsConfig.max_bus_events`.
+pub const BusBudget = struct {
+    /// `Time.frame_count` the counters belong to.
+    frame: u64 = 0,
+    used: usize = 0,
+    /// Whether this frame, and the last frame before it with a physics step, ran out of budget.
+    exceeded: bool = false,
+    was_exceeded: bool = false,
+
+    /// Starts new counters when `frame` is not the current one.
+    pub fn beginStep(self: *BusBudget, frame: u64) void {
+        if (frame == self.frame) return;
+        self.* = .{ .frame = frame, .was_exceeded = self.exceeded };
+    }
+
+    /// Reserves `count` events when they all fit in `limit`.
+    pub fn take(self: *BusBudget, count: usize, limit: usize) bool {
+        if (count > limit -| self.used) return false;
+        self.used += count;
+        return true;
+    }
 };
 
 /// Removes `key` from one of the `PhysicsService.pending_*` retry maps. Entity keys are never reused and Zig's hash
@@ -160,6 +185,10 @@ pub const PhysicsService = struct {
     tick_events: std.ArrayList(events.CollisionEvent) = .empty,
     tick_events_overflowed: bool = false,
     dropped_tick_events: usize = 0,
+    /// Events never posted on `EventBus` because the frame's budget (`PhysicsConfig.max_bus_events`) was used up, since
+    /// the service was created. The records themselves are still in `tickEvents` for the step that produced them.
+    dropped_bus_events: u64 = 0,
+    bus_budget: BusBudget = .{},
     /// Optional ECS world bound by `official.physics` so C-API setters stay synchronized with ECS state.
     world: ?*engine.World = null,
     /// Bumped whenever the backend changes or detaches; invalidates handles from the previous backend.
@@ -858,8 +887,16 @@ pub const PhysicsService = struct {
 
     /// Transactional body replacement: creates the new backend body BEFORE destroying `old_body_id`,
     /// preserving the original body if backend creation fails.
+    ///
+    /// Forces, torques and point forces queued for this tick move to the new body. Joints of the old body are destroyed:
+    /// `physicsSyncInSystem` creates them again on the new body in the same tick, except those that had already broken,
+    /// which stay recorded in `failed_joints` until their `Joint` changes. The caller reapplies velocity, sleep and
+    /// enabled state.
     pub fn replaceBodyInternal(self: *PhysicsService, old_body_id: u64, desc: interface.BodyDesc) !components.PhysicsBodyHandle {
         try validation.validateBodyDesc(desc);
+        try self.failed_joints.ensureUnusedCapacity(self.allocator, self.joint_bodies.count());
+        try self.pending_forces.ensureUnusedCapacity(self.allocator, 1);
+        try self.pending_torques.ensureUnusedCapacity(self.allocator, 1);
         if (desc.initial_collider) |ic| try self.validateShapeIfAsset(ic.shape);
         if (!self.live_bodies.contains(old_body_id)) return error.InvalidBodyHandle;
 
@@ -900,10 +937,30 @@ pub const PhysicsService = struct {
         }
 
         // New body is fully created and registered; now retire the old body safely.
+        if (self.pending_forces.fetchRemove(old_body_id)) |kv| self.pending_forces.putAssumeCapacity(new_id, kv.value);
+        if (self.pending_torques.fetchRemove(old_body_id)) |kv| self.pending_torques.putAssumeCapacity(new_id, kv.value);
+        for (self.pending_point_forces.items) |*pf| {
+            if (pf.body_id == old_body_id) pf.body_id = new_id;
+        }
+        self.retireBrokenJointsOf(old_body_id);
         self.destroyBodyInternal(old_body_id);
         self.entity_to_body.putAssumeCapacity(desc.entity, new_id);
 
         return .{ .id = new_id, .generation = gen, .epoch = self.backend_epoch };
+    }
+
+    /// Destroys the broken joints of `body_id` and records them in `failed_joints`, which must have room for them.
+    fn retireBrokenJointsOf(self: *PhysicsService, body_id: u64) void {
+        var it = self.joint_bodies.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.body_a != body_id and entry.value_ptr.body_b != body_id) continue;
+            const joint_id = entry.key_ptr.*;
+            if (!((self.isJointBrokenInternal(joint_id) catch null) orelse false)) continue;
+            const entity = self.live_joints.get(joint_id) orelse continue;
+            // Removing the current entry does not move the others, so the iteration stays valid.
+            self.destroyJointForEntity(entity);
+            self.failed_joints.putAssumeCapacity(entity, .{ .epoch = self.backend_epoch, .reason = .joint_broken });
+        }
     }
 
     /// O(k) internal body + child-collider + attached-joint cleanup.
@@ -2150,6 +2207,10 @@ pub const PhysicsService = struct {
 
     /// Non-destructive view of physics events recorded during the latest fixed tick (`.fixed_update`).
     /// Frame-update consumers should subscribe to `EventBus` (`physics.collision`, `physics.sensor_entered`, etc.).
+    ///
+    /// The bus receives a bounded number of physics events per frame (`PhysicsConfig.max_bus_events`), so a consumer that
+    /// needs every contact must read this buffer in a `.fixed_update` system of `SetAfterStep`: the next fixed step
+    /// replaces it. `tick_events_overflowed` and `dropped_tick_events` tell when the buffer itself was incomplete.
     pub fn tickEvents(self: *const PhysicsService) []const events.CollisionEvent {
         return self.tick_events.items;
     }

@@ -20,11 +20,11 @@ pub const HookTracker = struct {
 
     /// False once the hook was found to be undefined.
     pub fn shouldCall(self: *const HookTracker, hook: Hook) bool {
-        return !self.missing[@intFromEnum(hook)];
+        return !self.missing[@backingInt(hook)];
     }
 
     pub fn markMissing(self: *HookTracker, hook: Hook) void {
-        self.missing[@intFromEnum(hook)] = true;
+        self.missing[@backingInt(hook)] = true;
     }
 
     /// Forget missing-hook knowledge (call after the script is reloaded).

@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const gpu = @import("gpu.zig");
+const texture_data = @import("texture_data.zig");
 
 /// Stable texture id. It is the bit pattern of the generational handle, so it is never 0.
 pub const TextureId = u64;
@@ -17,6 +18,10 @@ pub const Entry = struct {
     height: u32,
     format: gpu.TextureFormat,
     mip_levels: u32,
+    /// What `view` shows. Only a `d2` texture fits a material slot; see `TextureStore.get2d`.
+    shape: texture_data.Shape = .d2,
+    /// Images of an array or cube map, or slices of a volume.
+    layers: u32 = 1,
 };
 
 const mip_shader_source = @embedFile("mipgen.wgsl");
@@ -100,6 +105,13 @@ pub const TextureStore = struct {
         return self.entries.get(id);
     }
 
+    /// The texture when a shader can sample it as `texture_2d`. Renderers bind their own texture for null, as they do for
+    /// a missing id, because a cube map, array or volume in a 2D slot would fail the whole bind group.
+    pub fn get2d(self: *const TextureStore, id: TextureId) ?Entry {
+        const entry = self.entries.get(id) orelse return null;
+        return if (entry.shape == .d2) entry else null;
+    }
+
     pub fn destroy(self: *TextureStore, device: gpu.GpuDevice, id: TextureId) void {
         const removed = self.entries.fetchRemove(id) orelse return;
         self.tombstones += 1;
@@ -125,7 +137,90 @@ pub const TextureStore = struct {
         errdefer device.destroyTexture(texture);
         try device.writeTexture(.{ .texture = texture }, pixels[0 .. @as(usize, width) * height * 4], .{ .bytes_per_row = width * 4, .rows_per_image = height }, .{ .width = width, .height = height });
         if (levels > 1) try self.generateMips(device, texture, format, width, height, levels);
-        const view = try device.createTextureView(.{ .texture = texture });
+        return self.adopt(device, texture, .{ .width = width, .height = height, .format = format, .mip_levels = levels });
+    }
+
+    /// Reads a KTX2 or DDS file and uploads it, in block-compressed form when the device samples it.
+    /// Errors: those of `texture_data.parse` and `create`.
+    pub fn createFromContainer(self: *TextureStore, device: gpu.GpuDevice, bytes: []const u8, srgb: bool) !TextureId {
+        var data = try texture_data.parse(self.allocator, bytes, .{
+            .basis = if (device.capabilities().features.supportsTexture(.bc7_rgba_unorm)) .bc else .rgba8,
+        });
+        defer data.deinit(self.allocator);
+        return self.create(device, &data, srgb);
+    }
+
+    /// Uploads a texture with the levels it has. `srgb` picks how the color channels are read, whatever the data says,
+    /// for a format that has both variants. A 2D RGBA8 texture with one level gets a full mip chain. Block-compressed
+    /// data is decompressed first when the device does not sample the format, when a side is not a whole number of
+    /// blocks, and for volumes.
+    /// Errors: `InvalidTextureSize` when the texture is larger than the device allows, and those of the device.
+    pub fn create(self: *TextureStore, device: gpu.GpuDevice, data: *const texture_data.TextureData, srgb: bool) !TextureId {
+        const format = data.format.withSrgb(srgb);
+        if (data.shape == .d2 and data.level_count == 1 and (format == .rgba8_unorm or format == .rgba8_unorm_srgb)) {
+            return self.createRgba8(device, data.width, data.height, data.level(0), srgb);
+        }
+        const capabilities = device.capabilities();
+        const side = format.blockSide();
+        const plain_volume = data.shape == .d3 and side != 1;
+        if (plain_volume or !capabilities.features.supportsTexture(format) or data.width % side != 0 or data.height % side != 0) {
+            var plain = try texture_data.decompress(self.allocator, data);
+            defer plain.deinit(self.allocator);
+            return self.create(device, &plain, srgb);
+        }
+        const limits = capabilities.limits;
+        const largest = if (data.shape == .d3) limits.max_texture_dimension_3d else limits.max_texture_dimension_2d;
+        // A device that reports no limits leaves the check to `createTexture`.
+        if (largest != 0 and @max(data.width, data.height, data.depth) > largest) return error.InvalidTextureSize;
+        if (limits.max_texture_array_layers != 0 and data.layers > limits.max_texture_array_layers) return error.InvalidTextureSize;
+        const texture = try device.createTexture(.{
+            .label = "texture",
+            .dimension = if (data.shape == .d3) .d3 else .d2,
+            .width = data.width,
+            .height = data.height,
+            .depth_or_layers = data.imageCount(0),
+            .mip_levels = data.level_count,
+            .format = format,
+            .usage = .{ .texture_binding = true, .copy_dst = true, .copy_src = true },
+        });
+        errdefer device.destroyTexture(texture);
+        for (0..data.level_count) |i| {
+            const index: u32 = @intCast(i);
+            const size = data.levelSize(index);
+            try device.writeTexture(.{ .texture = texture, .mip_level = index }, data.level(index), .{}, .{ .width = size[0], .height = size[1], .depth_or_layers = data.imageCount(index) });
+        }
+        return self.adopt(device, texture, .{
+            .width = data.width,
+            .height = data.height,
+            .format = format,
+            .mip_levels = data.level_count,
+            .shape = data.shape,
+            .layers = data.imageCount(0),
+        });
+    }
+
+    /// Everything about an `Entry` but its handles.
+    const Info = struct {
+        width: u32,
+        height: u32,
+        format: gpu.TextureFormat,
+        mip_levels: u32,
+        shape: texture_data.Shape = .d2,
+        layers: u32 = 1,
+    };
+
+    /// Creates the default view of `texture` and registers both. On failure the caller still owns `texture`.
+    fn adopt(self: *TextureStore, device: gpu.GpuDevice, texture: gpu.TextureHandle, info: Info) !TextureId {
+        const view = try device.createTextureView(.{
+            .texture = texture,
+            .dimension = switch (info.shape) {
+                .d2 => .d2,
+                .d2_array => .d2_array,
+                .cube => .cube,
+                .cube_array => .cube_array,
+                .d3 => .d3,
+            },
+        });
         errdefer device.destroyTextureView(view);
         const id: TextureId = @bitCast(texture);
         // Ids are generational handles, so a destroyed id never comes back, and Zig's hash map keeps a tombstone per
@@ -137,7 +232,16 @@ pub const TextureStore = struct {
             self.entries.rehash(std.hash_map.AutoContext(TextureId){});
             self.tombstones = 0;
         }
-        self.entries.putAssumeCapacity(id, .{ .texture = texture, .view = view, .width = width, .height = height, .format = format, .mip_levels = levels });
+        self.entries.putAssumeCapacity(id, .{
+            .texture = texture,
+            .view = view,
+            .width = info.width,
+            .height = info.height,
+            .format = info.format,
+            .mip_levels = info.mip_levels,
+            .shape = info.shape,
+            .layers = info.layers,
+        });
         return id;
     }
 
