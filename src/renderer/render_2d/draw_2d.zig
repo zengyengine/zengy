@@ -114,6 +114,18 @@ test {
     _ = tessellate;
 }
 
+test "a consumer selects the unicode fixture through registerFont and font_id" {
+    const text_mod = @import("text");
+    var r2d = try Renderer2D.init(std.testing.allocator);
+    defer r2d.deinit();
+    const arabic = "ب١";
+    const fira_w = r2d.measureTextWidth(arabic, 2.0);
+    try r2d.registerFont(1, text_mod.UNICODE_FIXTURE);
+    const fixture_w = r2d.measureTextWidthWithFont(1, arabic, 2.0);
+    try std.testing.expect(fixture_w != fira_w);
+    try std.testing.expectEqual(fira_w, r2d.measureTextWidthWithFont(0, arabic, 2.0));
+}
+
 test "Renderer2D: two distinct TTF fonts (font_id = 0 and 1) produce distinct TextureSlot batches" {
     const text_mod = @import("text");
     var r2d = try Renderer2D.init(std.testing.allocator);

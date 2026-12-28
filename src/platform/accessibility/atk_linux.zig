@@ -43,9 +43,17 @@ extern fn zengy_a11y_poll(out: *Action) c_int;
 extern fn zengy_a11y_client_activate(app_name: [*:0]const u8, node_name: [*:0]const u8) c_int;
 extern fn zengy_a11y_client_set_value(app_name: [*:0]const u8, node_name: [*:0]const u8, value: f64) c_int;
 
-/// Starts the AT-SPI bridge. Errors: `Unavailable` when the bus or bridge cannot start.
+extern fn zengy_a11y_native_window() c_ulong;
+
+/// Starts the AT-SPI bridge and, when a display is available, opens the published window.
+/// Errors: `Unavailable` when the bus or bridge cannot start.
 pub fn start() !void {
     if (zengy_a11y_start() != 0) return error.Unavailable;
+}
+
+/// Native window id published for the screen reader, or 0 when no display opened a window.
+pub fn nativeWindow() u64 {
+    return zengy_a11y_native_window();
 }
 
 /// Stops the bridge and drops the published tree.

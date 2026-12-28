@@ -447,6 +447,7 @@ test "unicode fixture draws Arabic, Devanagari, combining marks, and composed em
     try testing.expect(atlas.glyph(0x1F468) != atlas.glyph('?'));
     try testing.expect(atlas.glyph(0x1F469) != atlas.glyph('?'));
     try testing.expect(atlas.glyph(0x1F467) != atlas.glyph('?'));
+    try testing.expect(atlas.hasGlyph(text.ttf_atlas.composed_family_codepoint));
     try testing.expect(glyphHasInk(&atlas, 0x0628));
     try testing.expect(glyphHasInk(&atlas, beh_initial));
     try testing.expect(glyphHasInk(&atlas, 0x0661));
@@ -456,6 +457,7 @@ test "unicode fixture draws Arabic, Devanagari, combining marks, and composed em
     try testing.expect(glyphHasInk(&atlas, 0x1F468));
     try testing.expect(glyphHasInk(&atlas, 0x1F469));
     try testing.expect(glyphHasInk(&atlas, 0x1F467));
+    try testing.expect(glyphHasInk(&atlas, text.ttf_atlas.composed_family_codepoint));
 
     const arabic = "ب١";
     var quads: std.ArrayList(text.TextQuad) = .empty;
@@ -466,12 +468,19 @@ test "unicode fixture draws Arabic, Devanagari, combining marks, and composed em
     var layout = try atlas.layoutText(testing.allocator, "e\u{0301}", 16.0);
     defer layout.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), layout.clusters.len);
-    const family = "👨\u{200D}👩\u{200D}👧";
+    const family = text.ttf_atlas.family_sequence;
     try testing.expectEqual(family.len, text.clusters.nextGrapheme(family, 0));
+    var family_layout = try atlas.layoutText(testing.allocator, family, 16.0);
+    defer family_layout.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), family_layout.glyphs.len);
+    try testing.expectEqual(text.ttf_atlas.composed_family_codepoint, family_layout.glyphs[0].codepoint);
+    try testing.expectEqual(family.len, family_layout.clusters[0].byte_end);
     var emoji_quads: std.ArrayList(text.TextQuad) = .empty;
     defer emoji_quads.deinit(testing.allocator);
     try atlas.emitTextQuads(testing.allocator, &emoji_quads, 0, 0, family, 16.0, .{ .r = 1, .g = 1, .b = 1, .a = 1 });
-    try testing.expect(emoji_quads.items.len >= 3);
+    try testing.expectEqual(@as(usize, 1), emoji_quads.items.len);
+    try testing.expect(!fira.hasGlyph(0x0628));
+    try testing.expect(atlas.hasGlyph(0x0628));
 }
 
 test "TrueType cursor treats a combining mark as part of its base" {

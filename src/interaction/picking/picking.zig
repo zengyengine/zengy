@@ -237,6 +237,8 @@ pub const Pickable2D = struct {
 
 /// CPU sprite image used by 2D picking. `pixels` is borrowed RGBA8 of the whole atlas.
 /// `retained_alpha` is one byte per texel and stays valid after `pixels` is discarded.
+/// Copy the same `uv_min`/`uv_max` the sprite draws, including swapped UVs for a flip.
+/// `flip_x`/`flip_y` mirror the sample after that UV mapping.
 pub const SpriteAlpha = struct {
     width: u32,
     height: u32,
@@ -248,6 +250,18 @@ pub const SpriteAlpha = struct {
     flip_x: bool = false,
     flip_y: bool = false,
 };
+
+/// Atlas sample for a drawn sprite. `uv_min` and `uv_max` are the UVs extraction queues for drawing.
+pub fn spriteAlphaFromDrawnUvs(width: u32, height: u32, pixels: []const u8, retained_alpha: []const u8, uv_min: [2]f32, uv_max: [2]f32) SpriteAlpha {
+    return .{
+        .width = width,
+        .height = height,
+        .pixels = pixels,
+        .retained_alpha = retained_alpha,
+        .uv_min = uv_min,
+        .uv_max = uv_max,
+    };
+}
 
 /// CPU alpha image used by 2D picking. `pixels` is tightly packed RGBA8 and is borrowed.
 pub const AlphaMask = struct {

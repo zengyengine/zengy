@@ -484,6 +484,41 @@ test "a sprite hole hits the object behind, including atlas UVs, flip, and disca
     try testing.expectEqual(front, (try svc.pickTop(&app.world, &app.resources, .{ 15, 10 })).?.entity);
 }
 
+test "a flipped atlas sprite is picked from the same UVs the renderer draws" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try initPickingApp(&app);
+    const svc = app.resources.get(picking.PickingService).?;
+
+    const behind = try app.world.spawn();
+    try app.world.set(behind, picking.Pickable2D, .{ .center = .{ 10, 10 }, .half_extents = .{ 10, 10 }, .z_order = 0 });
+
+    // 4x1 atlas. The unflipped leaf occupies the right half: hole, then opaque.
+    var pixels = [_]u8{
+        0, 0, 0, 255,
+        0, 0, 0, 255,
+        255, 255, 255, 0,
+        255, 255, 255, 255,
+    };
+    var retained = [_]u8{ 255, 255, 0, 255 };
+    // Drawn flip: queueSprites copies uv_min to the left edge, so swapping UVs mirrors the sprite.
+    const drawn_uv_min = [2]f32{ 1, 0 };
+    const drawn_uv_max = [2]f32{ 0.5, 1 };
+    const front = try app.world.spawn();
+    try app.world.set(front, picking.Pickable2D, .{
+        .center = .{ 10, 10 },
+        .half_extents = .{ 10, 10 },
+        .z_order = 1,
+        .sprite = picking.spriteAlphaFromDrawnUvs(4, 1, &pixels, &retained, drawn_uv_min, drawn_uv_max),
+    });
+    try testing.expectEqual(front, (try svc.pickTop(&app.world, &app.resources, .{ 5, 10 })).?.entity);
+    try testing.expectEqual(behind, (try svc.pickTop(&app.world, &app.resources, .{ 15, 10 })).?.entity);
+
+    app.world.get(front, picking.Pickable2D).?.sprite.?.pixels = &.{};
+    try testing.expectEqual(front, (try svc.pickTop(&app.world, &app.resources, .{ 5, 10 })).?.entity);
+    try testing.expectEqual(behind, (try svc.pickTop(&app.world, &app.resources, .{ 15, 10 })).?.entity);
+}
+
 test "a transparent hole hits the object behind, including after the mask pixels are discarded" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();

@@ -3,7 +3,8 @@
 //! Bakes an embedded TTF font (such as `FiraSans-Regular.ttf`) into an RGBA8
 //! alpha-masked glyph atlas using `stb_truetype` with proportional advances. Layout walks Unicode code points
 //! independently for glyph lookup. Layout clusters graphemes, shapes the Arabic letters in `clusters.zig`,
-//! and reorders right-to-left runs. Kerning and a full shaping library stay with an optional `LayoutProvider`.
+//! composes the ZWJ family sequence when the font bakes that composed glyph, and reorders right-to-left runs.
+//! Kerning and a full shaping library stay with an optional `LayoutProvider`.
 
 const std = @import("std");
 const graphics = @import("graphics");
@@ -83,7 +84,7 @@ pub const extra_codepoints: [extra_count]c_int = blk: {
 const extra_count: usize = (0x180 - 0xA0) + 10 + (0x3CA - 0x391) + (0x460 - 0x400);
 
 /// Code points baked for international text: combining marks, Arabic and Arabic presentation forms,
-/// Devanagari, the zero-width joiner, and the emoji used by the composed-emoji check.
+/// Devanagari, the zero-width joiner, the composed family glyph, and the emoji used by the composed-emoji check.
 /// A font that lacks a code point leaves that slot empty, and `glyph` falls back to `?`.
 pub const unicode_codepoints: [unicode_count]c_int = blk: {
     @setEvalBranchQuota(20_000);
@@ -103,6 +104,9 @@ pub const unicode_codepoints: [unicode_count]c_int = blk: {
     }
     out[n] = 0x200D;
     n += 1;
+    // Private-use glyph the unicode fixture uses for 👨‍👩👧. Sorted with the other international code points.
+    out[n] = composed_family_codepoint;
+    n += 1;
     for (0xFE70..0xFF00) |c| {
         out[n] = @intCast(c);
         n += 1;
@@ -115,13 +119,20 @@ pub const unicode_codepoints: [unicode_count]c_int = blk: {
     for (1..n) |i| std.debug.assert(out[i - 1] < out[i]);
     break :blk out;
 };
-const unicode_count: usize = (0x0370 - 0x0300) + (0x0700 - 0x0600) + (0x0980 - 0x0900) + 1 + (0xFF00 - 0xFE70) + 4;
+const unicode_count: usize = (0x0370 - 0x0300) + (0x0700 - 0x0600) + (0x0980 - 0x0900) + 2 + (0xFF00 - 0xFE70) + 4;
+
+/// UTF-8 ZWJ family the audit draws as one composed emoji.
+pub const family_sequence = "👨\u{200D}👩\u{200D}👧";
+/// Code point baked for `family_sequence` when the font contains that composed glyph.
+pub const composed_family_codepoint: u21 = 0xE000;
 
 /// Embedded Fira Sans Regular TTF bytes (SIL Open Font License 1.1).
 pub const FIRA_SANS_REGULAR: []const u8 = @embedFile("assets/fonts/FiraSans-Regular.ttf");
 
-/// Outline fixture with Arabic, Arabic presentation forms, Devanagari, a combining mark, and emoji.
+/// Outline fixture with Arabic, Arabic presentation forms, Devanagari, a combining mark, emoji,
+/// and the composed family glyph at `composed_family_codepoint`.
 /// The in-tree baker draws these code points from this font. `FIRA_SANS_REGULAR` does not contain them.
+/// A consumer selects this font with `Renderer2D.registerFont` and a non-zero `font_id`. Font 0 stays Fira Sans.
 pub const UNICODE_FIXTURE: []const u8 = @embedFile("assets/fonts/ZengyUnicodeFixture.ttf");
 
 /// Embedded official Lucide Icons TTF bytes (ISC License).
@@ -235,6 +246,13 @@ pub const TtfAtlas = struct {
             if (self.unicode[i].xadvance >= 0) return &self.unicode[i];
         }
         return &self.chars['?' - 32];
+    }
+
+    /// True when `cp` baked a glyph from this font. A missing code point falls back to `?`.
+    pub fn hasGlyph(self: *const TtfAtlas, cp: u21) bool {
+        const drawn = self.glyph(cp);
+        const missing = &self.chars['?' - 32];
+        return drawn.xadvance >= 0 and (drawn.x0 != missing.x0 or drawn.y0 != missing.y0 or drawn.x1 != missing.x1 or drawn.y1 != missing.y1 or cp == '?');
     }
 
     /// Bakes the instance selected by `axes`. A font without `fvar`/`gvar`, or a request that
@@ -559,6 +577,28 @@ pub const TtfAtlas = struct {
             const cluster_index = cluster_list.items.len;
             const cluster_x = pen_x;
             var cluster_advance: f32 = 0;
+            if (std.mem.eql(u8, text[i..cluster_end], family_sequence) and self.hasGlyph(composed_family_codepoint)) {
+                const advance = self.glyph(composed_family_codepoint).xadvance * s;
+                const y = line * target_px_h * line_spacing;
+                try glyphs.append(allocator, .{
+                    .codepoint = composed_family_codepoint,
+                    .byte_index = i,
+                    .x = cluster_x,
+                    .y = y,
+                    .advance = advance,
+                    .cluster = cluster_index,
+                });
+                try cluster_list.append(allocator, .{
+                    .byte_start = i,
+                    .byte_end = cluster_end,
+                    .x = cluster_x,
+                    .y = y,
+                    .advance = advance,
+                });
+                pen_x += advance;
+                i = cluster_end;
+                continue;
+            }
             var prev_letter: ?u21 = null;
             if (i > 0) {
                 var back = clusters.prevGrapheme(text, i);

@@ -1040,6 +1040,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         a11y_mod.linkSystemLibrary("atspi", .{});
         a11y_mod.linkSystemLibrary("gobject-2.0", .{});
         a11y_mod.linkSystemLibrary("glib-2.0", .{});
+        a11y_mod.linkSystemLibrary("X11", .{});
         const a11y_test_mod = b.createModule(.{
             .root_source_file = b.path("src/platform/accessibility/tests/atk_linux_tests.zig"),
             .target = target,
@@ -1051,6 +1052,29 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         a11y_test_mod.addImport("a11y_linux", a11y_mod);
         const a11y_tests = b.addTest(.{ .root_module = a11y_test_mod });
         platform_tests_step.dependOn(&b.addRunArtifact(a11y_tests).step);
+    }
+    // Windows UI Automation bridge. Core never imports this adapter.
+    if (target.result.os.tag == .windows) {
+        const uia_mod = b.createModule(.{
+            .root_source_file = b.path("src/platform/accessibility/uia_windows.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        uia_mod.addCSourceFile(.{ .file = b.path("src/platform/accessibility/uia_windows.c"), .flags = &.{"-std=c11"} });
+        uia_mod.linkSystemLibrary("uiautomationcore", .{});
+        uia_mod.linkSystemLibrary("ole32", .{});
+        uia_mod.linkSystemLibrary("oleaut32", .{});
+        uia_mod.linkSystemLibrary("user32", .{});
+        const uia_test_mod = b.createModule(.{
+            .root_source_file = b.path("src/platform/accessibility/tests/uia_windows_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        uia_test_mod.addImport("a11y_windows", uia_mod);
+        const uia_tests = b.addTest(.{ .root_module = uia_test_mod });
+        platform_tests_step.dependOn(&b.addRunArtifact(uia_tests).step);
     }
     addModuleTest(b, core_tests_step, "src/core/state/tests/state_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },

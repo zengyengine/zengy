@@ -809,6 +809,25 @@ test "textured quad emits two triangles covering the rectangle" {
     try testing.expectEqual(@as(f32, 60), max_y);
 }
 
+test "swapped UVs put the atlas right edge on the left of the quad" {
+    var list: std.ArrayList(Vertex2DTextured) = .empty;
+    defer list.deinit(testing.allocator);
+    try appendTexturedQuadVertices(&list, testing.allocator, .{
+        .x = 0,
+        .y = 0,
+        .width = 10,
+        .height = 10,
+        .u0 = 1,
+        .v0 = 0,
+        .u1 = 0.5,
+        .v1 = 1,
+    });
+    try testing.expectEqual(@as(f32, 0), list.items[0].x);
+    try testing.expectEqual(@as(f32, 1), list.items[0].u);
+    try testing.expectEqual(@as(f32, 10), list.items[1].x);
+    try testing.expectEqual(@as(f32, 0.5), list.items[1].u);
+}
+
 test "rotated quad keeps its center" {
     var list: std.ArrayList(Vertex2DTextured) = .empty;
     defer list.deinit(testing.allocator);

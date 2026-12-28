@@ -19,6 +19,9 @@ pub const Sprite = struct {
     height: f32 = 64.0,
     color: graphics.Color = .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 },
     texture_id: u64 = 0,
+    /// Atlas rectangle. The left edge samples `uv_min` and the right edge samples `uv_max`.
+    /// Swap `uv_min[0]` with `uv_max[0]` to flip horizontally, or the vertical pair to flip vertically.
+    /// A negative `Transform2D` scale does not flip: extraction uses the absolute scale and copies these UVs.
     uv_min: [2]f32 = .{ 0.0, 0.0 },
     uv_max: [2]f32 = .{ 1.0, 1.0 },
     layer: i32 = 0,

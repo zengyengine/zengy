@@ -125,3 +125,33 @@ test "render_2d carries the sprite material and groups equal materials of one te
     try testing.expectEqual(@as(f32, 2), items[3].material_params[0]);
     try testing.expectEqual(@as(f32, 0.5), items[2].material_tint.r);
 }
+
+test "render_2d draws a flipped sprite by swapped UVs and ignores negative scale" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(scene.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_2d.module());
+    try app.initialize();
+
+    const cam_e = try app.world.spawn();
+    try app.world.set(cam_e, camera.Camera, .{});
+    try app.world.set(cam_e, camera.CameraPose, .{});
+    try app.world.set(cam_e, camera.Projection, .{ .orthographic = .{ .scale = 1.0 } });
+
+    const flipped = try app.world.spawn();
+    try app.world.set(flipped, scene.Transform2D, .{ .scale_x = -1, .scale_y = 1 });
+    try app.world.set(flipped, render_2d.Sprite, .{
+        .width = 20,
+        .height = 10,
+        .uv_min = .{ 1, 0 },
+        .uv_max = .{ 0.5, 1 },
+    });
+    try app.tick(0.016);
+    const item = app.resources.get(render_2d.Render2DFrame).?.items.items[0];
+    try testing.expectEqual(@as(f32, 20), item.screen_w);
+    try testing.expectEqual(@as(f32, 1), item.uv_min[0]);
+    try testing.expectEqual(@as(f32, 0.5), item.uv_max[0]);
+}

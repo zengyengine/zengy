@@ -151,6 +151,8 @@ pub const Renderer2D = struct {
     }
 
     /// Registers an additional TTF font atlas under `id` (`id == 0` is reserved for built-in Fira Sans).
+    /// Text and UI select that atlas with `font_id`. An unknown id falls back to Fira Sans.
+    /// Arabic, Devanagari, and the composed family draw only when the registered font contains those glyphs.
     pub fn registerFont(self: *Renderer2D, id: u64, ttf_bytes: []const u8) !void {
         try self.registerFontWithAxes(id, ttf_bytes, &.{});
     }
