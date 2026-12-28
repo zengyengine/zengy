@@ -6246,6 +6246,11 @@ pub const PbrRenderer = struct {
                         plugin_cursor += 1;
                     }
                     if (!lit_open) {
+                        // The first lit pass never fills `trans_attachments`. Reopening it with those
+                        // undefined views is an InvalidHandle. Reload the live lit targets instead.
+                        for (0..lit_attachment_count) |ai| {
+                            trans_attachments[ai] = .{ .target = lit_attachments[ai].target, .load = .load };
+                        }
                         try rec.beginRenderPass(.{
                             .label = "pbr lit transparent",
                             .color_attachments = trans_attachments[0..lit_attachment_count],
