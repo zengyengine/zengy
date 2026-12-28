@@ -42,6 +42,8 @@ pub const pipeline_cache = @import("pipeline_cache.zig");
 pub const wesl_library = @import("wesl_library.zig");
 pub const ibl = @import("ibl.zig");
 pub const cluster = @import("cluster.zig");
+/// Plans which instance bytes a backend write must transmit.
+pub const instance_upload = @import("instance_upload.zig");
 
 /// Owner ID used when registering 3D rendering services and components.
 pub const MODULE_OWNER_ID: u64 = 2009;
@@ -1169,6 +1171,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                     .half_extents = decal.half_extents,
                     .color = decal.color,
                     .texture = resolveLightTexture(bridge, decal.texture),
+                    .layers = decal.layers,
                 };
             }
         }

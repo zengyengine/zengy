@@ -9,6 +9,7 @@ const engine = @import("engine");
 const window = @import("window");
 const graphics = @import("graphics");
 const ui_core = @import("ui_core");
+const text = @import("text");
 
 test "UiTree 1000+ nodes layout, hit testing, focus, click action, and paint list" {
     var app = engine.App.init(testing.allocator, .{});
@@ -866,4 +867,26 @@ test "textbox caret and deletion move by grapheme" {
     try testing.expectEqual(@as(usize, "e\u{0301}".len), tree.text_cursor);
     try testing.expect(try tree.handleBackspace());
     try testing.expectEqualStrings("x", tree.nodes.items[tb].text);
+}
+
+test "semantic snapshot uses the same text layout clusters as selection" {
+    var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
+    defer rt.deinit();
+    const label = try rt.tree.createNode(null, .{
+        .id = "title",
+        .kind = .label,
+        .text = "e\u{0301}x",
+        .style = .{ .width = 80, .height = 24 },
+    });
+    _ = label;
+    var snapshot: std.ArrayList(ui_core.accessibility.SemanticNode) = .empty;
+    defer snapshot.deinit(testing.allocator);
+    try ui_core.accessibility.buildSemanticSnapshot(testing.allocator, &rt.tree, &snapshot);
+    try testing.expectEqual(@as(usize, 1), snapshot.items.len);
+    var layout = try text.layoutText(testing.allocator, "e\u{0301}x", 1);
+    defer layout.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, @intCast(layout.clusters.len)), snapshot.items[0].cluster_count);
+    try testing.expectEqual(@as(u32, @intCast(layout.cursorAt(layout.size.width, 0))), snapshot.items[0].caret);
+    try testing.expect(layout.clusters.len < "e\u{0301}x".len);
+    try testing.expectEqualStrings("e\u{0301}x", snapshot.items[0].label);
 }

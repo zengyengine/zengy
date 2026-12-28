@@ -176,6 +176,10 @@ pub const AssetLoadContext = struct {
     source_len: u64 = 0,
     /// When set, `readSourceRange` hashes the bytes the loader actually requested.
     source_hasher: ?*std.hash.Wyhash = null,
+    /// Revision captured on the first ranged read. A later read that sees a different revision fails.
+    source_revision: ?u64 = null,
+    /// True after the first ranged read recorded `source_revision`.
+    source_revision_armed: bool = false,
 
     primary_kind: ?[]u8 = null,
     primary_bytes: ?[]u8 = null,
@@ -262,9 +266,20 @@ pub const AssetLoadContext = struct {
 
     /// Reads `[offset, offset + dest.len)` from the file being loaded.
     /// A streaming loader uses this instead of the `source` slice passed to `load`.
-    /// Errors: `RangeUnsupported` when no source was attached, plus the source's range errors.
-    pub fn readSourceRange(self: *const AssetLoadContext, offset: u64, dest: []u8) !void {
+    /// The first read records the source revision. A later read whose revision differs fails with
+    /// `error.SourceRevisionChanged` so a load does not assemble bytes from two versions of the file.
+    /// Errors: `RangeUnsupported` when no source was attached, `SourceRevisionChanged`, plus the source's range errors.
+    pub fn readSourceRange(self: *AssetLoadContext, offset: u64, dest: []u8) !void {
         const source = self.source orelse return error.RangeUnsupported;
+        if (source.vtable.revision) |revision_fn| {
+            const now = revision_fn(source.context, self.path);
+            if (!self.source_revision_armed) {
+                self.source_revision = now;
+                self.source_revision_armed = true;
+            } else if (now != self.source_revision) {
+                return error.SourceRevisionChanged;
+            }
+        }
         try sources.readRange(source, self.allocator, self.path, offset, dest, null, null);
         if (self.source_hasher) |hasher| hasher.update(dest);
     }

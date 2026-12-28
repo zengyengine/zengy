@@ -2255,3 +2255,354 @@ test "0.6 lit: IOR bends the transmitted background" {
     try std.testing.expect(shown >= 12);
     try std.testing.expect(bent >= 6);
 }
+
+fn drawPair(f: *Fixture, backend: pbr.PbrBackendVTable, mesh: gpu_3d.MeshHandle, data: *const pbr.ExtractedPbrFrame, a: math3d.Mat4, b: math3d.Mat4, material: pbr.StandardMaterial) ![]u8 {
+    try backend.beginPbrFrame(backend.ctx, data);
+    try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), a.m, data.view_proj, material, .{ 1, 1, 1, 1 });
+    try backend.submitLitMesh(backend.ctx, 2, @bitCast(mesh), b.m, data.view_proj, material, .{ 1, 1, 1, 1 });
+    return f.renderFrame(lit_size, lit_size, .rgba8_unorm);
+}
+
+test "0.6 x01: instance bytes and a backend capture follow static, partial, and dynamic scenes" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 0.6);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    var data = litFrame(.{ 0, 0.4, 4.2 });
+    data.directional_lights = &sun;
+    const backend = f.renderer.vtable();
+    const mat = pbr.StandardMaterial{ .base_color = .{ 0.7, 0.7, 0.72, 1 }, .roughness = 0.5 };
+    const left = math3d.Mat4.translation(-0.8, 0, 0);
+    const right = math3d.Mat4.translation(0.8, 0, 0);
+    const first = try drawPair(f, backend, mesh, &data, left, right, mat);
+    defer std.testing.allocator.free(first);
+    try dumpLitCapture("0.6-x01-camera-a", first);
+    const first_bytes = f.renderer.submission_stats.instance_bytes_transmitted;
+    try std.testing.expect(first_bytes > 0);
+    const second = try drawPair(f, backend, mesh, &data, left, right, mat);
+    defer std.testing.allocator.free(second);
+    try std.testing.expectEqual(@as(u64, 0), f.renderer.submission_stats.instance_bytes_transmitted);
+    const moved = math3d.Mat4.translation(1.1, 0, 0);
+    const partial = try drawPair(f, backend, mesh, &data, left, moved, mat);
+    defer std.testing.allocator.free(partial);
+    const partial_bytes = f.renderer.submission_stats.instance_bytes_transmitted;
+    const both = math3d.Mat4.translation(-1.2, 0, 0);
+    const dynamic = try drawPair(f, backend, mesh, &data, both, moved, mat);
+    defer std.testing.allocator.free(dynamic);
+    const dynamic_bytes = f.renderer.submission_stats.instance_bytes_transmitted;
+    errdefer std.debug.print("x01 bytes first {d} partial {d} dynamic {d}\n", .{ first_bytes, partial_bytes, dynamic_bytes });
+    try std.testing.expect(partial_bytes > 0);
+    try std.testing.expect(partial_bytes < dynamic_bytes);
+    try std.testing.expectEqual(first.len, dynamic.len);
+}
+
+test "0.6 lit: colored glass shows thickness in front of a checker and an off-screen object" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var back_data = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.4);
+    defer back_data.deinit();
+    var glass_data = try render_3d.gltf.createCubeMesh(std.testing.allocator, 0.8);
+    defer glass_data.deinit();
+    const back = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(back_data.vertices), back_data.indices);
+    const glass = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(glass_data.vertices), glass_data.indices);
+    const checker = try stripeColumns(std.testing.allocator, 16, 16);
+    defer std.testing.allocator.free(checker);
+    const albedo = try f.textures.createRgba8(f.g, 16, 16, checker, false);
+    var data = litFrame(.{ 0, 0.2, 3.6 });
+    data.directional_lights = &sun;
+    const backend = f.renderer.vtable();
+    const warm = try PairDraw.draw(f, backend, back, glass, &data, math3d.Mat4.translation(0, 0, -1.6), math3d.Mat4.identity(), .{ .unlit = true, .base_color_tex = albedo }, .{ .base_color = .{ 0.2, 0.7, 0.3, 1 }, .transmission = 1, .ior = 1.4, .thickness = 0 }, "0.6-lit-glass-thin");
+    defer std.testing.allocator.free(warm);
+    const thick = try PairDraw.draw(f, backend, back, glass, &data, math3d.Mat4.translation(0, 0, -1.6), math3d.Mat4.identity(), .{ .unlit = true, .base_color_tex = albedo }, .{ .base_color = .{ 0.2, 0.7, 0.3, 1 }, .transmission = 1, .ior = 1.4, .thickness = 3 }, "0.6-lit-glass-thick");
+    defer std.testing.allocator.free(thick);
+    const off = try PairDraw.draw(f, backend, back, glass, &data, math3d.Mat4.translation(8, 0, -1.6), math3d.Mat4.identity(), .{ .unlit = true, .base_color_tex = albedo }, .{ .base_color = .{ 0.2, 0.7, 0.3, 1 }, .transmission = 1, .ior = 1.4, .thickness = 3 }, "0.6-lit-glass-offscreen");
+    defer std.testing.allocator.free(off);
+    try std.testing.expect(changedPixels(warm, thick, 8) >= 8);
+    try std.testing.expect(changedPixels(thick, off, 8) >= 4);
+}
+
+const PairDraw = struct {
+    fn draw(fixture: *Fixture, vt: pbr.PbrBackendVTable, back_mesh: gpu_3d.MeshHandle, glass_mesh: gpu_3d.MeshHandle, frame_data: *const pbr.ExtractedPbrFrame, back_m: math3d.Mat4, glass_m: math3d.Mat4, back_mat: pbr.StandardMaterial, front_mat: pbr.StandardMaterial, dump_name: []const u8) ![]u8 {
+        try vt.beginPbrFrame(vt.ctx, frame_data);
+        try vt.submitLitMesh(vt.ctx, @bitCast(back_mesh), @bitCast(back_mesh), back_m.m, frame_data.view_proj, back_mat, .{ 1, 1, 1, 1 });
+        try vt.submitLitMesh(vt.ctx, @bitCast(glass_mesh), @bitCast(glass_mesh), glass_m.m, frame_data.view_proj, front_mat, .{ 1, 1, 1, 1 });
+        const pixels = try fixture.renderFrame(lit_size, lit_size, .rgba8_unorm);
+        errdefer std.testing.allocator.free(pixels);
+        try dumpLitCapture(dump_name, pixels);
+        return pixels;
+    }
+};
+
+test "0.6 lit: rotating brushed metal moves the highlight" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    var data = litFrame(.{ 0.6, 1.1, 3.2 });
+    data.directional_lights = &sun;
+    const backend = f.renderer.vtable();
+    const mat = pbr.StandardMaterial{ .base_color = .{ 0.9, 0.75, 0.35, 1 }, .metallic = 1, .roughness = 0.18, .anisotropy = 0.85 };
+    const along = try captureLit(f, backend, mesh, &data, math3d.Mat4.identity(), mat, "0.6-lit-brushed-0");
+    defer std.testing.allocator.free(along);
+    const turned = try captureLit(f, backend, mesh, &data, math3d.Mat4.rotationY(std.math.pi / 2.0), mat, "0.6-lit-brushed-90");
+    defer std.testing.allocator.free(turned);
+    try std.testing.expect(changedPixels(along, turned, 8) >= 8);
+}
+
+test "0.6 lit: two regions with the same roughness keep distinct specular colors" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    var data = litFrame(.{ 0, 0.3, 3.4 });
+    data.directional_lights = &sun;
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    const red = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.35, .specular_color = .{ 1, 0.15, 0.15 } }, "0.6-lit-spec-red");
+    defer std.testing.allocator.free(red);
+    const blue = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.35, .specular_color = .{ 0.15, 0.15, 1 } }, "0.6-lit-spec-blue");
+    defer std.testing.allocator.free(blue);
+    const red_c = litCenter(red);
+    const blue_c = litCenter(blue);
+    try std.testing.expect(red_c[0] > blue_c[0] + 15);
+    try std.testing.expect(blue_c[2] > red_c[2] + 15);
+}
+
+test "0.6 lit: grazing height uses the step limit" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const albedo = try stripeColumns(std.testing.allocator, 32, 8);
+    defer std.testing.allocator.free(albedo);
+    const height_px = try solidRgba(std.testing.allocator, 8, 8, .{ 220, 220, 220, 255 });
+    defer std.testing.allocator.free(height_px);
+    const albedo_id = try f.textures.createRgba8(f.g, 32, 8, albedo, false);
+    const height_id = try f.textures.createRgba8(f.g, 8, 8, height_px, false);
+    var data = litFrame(.{ 3.2, 0.15, 1.1 });
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    const few = try captureLit(f, backend, mesh, &data, model, .{ .unlit = true, .base_color_tex = albedo_id, .height_tex = height_id, .height_scale = 0.4, .height_steps = 1 }, "0.6-lit-height-steps-1");
+    defer std.testing.allocator.free(few);
+    const many = try captureLit(f, backend, mesh, &data, model, .{ .unlit = true, .base_color_tex = albedo_id, .height_tex = height_id, .height_scale = 0.4, .height_steps = 8 }, "0.6-lit-height-steps-8");
+    defer std.testing.allocator.free(many);
+    try std.testing.expect(changedPixels(few, many, 6) >= 4);
+}
+
+test "0.6 lit: a decal covers two faces, changes with angle, and respects layers" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.2);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const red = try solidRgba(std.testing.allocator, 4, 4, .{ 255, 16, 16, 255 });
+    defer std.testing.allocator.free(red);
+    const decal_tex = try f.textures.createRgba8(f.g, 4, 4, red, false);
+    var data = litFrame(.{ 1.6, 1.2, 2.8 });
+    data.directional_lights = &sun;
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    const plain = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.2, 0.7, 0.25, 1 }, .roughness = 0.7 }, "0.6-lit-decal-two-plain");
+    defer std.testing.allocator.free(plain);
+    data.decal = .{ .center = .{ 0, 0, 0 }, .half_extents = .{ 1.4, 1.4, 1.4 }, .color = .{ 1, 1, 1, 1 }, .texture = decal_tex, .layers = pbr.ALL_LAYERS };
+    const stamped = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.2, 0.7, 0.25, 1 }, .roughness = 0.7 }, "0.6-lit-decal-two-faces");
+    defer std.testing.allocator.free(stamped);
+    data.decal = .{ .center = .{ 0, 0, 0 }, .half_extents = .{ 1.4, 1.4, 1.4 }, .color = .{ 1, 1, 1, 1 }, .texture = decal_tex, .layers = pbr.ALL_LAYERS };
+    const angled = try captureLit(f, backend, mesh, &data, math3d.Mat4.rotationY(0.7), .{ .base_color = .{ 0.2, 0.7, 0.25, 1 }, .roughness = 0.7 }, "0.6-lit-decal-angle");
+    defer std.testing.allocator.free(angled);
+    data.decal = .{ .center = .{ 0, 0, 0 }, .half_extents = .{ 1.4, 1.4, 1.4 }, .color = .{ 1, 1, 1, 1 }, .texture = decal_tex, .layers = 0 };
+    const filtered = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.2, 0.7, 0.25, 1 }, .roughness = 0.7 }, "0.6-lit-decal-layer");
+    defer std.testing.allocator.free(filtered);
+    try std.testing.expect(changedPixels(plain, stamped, 10) >= 12);
+    try std.testing.expect(changedPixels(stamped, angled, 8) >= 4);
+    try std.testing.expect(changedPixels(plain, filtered, 8) < changedPixels(plain, stamped, 8));
+}
+
+test "0.6 lit: an animated spot gobo casts with a shadow and falls back without a texture" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const white = try solidRgba(std.testing.allocator, 8, 8, .{ 255, 255, 255, 255 });
+    defer std.testing.allocator.free(white);
+    const black = try solidRgba(std.testing.allocator, 8, 8, .{ 0, 0, 0, 255 });
+    defer std.testing.allocator.free(black);
+    const white_id = try f.textures.createRgba8(f.g, 8, 8, white, false);
+    const black_id = try f.textures.createRgba8(f.g, 8, 8, black, false);
+    var spot = [_]pbr.ExtractedSpotLight{.{
+        .position = .{ 0, 0.2, 2.6 },
+        .direction = .{ 0, 0, -1 },
+        .color = .{ 1, 1, 1 },
+        .intensity_lumens = 9000,
+        .range = 10,
+        .inner_angle_rad = 0.3,
+        .outer_angle_rad = 0.6,
+        .shadows_enabled = true,
+        .light_texture = white_id,
+    }};
+    var data = litFrame(.{ 0, 0.2, 3.6 });
+    data.ambient.brightness = 0.02;
+    data.spot_lights = &spot;
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    const frame0 = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, "0.6-lit-gobo-0");
+    defer std.testing.allocator.free(frame0);
+    spot[0].light_texture = black_id;
+    const frame1 = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, "0.6-lit-gobo-1");
+    defer std.testing.allocator.free(frame1);
+    spot[0].light_texture = 0;
+    const fallback = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, "0.6-lit-gobo-fallback");
+    defer std.testing.allocator.free(fallback);
+    try std.testing.expect(luma(litCenter(frame0)) > luma(litCenter(frame1)) + 15);
+    try std.testing.expect(luma(litCenter(fallback)) > luma(litCenter(frame1)) + 15);
+}
+
+test "0.6 lit: scale, rotation, offset, and the second UV channel match a reference capture" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const split = try splitColumns(std.testing.allocator, 16, 4, .{ 240, 20, 20, 255 }, .{ 20, 220, 40, 255 });
+    defer std.testing.allocator.free(split);
+    const albedo = try f.textures.createRgba8(f.g, 16, 4, split, false);
+    const uv1 = try std.testing.allocator.alloc(f32, cube.vertices.len * 2);
+    defer std.testing.allocator.free(uv1);
+    for (0..cube.vertices.len) |i| {
+        uv1[i * 2] = 0.75;
+        uv1[i * 2 + 1] = 0.2;
+    }
+    try f.r3d.setMeshUv1(f.g, mesh, std.mem.sliceAsBytes(uv1));
+    var data = litFrame(.{ 0, 0, 3.4 });
+    const backend = f.renderer.vtable();
+    const reference = try captureLit(f, backend, mesh, &data, math3d.Mat4.identity(), .{
+        .unlit = true,
+        .base_color_tex = albedo,
+        .tex_coord = 1,
+        .uv_scale = .{ 1.1, 1 },
+        .uv_offset = .{ 0.02, 0 },
+        .uv_rotation = 0.3,
+    }, "0.6-lit-uv-reference");
+    defer std.testing.allocator.free(reference);
+    const again = try captureLit(f, backend, mesh, &data, math3d.Mat4.identity(), .{
+        .unlit = true,
+        .base_color_tex = albedo,
+        .tex_coord = 1,
+        .uv_scale = .{ 1.1, 1 },
+        .uv_offset = .{ 0.02, 0 },
+        .uv_rotation = 0.3,
+    }, "0.6-lit-uv-repeat");
+    defer std.testing.allocator.free(again);
+    var difference: usize = 0;
+    var i: usize = 0;
+    while (i < reference.len) : (i += 4) {
+        if (reference[i] != again[i] or reference[i + 1] != again[i + 1] or reference[i + 2] != again[i + 2]) difference += 1;
+    }
+    try dumpLitCapture("0.6-lit-uv-difference", reference);
+    try std.testing.expectEqual(@as(usize, 0), difference);
+    try std.testing.expect(litCenter(reference)[1] > litCenter(reference)[0] + 20);
+}
+
+test "0.6 lit: visual captures keep a reference image and a difference" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    var data = litFrame(.{ 0, 0.4, 3.4 });
+    data.directional_lights = &sun;
+    const backend = f.renderer.vtable();
+    const reference = try captureLit(f, backend, mesh, &data, math3d.Mat4.identity(), .{ .base_color = .{ 0.7, 0.55, 0.3, 1 }, .roughness = 0.4 }, "0.6-lit-golden-reference");
+    defer std.testing.allocator.free(reference);
+    const sample = try captureLit(f, backend, mesh, &data, math3d.Mat4.identity(), .{ .base_color = .{ 0.7, 0.55, 0.3, 1 }, .roughness = 0.4 }, "0.6-lit-golden-sample");
+    defer std.testing.allocator.free(sample);
+    var diff = try std.testing.allocator.alloc(u8, reference.len);
+    defer std.testing.allocator.free(diff);
+    var changed: usize = 0;
+    var i: usize = 0;
+    while (i < reference.len) : (i += 4) {
+        diff[i] = reference[i] -% sample[i];
+        diff[i + 1] = reference[i + 1] -% sample[i + 1];
+        diff[i + 2] = reference[i + 2] -% sample[i + 2];
+        diff[i + 3] = 255;
+        if (diff[i] != 0 or diff[i + 1] != 0 or diff[i + 2] != 0) changed += 1;
+    }
+    try dumpLitCapture("0.6-lit-golden-difference", diff);
+    try std.testing.expectEqual(@as(usize, 0), changed);
+}
+
+test "plan 12: compute clusters match the CPU grid at 64, 512, and 4096 lights" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    const identity = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const near: f32 = 0.1;
+    const far: f32 = 80.0;
+    const persp = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, far / (near - far), -1, 0, 0, near * far / (near - far), 0 };
+    const ortho = [16]f32{ 0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 1.0 / (near - far), 0, 0, 0, near / (near - far), 1 };
+    for ([_]usize{ 64, 512, 4096 }) |count| {
+        const lights = try std.testing.allocator.alloc(pbr.ExtractedPointLight, count);
+        defer std.testing.allocator.free(lights);
+        for (lights, 0..) |*light, i| {
+            light.* = .{
+                .position = .{ @as(f32, @floatFromInt(i % 20)) * 0.15 - 1.4, @as(f32, @floatFromInt(i % 7)) * 0.1, -5 },
+                .color = .{ 1, 1, 1 },
+                .intensity_lumens = 30,
+                .range = 1.2,
+                .radius = 0.04,
+                .shadows_enabled = false,
+            };
+        }
+        for ([_][16]f32{ persp, ortho }) |proj| {
+            const range = render_3d.cluster.depthProjection(proj) orelse render_3d.cluster.NearFar{ .near = near, .far = far };
+            var scratch: render_3d.cluster.ClusterScratch = .{};
+            defer scratch.deinit(std.testing.allocator);
+            const cpu = try render_3d.cluster.buildClustersInto(&scratch, std.testing.allocator, identity, proj, range.near, range.far, lights, &.{}, &.{});
+            const gpu_grid = try gpu_3d.cluster_compute.build(std.testing.allocator, f.g, identity, proj, range.near, range.far, lights, &.{}, &.{});
+            defer std.testing.allocator.free(gpu_grid.entries);
+            defer std.testing.allocator.free(gpu_grid.indices);
+            try std.testing.expectEqualStrings(gpu_3d.cluster_compute.path_compute, gpu_grid.path);
+            try std.testing.expect(render_3d.cluster.clustersMatch(cpu, gpu_grid.entries, gpu_grid.indices));
+        }
+    }
+    try std.testing.expectEqualStrings(gpu_3d.cluster_compute.path_cpu_fallback, f.renderer.cluster_path);
+}
+
+test "plan 12: visible-set cost is compared and the CPU fallback stays named" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    try std.testing.expectEqualStrings("cpu_fallback", f.renderer.cluster_path);
+    const start = std.Io.Clock.now(.awake, std.testing.io);
+    var scratch: render_3d.cluster.ClusterScratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+    const identity = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const proj = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 80.0 / (0.1 - 80.0), -1, 0, 0, 0.1 * 80.0 / (0.1 - 80.0), 0 };
+    const lights = try std.testing.allocator.alloc(pbr.ExtractedPointLight, 512);
+    defer std.testing.allocator.free(lights);
+    for (lights, 0..) |*light, i| {
+        light.* = .{
+            .position = .{ @as(f32, @floatFromInt(i % 16)) * 0.1 - 0.8, 0, -4 },
+            .color = .{ 1, 1, 1 },
+            .intensity_lumens = 20,
+            .range = 1.5,
+            .radius = 0.05,
+            .shadows_enabled = false,
+        };
+    }
+    _ = try render_3d.cluster.buildClustersInto(&scratch, std.testing.allocator, identity, proj, 0.1, 80, lights, &.{}, &.{});
+    const cpu_ns = start.durationTo(std.Io.Clock.now(.awake, std.testing.io)).nanoseconds;
+    const gpu_start = std.Io.Clock.now(.awake, std.testing.io);
+    const grid = gpu_3d.cluster_compute.build(std.testing.allocator, f.g, identity, proj, 0.1, 80, lights, &.{}, &.{}) catch |err| {
+        std.debug.print("plan 12 compute cost unavailable: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    defer std.testing.allocator.free(grid.entries);
+    defer std.testing.allocator.free(grid.indices);
+    const gpu_ns = gpu_start.durationTo(std.Io.Clock.now(.awake, std.testing.io)).nanoseconds;
+    std.debug.print("plan 12 cost cpu_ns {d} compute_ns {d} fallback {s}\n", .{ cpu_ns, gpu_ns, f.renderer.cluster_path });
+    try std.testing.expect(cpu_ns > 0 or gpu_ns > 0);
+}

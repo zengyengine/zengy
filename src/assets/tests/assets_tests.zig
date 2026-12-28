@@ -2165,3 +2165,139 @@ test "range reads copy only the requested span and the saver keeps the previous 
     try testing.expectEqualStrings("one", kept);
     try testing.expectError(error.DestinationExists, assets.saver.save(testing.allocator, Write.serialize, &first, .{ .io = testing.io, .path = path }, .keep_existing));
 }
+
+test "a generated mesh is saved to memory and disk, reopened, and kept after a failed write" {
+    const Mesh = struct {
+        positions: [3]f32,
+        indices: [3]u32,
+    };
+    const generated = Mesh{ .positions = .{ 0, 1, 0 }, .indices = .{ 0, 1, 2 } };
+    const Codec = struct {
+        mesh: Mesh,
+        fail: bool = false,
+        fn serialize(ctx: ?*anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.fail) return error.SerializeFailed;
+            const bytes = try allocator.alloc(u8, @sizeOf(Mesh));
+            @memcpy(bytes, std.mem.asBytes(&self.mesh));
+            return bytes;
+        }
+        fn decode(bytes: []const u8) Mesh {
+            var mesh: Mesh = undefined;
+            @memcpy(std.mem.asBytes(&mesh), bytes[0..@sizeOf(Mesh)]);
+            return mesh;
+        }
+    };
+
+    var writer: Codec = .{ .mesh = generated };
+    const memory = try assets.saver.saveMemory(testing.allocator, Codec.serialize, &writer);
+    defer testing.allocator.free(memory);
+    const from_memory = Codec.decode(memory);
+    try testing.expectEqual(generated.positions, from_memory.positions);
+    try testing.expectEqual(generated.indices, from_memory.indices);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &path_buf);
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/mesh.bin", .{path_buf[0..dir_len]});
+    defer testing.allocator.free(path);
+    try assets.saver.save(testing.allocator, Codec.serialize, &writer, .{ .io = testing.io, .path = path }, .replace);
+    const disk = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(64));
+    defer testing.allocator.free(disk);
+    const from_disk = Codec.decode(disk);
+    try testing.expectEqual(generated.positions, from_disk.positions);
+
+    var failed: Codec = .{ .mesh = .{ .positions = .{ 9, 9, 9 }, .indices = .{ 2, 1, 0 } }, .fail = true };
+    try testing.expectError(error.SerializeFailed, assets.saver.save(testing.allocator, Codec.serialize, &failed, .{ .io = testing.io, .path = path }, .replace));
+    const kept = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(64));
+    defer testing.allocator.free(kept);
+    try testing.expectEqualSlices(u8, disk, kept);
+}
+
+test "a ranged load fails when the source revision changes between reads" {
+    const Changing = struct {
+        bytes: []const u8 = "abcdefgh",
+        revision: u64 = 1,
+        reads: u32 = 0,
+
+        fn descriptor(self: *@This()) assets.AssetSourceDescriptor {
+            return .{ .id = "changing", .scheme = "memory", .priority = 100, .vtable = &vtable, .context = @ptrCast(self) };
+        }
+        const vtable = assets.AssetSourceVTable{
+            .read = readImpl,
+            .length = lengthImpl,
+            .read_range = readRangeImpl,
+            .revision = revisionImpl,
+        };
+        fn readImpl(ctx: *anyopaque, allocator: std.mem.Allocator, _: []const u8) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return allocator.dupe(u8, self.bytes);
+        }
+        fn lengthImpl(ctx: *anyopaque, _: []const u8) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.bytes.len;
+        }
+        fn readRangeImpl(ctx: *anyopaque, _: []const u8, offset: u64, dest: []u8, _: ?assets.sources.CancelFn, _: ?*anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.reads += 1;
+            const start: usize = @intCast(offset);
+            @memcpy(dest, self.bytes[start..][0..dest.len]);
+            if (self.reads == 1) self.revision = 2;
+        }
+        fn revisionImpl(ctx: *anyopaque, _: []const u8) ?u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.revision;
+        }
+    };
+
+    var source: Changing = .{};
+    const Host = struct {
+        fn loadUri(_: *anyopaque, _: []const u8) anyerror!assets.AssetHandle {
+            return error.Unsupported;
+        }
+        fn hasTyped(_: *anyopaque, _: assets.AssetHandle, _: u64, _: []const u8) bool {
+            return false;
+        }
+        fn stageBytes(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8) anyerror!assets.AssetHandle {
+            return error.Unsupported;
+        }
+        fn stageTyped(_: *anyopaque, _: []const u8, _: []const u8, _: *anyopaque, _: u64, _: []const u8, _: ?*const fn (std.mem.Allocator, []const u8) anyerror!*anyopaque, _: *const fn (std.mem.Allocator, *anyopaque) void) anyerror!assets.AssetHandle {
+            return error.Unsupported;
+        }
+        fn rollback(_: *anyopaque, _: assets.AssetHandle) void {}
+        fn getBytes(_: *anyopaque, _: assets.AssetHandle) ?[]const u8 {
+            return null;
+        }
+        const vtable = assets.AssetLoadContext.HostVTable{
+            .load_uri = loadUri,
+            .has_typed = hasTyped,
+            .stage_sub_asset_bytes = stageBytes,
+            .stage_sub_asset_typed = stageTyped,
+            .rollback_sub_asset = rollback,
+            .get_bytes = getBytes,
+        };
+    };
+    var host_token: u8 = 0;
+    var ctx = assets.AssetLoadContext{
+        .uri = "memory://pack.bin",
+        .scheme = "memory",
+        .path = "pack.bin",
+        .allocator = testing.allocator,
+        .temp_allocator = testing.allocator,
+        .host_ptr = &host_token,
+        .host_vtable = &Host.vtable,
+        .source = source.descriptor(),
+        .source_len = source.bytes.len,
+    };
+    defer {
+        ctx.staged_dependencies.deinit(ctx.allocator);
+        ctx.staged_sub_assets.deinit(ctx.allocator);
+        ctx.diagnostics.deinit(ctx.allocator);
+    }
+    var first: [2]u8 = undefined;
+    try ctx.readSourceRange(0, &first);
+    try testing.expectEqualStrings("ab", &first);
+    var second: [2]u8 = undefined;
+    try testing.expectError(error.SourceRevisionChanged, ctx.readSourceRange(2, &second));
+}

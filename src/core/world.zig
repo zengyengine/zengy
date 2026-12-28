@@ -2042,6 +2042,12 @@ pub const World = struct {
         self.schema_epoch +%= 1;
     }
 
+    /// Component id registered under `name`, or null when that schema is absent or retired.
+    /// An inspector uses this to assemble a filter without compiling a typed query.
+    pub fn componentTypeIdByName(self: *const World, name: []const u8) ?ComponentTypeId {
+        return self.name_to_type.get(name);
+    }
+
     /// Opens a read-only query over component ids chosen at runtime. The result owns its entity list
     /// and must be released with `deinit`. Iteration fails with `error.QuerySchemaInvalid` when a
     /// named schema is retired or the world's schema epoch no longer matches the plan.

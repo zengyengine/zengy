@@ -22,6 +22,16 @@ pub const ReplacePolicy = enum {
 /// Produces the bytes to store. The returned slice is owned by `allocator`.
 pub const SerializeFn = *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator) anyerror![]u8;
 
+/// Serializes into memory. The caller owns the returned bytes.
+/// A serializer failure leaves no destination to roll back.
+pub fn saveMemory(
+    allocator: std.mem.Allocator,
+    serialize: SerializeFn,
+    serialize_ctx: ?*anyopaque,
+) ![]u8 {
+    return serialize(serialize_ctx, allocator);
+}
+
 /// Serializes, then writes `destination` according to `policy`.
 ///
 /// Errors: `DestinationExists`, `OutOfMemory`, and any serializer or filesystem error. A failure after

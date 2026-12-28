@@ -3363,6 +3363,15 @@ test "extended material defaults keep the previous surface and decals stay local
     try testing.expectApproxEqAbs(@as(f32, 0.5), flat[0], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 0.5), flat[1], 1e-5);
     try testing.expectEqual([2]f32{ 0.25, 0.5 }, render_3d.pbr.parallaxUv(.{ 0.25, 0.5 }, 0.9, 0, .{ 1, 0 }));
+    const grazing = render_3d.pbr.parallaxUvSteps(.{ 0.25, 0.5 }, 0.9, 0.2, .{ 0.9, 0.1 }, 8);
+    const limited = render_3d.pbr.parallaxUvSteps(.{ 0.25, 0.5 }, 0.9, 0.2, .{ 0.9, 0.1 }, 1);
+    try testing.expect(grazing[0] != limited[0]);
+    try testing.expectEqual(@as(f32, 0), render_3d.pbr.decalWeightOnLayers(.{ .layers = 0b0010 }, .{ 0, 0, 0 }, 0b0001));
+    try testing.expect(render_3d.pbr.decalWeightOnLayers(.{ .layers = 0b0010 }, .{ 0, 0, 0 }, 0b0010) > 0);
+    const tinted = render_3d.pbr.applySurfaceExtension(.{ 1, 1, 1 }, .{ .specular_color = .{ 1, 0.2, 0.2 } }, .{ 1, 1, 1 });
+    try testing.expect(tinted[1] < tinted[0]);
+    const thick = render_3d.pbr.applySurfaceExtension(.{ 1, 1, 1 }, .{ .transmission = 1, .thickness = 2, .base_color = .{ 0.2, 0.8, 0.2, 1 } }, .{ 1, 1, 1 });
+    try testing.expect(thick[1] > thick[0]);
     try testing.expectEqual([4]f32{ 0.2, 0.4, 0.6, 1 }, render_3d.pbr.applyDecal(.{ 0.2, 0.4, 0.6, 1 }, .{}, .{ 2, 0, 0 }));
     try testing.expectEqual([4]f32{ 0, 0, 0, 0 }, render_3d.pbr.litFeatureFlags(mat, 0, 0));
     var mapped = mat;
@@ -3673,4 +3682,52 @@ test "a LOD mesh with a non-finite transform does not stop the frame's extractio
         if (draw.entity.index == fine.index and draw.entity.generation == fine.generation) found = true;
     }
     try testing.expect(found);
+}
+
+test "instance bytes differ for a static scene, a partly moving scene, and a fully dynamic scene" {
+    const stride = @sizeOf([4]f32);
+    var previous: [stride * 3]u8 = @splat(3);
+    const static_plan = try render_3d.instance_upload.plan(testing.allocator, &previous, &previous, stride);
+    defer testing.allocator.free(static_plan.spans);
+    var partial = previous;
+    partial[stride] = 8;
+    const partial_plan = try render_3d.instance_upload.plan(testing.allocator, &previous, &partial, stride);
+    defer testing.allocator.free(partial_plan.spans);
+    var dynamic: [stride * 3]u8 = @splat(9);
+    const dynamic_plan = try render_3d.instance_upload.plan(testing.allocator, &previous, &dynamic, stride);
+    defer testing.allocator.free(dynamic_plan.spans);
+    try testing.expectEqual(@as(u64, 0), static_plan.bytes);
+    try testing.expectEqual(@as(u64, stride), partial_plan.bytes);
+    try testing.expectEqual(@as(u64, dynamic.len), dynamic_plan.bytes);
+}
+
+test "CPU clusters accept 64, 512, and 4096 lights and an orthographic camera" {
+    const identity = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const near: f32 = 0.1;
+    const far: f32 = 100.0;
+    const persp = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, far / (near - far), -1, 0, 0, near * far / (near - far), 0 };
+    // Orthographic [0, 1] depth. depthProjection must recover a finite range.
+    const ortho = [16]f32{ 0.2, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 1.0 / (near - far), 0, 0, 0, near / (near - far), 1 };
+    const ortho_range = render_3d.cluster.depthProjection(ortho).?;
+    try testing.expect(ortho_range.orthographic);
+    for ([_]usize{ 64, 512, 4096 }) |count| {
+        const lights = try testing.allocator.alloc(render_3d.pbr.ExtractedPointLight, count);
+        defer testing.allocator.free(lights);
+        for (lights, 0..) |*light, i| {
+            light.* = .{
+                .position = .{ @as(f32, @floatFromInt(i % 16)) * 0.2 - 1.5, 0, -4 },
+                .color = .{ 1, 1, 1 },
+                .intensity_lumens = 40,
+                .range = 1.5,
+                .radius = 0.05,
+                .shadows_enabled = false,
+            };
+        }
+        var scratch: render_3d.cluster.ClusterScratch = .{};
+        defer scratch.deinit(testing.allocator);
+        const view = try render_3d.cluster.buildClustersInto(&scratch, testing.allocator, identity, persp, near, far, lights, &.{}, &.{});
+        try testing.expectEqual(render_3d.cluster.CLUSTER_COUNT, view.entries.len);
+        const ortho_view = try render_3d.cluster.buildClustersInto(&scratch, testing.allocator, identity, ortho, ortho_range.near, ortho_range.far, lights, &.{}, &.{});
+        try testing.expectEqual(render_3d.cluster.CLUSTER_COUNT, ortho_view.entries.len);
+    }
 }

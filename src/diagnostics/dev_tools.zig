@@ -66,6 +66,15 @@ pub const FrameTimingSnapshot = struct {
     }
 };
 
+/// Cameras whose submission counters are kept for one frame export.
+pub const MAX_CAMERA_SUBMISSIONS: usize = 8;
+
+/// One camera's latest lit-pass submission. `camera_key` is the renderer view key.
+pub const CameraSubmission = struct {
+    camera_key: u64 = 0,
+    stats: FrameSubmissionStats = .{},
+};
+
 /// Most recent CPU-side renderer submission counters for the active GPU backend.
 pub const FrameSubmissionStats = struct {
     /// Objects queued for the visible lit pass.
@@ -86,6 +95,8 @@ pub const FrameSubmissionStats = struct {
     culling_execution_mode: u8 = 0,
     /// Why the effective mode is CPU fallback. `1` is feature disabled.
     culling_fallback_reason: u8 = 1,
+    /// Camera view key of this submission. Zero when the frame has no camera key.
+    camera_key: u64 = 0,
 };
 
 /// Collects per-pass timings and rolling frame-time metrics.
@@ -99,11 +110,36 @@ pub const FrameProfilerService = struct {
     latest_snapshot: FrameTimingSnapshot = .{},
     /// Submission counters for the most recently recorded lit pass.
     submission: FrameSubmissionStats = .{},
+    /// Latest submission of each camera, in the order the cameras were recorded.
+    cameras: [MAX_CAMERA_SUBMISSIONS]CameraSubmission = @splat(.{}),
+    /// Number of valid entries in `cameras`.
+    camera_count: usize = 0,
     history: [HISTORY_CAP]f64 = @splat(0.0),
     history_head: usize = 0,
     history_len: usize = 0,
     ema_total_ms: f64 = 0.0,
     ema_by_category: [@typeInfo(PassCategory).@"enum".field_names.len]f64 = @splat(0.0),
+
+    /// Records `stats` for `camera_key`. A repeated key replaces that camera. Extra cameras past the cap are dropped.
+    pub fn recordCameraSubmission(self: *FrameProfilerService, camera_key: u64, stats: FrameSubmissionStats) void {
+        for (self.cameras[0..self.camera_count]) |*slot| {
+            if (slot.camera_key == camera_key) {
+                slot.stats = stats;
+                return;
+            }
+        }
+        if (self.camera_count >= MAX_CAMERA_SUBMISSIONS) return;
+        self.cameras[self.camera_count] = .{ .camera_key = camera_key, .stats = stats };
+        self.camera_count += 1;
+    }
+
+    /// Latest submission for `camera_key`, or null when that camera has not been recorded.
+    pub fn cameraSubmission(self: *const FrameProfilerService, camera_key: u64) ?FrameSubmissionStats {
+        for (self.cameras[0..self.camera_count]) |slot| {
+            if (slot.camera_key == camera_key) return slot.stats;
+        }
+        return null;
+    }
 
     /// Starts a new profiling frame at `now_ns`.
     pub fn beginFrame(self: *FrameProfilerService, now_ns: u64) void {
@@ -291,6 +327,27 @@ fn stopModule(raw_app: *anyopaque) void {
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
     _ = app.resources.remove(FrameProfilerService);
 }
+
+/// On-screen performance panel. An external consumer toggles it with `toggleKey` and reads `visible`.
+/// The panel does not expose renderer internals.
+pub const PerformancePanel = struct {
+    /// Whether the panel is shown.
+    visible: bool = false,
+    /// Key that toggles the panel. The default is F3.
+    toggle_key: []const u8 = "F3",
+
+    /// Shows the panel when it is hidden, and hides it when it is shown.
+    pub fn toggle(self: *PerformancePanel) void {
+        self.visible = !self.visible;
+    }
+
+    /// Toggles when `key` matches `toggle_key`. Returns whether the panel changed.
+    pub fn toggleKey(self: *PerformancePanel, key: []const u8) bool {
+        if (!std.mem.eql(u8, key, self.toggle_key)) return false;
+        self.toggle();
+        return true;
+    }
+};
 
 /// Returns the `official.dev_tools` module descriptor.
 pub fn module() engine.Module {

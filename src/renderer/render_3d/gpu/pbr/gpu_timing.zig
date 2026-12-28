@@ -33,6 +33,8 @@ pub const SubmissionStats = struct {
     culling_execution_mode: u8 = 0,
     /// Why the effective mode is CPU fallback. `1` is feature disabled. See `culling_contracts.FallbackReason`.
     culling_fallback_reason: u8 = 1,
+    /// Camera view key of this submission. Zero when the frame has no camera key.
+    camera_key: u64 = 0,
 };
 
 /// Receives one completed frame of GPU timings. `frame_ns` is the wall-clock frame interval.

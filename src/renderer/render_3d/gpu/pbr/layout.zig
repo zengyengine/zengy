@@ -96,8 +96,11 @@ pub const PbrFragUniforms = extern struct {
     decal_center: [4]f32 = .{ 0, 0, 0, 0 },
     /// xyz decal half extents, w 1 when a decal is present.
     decal_extents: [4]f32 = .{ 0.5, 0.5, 0.5, 0 },
-    /// x IOR. y is 1 when the lit pass bound the scene-color copy. Defaults keep the previous shading.
-    surface_ior: [4]f32 = .{ 1.5, 0, 0, 0 },
+    /// x IOR. y is 1 when the lit pass bound the scene-color copy. z is glass thickness. w is the height step limit.
+    /// Defaults keep the previous shading.
+    surface_ior: [4]f32 = .{ 1.5, 0, 0, 8 },
+    /// xyz specular color, w decal layer mask bits stored as the integer mask. White and all layers keep the previous result.
+    specular_color: [4]f32 = .{ 1, 1, 1, @floatFromInt(pbr.ALL_LAYERS) },
 };
 
 pub const SsaoParams = extern struct {

@@ -308,6 +308,28 @@ pub const Registry = struct {
     }
 };
 
+/// Runtime filter an inspector builds from component names, without compiling a typed query.
+pub const InspectorFilter = struct {
+    /// Registered component names, in the order the inspector selected them.
+    names: []const []const u8,
+};
+
+/// Resolves `filter.names` to component ids and opens a read-only dynamic query.
+/// Errors: `ComponentNotRegistered` when a name is missing, plus the errors of `World.dynamicQuery`.
+pub fn openInspectorQuery(
+    world: *world_mod.World,
+    allocator: std.mem.Allocator,
+    filter: InspectorFilter,
+) !world_mod.DynamicQuery {
+    if (filter.names.len == 0) return error.EmptyDynamicQuery;
+    const ids = try allocator.alloc(world_mod.ComponentTypeId, filter.names.len);
+    defer allocator.free(ids);
+    for (filter.names, ids) |name, *id| {
+        id.* = world.componentTypeIdByName(name) orelse return error.ComponentNotRegistered;
+    }
+    return world.dynamicQuery(allocator, ids);
+}
+
 fn entityOf(target: Target) world_mod.EntityHandle {
     return switch (target) {
         .component => |c| c.entity,

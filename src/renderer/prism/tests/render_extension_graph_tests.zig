@@ -4,6 +4,7 @@ const std = @import("std");
 const engine = @import("engine");
 const graphics = @import("graphics");
 const prism = @import("prism");
+const render_3d = @import("render_3d");
 
 const gpu = graphics.gpu;
 const testing = std.testing;
@@ -15,6 +16,7 @@ const FakeDevice = struct {
     destroyed: u32 = 0,
     modules: u32 = 0,
     readback_ready: bool = false,
+    readback_cancelled: bool = false,
 
     fn device(self: *FakeDevice) gpu.GpuDevice {
         return .{ .ctx = self, .vtable = &vtable };
@@ -29,7 +31,7 @@ const FakeDevice = struct {
         v.destroy_render_pipeline = destroyRenderPipeline;
         v.begin_readback = beginReadback;
         v.poll_readback = pollReadback;
-        v.cancel_readback = null;
+        v.cancel_readback = cancelReadback;
         v.poll = poll;
         v.now_ns = null;
         break :blk v;
@@ -64,7 +66,12 @@ const FakeDevice = struct {
         return handle(ctx, gpu.ReadbackHandle);
     }
     fn pollReadback(ctx: *anyopaque, _: gpu.ReadbackHandle, _: []u8) anyerror!bool {
-        return self_(ctx).readback_ready;
+        const fake = self_(ctx);
+        if (fake.readback_cancelled) return false;
+        return fake.readback_ready;
+    }
+    fn cancelReadback(ctx: *anyopaque, _: gpu.ReadbackHandle) void {
+        self_(ctx).readback_cancelled = true;
     }
     fn poll(_: *anyopaque, _: bool) void {}
 };
@@ -672,4 +679,119 @@ test "destroying a view tells its plugins exactly once" {
     _ = service.extensions.unregisterByOwner(9);
     try testing.expect(service.destroyView(try service.views.createDefaultView(64, 64)));
     try testing.expectEqual(@as(u32, 1), counter.released);
+}
+
+test "WESL diagnostic keeps its origin and recovery keeps the last good pipeline" {
+    var lib = render_3d.shaders.ShaderLibrary.init(testing.allocator);
+    defer lib.deinit();
+    try lib.register("game://broken.wesl", "import missing::{gone};\n");
+    var diag: ?render_3d.shaders.ShaderCompileDiagnostic = null;
+    try testing.expectError(
+        error.ShaderImportNotFound,
+        render_3d.shaders.composeWithDiagnostics(testing.allocator, "game://broken.wesl", lib.asResolver(), .{}, &diag),
+    );
+    try testing.expect(diag != null);
+    try testing.expectEqualStrings("game://broken.wesl", diag.?.uri);
+    try testing.expect(diag.?.line >= 1);
+    testing.allocator.free(diag.?.uri);
+    testing.allocator.free(diag.?.message);
+
+    var fake: FakeDevice = .{};
+    const device = fake.device();
+    var release = DeferredRelease.init(testing.allocator);
+    defer release.deinit();
+    var shaders = prism.ShaderRegistry.init(testing.allocator);
+    defer shaders.deinit();
+    var builds: Builds = .{};
+    const request: prism.shader_registry.PipelineRequest = .{ .shader = "tests.wesl", .ctx = &builds, .build = Builds.build };
+    try shaders.register(4, "tests.wesl", "v1");
+    const first = try shaders.pipeline(request, device, 1, &release);
+    try shaders.update("tests.wesl", "broken");
+    try testing.expectEqual(first, try shaders.pipeline(request, device, 1, &release));
+    try testing.expectEqual(error.GpuValidation, shaders.last_error.?);
+}
+
+test "device loss during a pending upload and readback recreates views and keeps simulation" {
+    var fake: FakeDevice = .{};
+    const device = fake.device();
+    const uploaded = try device.createBuffer(.{ .size = 16, .usage = .{ .copy_dst = true } });
+    const readback = try device.beginReadback(uploaded, 0, 16);
+    var pending: [16]u8 = undefined;
+    try testing.expect(!try device.pollReadback(readback, &pending));
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const entity = try app.world.spawn();
+    try app.initialize();
+    try app.tick(1.0 / 60.0);
+    const before = app.world.entity_count;
+
+    device.cancelReadback(readback);
+    try testing.expect(!try device.pollReadback(readback, &pending));
+    try testing.expect(fake.readback_cancelled);
+    device.destroyBuffer(uploaded);
+    var release = DeferredRelease.init(testing.allocator);
+    defer release.deinit();
+    var shaders = prism.ShaderRegistry.init(testing.allocator);
+    defer shaders.deinit();
+    var builds: Builds = .{};
+    try shaders.register(2, "tests.recover", "v1");
+    const request: prism.shader_registry.PipelineRequest = .{ .shader = "tests.recover", .ctx = &builds, .build = Builds.build };
+    _ = try shaders.pipeline(request, device, 1, &release);
+    shaders.releaseDevice(&release);
+    _ = try shaders.pipeline(request, device, 2, &release);
+    try testing.expect(builds.count >= 2);
+
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(before, app.world.entity_count);
+    try testing.expect(app.world.isAlive(entity));
+
+    // Views are recreated after the pending upload and readback are dropped.
+    var service = prism.PrismService.init(testing.allocator);
+    defer service.deinit();
+    const lost = try service.views.createDefaultView(64, 64);
+    try testing.expect(service.destroyView(lost));
+    const restored = try service.views.createDefaultView(80, 48);
+    try testing.expect(service.destroyView(restored));
+}
+
+test "plan 03 consumer uses two cameras, a resize, a syntax error, unload, and device loss" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(prism.module());
+    try app.registerModule(graphicsModule());
+    try app.initialize();
+    const service = app.resources.get(prism.PrismService).?;
+    const first = try service.views.createDefaultView(64, 64);
+    const second = try service.views.createDefaultView(32, 48);
+    try testing.expect(first.index != second.index or first.generation != second.generation);
+    try testing.expect(service.views.resizeView(first, 80, 40));
+
+    var lib = render_3d.shaders.ShaderLibrary.init(testing.allocator);
+    defer lib.deinit();
+    try lib.register("game://bad.wesl", "import broken::{");
+    try testing.expect(render_3d.shaders.compose(testing.allocator, "game://bad.wesl", lib.asResolver()) catch null == null);
+
+    var fake: FakeDevice = .{};
+    const device = fake.device();
+    var release = DeferredRelease.init(testing.allocator);
+    defer release.deinit();
+    release.live = true;
+    var recorder = gpu.CommandRecorder.init(testing.allocator);
+    defer recorder.deinit();
+    var shaders = prism.ShaderRegistry.init(testing.allocator);
+    defer shaders.deinit();
+    var builds: Builds = .{};
+    const request: prism.shader_registry.PipelineRequest = .{ .shader = "tests.consumer", .ctx = &builds, .build = Builds.build };
+    try shaders.register(5, "tests.consumer", "v1");
+    _ = try shaders.pipeline(request, device, 1, &release);
+    try testing.expectEqual(@as(usize, 1), shaders.unregisterByOwner(5, &release));
+    try testing.expect(release.pendingCount() > 0);
+    release.recordFence(device, &recorder);
+    release.frameResult(false);
+    shaders.releaseDevice(&release);
+    try testing.expect(service.destroyView(first));
+    try testing.expect(service.destroyView(second));
+    const restored = try service.views.createDefaultView(64, 64);
+    try testing.expect(service.destroyView(restored));
 }

@@ -981,7 +981,9 @@ pub const Scheduler = struct {
             }
         }
 
-        // Kahn's algorithm, preserving insertion order for zero-indegree nodes unless `order_seed` picks one at random
+        // Kahn's algorithm, preserving insertion order for zero-indegree nodes unless `order_seed` picks one at random.
+        // When the next registration-order system is held only by a weak set edge, a later ready system that can share
+        // the open batch is taken first. Strong edges and read/write conflicts still keep registration order.
         var random: ?std.Random.DefaultPrng = if (self.order_seed) |seed| .init(seed) else null;
         const visited = try allocator.alloc(bool, n);
         defer allocator.free(visited);
@@ -989,6 +991,8 @@ pub const Scheduler = struct {
 
         var order: std.ArrayList(usize) = .empty;
         errdefer order.deinit(allocator);
+        var open_batch: std.ArrayList(usize) = .empty;
+        defer open_batch.deinit(allocator);
         var processed: usize = 0;
         while (processed < n) {
             var picked: ?usize = null;
@@ -1003,7 +1007,26 @@ pub const Scheduler = struct {
                 // Reservoir sampling: each of the ready systems is chosen with the same probability.
                 if (prng.random().uintLessThan(usize, ready) == 0) picked = i;
             }
+            if (random == null) {
+                if (picked) |first| {
+                    if (!fitsOpenBatch(systems, open_batch.items, first) and weakEdgeHolds(systems, open_batch.items, first)) {
+                        for (0..n) |i| {
+                            if (visited[i] or indegree[i] != 0 or i == first) continue;
+                            if (fitsOpenBatch(systems, open_batch.items, i)) {
+                                picked = i;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             const u = picked orelse return error.DependencyCycle;
+            if (fitsOpenBatch(systems, open_batch.items, u)) {
+                try open_batch.append(allocator, u);
+            } else {
+                open_batch.clearRetainingCapacity();
+                try open_batch.append(allocator, u);
+            }
             visited[u] = true;
             try order.append(allocator, u);
             processed += 1;
@@ -1165,6 +1188,27 @@ pub const Scheduler = struct {
         for (a.after_sets) |set_id| if (containsName(b.sets, set_id)) return true;
         if (weakOrderApplies(a, b) or weakOrderApplies(b, a)) {
             if (weakSetOrders(a, b) or weakSetOrders(b, a)) return true;
+        }
+        return false;
+    }
+
+    /// True when `candidate` has no write conflict and no ordering edge with a member of the open batch.
+    fn fitsOpenBatch(systems: []const StoredSystem, members: []const usize, candidate: usize) bool {
+        for (members) |member| {
+            if (hasWriteConflict(asDescriptor(systems[member]), asDescriptor(systems[candidate]))) return false;
+            if (hasOrderEdge(systems[member], systems[candidate])) return false;
+        }
+        return true;
+    }
+
+    /// True when a weak set constraint, rather than a strong edge alone, keeps `candidate` out of the open batch.
+    fn weakEdgeHolds(systems: []const StoredSystem, members: []const usize, candidate: usize) bool {
+        for (members) |member| {
+            const earlier = systems[member];
+            const later = systems[candidate];
+            if ((weakSetOrders(earlier, later) and weakOrderApplies(earlier, later)) or
+                (weakSetOrders(later, earlier) and weakOrderApplies(later, earlier)))
+                return true;
         }
         return false;
     }

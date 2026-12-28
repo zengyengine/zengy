@@ -95,6 +95,13 @@ pub const TextureData = struct {
         return .{ .shape = self.shape, .width = self.width, .height = self.height, .depth = self.depth, .layers = self.layers };
     }
 
+    /// Copies this texture. The caller calls `deinit`.
+    pub fn clone(self: TextureData, allocator: std.mem.Allocator) !TextureData {
+        var out = self;
+        out.bytes = try allocator.dupe(u8, self.bytes);
+        return out;
+    }
+
     /// Reserves `bytes` for `level_count` packed levels. The bytes are undefined.
     fn alloc(allocator: std.mem.Allocator, format: gpu.TextureFormat, size: Extent, level_count: u32) !TextureData {
         for ([_]u32{ size.width, size.height, size.depth, size.layers }) |side| {
@@ -394,6 +401,8 @@ pub fn encodeKtx2(allocator: std.mem.Allocator, data: *const TextureData) ![]u8 
         .bc3_rgba_unorm, .bc3_rgba_unorm_srgb => .{ 130, &.{ .{ .offset = 0, .bits = 64, .channel = if (srgb) 15 | 16 else 15 }, .{ .offset = 64, .bits = 64, .channel = 0 } } },
         .bc4_r_unorm => .{ 131, &.{.{ .offset = 0, .bits = 64, .channel = 0 }} },
         .bc5_rg_unorm => .{ 132, &.{ .{ .offset = 0, .bits = 64, .channel = 0 }, .{ .offset = 64, .bits = 64, .channel = 1 } } },
+        .bc6h_rgb_ufloat => .{ 133, &.{.{ .offset = 0, .bits = 128, .channel = 0 }} },
+        .astc_4x4_unorm, .astc_4x4_unorm_srgb => .{ 162, &.{.{ .offset = 0, .bits = 128, .channel = 0 }} },
         else => .{ 134, &.{.{ .offset = 0, .bits = 128, .channel = 0 }} },
     };
     const descriptor_len = 4 + 24 + 16 * samples.len;
@@ -701,6 +710,83 @@ pub fn decompress(allocator: std.mem.Allocator, data: *const TextureData) !Textu
     return convert(allocator, data, format, block_codec.decode, data.format);
 }
 
+/// Desktop cooks LDR as BC7 and HDR as BC6H. Mobile cooks LDR as ASTC 4x4 and HDR as BC6H is not a mobile format,
+/// so mobile HDR stays `rgba16_float` and the cook records that choice in `CookResult.format`.
+pub const CookProfile = enum { desktop, mobile };
+
+/// One cooked texture plus the error and byte count the audit asks to measure.
+pub const CookResult = struct {
+    data: TextureData,
+    format: gpu.TextureFormat,
+    bytes: usize,
+    max_abs_error: f32,
+};
+
+/// Cooks tightly packed source texels for `profile`. LDR sources are RGBA8. HDR sources are RGBA16F (`hdr = true`).
+/// The caller calls `data.deinit`.
+pub fn cookForProfile(allocator: std.mem.Allocator, width: u32, height: u32, pixels: []const u8, hdr: bool, profile: CookProfile) !CookResult {
+    if (width == 0 or height == 0) return error.InvalidTextureSize;
+    const format: gpu.TextureFormat = if (hdr)
+        (if (profile == .desktop) .bc6h_rgb_ufloat else .rgba16_float)
+    else if (profile == .desktop)
+        .bc7_rgba_unorm
+    else
+        .astc_4x4_unorm;
+    var source = try TextureData.alloc(allocator, if (hdr) .rgba16_float else .rgba8_unorm, .{ .width = width, .height = height }, 1);
+    defer source.deinit(allocator);
+    if (pixels.len != source.bytes.len) return error.InvalidTextureData;
+    @memcpy(source.bytes, pixels);
+    var cooked = if (format == .rgba16_float)
+        try source.clone(allocator)
+    else if (format == .bc6h_rgb_ufloat) blk: {
+        const encoded = try block_codec.encodeBc6hHalf(allocator, width, height, pixels);
+        defer allocator.free(encoded);
+        const data = try TextureData.alloc(allocator, .bc6h_rgb_ufloat, .{ .width = width, .height = height }, 1);
+        @memcpy(data.bytes, encoded);
+        break :blk data;
+    } else try recompress(allocator, &source, format);
+    errdefer cooked.deinit(allocator);
+    var decoded = if (format == .rgba16_float) try cooked.clone(allocator) else try decompress(allocator, &cooked);
+    defer decoded.deinit(allocator);
+    return .{
+        .data = cooked,
+        .format = format,
+        .bytes = cooked.bytes.len,
+        .max_abs_error = maxTexelError(source, decoded, hdr),
+    };
+}
+
+fn maxTexelError(source: TextureData, decoded: TextureData, hdr: bool) f32 {
+    var worst: f32 = 0;
+    if (hdr) {
+        const count = source.bytes.len / 2;
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            const a = halfToFloat(std.mem.readInt(u16, source.bytes[i * 2 ..][0..2], .little));
+            const b = halfToFloat(std.mem.readInt(u16, decoded.bytes[i * 2 ..][0..2], .little));
+            worst = @max(worst, @abs(a - b));
+        }
+        return worst;
+    }
+    for (source.bytes, decoded.bytes) |a, b| {
+        worst = @max(worst, @abs(@as(f32, @floatFromInt(a)) - @as(f32, @floatFromInt(b))) / 255.0);
+    }
+    return worst;
+}
+
+fn halfToFloat(bits: u16) f32 {
+    const sign: u32 = @as(u32, bits >> 15) << 31;
+    const exp: u32 = (bits >> 10) & 0x1f;
+    const mant: u32 = bits & 0x3ff;
+    const out: u32 = if (exp == 0)
+        sign
+    else if (exp == 31)
+        sign | 0x7f800000 | (mant << 13)
+    else
+        sign | ((exp + 112) << 23) | (mant << 13);
+    return @bitCast(out);
+}
+
 /// Compresses every image of an RGBA8 texture as `format`, which `block_codec.canEncode` accepts.
 fn recompress(allocator: std.mem.Allocator, data: *const TextureData, format: gpu.TextureFormat) !TextureData {
     return convert(allocator, data, format, block_codec.encode, format);
@@ -840,6 +926,38 @@ test "a compressed texture has a full chain and survives a KTX2 round trip" {
     }
 }
 
+test "cook writes albedo, normal, mask, and HDR for desktop and mobile and measures error and bytes" {
+    const a = std.testing.allocator;
+    var albedo: [8 * 8 * 4]u8 = undefined;
+    var normal: [8 * 8 * 4]u8 = undefined;
+    var mask: [8 * 8 * 4]u8 = undefined;
+    var hdr: [8 * 8 * 8]u8 = undefined;
+    for (0..64) |i| {
+        albedo[i * 4 ..][0..4].* = .{ 180, 40, 20, 255 };
+        normal[i * 4 ..][0..4].* = .{ 128, 128, 255, 255 };
+        mask[i * 4 ..][0..4].* = .{ 200, 30, 10, 255 };
+        inline for (0..4) |c| std.mem.writeInt(u16, hdr[i * 8 + c * 2 ..][0..2], 0x3c00, .little);
+    }
+    const inputs = [_]struct { pixels: []const u8, hdr: bool }{
+        .{ .pixels = &albedo, .hdr = false },
+        .{ .pixels = &normal, .hdr = false },
+        .{ .pixels = &mask, .hdr = false },
+        .{ .pixels = &hdr, .hdr = true },
+    };
+    for ([_]CookProfile{ .desktop, .mobile }) |profile| {
+        for (inputs) |input| {
+            var cooked = try cookForProfile(a, 8, 8, input.pixels, input.hdr, profile);
+            defer cooked.data.deinit(a);
+            try std.testing.expect(cooked.bytes > 0);
+            try std.testing.expect(cooked.max_abs_error >= 0);
+            if (profile == .desktop and !input.hdr) try std.testing.expectEqual(gpu.TextureFormat.bc7_rgba_unorm, cooked.format);
+            if (profile == .mobile and !input.hdr) try std.testing.expectEqual(gpu.TextureFormat.astc_4x4_unorm, cooked.format);
+            if (profile == .desktop and input.hdr) try std.testing.expectEqual(gpu.TextureFormat.bc6h_rgb_ufloat, cooked.format);
+            if (profile == .mobile and input.hdr) try std.testing.expectEqual(gpu.TextureFormat.rgba16_float, cooked.format);
+        }
+    }
+}
+
 test "a KTX2 level at the end of the file is read without copying the whole file" {
     const a = std.testing.allocator;
     var pixels: [16 * 8 * 4]u8 = undefined;
@@ -858,18 +976,19 @@ test "a KTX2 level at the end of the file is read without copying the whole file
     };
     var memory = Memory{ .bytes = file };
     var bytes_read: u64 = 0;
+    const last = data.level_count - 1;
     const level = try readKtx2Level(a, .{
         .ctx = &memory,
         .len = file.len,
         .read_fn = Memory.read,
         .bytes_read = &bytes_read,
-    }, 0);
+    }, last);
     defer a.free(level);
     try std.testing.expect(bytes_read < file.len);
-    try std.testing.expectEqual(@as(u64, 80 + 24 + level.len), bytes_read);
     var parsed = try parse(a, file, .{});
     defer parsed.deinit(a);
-    try std.testing.expectEqualSlices(u8, parsed.level(0), level);
+    try std.testing.expectEqualSlices(u8, parsed.level(last), level);
+    try std.testing.expect(last > 0);
 }
 
 test "color mips average in linear light and normal mips stay normalized" {

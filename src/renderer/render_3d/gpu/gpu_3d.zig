@@ -18,6 +18,8 @@ pub const hdr_decode = @import("hdr_decode.zig");
 pub const image_encode = graphics.image_encode;
 pub const pbr_gpu = @import("pbr/gpu.zig");
 pub const pbr_renderer = @import("pbr/renderer.zig");
+/// Compute clustered light assignment. A mismatch with the CPU grid keeps the CPU path.
+pub const cluster_compute = @import("pbr/cluster_compute.zig");
 pub const PbrRenderer = pbr_renderer.PbrRenderer;
 pub const Renderer3D = renderer.Renderer3D;
 pub const MeshHandle = renderer.MeshHandle;
@@ -273,7 +275,9 @@ const TimingBridge = struct {
             .instance_bytes_transmitted = stats.instance_bytes_transmitted,
             .culling_execution_mode = stats.culling_execution_mode,
             .culling_fallback_reason = stats.culling_fallback_reason,
+            .camera_key = stats.camera_key,
         };
+        prof.recordCameraSubmission(stats.camera_key, prof.submission);
     }
 
     fn pass(ctx: *anyopaque, label: []const u8, category: pbr_renderer.TimingCategory, offset_ns: u64, duration_ns: u64) void {

@@ -89,6 +89,13 @@ pub const StandardMaterial = struct {
     /// Texture coordinate set sampled by the lit path. Set 0 is `TEXCOORD_0`. Set 1 is `TEXCOORD_1`
     /// when the mesh uploaded that set; a missing set falls back to set 0. Other sets fall back to set 0.
     tex_coord: u32 = 0,
+    /// Optical thickness of a transmissive surface. 0 keeps the previous transmission.
+    /// A larger value tints the transmitted sample by `base_color` over that path length.
+    thickness: f32 = 0,
+    /// Dielectric specular tint. White keeps the previous highlight.
+    specular_color: [3]f32 = .{ 1, 1, 1 },
+    /// Parallax sample limit. Values below 1 use 1. The lit path stops at this many height samples.
+    height_steps: u32 = 8,
 };
 
 /// Point-light slots reserved in the atlas. The lit path uploads at most this many point lights.
@@ -171,6 +178,8 @@ pub const Decal = struct {
     half_extents: [3]f32 = .{ 0.5, 0.5, 0.5 },
     color: [4]f32 = .{ 1, 1, 1, 1 },
     texture: u64 = 0,
+    /// Receiver layers this decal paints. The default paints every layer.
+    layers: u32 = ALL_LAYERS,
 };
 
 /// 1 inside the decal box, 0 outside. Used by content that applies decals without a GPU.
@@ -179,6 +188,12 @@ pub fn decalWeight(decal: Decal, point: [3]f32) f32 {
     if (@abs(point[1] - decal.center[1]) > decal.half_extents[1]) return 0;
     if (@abs(point[2] - decal.center[2]) > decal.half_extents[2]) return 0;
     return decal.color[3];
+}
+
+/// Like `decalWeight`, and 0 when `receiver_layers` shares no bit with the decal.
+pub fn decalWeightOnLayers(decal: Decal, point: [3]f32, receiver_layers: u32) f32 {
+    if ((decal.layers & receiver_layers) == 0) return 0;
+    return decalWeight(decal, point);
 }
 
 const MaterialSlot = struct {
@@ -649,15 +664,28 @@ pub fn lightTextureGain(light_texture: u64, sampled: f32) f32 {
 /// `transmitted` is the already sampled background. IOR selects that sample through `transmissionUv`.
 pub fn applySurfaceExtension(color: [3]f32, material: StandardMaterial, transmitted: [3]f32) [3]f32 {
     var shaded = color;
-    if (material.specular_factor != 1) {
-        shaded = .{ shaded[0] * material.specular_factor, shaded[1] * material.specular_factor, shaded[2] * material.specular_factor };
+    if (material.specular_factor != 1 or material.specular_color[0] != 1 or material.specular_color[1] != 1 or material.specular_color[2] != 1) {
+        shaded = .{
+            shaded[0] * material.specular_factor * material.specular_color[0],
+            shaded[1] * material.specular_factor * material.specular_color[1],
+            shaded[2] * material.specular_factor * material.specular_color[2],
+        };
     }
     if (material.transmission > 0) {
         const t = std.math.clamp(material.transmission, 0, 1);
+        var through = transmitted;
+        if (material.thickness > 0) {
+            const path = std.math.clamp(material.thickness, 0, 8);
+            through = .{
+                transmitted[0] * std.math.pow(f32, std.math.clamp(material.base_color[0], 0, 1), path),
+                transmitted[1] * std.math.pow(f32, std.math.clamp(material.base_color[1], 0, 1), path),
+                transmitted[2] * std.math.pow(f32, std.math.clamp(material.base_color[2], 0, 1), path),
+            };
+        }
         shaded = .{
-            shaded[0] * (1 - t) + transmitted[0] * t,
-            shaded[1] * (1 - t) + transmitted[1] * t,
-            shaded[2] * (1 - t) + transmitted[2] * t,
+            shaded[0] * (1 - t) + through[0] * t,
+            shaded[1] * (1 - t) + through[1] * t,
+            shaded[2] * (1 - t) + through[2] * t,
         };
     }
     return shaded;
@@ -730,9 +758,28 @@ pub fn transmissionUv(screen_uv: [2]f32, normal: [3]f32, tangent: [3]f32, bitang
 
 /// Offsets `uv` by a sampled height. Scale 0 or a missing sample leaves `uv` unchanged.
 pub fn parallaxUv(uv: [2]f32, height_sample: f32, height_scale: f32, view_xy: [2]f32) [2]f32 {
+    return parallaxUvSteps(uv, height_sample, height_scale, view_xy, 8);
+}
+
+/// Offsets `uv` by `(height_sample - 0.5) * height_scale`, reached in at most `steps` layers.
+/// A raised sample still moves the UV. A smaller step budget stops on a coarser layer.
+/// `steps` below 1 is treated as 1. Scale 0 leaves `uv` unchanged.
+pub fn parallaxUvSteps(uv: [2]f32, height_sample: f32, height_scale: f32, view_xy: [2]f32, steps: u32) [2]f32 {
     if (height_scale == 0) return uv;
-    const shift = (height_sample - 0.5) * height_scale;
-    return .{ uv[0] - view_xy[0] * shift, uv[1] - view_xy[1] * shift };
+    const limit = @max(steps, 1);
+    const target = @abs(std.math.clamp(height_sample, 0, 1) - 0.5);
+    if (target == 0) return uv;
+    const layer = 1.0 / @as(f32, @floatFromInt(limit));
+    const sign: f32 = if (height_sample >= 0.5) 1 else -1;
+    var covered: f32 = 0;
+    var current = uv;
+    var i: u32 = 0;
+    while (i < limit and covered < target) : (i += 1) {
+        current[0] -= view_xy[0] * height_scale * layer * sign;
+        current[1] -= view_xy[1] * height_scale * layer * sign;
+        covered += layer;
+    }
+    return current;
 }
 
 /// Blends `color` toward the decal when `point` is inside it. A point outside keeps `color`.
@@ -1188,6 +1235,8 @@ pub const ExtractedDecal = struct {
     half_extents: [3]f32 = .{ 0.5, 0.5, 0.5 },
     color: [4]f32 = .{ 1, 1, 1, 1 },
     texture: u64 = 0,
+    /// Receiver layers this decal paints. The default paints every layer.
+    layers: u32 = ALL_LAYERS,
 };
 
 /// Per-frame extracted PBR lighting, environment, and post-processing view.

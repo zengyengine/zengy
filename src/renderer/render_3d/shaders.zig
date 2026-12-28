@@ -1249,6 +1249,12 @@ fn composeRecursive(
                 false,
                 diag_state,
             ) catch |err| {
+                // The missing module records its own URI first. The import line in the requesting
+                // file is the origin the caller needs in order to fix the source.
+                if (diag_state.uri) |previous| diag_state.allocator.free(previous);
+                if (diag_state.message) |previous| diag_state.allocator.free(previous);
+                diag_state.uri = null;
+                diag_state.message = null;
                 if (err == error.ShaderImportNotFound) {
                     diag_state.set(uri, src_line, "imported shader module not found");
                 } else {

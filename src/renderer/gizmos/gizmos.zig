@@ -187,6 +187,16 @@ pub const TransformGizmoSession = struct {
         self.axis = 0;
         return undo;
     }
+
+    /// Cancels the drag and returns the coordinate from `begin`. Null when no axis was active.
+    /// The host restores that coordinate. A later `update` returns null until `begin` runs again.
+    pub fn cancel(self: *TransformGizmoSession) ?f32 {
+        if (self.axis == 0) return null;
+        const before = self.before;
+        self.drag.end();
+        self.axis = 0;
+        return before;
+    }
 };
 
 fn projectPoint(view_proj: [16]f32, viewport: [2]f32, point: [3]f32) ?[2]f32 {

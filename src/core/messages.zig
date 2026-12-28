@@ -53,6 +53,11 @@ pub fn Messages(comptime T: type) type {
             return self.buffer.items.len;
         }
 
+        /// Allocated slots in the channel buffer. A fixed loop that closes each frame keeps this bounded.
+        pub fn capacity(self: *const Self) usize {
+            return self.buffer.capacity;
+        }
+
         /// Ends the current frame: drops messages written in the frame before it and starts the next
         /// frame. Called by `App.tick` after all stages, so the result does not depend on system order.
         pub fn advanceFrame(self: *Self) void {

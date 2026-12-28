@@ -316,3 +316,50 @@ test "AxisDrag keeps the start coordinate, follows the pointer, and stops after 
     try std.testing.expectEqual(@as(u8, 1), undo.axis);
     try std.testing.expectEqual(@as(f32, 2), undo.before);
 }
+
+test "gizmo moves a child of a rotated parent, cancels, undoes, and uses an oblique camera" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(camera.module());
+    try app.initialize();
+    const cam_e = try app.world.spawn();
+    try app.world.set(cam_e, camera.Camera, .{ .order = 0, .viewport = .{ .physical_size = .{ 800, 600 } } });
+    try app.world.set(cam_e, camera.Projection, .{ .perspective = .{ .fov_rad = std.math.pi / 3.0, .near = 0.1, .far = 100.0 } });
+    try app.world.set(cam_e, camera.CameraPose, camera.CameraPose.lookAt(.{ 3, 2, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+    try app.tick(1.0 / 60.0);
+    const cam = app.world.get(cam_e, camera.Camera).?.*;
+
+    // Parent rotated 90 degrees around Y. Local +X of the child is world -Z.
+    const parent_yaw: f32 = std.math.pi / 2.0;
+    var child_local_x: f32 = 1.5;
+    const childWorld = struct {
+        fn at(local_x: f32) [3]f32 {
+            return .{ @cos(parent_yaw) * local_x, 0, -@sin(parent_yaw) * local_x };
+        }
+    }.at;
+    const start_world = childWorld(child_local_x);
+
+    var session = gizmos.TransformGizmoSession{ .center = start_world, .size = 1, .snap = 0 };
+    // World Z is the child's local X after the parent yaw, so the drag axis is 3.
+    session.begin(cam, 3, .{ 400, 300 }, child_local_x);
+    const dragged = session.update(cam, .{ 400, 240 }) orelse return error.GizmoDragUnresolved;
+    try std.testing.expect(dragged != child_local_x);
+    const dragged_world = childWorld(dragged);
+    try std.testing.expect(dragged_world[2] != start_world[2]);
+    child_local_x = session.cancel().?;
+    try std.testing.expectEqual(@as(f32, 1.5), child_local_x);
+    try std.testing.expectEqual(start_world, childWorld(child_local_x));
+    try std.testing.expectEqual(@as(?f32, null), session.update(cam, .{ 400, 240 }));
+
+    session.center = childWorld(child_local_x);
+    session.begin(cam, 3, .{ 400, 300 }, child_local_x);
+    const moved = session.update(cam, .{ 400, 240 }) orelse return error.GizmoDragUnresolved;
+    try std.testing.expect(moved != child_local_x);
+    child_local_x = moved;
+    try std.testing.expect(childWorld(child_local_x)[2] != start_world[2]);
+    const undo = session.end(moved).?;
+    try std.testing.expectEqual(@as(f32, 1.5), undo.before);
+    try std.testing.expectEqual(moved, undo.after);
+    child_local_x = undo.before;
+    try std.testing.expectEqual(start_world, childWorld(child_local_x));
+}

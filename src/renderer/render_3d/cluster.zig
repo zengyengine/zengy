@@ -165,17 +165,19 @@ fn sphereScreenBounds(
     const z0 = factors.sliceForDepth(@max(depth - radius, factors.z_near));
     const z1 = factors.sliceForDepth(@min(depth + radius, factors.z_far));
 
-    // If sphere intersects near plane, conservatively cover full XY frustum.
-    if (depth - radius <= factors.z_near) {
+    const orthographic = @abs(proj[11]) < 1e-4;
+    // A perspective sphere that crosses the near plane covers the full XY frustum. An orthographic
+    // footprint does not grow as the light approaches the camera.
+    if (!orthographic and depth - radius <= factors.z_near) {
         return .{ .x0 = 0, .x1 = CLUSTER_X - 1, .y0 = 0, .y1 = CLUSTER_Y - 1, .z0 = z0, .z1 = z1 };
     }
 
     const p00 = @max(@abs(proj[0]), 1e-4);
     const p11 = @max(@abs(proj[5]), 1e-4);
-    const ndc_cx = (view_pos[0] * p00) / depth;
-    const ndc_cy = (view_pos[1] * p11) / depth;
-    const ndc_rx = (radius * p00) / @max(depth - radius, 0.05);
-    const ndc_ry = (radius * p11) / @max(depth - radius, 0.05);
+    const ndc_cx = if (orthographic) view_pos[0] * proj[0] + proj[12] else (view_pos[0] * p00) / depth;
+    const ndc_cy = if (orthographic) view_pos[1] * proj[5] + proj[13] else (view_pos[1] * p11) / depth;
+    const ndc_rx = if (orthographic) radius * p00 else (radius * p00) / @max(depth - radius, 0.05);
+    const ndc_ry = if (orthographic) radius * p11 else (radius * p11) / @max(depth - radius, 0.05);
 
     // Reject lights whose footprint lies entirely outside the screen BEFORE clamping. Clamping first
     // turns every off-screen light into an edge-cluster light, which is the wasted work this avoids.

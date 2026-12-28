@@ -64,6 +64,11 @@ fn rectLightSampled(self: *const PbrRenderer, material: pbr.StandardMaterial) f3
     return if ((self.featureCopied(material) & 32) != 0) 1 else 0;
 }
 
+fn decalLayerMask(decal: ?pbr.ExtractedDecal) u32 {
+    const value = decal orelse return pbr.ALL_LAYERS;
+    return value.layers;
+}
+
 fn decalCenter(decal: ?pbr.ExtractedDecal) [4]f32 {
     const value = decal orelse return .{ 0, 0, 0, 0 };
     return .{ value.center[0], value.center[1], value.center[2], value.color[3] };
@@ -84,6 +89,8 @@ const shader_buffer = render_3d.shader_buffer;
 const pipeline_cache = render_3d.pipeline_cache;
 const ibl = render_3d.ibl;
 const cluster = render_3d.cluster;
+const instance_upload = render_3d.instance_upload;
+const cluster_compute = @import("cluster_compute.zig");
 const math3d = render_3d.math3d;
 const Gpu = gpu_objects.Gpu;
 
@@ -415,6 +422,8 @@ pub const PbrRenderer = struct {
     draw_order: std.ArrayList(layout.DrawOrderEntry) = .empty,
     submission_stats: gpu_timing.SubmissionStats = .{},
     last_cluster_drops: u32 = 0,
+    /// `compute` when the last cluster grid came from the compute kernel, otherwise `cpu_fallback`.
+    cluster_path: []const u8 = cluster_compute.path_cpu_fallback,
 
     /// True once this renderer drew the frame; the unlit mesh pass then stays out of the way.
     rendered_this_frame: bool = false,
@@ -4726,7 +4735,9 @@ pub const PbrRenderer = struct {
         self.local_atlas_valid = shadow_q.static_cache and next_tile > 0;
 
         // Near/far come from the active camera's projection, so the depth slicing matches what is rendered.
-        const cluster_range = cluster.perspectiveNearFar(self.frame_data.proj_matrix) orelse cluster.NearFar{ .near = 0.1, .far = 200.0 };
+        const cluster_range = cluster.depthProjection(self.frame_data.proj_matrix) orelse cluster.NearFar{ .near = 0.1, .far = 200.0 };
+        // Compute clustering is attempted by the GPU test. The lit pass keeps the CPU grid and names that fallback.
+        self.cluster_path = cluster_compute.path_cpu_fallback;
         const built_clusters = try cluster.buildClustersInto(
             &self.cluster_scratch,
             self.allocator,
@@ -6077,14 +6088,16 @@ pub const PbrRenderer = struct {
             try self.ensureInstanceBuffer(instance_bytes.len);
             // A static camera and unchanged instances reuse the previous upload. View-dependent mvp
             // bytes change whenever the camera moves, so a moving camera still transmits the payload.
-            const unchanged = self.instance_uploaded.items.len == instance_bytes.len and
-                std.mem.eql(u8, self.instance_uploaded.items, instance_bytes);
-            if (!unchanged) {
-                try device.writeBuffer(self.instance_buffer.?, 0, instance_bytes);
+            const planned = try instance_upload.plan(self.allocator, self.instance_uploaded.items, instance_bytes, @sizeOf(layout.PbrInstanceData));
+            defer self.allocator.free(planned.spans);
+            for (planned.spans) |span| {
+                try device.writeBuffer(self.instance_buffer.?, span.offset, instance_bytes[span.offset..][0..span.len]);
+            }
+            if (planned.bytes > 0 or self.instance_uploaded.items.len != instance_bytes.len) {
                 self.instance_uploaded.clearRetainingCapacity();
                 try self.instance_uploaded.appendSlice(self.allocator, instance_bytes);
-                self.submission_stats.instance_bytes_transmitted = instance_bytes.len;
             }
+            self.submission_stats.instance_bytes_transmitted = planned.bytes;
             self.submission_stats.instance_buffer_bytes = self.instance_buffer_capacity;
         } else {
             self.instance_uploaded.clearRetainingCapacity();
@@ -6525,7 +6538,8 @@ pub const PbrRenderer = struct {
                     .feature_flags = featureFlagsForDraw(self, mat),
                     .decal_center = decalCenter(self.frame_data.decal),
                     .decal_extents = decalExtents(self.frame_data.decal, self.featureCopied(mat)),
-                    .surface_ior = .{ mat.ior, if (pass_is_transparent and needs_prepass_copy) 1 else 0, 0, 0 },
+                    .surface_ior = .{ mat.ior, if (pass_is_transparent and needs_prepass_copy) 1 else 0, mat.thickness, @floatFromInt(@max(mat.height_steps, 1)) },
+                    .specular_color = .{ mat.specular_color[0], mat.specular_color[1], mat.specular_color[2], @floatFromInt(decalLayerMask(self.frame_data.decal) & pbr.ALL_LAYERS) },
                 };
                 const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
                 const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));
@@ -6646,6 +6660,7 @@ pub const PbrRenderer = struct {
         self.joint_palette_scratch.clearRetainingCapacity();
         try self.flushScratch(g, &self.draw_vs, &self.vs_scratch, g.l_vs_pbr, @sizeOf(layout.PbrVertUniforms), "pbr vs uniforms");
         try self.flushScratch(g, &self.draw_fs, &self.fs_scratch, g.l_fs_pbr, @sizeOf(layout.PbrFragUniforms), "pbr fs uniforms");
+        self.submission_stats.camera_key = self.frame_data.camera_key;
         if (self.timing_sink) |sink| if (sink.submission) |publish| publish(sink.ctx, self.submission_stats);
     }
 };

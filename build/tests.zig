@@ -462,6 +462,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "window", .mod = window_mod },
         .{ .name = "graphics", .mod = graphics_mod },
         .{ .name = "ui_core", .mod = ui_core_mod },
+        .{ .name = "text", .mod = text_mod },
     }, null);
     addModuleTest(b, ui_tests_step, "src/ui/tests/ui_framework_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
@@ -852,6 +853,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "prism", .mod = prism_mod },
         .{ .name = "graphics", .mod = graphics_mod },
+        .{ .name = "render_3d", .mod = render_3d_mod },
     }, null);
     addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/material_layout.zig", target, optimize, false, &.{}, null);
 

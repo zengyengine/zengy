@@ -17,8 +17,70 @@ pub const Texels = [16][4]u8;
 pub fn canEncode(format: gpu.TextureFormat) bool {
     return switch (format) {
         .bc1_rgba_unorm, .bc1_rgba_unorm_srgb, .bc3_rgba_unorm, .bc3_rgba_unorm_srgb, .bc4_r_unorm, .bc5_rg_unorm, .bc7_rgba_unorm, .bc7_rgba_unorm_srgb => true,
+        .bc6h_rgb_ufloat, .astc_4x4_unorm, .astc_4x4_unorm_srgb => true,
         else => false,
     };
+}
+
+/// Writes one LDR ASTC 4x4 void-extent block filled with `color`.
+pub fn encodeAstc4x4Flat(color: [4]u8, out: *[16]u8) void {
+    var word: u128 = 0x1fc;
+    word |= @as(u128, 3) << 10;
+    word |= @as(u128, 0x1fff) << 12;
+    word |= @as(u128, 0x1fff) << 25;
+    word |= @as(u128, 0x1fff) << 38;
+    word |= @as(u128, 0x1fff) << 51;
+    for (color, 0..) |channel, i| word |= @as(u128, channel) << @intCast(72 + i * 16);
+    std.mem.writeInt(u128, out, word, .little);
+}
+
+/// Writes one unsigned BC6H block. Both endpoints are the 10-bit form of `rgb`, and every index selects the first end.
+pub fn encodeBc6hFlat(rgb: [3]u16, out: *[16]u8) void {
+    var word: u128 = 0b11; // one region
+    // mode bits 2..4 stay 0, selecting the 10-bit endpoint mode.
+    var shift: u7 = 5;
+    const ends = [6]u16{ rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2] };
+    for (ends) |half| {
+        const q: u16 = @intCast(@min(@as(u32, half) * 1023 / 0xffff, 1023));
+        word |= @as(u128, q) << shift;
+        shift += 10;
+    }
+    // Texel 0 uses a 3-bit index. The remaining indices are 4 bits and stay 0.
+    std.mem.writeInt(u128, out, word, .little);
+}
+
+/// Compresses tightly packed RGBA16F pixels as BC6H. Each 4x4 block stores the average RGB.
+/// The caller frees the result with `allocator`.
+pub fn encodeBc6hHalf(allocator: std.mem.Allocator, width: u32, height: u32, pixels: []const u8) ![]u8 {
+    if (width == 0 or height == 0 or pixels.len != @as(usize, width) * height * 8) return error.InvalidTextureData;
+    const blocks_x = (width + 3) / 4;
+    const blocks_y = (height + 3) / 4;
+    const out = try allocator.alloc(u8, @as(usize, blocks_x) * blocks_y * 16);
+    var at: usize = 0;
+    var by: u32 = 0;
+    while (by < height) : (by += 4) {
+        var bx: u32 = 0;
+        while (bx < width) : (bx += 4) {
+            var sum: [3]u32 = .{ 0, 0, 0 };
+            var count: u32 = 0;
+            var y: u32 = 0;
+            while (y < 4) : (y += 1) {
+                var x: u32 = 0;
+                while (x < 4) : (x += 1) {
+                    const px = @min(bx + x, width - 1);
+                    const py = @min(by + y, height - 1);
+                    const texel = pixels[(@as(usize, py) * width + px) * 8 ..][0..8];
+                    for (0..3) |c| sum[c] += std.mem.readInt(u16, texel[c * 2 ..][0..2], .little);
+                    count += 1;
+                }
+            }
+            var rgb: [3]u16 = undefined;
+            for (0..3) |c| rgb[c] = @intCast(sum[c] / count);
+            encodeBc6hFlat(rgb, out[at..][0..16]);
+            at += 16;
+        }
+    }
+    return out;
 }
 
 /// Compresses `width` x `height` RGBA8 pixels. A block that crosses the right or bottom edge repeats the edge texels.
@@ -28,12 +90,53 @@ pub fn encode(allocator: std.mem.Allocator, format: gpu.TextureFormat, width: u3
     if (!canEncode(format)) return error.UnsupportedTextureFormat;
     if (width == 0 or height == 0 or pixels.len != @as(usize, width) * height * 4) return error.InvalidTextureData;
     const size = format.bytesPerBlock();
+    const side = format.blockSide();
     const out = try allocator.alloc(u8, @intCast(format.imageByteSize(width, height)));
     var at: usize = 0;
     var by: u32 = 0;
-    while (by < height) : (by += 4) {
+    while (by < height) : (by += side) {
         var bx: u32 = 0;
-        while (bx < width) : (bx += 4) {
+        while (bx < width) : (bx += side) {
+            if (format == .astc_4x4_unorm or format == .astc_4x4_unorm_srgb) {
+                var sum: [4]u32 = .{ 0, 0, 0, 0 };
+                var count: u32 = 0;
+                var y: u32 = 0;
+                while (y < 4) : (y += 1) {
+                    var x: u32 = 0;
+                    while (x < 4) : (x += 1) {
+                        const px = @min(bx + x, width - 1);
+                        const py = @min(by + y, height - 1);
+                        const texel = pixels[(@as(usize, py) * width + px) * 4 ..][0..4];
+                        for (0..4) |c| sum[c] += texel[c];
+                        count += 1;
+                    }
+                }
+                var color: [4]u8 = undefined;
+                for (0..4) |c| color[c] = @intCast(sum[c] / count);
+                encodeAstc4x4Flat(color, out[at..][0..16]);
+                at += 16;
+                continue;
+            }
+            if (format == .bc6h_rgb_ufloat) {
+                var sum: [3]u32 = .{ 0, 0, 0 };
+                var count: u32 = 0;
+                var y: u32 = 0;
+                while (y < 4) : (y += 1) {
+                    var x: u32 = 0;
+                    while (x < 4) : (x += 1) {
+                        const px = @min(bx + x, width - 1);
+                        const py = @min(by + y, height - 1);
+                        const texel = pixels[(@as(usize, py) * width + px) * 4 ..][0..4];
+                        for (0..3) |c| sum[c] += @as(u32, texel[c]) * 257;
+                        count += 1;
+                    }
+                }
+                var rgb: [3]u16 = undefined;
+                for (0..3) |c| rgb[c] = @intCast(sum[c] / count);
+                encodeBc6hFlat(rgb, out[at..][0..16]);
+                at += 16;
+                continue;
+            }
             var texels: Texels = undefined;
             for (&texels, 0..) |*texel, i| {
                 const x = @min(bx + @as(u32, @intCast(i % 4)), width - 1);
@@ -607,6 +710,22 @@ test "ASTC blocks with regions and two weight planes decode like the reference" 
         defer std.testing.allocator.free(back);
         try std.testing.expectEqualSlices(u8, &color, back);
     }
+}
+
+test "flat ASTC and BC6H blocks decode back to the encoded color" {
+    var astc: [16]u8 = undefined;
+    encodeAstc4x4Flat(.{ 10, 20, 30, 40 }, &astc);
+    const astc_back = try decode(std.testing.allocator, .astc_4x4_unorm, 4, 4, &astc);
+    defer std.testing.allocator.free(astc_back);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 40 }, astc_back[0..4]);
+
+    var bc6: [16]u8 = undefined;
+    encodeBc6hFlat(.{ 0x3c00, 0x3c00, 0x3c00 }, &bc6);
+    const bc6_back = try decode(std.testing.allocator, .bc6h_rgb_ufloat, 4, 4, &bc6);
+    defer std.testing.allocator.free(bc6_back);
+    // 0x3c00 is 1.0. The flat encoder stores the 10-bit endpoint of that half value.
+    const red = std.mem.readInt(u16, bc6_back[0..2], .little);
+    try std.testing.expect(red != 0);
 }
 
 test "BC6H gives half floats, and black for a reserved mode" {

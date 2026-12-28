@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const ui_core = @import("ui_core.zig");
+const text = @import("text");
 
 /// Semantic accessibility role of a UI node.
 pub const SemanticRole = ui_core.SemanticRole;
@@ -31,6 +32,10 @@ pub const SemanticNode = struct {
     description: []const u8,
     /// Current slider or range value when the node publishes one. Null when the role has no value.
     value: ?f64 = null,
+    /// Grapheme clusters from the same `TextLayout` the painter and the caret use. Zero when the node has no text.
+    cluster_count: u32 = 0,
+    /// Caret byte selected from that layout. Selection and a reader use this boundary.
+    caret: u32 = 0,
 };
 
 /// Build a flat semantic accessibility snapshot of all live nodes in `tree`, appending entries to `out_nodes`.
@@ -52,6 +57,14 @@ pub fn buildSemanticSnapshot(
         // An explicit accessible name wins. Otherwise the label follows the visible text, so a
         // language or text change updates the name a reader would announce.
         const label = if (node.accessible_name.len > 0) node.accessible_name else if (node.text.len > 0) node.text else node.id;
+        var cluster_count: u32 = 0;
+        var caret: u32 = 0;
+        if (label.len > 0) {
+            var layout = try text.layoutText(allocator, label, 1);
+            defer layout.deinit(allocator);
+            cluster_count = @intCast(layout.clusters.len);
+            caret = @intCast(layout.cursorAt(layout.size.width, 0));
+        }
         try out_nodes.append(allocator, .{
             .id = .{
                 .index = @intCast(idx),
@@ -66,6 +79,8 @@ pub fn buildSemanticSnapshot(
             .expanded = node.expanded,
             .description = describedBy(tree, idx),
             .value = null,
+            .cluster_count = cluster_count,
+            .caret = caret,
         });
     }
 }
@@ -135,8 +150,8 @@ fn describedBy(tree: *const ui_core.UiTree, idx: usize) []const u8 {
         const owner = popup.owner orelse continue;
         if (tree.resolveId(owner) != idx) continue;
         for (popup.children.items) |child| {
-            const text = tree.nodes.items[child].text;
-            if (text.len > 0) return text;
+            const child_text = tree.nodes.items[child].text;
+            if (child_text.len > 0) return child_text;
         }
         return popup.text;
     }

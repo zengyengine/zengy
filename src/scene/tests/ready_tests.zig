@@ -159,3 +159,54 @@ test "ready orchestration waits for declared dependencies and does not need a GP
     try testing.expectEqual(@as(usize, 1), try ready.announceWhenReady(testing.allocator, &world, &waits, .{ .ctx = &probe, .is_ready = Probe.isReady }, null, .{}));
     try testing.expect(world.has(child, ready.Ready));
 }
+
+test "ready orchestration delays a child texture, survives an observer failure, and does not announce twice" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var observers = engine.observers.ObserverRegistry.init(testing.allocator);
+    defer observers.deinit();
+    const parent = try world.spawn();
+    const child = try world.spawn();
+
+    const Probe = struct {
+        child_ready: bool = false,
+        fn isReady(ctx: ?*anyopaque, uri: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, uri, "memory://child.png")) return self.child_ready;
+            return true;
+        }
+    };
+    const ReadyLog = struct {
+        seen: usize = 0,
+        fail_once: bool = true,
+        fn observe(ctx: *engine.observers.ObserverContext, _: *const ready.EntityReady) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.user_data.?));
+            self.seen += 1;
+            if (self.fail_once) {
+                self.fail_once = false;
+                return error.ObserverFailed;
+            }
+        }
+    };
+    var probe: Probe = .{};
+    var log: ReadyLog = .{};
+    _ = try observers.subscribe(ready.EntityReady, 0, ReadyLog.observe, &log);
+    const waits = [_]ready.ReadyWait{
+        .{ .entity = parent },
+        .{ .entity = child, .dependencies = &.{"memory://child.png"} },
+    };
+
+    // The child texture is still missing, so only the parent is announced, and that observer fails.
+    try testing.expectError(error.ObserverFailed, ready.announceWhenReady(testing.allocator, &world, &waits, .{ .ctx = &probe, .is_ready = Probe.isReady }, &observers, .{}));
+    try testing.expect(world.has(parent, ready.Ready));
+    try testing.expect(!world.has(child, ready.Ready));
+    try testing.expectEqual(@as(usize, 1), log.seen);
+
+    probe.child_ready = true;
+    try testing.expectEqual(@as(usize, 1), try ready.announceWhenReady(testing.allocator, &world, &waits, .{ .ctx = &probe, .is_ready = Probe.isReady }, &observers, .{}));
+    try testing.expect(world.has(child, ready.Ready));
+    try testing.expectEqual(@as(usize, 2), log.seen);
+
+    try testing.expectEqual(@as(usize, 0), try ready.announceWhenReady(testing.allocator, &world, &waits, .{ .ctx = &probe, .is_ready = Probe.isReady }, &observers, .{}));
+    try testing.expectEqual(@as(usize, 2), log.seen);
+}

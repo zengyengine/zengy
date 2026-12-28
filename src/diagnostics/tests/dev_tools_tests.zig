@@ -38,6 +38,26 @@ test "FrameProfilerService records per-pass timings and rolling FPS" {
     try testing.expectApproxEqAbs(@as(f64, 0.0), prof.totalFrameMs(), 1e-6);
 }
 
+test "an external consumer toggles the performance panel with its key" {
+    var panel = dev_tools.PerformancePanel{};
+    try testing.expect(!panel.visible);
+    try testing.expect(!panel.toggleKey("Escape"));
+    try testing.expect(!panel.visible);
+    try testing.expect(panel.toggleKey("F3"));
+    try testing.expect(panel.visible);
+    try testing.expect(panel.toggleKey("F3"));
+    try testing.expect(!panel.visible);
+}
+
+test "each camera exports its own transmitted instance bytes" {
+    var profiler = dev_tools.FrameProfilerService{};
+    profiler.recordCameraSubmission(11, .{ .instance_bytes_transmitted = 0, .camera_key = 11 });
+    profiler.recordCameraSubmission(22, .{ .instance_bytes_transmitted = 256, .camera_key = 22 });
+    try testing.expectEqual(@as(u64, 0), profiler.cameraSubmission(11).?.instance_bytes_transmitted);
+    try testing.expectEqual(@as(u64, 256), profiler.cameraSubmission(22).?.instance_bytes_transmitted);
+    try testing.expectEqual(@as(?dev_tools.FrameSubmissionStats, null), profiler.cameraSubmission(33));
+}
+
 test "FrameStats is reachable through the public dev_tools module" {
     var stats = dev_tools.FrameStats{};
     stats.push(0.1);

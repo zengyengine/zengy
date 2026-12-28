@@ -192,11 +192,37 @@ test "weak set order keeps a non-conflicting pair in one batch" {
         .writes = &.{"component.Audio"},
     });
     try scheduler.buildAll();
+    var graph = try scheduler.computeStageGraph(.update, testing.allocator);
+    defer graph.deinit();
+    // The only ordering edge is the Pose conflict between A1 and B1.
+    try testing.expectEqual(@as(usize, 1), graph.edges.len);
+    try testing.expectEqual(@as(usize, 0), graph.edges[0].from);
+    try testing.expectEqual(@as(usize, 2), graph.edges[0].to);
     var plan = try scheduler.parallelBatches(.update);
     defer plan.deinit();
     // Strong set order would put every B after every A. Weak order only needs A1 before B1,
     // so A2 and B2, which do not conflict, can share a batch with the other free system.
     try testing.expect(plan.batchCount() < 4);
+
+    const a1: usize = 0;
+    const a2: usize = 1;
+    const b1: usize = 2;
+    const b2: usize = 3;
+    var seen_a1 = false;
+    var a1_before_b1 = false;
+    var a2_batch: ?usize = null;
+    var b2_batch: ?usize = null;
+    for (0..plan.batchCount()) |batch_index| {
+        for (plan.batch(batch_index)) |sys| {
+            if (sys == a1) seen_a1 = true;
+            if (sys == b1) a1_before_b1 = seen_a1;
+            if (sys == a2) a2_batch = batch_index;
+            if (sys == b2) b2_batch = batch_index;
+        }
+    }
+    try testing.expect(a1_before_b1);
+    try testing.expect(a2_batch != null and b2_batch != null);
+    try testing.expectEqual(a2_batch.?, b2_batch.?);
 }
 
 test "dense component slice matches a query after sparse membership and a removal" {
@@ -249,4 +275,118 @@ test "time delay waits for the documented advance point and respects pause" {
     app.resources.get(engine.Time).?.paused = false;
     try app.tick(0.25);
     try testing.expectEqual(@as(usize, 1), app.world.entity_count);
+}
+
+test "fixed-only loop stays bounded across 100000 ticks and rollback keeps the close contract" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addMessageChannel(Hit);
+    try app.addTypedSystem(.{ .name = "hits.fire", .stage = .fixed_update }, fireHit);
+    try app.initialize();
+
+    var peak_len: usize = 0;
+    var peak_capacity: usize = 0;
+    for (0..100_000) |tick_index| {
+        try app.tickFixed();
+        app.closeMessageFrame();
+        const channel = app.resources.get(sp.Messages(Hit)).?;
+        peak_len = @max(peak_len, channel.len());
+        peak_capacity = @max(peak_capacity, channel.capacity());
+        if (tick_index == 50_000) {
+            var checkpoint = try app.scheduler.checkpoint();
+            defer checkpoint.deinit();
+            try app.tickFixed();
+            app.closeMessageFrame();
+            app.scheduler.rollbackTo(&checkpoint);
+            // Rollback restores reader cursors. The closed frame still bounds the channel.
+            try testing.expect(app.resources.get(sp.Messages(Hit)).?.len() <= 2);
+        }
+    }
+    const channel = app.resources.get(sp.Messages(Hit)).?;
+    try testing.expect(channel.len() <= 2);
+    try testing.expect(peak_len <= 2);
+    try testing.expect(peak_capacity < 64);
+    try testing.expect(channel.capacity() < 64);
+}
+
+test "inspector builds a runtime filter and matches the static query" {
+    const Health = struct { value: u32 = 0 };
+    const Armor = struct { value: u32 = 0 };
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    _ = try world.registerComponent(Health);
+    _ = try world.registerComponent(Armor);
+    const both = try world.spawn();
+    const only_health = try world.spawn();
+    try world.set(both, Health, .{ .value = 4 });
+    try world.set(both, Armor, .{ .value = 1 });
+    try world.set(only_health, Health, .{ .value = 9 });
+
+    var static_ids: [2]engine.EntityHandle = undefined;
+    var static_count: usize = 0;
+    var typed = try world.query(.{ .read = .{ Health, Armor } });
+    defer typed.deinit();
+    while (typed.next()) |row| {
+        static_ids[static_count] = row.entity;
+        static_count += 1;
+    }
+
+    var inspector = try engine.introspection.openInspectorQuery(&world, testing.allocator, .{
+        .names = &.{ @typeName(Health), @typeName(Armor) },
+    });
+    defer inspector.deinit();
+    var dynamic_count: usize = 0;
+    while (try inspector.next()) |row| {
+        try testing.expectEqual(static_ids[dynamic_count], row.entity);
+        dynamic_count += 1;
+    }
+    try testing.expectEqual(static_count, dynamic_count);
+    try testing.expectEqual(@as(usize, 1), dynamic_count);
+    try testing.expectEqual(both, static_ids[0]);
+}
+
+fn delayTicks(hz: f32, pause_after: usize) !usize {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.enableDelayedCommands();
+    try app.initialize();
+    var buffer = engine.CommandBuffer.init(testing.allocator);
+    _ = try buffer.spawn();
+    try app.resources.get(engine.DelayedCommands).?.scheduleAfter(0.5, buffer);
+
+    const dt = 1.0 / hz;
+    var ticks: usize = 0;
+    while (app.world.entity_count == 0 and ticks < 400) {
+        if (ticks == pause_after) {
+            app.resources.get(engine.Time).?.paused = true;
+            try app.tick(dt);
+            try app.tick(dt);
+            try testing.expectEqual(@as(usize, 0), app.world.entity_count);
+            app.resources.get(engine.Time).?.paused = false;
+        }
+        try app.tick(dt);
+        ticks += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), app.world.entity_count);
+    return ticks;
+}
+
+test "time delay delivers on the same clock at 30 Hz and 144 Hz and stays frozen while paused" {
+    const at_30 = try delayTicks(30, 4);
+    const at_144 = try delayTicks(144, 20);
+    // The queue subtracts `1/hz` in f32 and delivers when the remainder is no longer positive.
+    // Paused ticks inside `delayTicks` are not counted.
+    try testing.expectEqual(expectedDelayTicks(30), at_30);
+    try testing.expectEqual(expectedDelayTicks(144), at_144);
+}
+
+fn expectedDelayTicks(hz: f32) usize {
+    var left: f32 = 0.5;
+    var ticks: usize = 0;
+    const dt = 1.0 / hz;
+    while (left > 0) {
+        left -= dt;
+        ticks += 1;
+    }
+    return ticks;
 }

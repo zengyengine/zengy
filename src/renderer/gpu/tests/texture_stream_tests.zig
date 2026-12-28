@@ -83,14 +83,16 @@ test "KTX2 load reads the index and the mip at the end of the file without a who
     };
     var reader = Reader{ .guard = &guard };
     var bytes_read: u64 = 0;
+    const last = encoded_src.level_count - 1;
     const mip = try graphics.texture_data.readKtx2Level(a, .{
         .ctx = &reader,
         .len = file.len,
         .read_fn = Reader.read,
         .bytes_read = &bytes_read,
-    }, 0);
+    }, last);
     defer a.free(mip);
     try testing.expect(bytes_read < file.len);
-    try testing.expectEqualSlices(u8, encoded_src.level(0), mip);
+    try testing.expectEqualSlices(u8, encoded_src.level(last), mip);
     try testing.expectEqual(@as(u32, 0), guard.whole_reads);
+    try testing.expect(last > 0);
 }
