@@ -1,6 +1,6 @@
 # Manifest-Driven Runtime (`examples/runtimes`)
 
-Zengy (`0.4.0`) ships an optional generic manifest-driven runtime ([`zengy-runtime/`](./zengy-runtime/README.md)) for projects that want a `game.toml` + script runner via Zig Build's `createRuntime()` helper.
+Zengy (`0.5.0`) ships an optional generic manifest-driven runtime ([`zengy-runtime/`](./zengy-runtime/README.md)) for projects that want a `game.toml` + script runner via Zig Build's `createRuntime()` helper.
 
 For ordinary Zig games, projects do **not** need `zengy-runtime`—they own `main()`, `build.zig`, and their module composition directly:
 
