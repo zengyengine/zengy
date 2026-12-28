@@ -469,6 +469,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .flags = &.{"-O2"},
     });
     text_mod.addImport("graphics", graphics_mod);
+    ui_core_mod.addImport("text", text_mod);
 
     const render_2d_mod = b.createModule(.{
         .root_source_file = b.path("src/renderer/render_2d/render_2d.zig"),

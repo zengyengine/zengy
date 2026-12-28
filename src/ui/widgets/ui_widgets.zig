@@ -455,6 +455,18 @@ pub const WidgetManager = struct {
         return idx;
     }
 
+    /// Sets a slider from an assistive value written as decimal text.
+    /// Errors: `InvalidNode`, `UnsupportedAction`, `InvalidValue`.
+    pub fn applyAssistiveSlider(self: *WidgetManager, tree: *ui_core.UiTree, node: ui_core.UiNodeId, value: []const u8) !void {
+        const binding = self.findByNode(node) orelse return error.InvalidNode;
+        if (binding.behavior != .slider) return error.UnsupportedAction;
+        const parsed = std.fmt.parseFloat(f64, value) catch return error.InvalidValue;
+        const range = binding.behavior.slider.range;
+        binding.behavior.slider.value = std.math.clamp(parsed, range.min, range.max);
+        if (tree.resolveId(node)) |idx| tree.setFocus(idx, true);
+        try self.event_queue.push(.{ .node = node, .tag = binding.tag, .is_final = true, .payload = .{ .value_f64 = binding.behavior.slider.value } });
+    }
+
     /// Finds the mutable binding for `node`, if any.
     pub fn findByNode(self: *WidgetManager, node: ui_core.UiNodeId) ?*WidgetBinding {
         const i = self.node_index.get(node) orelse return null;

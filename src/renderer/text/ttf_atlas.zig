@@ -2,7 +2,8 @@
 //!
 //! Bakes an embedded TTF font (such as `FiraSans-Regular.ttf`) into an RGBA8
 //! alpha-masked glyph atlas using `stb_truetype` with proportional advances. Layout walks Unicode code points
-//! independently: it does not perform script shaping, kerning, grapheme clustering or bidirectional reordering.
+//! independently for glyph lookup. Layout clusters graphemes, shapes the Arabic letters in `clusters.zig`,
+//! and reorders right-to-left runs. Kerning and a full shaping library stay with an optional `LayoutProvider`.
 
 const std = @import("std");
 const graphics = @import("graphics");
@@ -116,43 +117,49 @@ pub const TtfLayoutGlyph = struct {
     x: f32,
     y: f32,
     advance: f32,
+    cluster: usize = 0,
 };
 
-/// Shared TrueType layout. One entry per code point. It does not shape, kern, cluster graphemes, or reorder bidi.
+/// One grapheme in the TrueType layout. Cursor stops only on these boundaries.
+pub const TtfLayoutCluster = struct {
+    byte_start: usize,
+    byte_end: usize,
+    x: f32,
+    y: f32,
+    advance: f32,
+};
+
+/// Shared TrueType layout. Glyphs stay one per code point. Cursor and selection follow graphemes.
+/// Arabic letters use presentation forms when the neighbors join. Right-to-left runs are reordered.
 pub const TtfLayout = struct {
     glyphs: []TtfLayoutGlyph,
+    clusters: []TtfLayoutCluster = &.{},
     size: text_pkg.TextSize,
     target_px_h: f32,
 
     pub fn deinit(self: *TtfLayout, allocator: std.mem.Allocator) void {
         allocator.free(self.glyphs);
+        if (self.clusters.len > 0) allocator.free(self.clusters);
         self.* = undefined;
     }
 
-    /// Byte index of the caret nearest `x` on the line nearest `y`.
+    /// Byte index of the caret nearest `x` on the line nearest `y`. The result is a grapheme boundary.
     pub fn cursorAt(self: *const TtfLayout, x: f32, y: f32) usize {
-        if (self.glyphs.len == 0) return 0;
+        if (self.clusters.len == 0) return 0;
         const line_h = self.target_px_h * line_spacing;
-        var best = self.glyphs[0].byte_index;
+        var best = self.clusters[0].byte_start;
         var best_dist: f32 = std.math.inf(f32);
-        for (self.glyphs) |glyph| {
-            const mid_y = glyph.y + line_h * 0.5;
-            const dist = @abs(y - mid_y) * 1000.0 + @abs(x - glyph.x);
+        for (self.clusters) |cluster| {
+            const mid_y = cluster.y + line_h * 0.5;
+            const dist = @abs(y - mid_y) * 1000.0 + @abs(x - cluster.x);
             if (dist < best_dist) {
                 best_dist = dist;
-                best = if (x > glyph.x + glyph.advance * 0.5) glyph.byte_index + utf8Len(glyph.codepoint) else glyph.byte_index;
+                best = if (x > cluster.x + cluster.advance * 0.5) cluster.byte_end else cluster.byte_start;
             }
         }
         return best;
     }
 };
-
-fn utf8Len(cp: u21) usize {
-    if (cp < 0x80) return 1;
-    if (cp < 0x800) return 2;
-    if (cp < 0x10000) return 3;
-    return 4;
-}
 
 /// Baked proportional TTF glyph atlas for ASCII 32..126.
 pub const TtfAtlas = struct {
@@ -459,36 +466,85 @@ pub const TtfAtlas = struct {
 
     /// Builds the TrueType layout shared by measure, draw, and cursor.
     pub fn layoutText(self: *const TtfAtlas, allocator: std.mem.Allocator, text: []const u8, target_px_h: f32) !TtfLayout {
+        const clusters = text_pkg.clusters;
         const s = target_px_h / self.baked_px_h;
         var glyphs: std.ArrayList(TtfLayoutGlyph) = .empty;
         errdefer glyphs.deinit(allocator);
+        var cluster_list: std.ArrayList(TtfLayoutCluster) = .empty;
+        errdefer cluster_list.deinit(allocator);
         var max_w: f32 = 0;
         var pen_x: f32 = 0;
         var line: f32 = 0;
+        var line_start: usize = 0;
         var i: usize = 0;
         while (i < text.len) {
-            const start = i;
-            const cp = text_pkg.nextCodepoint(text, &i);
-            if (cp == '\n') {
+            const cluster_end = clusters.nextGrapheme(text, i);
+            var scan = i;
+            const first = text_pkg.nextCodepoint(text, &scan);
+            if (first == '\n' or first == '\r') {
+                try reorderTtfLine(allocator, glyphs.items, cluster_list.items, line_start);
                 if (pen_x > max_w) max_w = pen_x;
                 pen_x = 0;
                 line += 1;
+                i = cluster_end;
+                line_start = cluster_list.items.len;
                 continue;
             }
-            const advance = self.glyph(cp).xadvance * s;
-            try glyphs.append(allocator, .{
-                .codepoint = cp,
-                .byte_index = start,
-                .x = pen_x,
-                .y = line * target_px_h * line_spacing,
-                .advance = advance,
+            const cluster_index = cluster_list.items.len;
+            const cluster_x = pen_x;
+            var cluster_advance: f32 = 0;
+            var prev_letter: ?u21 = null;
+            if (i > 0) {
+                var back = clusters.prevGrapheme(text, i);
+                while (back < i) {
+                    const cp = text_pkg.nextCodepoint(text, &back);
+                    if (!clusters.extendsGrapheme(cp)) prev_letter = cp;
+                }
+            }
+            var cursor = i;
+            const y = line * target_px_h * line_spacing;
+            while (cursor < cluster_end) {
+                const start = cursor;
+                const raw = text_pkg.nextCodepoint(text, &cursor);
+                var next_letter: ?u21 = null;
+                var look = cursor;
+                while (look < text.len) {
+                    const cp = text_pkg.nextCodepoint(text, &look);
+                    if (cp == '\n' or cp == '\r') break;
+                    if (!clusters.extendsGrapheme(cp)) {
+                        next_letter = cp;
+                        break;
+                    }
+                }
+                const cp = clusters.shapeArabic(prev_letter, raw, next_letter);
+                if (!clusters.extendsGrapheme(raw)) prev_letter = raw;
+                const advance: f32 = if (start != i and clusters.extendsGrapheme(raw)) 0 else self.glyph(cp).xadvance * s;
+                try glyphs.append(allocator, .{
+                    .codepoint = cp,
+                    .byte_index = start,
+                    .x = cluster_x + cluster_advance,
+                    .y = y,
+                    .advance = advance,
+                    .cluster = cluster_index,
+                });
+                cluster_advance += advance;
+            }
+            try cluster_list.append(allocator, .{
+                .byte_start = i,
+                .byte_end = cluster_end,
+                .x = cluster_x,
+                .y = y,
+                .advance = cluster_advance,
             });
-            pen_x += advance;
+            pen_x += cluster_advance;
+            i = cluster_end;
         }
+        try reorderTtfLine(allocator, glyphs.items, cluster_list.items, line_start);
         if (pen_x > max_w) max_w = pen_x;
         const lines = line + 1;
         return .{
             .glyphs = try glyphs.toOwnedSlice(allocator),
+            .clusters = try cluster_list.toOwnedSlice(allocator),
             .size = .{ .width = max_w, .height = target_px_h + (lines - 1) * target_px_h * line_spacing },
             .target_px_h = target_px_h,
         };
@@ -546,6 +602,41 @@ pub const TtfAtlas = struct {
         return layout.cursorAt(x, y);
     }
 };
+
+fn reorderTtfLine(allocator: std.mem.Allocator, glyphs: []TtfLayoutGlyph, all_clusters: []TtfLayoutCluster, line_start: usize) !void {
+    const line_clusters = all_clusters[line_start..];
+    if (line_clusters.len == 0) return;
+    const codepoints = try allocator.alloc(u21, line_clusters.len);
+    defer allocator.free(codepoints);
+    for (line_clusters, 0..) |cluster, index| {
+        codepoints[index] = 0xFFFD;
+        for (glyphs) |glyph| {
+            if (glyph.byte_index == cluster.byte_start) {
+                codepoints[index] = glyph.codepoint;
+                break;
+            }
+        }
+    }
+    const order = try text_pkg.clusters.visualOrder(allocator, codepoints, .auto);
+    defer allocator.free(order);
+    var unchanged = true;
+    for (order, 0..) |src, dst| if (src != dst) {
+        unchanged = false;
+        break;
+    };
+    if (unchanged) return;
+    var x: f32 = 0;
+    for (order) |logical| {
+        const cluster_index = line_start + logical;
+        const cluster = &all_clusters[cluster_index];
+        const dx = x - cluster.x;
+        cluster.x = x;
+        for (glyphs) |*glyph| {
+            if (glyph.cluster == cluster_index) glyph.x += dx;
+        }
+        x += cluster.advance;
+    }
+}
 
 /// Official Lucide icon codepoints matching `graphics.IconKind` order.
 pub const LUCIDE_ICON_CODEPOINTS = [_]c_int{

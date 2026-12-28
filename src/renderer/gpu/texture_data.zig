@@ -723,6 +723,42 @@ fn convert(allocator: std.mem.Allocator, data: *const TextureData, format: gpu.T
     return out;
 }
 
+/// Byte source that returns only the requested span. `bytes_read` counts every byte copied.
+pub const RangeSource = struct {
+    ctx: *anyopaque,
+    len: u64,
+    read_fn: *const fn (ctx: *anyopaque, offset: u64, dest: []u8) anyerror!void,
+    bytes_read: ?*u64 = null,
+
+    fn read(self: RangeSource, offset: u64, dest: []u8) !void {
+        if (offset > self.len or dest.len > self.len - offset) return error.InvalidTextureData;
+        try self.read_fn(self.ctx, offset, dest);
+        if (self.bytes_read) |counter| counter.* += dest.len;
+    }
+};
+
+/// Reads one stored KTX2 mip without copying the rest of the file.
+/// The returned bytes are the level as stored. Supercompression must be none.
+/// The caller frees the slice. Errors: `InvalidTextureData`, `UnsupportedTextureFormat`, `OutOfMemory`.
+pub fn readKtx2Level(allocator: std.mem.Allocator, source: RangeSource, level: u32) ![]u8 {
+    if (source.len < ktx2_header_size) return error.InvalidTextureData;
+    var header: [ktx2_header_size]u8 = undefined;
+    try source.read(0, &header);
+    if (!std.mem.startsWith(u8, &header, &ktx2_identifier)) return error.InvalidTextureData;
+    const level_count = @max(int(u32, &header, 40), 1);
+    if (level >= level_count or level_count > MAX_LEVELS) return error.InvalidTextureData;
+    if (int(u32, &header, 44) != 0) return error.UnsupportedTextureFormat;
+    var entry: [24]u8 = undefined;
+    try source.read(ktx2_header_size + @as(u64, level) * 24, &entry);
+    const offset = int(u64, &entry, 0);
+    const byte_length = int(u64, &entry, 8);
+    if (byte_length > MAX_BYTES or byte_length > source.len) return error.InvalidTextureData;
+    const out = try allocator.alloc(u8, @intCast(byte_length));
+    errdefer allocator.free(out);
+    try source.read(offset, out);
+    return out;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
@@ -750,6 +786,38 @@ test "a compressed texture has a full chain and survives a KTX2 round trip" {
         for (0..data.level_count) |i| try std.testing.expect(int(u64, file, 80 + i * 24) % data.format.bytesPerBlock() == 0);
         try std.testing.expect(int(u64, file, 80) > int(u64, file, 80 + 24));
     }
+}
+
+test "a KTX2 level at the end of the file is read without copying the whole file" {
+    const a = std.testing.allocator;
+    var pixels: [16 * 8 * 4]u8 = undefined;
+    for (0..128) |i| pixels[i * 4 ..][0..4].* = .{ 20, 40, 60, 255 };
+    var data = try compress(a, 16, 8, &pixels, .{});
+    defer data.deinit(a);
+    const file = try encodeKtx2(a, &data);
+    defer a.free(file);
+
+    const Memory = struct {
+        bytes: []const u8,
+        fn read(ctx: *anyopaque, offset: u64, dest: []u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            @memcpy(dest, self.bytes[@intCast(offset)..][0..dest.len]);
+        }
+    };
+    var memory = Memory{ .bytes = file };
+    var bytes_read: u64 = 0;
+    const level = try readKtx2Level(a, .{
+        .ctx = &memory,
+        .len = file.len,
+        .read_fn = Memory.read,
+        .bytes_read = &bytes_read,
+    }, 0);
+    defer a.free(level);
+    try std.testing.expect(bytes_read < file.len);
+    try std.testing.expectEqual(@as(u64, 80 + 24 + level.len), bytes_read);
+    var parsed = try parse(a, file, .{});
+    defer parsed.deinit(a);
+    try std.testing.expectEqualSlices(u8, parsed.level(0), level);
 }
 
 test "color mips average in linear light and normal mips stay normalized" {

@@ -5,8 +5,8 @@
 //! to front by camera depth; opaque items are grouped by pipeline and bind groups. Adjacent non-indexed
 //! draws that share all state and use contiguous instance ranges are merged into one draw.
 //!
-//! Limits: plugin items are sorted among themselves, not against the renderer's own transparent meshes,
-//! and they write no motion vectors.
+//! Transparent plugin items share the renderer's camera depth with transparent meshes, so a particle
+//! between two glass meshes draws between them in both camera directions. Plugin items write no motion vectors.
 
 const std = @import("std");
 const graphics = @import("graphics");
@@ -17,7 +17,8 @@ const gpu = graphics.gpu;
 pub const RenderPhase = enum(u8) {
     /// Right after the renderer's lit meshes, writing depth. Later effects (fog, depth of field) see it.
     opaque_geometry,
-    /// After temporal effects and before bloom. Depth is tested and never written.
+    /// Interleaved with the renderer's transparent meshes by camera depth, before temporal effects and bloom.
+    /// Depth is tested and never written.
     transparent,
 };
 
@@ -63,6 +64,41 @@ pub const DrawItem = struct {
     /// Breaks depth ties: a larger bias is drawn later.
     sort_bias: f32 = 0,
 };
+
+/// Camera-forward depth of `position`. Larger values are farther along `forward`.
+pub fn cameraDepth(position: [3]f32, camera: [3]f32, forward: [3]f32) f32 {
+    var depth: f32 = 0;
+    for (0..3) |axis| depth += (position[axis] - camera[axis]) * forward[axis];
+    if (!std.math.isFinite(depth)) depth = 0;
+    return depth;
+}
+
+/// One step of a back-to-front merge of renderer depths and plugin depths.
+pub const TransparentStep = union(enum) {
+    engine: usize,
+    plugin: usize,
+};
+
+/// Merges two back-to-front depth lists. `engine` and `plugin` are camera-forward depths, far items first.
+/// A farther plugin is drawn before the engine mesh. Equal depths keep the engine mesh first.
+/// The caller owns the returned slice.
+pub fn mergeTransparent(allocator: std.mem.Allocator, engine: []const f32, plugin: []const f32) ![]TransparentStep {
+    var out: std.ArrayList(TransparentStep) = .empty;
+    errdefer out.deinit(allocator);
+    var engine_i: usize = 0;
+    var plugin_i: usize = 0;
+    while (engine_i < engine.len or plugin_i < plugin.len) {
+        const take_plugin = plugin_i < plugin.len and (engine_i == engine.len or plugin[plugin_i] > engine[engine_i]);
+        if (take_plugin) {
+            try out.append(allocator, .{ .plugin = plugin_i });
+            plugin_i += 1;
+        } else {
+            try out.append(allocator, .{ .engine = engine_i });
+            engine_i += 1;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
 
 /// Counts of one recorded phase.
 pub const PhaseStats = struct {
@@ -169,9 +205,7 @@ pub const DrawCollector = struct {
 
     /// Far items first, then smaller biases first.
     fn transparentRank(item: DrawItem, position: [3]f32, forward: [3]f32) u64 {
-        var depth: f32 = 0;
-        for (0..3) |axis| depth += (item.position[axis] - position[axis]) * forward[axis];
-        if (!std.math.isFinite(depth)) depth = 0;
+        const depth = cameraDepth(item.position, position, forward);
         return @as(u64, orderedBits(-depth)) << 32 | orderedBits(item.sort_bias);
     }
 
@@ -192,12 +226,23 @@ pub const DrawCollector = struct {
         return self.items.items[if (self.order.items.len == 0) index else self.order.items[index].index];
     }
 
+    /// Camera-forward depth of the sorted item at `index`. Larger values are farther from the camera.
+    pub fn sortedDepth(self: *const DrawCollector, index: usize, position: [3]f32, forward: [3]f32) f32 {
+        return cameraDepth(self.at(index).position, position, forward);
+    }
+
     /// Records the sorted items into the render pass that is open on `recorder`.
     pub fn record(self: *const DrawCollector, recorder: *gpu.CommandRecorder) !PhaseStats {
-        var stats: PhaseStats = .{ .items = self.items.items.len };
+        return self.recordRange(recorder, 0, self.items.items.len);
+    }
+
+    /// Records sorted items in `[start, end)`. The render pass must already be open.
+    pub fn recordRange(self: *const DrawCollector, recorder: *gpu.CommandRecorder, start: usize, end: usize) !PhaseStats {
+        const last = @min(end, self.items.items.len);
+        var stats: PhaseStats = .{ .items = last -| start };
         var previous: ?DrawItem = null;
-        var index: usize = 0;
-        while (index < self.items.items.len) {
+        var index: usize = start;
+        while (index < last) {
             const item = self.at(index);
             index += 1;
             const same_pipeline = previous != null and previous.?.pipeline.eql(item.pipeline);
@@ -216,7 +261,7 @@ pub const DrawCollector = struct {
             switch (item.draw) {
                 .vertices => |first| {
                     var call = first;
-                    while (index < self.items.items.len) : (index += 1) {
+                    while (index < last) : (index += 1) {
                         const next = self.at(index);
                         if (next.draw != .vertices or !sameState(item, next)) break;
                         const other = next.draw.vertices;

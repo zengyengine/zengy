@@ -695,3 +695,14 @@ test "UiRuntime reports a repeated navigation key as a repeat and never repeats 
     try testing.expectEqual(@as(usize, 5), seen.downs);
     try testing.expectEqual(@as(usize, 1), seen.repeats);
 }
+
+test "assistive slider value applies without a pointer" {
+    var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
+    defer rt.deinit();
+    var mgr = ui_widgets.WidgetManager.init(testing.allocator);
+    defer mgr.deinit();
+    const sl = try rt.tree.createNode(null, .{ .id = "vol", .kind = .custom, .focusable = true, .style = .{ .width = 120, .height = 24 } });
+    _ = try mgr.attach(rt.tree.idOf(sl).?, "volume", .{ .slider = .{ .value = 0, .range = .{ .min = 0, .max = 100 } } });
+    try mgr.applyAssistiveSlider(&rt.tree, rt.tree.idOf(sl).?, "40");
+    try testing.expectApproxEqAbs(@as(f64, 40), mgr.findByNode(rt.tree.idOf(sl).?).?.behavior.slider.value, 0.001);
+}

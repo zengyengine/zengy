@@ -369,12 +369,43 @@ pub const PrismService = struct {
         if (self.extensions.draw_providers.items.items.len == 0) return;
         try self.extensions.collectDraws(phase, context, &self.collector);
         if (self.collector.count() == 0) return;
+        try self.recordCollected(phase, context, 0, self.collector.count());
+    }
+
+    /// Collects and sorts transparent plugin items without recording them.
+    /// The sorted collector stays valid until the next collect or `recordPhase`.
+    pub fn prepareTransparent(self: *PrismService, context: *extensions.RenderExtensionContext) !usize {
+        self.phase_stats[@backingInt(draw_phase.RenderPhase.transparent)] = .{};
+        if (self.extensions.draw_providers.items.items.len == 0) {
+            self.collector.reset();
+            return 0;
+        }
+        try self.extensions.collectDraws(.transparent, context, &self.collector);
+        return self.collector.count();
+    }
+
+    /// Camera-forward depth of the prepared transparent item at `index`.
+    pub fn transparentDepth(self: *const PrismService, index: usize, context: *const extensions.RenderExtensionContext) f32 {
+        return self.collector.sortedDepth(index, context.view.camera_position, context.view.camera_forward);
+    }
+
+    /// Records prepared transparent items in `[start, end)` in their own pass.
+    pub fn recordTransparentSlice(self: *PrismService, context: *extensions.RenderExtensionContext, start: usize, end: usize) !void {
+        if (end <= start) return;
+        try self.recordCollected(.transparent, context, start, end);
+    }
+
+    fn recordCollected(self: *PrismService, phase: draw_phase.RenderPhase, context: *extensions.RenderExtensionContext, start: usize, end: usize) !void {
         const recorder = context.frame.recorder;
         const colors = [_]graphics.gpu.ColorAttachment{try context.hdrColorAttachment()};
         var depth: graphics.gpu.DepthAttachment = .{ .view = context.depth orelse return error.MissingExtensionResource, .depth_load = .load };
         depth.read_only = phase == .transparent;
         try recorder.beginRenderPass(.{ .label = if (phase == .transparent) "extension transparent" else "extension opaque", .color_attachments = &colors, .depth = depth });
-        self.phase_stats[@backingInt(phase)] = try self.collector.record(recorder);
+        const stats = try self.collector.recordRange(recorder, start, end);
+        const slot = &self.phase_stats[@backingInt(phase)];
+        slot.items += stats.items;
+        slot.draws += stats.draws;
+        slot.pipeline_binds += stats.pipeline_binds;
         try recorder.endRenderPass();
     }
 

@@ -1815,6 +1815,18 @@ test "accessible name follows visible text unless an explicit name is set" {
     try std.testing.expectEqualStrings("Start game", snapshot.items[1].label);
 }
 
+test "assistive actions focus, activate, and set a textbox value" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    const button = try tree.createNode(null, .{ .id = "go", .kind = .button, .text = "Go", .focusable = true });
+    const box = try tree.createNode(null, .{ .id = "name", .kind = .textbox, .text = "A", .focusable = true });
+    try ui_core.accessibility.applyAssistiveAction(&tree, tree.idOf(button).?, .activate, "");
+    try std.testing.expectEqual(button, tree.focused_node.?);
+    try ui_core.accessibility.applyAssistiveAction(&tree, tree.idOf(box).?, .set_value, "Bee");
+    try std.testing.expectEqualStrings("Bee", tree.nodes.items[box].text);
+    try std.testing.expectError(error.UnsupportedAction, ui_core.accessibility.applyAssistiveAction(&tree, tree.idOf(box).?, .activate, ""));
+}
+
 test "rich text link hit regions follow wrapped spans and ignore edge spaces" {
     var tree = ui_core.UiTree.init(std.testing.allocator);
     defer tree.deinit();

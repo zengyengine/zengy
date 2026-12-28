@@ -4888,7 +4888,7 @@ pub const PbrRenderer = struct {
         try self.executePrismPoint(input, prism_frame, .before_opaque, hdr, null);
 
         // 3. PBR lit meshes into the HDR target.
-        try self.litPass(input, g, hdr, depth_view, probe_view, reuse_depth, motion_needed, .{
+        try self.litPass(input, g, hdr, depth_view, probe_view, reuse_depth, motion_needed, prism_frame, .{
             .light_vps = light_vps,
             .cascade_texel_world = cascade_texel_world,
             .cascade_splits = cascade_splits,
@@ -5133,11 +5133,8 @@ pub const PbrRenderer = struct {
             try self.autoExposure(input, g, scene, pre_log2);
         }
 
-        // Allow third-party HDR VFX after temporal effects but before the bloom threshold.
-        // This is the preferred point for emissive particles/ribbons that must glow.
-        // Transparent draw providers are scene content, so they land before every `.before_bloom`
-        // pass and hook: a distortion or composite pass at that point sees them.
-        try self.recordPrismPhase(input, prism_frame, .transparent, scene, depth_view);
+        // Transparent plugin items were interleaved with lit transparent meshes inside `litPass`,
+        // before temporal effects. A later `.before_bloom` pass still sees them.
         try self.advancePrismGraph(input, prism_frame, &graph_cursor, "Bloom", .before_bloom, scene, depth_view);
         try self.executePrismPoint(input, prism_frame, .before_bloom, scene, depth_view);
 
@@ -5943,7 +5940,7 @@ pub const PbrRenderer = struct {
     }
 
     /// The lit pass: opaque draws front to back, then blended draws back to front, into the HDR target.
-    fn litPass(self: *PbrRenderer, input: *frame.FrameInput, g: *Gpu, hdr: Target, depth_view: gpu.TextureViewHandle, probe_view: gpu.TextureViewHandle, reuse_depth: bool, motion_needed: bool, lp: LitParams) !void {
+    fn litPass(self: *PbrRenderer, input: *frame.FrameInput, g: *Gpu, hdr: Target, depth_view: gpu.TextureViewHandle, probe_view: gpu.TextureViewHandle, reuse_depth: bool, motion_needed: bool, prism_frame: ?PrismFrame, lp: LitParams) !void {
         const rec = input.recorder;
         const device = input.device;
         try self.prepareFeatureArrays(input, rec);
@@ -6169,12 +6166,24 @@ pub const PbrRenderer = struct {
         try rec.setViewport(0, 0, @floatFromInt(tex_w), @floatFromInt(tex_h));
         try rec.setBindGroup(2, active_frame_group, &.{});
         var group2_custom = false;
+        var lit_open = true;
+        var plugin_cursor: usize = 0;
+        var plugin_count: usize = 0;
+        var plugin_context: ?prism.RenderExtensionContext = null;
+        if (prism_frame) |active| if (self.prism_service) |service| {
+            plugin_context = self.extensionContext(input, active, .before_bloom, hdr, depth_view);
+            plugin_count = try service.prepareTransparent(&plugin_context.?);
+        };
 
+        var trans_attachments: [5]gpu.ColorAttachment = undefined;
         for ([2]bool{ false, true }) |pass_is_transparent| {
             var trans_frame_entries: [25]gpu.BindGroupEntry = opaque_frame_entries;
             if (pass_is_transparent) {
                 if (!needs_prepass_copy) break;
-                try rec.endRenderPass();
+                if (lit_open) {
+                    try rec.endRenderPass();
+                    lit_open = false;
+                }
                 const copies = prepass_copies.?;
                 try rec.copyTextureToTexture(.{ .texture = hdr.texture }, .{ .texture = copies.color.texture }, .{ .width = tex_w, .height = tex_h });
                 try rec.copyTextureToTexture(.{ .texture = self.depth.?.texture }, .{ .texture = copies.depth.texture }, .{ .width = tex_w, .height = tex_h });
@@ -6191,7 +6200,6 @@ pub const PbrRenderer = struct {
                 active_frame_entries = &trans_frame_entries;
                 active_frame_key = trans_frame_key;
                 active_frame_group = trans_frame_group;
-                var trans_attachments: [5]gpu.ColorAttachment = undefined;
                 for (0..lit_attachment_count) |ai| {
                     trans_attachments[ai] = .{ .target = lit_attachments[ai].target, .load = .load };
                 }
@@ -6203,6 +6211,7 @@ pub const PbrRenderer = struct {
                 try rec.setViewport(0, 0, @floatFromInt(tex_w), @floatFromInt(tex_h));
                 try rec.setBindGroup(2, active_frame_group, &.{});
                 group2_custom = false;
+                lit_open = true;
             }
 
             var active_pipe: ?gpu.RenderPipelineHandle = null;
@@ -6213,6 +6222,34 @@ pub const PbrRenderer = struct {
                 const is_instanced = entry.batch_len > 1;
                 const draw_is_trans = mat.alpha_mode == .blend or mat.transmission > 0 or qm.pipeline_state.phase == .transparent or qm.pipeline_state.blend != .none;
                 if (needs_prepass_copy and draw_is_trans != pass_is_transparent) continue;
+                if (pass_is_transparent and draw_is_trans and plugin_context != null and plugin_cursor < plugin_count) {
+                    const engine_depth = prism.draw_phase.cameraDepth(
+                        .{ qm.model_matrix[12], qm.model_matrix[13], qm.model_matrix[14] },
+                        self.frame_data.camera_position,
+                        self.frame_data.camera_forward,
+                    );
+                    const service = self.prism_service.?;
+                    while (plugin_cursor < plugin_count and service.transparentDepth(plugin_cursor, &plugin_context.?) > engine_depth) {
+                        if (lit_open) {
+                            try rec.endRenderPass();
+                            lit_open = false;
+                        }
+                        try service.recordTransparentSlice(&plugin_context.?, plugin_cursor, plugin_cursor + 1);
+                        plugin_cursor += 1;
+                    }
+                    if (!lit_open) {
+                        try rec.beginRenderPass(.{
+                            .label = "pbr lit transparent",
+                            .color_attachments = trans_attachments[0..lit_attachment_count],
+                            .depth = .{ .view = depth_view, .depth_load = .load },
+                        });
+                        try rec.setViewport(0, 0, @floatFromInt(tex_w), @floatFromInt(tex_h));
+                        try rec.setBindGroup(2, active_frame_group, &.{});
+                        active_pipe = null;
+                        group2_custom = false;
+                        lit_open = true;
+                    }
+                }
                 const mesh = self.base.meshes.get(@bitCast(qm.mesh_asset)) orelse continue;
                 const is_skinned = qm.joint_matrices != null and qm.joint_matrices.?.len > 0 and mesh.skin_buffer != null;
                 const dcd = if (entry.index < self.draw_custom_data.items.len) self.draw_custom_data.items[entry.index] else DrawCustomData{};
@@ -6585,7 +6622,14 @@ pub const PbrRenderer = struct {
                 self.submission_stats.submitted_triangles +|= @as(u64, mesh.index_count / 3) * entry.batch_len;
             }
         }
-        try rec.endRenderPass();
+        if (plugin_context) |*context| if (plugin_cursor < plugin_count) {
+            if (lit_open) {
+                try rec.endRenderPass();
+                lit_open = false;
+            }
+            try self.prism_service.?.recordTransparentSlice(context, plugin_cursor, plugin_count);
+        };
+        if (lit_open) try rec.endRenderPass();
         self.joint_palette_scratch.clearRetainingCapacity();
         try self.flushScratch(g, &self.draw_vs, &self.vs_scratch, g.l_vs_pbr, @sizeOf(layout.PbrVertUniforms), "pbr vs uniforms");
         try self.flushScratch(g, &self.draw_fs, &self.fs_scratch, g.l_fs_pbr, @sizeOf(layout.PbrFragUniforms), "pbr fs uniforms");

@@ -117,7 +117,7 @@ test "bitmap layout is shared by measure, cursor, and selection" {
     try testing.expectEqual(size.height, layout.size.height);
     try testing.expectEqual(@as(usize, 4), layout.glyphs.len);
     try testing.expectEqual(@as(usize, 0), layout.cursorAt(0, 0));
-    const range = text.TextLayout.selection(3, 1);
+    const range = layout.selection(3, 1);
     try testing.expectEqual(@as(usize, 1), range.start);
     try testing.expectEqual(@as(usize, 3), range.end);
 }
@@ -141,11 +141,15 @@ test "TrueType layout is shared and covers supported Unicode code points" {
     try testing.expect(quads.items.len > 0);
     try testing.expect(quads.items[0].x < layout.size.width);
 
-    // Combining acute is its own code point. The atlas has no glyph for U+0301, so it uses '?'.
-    // Grapheme clustering is still outside this code-point contract.
+    // Combining acute has no atlas glyph. It stays in the base grapheme and adds no width.
     try testing.expect(atlas.glyph(0x0301) == atlas.glyph('?'));
     const combined = atlas.measureText("e\u{0301}", 28.0);
-    try testing.expect(combined.width > atlas.measureText("e", 28.0).width);
+    try testing.expectEqual(atlas.measureText("e", 28.0).width, combined.width);
+    var combined_layout = try atlas.layoutText(testing.allocator, "e\u{0301}", 28.0);
+    defer combined_layout.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), combined_layout.clusters.len);
+    try testing.expectEqual(@as(usize, 0), combined_layout.cursorAt(0, 0));
+    try testing.expectEqual("e\u{0301}".len, combined_layout.cursorAt(1000, 0));
 
     const axes = [_]text.ttf_atlas.FontAxis{.{ .tag = "wght".*, .value = 700 }};
     var varied = try text.TtfAtlas.bakeWithAxes(testing.allocator, text.FIRA_SANS_REGULAR, 28.0, &axes);
@@ -366,4 +370,54 @@ fn variableWeightFont(allocator: std.mem.Allocator) ![]u8 {
         try pad4(&out);
     }
     return out.toOwnedSlice(gpa);
+}
+
+test "grapheme cursor, Arabic shaping, Indic clusters, and bidi order" {
+    const acute = "e\u{0301}";
+    try testing.expectEqual(acute.len, text.clusters.nextGrapheme(acute, 0));
+    try testing.expectEqual(@as(usize, 0), text.clusters.prevGrapheme(acute, acute.len));
+
+    const family = "👨\u{200D}👩\u{200D}👧";
+    try testing.expectEqual(family.len, text.clusters.nextGrapheme(family, 0));
+
+    // क + virama + ष is one Devanagari cluster.
+    const indic = "क्ष";
+    try testing.expectEqual(indic.len, text.clusters.nextGrapheme(indic, 0));
+
+    const beh = text.clusters.shapeArabic(null, 0x0628, 0x0628);
+    const beh_final = text.clusters.shapeArabic(0x0628, 0x0628, null);
+    try testing.expectEqual(@as(u21, 0xFE91), beh);
+    try testing.expectEqual(@as(u21, 0xFE90), beh_final);
+
+    var layout = try text.layoutText(testing.allocator, "اب12", 1.0);
+    defer layout.deinit(testing.allocator);
+    try testing.expect(layout.glyphs.len >= 4);
+    // The Arabic run is reversed; the digits stay left to right after it.
+    try testing.expect(layout.clusters[0].x > layout.clusters[1].x);
+    try testing.expect(layout.clusters[2].x < layout.clusters[3].x);
+    const measured = text.measureText("e\u{0301}", 1.0);
+    try testing.expectEqual(text.measureText("e", 1.0).width, measured.width);
+    var combined = try text.layoutText(testing.allocator, "e\u{0301}", 1.0);
+    defer combined.deinit(testing.allocator);
+    try testing.expectEqual(measured.width, combined.size.width);
+    const mid = combined.selection(1, 2);
+    try testing.expectEqual(@as(usize, 0), mid.start);
+    try testing.expectEqual("e\u{0301}".len, mid.end);
+
+    const Provider = struct {
+        fn provide(_: ?*anyopaque, allocator: std.mem.Allocator, request: text.LayoutRequest) anyerror!text.TextLayout {
+            return text.layoutTextDirected(allocator, request.text, request.scale, .ltr);
+        }
+    };
+    var provided = try text.layoutWith(.{ .layout = Provider.provide }, testing.allocator, .{ .text = "ab", .scale = 1 });
+    defer provided.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), provided.clusters.len);
+}
+
+test "TrueType cursor treats a combining mark as part of its base" {
+    var atlas = try text.TtfAtlas.bake(testing.allocator, text.FIRA_SANS_REGULAR, 28.0);
+    defer atlas.deinit();
+    var layout = try atlas.layoutText(testing.allocator, "aبب", 28.0);
+    defer layout.deinit(testing.allocator);
+    try testing.expect(layout.glyphs[1].codepoint != 0x0628 or layout.glyphs[2].codepoint != 0x0628);
 }

@@ -438,3 +438,32 @@ test "alpha picking rejects a transparent texel and keeps an opaque one" {
     try testing.expect(picking.samplePickAlpha(mask, -0.5, 0, .{ 1, 1 }) < 0.5);
     try testing.expect(picking.samplePickAlpha(mask, 0.5, 0, .{ 1, 1 }) >= 0.5);
 }
+
+test "a transparent hole hits the object behind, including after the mask pixels are discarded" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try initPickingApp(&app);
+    const svc = app.resources.get(picking.PickingService).?;
+
+    const behind = try app.world.spawn();
+    try app.world.set(behind, picking.Pickable2D, .{ .center = .{ 10, 10 }, .half_extents = .{ 10, 10 }, .z_order = 0 });
+    var pixels = [_]u8{
+        255, 255, 255, 0,
+        255, 255, 255, 255,
+    };
+    const front = try app.world.spawn();
+    try app.world.set(front, picking.Pickable2D, .{
+        .center = .{ 10, 10 },
+        .half_extents = .{ 10, 10 },
+        .z_order = 1,
+        .alpha = .{ .width = 2, .height = 1, .pixels = &pixels },
+    });
+    // Left half is the hole.
+    try testing.expectEqual(behind, (try svc.pickTop(&app.world, &app.resources, .{ 5, 10 })).?.entity);
+    try testing.expectEqual(front, (try svc.pickTop(&app.world, &app.resources, .{ 15, 10 })).?.entity);
+
+    // Discarding the CPU pixels leaves an empty mask. The hole stays open and the back object is hit.
+    app.world.get(front, picking.Pickable2D).?.alpha = .{ .width = 2, .height = 1, .pixels = &.{} };
+    try testing.expectEqual(behind, (try svc.pickTop(&app.world, &app.resources, .{ 5, 10 })).?.entity);
+    try testing.expectEqual(behind, (try svc.pickTop(&app.world, &app.resources, .{ 15, 10 })).?.entity);
+}

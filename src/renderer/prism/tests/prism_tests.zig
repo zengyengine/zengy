@@ -920,3 +920,29 @@ test "lighting hardening: probe directional visibility moments" {
     const unknown = prism.baked_gi.ProbeVisibilityMoments{};
     try testing.expectEqual(@as(f32, 1), unknown.weight(10));
 }
+
+test "transparent plugin depths merge between renderer meshes in both camera directions" {
+    const draw_phase = prism.draw_phase;
+    const camera = [3]f32{ 0, 0, 0 };
+    const forward = [3]f32{ 0, 0, -1 };
+    const reverse = [3]f32{ 0, 0, 1 };
+    // Glass at z=-8 and z=-2, particle at z=-5. Camera looks toward -Z, so z=-8 is farther.
+    const far_glass = draw_phase.cameraDepth(.{ 0, 0, -8 }, camera, forward);
+    const particle = draw_phase.cameraDepth(.{ 0, 0, -5 }, camera, forward);
+    const near_glass = draw_phase.cameraDepth(.{ 0, 0, -2 }, camera, forward);
+    const merged = try draw_phase.mergeTransparent(testing.allocator, &.{ far_glass, near_glass }, &.{particle});
+    defer testing.allocator.free(merged);
+    try testing.expectEqual(@as(usize, 3), merged.len);
+    try testing.expect(merged[0] == .engine and merged[0].engine == 0);
+    try testing.expect(merged[1] == .plugin and merged[1].plugin == 0);
+    try testing.expect(merged[2] == .engine and merged[2].engine == 1);
+
+    const far_r = draw_phase.cameraDepth(.{ 0, 0, -2 }, camera, reverse);
+    const particle_r = draw_phase.cameraDepth(.{ 0, 0, -5 }, camera, reverse);
+    const near_r = draw_phase.cameraDepth(.{ 0, 0, -8 }, camera, reverse);
+    const merged_r = try draw_phase.mergeTransparent(testing.allocator, &.{ far_r, near_r }, &.{particle_r});
+    defer testing.allocator.free(merged_r);
+    try testing.expect(merged_r[0] == .engine and merged_r[0].engine == 0);
+    try testing.expect(merged_r[1] == .plugin and merged_r[1].plugin == 0);
+    try testing.expect(merged_r[2] == .engine and merged_r[2].engine == 1);
+}

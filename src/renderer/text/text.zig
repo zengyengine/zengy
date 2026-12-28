@@ -7,6 +7,7 @@
 const std = @import("std");
 const graphics = @import("graphics");
 pub const ttf_atlas = @import("ttf_atlas.zig");
+pub const clusters = @import("clusters.zig");
 pub const TtfAtlas = ttf_atlas.TtfAtlas;
 pub const IconAtlas = ttf_atlas.IconAtlas;
 pub const FIRA_SANS_REGULAR = ttf_atlas.FIRA_SANS_REGULAR;
@@ -228,84 +229,229 @@ pub const LayoutGlyph = struct {
     x: f32,
     y: f32,
     advance: f32,
+    /// Grapheme that owns this glyph. Combining marks share the base cluster.
+    cluster: usize = 0,
 };
 
-/// Shared code-point layout for the bitmap atlas. It does not shape, kern, or reorder text.
+/// One grapheme in the shared layout. Cursor and selection stop only on these boundaries.
+pub const LayoutCluster = struct {
+    byte_start: usize,
+    byte_end: usize,
+    x: f32,
+    y: f32,
+    advance: f32,
+};
+
+/// Inputs of an optional layout provider. The simple profile ignores language and uses `direction`.
+pub const LayoutRequest = struct {
+    text: []const u8,
+    scale: f32 = 1,
+    language: []const u8 = "",
+    direction: clusters.Direction = .auto,
+    max_width: f32 = 0,
+};
+
+/// Optional layout provider. A shaping library implements this and returns the same layout record
+/// the atlas, cursor, selection, and accessibility consumers already read.
+pub const LayoutProvider = struct {
+    ctx: ?*anyopaque = null,
+    layout: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, request: LayoutRequest) anyerror!TextLayout,
+};
+
+/// Shared layout for the bitmap atlas. Glyphs stay one per code point. Clusters, cursor, and
+/// selection follow graphemes. Arabic letters are shaped and right-to-left runs are reordered.
 pub const TextLayout = struct {
     glyphs: []LayoutGlyph,
+    clusters: []LayoutCluster = &.{},
     size: TextSize,
     scale: f32,
+    source: []const u8 = "",
 
     pub fn deinit(self: *TextLayout, allocator: std.mem.Allocator) void {
         allocator.free(self.glyphs);
+        if (self.clusters.len > 0) allocator.free(self.clusters);
         self.* = undefined;
     }
 
-    /// Byte index of the caret nearest `x` on the line nearest `y`.
+    /// Byte index of the caret nearest `x` on the line nearest `y`. The result is a grapheme boundary.
     pub fn cursorAt(self: *const TextLayout, x: f32, y: f32) usize {
-        if (self.glyphs.len == 0) return 0;
+        if (self.clusters.len == 0) return 0;
         const line_h = lineAdvance(self.scale);
-        var best = self.glyphs[0].byte_index;
+        var best = self.clusters[0].byte_start;
         var best_dist: f32 = std.math.inf(f32);
-        for (self.glyphs) |glyph| {
-            const mid_y = glyph.y + line_h * 0.5;
-            const dist = @abs(y - mid_y) * 1000.0 + @abs(x - glyph.x);
+        for (self.clusters) |cluster| {
+            const mid_y = cluster.y + line_h * 0.5;
+            const dist = @abs(y - mid_y) * 1000.0 + @abs(x - cluster.x);
             if (dist < best_dist) {
                 best_dist = dist;
-                best = if (x > glyph.x + glyph.advance * 0.5) glyph.byte_index + utf8Len(glyph.codepoint) else glyph.byte_index;
+                best = if (x > cluster.x + cluster.advance * 0.5) cluster.byte_end else cluster.byte_start;
             }
         }
         return best;
     }
 
-    /// Inclusive-exclusive byte range between two caret positions.
-    pub fn selection(start: usize, end: usize) struct { start: usize, end: usize } {
-        return if (start <= end) .{ .start = start, .end = end } else .{ .start = end, .end = start };
+    /// Inclusive-exclusive byte range between two caret positions, expanded to whole graphemes.
+    pub fn selection(self: *const TextLayout, start: usize, end: usize) struct { start: usize, end: usize } {
+        var a = @min(start, end);
+        var b = @max(start, end);
+        a = clusters.snapGrapheme(self.source, a);
+        const snapped = clusters.snapGrapheme(self.source, b);
+        if (snapped != b) b = clusters.nextGrapheme(self.source, snapped);
+        return .{ .start = a, .end = b };
     }
 };
 
-fn utf8Len(cp: u21) usize {
-    if (cp < 0x80) return 1;
-    if (cp < 0x800) return 2;
-    if (cp < 0x10000) return 3;
-    return 4;
-}
-
 /// Builds the bitmap layout used by `measureText`, `emitTextQuads`, cursor, and selection.
 pub fn layoutText(allocator: std.mem.Allocator, text: []const u8, scale: f32) !TextLayout {
+    return layoutTextDirected(allocator, text, scale, .auto);
+}
+
+/// Same layout as `layoutText`, with an explicit paragraph direction.
+pub fn layoutTextDirected(allocator: std.mem.Allocator, text: []const u8, scale: f32, direction: clusters.Direction) !TextLayout {
     const s = if (scale > 0.0) scale else 1.0;
     const advance = @as(f32, @floatFromInt(GLYPH_W)) * s;
     const step_y = lineAdvance(s);
     var glyphs: std.ArrayList(LayoutGlyph) = .empty;
     errdefer glyphs.deinit(allocator);
+    var cluster_list: std.ArrayList(LayoutCluster) = .empty;
+    errdefer cluster_list.deinit(allocator);
     var x: f32 = 0;
     var y: f32 = 0;
     var max_w: f32 = 0;
     var lines: f32 = 1;
+    var line_cluster_start: usize = 0;
     var i: usize = 0;
     while (i < text.len) {
-        const start = i;
-        const cp = nextCodepoint(text, &i);
-        if (cp == '\n') {
+        const cluster_end = clusters.nextGrapheme(text, i);
+        var scan = i;
+        const first = nextCodepoint(text, &scan);
+        if (first == '\n' or first == '\r') {
+            try reorderLine(allocator, glyphs.items, cluster_list.items, line_cluster_start, direction);
             if (x > max_w) max_w = x;
             x = 0;
             y += step_y;
             lines += 1;
+            i = cluster_end;
+            line_cluster_start = cluster_list.items.len;
             continue;
         }
-        try glyphs.append(allocator, .{ .codepoint = cp, .byte_index = start, .x = x, .y = y, .advance = advance });
-        x += advance;
+        const cluster_index = cluster_list.items.len;
+        const cluster_x = x;
+        var cluster_advance: f32 = 0;
+        var prev_letter: ?u21 = previousLetter(text, i);
+        var cursor = i;
+        while (cursor < cluster_end) {
+            const start = cursor;
+            const raw = nextCodepoint(text, &cursor);
+            const next_letter = nextLetter(text, cursor);
+            const cp = clusters.shapeArabic(prev_letter, raw, next_letter);
+            if (clusters.isRtl(raw) or clusters.shapeArabic(null, raw, null) != raw) prev_letter = raw;
+            const glyph_advance: f32 = if (clusters.extendsGrapheme(raw) and start != i) 0 else advance;
+            try glyphs.append(allocator, .{
+                .codepoint = cp,
+                .byte_index = start,
+                .x = cluster_x + cluster_advance,
+                .y = y,
+                .advance = glyph_advance,
+                .cluster = cluster_index,
+            });
+            cluster_advance += glyph_advance;
+        }
+        try cluster_list.append(allocator, .{
+            .byte_start = i,
+            .byte_end = cluster_end,
+            .x = cluster_x,
+            .y = y,
+            .advance = cluster_advance,
+        });
+        x += cluster_advance;
+        i = cluster_end;
     }
+    try reorderLine(allocator, glyphs.items, cluster_list.items, line_cluster_start, direction);
     if (x > max_w) max_w = x;
     const line_h = @as(f32, @floatFromInt(GLYPH_H)) * s;
     return .{
         .glyphs = try glyphs.toOwnedSlice(allocator),
+        .clusters = try cluster_list.toOwnedSlice(allocator),
         .size = .{ .width = max_w, .height = lines * line_h + (lines - 1) * 2.0 * s },
         .scale = s,
+        .source = text,
     };
 }
 
+/// Runs `provider` when it is set. A null provider uses the simple profile.
+pub fn layoutWith(provider: ?LayoutProvider, allocator: std.mem.Allocator, request: LayoutRequest) !TextLayout {
+    if (provider) |active| return active.layout(active.ctx, allocator, request);
+    return layoutTextDirected(allocator, request.text, request.scale, request.direction);
+}
+
+fn previousLetter(text: []const u8, pos: usize) ?u21 {
+    if (pos == 0) return null;
+    const start = clusters.prevGrapheme(text, pos);
+    var i = start;
+    var last: ?u21 = null;
+    while (i < pos) {
+        const cp = nextCodepoint(text, &i);
+        if (!clusters.extendsGrapheme(cp)) last = cp;
+    }
+    return last;
+}
+
+fn nextLetter(text: []const u8, pos: usize) ?u21 {
+    var i = pos;
+    while (i < text.len) {
+        const cp = nextCodepoint(text, &i);
+        if (cp == '\n' or cp == '\r') return null;
+        if (!clusters.extendsGrapheme(cp)) return cp;
+    }
+    return null;
+}
+
+fn reorderLine(
+    allocator: std.mem.Allocator,
+    glyphs: []LayoutGlyph,
+    all_clusters: []LayoutCluster,
+    line_start: usize,
+    direction: clusters.Direction,
+) !void {
+    const line_clusters = all_clusters[line_start..];
+    if (line_clusters.len == 0) return;
+    const codepoints = try allocator.alloc(u21, line_clusters.len);
+    defer allocator.free(codepoints);
+    for (line_clusters, 0..) |cluster, index| {
+        codepoints[index] = clusterCodepoint(glyphs, cluster);
+    }
+    const order = try clusters.visualOrder(allocator, codepoints, direction);
+    defer allocator.free(order);
+    var unchanged = true;
+    for (order, 0..) |src, dst| if (src != dst) {
+        unchanged = false;
+        break;
+    };
+    if (unchanged) return;
+
+    var x: f32 = 0;
+    for (order) |logical| {
+        const cluster_index = line_start + logical;
+        const cluster = &all_clusters[cluster_index];
+        const dx = x - cluster.x;
+        cluster.x = x;
+        for (glyphs) |*glyph| {
+            if (glyph.cluster == cluster_index) glyph.x += dx;
+        }
+        x += cluster.advance;
+    }
+}
+
+fn clusterCodepoint(glyphs: []const LayoutGlyph, cluster: LayoutCluster) u21 {
+    for (glyphs) |glyph| {
+        if (glyph.byte_index == cluster.byte_start) return glyph.codepoint;
+    }
+    return 0xFFFD;
+}
+
 /// Measures the bounding box of `text` at the given `scale` (1.0 = 8px, 2.0 = 16px).
+/// Combining marks do not add width. The result matches `layoutText`.
 pub fn measureText(text: []const u8, scale: f32) TextSize {
     const s = if (scale > 0.0) scale else 1.0;
     const advance = @as(f32, @floatFromInt(GLYPH_W)) * s;
@@ -315,14 +461,22 @@ pub fn measureText(text: []const u8, scale: f32) TextSize {
     var lines: f32 = 1;
     var i: usize = 0;
     while (i < text.len) {
-        const cp = nextCodepoint(text, &i);
-        if (cp == '\n') {
+        const cluster_end = clusters.nextGrapheme(text, i);
+        var scan = i;
+        const first = nextCodepoint(text, &scan);
+        if (first == '\n' or first == '\r') {
             if (cur_w > max_w) max_w = cur_w;
             cur_w = 0;
             lines += 1;
         } else {
-            cur_w += advance;
+            var cursor = i;
+            while (cursor < cluster_end) {
+                const start = cursor;
+                const glyph = nextCodepoint(text, &cursor);
+                if (start == i or !clusters.extendsGrapheme(glyph)) cur_w += advance;
+            }
         }
+        i = cluster_end;
     }
     if (cur_w > max_w) max_w = cur_w;
     return .{

@@ -854,3 +854,16 @@ test "auto-width row child with a min width wider than its container lays out wi
     tree.layoutTree(800, 600);
     try testing.expect(tree.nodes.items[label].layout.width >= 150);
 }
+
+test "textbox caret and deletion move by grapheme" {
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+    const tb = try tree.createNode(null, .{ .id = "t", .kind = .textbox });
+    tree.focused_node = tb;
+    try tree.setNodeText(tb, "e\u{0301}x");
+    tree.text_cursor = tree.nodes.items[tb].text.len;
+    tree.moveTextCursor(-1);
+    try testing.expectEqual(@as(usize, "e\u{0301}".len), tree.text_cursor);
+    try testing.expect(try tree.handleBackspace());
+    try testing.expectEqualStrings("x", tree.nodes.items[tb].text);
+}

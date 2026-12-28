@@ -504,3 +504,42 @@ test "binding scope lookups stay correct across despawn churn that purges map to
     for (live) |entity| try testing.expectEqual(@as(usize, 1), scope.leaseCount(entity));
     try testing.expectEqual(live.len, table.liveCount());
 }
+
+test "a restarted service keeps URI, label, and type when load order changes" {
+    var first = assets.AssetService.init(testing.allocator);
+    defer first.deinit();
+    try configure(&first);
+    _ = try loadMesh(&first, mesh_uri);
+    _ = try loadTexture(&first, texture_uri);
+
+    var table = assets.LeaseTable.init(testing.allocator);
+    defer _ = table.deinit(&first);
+    const mesh_lease = try table.acquire(&first, owner, assets.AssetRef(Mesh).init(mesh_uri));
+    const texture_lease = try table.acquire(&first, owner, assets.AssetRef(Texture).init(texture_uri));
+    var saved_mesh = mesh_lease.unbound();
+    // The persisted identity is the URI, including a label. The runtime handle is dropped.
+    saved_mesh.uri = try assets.FixedUri.normalized("project://models/house.bin#Main");
+    const saved_texture = texture_lease.unbound();
+    try table.release(&first, mesh_lease);
+    try table.release(&first, texture_lease);
+
+    var second = assets.AssetService.init(testing.allocator);
+    defer second.deinit();
+    try configure(&second);
+    // Reverse load order. Transient indices are not part of the saved lease.
+    _ = try loadTexture(&second, texture_uri);
+    _ = try loadMesh(&second, mesh_uri);
+    var table2 = assets.LeaseTable.init(testing.allocator);
+    defer _ = table2.deinit(&second);
+    const mesh_again = try table2.acquire(&second, owner, assets.AssetRef(Mesh).init(mesh_uri));
+    const texture_again = try table2.acquire(&second, owner, assets.AssetRef(Texture).init(saved_texture.assetUri()));
+    try testing.expectEqualStrings(mesh_uri, mesh_again.assetUri());
+    try testing.expectEqualStrings(texture_uri, texture_again.assetUri());
+    const parsed = try assets.AssetUri.parse(saved_mesh.assetUri());
+    try testing.expectEqualStrings("Main", parsed.label.?);
+    try testing.expectEqualStrings("models/house.bin", parsed.path);
+    try testing.expect(mesh_again.get(&second) != null);
+    try testing.expect(texture_again.get(&second) != null);
+    try testing.expectEqualStrings(@typeName(Mesh), assets.AssetRef(Mesh).type_name);
+    try testing.expectEqualStrings(@typeName(Texture), assets.AssetRef(Texture).type_name);
+}

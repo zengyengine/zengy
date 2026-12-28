@@ -10,6 +10,7 @@
 const std = @import("std");
 const engine = @import("engine");
 const graphics = @import("graphics");
+const text_layout = @import("text");
 
 /// Drag-and-drop payload and transaction validation helpers.
 pub const drag_drop = @import("drag_drop.zig");
@@ -64,16 +65,25 @@ fn measureTextSimple(txt: []const u8, scale: f32) struct { width: f32, height: f
     var max_w: f32 = 0;
     var cur_w: f32 = 0;
     var lines: f32 = 1;
-    // Count UTF-8 code points (continuation bytes 0b10xxxxxx add no width) so multi-byte
-    // characters are not measured as several glyphs.
-    for (txt) |ch| {
-        if (ch == '\n') {
+    // Width follows graphemes. A combining mark stays in its base and adds no cell.
+    var i: usize = 0;
+    while (i < txt.len) {
+        const cluster_end = text_layout.clusters.nextGrapheme(txt, i);
+        var scan = i;
+        const first = text_layout.nextCodepoint(txt, &scan);
+        if (first == '\n' or first == '\r') {
             if (cur_w > max_w) max_w = cur_w;
             cur_w = 0;
             lines += 1;
-        } else if ((ch & 0xC0) != 0x80) {
-            cur_w += adv;
+        } else {
+            var cursor = i;
+            while (cursor < cluster_end) {
+                const start = cursor;
+                const glyph = text_layout.nextCodepoint(txt, &cursor);
+                if (start == i or !text_layout.clusters.extendsGrapheme(glyph)) cur_w += adv;
+            }
         }
+        i = cluster_end;
     }
     if (cur_w > max_w) max_w = cur_w;
     return .{ .width = max_w, .height = lines * line_h };
@@ -2611,6 +2621,16 @@ pub const UiTree = struct {
         return p;
     }
 
+    /// Returns the grapheme boundary before `pos`. A combining mark moves with its base.
+    pub fn graphemePrev(text: []const u8, pos: usize) usize {
+        return text_layout.clusters.prevGrapheme(text, pos);
+    }
+
+    /// Returns the grapheme boundary after `pos`.
+    pub fn graphemeNext(text: []const u8, pos: usize) usize {
+        return text_layout.clusters.nextGrapheme(text, utf8Floor(text, pos));
+    }
+
     /// Inserts `input_text` at `text_cursor` into the focused `.textbox` node.
     /// Invalid UTF-8 is rejected (returns false) so stored text always stays valid.
     pub fn handleTextInput(self: *UiTree, input_text: []const u8) !bool {
@@ -2642,7 +2662,7 @@ pub const UiTree = struct {
         const pos = utf8Floor(node.text, self.text_cursor);
         if (node.kind != .textbox or node.disabled or pos == 0) return false;
 
-        const start = utf8Prev(node.text, pos);
+        const start = graphemePrev(node.text, pos);
         const next = try std.mem.concat(self.allocator, u8, &.{ node.text[0..start], node.text[pos..] });
         self.allocator.free(node.text);
         node.text = next;
@@ -2663,7 +2683,7 @@ pub const UiTree = struct {
         const pos = utf8Floor(node.text, self.text_cursor);
         if (node.kind != .textbox or node.disabled or pos >= node.text.len) return false;
 
-        const end = utf8Next(node.text, pos);
+        const end = graphemeNext(node.text, pos);
         const next = try std.mem.concat(self.allocator, u8, &.{ node.text[0..pos], node.text[end..] });
         self.allocator.free(node.text);
         node.text = next;
@@ -2882,7 +2902,7 @@ pub const UiTree = struct {
         return line_start + pos;
     }
 
-    /// Moves `text_cursor` by `delta` code points (`< 0` left, `> 0` right) on the focused `.textbox`.
+    /// Moves `text_cursor` by `delta` graphemes (`< 0` left, `> 0` right) on the focused `.textbox`.
     pub fn moveTextCursor(self: *UiTree, delta: isize) void {
         const idx = self.focused_node orelse return;
         if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
@@ -2890,7 +2910,7 @@ pub const UiTree = struct {
         var cur = utf8Floor(text, self.text_cursor);
         var steps = if (delta < 0) -delta else delta;
         while (steps > 0) : (steps -= 1) {
-            cur = if (delta < 0) utf8Prev(text, cur) else utf8Next(text, cur);
+            cur = if (delta < 0) graphemePrev(text, cur) else graphemeNext(text, cur);
         }
         self.text_cursor = cur;
         self.caret_phase = 0.0;
