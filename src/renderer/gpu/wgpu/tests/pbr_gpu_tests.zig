@@ -1749,3 +1749,213 @@ test "gizmos use the depth of the camera that projects them" {
     const hidden = px(pixels, 128, 64, 68);
     try std.testing.expect(hidden[1] > hidden[0]);
 }
+
+const r16_particle_wgsl =
+    \\struct Camera {
+    \\    view_proj: mat4x4<f32>,
+    \\    right: vec4<f32>,
+    \\    up: vec4<f32>,
+    \\    center: vec4<f32>,
+    \\};
+    \\@group(0) @binding(0) var<uniform> camera: Camera;
+    \\@vertex
+    \\fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    \\    var corners = array<vec2<f32>, 6>(
+    \\        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+    \\        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+    \\    );
+    \\    let corner = corners[vi];
+    \\    let world = camera.center.xyz + camera.right.xyz * corner.x * 0.55 + camera.up.xyz * corner.y * 0.55;
+    \\    return camera.view_proj * vec4<f32>(world, 1.0);
+    \\}
+    \\@fragment
+    \\fn fs_main() -> @location(0) vec4<f32> {
+    \\    return vec4<f32>(0.04, 1.0, 0.06, 0.95);
+    \\}
+;
+
+const R16ParticleCamera = extern struct {
+    view_proj: [16]f32,
+    right: [4]f32,
+    up: [4]f32,
+    center: [4]f32,
+    pad: [36]f32 = @splat(0),
+};
+
+const R16Particle = struct {
+    g: gpu.GpuDevice,
+    shader: gpu.ShaderModuleHandle = .none,
+    bind_layout: gpu.BindGroupLayoutHandle = .none,
+    layout: gpu.PipelineLayoutHandle = .none,
+    pipeline: gpu.RenderPipelineHandle = .none,
+    uniform: gpu.BufferHandle = .none,
+    group: gpu.BindGroupHandle = .none,
+    color_format: ?gpu.TextureFormat = null,
+    depth_format: ?gpu.TextureFormat = null,
+    enabled: bool = true,
+
+    fn deinit(self: *R16Particle) void {
+        if (!self.group.isNone()) self.g.destroyBindGroup(self.group);
+        if (!self.uniform.isNone()) self.g.destroyBuffer(self.uniform);
+        if (!self.pipeline.isNone()) self.g.destroyRenderPipeline(self.pipeline);
+        if (!self.layout.isNone()) self.g.destroyPipelineLayout(self.layout);
+        if (!self.bind_layout.isNone()) self.g.destroyBindGroupLayout(self.bind_layout);
+        if (!self.shader.isNone()) self.g.destroyShaderModule(self.shader);
+    }
+
+    fn ensure(self: *R16Particle, draws: *const prism.DrawQueueContext) !void {
+        if (self.color_format == draws.color_format and self.depth_format == draws.depth_format and !self.pipeline.isNone()) return;
+        self.deinit();
+        self.* = .{ .g = self.g };
+        self.shader = try self.g.createShaderModule(.{ .wgsl = r16_particle_wgsl });
+        self.bind_layout = try self.g.createBindGroupLayout(.{ .entries = &.{.{
+            .binding = 0,
+            .visibility = .{ .vertex = true },
+            .kind = .{ .buffer = .{ .type = .uniform, .min_binding_size = @sizeOf(R16ParticleCamera) } },
+        }} });
+        self.layout = try self.g.createPipelineLayout(.{ .bind_group_layouts = &.{self.bind_layout} });
+        self.pipeline = try self.g.createRenderPipeline(.{
+            .layout = self.layout,
+            .shader = self.shader,
+            .color_targets = &.{.{ .format = draws.color_format, .blend = gpu.BlendState.alpha_blend }},
+            .depth_stencil = .{ .format = draws.depth_format, .depth_write = false, .depth_compare = .less_equal },
+        });
+        self.uniform = try self.g.createBuffer(.{ .size = @sizeOf(R16ParticleCamera), .usage = .{ .uniform = true, .copy_dst = true } });
+        self.group = try self.g.createBindGroup(.{ .layout = self.bind_layout, .entries = &.{.{
+            .binding = 0,
+            .resource = .{ .buffer = .{ .buffer = self.uniform } },
+        }} });
+        self.color_format = draws.color_format;
+        self.depth_format = draws.depth_format;
+    }
+
+    fn queue(raw: ?*anyopaque, draws: *prism.DrawQueueContext) anyerror!void {
+        const self: *R16Particle = @ptrCast(@alignCast(raw.?));
+        if (!self.enabled) return;
+        try self.ensure(draws);
+        const view = draws.frame.view;
+        const camera = R16ParticleCamera{
+            .view_proj = view.view_proj,
+            .right = .{ view.view_matrix[0], view.view_matrix[4], view.view_matrix[8], 0 },
+            .up = .{ view.view_matrix[1], view.view_matrix[5], view.view_matrix[9], 0 },
+            .center = .{ 0, 0, 0, 1 },
+        };
+        try self.g.writeBuffer(self.uniform, 0, std.mem.asBytes(&camera));
+        try draws.collector.add(.{
+            .pipeline = self.pipeline,
+            .bind_groups = &.{.{ .index = 0, .group = self.group }},
+            .draw = .{ .vertices = .{ .vertex_count = 6 } },
+            .position = .{ 0, 0, 0 },
+        });
+    }
+};
+
+fn r16Center(pixels: []const u8, width: u32) [3]u16 {
+    var sum = [3]u16{ 0, 0, 0 };
+    const mid = width / 2;
+    for (mid - 2..mid + 3) |y| {
+        for (mid - 2..mid + 3) |x| {
+            const p = px(pixels, width, @intCast(x), @intCast(y));
+            sum[0] += p[0];
+            sum[1] += p[1];
+            sum[2] += p[2];
+        }
+    }
+    return sum;
+}
+
+fn renderR16(
+    f: *Fixture,
+    backend: anytype,
+    mesh: anytype,
+    eye: [3]f32,
+    near_glass: bool,
+    far_glass: bool,
+    particle_draw: *R16Particle,
+    particle: bool,
+) ![]u8 {
+    var data = sceneFrame(eye, 1.0);
+    data.post_process.bloom.enabled = false;
+    data.post_process.tonemap_mode = .neutral;
+    data.sky.kind = .solid_color;
+    data.sky.solid_color = .{ 0.02, 0.02, 0.03 };
+    try backend.beginPbrFrame(backend.ctx, &data);
+    if (near_glass or far_glass) {
+        const near_z: f32 = if (eye[2] >= 0) 2.6 else -2.6;
+        const far_z: f32 = -near_z;
+        if (far_glass) {
+            const model = math3d.Mat4.translation(0, 0, far_z);
+            const mvp = math3d.Mat4.mul(.{ .m = data.view_proj }, model);
+            const color: [4]f32 = if (far_z > 0) .{ 0.95, 0.05, 0.05, 0.5 } else .{ 0.05, 0.08, 0.95, 0.5 };
+            try backend.submitLitMesh(backend.ctx, 2, @bitCast(mesh), model.m, mvp.m, .{
+                .base_color = color,
+                .alpha_mode = .blend,
+                .unlit = true,
+                .double_sided = true,
+            }, .{ 1, 1, 1, 1 });
+        }
+        if (near_glass) {
+            const model = math3d.Mat4.translation(0, 0, near_z);
+            const mvp = math3d.Mat4.mul(.{ .m = data.view_proj }, model);
+            const color: [4]f32 = if (near_z > 0) .{ 0.95, 0.05, 0.05, 0.5 } else .{ 0.05, 0.08, 0.95, 0.5 };
+            try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, mvp.m, .{
+                .base_color = color,
+                .alpha_mode = .blend,
+                .unlit = true,
+                .double_sided = true,
+            }, .{ 1, 1, 1, 1 });
+        }
+    }
+    particle_draw.enabled = particle;
+    return f.renderFrame(96, 96, .rgba8_unorm);
+}
+
+fn expectR16Direction(glasses: []const u8, particle: []const u8, both: []const u8, near_is_red: bool) !void {
+    const glass_c = r16Center(glasses, 96);
+    const particle_c = r16Center(particle, 96);
+    const both_c = r16Center(both, 96);
+    // The particle stays visible through the near glass, and that glass still tints it.
+    try std.testing.expect(both_c[1] > glass_c[1] + 80);
+    try std.testing.expect(both_c[1] + 80 < particle_c[1]);
+    if (near_is_red) {
+        try std.testing.expect(both_c[0] > both_c[2] + 40);
+    } else {
+        try std.testing.expect(both_c[2] > both_c[0] + 40);
+    }
+}
+
+test "R16: a particle between two glasses keeps depth order when the camera reverses" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    var graph_extracts = prism.extract.ExtractRegistry.init(std.testing.allocator);
+    defer graph_extracts.deinit();
+    var graph = prism.render_graph.RenderGraph.init(std.testing.allocator, &graph_extracts);
+    defer graph.deinit();
+    try attachBuiltinGraph(&service, &graph);
+    var particle = R16Particle{ .g = f.g };
+    defer particle.deinit();
+    try service.extensions.addDrawProvider(.{ .name = "tests.r16_particle", .owner_id = 160, .ctx = &particle, .queue = R16Particle.queue });
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.8);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+
+    const eyes = [_][3]f32{ .{ 0, 0, 8 }, .{ 0, 0, -8 } };
+    for (eyes) |eye| {
+        const glasses = try renderR16(f, backend, mesh, eye, true, true, &particle, false);
+        defer std.testing.allocator.free(glasses);
+        try std.testing.expectEqual(@as(usize, 0), service.phase_stats[@backingInt(prism.RenderPhase.transparent)].draws);
+        const particle_only = try renderR16(f, backend, mesh, eye, false, false, &particle, true);
+        defer std.testing.allocator.free(particle_only);
+        try std.testing.expectEqual(@as(usize, 1), service.phase_stats[@backingInt(prism.RenderPhase.transparent)].draws);
+        const both = try renderR16(f, backend, mesh, eye, true, true, &particle, true);
+        defer std.testing.allocator.free(both);
+        try std.testing.expectEqual(@as(usize, 1), service.phase_stats[@backingInt(prism.RenderPhase.transparent)].draws);
+        try expectR16Direction(glasses, particle_only, both, eye[2] >= 0);
+    }
+}

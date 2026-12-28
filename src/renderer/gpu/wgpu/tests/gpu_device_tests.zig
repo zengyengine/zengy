@@ -13,7 +13,9 @@ const std = @import("std");
 const graphics = @import("graphics");
 const wgpu_gpu = @import("wgpu_gpu");
 const gpu = graphics.gpu;
-const gpu_culling = @import("render_3d").gpu_culling;
+const render_3d = @import("render_3d");
+const gpu_culling = render_3d.gpu_culling;
+const culling = render_3d.culling_contracts;
 
 /// Headless device plus texture readback, shared by the suites that test shaders directly.
 pub const Harness = struct {
@@ -966,4 +968,208 @@ test "blocking readback enforces a wall-clock deadline and leaves the device usa
     // The cancelled ticket must not block the buffer: a normal read right after succeeds.
     try h.g.readBufferBlocking(buffer, 0, &result);
     try std.testing.expectEqualSlices(u8, &source, &result);
+}
+
+const plan12_cull_wgsl =
+    \\struct Candidate {
+    \\    bound: vec4<f32>,
+    \\    has_bounds: u32,
+    \\    pad0: u32,
+    \\    pad1: u32,
+    \\    pad2: u32,
+    \\};
+    \\struct Frustum { planes: array<vec4<f32>, 6>, };
+    \\struct Output {
+    \\    pad0: u32,
+    \\    count: atomic<u32>,
+    \\    pad1: u32,
+    \\    pad2: u32,
+    \\    ids: array<u32>,
+    \\};
+    \\@group(0) @binding(0) var<storage, read> candidates: array<Candidate>;
+    \\@group(0) @binding(1) var<uniform> frustum: Frustum;
+    \\@group(0) @binding(2) var<storage, read_write> output: Output;
+    \\fn visible(candidate: Candidate) -> bool {
+    \\    if (candidate.has_bounds == 0u) { return true; }
+    \\    for (var plane_id = 0u; plane_id < 6u; plane_id += 1u) {
+    \\        let plane = frustum.planes[plane_id];
+    \\        let dist = dot(plane.xyz, candidate.bound.xyz) + plane.w;
+    \\        if (dist < -candidate.bound.w) { return false; }
+    \\    }
+    \\    return true;
+    \\}
+    \\@compute @workgroup_size(64)
+    \\fn cs_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    \\    let index = invocation.x;
+    \\    if (index >= arrayLength(&candidates)) { return; }
+    \\    if (!visible(candidates[index])) { return; }
+    \\    let slot = atomicAdd(&output.count, 1u);
+    \\    output.ids[slot] = index;
+    \\}
+;
+
+const Plan12CandidateGpu = extern struct {
+    bound: [4]f32,
+    has_bounds: u32,
+    pad0: u32 = 0,
+    pad1: u32 = 0,
+    pad2: u32 = 0,
+};
+
+fn plan12CpuVisible(buf: *const culling.CameraCullingBuffer, out: *std.ArrayList(u32)) !void {
+    out.clearRetainingCapacity();
+    for (buf.visible_draw_ids.items) |index| try out.append(std.testing.allocator, index);
+    for (buf.transparent_draws.items) |draw| try out.append(std.testing.allocator, draw.candidate_index);
+    for (buf.cpu_fallback_draws.items) |index| try out.append(std.testing.allocator, index);
+    std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+}
+
+test "plan 12: GPU visible set matches the CPU oracle for static, skinned, and mixed materials" {
+    var h = try Harness.init(std.testing.allocator);
+    defer h.deinit();
+
+    const planes = [6][4]f32{
+        .{ 1, 0, 0, 8 },
+        .{ -1, 0, 0, 8 },
+        .{ 0, 1, 0, 8 },
+        .{ 0, -1, 0, 8 },
+        .{ 0, 0, 1, 8 },
+        .{ 0, 0, -1, 8 },
+    };
+    var buf = culling.CameraCullingBuffer.init(std.testing.allocator, 12);
+    defer buf.deinit();
+    buf.resetForFrame(1, planes);
+
+    const caps = culling.AdapterCullingCapabilities{
+        .compute_shaders = true,
+        .indirect_draw = true,
+        .indirect_first_instance = true,
+        .max_storage_buffer_binding_size = 1024 * 1024,
+    };
+    const config = culling.CullingConfig{ .enabled = true, .allow_skinned_gpu_culling = true };
+    const specs = [_]struct {
+        entity: u64,
+        center: [3]f32,
+        radius: f32,
+        has_bounds: bool,
+        alpha: render_3d.pbr.AlphaMode,
+        skin: culling.SkinningMode,
+        custom: bool,
+        mesh: u64,
+    }{
+        .{ .entity = 1, .center = .{ 0, 0, 0 }, .radius = 0.6, .has_bounds = true, .alpha = .opaque_, .skin = .none, .custom = false, .mesh = 10 },
+        .{ .entity = 2, .center = .{ 40, 0, 0 }, .radius = 0.6, .has_bounds = true, .alpha = .opaque_, .skin = .none, .custom = false, .mesh = 10 },
+        .{ .entity = 3, .center = .{ 1.2, 0, 0 }, .radius = 0.7, .has_bounds = true, .alpha = .opaque_, .skin = .skinned_static_bounds, .custom = false, .mesh = 11 },
+        .{ .entity = 4, .center = .{ -1.2, 0, 0 }, .radius = 0.7, .has_bounds = true, .alpha = .opaque_, .skin = .skinned_animated_bounds, .custom = false, .mesh = 12 },
+        .{ .entity = 5, .center = .{ 0, 1.1, 0 }, .radius = 0.5, .has_bounds = true, .alpha = .mask, .skin = .none, .custom = false, .mesh = 13 },
+        .{ .entity = 6, .center = .{ 0, 0, 1.4 }, .radius = 0.5, .has_bounds = true, .alpha = .blend, .skin = .none, .custom = false, .mesh = 14 },
+        .{ .entity = 7, .center = .{ 0, 30, 0 }, .radius = 0.5, .has_bounds = true, .alpha = .blend, .skin = .none, .custom = false, .mesh = 14 },
+        .{ .entity = 8, .center = .{ 0, -1.1, 0 }, .radius = 0.5, .has_bounds = true, .alpha = .opaque_, .skin = .none, .custom = true, .mesh = 15 },
+        .{ .entity = 9, .center = .{ 0.4, 0.4, -1.0 }, .radius = 0.4, .has_bounds = true, .alpha = .opaque_, .skin = .none, .custom = false, .mesh = 16 },
+        .{ .entity = 10, .center = .{ 0, 0, 0 }, .radius = 0, .has_bounds = false, .alpha = .opaque_, .skin = .none, .custom = false, .mesh = 17 },
+    };
+
+    var gpu_candidates: [specs.len]Plan12CandidateGpu = undefined;
+    for (specs, 0..) |spec, i| {
+        const routing = culling.classifyDrawRouting(config, .{
+            .alpha_mode = spec.alpha,
+            .skinning_mode = spec.skin,
+            .has_bounds = spec.has_bounds,
+            .is_custom_material = spec.custom,
+        });
+        _ = try buf.addCandidate(.{
+            .stable_id = .{ .camera_key = 12, .entity_key = spec.entity },
+            .world_bound_center = spec.center,
+            .world_bound_radius = spec.radius,
+            .has_bounds = spec.has_bounds,
+            .mesh_range = .{ .index_count = 3 },
+            .batch_key = .{
+                .mesh_asset = spec.mesh,
+                .alpha_mode = spec.alpha,
+                .skinning_mode = spec.skin,
+                .material_type_id = if (spec.custom) 9 else 0,
+            },
+            .routing = routing,
+            .alpha_mode = spec.alpha,
+            .camera_distance_sq = spec.center[0] * spec.center[0] + spec.center[1] * spec.center[1] + spec.center[2] * spec.center[2],
+        });
+        gpu_candidates[i] = .{
+            .bound = .{ spec.center[0], spec.center[1], spec.center[2], spec.radius },
+            .has_bounds = @intFromBool(spec.has_bounds),
+        };
+    }
+    try buf.buildPlan(config, caps);
+    try std.testing.expectEqual(culling.CullingExecutionMode.gpu_indirect_first_instance, buf.execution_mode);
+    // Production recording stays on the CPU path until a later accepted match.
+    try std.testing.expectEqual(culling.CullingExecutionMode.cpu_fallback, buf.effective_execution_mode);
+    try std.testing.expectEqual(culling.FallbackReason.recorder_uses_cpu_draws, buf.effective_fallback_reason);
+    try std.testing.expect(buf.culled_camera_count >= 2);
+    try std.testing.expect(buf.transparent_draws.items.len >= 1);
+    try std.testing.expect(buf.cpu_fallback_draws.items.len >= 1);
+
+    var cpu_visible: std.ArrayList(u32) = .empty;
+    defer cpu_visible.deinit(std.testing.allocator);
+    try plan12CpuVisible(&buf, &cpu_visible);
+    try std.testing.expect(cpu_visible.items.len >= 6);
+    try std.testing.expect(cpu_visible.items.len < specs.len);
+
+    const input = try h.g.createBuffer(.{ .size = @sizeOf(@TypeOf(gpu_candidates)), .usage = .{ .storage = true, .copy_dst = true } });
+    defer h.g.destroyBuffer(input);
+    try h.g.writeBuffer(input, 0, std.mem.asBytes(&gpu_candidates));
+    var frustum_uniform: gpu_culling.FrustumUniform = undefined;
+    for (planes, 0..) |plane, i| frustum_uniform.planes[i] = plane;
+    const frustum_buffer = try h.g.createBuffer(.{ .size = @sizeOf(gpu_culling.FrustumUniform), .usage = .{ .uniform = true, .copy_dst = true } });
+    defer h.g.destroyBuffer(frustum_buffer);
+    try h.g.writeBuffer(frustum_buffer, 0, std.mem.asBytes(&frustum_uniform));
+
+    const output_size = 16 + specs.len * @sizeOf(u32);
+    const output = try h.g.createBuffer(.{ .size = output_size, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+    defer h.g.destroyBuffer(output);
+    const zero: [4]u32 = .{ 0, 0, 0, 0 };
+    try h.g.writeBuffer(output, 0, std.mem.sliceAsBytes(&zero));
+    const staging = try h.g.createBuffer(.{ .size = output_size, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer h.g.destroyBuffer(staging);
+
+    const bind_layout = try h.g.createBindGroupLayout(.{ .entries = &.{
+        .{ .binding = 0, .visibility = .{ .compute = true }, .kind = .{ .buffer = .{ .type = .read_only_storage, .min_binding_size = @sizeOf(@TypeOf(gpu_candidates)) } } },
+        .{ .binding = 1, .visibility = .{ .compute = true }, .kind = .{ .buffer = .{ .type = .uniform, .min_binding_size = @sizeOf(gpu_culling.FrustumUniform) } } },
+        .{ .binding = 2, .visibility = .{ .compute = true }, .kind = .{ .buffer = .{ .type = .storage, .min_binding_size = output_size } } },
+    } });
+    defer h.g.destroyBindGroupLayout(bind_layout);
+    const compute_layout = try h.g.createPipelineLayout(.{ .bind_group_layouts = &.{bind_layout} });
+    defer h.g.destroyPipelineLayout(compute_layout);
+    const shader = try h.g.createShaderModule(.{ .wgsl = plan12_cull_wgsl });
+    defer h.g.destroyShaderModule(shader);
+    const pipeline = try h.g.createComputePipeline(.{ .layout = compute_layout, .shader = shader });
+    defer h.g.destroyComputePipeline(pipeline);
+    const group = try h.g.createBindGroup(.{ .layout = bind_layout, .entries = &.{
+        .{ .binding = 0, .resource = .{ .buffer = .{ .buffer = input } } },
+        .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = frustum_buffer } } },
+        .{ .binding = 2, .resource = .{ .buffer = .{ .buffer = output } } },
+    } });
+    defer h.g.destroyBindGroup(group);
+
+    var rec = gpu.CommandRecorder.init(std.testing.allocator);
+    defer rec.deinit();
+    try rec.beginComputePass(.{ .label = "plan 12 visible set" });
+    try rec.setComputePipeline(pipeline);
+    try rec.setBindGroup(0, group, &.{});
+    try rec.dispatch(@intCast((specs.len + 63) / 64), 1, 1);
+    try rec.endComputePass();
+    try rec.copyBufferToBuffer(output, 0, staging, 0, output_size);
+    try rec.finish();
+    try h.g.submit(rec.slice());
+
+    var words: [4 + specs.len]u32 = undefined;
+    try h.g.readBufferBlocking(staging, 0, std.mem.sliceAsBytes(&words));
+    const gpu_count = words[1];
+    try std.testing.expectEqual(@as(u32, @intCast(cpu_visible.items.len)), gpu_count);
+    var gpu_visible: [specs.len]u32 = undefined;
+    @memcpy(gpu_visible[0..gpu_count], words[4 .. 4 + gpu_count]);
+    std.mem.sort(u32, gpu_visible[0..gpu_count], {}, std.sort.asc(u32));
+    try std.testing.expectEqualSlices(u32, cpu_visible.items, gpu_visible[0..gpu_count]);
+
+    // The comparison does not adopt the GPU set. The recorder stays on the identifiable CPU fallback.
+    try std.testing.expectEqual(culling.CullingExecutionMode.cpu_fallback, buf.effective_execution_mode);
+    try std.testing.expectEqual(culling.FallbackReason.recorder_uses_cpu_draws, buf.effective_fallback_reason);
 }
