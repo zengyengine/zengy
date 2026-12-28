@@ -70,8 +70,9 @@ pub const StandardMaterial = struct {
     /// Index of refraction used when `transmission` is above 0. 1.5 is glass. A different IOR
     /// bends the transmitted sample, so the background lookup moves.
     ior: f32 = 1.5,
-    /// 0 keeps the isotropic lobe. The lit BRDF stretches roughness along the surface tangent,
-    /// so rotating that tangent moves the highlight.
+    /// 0 keeps the isotropic lobe and the ordinary environment reflection. The lit BRDF stretches
+    /// roughness along the surface tangent, and the environment reflection bends with that frame,
+    /// so rotating the tangent moves the highlight. Values are clamped to -1..1.
     anisotropy: f32 = 0,
     /// Scales the dielectric specular term. 1 keeps the previous result.
     specular_factor: f32 = 1,
@@ -673,6 +674,7 @@ fn normalize3(v: [3]f32) [3]f32 {
 
 /// Specular GGX term for one light. Anisotropy 0 matches the isotropic lobe.
 /// A non-zero value stretches the lobe along `tangent`, so a rotated tangent changes the highlight.
+/// The lit pass also bends the environment reflection with the same tangent frame.
 pub fn anisotropicSpecular(normal: [3]f32, tangent: [3]f32, bitangent: [3]f32, view: [3]f32, light: [3]f32, roughness: f32, anisotropy: f32) f32 {
     const n = normalize3(normal);
     const v = normalize3(view);

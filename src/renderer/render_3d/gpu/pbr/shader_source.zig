@@ -67,6 +67,31 @@ pub const common_prefix =
     \\    let denom = tdh * tdh + bdh * bdh + ndh * ndh;
     \\    return min(1.0 / max(3.14159265 * at * ab * denom * denom, 1e-12), 1e6);
     \\}
+    \\fn zengyAnisotropicReflection(n: vec3<f32>, v: vec3<f32>, t: vec3<f32>, b: vec3<f32>, anisotropy_in: f32) -> vec3<f32> {
+    \\    let anisotropy = clamp(anisotropy_in, -1.0, 1.0);
+    \\    if (anisotropy == 0.0) {
+    \\        return reflect(-v, n);
+    \\    }
+    \\    // Filament bent reflection: positive anisotropy stretches along the bitangent.
+    \\    let axis = select(t, b, anisotropy >= 0.0);
+    \\    let anisotropic_tangent = cross(axis, v);
+    \\    if (dot(anisotropic_tangent, anisotropic_tangent) < 1e-8) {
+    \\        return reflect(-v, n);
+    \\    }
+    \\    var anisotropic_normal = cross(normalize(anisotropic_tangent), axis);
+    \\    if (dot(anisotropic_normal, anisotropic_normal) < 1e-8) {
+    \\        return reflect(-v, n);
+    \\    }
+    \\    anisotropic_normal = normalize(anisotropic_normal);
+    \\    if (dot(anisotropic_normal, n) < 0.0) {
+    \\        anisotropic_normal = -anisotropic_normal;
+    \\    }
+    \\    let bent = n * (1.0 - anisotropy) + anisotropic_normal * anisotropy;
+    \\    if (dot(bent, bent) < 1e-8) {
+    \\        return reflect(-v, n);
+    \\    }
+    \\    return reflect(-v, normalize(bent));
+    \\}
     \\fn zengyRefract(incident: vec3<f32>, normal: vec3<f32>, eta: f32) -> vec3<f32> {
     \\    let cosi = clamp(dot(-incident, normal), -1.0, 1.0);
     \\    let k = 1.0 - eta * eta * (1.0 - cosi * cosi);

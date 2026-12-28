@@ -2416,7 +2416,7 @@ fn main_1() {
     diffuse_ibl = (_e785 * _e786.xyz);
     let _e790 = V_14;
     let _e792 = N_22;
-    R = reflect(-(_e790), _e792);
+    R = zengyAnisotropicReflection(_e792, _e790, zengy_tangent, zengy_bitangent, global_4.surface_ext.y);
     let _e795 = R;
     let _e796 = equirectUv(_e795);
     let _e797 = roughness_18;
