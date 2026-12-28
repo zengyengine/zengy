@@ -698,6 +698,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "scene", .mod = scene_mod },
         .{ .name = "camera", .mod = camera_mod },
         .{ .name = "assets", .mod = assets_mod },
+        .{ .name = "prism", .mod = prism_mod },
         .{ .name = "render_3d", .mod = render_3d_mod },
     }, null);
 

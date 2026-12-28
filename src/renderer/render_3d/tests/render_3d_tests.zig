@@ -12,6 +12,7 @@ const scene = @import("scene");
 const camera = @import("camera");
 const assets = @import("assets");
 const render_3d = @import("render_3d");
+const prism = @import("prism");
 const pbr = render_3d.pbr;
 
 const ImportedSceneMarker = struct { stable_id_hash: u64, game_kind_hash: u64 };
@@ -3730,4 +3731,150 @@ test "CPU clusters accept 64, 512, and 4096 lights and an orthographic camera" {
         const ortho_view = try render_3d.cluster.buildClustersInto(&scratch, testing.allocator, identity, ortho, ortho_range.near, ortho_range.far, lights, &.{}, &.{});
         try testing.expectEqual(render_3d.cluster.CLUSTER_COUNT, ortho_view.entries.len);
     }
+}
+
+test "device loss during a pending upload and readback reloads the asset package, recreates views, and keeps simulation" {
+    const glb_bytes = try buildTestCharacterGlb(testing.allocator);
+    defer testing.allocator.free(glb_bytes);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/character.glb", glb_bytes);
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    const MockGpu = struct {
+        next_mesh: u64 = 40,
+        next_tex: u64 = 80,
+        destroyed_meshes: usize = 0,
+        destroyed_textures: usize = 0,
+        fn uploadMesh(ctx: *anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const id = self.next_mesh;
+            self.next_mesh += 1;
+            return id;
+        }
+        fn destroyMesh(ctx: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed_meshes += 1;
+        }
+        fn uploadTexture(ctx: *anyopaque, _: *const render_3d.gltf.GltfTexture, img: ?*const render_3d.gltf.GltfImage, _: render_3d.ColorSpace) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try testing.expect(img != null);
+            const id = self.next_tex;
+            self.next_tex += 1;
+            return id;
+        }
+        fn destroyTexture(ctx: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed_textures += 1;
+        }
+        fn hooks(self: *@This()) render_3d.GpuResourceHooks {
+            return .{
+                .context = self,
+                .upload_mesh = uploadMesh,
+                .destroy_mesh = destroyMesh,
+                .upload_texture = uploadTexture,
+                .destroy_texture = destroyTexture,
+            };
+        }
+    };
+
+    var gpu_be = MockGpu{};
+    var mat_reg = try pbr.MaterialRegistry.init(testing.allocator);
+    defer mat_reg.deinit();
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+    try bridge.setGpuHooks(gpu_be.hooks());
+
+    const loaded_scene = try svc.load(render_3d.gltf.GltfScene, "memory://models/character.glb");
+    const mesh_sub = svc.getSubAsset(loaded_scene.raw, "Mesh0/Primitive0").?;
+    try bridge.uploadScene(&svc, &mat_reg, loaded_scene.raw);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(loaded_scene.raw).?);
+    const first_gpu = bridge.getGpuMeshHandle(bridge.getMeshId(mesh_sub).?).?;
+
+    const LossDevice = struct {
+        next: u32 = 1,
+        cancelled: bool = false,
+        fn device(self: *@This()) graphics.gpu.GpuDevice {
+            return .{ .ctx = self, .vtable = &vtable };
+        }
+        const vtable: graphics.gpu.GpuDevice.VTable = blk: {
+            var v: graphics.gpu.GpuDevice.VTable = undefined;
+            v.create_buffer = createBuffer;
+            v.destroy_buffer = destroyBuffer;
+            v.write_buffer = writeBuffer;
+            v.begin_readback = beginReadback;
+            v.poll_readback = pollReadback;
+            v.cancel_readback = cancelReadback;
+            v.poll = poll;
+            break :blk v;
+        };
+        fn handle(ctx: *anyopaque, comptime H: type) H {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            defer self.next += 1;
+            return .{ .index = self.next, .generation = 1 };
+        }
+        fn createBuffer(ctx: *anyopaque, _: graphics.gpu.BufferDesc) anyerror!graphics.gpu.BufferHandle {
+            return handle(ctx, graphics.gpu.BufferHandle);
+        }
+        fn destroyBuffer(_: *anyopaque, _: graphics.gpu.BufferHandle) void {}
+        fn writeBuffer(_: *anyopaque, _: graphics.gpu.BufferHandle, _: u64, _: []const u8) anyerror!void {}
+        fn beginReadback(ctx: *anyopaque, _: graphics.gpu.BufferHandle, _: u64, _: u64) anyerror!graphics.gpu.ReadbackHandle {
+            return handle(ctx, graphics.gpu.ReadbackHandle);
+        }
+        fn pollReadback(_: *anyopaque, _: graphics.gpu.ReadbackHandle, _: []u8) anyerror!bool {
+            return false;
+        }
+        fn cancelReadback(ctx: *anyopaque, _: graphics.gpu.ReadbackHandle) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.cancelled = true;
+        }
+        fn poll(_: *anyopaque, _: bool) void {}
+    };
+
+    var loss = LossDevice{};
+    const device = loss.device();
+    const uploaded = try device.createBuffer(.{ .size = 16, .usage = .{ .copy_dst = true } });
+    const uploaded_bytes = [_]u8{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    try device.writeBuffer(uploaded, 0, &uploaded_bytes);
+    const readback = try device.beginReadback(uploaded, 0, 16);
+    var pending: [16]u8 = undefined;
+    try testing.expect(!try device.pollReadback(readback, &pending));
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const entity = try app.world.spawn();
+    try app.initialize();
+    try app.tick(1.0 / 60.0);
+    const before = app.world.entity_count;
+
+    device.cancelReadback(readback);
+    try testing.expect(!try device.pollReadback(readback, &pending));
+    try testing.expect(loss.cancelled);
+    device.destroyBuffer(uploaded);
+
+    bridge.releaseScene(&svc, &mat_reg, loaded_scene.raw);
+    try testing.expectEqual(assets.GpuResidencyState.cpu_only, svc.getGpuState(loaded_scene.raw).?);
+    try testing.expect(bridge.getMeshId(mesh_sub) == null);
+    try testing.expect(gpu_be.destroyed_meshes > 0);
+
+    try bridge.uploadScene(&svc, &mat_reg, loaded_scene.raw);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(loaded_scene.raw).?);
+    const reloaded_gpu = bridge.getGpuMeshHandle(bridge.getMeshId(mesh_sub).?).?;
+    try testing.expect(reloaded_gpu != first_gpu);
+    try testing.expect(svc.getTyped(render_3d.gltf.GltfScene, loaded_scene.raw) != null);
+
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(before, app.world.entity_count);
+    try testing.expect(app.world.isAlive(entity));
+
+    var service = prism.PrismService.init(testing.allocator);
+    defer service.deinit();
+    const lost = try service.views.createDefaultView(64, 64);
+    try testing.expect(service.destroyView(lost));
+    const restored = try service.views.createDefaultView(80, 48);
+    try testing.expect(service.destroyView(restored));
 }

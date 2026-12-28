@@ -12,6 +12,7 @@ const wgpu_gpu = @import("wgpu_gpu");
 const gpu_3d = @import("gpu_3d");
 const render_3d = @import("render_3d");
 const prism = @import("prism");
+const engine = @import("engine");
 
 const gpu = graphics.gpu;
 const frame = graphics.frame;
@@ -1988,15 +1989,109 @@ fn changedPixels(a: []const u8, b: []const u8, threshold: u8) usize {
 
 /// Writes the captured RGBA frame as a PPM when `ZENGY_LIT_DUMP_DIR` is set, so a GPU run can keep a print.
 fn dumpLitCapture(name: []const u8, pixels: []const u8) !void {
+    try dumpCapture(name, pixels, lit_size, lit_size);
+}
+
+/// Archive path for a GPU capture. The file is written only when `ZENGY_LIT_DUMP_DIR` is set.
+fn dumpCapture(name: []const u8, pixels: []const u8, width: u32, height: u32) !void {
     const dir = getenv("ZENGY_LIT_DUMP_DIR") orelse return;
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.ppm", .{ std.mem.span(dir), name });
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(std.testing.allocator);
-    try bytes.print(std.testing.allocator, "P6\n{d} {d}\n255\n", .{ lit_size, lit_size });
+    try bytes.print(std.testing.allocator, "P6\n{d} {d}\n255\n", .{ width, height });
     var i: usize = 0;
     while (i < pixels.len) : (i += 4) try bytes.appendSlice(std.testing.allocator, pixels[i..][0..3]);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = bytes.items });
+}
+
+/// Sky and ground stay brighter than the metal in the lit fixture, so they are left out of the highlight.
+fn isLitBackdrop(p: [4]u8) bool {
+    const sky = p[2] > 140 and p[1] > 130 and p[0] > 110 and @abs(@as(i16, p[1]) - @as(i16, p[0])) < 40;
+    const ground = p[0] < 90 and p[1] < 90 and p[2] < 95 and @abs(@as(i16, p[0]) - @as(i16, p[1])) < 8;
+    return sky or ground;
+}
+
+/// Principal axis of the brightest metal highlight, in radians. Null when too few pixels qualify.
+fn highlightAxis(pixels: []const u8, width: u32, height: u32) ?f32 {
+    var peak: f32 = 0;
+    var y: u32 = 0;
+    while (y < height) : (y += 1) {
+        var x: u32 = 0;
+        while (x < width) : (x += 1) {
+            const sample = px(pixels, width, x, y);
+            if (isLitBackdrop(sample)) continue;
+            peak = @max(peak, luma(sample));
+        }
+    }
+    if (peak < 20) return null;
+    // The streak core, not the lit plate around it, carries the brushed direction.
+    const floor = peak * 0.94;
+    var count: f32 = 0;
+    var sx: f32 = 0;
+    var sy: f32 = 0;
+    y = 0;
+    while (y < height) : (y += 1) {
+        var x: u32 = 0;
+        while (x < width) : (x += 1) {
+            const sample = px(pixels, width, x, y);
+            if (isLitBackdrop(sample) or luma(sample) < floor) continue;
+            count += 1;
+            sx += @floatFromInt(x);
+            sy += @floatFromInt(y);
+        }
+    }
+    if (count < 8) return null;
+    const cx = sx / count;
+    const cy = sy / count;
+    var cxx: f32 = 0;
+    var cyy: f32 = 0;
+    var cxy: f32 = 0;
+    y = 0;
+    while (y < height) : (y += 1) {
+        var x: u32 = 0;
+        while (x < width) : (x += 1) {
+            const sample = px(pixels, width, x, y);
+            if (isLitBackdrop(sample) or luma(sample) < floor) continue;
+            const dx = @as(f32, @floatFromInt(x)) - cx;
+            const dy = @as(f32, @floatFromInt(y)) - cy;
+            cxx += dx * dx;
+            cyy += dy * dy;
+            cxy += dx * dy;
+        }
+    }
+    // A round blob has no direction. The brushed streak must be longer than it is wide.
+    const trace = cxx + cyy;
+    const spread = @sqrt(@max(0, (cxx - cyy) * (cxx - cyy) + 4 * cxy * cxy));
+    if (trace < 1 or spread / trace < 0.25) return null;
+    return 0.5 * std.math.atan2(2 * cxy, cxx - cyy);
+}
+
+/// Camera-facing metal plate. Tangents follow its UV frame, so a UV rotation turns the brushed direction.
+fn createFacingPlate(allocator: std.mem.Allocator, h: f32) !render_3d.gltf.MeshData {
+    const verts = try allocator.dupe(render_3d.gltf.Vertex3D, &.{
+        .{ .x = -h, .y = -h, .z = 0, .nx = 0, .ny = 0, .nz = 1, .u = 0, .v = 1 },
+        .{ .x = h, .y = -h, .z = 0, .nx = 0, .ny = 0, .nz = 1, .u = 1, .v = 1 },
+        .{ .x = h, .y = h, .z = 0, .nx = 0, .ny = 0, .nz = 1, .u = 1, .v = 0 },
+        .{ .x = -h, .y = h, .z = 0, .nx = 0, .ny = 0, .nz = 1, .u = 0, .v = 0 },
+    });
+    errdefer allocator.free(verts);
+    const inds = try allocator.dupe(u32, &.{ 0, 1, 2, 0, 2, 3 });
+    return .{
+        .allocator = allocator,
+        .vertices = verts,
+        .indices = inds,
+        .bounds_center = .{ 0, 0, 0 },
+        .bounds_radius = h * std.math.sqrt(2.0),
+    };
+}
+
+fn axisDelta(a: f32, b: f32) f32 {
+    var delta = @abs(a - b);
+    const half_turn = std.math.pi;
+    if (delta > half_turn) delta = 2 * half_turn - delta;
+    if (delta > half_turn * 0.5) delta = half_turn - delta;
+    return delta;
 }
 
 fn captureLit(
@@ -2337,18 +2432,43 @@ const PairDraw = struct {
 test "0.6 lit: rotating brushed metal moves the highlight" {
     var f = try Fixture.init(std.testing.allocator);
     defer f.deinit();
-    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
-    defer cube.deinit();
-    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
-    var data = litFrame(.{ 0.6, 1.1, 3.2 });
-    data.directional_lights = &sun;
+    var plate = try createFacingPlate(std.testing.allocator, 0.85);
+    defer plate.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(plate.vertices), plate.indices);
+    // Tangents follow the UV frame. A 90 degree UV rotation turns the brushed direction
+    // while the plate stays in place, so the highlight axis is comparable.
+    var rotated = try plate.clone(std.testing.allocator);
+    defer rotated.deinit();
+    for (rotated.vertices) |*vertex| {
+        const u = vertex.u;
+        vertex.u = vertex.v;
+        vertex.v = 1.0 - u;
+    }
+    const turned_mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(rotated.vertices), rotated.indices);
+    var data = litFrame(.{ 0, 0, 2.6 });
+    const face_sun = [_]pbr.ExtractedDirectionalLight{.{
+        .direction = .{ 0.15, -0.25, -1.0 },
+        .color = .{ 1, 1, 1 },
+        .illuminance_lux = 10_000,
+        .shadows_enabled = false,
+        .shadow_depth_bias = 0.005,
+        .shadow_normal_bias = 0.05,
+        .cascade_count = 4,
+    }};
+    data.directional_lights = &face_sun;
     const backend = f.renderer.vtable();
     const mat = pbr.StandardMaterial{ .base_color = .{ 0.9, 0.75, 0.35, 1 }, .metallic = 1, .roughness = 0.18, .anisotropy = 0.85 };
     const along = try captureLit(f, backend, mesh, &data, math3d.Mat4.identity(), mat, "0.6-lit-brushed-0");
     defer std.testing.allocator.free(along);
-    const turned = try captureLit(f, backend, mesh, &data, math3d.Mat4.rotationY(std.math.pi / 2.0), mat, "0.6-lit-brushed-90");
+    const turned = try captureLit(f, backend, turned_mesh, &data, math3d.Mat4.identity(), mat, "0.6-lit-brushed-90");
     defer std.testing.allocator.free(turned);
     try std.testing.expect(changedPixels(along, turned, 8) >= 8);
+    const axis_along = highlightAxis(along, lit_size, lit_size) orelse return error.HighlightAxisMissing;
+    const axis_turned = highlightAxis(turned, lit_size, lit_size) orelse return error.HighlightAxisMissing;
+    const delta = axisDelta(axis_along, axis_turned);
+    errdefer std.debug.print("brushed highlight axis {d} -> {d}, delta {d}\n", .{ axis_along, axis_turned, delta });
+    // A tangent rotation of 90 degrees must turn the highlight by more than 35 degrees.
+    try std.testing.expect(delta > 0.61);
 }
 
 test "0.6 lit: two regions with the same roughness keep distinct specular colors" {
@@ -2605,4 +2725,139 @@ test "plan 12: visible-set cost is compared and the CPU fallback stays named" {
     const gpu_ns = gpu_start.durationTo(std.Io.Clock.now(.awake, std.testing.io)).nanoseconds;
     std.debug.print("plan 12 cost cpu_ns {d} compute_ns {d} fallback {s}\n", .{ cpu_ns, gpu_ns, f.renderer.cluster_path });
     try std.testing.expect(cpu_ns > 0 or gpu_ns > 0);
+}
+
+test "plan 03: GPU consumer uses two cameras, a resize, a syntax error, unload, and device loss" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    const entity = try app.world.spawn();
+    try app.initialize();
+    try app.tick(1.0 / 60.0);
+    const before = app.world.entity_count;
+
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+
+    var first = try Fixture.init(std.testing.allocator);
+    var first_live = true;
+    defer if (first_live) first.deinit();
+    const mesh = try first.r3d.createMesh(first.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    var left = sceneFrame(.{ -1.0, 1.5, 5.0 }, 0.5);
+    left.camera_key = 101;
+    left.viewport_origin = .{ 0, 0 };
+    left.viewport_size = .{ 80, 160 };
+    left.directional_lights = &sun;
+    left.post_process.bloom.enabled = false;
+    left.post_process.tonemap_mode = .neutral;
+    var right = sceneFrame(.{ 1.0, 1.5, 5.0 }, 0.5);
+    right.camera_key = 202;
+    right.viewport_origin = .{ 80, 0 };
+    right.viewport_size = .{ 80, 160 };
+    right.directional_lights = &sun;
+    right.post_process.bloom.enabled = false;
+    right.post_process.tonemap_mode = .neutral;
+    const backend = first.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    try backend.beginPbrFrame(backend.ctx, &left);
+    try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, left.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+    try backend.endPbrFrame(backend.ctx);
+    try backend.beginPbrFrame(backend.ctx, &right);
+    try backend.submitLitMesh(backend.ctx, 2, @bitCast(mesh), model.m, right.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+    try backend.endPbrFrame(backend.ctx);
+    const two_cameras = try first.renderFrame(160, 160, .rgba8_unorm);
+    defer std.testing.allocator.free(two_cameras);
+    try dumpCapture("plan-03-two-cameras", two_cameras, 160, 160);
+    var lit_pixels: usize = 0;
+    for (20..140) |y| for (8..152) |x| {
+        const p = px(two_cameras, 160, @intCast(x), @intCast(y));
+        if (!(p[0] > 245 and p[1] < 8 and p[2] > 245)) lit_pixels += 1;
+    };
+    try std.testing.expect(lit_pixels > 500);
+
+    left = sceneFrame(.{ -1.0, 1.5, 5.0 }, 40.0 / 48.0);
+    left.camera_key = 101;
+    left.viewport_origin = .{ 0, 0 };
+    left.viewport_size = .{ 40, 48 };
+    left.directional_lights = &sun;
+    left.post_process.bloom.enabled = false;
+    left.post_process.tonemap_mode = .neutral;
+    right = sceneFrame(.{ 1.0, 1.5, 5.0 }, 40.0 / 48.0);
+    right.camera_key = 202;
+    right.viewport_origin = .{ 40, 0 };
+    right.viewport_size = .{ 40, 48 };
+    right.directional_lights = &sun;
+    right.post_process.bloom.enabled = false;
+    right.post_process.tonemap_mode = .neutral;
+    try backend.beginPbrFrame(backend.ctx, &left);
+    try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, left.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+    try backend.endPbrFrame(backend.ctx);
+    try backend.beginPbrFrame(backend.ctx, &right);
+    try backend.submitLitMesh(backend.ctx, 2, @bitCast(mesh), model.m, right.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+    try backend.endPbrFrame(backend.ctx);
+    const resized = try first.renderFrame(80, 48, .rgba8_unorm);
+    defer std.testing.allocator.free(resized);
+    try dumpCapture("plan-03-resized", resized, 80, 48);
+    try std.testing.expectEqual(@as(usize, 80 * 48 * 4), resized.len);
+    var resized_drawn: usize = 0;
+    var resized_i: usize = 0;
+    while (resized_i < resized.len) : (resized_i += 4) {
+        if (resized[resized_i] != 0 or resized[resized_i + 1] != 0 or resized[resized_i + 2] != 0) resized_drawn += 1;
+    }
+    try std.testing.expect(resized_drawn > 200);
+
+    var lib = render_3d.shaders.ShaderLibrary.init(std.testing.allocator);
+    defer lib.deinit();
+    try lib.register("game://bad.wesl", "import broken::{");
+    try std.testing.expect(render_3d.shaders.compose(std.testing.allocator, "game://bad.wesl", lib.asResolver()) catch null == null);
+    var recovered = litFrame(.{ 0, 0.4, 3.4 });
+    recovered.directional_lights = &sun;
+    try backend.beginPbrFrame(backend.ctx, &recovered);
+    try backend.submitLitMesh(backend.ctx, 3, @bitCast(mesh), model.m, recovered.view_proj, .{ .base_color = .{ 0.7, 0.55, 0.3, 1 }, .roughness = 0.4 }, .{ 1, 1, 1, 1 });
+    try backend.endPbrFrame(backend.ctx);
+    const still = try first.renderFrame(64, 64, .rgba8_unorm);
+    defer std.testing.allocator.free(still);
+    try std.testing.expect(luma(px(still, 64, 32, 32)) > 20);
+
+    var release = graphics.extension_resources.DeferredRelease.init(std.testing.allocator);
+    defer release.deinit();
+    release.live = true;
+    const uploaded = try first.g.createBuffer(.{ .size = 16, .usage = .{ .map_read = true, .copy_dst = true } });
+    const uploaded_bytes = [_]u8{ 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7 };
+    try first.g.writeBuffer(uploaded, 0, &uploaded_bytes);
+    const readback = try first.g.beginReadback(uploaded, 0, 16);
+    release.retire(first.g, .{ .buffer = uploaded });
+    try std.testing.expect(release.pendingCount() > 0);
+    var recorder = gpu.CommandRecorder.init(std.testing.allocator);
+    defer recorder.deinit();
+    release.recordFence(first.g, &recorder);
+    release.frameResult(false);
+    try std.testing.expect(release.pendingCount() > 0);
+
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    const view_a = try service.views.createDefaultView(64, 64);
+    const view_b = try service.views.createDefaultView(32, 48);
+    try std.testing.expect(view_a.index != view_b.index or view_a.generation != view_b.generation);
+    try std.testing.expect(service.views.resizeView(view_a, 80, 40));
+    service.releaseDevice(first.g);
+    first.g.cancelReadback(readback);
+    try std.testing.expect(service.destroyView(view_a));
+    try std.testing.expect(service.destroyView(view_b));
+    first.deinit();
+    first_live = false;
+
+    try app.tick(1.0 / 60.0);
+    try std.testing.expectEqual(before, app.world.entity_count);
+    try std.testing.expect(app.world.isAlive(entity));
+
+    var second = try Fixture.init(std.testing.allocator);
+    defer second.deinit();
+    const restored = try service.views.createDefaultView(64, 64);
+    try std.testing.expect(service.destroyView(restored));
+    const mesh_again = try second.r3d.createMesh(second.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    var data = litFrame(.{ 0, 0.4, 3.4 });
+    data.directional_lights = &sun;
+    const again = try captureLit(second, second.renderer.vtable(), mesh_again, &data, model, .{ .base_color = .{ 0.7, 0.55, 0.3, 1 }, .roughness = 0.4 }, "plan-03-after-device-loss");
+    defer std.testing.allocator.free(again);
+    try std.testing.expect(luma(litCenter(again)) > 20);
 }
