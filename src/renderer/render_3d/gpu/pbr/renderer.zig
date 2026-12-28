@@ -6227,7 +6227,10 @@ pub const PbrRenderer = struct {
                 const is_instanced = entry.batch_len > 1;
                 const draw_is_trans = mat.alpha_mode == .blend or mat.transmission > 0 or qm.pipeline_state.phase == .transparent or qm.pipeline_state.blend != .none;
                 if (needs_prepass_copy and draw_is_trans != pass_is_transparent) continue;
-                if (pass_is_transparent and draw_is_trans and plugin_context != null and plugin_cursor < plugin_count) {
+                // Blend draws stay in the first lit pass when no scene-color copy is required.
+                // Interleave plugin items there as well; otherwise leftover plugins draw after every glass.
+                const interleave_plugins = draw_is_trans and (!needs_prepass_copy or pass_is_transparent);
+                if (interleave_plugins and plugin_context != null and plugin_cursor < plugin_count) {
                     const engine_depth = prism.draw_phase.cameraDepth(
                         .{ qm.model_matrix[12], qm.model_matrix[13], qm.model_matrix[14] },
                         self.frame_data.camera_position,

@@ -1914,6 +1914,7 @@ fn expectR16Direction(glasses: []const u8, particle: []const u8, both: []const u
     const glass_c = r16Center(glasses, 96);
     const particle_c = r16Center(particle, 96);
     const both_c = r16Center(both, 96);
+    errdefer std.debug.print("R16 centers glasses {any} particle {any} both {any} near_red={}\n", .{ glass_c, particle_c, both_c, near_is_red });
     // The particle stays visible through the near glass, and that glass still tints it.
     try std.testing.expect(both_c[1] > glass_c[1] + 80);
     try std.testing.expect(both_c[1] + 80 < particle_c[1]);

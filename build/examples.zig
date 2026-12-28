@@ -673,23 +673,26 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }
     gpu_test_step.dependOn(gallery_gpu_test_step);
 
-    // Focused GPU checks for the two audit items that need a live adapter. The full suite still runs them.
+    // Focused GPU checks. Filters are compile-time: the default test runner rejects `--test-filter`.
+    const r16_gpu_tests = b.addTest(.{ .name = "r16-gpu-tests", .root_module = gpu_test_mod, .filters = &.{"R16:"} });
+    const plan12_gpu_tests = b.addTest(.{ .name = "plan12-gpu-tests", .root_module = gpu_test_mod, .filters = &.{"plan 12:"} });
     const r16_gpu_step = b.step("test-r16-gpu", "R16: particle between two glasses in both camera directions");
     const plan12_gpu_step = b.step("test-plan12-gpu", "Plan 12: GPU visible set versus the CPU oracle");
     if (target.result.os.tag == .windows) {
-        const install_focused_gpu_tests = b.addInstallArtifact(gpu_tests, .{ .dest_sub_path = "wgpu-gpu-tests.exe" });
-        const run_r16 = b.addSystemCommand(&.{ "zig-out/bin/wgpu-gpu-tests.exe", "--test-filter", "R16:" });
+        const install_r16_gpu_tests = b.addInstallArtifact(r16_gpu_tests, .{ .dest_sub_path = "r16-gpu-tests.exe" });
+        const run_r16 = b.addSystemCommand(&.{"zig-out/bin/r16-gpu-tests.exe"});
         run_r16.setCwd(b.path("."));
-        run_r16.step.dependOn(&install_focused_gpu_tests.step);
+        run_r16.step.dependOn(&install_r16_gpu_tests.step);
         run_r16.step.dependOn(&wgpu_dll.step);
         if (b.lazyDependency("sdl3_win64", .{})) |sdl3_win64| {
             const install_sdl = b.addInstallBinFile(sdl3_win64.path("SDL3.dll"), "SDL3.dll");
             run_r16.step.dependOn(&install_sdl.step);
         }
         r16_gpu_step.dependOn(&run_r16.step);
-        const run_plan12 = b.addSystemCommand(&.{ "zig-out/bin/wgpu-gpu-tests.exe", "--test-filter", "plan 12:" });
+        const install_plan12_gpu_tests = b.addInstallArtifact(plan12_gpu_tests, .{ .dest_sub_path = "plan12-gpu-tests.exe" });
+        const run_plan12 = b.addSystemCommand(&.{"zig-out/bin/plan12-gpu-tests.exe"});
         run_plan12.setCwd(b.path("."));
-        run_plan12.step.dependOn(&install_focused_gpu_tests.step);
+        run_plan12.step.dependOn(&install_plan12_gpu_tests.step);
         run_plan12.step.dependOn(&wgpu_dll.step);
         if (b.lazyDependency("sdl3_win64", .{})) |sdl3_win64| {
             const install_sdl = b.addInstallBinFile(sdl3_win64.path("SDL3.dll"), "SDL3.dll");
@@ -697,12 +700,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         }
         plan12_gpu_step.dependOn(&run_plan12.step);
     } else {
-        const run_r16 = b.addRunArtifact(gpu_tests);
-        run_r16.addArgs(&.{ "--test-filter", "R16:" });
-        r16_gpu_step.dependOn(&run_r16.step);
-        const run_plan12 = b.addRunArtifact(gpu_tests);
-        run_plan12.addArgs(&.{ "--test-filter", "plan 12:" });
-        plan12_gpu_step.dependOn(&run_plan12.step);
+        r16_gpu_step.dependOn(&b.addRunArtifact(r16_gpu_tests).step);
+        plan12_gpu_step.dependOn(&b.addRunArtifact(plan12_gpu_tests).step);
     }
     // Compile the full GPU integration test in the normal WGPU example build.
     // Hosted Windows runners may not have a working native GPU adapter, but
