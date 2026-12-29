@@ -97,6 +97,9 @@ pub const StandardMaterial = struct {
     /// Dielectric specular tint. White keeps the previous highlight. The tint scales the
     /// specular lobe and leaves diffuse and emissive unchanged.
     specular_color: [3]f32 = .{ 1, 1, 1 },
+    /// Optional `KHR_materials_specular.specularColorTexture`. The lit path multiplies the
+    /// dielectric specular lobe by the sampled RGB. 0 means none.
+    specular_color_tex: u64 = 0,
     /// Parallax sample limit. Values below 1 use 1. The lit path stops at this many height samples.
     height_steps: u32 = 8,
 };
@@ -107,8 +110,11 @@ pub const feature_point_slots: u32 = 256;
 pub const feature_spot_slots: u32 = 256;
 /// Rectangular-light slots reserved in the atlas. The lit path uploads at most this many rect lights.
 pub const feature_rect_slots: u32 = 64;
-/// Total atlas slots: specular, height, decal, then every reserved point, spot, and rect slot.
-pub const feature_slot_count: u32 = 3 + feature_point_slots + feature_spot_slots + feature_rect_slots;
+/// Total atlas slots: specular, height, decal, then every reserved point, spot, and rect slot,
+/// then the specular-color map.
+pub const feature_slot_count: u32 = 4 + feature_point_slots + feature_spot_slots + feature_rect_slots;
+/// Atlas slot of the specular-color map. Point, spot, and rect slots keep their previous indices.
+pub const feature_specular_color_slot: u32 = 3 + feature_point_slots + feature_spot_slots + feature_rect_slots;
 /// Kept for callers that still size the old six-layer array. The lit path now uses `feature_slot_count`.
 pub const feature_layer_count: u32 = 6;
 
@@ -693,6 +699,11 @@ pub fn scaleDielectricSpecular(specular: [3]f32, material: StandardMaterial, map
         specular[1] * factor * material.specular_color[1],
         specular[2] * factor * material.specular_color[2],
     };
+}
+
+/// Multiplies a dielectric specular sample by a specular-color texture. White leaves `specular` unchanged.
+pub fn scaleSpecularColorMap(specular: [3]f32, mapped: [3]f32) [3]f32 {
+    return .{ specular[0] * mapped[0], specular[1] * mapped[1], specular[2] * mapped[2] };
 }
 
 /// Width and height multiplier of the transmission scene-color capture. The presented view

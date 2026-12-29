@@ -675,8 +675,21 @@ pub const GltfRuntimeBridge = struct {
             .transmission = gmat.transmission,
             .ior = gmat.ior,
             .specular_factor = gmat.specular_factor,
+            .specular_color = gmat.specular_color,
             .anisotropy = gmat.anisotropy,
         };
+    }
+
+    /// Reloads GPU residency for `scene` after the caller has observed a lost device.
+    /// The previous GPU handles are released first. Simulation state is left to the caller.
+    pub fn recoverAfterDeviceLoss(
+        self: *GltfRuntimeBridge,
+        asset_svc: *assets.AssetService,
+        mat_reg: *pbr.MaterialRegistry,
+        scene: assets.AssetHandle,
+    ) !void {
+        self.releaseScene(asset_svc, mat_reg, scene);
+        try self.uploadScene(asset_svc, mat_reg, scene);
     }
 
     fn resolveSceneImageForTexture(
@@ -733,6 +746,7 @@ pub const GltfRuntimeBridge = struct {
         std_mat.ao_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.occlusion_tex, .linear);
         std_mat.emissive_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.emissive_tex, .srgb);
         std_mat.specular_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.specular_tex, .linear);
+        std_mat.specular_color_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.specular_color_tex, .srgb);
         return std_mat;
     }
 

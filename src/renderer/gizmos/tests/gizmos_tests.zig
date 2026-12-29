@@ -2,6 +2,7 @@ const std = @import("std");
 const engine = @import("engine");
 const camera = @import("camera");
 const gizmos = @import("gizmos");
+const scene = @import("scene");
 
 const MockState = struct {
     submits: usize = 0,
@@ -320,46 +321,60 @@ test "AxisDrag keeps the start coordinate, follows the pointer, and stops after 
 test "gizmo moves a child of a rotated parent, cancels, undoes, and uses an oblique camera" {
     var app = engine.App.init(std.testing.allocator, .{});
     defer app.deinit();
+    try app.registerModule(scene.module());
     try app.registerModule(camera.module());
     try app.initialize();
     const cam_e = try app.world.spawn();
     try app.world.set(cam_e, camera.Camera, .{ .order = 0, .viewport = .{ .physical_size = .{ 800, 600 } } });
     try app.world.set(cam_e, camera.Projection, .{ .perspective = .{ .fov_rad = std.math.pi / 3.0, .near = 0.1, .far = 100.0 } });
     try app.world.set(cam_e, camera.CameraPose, camera.CameraPose.lookAt(.{ 3, 2, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+
+    const parent = try app.world.spawn();
+    const half = std.math.pi / 4.0;
+    try app.world.set(parent, scene.incremental.LocalTransform3D, .{
+        .rotation = .{ 0, @sin(half), 0, @cos(half) },
+    });
+    const child = try app.world.spawn();
+    try app.world.set(child, scene.incremental.LocalTransform3D, .{ .translation = .{ 1.5, 0, 0 } });
+    try scene.graph.reparent(&app.world, child, parent, .{});
     try app.tick(1.0 / 60.0);
     const cam = app.world.get(cam_e, camera.Camera).?.*;
 
-    // Parent rotated 90 degrees around Y. Local +X of the child is world -Z.
-    const parent_yaw: f32 = std.math.pi / 2.0;
-    var child_local_x: f32 = 1.5;
-    const childWorld = struct {
-        fn at(local_x: f32) [3]f32 {
-            return .{ @cos(parent_yaw) * local_x, 0, -@sin(parent_yaw) * local_x };
-        }
-    }.at;
-    const start_world = childWorld(child_local_x);
+    const start_global = app.world.getConst(child, scene.incremental.GlobalTransform3D).?.*;
+    const start_world = [3]f32{ start_global.m[12], start_global.m[13], start_global.m[14] };
+    try std.testing.expectApproxEqAbs(@as(f32, 0), start_world[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.5), start_world[2], 1e-4);
 
     var session = gizmos.TransformGizmoSession{ .center = start_world, .size = 1, .snap = 0 };
-    // World Z is the child's local X after the parent yaw, so the drag axis is 3.
-    session.begin(cam, 3, .{ 400, 300 }, child_local_x);
+    session.begin(cam, 3, .{ 400, 300 }, 1.5);
     const dragged = session.update(cam, .{ 400, 240 }) orelse return error.GizmoDragUnresolved;
-    try std.testing.expect(dragged != child_local_x);
-    const dragged_world = childWorld(dragged);
-    try std.testing.expect(dragged_world[2] != start_world[2]);
-    child_local_x = session.cancel().?;
-    try std.testing.expectEqual(@as(f32, 1.5), child_local_x);
-    try std.testing.expectEqual(start_world, childWorld(child_local_x));
+    try std.testing.expect(dragged != 1.5);
+    app.world.get(child, scene.incremental.LocalTransform3D).?.translation[0] = dragged;
+    try app.tick(1.0 / 60.0);
+    const dragged_global = app.world.getConst(child, scene.incremental.GlobalTransform3D).?.*;
+    try std.testing.expect(dragged_global.m[14] != start_world[2]);
+
+    const restored = session.cancel().?;
+    try std.testing.expectEqual(@as(f32, 1.5), restored);
+    app.world.get(child, scene.incremental.LocalTransform3D).?.translation[0] = restored;
+    try app.tick(1.0 / 60.0);
+    const cancelled = app.world.getConst(child, scene.incremental.GlobalTransform3D).?.*;
+    try std.testing.expectApproxEqAbs(start_world[2], cancelled.m[14], 1e-4);
     try std.testing.expectEqual(@as(?f32, null), session.update(cam, .{ 400, 240 }));
 
-    session.center = childWorld(child_local_x);
-    session.begin(cam, 3, .{ 400, 300 }, child_local_x);
+    session.center = start_world;
+    session.begin(cam, 3, .{ 400, 300 }, 1.5);
     const moved = session.update(cam, .{ 400, 240 }) orelse return error.GizmoDragUnresolved;
-    try std.testing.expect(moved != child_local_x);
-    child_local_x = moved;
-    try std.testing.expect(childWorld(child_local_x)[2] != start_world[2]);
+    try std.testing.expect(moved != 1.5);
+    app.world.get(child, scene.incremental.LocalTransform3D).?.translation[0] = moved;
+    try app.tick(1.0 / 60.0);
+    const moved_global = app.world.getConst(child, scene.incremental.GlobalTransform3D).?.*;
+    try std.testing.expect(moved_global.m[14] != start_world[2]);
     const undo = session.end(moved).?;
     try std.testing.expectEqual(@as(f32, 1.5), undo.before);
     try std.testing.expectEqual(moved, undo.after);
-    child_local_x = undo.before;
-    try std.testing.expectEqual(start_world, childWorld(child_local_x));
+    app.world.get(child, scene.incremental.LocalTransform3D).?.translation[0] = undo.before;
+    try app.tick(1.0 / 60.0);
+    const undone = app.world.getConst(child, scene.incremental.GlobalTransform3D).?.*;
+    try std.testing.expectApproxEqAbs(start_world[2], undone.m[14], 1e-4);
 }

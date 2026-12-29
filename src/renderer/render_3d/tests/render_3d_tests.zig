@@ -3241,6 +3241,8 @@ test "Render3D A07 culling contracts isolate multiple cameras, group bins, sort 
     // Execution mode upgraded to gpu_indirect_first_instance.
     try testing.expectEqual(render_3d.culling_contracts.CullingExecutionMode.gpu_indirect_first_instance, buf_a.execution_mode);
     try testing.expectEqual(render_3d.culling_contracts.FallbackReason.none, buf_a.fallback_reason);
+    try testing.expectEqual(render_3d.culling_contracts.CullingExecutionMode.cpu_fallback, buf_a.effective_execution_mode);
+    try testing.expectEqual(render_3d.culling_contracts.FallbackReason.recorder_uses_cpu_draws, buf_a.effective_fallback_reason);
 
     // Camera isolation: cam_a sees 3 opaque/mask binned draws (op1, op2, mask_e) and 2 transparent draws;
     // cam_b sees only cam_b_mesh (1 visible binned draw, 0 transparent).
@@ -3367,6 +3369,19 @@ test "extended material defaults keep the previous surface and decals stay local
     const grazing = render_3d.pbr.parallaxUvSteps(.{ 0.25, 0.5 }, 0.9, 0.2, .{ 0.9, 0.1 }, 8);
     const limited = render_3d.pbr.parallaxUvSteps(.{ 0.25, 0.5 }, 0.9, 0.2, .{ 0.9, 0.1 }, 1);
     try testing.expect(grazing[0] != limited[0]);
+    // Height 0.9 is above 0.5, so the UV moves against the view.
+    // Target coverage is 0.4, so eight steps take four layers and one step takes one full layer.
+    try testing.expect(grazing[0] < 0.25);
+    try testing.expect(grazing[1] < 0.5);
+    try testing.expect(limited[0] < grazing[0]);
+    try testing.expectApproxEqAbs(@as(f32, 0.25 - 4.0 * 0.9 * 0.2 / 8.0), grazing[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.5 - 4.0 * 0.1 * 0.2 / 8.0), grazing[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.25 - 0.9 * 0.2), limited[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.25 - grazing[0]), 0.09, 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.25 - limited[0]), 0.18, 1e-5);
+    const flat_shift = render_3d.pbr.parallaxUvSteps(.{ 0.25, 0.5 }, 0.1, 0.2, .{ 0.9, 0.1 }, 8);
+    try testing.expect(flat_shift[0] > 0.25);
+    try testing.expect(flat_shift[1] > 0.5);
     try testing.expectEqual(@as(f32, 0), render_3d.pbr.decalWeightOnLayers(.{ .layers = 0b0010 }, .{ 0, 0, 0 }, 0b0001));
     try testing.expect(render_3d.pbr.decalWeightOnLayers(.{ .layers = 0b0010 }, .{ 0, 0, 0 }, 0b0010) > 0);
     const untinted = render_3d.pbr.applySurfaceExtension(.{ 1, 1, 1 }, .{ .specular_color = .{ 1, 0.2, 0.2 } }, .{ 1, 1, 1 });
@@ -3827,8 +3842,12 @@ test "device loss during a pending upload and readback reloads the asset package
     const LossDevice = struct {
         next: u32 = 1,
         cancelled: bool = false,
+        lost: bool = false,
         fn device(self: *@This()) graphics.gpu.GpuDevice {
             return .{ .ctx = self, .vtable = &vtable };
+        }
+        fn lose(self: *@This()) void {
+            self.lost = true;
         }
         const vtable: graphics.gpu.GpuDevice.VTable = blk: {
             var v: graphics.gpu.GpuDevice.VTable = undefined;
@@ -3854,7 +3873,9 @@ test "device loss during a pending upload and readback reloads the asset package
         fn beginReadback(ctx: *anyopaque, _: graphics.gpu.BufferHandle, _: u64, _: u64) anyerror!graphics.gpu.ReadbackHandle {
             return handle(ctx, graphics.gpu.ReadbackHandle);
         }
-        fn pollReadback(_: *anyopaque, _: graphics.gpu.ReadbackHandle, _: []u8) anyerror!bool {
+        fn pollReadback(ctx: *anyopaque, _: graphics.gpu.ReadbackHandle, _: []u8) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.lost) return error.GpuFailure;
             return false;
         }
         fn cancelReadback(ctx: *anyopaque, _: graphics.gpu.ReadbackHandle) void {
@@ -3880,30 +3901,28 @@ test "device loss during a pending upload and readback reloads the asset package
     try app.tick(1.0 / 60.0);
     const before = app.world.entity_count;
 
+    var service = prism.PrismService.init(testing.allocator);
+    defer service.deinit();
+    const lost_view = try service.views.createDefaultView(64, 64);
+
+    loss.lose();
+    try testing.expect(loss.lost);
+    try testing.expectError(error.GpuFailure, device.pollReadback(readback, &pending));
     device.cancelReadback(readback);
-    try testing.expect(!try device.pollReadback(readback, &pending));
     try testing.expect(loss.cancelled);
-    device.destroyBuffer(uploaded);
 
-    bridge.releaseScene(&svc, &mat_reg, loaded_scene.raw);
-    try testing.expectEqual(assets.GpuResidencyState.cpu_only, svc.getGpuState(loaded_scene.raw).?);
-    try testing.expect(bridge.getMeshId(mesh_sub) == null);
-    try testing.expect(gpu_be.destroyed_meshes > 0);
-
-    try bridge.uploadScene(&svc, &mat_reg, loaded_scene.raw);
+    try bridge.recoverAfterDeviceLoss(&svc, &mat_reg, loaded_scene.raw);
     try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(loaded_scene.raw).?);
     const reloaded_gpu = bridge.getGpuMeshHandle(bridge.getMeshId(mesh_sub).?).?;
     try testing.expect(reloaded_gpu != first_gpu);
     try testing.expect(svc.getTyped(render_3d.gltf.GltfScene, loaded_scene.raw) != null);
+    try testing.expect(gpu_be.destroyed_meshes > 0);
+
+    try testing.expect(service.destroyView(lost_view));
+    const restored = try service.views.createDefaultView(80, 48);
+    try testing.expect(service.destroyView(restored));
 
     try app.tick(1.0 / 60.0);
     try testing.expectEqual(before, app.world.entity_count);
     try testing.expect(app.world.isAlive(entity));
-
-    var service = prism.PrismService.init(testing.allocator);
-    defer service.deinit();
-    const lost = try service.views.createDefaultView(64, 64);
-    try testing.expect(service.destroyView(lost));
-    const restored = try service.views.createDefaultView(80, 48);
-    try testing.expect(service.destroyView(restored));
 }

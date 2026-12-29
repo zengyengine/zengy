@@ -832,6 +832,23 @@ pub const CameraCullingBuffer = struct {
         return true;
     }
 
+    /// Production recording decision. A missing GPU set keeps `.cpu_fallback` with an identifiable reason.
+    /// A present set is adopted only when `acceptGpuVisibleSet` matches the CPU oracle.
+    pub fn recordProductionVisibleSet(self: *CameraCullingBuffer, gpu_visible: ?[]const StableDrawId) CullingExecutionMode {
+        if (gpu_visible) |ids| {
+            _ = self.acceptGpuVisibleSet(ids);
+            return self.effective_execution_mode;
+        }
+        if (self.execution_mode == .cpu_fallback) {
+            self.effective_execution_mode = .cpu_fallback;
+            self.effective_fallback_reason = self.fallback_reason;
+        } else {
+            self.effective_execution_mode = .cpu_fallback;
+            self.effective_fallback_reason = .recorder_uses_cpu_draws;
+        }
+        return self.effective_execution_mode;
+    }
+
     /// Returns the slice of visible candidate indices belonging to `bin`.
     pub fn visibleIdsForBin(self: *const CameraCullingBuffer, bin: IndirectBin) []const u32 {
         const start: usize = bin.visible_id_offset;

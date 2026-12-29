@@ -104,6 +104,7 @@ pub const PbrFragUniforms = extern struct {
     /// xyz decal RGB. White keeps the previous decal.
     decal_tint: [4]f32 = .{ 1, 1, 1, 1 },
     /// x transmission capture expand. 1 keeps a screen-sized copy. The presented view occupies the center.
+    /// y is 1 when the specular-color map was copied into the feature atlas.
     transmission_view: [4]f32 = .{ 1, 0, 0, 0 },
 };
 

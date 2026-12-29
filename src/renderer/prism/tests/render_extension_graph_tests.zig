@@ -17,6 +17,11 @@ const FakeDevice = struct {
     modules: u32 = 0,
     readback_ready: bool = false,
     readback_cancelled: bool = false,
+    lost: bool = false,
+
+    fn lose(self: *FakeDevice) void {
+        self.lost = true;
+    }
 
     fn device(self: *FakeDevice) gpu.GpuDevice {
         return .{ .ctx = self, .vtable = &vtable };
@@ -67,6 +72,7 @@ const FakeDevice = struct {
     }
     fn pollReadback(ctx: *anyopaque, _: gpu.ReadbackHandle, _: []u8) anyerror!bool {
         const fake = self_(ctx);
+        if (fake.lost) return error.GpuFailure;
         if (fake.readback_cancelled) return false;
         return fake.readback_ready;
     }
@@ -726,10 +732,16 @@ test "device loss during a pending upload and readback recreates views and keeps
     try app.tick(1.0 / 60.0);
     const before = app.world.entity_count;
 
+    var service = prism.PrismService.init(testing.allocator);
+    defer service.deinit();
+    const lost_view = try service.views.createDefaultView(64, 64);
+
+    fake.lose();
+    try testing.expect(fake.lost);
+    try testing.expectError(error.GpuFailure, device.pollReadback(readback, &pending));
     device.cancelReadback(readback);
-    try testing.expect(!try device.pollReadback(readback, &pending));
     try testing.expect(fake.readback_cancelled);
-    device.destroyBuffer(uploaded);
+
     var release = DeferredRelease.init(testing.allocator);
     defer release.deinit();
     var shaders = prism.ShaderRegistry.init(testing.allocator);
@@ -742,20 +754,17 @@ test "device loss during a pending upload and readback recreates views and keeps
     _ = try shaders.pipeline(request, device, 2, &release);
     try testing.expect(builds.count >= 2);
 
+    try testing.expect(service.destroyView(lost_view));
+    const restored = try service.views.createDefaultView(80, 48);
+    try testing.expect(service.destroyView(restored));
+
     try app.tick(1.0 / 60.0);
     try testing.expectEqual(before, app.world.entity_count);
     try testing.expect(app.world.isAlive(entity));
-
-    // Views are recreated after the pending upload and readback are dropped.
-    var service = prism.PrismService.init(testing.allocator);
-    defer service.deinit();
-    const lost = try service.views.createDefaultView(64, 64);
-    try testing.expect(service.destroyView(lost));
-    const restored = try service.views.createDefaultView(80, 48);
-    try testing.expect(service.destroyView(restored));
 }
 
 test "plan 03 consumer uses two cameras, a resize, a syntax error, unload, and device loss" {
+    // Headless host sequence. The drawing sequence is the GPU test of the same plan.
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
     try app.registerModule(prism.module());
@@ -766,11 +775,6 @@ test "plan 03 consumer uses two cameras, a resize, a syntax error, unload, and d
     const second = try service.views.createDefaultView(32, 48);
     try testing.expect(first.index != second.index or first.generation != second.generation);
     try testing.expect(service.views.resizeView(first, 80, 40));
-
-    var lib = render_3d.shaders.ShaderLibrary.init(testing.allocator);
-    defer lib.deinit();
-    try lib.register("game://bad.wesl", "import broken::{");
-    try testing.expect(render_3d.shaders.compose(testing.allocator, "game://bad.wesl", lib.asResolver()) catch null == null);
 
     var fake: FakeDevice = .{};
     const device = fake.device();
@@ -784,11 +788,23 @@ test "plan 03 consumer uses two cameras, a resize, a syntax error, unload, and d
     var builds: Builds = .{};
     const request: prism.shader_registry.PipelineRequest = .{ .shader = "tests.consumer", .ctx = &builds, .build = Builds.build };
     try shaders.register(5, "tests.consumer", "v1");
-    _ = try shaders.pipeline(request, device, 1, &release);
+    const live = try shaders.pipeline(request, device, 1, &release);
+
+    var cache = render_3d.shaders.ShaderReloadCache.init(testing.allocator);
+    defer cache.deinit();
+    try cache.library.register("game://consumer.wesl", "fn consumer() {}\n");
+    _ = try cache.add("game://consumer.wesl", .{});
+    const rejected = try cache.updateSource("game://consumer.wesl", "import broken::{", null, null);
+    try testing.expect(rejected.failed >= 1);
+    try testing.expectEqual(live, try shaders.pipeline(request, device, 1, &release));
+
     try testing.expectEqual(@as(usize, 1), shaders.unregisterByOwner(5, &release));
     try testing.expect(release.pendingCount() > 0);
     release.recordFence(device, &recorder);
     release.frameResult(false);
+
+    fake.lose();
+    try testing.expect(fake.lost);
     shaders.releaseDevice(&release);
     try testing.expect(service.destroyView(first));
     try testing.expect(service.destroyView(second));

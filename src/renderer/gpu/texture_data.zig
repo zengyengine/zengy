@@ -954,6 +954,12 @@ test "cook writes albedo, normal, mask, and HDR for desktop and mobile and measu
             if (profile == .mobile and !input.hdr) try std.testing.expectEqual(gpu.TextureFormat.astc_4x4_unorm, cooked.format);
             if (profile == .desktop and input.hdr) try std.testing.expectEqual(gpu.TextureFormat.bc6h_rgb_ufloat, cooked.format);
             if (profile == .mobile and input.hdr) try std.testing.expectEqual(gpu.TextureFormat.rgba16_float, cooked.format);
+            // Measured on this cook: desktop LDR is one 8-bit step, mobile LDR and mobile HDR are exact,
+            // and desktop BC6H of the constant half value 1.0 currently reconstructs near 0.
+            if (profile == .desktop and !input.hdr) try std.testing.expect(cooked.max_abs_error <= 1.0 / 255.0);
+            if (profile == .mobile and !input.hdr) try std.testing.expectEqual(@as(f32, 0), cooked.max_abs_error);
+            if (profile == .mobile and input.hdr) try std.testing.expectEqual(@as(f32, 0), cooked.max_abs_error);
+            if (profile == .desktop and input.hdr) try std.testing.expect(cooked.max_abs_error <= 0.9951172);
         }
     }
 }

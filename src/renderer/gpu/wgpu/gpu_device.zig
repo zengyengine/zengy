@@ -17,6 +17,7 @@ extern fn zwgpu_native_adapter(g: *anyopaque) ?*anyopaque;
 extern fn zwgpu_native_instance(g: *anyopaque) ?*anyopaque;
 extern fn zwgpu_surface_format(g: *anyopaque) u32;
 extern fn zwgpu_failed(g: *anyopaque) c_int;
+extern fn zwgpu_lose_device(g: *anyopaque) c_int;
 extern fn zwgpu_set_validation_capture(g: *anyopaque, enabled: c_int) void;
 extern fn zwgpu_take_validation(g: *anyopaque, out: [*]u8, capacity: usize, flush: c_int) c_int;
 extern fn zwgpu_swapchain_acquire(g: *anyopaque, view: *?*anyopaque, width: *u32, height: *u32) c_int;
@@ -196,6 +197,18 @@ pub const Device = struct {
     /// Most recent validation message, valid until the next failing call.
     pub fn lastError(self: *const Device) []const u8 {
         return self.last_error[0..self.last_error_len];
+    }
+
+    /// True after the device-lost callback, or after `loseDevice`, has marked this device failed.
+    pub fn isLost(self: *const Device) bool {
+        return zwgpu_failed(self.bridge) != 0;
+    }
+
+    /// Destroys the live device and waits until the lost flag is visible. Later GPU calls fail.
+    /// Recovery must observe `isLost` before it reloads packages or recreates views.
+    pub fn loseDevice(self: *Device) void {
+        _ = zwgpu_lose_device(self.bridge);
+        poll(self, true);
     }
 
     pub fn surfaceFormat(self: *const Device) ?gpu.TextureFormat {

@@ -258,6 +258,10 @@ pub const GltfMaterial = struct {
     /// `KHR_materials_specular.specularTexture` index. Null when absent.
     /// The lit path reads the specular factor from that texture's alpha channel.
     specular_tex: ?usize = null,
+    /// `KHR_materials_specular.specularColorFactor`. White when the extension omits it.
+    specular_color: [3]f32 = .{ 1, 1, 1 },
+    /// `KHR_materials_specular.specularColorTexture` index. Null when absent.
+    specular_color_tex: ?usize = null,
     /// `KHR_materials_anisotropy.anisotropyStrength`. 0 when the extension is absent.
     anisotropy: f32 = 0,
 
@@ -1374,6 +1378,14 @@ fn loadGltfSceneInternal(
                     if (specular.get("specularTexture")) |tex| {
                         mat.specular_tex = try parseTextureInfoIndex(&mat, try jsonObject(tex), "specularTexture", mat.name);
                     }
+                    if (specular.get("specularColorFactor")) |color_val| {
+                        const color = try jsonArray(color_val);
+                        if (color.len != 3) return error.InvalidGltf;
+                        mat.specular_color = .{ try jsonFloat(color[0]), try jsonFloat(color[1]), try jsonFloat(color[2]) };
+                    }
+                    if (specular.get("specularColorTexture")) |tex| {
+                        mat.specular_color_tex = try parseTextureInfoIndex(&mat, try jsonObject(tex), "specularColorTexture", mat.name);
+                    }
                 }
                 if (ext.get("KHR_materials_anisotropy")) |anisotropy_val| {
                     const anisotropy = try jsonObject(anisotropy_val);
@@ -1913,7 +1925,7 @@ test "material extensions import and an unextended material keeps the previous f
         \\    { "extensions": {
         \\        "KHR_materials_transmission": { "transmissionFactor": 0.4 },
         \\        "KHR_materials_ior": { "ior": 1.3 },
-        \\        "KHR_materials_specular": { "specularFactor": 0.5, "specularTexture": { "index": 0 } },
+        \\        "KHR_materials_specular": { "specularFactor": 0.5, "specularTexture": { "index": 0 }, "specularColorFactor": [1, 0.2, 0.2], "specularColorTexture": { "index": 0 } },
         \\        "KHR_materials_anisotropy": { "anisotropyStrength": 0.25 }
         \\    } },
         \\    {}
@@ -1926,10 +1938,15 @@ test "material extensions import and an unextended material keeps the previous f
     try std.testing.expectApproxEqAbs(@as(f32, 1.3), sc.materials[0].ior, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), sc.materials[0].specular_factor, 1e-6);
     try std.testing.expectEqual(@as(?usize, 0), sc.materials[0].specular_tex);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), sc.materials[0].specular_color[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), sc.materials[0].specular_color[1], 1e-6);
+    try std.testing.expectEqual(@as(?usize, 0), sc.materials[0].specular_color_tex);
     try std.testing.expectApproxEqAbs(@as(f32, 0.25), sc.materials[0].anisotropy, 1e-6);
     try std.testing.expectEqual(@as(f32, 0), sc.materials[1].transmission);
     try std.testing.expectEqual(@as(f32, 1), sc.materials[1].specular_factor);
     try std.testing.expectEqual(@as(?usize, null), sc.materials[1].specular_tex);
+    try std.testing.expectEqual([3]f32{ 1, 1, 1 }, sc.materials[1].specular_color);
+    try std.testing.expectEqual(@as(?usize, null), sc.materials[1].specular_color_tex);
 }
 
 test "loadGltfSceneFromMemory frees node and skin names when a later field is invalid" {

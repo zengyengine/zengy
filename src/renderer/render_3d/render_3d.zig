@@ -614,6 +614,9 @@ pub fn resolveMaterialTextures(mat: pbr.StandardMaterial, bridge: ?*const GltfRu
     if (resolved.specular_tex != 0) {
         resolved.specular_tex = b.getGpuTextureHandle(resolved.specular_tex) orelse resolved.specular_tex;
     }
+    if (resolved.specular_color_tex != 0) {
+        resolved.specular_color_tex = b.getGpuTextureHandle(resolved.specular_color_tex) orelse resolved.specular_color_tex;
+    }
     if (resolved.height_tex != 0) {
         resolved.height_tex = b.getGpuTextureHandle(resolved.height_tex) orelse resolved.height_tex;
     }
@@ -1020,6 +1023,8 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
         }
         if (record_culling_plan) {
             try cam_culling.buildPlan(svc.culling_config, svc.culling_capabilities);
+            // Production recording still has no GPU visible set here, so the identifiable CPU fallback stays.
+            _ = cam_culling.recordProductionVisibleSet(null);
         } else {
             cam_culling.culled_camera_count = svc.culled_count;
         }

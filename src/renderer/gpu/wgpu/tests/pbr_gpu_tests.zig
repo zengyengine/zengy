@@ -1975,6 +1975,60 @@ fn litCenter(pixels: []const u8) [4]u8 {
     return px(pixels, lit_size, lit_size / 2, lit_size / 2);
 }
 
+fn litMean(pixels: []const u8) [3]f32 {
+    var sum = [3]f32{ 0, 0, 0 };
+    var count: f32 = 0;
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        if (pixels[i] > 245 and pixels[i + 1] < 8 and pixels[i + 2] > 245) continue;
+        sum[0] += @floatFromInt(pixels[i]);
+        sum[1] += @floatFromInt(pixels[i + 1]);
+        sum[2] += @floatFromInt(pixels[i + 2]);
+        count += 1;
+    }
+    if (count == 0) return .{ 0, 0, 0 };
+    return .{ sum[0] / count, sum[1] / count, sum[2] / count };
+}
+
+fn redCentroidX(pixels: []const u8) ?f32 {
+    var sum: f32 = 0;
+    var count: f32 = 0;
+    var y: u32 = 0;
+    while (y < lit_size) : (y += 1) {
+        var x: u32 = 0;
+        while (x < lit_size) : (x += 1) {
+            const p = px(pixels, lit_size, x, y);
+            if (p[0] > p[1] + 20) {
+                sum += @floatFromInt(x);
+                count += 1;
+            }
+        }
+    }
+    if (count < 8) return null;
+    return sum / count;
+}
+
+fn litHalfMean(pixels: []const u8, left: bool) [3]f32 {
+    var sum = [3]f32{ 0, 0, 0 };
+    var count: f32 = 0;
+    var y: u32 = 0;
+    while (y < lit_size) : (y += 1) {
+        var x: u32 = 0;
+        while (x < lit_size) : (x += 1) {
+            if (left and x >= lit_size / 2) continue;
+            if (!left and x < lit_size / 2) continue;
+            const p = px(pixels, lit_size, x, y);
+            if (p[0] > 245 and p[1] < 8 and p[2] > 245) continue;
+            sum[0] += @floatFromInt(p[0]);
+            sum[1] += @floatFromInt(p[1]);
+            sum[2] += @floatFromInt(p[2]);
+            count += 1;
+        }
+    }
+    if (count == 0) return .{ 0, 0, 0 };
+    return .{ sum[0] / count, sum[1] / count, sum[2] / count };
+}
+
 fn changedPixels(a: []const u8, b: []const u8, threshold: u8) usize {
     var count: usize = 0;
     var i: usize = 0;
@@ -1992,9 +2046,10 @@ fn dumpLitCapture(name: []const u8, pixels: []const u8) !void {
     try dumpCapture(name, pixels, lit_size, lit_size);
 }
 
-/// Archive path for a GPU capture. The file is written only when `ZENGY_LIT_DUMP_DIR` is set.
+/// Archive path for a GPU capture. The file is written when `ZENGY_LIT_DUMP_DIR` or
+/// `ZENGY_PLAN03_DUMP_DIR` is set. Plan 03 captures use the second name.
 fn dumpCapture(name: []const u8, pixels: []const u8, width: u32, height: u32) !void {
-    const dir = getenv("ZENGY_LIT_DUMP_DIR") orelse return;
+    const dir = getenv("ZENGY_PLAN03_DUMP_DIR") orelse getenv("ZENGY_LIT_DUMP_DIR") orelse return;
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.ppm", .{ std.mem.span(dir), name });
     var bytes: std.ArrayList(u8) = .empty;
@@ -2222,6 +2277,29 @@ test "0.6 lit: height map shifts the sampled albedo" {
     const changed = changedPixels(flat, raised, 12);
     errdefer std.debug.print("height changed pixels {d}\n", .{changed});
     try std.testing.expect(changed >= 12);
+    const split = try splitColumns(std.testing.allocator, 32, 8, .{ 220, 30, 30, 255 }, .{ 30, 200, 40, 255 });
+    defer std.testing.allocator.free(split);
+    const split_id = try f.textures.createRgba8(f.g, 32, 8, split, false);
+    const unshifted = try captureLit(f, backend, mesh, &data, model, .{ .unlit = true, .base_color_tex = split_id, .height_tex = height_id, .height_scale = 0 }, "0.6-lit-height-split-flat");
+    defer std.testing.allocator.free(unshifted);
+    const small = try captureLit(f, backend, mesh, &data, model, .{ .unlit = true, .base_color_tex = split_id, .height_tex = height_id, .height_scale = 0.12 }, "0.6-lit-height-split-small");
+    defer std.testing.allocator.free(small);
+    const large = try captureLit(f, backend, mesh, &data, model, .{ .unlit = true, .base_color_tex = split_id, .height_tex = height_id, .height_scale = 0.45 }, "0.6-lit-height-split-large");
+    defer std.testing.allocator.free(large);
+    const stripe_flat = redCentroidX(flat) orelse return error.HeightStripeMissing;
+    const stripe_raised = redCentroidX(raised) orelse return error.HeightStripeMissing;
+    const stripe_shift = stripe_raised - stripe_flat;
+    const split_flat = redCentroidX(unshifted) orelse return error.HeightStripeMissing;
+    const split_small = redCentroidX(small) orelse return error.HeightStripeMissing;
+    const split_large = redCentroidX(large) orelse return error.HeightStripeMissing;
+    const small_shift = split_small - split_flat;
+    const large_shift = split_large - split_flat;
+    errdefer std.debug.print("height shift stripe {d} split small {d} large {d}\n", .{ stripe_shift, small_shift, large_shift });
+    // Height above 0.5 moves the sampled stripe. A larger scale moves the red region farther.
+    try std.testing.expect(@abs(stripe_shift) >= 0.5);
+    try std.testing.expect(small_shift * large_shift > 0);
+    try std.testing.expect(@abs(large_shift) >= @abs(small_shift));
+    try std.testing.expect(@abs(large_shift) >= 1.0);
 }
 
 test "0.6 lit: decal tints the surface inside its box" {
@@ -2566,6 +2644,28 @@ test "0.6 lit: two regions with the same roughness keep distinct specular colors
     var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
     defer cube.deinit();
     const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const sample =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "textures": [{}],
+        \\  "materials": [
+        \\    { "pbrMetallicRoughness": { "baseColorFactor": [0.04, 0.04, 0.04, 1], "roughnessFactor": 0.08, "metallicFactor": 0 },
+        \\      "extensions": { "KHR_materials_specular": { "specularColorFactor": [1, 0.15, 0.15], "specularColorTexture": { "index": 0 } } } },
+        \\    { "pbrMetallicRoughness": { "baseColorFactor": [0.04, 0.04, 0.04, 1], "roughnessFactor": 0.08, "metallicFactor": 0 },
+        \\      "extensions": { "KHR_materials_specular": { "specularColorFactor": [0.15, 0.15, 1] } } }
+        \\  ]
+        \\}
+    ;
+    var imported = try render_3d.gltf.loadGltfSceneFromMemory(std.testing.allocator, sample, null);
+    defer imported.deinit();
+    try std.testing.expectEqual(@as(usize, 2), imported.materials.len);
+    try std.testing.expectApproxEqAbs(imported.materials[0].roughness_factor, imported.materials[1].roughness_factor, 1e-6);
+    try std.testing.expect(imported.materials[0].specular_color[0] > imported.materials[1].specular_color[0]);
+    try std.testing.expect(imported.materials[1].specular_color[2] > imported.materials[0].specular_color[2]);
+    try std.testing.expectEqual(@as(?usize, 0), imported.materials[0].specular_color_tex);
+    const region = try splitColumns(std.testing.allocator, 16, 4, .{ 255, 40, 40, 255 }, .{ 40, 40, 255, 255 });
+    defer std.testing.allocator.free(region);
+    const region_id = try f.textures.createRgba8(f.g, 16, 4, region, true);
     var data = litFrame(.{ 0, 0, 3.4 });
     // A dark dielectric keeps the center on the specular lobe, below clipping, so the tint can differ by more than 15.
     const face_sun = [_]pbr.ExtractedDirectionalLight{.{
@@ -2581,15 +2681,28 @@ test "0.6 lit: two regions with the same roughness keep distinct specular colors
     data.ambient.brightness = 0.01;
     const backend = f.renderer.vtable();
     const model = math3d.Mat4.identity();
-    const red = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.04, 0.04, 0.04, 1 }, .roughness = 0.08, .specular_color = .{ 1, 0.15, 0.15 } }, "0.6-lit-spec-red");
+    const red_mat = render_3d.GltfRuntimeBridge.toStandardMaterial(&imported.materials[0]);
+    const blue_mat = render_3d.GltfRuntimeBridge.toStandardMaterial(&imported.materials[1]);
+    const red = try captureLit(f, backend, mesh, &data, model, red_mat, "0.6-lit-spec-red");
     defer std.testing.allocator.free(red);
-    const blue = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.04, 0.04, 0.04, 1 }, .roughness = 0.08, .specular_color = .{ 0.15, 0.15, 1 } }, "0.6-lit-spec-blue");
+    const blue = try captureLit(f, backend, mesh, &data, model, blue_mat, "0.6-lit-spec-blue");
     defer std.testing.allocator.free(blue);
     const red_c = litCenter(red);
     const blue_c = litCenter(blue);
     errdefer std.debug.print("specular color centers red {any} blue {any}\n", .{ red_c, blue_c });
     try std.testing.expect(red_c[0] > blue_c[0] + 15);
     try std.testing.expect(blue_c[2] > red_c[2] + 15);
+    var mapped = red_mat;
+    mapped.specular_color_tex = region_id;
+    const regions = try captureLit(f, backend, mesh, &data, model, mapped, "0.6-lit-spec-regions");
+    defer std.testing.allocator.free(regions);
+    const left = litHalfMean(regions, true);
+    const right = litHalfMean(regions, false);
+    errdefer std.debug.print("specular color regions left {any} right {any}\n", .{ left, right });
+    // The imported map is red on the left half and blue on the right half, at one roughness.
+    try std.testing.expect(left[0] > right[0] + 4);
+    try std.testing.expect(left[0] > left[2] + 2);
+    try std.testing.expect(right[2] > right[0] + 2);
 }
 
 test "0.6 lit: grazing height uses the step limit" {
@@ -2612,6 +2725,24 @@ test "0.6 lit: grazing height uses the step limit" {
     const many = try captureLit(f, backend, mesh, &data, model, .{ .unlit = true, .base_color_tex = albedo_id, .height_tex = height_id, .height_scale = 0.4, .height_steps = 8 }, "0.6-lit-height-steps-8");
     defer std.testing.allocator.free(many);
     try std.testing.expect(changedPixels(few, many, 6) >= 4);
+    const unshifted = try captureLit(f, backend, mesh, &data, model, .{ .unlit = true, .base_color_tex = albedo_id, .height_tex = height_id, .height_scale = 0, .height_steps = 8 }, "0.6-lit-height-steps-flat");
+    defer std.testing.allocator.free(unshifted);
+    const few_shift = changedPixels(unshifted, few, 6);
+    const many_shift = changedPixels(unshifted, many, 6);
+    const flat_x = redCentroidX(unshifted) orelse return error.HeightStripeMissing;
+    const few_x = redCentroidX(few) orelse return error.HeightStripeMissing;
+    const many_x = redCentroidX(many) orelse return error.HeightStripeMissing;
+    const few_dir = few_x - flat_x;
+    const many_dir = many_x - flat_x;
+    errdefer std.debug.print("grazing height shift 1-step {d} ({d}) 8-step {d} ({d})\n", .{ few_shift, few_dir, many_shift, many_dir });
+    // Both step counts move the stripe the same way. One step uses a full layer, so the sizes differ.
+    try std.testing.expect(few_shift >= 4);
+    try std.testing.expect(many_shift >= 4);
+    try std.testing.expect(few_shift != many_shift);
+    try std.testing.expect(few_dir * many_dir > 0);
+    try std.testing.expect(@abs(few_dir) >= 0.5);
+    try std.testing.expect(@abs(many_dir) >= 0.5);
+    try std.testing.expect(@abs(few_dir - many_dir) >= 0.1);
 }
 
 test "0.6 lit: a decal covers two faces, changes with angle, and respects layers" {
@@ -2744,6 +2875,26 @@ test "0.6 lit: an animated spot gobo casts with a shadow and falls back without 
     defer std.testing.allocator.free(fallback);
     try std.testing.expect(luma(litCenter(frame0)) > luma(litCenter(frame1)) + 15);
     try std.testing.expect(luma(litCenter(fallback)) > luma(litCenter(frame1)) + 15);
+
+    spot[0].light_texture = white_id;
+    var caster = math3d.Mat4.identity();
+    caster = math3d.Mat4.mul(math3d.Mat4.translation(0, 0, 0.7), math3d.Mat4.scale(0.45, 0.45, 0.45));
+    try backend.beginPbrFrame(backend.ctx, &data);
+    try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+    const open = try f.renderFrame(lit_size, lit_size, .rgba8_unorm);
+    defer std.testing.allocator.free(open);
+    try dumpLitCapture("0.6-lit-gobo-open", open);
+    try backend.beginPbrFrame(backend.ctx, &data);
+    try backend.submitShadowCaster.?(backend.ctx, @bitCast(mesh), caster.m);
+    try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+    const shadowed = try f.renderFrame(lit_size, lit_size, .rgba8_unorm);
+    defer std.testing.allocator.free(shadowed);
+    try dumpLitCapture("0.6-lit-gobo-shadow", shadowed);
+    const open_c = litCenter(open);
+    const shadow_c = litCenter(shadowed);
+    errdefer std.debug.print("gobo shadow centers open {any} shadowed {any}\n", .{ open_c, shadow_c });
+    try std.testing.expect(luma(open_c) > luma(shadow_c) + 8);
+    try std.testing.expect(changedPixels(open, shadowed, 8) >= 8);
 }
 
 test "0.6 lit: scale, rotation, offset, and the second UV channel match a reference capture" {
@@ -2790,6 +2941,38 @@ test "0.6 lit: scale, rotation, offset, and the second UV channel match a refere
     try dumpLitCapture("0.6-lit-uv-difference", reference);
     try std.testing.expectEqual(@as(usize, 0), difference);
     try std.testing.expect(litCenter(reference)[1] > litCenter(reference)[0] + 20);
+    // Independent CPU reference: TEXCOORD_1 is constant, then scale, rotate, and offset.
+    const uv = [_]f32{ 0.75, 0.2 };
+    const scaled = [_]f32{ uv[0] * 1.1, uv[1] * 1.0 };
+    const c = @cos(@as(f32, 0.3));
+    const s = @sin(@as(f32, 0.3));
+    const transformed = [_]f32{ c * scaled[0] - s * scaled[1] + 0.02, s * scaled[0] + c * scaled[1] };
+    const wrapped_u = transformed[0] - @floor(transformed[0]);
+    const expected: [4]u8 = if (wrapped_u < 0.5) .{ 240, 20, 20, 255 } else .{ 20, 220, 40, 255 };
+    const center = litCenter(reference);
+    errdefer std.debug.print("uv independent reference u {d} expected {any} center {any}\n", .{ wrapped_u, expected, center });
+    if (expected[1] > expected[0]) {
+        try std.testing.expect(center[1] > center[0] + 20);
+    } else {
+        try std.testing.expect(center[0] > center[1] + 20);
+    }
+    for (0..cube.vertices.len) |vi| {
+        uv1[vi * 2] = 0.25;
+        uv1[vi * 2 + 1] = 0.2;
+    }
+    try f.r3d.setMeshUv1(f.g, mesh, std.mem.sliceAsBytes(uv1));
+    const red_ref = try captureLit(f, backend, mesh, &data, math3d.Mat4.identity(), .{
+        .unlit = true,
+        .base_color_tex = albedo,
+        .tex_coord = 1,
+    }, "0.6-lit-uv-independent-red");
+    defer std.testing.allocator.free(red_ref);
+    const red_u: f32 = 0.25;
+    const red_expected: [4]u8 = if (red_u < 0.5) .{ 240, 20, 20, 255 } else .{ 20, 220, 40, 255 };
+    const red_center = litCenter(red_ref);
+    errdefer std.debug.print("uv independent red expected {any} center {any}\n", .{ red_expected, red_center });
+    try std.testing.expect(red_expected[0] > red_expected[1]);
+    try std.testing.expect(red_center[0] > red_center[1] + 20);
 }
 
 test "0.6 lit: visual captures keep a reference image and a difference" {
@@ -2854,6 +3037,16 @@ test "plan 12: compute clusters match the CPU grid at 64, 512, and 4096 lights" 
         }
     }
     try std.testing.expectEqualStrings(gpu_3d.cluster_compute.path_cpu_fallback, f.renderer.cluster_path);
+    const adapter = f.g.capabilities().info.adapter_type;
+    std.debug.print("plan 12 cluster adapter_type {s}\n", .{@tagName(adapter)});
+    try std.testing.expect(adapter != .unknown);
+    if (getenv("ZENGY_LIT_DUMP_DIR")) |dir| {
+        var path_buf: [512]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/plan-12-cluster-adapter.txt", .{std.mem.span(dir)});
+        var line_buf: [128]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "adapter_type={s}\n", .{@tagName(adapter)});
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = line });
+    }
 }
 
 test "plan 12: visible-set cost is compared and the CPU fallback stays named" {
@@ -2899,8 +3092,21 @@ test "plan 03: GPU consumer uses two cameras, a resize, a syntax error, unload, 
     try app.tick(1.0 / 60.0);
     const before = app.world.entity_count;
 
+    const package_json =
+        \\{ "asset": { "version": "2.0" }, "materials": [{ "pbrMetallicRoughness": { "baseColorFactor": [0.8, 0.8, 0.8, 1], "roughnessFactor": 0.6 } }] }
+    ;
+    var package = try render_3d.gltf.loadGltfSceneFromMemory(std.testing.allocator, package_json, null);
+    defer package.deinit();
     var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
     defer cube.deinit();
+
+    const fs_draw =
+        \\struct FragOut { @location(0) color: vec4<f32>, @location(1) motion: vec4<f32>, }
+        \\@fragment
+        \\fn main(@location(0) v_world_pos: vec3<f32>) -> FragOut {
+        \\    return FragOut(vec4<f32>(0.15, 0.75, 0.25, 1.0), vec4<f32>(0.0));
+        \\}
+    ;
 
     var first = try Fixture.init(std.testing.allocator);
     var first_live = true;
@@ -2923,9 +3129,11 @@ test "plan 03: GPU consumer uses two cameras, a resize, a syntax error, unload, 
     const backend = first.renderer.vtable();
     const model = math3d.Mat4.identity();
     try backend.beginPbrFrame(backend.ctx, &left);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x0303, 1, .{}, null, null, fs_draw);
     try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, left.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
     try backend.endPbrFrame(backend.ctx);
     try backend.beginPbrFrame(backend.ctx, &right);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x0303, 1, .{}, null, null, fs_draw);
     try backend.submitLitMesh(backend.ctx, 2, @bitCast(mesh), model.m, right.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
     try backend.endPbrFrame(backend.ctx);
     const two_cameras = try first.renderFrame(160, 160, .rgba8_unorm);
@@ -2953,9 +3161,11 @@ test "plan 03: GPU consumer uses two cameras, a resize, a syntax error, unload, 
     right.post_process.bloom.enabled = false;
     right.post_process.tonemap_mode = .neutral;
     try backend.beginPbrFrame(backend.ctx, &left);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x0303, 1, .{}, null, null, fs_draw);
     try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, left.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
     try backend.endPbrFrame(backend.ctx);
     try backend.beginPbrFrame(backend.ctx, &right);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x0303, 1, .{}, null, null, fs_draw);
     try backend.submitLitMesh(backend.ctx, 2, @bitCast(mesh), model.m, right.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
     try backend.endPbrFrame(backend.ctx);
     const resized = try first.renderFrame(80, 48, .rgba8_unorm);
@@ -2969,18 +3179,18 @@ test "plan 03: GPU consumer uses two cameras, a resize, a syntax error, unload, 
     }
     try std.testing.expect(resized_drawn > 200);
 
-    var lib = render_3d.shaders.ShaderLibrary.init(std.testing.allocator);
-    defer lib.deinit();
-    try lib.register("game://bad.wesl", "import broken::{");
-    try std.testing.expect(render_3d.shaders.compose(std.testing.allocator, "game://bad.wesl", lib.asResolver()) catch null == null);
     var recovered = litFrame(.{ 0, 0.4, 3.4 });
     recovered.directional_lights = &sun;
     try backend.beginPbrFrame(backend.ctx, &recovered);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x0303, 2, .{}, null, null, "this is invalid wgsl syntax");
     try backend.submitLitMesh(backend.ctx, 3, @bitCast(mesh), model.m, recovered.view_proj, .{ .base_color = .{ 0.7, 0.55, 0.3, 1 }, .roughness = 0.4 }, .{ 1, 1, 1, 1 });
     try backend.endPbrFrame(backend.ctx);
     const still = try first.renderFrame(64, 64, .rgba8_unorm);
     defer std.testing.allocator.free(still);
+    try dumpCapture("plan-03-syntax-rollback", still, 64, 64);
     try std.testing.expect(luma(px(still, 64, 32, 32)) > 20);
+    const still_c = px(still, 64, 32, 32);
+    try std.testing.expect(still_c[1] > still_c[0] + 20 and still_c[1] > still_c[2] + 20);
 
     var release = graphics.extension_resources.DeferredRelease.init(std.testing.allocator);
     defer release.deinit();
@@ -3003,8 +3213,12 @@ test "plan 03: GPU consumer uses two cameras, a resize, a syntax error, unload, 
     const view_b = try service.views.createDefaultView(32, 48);
     try std.testing.expect(view_a.index != view_b.index or view_a.generation != view_b.generation);
     try std.testing.expect(service.views.resizeView(view_a, 80, 40));
-    service.releaseDevice(first.g);
+
+    try std.testing.expect(!first.device.isLost());
+    first.device.loseDevice();
+    try std.testing.expect(first.device.isLost());
     first.g.cancelReadback(readback);
+    service.releaseDevice(first.g);
     try std.testing.expect(service.destroyView(view_a));
     try std.testing.expect(service.destroyView(view_b));
     first.deinit();
@@ -3014,14 +3228,19 @@ test "plan 03: GPU consumer uses two cameras, a resize, a syntax error, unload, 
     try std.testing.expectEqual(before, app.world.entity_count);
     try std.testing.expect(app.world.isAlive(entity));
 
+    var reloaded = try render_3d.gltf.loadGltfSceneFromMemory(std.testing.allocator, package_json, null);
+    defer reloaded.deinit();
+    try std.testing.expectEqual(package.materials.len, reloaded.materials.len);
     var second = try Fixture.init(std.testing.allocator);
     defer second.deinit();
+    try std.testing.expect(!second.device.isLost());
     const restored = try service.views.createDefaultView(64, 64);
     try std.testing.expect(service.destroyView(restored));
     const mesh_again = try second.r3d.createMesh(second.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
     var data = litFrame(.{ 0, 0.4, 3.4 });
     data.directional_lights = &sun;
-    const again = try captureLit(second, second.renderer.vtable(), mesh_again, &data, model, .{ .base_color = .{ 0.7, 0.55, 0.3, 1 }, .roughness = 0.4 }, "plan-03-after-device-loss");
+    const again = try captureLit(second, second.renderer.vtable(), mesh_again, &data, model, render_3d.GltfRuntimeBridge.toStandardMaterial(&reloaded.materials[0]), "plan-03-after-device-loss");
     defer std.testing.allocator.free(again);
+    try dumpCapture("plan-03-after-device-loss", again, lit_size, lit_size);
     try std.testing.expect(luma(litCenter(again)) > 20);
 }

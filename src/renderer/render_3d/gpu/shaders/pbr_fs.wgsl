@@ -315,6 +315,9 @@ fn dielectricSpecularScale() -> vec3<f32> {
         // KHR_materials_specular stores the factor in alpha.
         scale = scale * sampleAtlas(0u, v_uv_1, true).a;
     }
+    if (global_4.transmission_view.y > 0.5) {
+        scale = scale * sampleAtlas(579u, v_uv_1, true).rgb;
+    }
     return scale;
 }
 
@@ -2682,7 +2685,7 @@ fn main_1() {
 
 
 struct FeatureRects {
-    rects: array<vec4<f32>, 579>,
+    rects: array<vec4<f32>, 580>,
 }
 @group(0) @binding(21)
 var<storage, read> zengy_feature_rects: FeatureRects;

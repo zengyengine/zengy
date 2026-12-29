@@ -758,6 +758,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "camera", .mod = camera_mod },
         .{ .name = "gizmos", .mod = gizmos_mod },
+        .{ .name = "scene", .mod = mods.scene_mod },
     }, null);
 
     addModuleTest(b, rendering_tests_step, "src/renderer/render_3d/shaders.zig", target, optimize, false, &.{

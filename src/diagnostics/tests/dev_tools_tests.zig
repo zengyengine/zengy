@@ -49,6 +49,35 @@ test "an external consumer toggles the performance panel with its key" {
     try testing.expect(!panel.visible);
 }
 
+test "an external consumer reads the performance overlay without private state" {
+    var profiler = dev_tools.FrameProfilerService{};
+    profiler.beginFrame(0);
+    profiler.endFrame(8_000_000);
+    profiler.beginFrame(8_000_000);
+    profiler.endFrame(20_000_000);
+
+    var panel = dev_tools.PerformancePanel{};
+    var pixels: [dev_tools.PerformancePanel.overlayBytes()]u8 = undefined;
+    try testing.expect(!panel.draw(&profiler, &pixels));
+    try testing.expectEqual(@as(u8, 0), pixels[3]);
+
+    try testing.expect(panel.toggleKey("F3"));
+    try testing.expect(panel.visible);
+    try testing.expect(panel.draw(&profiler, &pixels));
+    var lit: usize = 0;
+    var i: usize = 3;
+    while (i < pixels.len) : (i += 4) {
+        if (pixels[i] != 0) lit += 1;
+    }
+    try testing.expect(lit > 8);
+
+    panel.selectMetric(.fps);
+    try testing.expectEqual(dev_tools.OverlayMetric.fps, panel.metric);
+    try testing.expect(panel.draw(&profiler, &pixels));
+    try testing.expect(panel.toggleKey("F3"));
+    try testing.expect(!panel.draw(&profiler, &pixels));
+}
+
 test "each camera exports its own transmitted instance bytes" {
     var profiler = dev_tools.FrameProfilerService{};
     profiler.recordCameraSubmission(11, .{ .instance_bytes_transmitted = 0, .camera_key = 11 });

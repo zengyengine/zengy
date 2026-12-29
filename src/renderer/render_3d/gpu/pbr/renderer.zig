@@ -38,6 +38,7 @@ fn featureSlots(self: *const PbrRenderer, material: pbr.StandardMaterial, out: *
     out[0] = material.specular_tex;
     out[1] = material.height_tex;
     out[2] = if (self.frame_data.decal) |decal| decal.texture else 0;
+    out[pbr.feature_specular_color_slot] = material.specular_color_tex;
     const points = @min(self.frame_data.point_lights.len, @as(usize, pbr.feature_point_slots));
     for (0..points) |i| out[pbr.featurePointSlot(@intCast(i))] = self.frame_data.point_lights[i].light_texture;
     const spots = @min(self.frame_data.spot_lights.len, @as(usize, pbr.feature_spot_slots));
@@ -1917,7 +1918,8 @@ pub const PbrRenderer = struct {
                 if (slot == 2) copied |= 16;
                 if (slot >= pbr.featurePointSlot(0) and slot < pbr.featureSpotSlot(0)) copied |= 8;
                 if (slot >= pbr.featureSpotSlot(0) and slot < pbr.featureRectSlot(0)) copied |= 4;
-                if (slot >= pbr.featureRectSlot(0)) copied |= 32;
+                if (slot >= pbr.featureRectSlot(0) and slot < pbr.feature_specular_color_slot) copied |= 32;
+                if (slot == pbr.feature_specular_color_slot) copied |= 64;
                 tile_i += 1;
             }
 
@@ -6209,7 +6211,7 @@ pub const PbrRenderer = struct {
                 .surface_ior = .{ mat.ior, 0, mat.thickness, @floatFromInt(@max(mat.height_steps, 1)) },
                 .specular_color = .{ mat.specular_color[0], mat.specular_color[1], mat.specular_color[2], @floatFromInt(decalLayerMask(self.frame_data.decal) & pbr.ALL_LAYERS) },
                 .decal_tint = decalTint(self.frame_data.decal),
-                .transmission_view = .{ 1, 0, 0, 0 },
+                .transmission_view = .{ 1, if ((self.featureCopied(mat) & 64) != 0) 1 else 0, 0, 0 },
             };
             const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
             const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));
@@ -6832,7 +6834,7 @@ pub const PbrRenderer = struct {
                     .surface_ior = .{ mat.ior, if (pass_is_transparent and needs_prepass_copy) 1 else 0, mat.thickness, @floatFromInt(@max(mat.height_steps, 1)) },
                     .specular_color = .{ mat.specular_color[0], mat.specular_color[1], mat.specular_color[2], @floatFromInt(decalLayerMask(self.frame_data.decal) & pbr.ALL_LAYERS) },
                     .decal_tint = decalTint(self.frame_data.decal),
-                    .transmission_view = .{ if (needs_prepass_copy) @floatFromInt(pbr.transmission_capture_expand) else 1, 0, 0, 0 },
+                    .transmission_view = .{ if (needs_prepass_copy) @floatFromInt(pbr.transmission_capture_expand) else 1, if ((self.featureCopied(mat) & 64) != 0) 1 else 0, 0, 0 },
                 };
                 const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
                 const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));

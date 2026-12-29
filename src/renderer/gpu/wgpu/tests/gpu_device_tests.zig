@@ -1172,4 +1172,8 @@ test "plan 12: GPU visible set matches the CPU oracle for static, skinned, and m
     // The comparison does not adopt the GPU set. The recorder stays on the identifiable CPU fallback.
     try std.testing.expectEqual(culling.CullingExecutionMode.cpu_fallback, buf.effective_execution_mode);
     try std.testing.expectEqual(culling.FallbackReason.recorder_uses_cpu_draws, buf.effective_fallback_reason);
+    // Production recording has no GPU culler hook, so it keeps the CPU set and names the fallback.
+    try std.testing.expectEqual(culling.CullingExecutionMode.cpu_fallback, buf.recordProductionVisibleSet(null));
+    try std.testing.expectEqual(culling.CullingExecutionMode.cpu_fallback, buf.effective_execution_mode);
+    try std.testing.expectEqual(culling.FallbackReason.recorder_uses_cpu_draws, buf.effective_fallback_reason);
 }

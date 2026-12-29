@@ -81,6 +81,7 @@ static void error_cb(WGPUDevice const *device,WGPUErrorType type,WGPUStringView 
 static void lost_cb(WGPUDevice const *device,WGPUDeviceLostReason reason,WGPUStringView message,void *p,void *unused) {
     (void)device; (void)unused;
     ZWgpu *g=p;
+    /* Destroyed is the normal teardown path. `zwgpu_lose_device` records that loss itself. */
     if (reason==WGPUDeviceLostReason_Destroyed) return;
     atomic_store(&g->failed,1);
     size_t n=message.length>511?511:message.length;
@@ -201,7 +202,12 @@ void zwgpu_destroy(ZWgpu *g) {
     if (g->frame_texture) wgpuTextureRelease(g->frame_texture);
     if (g->configured) wgpuSurfaceUnconfigure(g->surface);
     if (g->queue) wgpuQueueRelease(g->queue);
-    if (g->device) { wgpuDeviceDestroy(g->device); wgpuDeviceRelease(g->device); }
+    if (g->device) {
+        /* `zwgpu_lose_device` already destroyed the device. Release it once. */
+        if (!atomic_load(&g->failed)) wgpuDeviceDestroy(g->device);
+        wgpuDeviceRelease(g->device);
+        g->device = NULL;
+    }
     if (g->instance) wgpuInstanceProcessEvents(g->instance);
     if (g->adapter) wgpuAdapterRelease(g->adapter);
     if (g->surface) wgpuSurfaceRelease(g->surface);
@@ -220,6 +226,17 @@ void *zwgpu_native_instance(ZWgpu *g) { return g?(void*)g->instance:NULL; }
 uint32_t zwgpu_surface_format(ZWgpu *g) { return g?(uint32_t)g->config.format:0; }
 int zwgpu_surface_copy_src(ZWgpu *g) { return g && (g->config.usage&WGPUTextureUsage_CopySrc)!=0; }
 int zwgpu_failed(ZWgpu *g) { return !g || atomic_load(&g->failed); }
+
+int zwgpu_lose_device(ZWgpu *g) {
+    if (!g || !g->device) return 0;
+    wgpuDeviceDestroy(g->device);
+    if (g->instance) wgpuInstanceProcessEvents(g->instance);
+    wgpuDevicePoll(g->device,1,NULL);
+    if (g->instance) wgpuInstanceProcessEvents(g->instance);
+    /* Destroyed is ignored by lost_cb so deinit stays quiet. A forced loss must still be observed. */
+    atomic_store(&g->failed,1);
+    return atomic_load(&g->failed) ? 1 : 0;
+}
 
 /* Drawable size in physical pixels, from the same SDL call the swapchain uses. Returns 0 when minimized. */
 int zwgpu_drawable_size(ZWgpu *g,uint32_t *width,uint32_t *height) {

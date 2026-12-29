@@ -229,6 +229,17 @@ pub const FrameProfilerService = struct {
         return self.ema_by_category[@backingInt(category)];
     }
 
+    /// Copies retained frame durations into `out`, oldest first. Returns the number of samples written.
+    pub fn copyHistory(self: *const FrameProfilerService, out: []f64) usize {
+        const count = @min(out.len, self.history_len);
+        if (count == 0) return 0;
+        const start = if (self.history_len < HISTORY_CAP) 0 else self.history_head;
+        for (0..count) |i| {
+            out[i] = self.history[(start + i) % HISTORY_CAP];
+        }
+        return count;
+    }
+
     /// Returns a percentile of the retained frame-duration history, with `percentile` clamped to [0, 1].
     pub fn frameTimePercentileMs(self: *const FrameProfilerService, percentile: f64) f64 {
         if (self.history_len == 0 or !std.math.isFinite(percentile)) return 0;
@@ -338,24 +349,89 @@ fn stopModule(raw_app: *anyopaque) void {
     _ = app.resources.remove(FrameProfilerService);
 }
 
-/// On-screen performance panel. An external consumer toggles it with `toggleKey` and reads `visible`.
-/// The panel does not expose renderer internals.
-pub const PerformancePanel = struct {
-    /// Whether the panel is shown.
-    visible: bool = false,
-    /// Key that toggles the panel. The default is F3.
-    toggle_key: []const u8 = "F3",
+/// Metric drawn by the public performance overlay.
+pub const OverlayMetric = enum {
+    frame_time,
+    fps,
+};
 
-    /// Shows the panel when it is hidden, and hides it when it is shown.
+/// Public performance overlay. An external consumer toggles it with `toggleKey`, selects a metric,
+/// and reads the drawn pixels. The overlay does not expose renderer internals.
+pub const PerformancePanel = struct {
+    /// Overlay width in pixels.
+    pub const width: u32 = 128;
+    /// Overlay height in pixels.
+    pub const height: u32 = 48;
+    /// Whether the overlay is shown.
+    visible: bool = false,
+    /// Key that toggles the overlay. The default is F3.
+    toggle_key: []const u8 = "F3",
+    /// Metric drawn when the overlay is visible.
+    metric: OverlayMetric = .frame_time,
+
+    /// Shows the overlay when it is hidden, and hides it when it is shown.
     pub fn toggle(self: *PerformancePanel) void {
         self.visible = !self.visible;
     }
 
-    /// Toggles when `key` matches `toggle_key`. Returns whether the panel changed.
+    /// Toggles when `key` matches `toggle_key`. Returns whether the overlay changed.
     pub fn toggleKey(self: *PerformancePanel, key: []const u8) bool {
         if (!std.mem.eql(u8, key, self.toggle_key)) return false;
         self.toggle();
         return true;
+    }
+
+    /// Selects the metric the overlay draws.
+    pub fn selectMetric(self: *PerformancePanel, metric: OverlayMetric) void {
+        self.metric = metric;
+    }
+
+    /// Byte length of one overlay frame.
+    pub fn overlayBytes() usize {
+        return @as(usize, width) * height * 4;
+    }
+
+    /// Draws frame history into `pixels` when the overlay is visible. Hidden overlays stay clear.
+    /// `pixels` must hold `overlayBytes()` RGBA bytes. Returns whether any bar was drawn.
+    pub fn draw(self: *const PerformancePanel, profiler: *const FrameProfilerService, pixels: []u8) bool {
+        if (pixels.len < overlayBytes()) return false;
+        @memset(pixels[0..overlayBytes()], 0);
+        if (!self.visible) return false;
+        var samples: [HISTORY_CAP]f64 = undefined;
+        const count = profiler.copyHistory(&samples);
+        if (count == 0) return false;
+        var peak: f64 = 1;
+        for (samples[0..count]) |sample| peak = @max(peak, sample);
+        const bar_w: usize = @max(@as(usize, 1), width / @max(count, 1));
+        var drawn = false;
+        for (samples[0..count], 0..) |sample, index| {
+            const value = switch (self.metric) {
+                .frame_time => sample,
+                .fps => if (sample <= 1e-6) 0 else 1000.0 / sample,
+            };
+            const scale = switch (self.metric) {
+                .frame_time => peak,
+                .fps => 120.0,
+            };
+            const ratio = std.math.clamp(value / scale, 0.0, 1.0);
+            const bar_h: u32 = @intFromFloat(@round(ratio * @as(f64, @floatFromInt(height - 2))));
+            if (bar_h == 0) continue;
+            const x0: usize = @min(width - 1, index * bar_w);
+            const x1: usize = @min(width, x0 + bar_w);
+            var y: usize = height - bar_h;
+            while (y < height) : (y += 1) {
+                var x = x0;
+                while (x < x1) : (x += 1) {
+                    const i = (y * width + x) * 4;
+                    pixels[i] = 40;
+                    pixels[i + 1] = 200;
+                    pixels[i + 2] = 90;
+                    pixels[i + 3] = 255;
+                    drawn = true;
+                }
+            }
+        }
+        return drawn;
     }
 };
 
