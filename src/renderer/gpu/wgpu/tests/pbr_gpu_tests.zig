@@ -2638,6 +2638,132 @@ test "0.6 lit: rotating brushed metal moves the highlight" {
     try std.testing.expect(delta > 0.61);
 }
 
+test "0.6 lit: a bound transmission map changes the glass result" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var back_mesh_data = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.6);
+    defer back_mesh_data.deinit();
+    var glass_mesh_data = try render_3d.gltf.createCubeMesh(std.testing.allocator, 0.7);
+    defer glass_mesh_data.deinit();
+    const back = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(back_mesh_data.vertices), back_mesh_data.indices);
+    const glass = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(glass_mesh_data.vertices), glass_mesh_data.indices);
+    const stripes = try stripeColumns(std.testing.allocator, 32, 8);
+    defer std.testing.allocator.free(stripes);
+    const albedo = try f.textures.createRgba8(f.g, 32, 8, stripes, false);
+    // Transmission reads the red channel. Black removes the factor; white keeps it.
+    const clear_px = try solidRgba(std.testing.allocator, 4, 4, .{ 0, 255, 255, 255 });
+    defer std.testing.allocator.free(clear_px);
+    const open_px = try solidRgba(std.testing.allocator, 4, 4, .{ 255, 0, 0, 255 });
+    defer std.testing.allocator.free(open_px);
+    const clear_map = try f.textures.createRgba8(f.g, 4, 4, clear_px, false);
+    const open_map = try f.textures.createRgba8(f.g, 4, 4, open_px, false);
+    var data = litFrame(.{ 2.2, 0.4, 3.6 });
+    data.directional_lights = &sun;
+    const backend = f.renderer.vtable();
+    const back_model = math3d.Mat4.translation(0, 0, -2.2);
+    const glass_model = math3d.Mat4.identity();
+    const background = pbr.StandardMaterial{ .unlit = true, .base_color_tex = albedo };
+    const factor_only = pbr.StandardMaterial{ .base_color = .{ 1, 1, 1, 1 }, .roughness = 0.2, .transmission = 1, .ior = 1.05 };
+    const opaque_mat = pbr.StandardMaterial{ .base_color = .{ 0.75, 0.75, 0.78, 1 }, .roughness = 0.4 };
+
+    // Depth exists after the first frame, which is when the scene-color copy used by transmission is prepared.
+    const warmup = try PairDraw.draw(f, backend, back, glass, &data, back_model, glass_model, background, opaque_mat, "0.6-lit-transmission-map-warmup");
+    std.testing.allocator.free(warmup);
+    const missing = try PairDraw.draw(f, backend, back, glass, &data, back_model, glass_model, background, factor_only, "0.6-lit-transmission-map-missing");
+    defer std.testing.allocator.free(missing);
+    const missing_again = try PairDraw.draw(f, backend, back, glass, &data, back_model, glass_model, background, factor_only, "0.6-lit-transmission-map-missing-again");
+    defer std.testing.allocator.free(missing_again);
+    var cleared = factor_only;
+    cleared.transmission_tex = clear_map;
+    const mapped = try PairDraw.draw(f, backend, back, glass, &data, back_model, glass_model, background, cleared, "0.6-lit-transmission-map-black");
+    defer std.testing.allocator.free(mapped);
+    var opened = factor_only;
+    opened.transmission_tex = open_map;
+    const white = try PairDraw.draw(f, backend, back, glass, &data, back_model, glass_model, background, opened, "0.6-lit-transmission-map-white");
+    defer std.testing.allocator.free(white);
+
+    const stable = changedPixels(missing, missing_again, 4);
+    const blocked = changedPixels(missing, mapped, 12);
+    const kept = changedPixels(missing, white, 12);
+    errdefer std.debug.print("transmission map stable {d} blocked {d} white {d} missing {any} mapped {any}\n", .{ stable, blocked, kept, litCenter(missing), litCenter(mapped) });
+    // A missing map keeps the factor-only glass.
+    try std.testing.expect(stable < 8);
+    try std.testing.expectEqual(@as(u64, 0), factor_only.transmission_tex);
+    // A black transmission map must differ from that factor-only capture.
+    try std.testing.expect(blocked >= 12);
+    // A white map multiplies the factor by 1 and stays with the missing-map result.
+    try std.testing.expect(kept < 12);
+}
+
+test "0.6 lit: anisotropy map and authored rotation move the highlight" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var plate = try createFacingPlate(std.testing.allocator, 0.85);
+    defer plate.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(plate.vertices), plate.indices);
+    // RG encodes the tangent-space direction as dir * 0.5 + 0.5. B scales strength.
+    const flat_px = try solidRgba(std.testing.allocator, 4, 4, .{ 255, 128, 0, 255 });
+    defer std.testing.allocator.free(flat_px);
+    const turned_px = try solidRgba(std.testing.allocator, 4, 4, .{ 128, 255, 255, 255 });
+    defer std.testing.allocator.free(turned_px);
+    const flat_map = try f.textures.createRgba8(f.g, 4, 4, flat_px, false);
+    const turned_map = try f.textures.createRgba8(f.g, 4, 4, turned_px, false);
+    var data = litFrame(.{ 0, 0, 2.6 });
+    const face_sun = [_]pbr.ExtractedDirectionalLight{.{
+        .direction = .{ 0.15, -0.25, -1.0 },
+        .color = .{ 1, 1, 1 },
+        .illuminance_lux = 10_000,
+        .shadows_enabled = false,
+        .shadow_depth_bias = 0.005,
+        .shadow_normal_bias = 0.05,
+        .cascade_count = 4,
+    }};
+    data.directional_lights = &face_sun;
+    const backend = f.renderer.vtable();
+    const factor_only = pbr.StandardMaterial{ .base_color = .{ 0.9, 0.75, 0.35, 1 }, .metallic = 1, .roughness = 0.18, .anisotropy = 0.85 };
+    const missing = try captureLit(f, backend, mesh, &data, math3d.Mat4.identity(), factor_only, "0.6-lit-anisotropy-map-missing");
+    defer std.testing.allocator.free(missing);
+    const missing_again = try captureLit(f, backend, mesh, &data, math3d.Mat4.identity(), factor_only, "0.6-lit-anisotropy-map-missing-again");
+    defer std.testing.allocator.free(missing_again);
+    var rotated = factor_only;
+    rotated.anisotropy_rotation = std.math.pi / 2.0;
+    const authored = try captureLit(f, backend, mesh, &data, math3d.Mat4.identity(), rotated, "0.6-lit-anisotropy-rotation-90");
+    defer std.testing.allocator.free(authored);
+    var flattened = factor_only;
+    flattened.anisotropy_tex = flat_map;
+    const flat = try captureLit(f, backend, mesh, &data, math3d.Mat4.identity(), flattened, "0.6-lit-anisotropy-map-flat");
+    defer std.testing.allocator.free(flat);
+    var mapped_turn = factor_only;
+    mapped_turn.anisotropy_tex = turned_map;
+    const turned = try captureLit(f, backend, mesh, &data, math3d.Mat4.identity(), mapped_turn, "0.6-lit-anisotropy-map-turned");
+    defer std.testing.allocator.free(turned);
+
+    const stable = changedPixels(missing, missing_again, 4);
+    const rotation_changed = changedPixels(missing, authored, 8);
+    const flat_changed = changedPixels(missing, flat, 8);
+    const map_changed = changedPixels(missing, turned, 8);
+    const axis_missing = highlightAxis(missing, lit_size, lit_size) orelse return error.HighlightAxisMissing;
+    const axis_authored = highlightAxis(authored, lit_size, lit_size) orelse return error.HighlightAxisMissing;
+    const axis_turned = highlightAxis(turned, lit_size, lit_size) orelse return error.HighlightAxisMissing;
+    const authored_delta = axisDelta(axis_missing, axis_authored);
+    const map_delta = axisDelta(axis_missing, axis_turned);
+    errdefer std.debug.print(
+        "anisotropy map stable {d} rotation {d} flat {d} turned {d} axis {d} -> {d} / {d}\n",
+        .{ stable, rotation_changed, flat_changed, map_changed, axis_missing, axis_authored, axis_turned },
+    );
+    // A missing map and zero rotation keep the factor-only highlight.
+    try std.testing.expect(stable < 8);
+    try std.testing.expectEqual(@as(u64, 0), factor_only.anisotropy_tex);
+    try std.testing.expectEqual(@as(f32, 0), factor_only.anisotropy_rotation);
+    // Authored 90 degree rotation must move the highlight away from the factor-only capture.
+    try std.testing.expect(rotation_changed >= 8);
+    try std.testing.expect(authored_delta > 0.61);
+    // A bound map with zero strength, and a bound map with a turned direction, both differ from factor-only.
+    try std.testing.expect(flat_changed >= 8);
+    try std.testing.expect(map_changed >= 8);
+    try std.testing.expect(map_delta > 0.61);
+}
+
 test "0.6 lit: two regions with the same roughness keep distinct specular colors" {
     var f = try Fixture.init(std.testing.allocator);
     defer f.deinit();
