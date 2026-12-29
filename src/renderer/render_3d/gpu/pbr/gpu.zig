@@ -28,8 +28,14 @@ test "shared PBR WGSL source is composed before both shader variants" {
         try std.testing.expect(std.mem.endsWith(u8, source, body));
         try std.testing.expect(std.mem.indexOf(u8, body, "var zengy_feature_maps: texture_2d<f32>") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(0u, v_uv_1, true)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(0u, v_uv_1, true).a") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(1u, uv, true)") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(2u, uv, false)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "shaded * ext.z") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "dielectricSpecularScale()") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "decalProjectUv(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "texel.rgb * global_4.decal_tint.xyz") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "transmission_view.x") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "pointLightTex(") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "spotLightTex(") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "rectLightTex(") != null);

@@ -256,6 +256,7 @@ pub const GltfMaterial = struct {
     ior: f32 = 1.5,
     specular_factor: f32 = 1,
     /// `KHR_materials_specular.specularTexture` index. Null when absent.
+    /// The lit path reads the specular factor from that texture's alpha channel.
     specular_tex: ?usize = null,
     /// `KHR_materials_anisotropy.anisotropyStrength`. 0 when the extension is absent.
     anisotropy: f32 = 0,

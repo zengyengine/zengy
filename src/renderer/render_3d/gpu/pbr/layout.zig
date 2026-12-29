@@ -101,6 +101,10 @@ pub const PbrFragUniforms = extern struct {
     surface_ior: [4]f32 = .{ 1.5, 0, 0, 8 },
     /// xyz specular color, w decal layer mask bits stored as the integer mask. White and all layers keep the previous result.
     specular_color: [4]f32 = .{ 1, 1, 1, @floatFromInt(pbr.ALL_LAYERS) },
+    /// xyz decal RGB. White keeps the previous decal.
+    decal_tint: [4]f32 = .{ 1, 1, 1, 1 },
+    /// x transmission capture expand. 1 keeps a screen-sized copy. The presented view occupies the center.
+    transmission_view: [4]f32 = .{ 1, 0, 0, 0 },
 };
 
 pub const SsaoParams = extern struct {

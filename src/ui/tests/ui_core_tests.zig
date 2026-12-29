@@ -869,6 +869,53 @@ test "textbox caret and deletion move by grapheme" {
     try testing.expectEqualStrings("x", tree.nodes.items[tb].text);
 }
 
+fn isGraphemeBoundary(value: []const u8, pos: usize) bool {
+    if (pos > value.len) return false;
+    var cursor: usize = 0;
+    while (cursor < pos) {
+        const next = ui_core.UiTree.graphemeNext(value, cursor);
+        if (next <= cursor) return false;
+        cursor = next;
+    }
+    return cursor == pos;
+}
+
+test "textbox clicks and vertical caret movement land on grapheme boundaries" {
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+    const tb = try tree.createNode(null, .{
+        .id = "t",
+        .kind = .textbox,
+        .text = "e\u{0301}x\nabc",
+        .style = .{ .width = 160, .height = 48 },
+    });
+    tree.layoutTree(400, 300);
+    tree.focused_node = tb;
+    const rect = tree.nodes.items[tb].layout;
+    const sample = tree.nodes.items[tb].text;
+    var x = rect.x;
+    while (x <= rect.x + rect.width) : (x += 1) {
+        const at = tree.textOffsetAt(tb, x, rect.y + 4);
+        try testing.expect(isGraphemeBoundary(sample, at));
+        try testing.expect(at != 1);
+    }
+    const inside = tree.textOffsetAt(tb, rect.x + 6, rect.y + 4);
+    try testing.expect(inside == 0 or inside == "e\u{0301}".len or inside == "e\u{0301}x".len);
+
+    tree.text_cursor = "e\u{0301}".len;
+    tree.moveTextCursorVertical(1);
+    try testing.expect(isGraphemeBoundary(sample, tree.text_cursor));
+    try testing.expect(tree.text_cursor >= "e\u{0301}x\n".len);
+
+    tree.text_cursor = 1;
+    tree.moveTextCursorVertical(1);
+    try testing.expect(isGraphemeBoundary(sample, tree.text_cursor));
+    try testing.expect(tree.text_cursor != 1);
+    tree.setTextCursor(1, false);
+    try testing.expect(tree.text_cursor != 1);
+    try testing.expect(isGraphemeBoundary(sample, tree.text_cursor));
+}
+
 test "semantic snapshot uses the same text layout clusters as selection" {
     var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
     defer rt.deinit();

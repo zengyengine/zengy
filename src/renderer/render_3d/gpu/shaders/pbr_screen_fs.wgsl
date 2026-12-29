@@ -92,6 +92,10 @@ struct PbrFragUniforms {
     decal_extents: vec4<f32>,
     surface_ior: vec4<f32>,
     specular_color: vec4<f32>,
+    /// xyz decal RGB. White keeps the previous decal.
+    decal_tint: vec4<f32>,
+    /// x transmission capture expand. 1 keeps a screen-sized copy. The presented view occupies the center.
+    transmission_view: vec4<f32>,
 }
 
 struct FragmentOutput {
@@ -347,14 +351,26 @@ fn zengyBuildFrame(N: vec3<f32>, uv: vec2<f32>) {
     zengy_bitangent = normalize(B);
 }
 
+fn dielectricSpecularScale() -> vec3<f32> {
+    var scale = global_4.surface_ext.z * global_4.specular_color.xyz;
+    if (global_4.feature_flags.x > 0.5) {
+        // KHR_materials_specular stores the factor in alpha.
+        scale = scale * sampleAtlas(0u, v_uv_1, true).a;
+    }
+    return scale;
+}
+
 fn sampleTransmission(N: vec3<f32>, V: vec3<f32>) -> vec3<f32> {
     let ior = max(global_4.surface_ior.x, 1.0);
     let refr = zengyRefract(-V, N, 1.0 / ior);
     if (global_4.surface_ior.y > 0.5) {
+        let expand = max(global_4.transmission_view.x, 1.0);
         let dims = vec2<f32>(textureDimensions(zengy_scene_color_tex));
-        let screen = gl_FragCoord_1.xy / max(dims, vec2<f32>(1.0, 1.0));
+        let presented = dims / expand;
+        let screen = gl_FragCoord_1.xy / max(presented, vec2<f32>(1.0, 1.0));
         let bend = (ior - 1.0) * 0.12;
-        let suv = clamp(screen + vec2<f32>(dot(refr, zengy_tangent), dot(refr, zengy_bitangent)) * bend, vec2<f32>(0.001, 0.001), vec2<f32>(0.999, 0.999));
+        let bent = screen + vec2<f32>(dot(refr, zengy_tangent), dot(refr, zengy_bitangent)) * bend;
+        let suv = clamp((bent - vec2<f32>(0.5, 0.5)) / expand + vec2<f32>(0.5, 0.5), vec2<f32>(0.001, 0.001), vec2<f32>(0.999, 0.999));
         return textureSampleLevel(zengy_scene_color_tex, zengy_scene_color_samp, suv, 0.0).rgb;
     }
     return textureSampleLevel(zengy_u_prefilter_env_image, zengy_u_prefilter_env_sampler, equirectUv(normalize(refr)), 0.0).rgb;
@@ -2157,7 +2173,7 @@ fn main_1() {
     let _e263 = global_4.mat_params;
     let _e267 = albedo_a;
     let _e269 = metallic_10;
-    F0_14 = mix(vec3(((0.16f * _e260.z) * _e263.z)), _e267.xyz, vec3(_e269));
+    F0_14 = mix(vec3(((0.16f * _e260.z) * _e263.z)) * dielectricSpecularScale(), _e267.xyz, vec3(_e269));
     let _e273 = v_world_pos_1;
     let _e274 = global_4.camera_pos_fog;
     let _e277 = global_4.camera_fwd_overlap;
@@ -2728,9 +2744,6 @@ fn main_1() {
     // @zengy:hook post_lighting
     var shaded = color;
     let ext = global_4.surface_ext;
-    if (ext.z != 1.0 || any(global_4.specular_color.xyz != vec3<f32>(1.0, 1.0, 1.0))) {
-        shaded = shaded * ext.z * global_4.specular_color.xyz;
-    }
     if (ext.x > 0.0) {
         var transmitted = sampleTransmission(N_22, V_14);
         let thickness = global_4.surface_ior.z;
@@ -2812,25 +2825,28 @@ fn rectLightTex(index: u32, world: vec3<f32>, rect: GpuRectLight) -> f32 {
     return sampleAtlas(slot, vec2<f32>(u, v), false).r;
 }
 
+fn decalProjectUv(local: vec3<f32>, normal: vec3<f32>, extents: vec3<f32>) -> vec2<f32> {
+    let an = abs(normal);
+    if (an.x >= an.y && an.x >= an.z) {
+        return local.yz / max(extents.yz * 2.0, vec2<f32>(0.0001, 0.0001)) + vec2<f32>(0.5, 0.5);
+    }
+    if (an.y >= an.z) {
+        return local.xz / max(extents.xz * 2.0, vec2<f32>(0.0001, 0.0001)) + vec2<f32>(0.5, 0.5);
+    }
+    return local.xy / max(extents.xy * 2.0, vec2<f32>(0.0001, 0.0001)) + vec2<f32>(0.5, 0.5);
+}
+
 fn applyLitFeatureMaps(shaded: vec3<f32>) -> vec3<f32> {
     var out_color = shaded;
-    if (global_4.feature_flags.x > 0.5) {
-        let spec = sampleAtlas(0u, v_uv_1, true).r;
-        out_color = out_color * spec;
-    }
     if (global_4.decal_extents.w > 0.5) {
         let local = v_world_pos_1 - global_4.decal_center.xyz;
         let decal_layers = u32(global_4.specular_color.w);
         let receiver_layers = u32(global_4.layer_info.x);
         if ((decal_layers & receiver_layers) != 0u && all(abs(local) <= global_4.decal_extents.xyz)) {
-            let axis = normalize(global_4.decal_extents.xyz);
-            let uv = local.xz / max(global_4.decal_extents.xz * 2.0, vec2<f32>(0.0001, 0.0001)) + vec2<f32>(0.5, 0.5);
-            let side_uv = local.xy / max(global_4.decal_extents.xy * 2.0, vec2<f32>(0.0001, 0.0001)) + vec2<f32>(0.5, 0.5);
-            let primary = sampleAtlas(2u, uv, false);
-            let secondary = sampleAtlas(2u, side_uv, false);
-            let texel = select(primary, secondary, abs(axis.z) < abs(axis.x));
+            let uv = decalProjectUv(local, v_world_normal_1, global_4.decal_extents.xyz);
+            let texel = sampleAtlas(2u, uv, false);
             let weight = clamp(global_4.decal_center.w * texel.a, 0.0, 1.0);
-            out_color = mix(out_color, texel.rgb, weight);
+            out_color = mix(out_color, texel.rgb * global_4.decal_tint.xyz, weight);
         }
     }
     return out_color;

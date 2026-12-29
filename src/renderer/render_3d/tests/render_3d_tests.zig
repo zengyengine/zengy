@@ -3369,8 +3369,15 @@ test "extended material defaults keep the previous surface and decals stay local
     try testing.expect(grazing[0] != limited[0]);
     try testing.expectEqual(@as(f32, 0), render_3d.pbr.decalWeightOnLayers(.{ .layers = 0b0010 }, .{ 0, 0, 0 }, 0b0001));
     try testing.expect(render_3d.pbr.decalWeightOnLayers(.{ .layers = 0b0010 }, .{ 0, 0, 0 }, 0b0010) > 0);
-    const tinted = render_3d.pbr.applySurfaceExtension(.{ 1, 1, 1 }, .{ .specular_color = .{ 1, 0.2, 0.2 } }, .{ 1, 1, 1 });
-    try testing.expect(tinted[1] < tinted[0]);
+    const untinted = render_3d.pbr.applySurfaceExtension(.{ 1, 1, 1 }, .{ .specular_color = .{ 1, 0.2, 0.2 } }, .{ 1, 1, 1 });
+    try testing.expectEqual([3]f32{ 1, 1, 1 }, untinted);
+    const lobe = render_3d.pbr.scaleDielectricSpecular(.{ 0.5, 0.5, 0.5 }, .{ .specular_color = .{ 1, 0.2, 0.2 } }, 1);
+    try testing.expect(lobe[1] < lobe[0]);
+    try testing.expectEqual([3]f32{ 0.04, 0.04, 0.04 }, render_3d.pbr.scaleDielectricSpecular(.{ 0.04, 0.04, 0.04 }, .{}, 1));
+    const mapped_lobe = render_3d.pbr.scaleDielectricSpecular(.{ 0.5, 0.4, 0.3 }, .{ .specular_tex = 1 }, 0);
+    try testing.expectEqual([3]f32{ 0, 0, 0 }, mapped_lobe);
+    const kept_lobe = render_3d.pbr.scaleDielectricSpecular(.{ 0.5, 0.4, 0.3 }, .{ .specular_tex = 1 }, 1);
+    try testing.expectEqual([3]f32{ 0.5, 0.4, 0.3 }, kept_lobe);
     const thick = render_3d.pbr.applySurfaceExtension(.{ 1, 1, 1 }, .{ .transmission = 1, .thickness = 2, .base_color = .{ 0.2, 0.8, 0.2, 1 } }, .{ 1, 1, 1 });
     try testing.expect(thick[1] > thick[0]);
     try testing.expectEqual([4]f32{ 0.2, 0.4, 0.6, 1 }, render_3d.pbr.applyDecal(.{ 0.2, 0.4, 0.6, 1 }, .{}, .{ 2, 0, 0 }));
@@ -3390,6 +3397,28 @@ test "extended material defaults keep the previous surface and decals stay local
     try testing.expect(grid.width >= 66 and grid.height >= 66);
     const shrunk = render_3d.pbr.featureAtlasGrid(4, 4096, 64);
     try testing.expect(shrunk.width <= 64 and shrunk.height <= 64);
+}
+
+test "decal projection uses the receiving face and transmission capture maps past the screen" {
+    const decal = render_3d.pbr.Decal{ .center = .{ 0, 0, 0 }, .half_extents = .{ 1, 1, 1 } };
+    const front = render_3d.pbr.decalProjectUv(decal, .{ -0.5, 0.25, 1 }, .{ 0, 0, 1 });
+    try testing.expectApproxEqAbs(@as(f32, 0.25), front[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.625), front[1], 1e-5);
+    const side = render_3d.pbr.decalProjectUv(decal, .{ 1, -0.5, 0.25 }, .{ 1, 0, 0 });
+    try testing.expectApproxEqAbs(@as(f32, 0.25), side[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.625), side[1], 1e-5);
+    const other_side = render_3d.pbr.decalProjectUv(decal, .{ 1, 0.5, -0.25 }, .{ 1, 0, 0 });
+    try testing.expect(side[0] != other_side[0] or side[1] != other_side[1]);
+    const top = render_3d.pbr.decalProjectUv(decal, .{ -0.5, 1, 0.25 }, .{ 0, 1, 0 });
+    try testing.expectApproxEqAbs(@as(f32, 0.25), top[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.625), top[1], 1e-5);
+    try testing.expectEqual(@as(u32, 2), render_3d.pbr.transmission_capture_expand);
+    const center = render_3d.pbr.transmissionCaptureUv(.{ 0.5, 0.5 }, 2);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), center[0], 1e-5);
+    const left = render_3d.pbr.transmissionCaptureUv(.{ 0, 0.5 }, 2);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), left[0], 1e-5);
+    const past = render_3d.pbr.transmissionCaptureUv(.{ -0.2, 0.5 }, 2);
+    try testing.expect(past[0] > 0.05 and past[0] < 0.25);
 }
 
 test "lit material resolution maps specular and height texture ids" {

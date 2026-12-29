@@ -2118,6 +2118,18 @@ fn solidRgba(allocator: std.mem.Allocator, width: u32, height: u32, rgba: [4]u8)
     return pixels;
 }
 
+fn splitRows(allocator: std.mem.Allocator, width: u32, height: u32, top: [4]u8, bottom: [4]u8) ![]u8 {
+    const pixels = try allocator.alloc(u8, @as(usize, width) * height * 4);
+    for (0..height) |y| {
+        const rgba = if (y < height / 2) top else bottom;
+        for (0..width) |x| {
+            const i = (y * width + x) * 4;
+            @memcpy(pixels[i..][0..4], &rgba);
+        }
+    }
+    return pixels;
+}
+
 fn splitColumns(allocator: std.mem.Allocator, width: u32, height: u32, left: [4]u8, right: [4]u8) ![]u8 {
     const pixels = try allocator.alloc(u8, @as(usize, width) * height * 4);
     for (0..height) |y| {
@@ -2148,22 +2160,44 @@ test "0.6 lit: specular map darkens the lit surface" {
     var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
     defer cube.deinit();
     const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
-    const black = try solidRgba(std.testing.allocator, 4, 4, .{ 0, 0, 0, 255 });
-    defer std.testing.allocator.free(black);
-    const spec = try f.textures.createRgba8(f.g, 4, 4, black, false);
-    var data = litFrame(.{ 0, 0.4, 3.4 });
-    data.directional_lights = &sun;
+    // RGB is black and alpha is 255. The specular factor lives in alpha, so this map must not darken the surface.
+    const opaque_black = try solidRgba(std.testing.allocator, 4, 4, .{ 0, 0, 0, 255 });
+    defer std.testing.allocator.free(opaque_black);
+    const clear_white = try solidRgba(std.testing.allocator, 4, 4, .{ 255, 255, 255, 0 });
+    defer std.testing.allocator.free(clear_white);
+    const rgb_map = try f.textures.createRgba8(f.g, 4, 4, opaque_black, false);
+    const alpha_map = try f.textures.createRgba8(f.g, 4, 4, clear_white, false);
+    var data = litFrame(.{ 0, 0, 3.4 });
+    const face_sun = [_]pbr.ExtractedDirectionalLight{.{
+        .direction = .{ 0, 0, -1 },
+        .color = .{ 1, 1, 1 },
+        .illuminance_lux = 20_000,
+        .shadows_enabled = false,
+        .shadow_depth_bias = 0.005,
+        .shadow_normal_bias = 0.05,
+        .cascade_count = 4,
+    }};
+    data.directional_lights = &face_sun;
+    data.ambient.brightness = 0.02;
     const backend = f.renderer.vtable();
     const model = math3d.Mat4.identity();
-    const plain = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.85, 0.85, 0.85, 1 }, .roughness = 0.6 }, "0.6-lit-specular-plain");
+    const plain = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.85, 0.85, 0.85, 1 }, .roughness = 0.12 }, "0.6-lit-specular-plain");
     defer std.testing.allocator.free(plain);
-    const mapped = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.85, 0.85, 0.85, 1 }, .roughness = 0.6, .specular_tex = spec }, "0.6-lit-specular-map");
-    defer std.testing.allocator.free(mapped);
+    const rgb_mapped = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.85, 0.85, 0.85, 1 }, .roughness = 0.12, .specular_tex = rgb_map }, "0.6-lit-specular-map");
+    defer std.testing.allocator.free(rgb_mapped);
+    const alpha_mapped = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.85, 0.85, 0.85, 1 }, .roughness = 0.12, .specular_tex = alpha_map }, "0.6-lit-specular-alpha");
+    defer std.testing.allocator.free(alpha_mapped);
     const plain_c = litCenter(plain);
-    const mapped_c = litCenter(mapped);
-    errdefer std.debug.print("specular centers plain {any} mapped {any}\n", .{ plain_c, mapped_c });
-    try std.testing.expect(luma(plain_c) > luma(mapped_c) + 40);
-    try std.testing.expect(luma(mapped_c) < 40);
+    const rgb_c = litCenter(rgb_mapped);
+    const alpha_c = litCenter(alpha_mapped);
+    errdefer std.debug.print("specular centers plain {any} rgb {any} alpha {any}\n", .{ plain_c, rgb_c, alpha_c });
+    // Alpha 255 keeps the previous highlight even though RGB is black.
+    try std.testing.expect(@abs(luma(plain_c) - luma(rgb_c)) < 8);
+    try std.testing.expect(changedPixels(plain, rgb_mapped, 8) < 8);
+    // Alpha 0 removes the specular lobe and leaves the diffuse surface lit.
+    try std.testing.expect(luma(alpha_c) > 40);
+    try std.testing.expect(luma(plain_c) > luma(alpha_c) + 8);
+    try std.testing.expect(changedPixels(plain, alpha_mapped, 8) >= 8);
 }
 
 test "0.6 lit: height map shifts the sampled albedo" {
@@ -2411,10 +2445,65 @@ test "0.6 lit: colored glass shows thickness in front of a checker and an off-sc
     defer std.testing.allocator.free(warm);
     const thick = try PairDraw.draw(f, backend, back, glass, &data, math3d.Mat4.translation(0, 0, -1.6), math3d.Mat4.identity(), .{ .unlit = true, .base_color_tex = albedo }, .{ .base_color = .{ 0.2, 0.7, 0.3, 1 }, .transmission = 1, .ior = 1.4, .thickness = 3 }, "0.6-lit-glass-thick");
     defer std.testing.allocator.free(thick);
-    const off = try PairDraw.draw(f, backend, back, glass, &data, math3d.Mat4.translation(8, 0, -1.6), math3d.Mat4.identity(), .{ .unlit = true, .base_color_tex = albedo }, .{ .base_color = .{ 0.2, 0.7, 0.3, 1 }, .transmission = 1, .ior = 1.4, .thickness = 3 }, "0.6-lit-glass-offscreen");
-    defer std.testing.allocator.free(off);
     try std.testing.expect(changedPixels(warm, thick, 8) >= 8);
-    try std.testing.expect(changedPixels(thick, off, 8) >= 4);
+
+    // Magenta cubes sit just past the left and right edges of the presented view, behind a glass volume
+    // that covers the screen. They stay inside the 2x capture, so a refracted sample can show them.
+    const marker_half: f32 = 0.4;
+    const marker_x: f32 = 4.2;
+    const marker_z: f32 = -2.4;
+    var marker_data = try render_3d.gltf.createCubeMesh(std.testing.allocator, marker_half);
+    defer marker_data.deinit();
+    var wide_glass_data = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.6);
+    defer wide_glass_data.deinit();
+    // Reverse U so the front-face tangent points toward -X. The existing refraction offset then looks outward,
+    // past the screen edge, instead of back toward the center of the glass.
+    for (wide_glass_data.vertices) |*vertex| vertex.u = 1.0 - vertex.u;
+    const marker = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(marker_data.vertices), marker_data.indices);
+    const wide_glass = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(wide_glass_data.vertices), wide_glass_data.indices);
+    const left_marker = math3d.Mat4.translation(-marker_x, 0, marker_z);
+    const right_marker = math3d.Mat4.translation(marker_x, 0, marker_z);
+    const marker_mat = pbr.StandardMaterial{ .unlit = true, .base_color = .{ 1, 0, 1, 1 } };
+    const glass_mat = pbr.StandardMaterial{ .base_color = .{ 1, 1, 1, 1 }, .roughness = 0.15, .transmission = 1, .ior = 2.2 };
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    try backend.submitLitMesh(backend.ctx, @bitCast(marker), @bitCast(marker), left_marker.m, data.view_proj, marker_mat, .{ 1, 1, 1, 1 });
+    try backend.submitLitMesh(backend.ctx, @bitCast(marker), @bitCast(marker), right_marker.m, data.view_proj, marker_mat, .{ 1, 1, 1, 1 });
+    const marker_only = try f.renderFrame(lit_size, lit_size, .rgba8_unorm);
+    defer std.testing.allocator.free(marker_only);
+    try dumpLitCapture("0.6-lit-glass-marker-only", marker_only);
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    try backend.submitLitMesh(backend.ctx, @bitCast(wide_glass), @bitCast(wide_glass), math3d.Mat4.identity().m, data.view_proj, glass_mat, .{ 1, 1, 1, 1 });
+    const glass_only = try f.renderFrame(lit_size, lit_size, .rgba8_unorm);
+    defer std.testing.allocator.free(glass_only);
+    try dumpLitCapture("0.6-lit-glass-no-marker", glass_only);
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    try backend.submitLitMesh(backend.ctx, @bitCast(marker), @bitCast(marker), left_marker.m, data.view_proj, marker_mat, .{ 1, 1, 1, 1 });
+    try backend.submitLitMesh(backend.ctx, @bitCast(marker), @bitCast(marker), right_marker.m, data.view_proj, marker_mat, .{ 1, 1, 1, 1 });
+    try backend.submitLitMesh(backend.ctx, @bitCast(wide_glass), @bitCast(wide_glass), math3d.Mat4.identity().m, data.view_proj, glass_mat, .{ 1, 1, 1, 1 });
+    const through = try f.renderFrame(lit_size, lit_size, .rgba8_unorm);
+    defer std.testing.allocator.free(through);
+    try dumpLitCapture("0.6-lit-glass-offscreen", through);
+
+    const marker_seen = magentaPixels(marker_only);
+    const glass_seen = magentaPixels(glass_only);
+    const through_seen = magentaPixels(through);
+    errdefer std.debug.print("offscreen markers x {d} magenta only {d} glass {d} through {d}\n", .{ marker_x, marker_seen, glass_seen, through_seen });
+    try std.testing.expect(marker_seen < 4);
+    try std.testing.expect(glass_seen < 4);
+    try std.testing.expect(through_seen >= 12);
+    try std.testing.expect(through_seen > glass_seen + 8);
+}
+
+fn magentaPixels(pixels: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        if (pixels[i] > 120 and pixels[i + 2] > 120 and pixels[i + 1] + 30 < pixels[i] and pixels[i + 1] + 30 < pixels[i + 2]) count += 1;
+    }
+    return count;
 }
 
 const PairDraw = struct {
@@ -2477,16 +2566,28 @@ test "0.6 lit: two regions with the same roughness keep distinct specular colors
     var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
     defer cube.deinit();
     const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
-    var data = litFrame(.{ 0, 0.3, 3.4 });
-    data.directional_lights = &sun;
+    var data = litFrame(.{ 0, 0, 3.4 });
+    // A dark dielectric keeps the center on the specular lobe, below clipping, so the tint can differ by more than 15.
+    const face_sun = [_]pbr.ExtractedDirectionalLight{.{
+        .direction = .{ 0, 0, -1 },
+        .color = .{ 1, 1, 1 },
+        .illuminance_lux = 700,
+        .shadows_enabled = false,
+        .shadow_depth_bias = 0.005,
+        .shadow_normal_bias = 0.05,
+        .cascade_count = 4,
+    }};
+    data.directional_lights = &face_sun;
+    data.ambient.brightness = 0.01;
     const backend = f.renderer.vtable();
     const model = math3d.Mat4.identity();
-    const red = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.35, .specular_color = .{ 1, 0.15, 0.15 } }, "0.6-lit-spec-red");
+    const red = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.04, 0.04, 0.04, 1 }, .roughness = 0.08, .specular_color = .{ 1, 0.15, 0.15 } }, "0.6-lit-spec-red");
     defer std.testing.allocator.free(red);
-    const blue = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.35, .specular_color = .{ 0.15, 0.15, 1 } }, "0.6-lit-spec-blue");
+    const blue = try captureLit(f, backend, mesh, &data, model, .{ .base_color = .{ 0.04, 0.04, 0.04, 1 }, .roughness = 0.08, .specular_color = .{ 0.15, 0.15, 1 } }, "0.6-lit-spec-blue");
     defer std.testing.allocator.free(blue);
     const red_c = litCenter(red);
     const blue_c = litCenter(blue);
+    errdefer std.debug.print("specular color centers red {any} blue {any}\n", .{ red_c, blue_c });
     try std.testing.expect(red_c[0] > blue_c[0] + 15);
     try std.testing.expect(blue_c[2] > red_c[2] + 15);
 }
@@ -2540,6 +2641,69 @@ test "0.6 lit: a decal covers two faces, changes with angle, and respects layers
     try std.testing.expect(changedPixels(plain, stamped, 10) >= 12);
     try std.testing.expect(changedPixels(stamped, angled, 8) >= 4);
     try std.testing.expect(changedPixels(plain, filtered, 8) < changedPixels(plain, stamped, 8));
+}
+
+fn splitFacePixels(pixels: []const u8) struct { red: usize, green: usize } {
+    var red: usize = 0;
+    var green: usize = 0;
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        if (pixels[i] > pixels[i + 1] + 30 and pixels[i] > 80) red += 1;
+        if (pixels[i + 1] > pixels[i] + 30 and pixels[i + 1] > 80) green += 1;
+    }
+    return .{ .red = red, .green = green };
+}
+
+test "0.6 lit: a decal projects on constant Z and constant X faces and uses color" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    // A constant-Z face collapses V when the old projection used local.xz, so the front texture must vary in V.
+    const rows = try splitRows(std.testing.allocator, 8, 16, .{ 240, 20, 20, 255 }, .{ 20, 220, 40, 255 });
+    defer std.testing.allocator.free(rows);
+    // A constant-X face collapses U when the old projection used local.xz, so the side texture must vary in U.
+    const cols = try splitColumns(std.testing.allocator, 16, 8, .{ 240, 20, 20, 255 }, .{ 20, 220, 40, 255 });
+    defer std.testing.allocator.free(cols);
+    const white = try solidRgba(std.testing.allocator, 4, 4, .{ 255, 255, 255, 255 });
+    defer std.testing.allocator.free(white);
+    const row_tex = try f.textures.createRgba8(f.g, 8, 16, rows, false);
+    const col_tex = try f.textures.createRgba8(f.g, 16, 8, cols, false);
+    const white_tex = try f.textures.createRgba8(f.g, 4, 4, white, false);
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    const surface = pbr.StandardMaterial{ .base_color = .{ 0.15, 0.15, 0.18, 1 }, .roughness = 0.8 };
+
+    var front = litFrame(.{ 0, 0.15, 3.4 });
+    front.directional_lights = &sun;
+    const front_plain = try captureLit(f, backend, mesh, &front, model, surface, "0.6-lit-decal-front-plain");
+    defer std.testing.allocator.free(front_plain);
+    front.decal = .{ .center = .{ 0, 0, 1 }, .half_extents = .{ 1.2, 1.2, 0.4 }, .color = .{ 1, 1, 1, 1 }, .texture = row_tex };
+    const front_stamped = try captureLit(f, backend, mesh, &front, model, surface, "0.6-lit-decal-front");
+    defer std.testing.allocator.free(front_stamped);
+    const front_split = splitFacePixels(front_stamped);
+    errdefer std.debug.print("front decal red {d} green {d}\n", .{ front_split.red, front_split.green });
+    try std.testing.expect(front_split.red >= 12);
+    try std.testing.expect(front_split.green >= 12);
+
+    var side = litFrame(.{ 3.4, 0.15, 0 });
+    side.directional_lights = &sun;
+    side.decal = .{ .center = .{ 1, 0, 0 }, .half_extents = .{ 0.4, 1.2, 1.2 }, .color = .{ 1, 1, 1, 1 }, .texture = col_tex };
+    const side_stamped = try captureLit(f, backend, mesh, &side, model, surface, "0.6-lit-decal-side");
+    defer std.testing.allocator.free(side_stamped);
+    const side_split = splitFacePixels(side_stamped);
+    errdefer std.debug.print("side decal red {d} green {d}\n", .{ side_split.red, side_split.green });
+    try std.testing.expect(side_split.red >= 12);
+    try std.testing.expect(side_split.green >= 12);
+
+    front.decal = .{ .center = .{ 0, 0, 1 }, .half_extents = .{ 1.2, 1.2, 0.4 }, .color = .{ 0.15, 0.25, 1, 1 }, .texture = white_tex };
+    const tinted = try captureLit(f, backend, mesh, &front, model, surface, "0.6-lit-decal-tint");
+    defer std.testing.allocator.free(tinted);
+    const tint_c = litCenter(tinted);
+    errdefer std.debug.print("tinted decal center {any}\n", .{tint_c});
+    try std.testing.expect(tint_c[2] > tint_c[0] + 30);
+    try std.testing.expect(tint_c[2] > tint_c[1] + 30);
 }
 
 test "0.6 lit: an animated spot gobo casts with a shadow and falls back without a texture" {

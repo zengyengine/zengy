@@ -380,7 +380,9 @@ pub const PREPASS_WESL: []const u8 =
     \\@group(2) @binding(19) var zengy_scene_depth_tex: texture_depth_2d;
     \\
     \\fn zengy_scene_color(uv: vec2<f32>) -> vec3<f32> {
-    \\    return textureSampleLevel(zengy_scene_color_tex, zengy_scene_color_samp, clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb;
+    \\    // The lit pass stores a 2x capture. The presented view occupies the center half.
+    \\    let mapped = (uv - vec2<f32>(0.5, 0.5)) / 2.0 + vec2<f32>(0.5, 0.5);
+    \\    return textureSampleLevel(zengy_scene_color_tex, zengy_scene_color_samp, clamp(mapped, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb;
     \\}
     \\
     \\fn zengy_scene_depth(frag_coord: vec4<f32>) -> f32 {

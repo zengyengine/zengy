@@ -76,7 +76,9 @@ pub const StandardMaterial = struct {
     anisotropy: f32 = 0,
     /// Scales the dielectric specular term. 1 keeps the previous result.
     specular_factor: f32 = 1,
-    /// Optional specular texture sampled by the lit path. 0 means none, so old materials stay unchanged.
+    /// Optional `KHR_materials_specular.specularTexture`. The lit path multiplies the dielectric
+    /// specular lobe by the texture alpha, which is where that extension stores the factor.
+    /// RGB is not sampled. 0 means none, so old materials stay unchanged.
     specular_tex: u64 = 0,
     /// Parallax scale. 0 disables height and keeps the previous UVs.
     height_scale: f32 = 0,
@@ -92,7 +94,8 @@ pub const StandardMaterial = struct {
     /// Optical thickness of a transmissive surface. 0 keeps the previous transmission.
     /// A larger value tints the transmitted sample by `base_color` over that path length.
     thickness: f32 = 0,
-    /// Dielectric specular tint. White keeps the previous highlight.
+    /// Dielectric specular tint. White keeps the previous highlight. The tint scales the
+    /// specular lobe and leaves diffuse and emissive unchanged.
     specular_color: [3]f32 = .{ 1, 1, 1 },
     /// Parallax sample limit. Values below 1 use 1. The lit path stops at this many height samples.
     height_steps: u32 = 8,
@@ -172,7 +175,28 @@ pub fn litFeatureFlags(material: StandardMaterial, spot_light_texture: u64, poin
     };
 }
 
-/// Projected decal. The lit path samples `texture` inside the box. A point outside keeps the previous color.
+/// Projects `point` onto the receiving face of an axis-aligned decal box.
+/// The dominant axis of `normal` selects the face: X uses YZ, Y uses XZ, and Z uses XY.
+/// The returned UV is in 0..1 across that face. A zero normal falls back to the XY face.
+pub fn decalProjectUv(decal: Decal, point: [3]f32, normal: [3]f32) [2]f32 {
+    const local = [3]f32{ point[0] - decal.center[0], point[1] - decal.center[1], point[2] - decal.center[2] };
+    const ax = @abs(normal[0]);
+    const ay = @abs(normal[1]);
+    const az = @abs(normal[2]);
+    const extent_u: f32, const extent_v: f32, const local_u: f32, const local_v: f32 = if (ax >= ay and ax >= az)
+        .{ decal.half_extents[1], decal.half_extents[2], local[1], local[2] }
+    else if (ay >= az)
+        .{ decal.half_extents[0], decal.half_extents[2], local[0], local[2] }
+    else
+        .{ decal.half_extents[0], decal.half_extents[1], local[0], local[1] };
+    return .{
+        local_u / @max(extent_u * 2, 0.0001) + 0.5,
+        local_v / @max(extent_v * 2, 0.0001) + 0.5,
+    };
+}
+
+/// Projected decal. The lit path samples `texture` on the receiving face and multiplies by `color` RGB.
+/// A point outside keeps the previous color.
 pub const Decal = struct {
     center: [3]f32 = .{ 0, 0, 0 },
     half_extents: [3]f32 = .{ 0.5, 0.5, 0.5 },
@@ -659,18 +683,39 @@ pub fn lightTextureGain(light_texture: u64, sampled: f32) f32 {
     return std.math.clamp(sampled, 0, 1);
 }
 
+/// Scales one dielectric specular sample by `specular_factor`, `specular_color`, and the
+/// specular-map alpha. Factor 1, white tint, and map alpha 1 leave `specular` unchanged.
+/// Diffuse and emissive are not inputs: those stay outside this lobe.
+pub fn scaleDielectricSpecular(specular: [3]f32, material: StandardMaterial, map_alpha: f32) [3]f32 {
+    const factor = material.specular_factor * std.math.clamp(map_alpha, 0, 1);
+    return .{
+        specular[0] * factor * material.specular_color[0],
+        specular[1] * factor * material.specular_color[1],
+        specular[2] * factor * material.specular_color[2],
+    };
+}
+
+/// Width and height multiplier of the transmission scene-color capture. The presented view
+/// occupies the center of that capture, so a refracted sample can look past the screen edge.
+pub const transmission_capture_expand: u32 = 2;
+
+/// Maps a presented-screen UV into the expanded transmission capture.
+/// Expand 1 leaves `screen_uv` unchanged. A UV outside the presented screen stays inside the capture
+/// while it remains within the expanded margin.
+pub fn transmissionCaptureUv(screen_uv: [2]f32, expand: f32) [2]f32 {
+    const scale = @max(expand, 1);
+    return .{
+        (screen_uv[0] - 0.5) / scale + 0.5,
+        (screen_uv[1] - 0.5) / scale + 0.5,
+    };
+}
+
 /// Applies the optional surface terms. Default material values return `color` unchanged.
-/// Anisotropy is not applied here: it changes the specular lobe in `anisotropicSpecular`.
+/// Specular factor and tint are not applied here: they scale the dielectric specular lobe
+/// through `scaleDielectricSpecular`. Anisotropy changes the specular lobe in `anisotropicSpecular`.
 /// `transmitted` is the already sampled background. IOR selects that sample through `transmissionUv`.
 pub fn applySurfaceExtension(color: [3]f32, material: StandardMaterial, transmitted: [3]f32) [3]f32 {
     var shaded = color;
-    if (material.specular_factor != 1 or material.specular_color[0] != 1 or material.specular_color[1] != 1 or material.specular_color[2] != 1) {
-        shaded = .{
-            shaded[0] * material.specular_factor * material.specular_color[0],
-            shaded[1] * material.specular_factor * material.specular_color[1],
-            shaded[2] * material.specular_factor * material.specular_color[2],
-        };
-    }
     if (material.transmission > 0) {
         const t = std.math.clamp(material.transmission, 0, 1);
         var through = transmitted;

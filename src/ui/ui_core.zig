@@ -2772,6 +2772,7 @@ pub const UiTree = struct {
     }
 
     /// Places the caret at byte offset `pos`; `extend` keeps the other end of the selection.
+    /// `pos` is snapped to a grapheme boundary, so a click cannot land on a combining mark.
     pub fn setTextCursor(self: *UiTree, pos: usize, extend: bool) void {
         const idx = self.focusedTextbox() orelse return;
         if (extend) {
@@ -2779,7 +2780,7 @@ pub const UiTree = struct {
         } else {
             self.selection_anchor = null;
         }
-        self.text_cursor = utf8Floor(self.nodes.items[idx].text, pos);
+        self.text_cursor = text_layout.clusters.snapGrapheme(self.nodes.items[idx].text, pos);
         self.nodes.items[idx].selected = self.selectionRange() != null;
         self.caret_phase = 0.0;
         self.markPaintDirty();
@@ -2861,6 +2862,7 @@ pub const UiTree = struct {
     }
 
     /// Byte offset in textbox `idx` nearest to the window position `(x, y)`.
+    /// The offset is a grapheme boundary, including a combining mark that stays with its base.
     pub fn textOffsetAt(self: *const UiTree, idx: usize, x: f32, y: f32) usize {
         const node = &self.nodes.items[idx];
         const scale: f32 = if (self.ui_scale > 0) self.ui_scale else 1;
@@ -2893,13 +2895,34 @@ pub const UiTree = struct {
         var pos: usize = 0;
         var before: f32 = 0;
         while (pos < line.len) {
-            const next = utf8Next(line, pos);
+            const next = graphemeNext(line, pos);
             const after = self.measureDisplayWidth(font, line[0..next], node.mask_char, font_scale);
             if (x - origin < (before + after) * 0.5) break;
             before = after;
             pos = next;
         }
         return line_start + pos;
+    }
+
+    fn graphemeColumn(text: []const u8, line_start: usize, pos: usize) usize {
+        var column: usize = 0;
+        var cursor = line_start;
+        const target = text_layout.clusters.snapGrapheme(text, pos);
+        while (cursor < target and cursor < text.len) {
+            cursor = graphemeNext(text, cursor);
+            column += 1;
+        }
+        return column;
+    }
+
+    fn byteAtGraphemeColumn(text: []const u8, line_start: usize, line_end: usize, column: usize) usize {
+        var cursor = line_start;
+        var remaining = column;
+        while (remaining > 0 and cursor < line_end) {
+            cursor = graphemeNext(text, cursor);
+            remaining -= 1;
+        }
+        return @min(cursor, line_end);
     }
 
     /// Moves `text_cursor` by `delta` graphemes (`< 0` left, `> 0` right) on the focused `.textbox`.
@@ -2933,31 +2956,32 @@ pub const UiTree = struct {
     }
 
     /// Moves `text_cursor` up (`delta_lines < 0`) or down (`delta_lines > 0`) in multiline `.textbox` nodes.
+    /// The caret keeps its grapheme column and lands on a grapheme boundary of the target line.
     pub fn moveTextCursorVertical(self: *UiTree, delta_lines: isize) void {
         const idx = self.focused_node orelse return;
         if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return;
         const txt = self.nodes.items[idx].text;
-        const pos = @min(self.text_cursor, txt.len);
+        const pos = text_layout.clusters.snapGrapheme(txt, @min(self.text_cursor, txt.len));
         const cur_line_start = if (std.mem.lastIndexOfScalar(u8, txt[0..pos], '\n')) |nl| nl + 1 else 0;
-        const col = pos - cur_line_start;
+        const col = graphemeColumn(txt, cur_line_start, pos);
         if (delta_lines < 0) {
             if (cur_line_start == 0) {
                 self.text_cursor = 0;
             } else {
                 const prev_end = cur_line_start - 1;
                 const prev_start = if (std.mem.lastIndexOfScalar(u8, txt[0..prev_end], '\n')) |nl| nl + 1 else 0;
-                self.text_cursor = @min(prev_start + col, prev_end);
+                self.text_cursor = byteAtGraphemeColumn(txt, prev_start, prev_end, col);
             }
         } else if (delta_lines > 0) {
             if (std.mem.indexOfScalarPos(u8, txt, pos, '\n')) |nl| {
                 const next_start = nl + 1;
                 const next_end = std.mem.indexOfScalarPos(u8, txt, next_start, '\n') orelse txt.len;
-                self.text_cursor = @min(next_start + col, next_end);
+                self.text_cursor = byteAtGraphemeColumn(txt, next_start, next_end, col);
             } else {
                 self.text_cursor = txt.len;
             }
         }
-        self.text_cursor = utf8Floor(txt, self.text_cursor); // column math is byte-based
+        self.text_cursor = text_layout.clusters.snapGrapheme(txt, self.text_cursor);
         self.caret_phase = 0.0;
     }
 

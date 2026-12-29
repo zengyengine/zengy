@@ -74,6 +74,25 @@ fn decalCenter(decal: ?pbr.ExtractedDecal) [4]f32 {
     return .{ value.center[0], value.center[1], value.center[2], value.color[3] };
 }
 
+fn decalTint(decal: ?pbr.ExtractedDecal) [4]f32 {
+    const value = decal orelse return .{ 1, 1, 1, 1 };
+    return .{ value.color[0], value.color[1], value.color[2], 1 };
+}
+
+fn scaleClipXY(matrix: [16]f32, expand: f32) [16]f32 {
+    var out = matrix;
+    const scale = 1.0 / @max(expand, 1.0);
+    out[0] *= scale;
+    out[4] *= scale;
+    out[8] *= scale;
+    out[12] *= scale;
+    out[1] *= scale;
+    out[5] *= scale;
+    out[9] *= scale;
+    out[13] *= scale;
+    return out;
+}
+
 fn decalExtents(decal: ?pbr.ExtractedDecal, copied: u8) [4]f32 {
     const value = decal orelse return .{ 0.5, 0.5, 0.5, 0 };
     if ((copied & 16) == 0 and value.texture != 0) return .{ value.half_extents[0], value.half_extents[1], value.half_extents[2], 0 };
@@ -255,6 +274,8 @@ pub const PbrRenderer = struct {
     ssao_blur: ?Target = null,
     scene_color_copy: ?Target = null,
     scene_depth_copy: ?Target = null,
+    /// Depth for the expanded transmission capture. The presented depth copy stays screen-sized.
+    scene_capture_depth: ?Target = null,
     bloom: [layout.BLOOM_MIPS]?Target = @splat(null),
     postfx_scratch: [2]?Target = @splat(null),
     postfx_idle_frames: u32 = 0,
@@ -2032,8 +2053,10 @@ pub const PbrRenderer = struct {
         if (self.ssao_blur) |t| self.destroyTarget(device, t);
         if (self.scene_color_copy) |t| self.destroyTarget(device, t);
         if (self.scene_depth_copy) |t| self.destroyTarget(device, t);
+        if (self.scene_capture_depth) |t| self.destroyTarget(device, t);
         self.scene_color_copy = null;
         self.scene_depth_copy = null;
+        self.scene_capture_depth = null;
         for (self.bloom) |b| if (b) |t| self.destroyTarget(device, t);
         self.hdr = null;
         self.motion_vectors = null;
@@ -2086,11 +2109,21 @@ pub const PbrRenderer = struct {
     }
 
     fn ensurePrepassCopies(self: *PbrRenderer, device: gpu.GpuDevice, width: u32, height: u32) !struct { color: Target, depth: Target } {
+        const expand = pbr.transmission_capture_expand;
+        const capture_w = width * expand;
+        const capture_h = height * expand;
         if (self.scene_color_copy) |c| {
-            if (c.width != width or c.height != height) {
+            if (c.width != capture_w or c.height != capture_h) {
                 if (self.groups) |*groups| groups.clear();
                 self.destroyTarget(device, c);
                 self.scene_color_copy = null;
+            }
+        }
+        if (self.scene_capture_depth) |d| {
+            if (d.width != capture_w or d.height != capture_h) {
+                if (self.groups) |*groups| groups.clear();
+                self.destroyTarget(device, d);
+                self.scene_capture_depth = null;
             }
         }
         if (self.scene_depth_copy) |d| {
@@ -2101,16 +2134,20 @@ pub const PbrRenderer = struct {
             }
         }
         if (self.scene_color_copy == null) {
-            const ct = try device.createTexture(.{
-                .label = "pbr scene color copy",
-                .width = width,
-                .height = height,
-                .format = gpu_objects.hdr_format,
-                .usage = .{ .texture_binding = true, .copy_dst = true },
+            // Expanded so transmission can sample opaque geometry that sits outside the presented view.
+            self.scene_color_copy = try newTarget(device, capture_w, capture_h, gpu_objects.hdr_format, "pbr transmission capture");
+        }
+        if (self.scene_capture_depth == null) {
+            const dt = try device.createTexture(.{
+                .label = "pbr transmission capture depth",
+                .width = capture_w,
+                .height = capture_h,
+                .format = gpu_objects.depth_format,
+                .usage = .{ .render_attachment = true, .texture_binding = true },
             });
-            errdefer device.destroyTexture(ct);
-            const cv = try device.createTextureView(.{ .texture = ct });
-            self.scene_color_copy = .{ .texture = ct, .view = cv, .width = width, .height = height };
+            errdefer device.destroyTexture(dt);
+            const dv = try device.createTextureView(.{ .texture = dt });
+            self.scene_capture_depth = .{ .texture = dt, .view = dv, .width = capture_w, .height = capture_h };
         }
         if (self.scene_depth_copy == null) {
             const dt = try device.createTexture(.{
@@ -5955,6 +5992,258 @@ pub const PbrRenderer = struct {
         return hs.final();
     }
 
+    /// Redraws sky and opaque meshes into the expanded transmission capture.
+    /// Clip XY is scaled by `1 / transmission_capture_expand`, so the presented view occupies the center
+    /// and geometry just outside the screen remains available to a refracted sample. Transparent and
+    /// transmissive draws are omitted. Custom pipelines are omitted because they may write extra attachments.
+    fn recordTransmissionCapture(
+        self: *PbrRenderer,
+        input: *frame.FrameInput,
+        g: *Gpu,
+        color: Target,
+        probe_view: gpu.TextureViewHandle,
+        frame_group: gpu.BindGroupHandle,
+        lp: LitParams,
+        vs_stride: u32,
+        fs_stride: u32,
+    ) !void {
+        _ = probe_view;
+        const rec = input.recorder;
+        const groups = &self.groups.?;
+        const expand: f32 = @floatFromInt(pbr.transmission_capture_expand);
+        const capture_vp = scaleClipXY(self.frame_data.view_proj, expand);
+        const dirs = self.frame_data.directional_lights;
+        const has_dir = dirs.len > 0;
+        const dl_dir: [3]f32 = if (has_dir) .{ -dirs[0].direction[0], -dirs[0].direction[1], -dirs[0].direction[2] } else .{ 0.4, 0.8, 0.45 };
+        const dl_col: [3]f32 = if (has_dir) dirs[0].color else .{ 1, 1, 1 };
+        const dl_int: f32 = if (has_dir) dirs[0].illuminance_lux / 2500.0 else 0.0;
+        const sun_col: [3]f32 = if (has_dir) dirs[0].color else .{ 1.0, 0.96, 0.90 };
+        const sun_int: f32 = if (has_dir) dirs[0].illuminance_lux / 10_000.0 else 1.0;
+        const pp = self.frame_data.post_process;
+        const shadow_q = pp.quality.shadows;
+
+        var pt_pos: [4][4]f32 = @splat(.{ 0, 0, 0, 1 });
+        var pt_col: [4][4]f32 = @splat(.{ 0, 0, 0, 0 });
+        const p_n = @min(self.frame_data.point_lights.len, 4);
+        for (0..p_n) |i| {
+            const pl = self.frame_data.point_lights[i];
+            const sc = pl.intensity_lumens / 100.0;
+            pt_pos[i] = .{ pl.position[0], pl.position[1], pl.position[2], pl.range };
+            pt_col[i] = .{ pl.color[0] * sc, pl.color[1] * sc, pl.color[2] * sc, pl.radius };
+        }
+        var sp_pos: [2][4]f32 = @splat(.{ 0, 0, 0, 1 });
+        var sp_dir: [2][4]f32 = @splat(.{ 0, -1, 0, 0.9 });
+        var sp_col: [2][4]f32 = @splat(.{ 0, 0, 0, 0.8 });
+        const s_n = @min(self.frame_data.spot_lights.len, 2);
+        for (0..s_n) |i| {
+            const sl = self.frame_data.spot_lights[i];
+            const sc = sl.intensity_lumens / 100.0;
+            sp_pos[i] = .{ sl.position[0], sl.position[1], sl.position[2], sl.range };
+            sp_dir[i] = .{ sl.direction[0], sl.direction[1], sl.direction[2], @cos(sl.inner_angle_rad) };
+            sp_col[i] = .{ sl.color[0] * sc, sl.color[1] * sc, sl.color[2] * sc, @cos(sl.outer_angle_rad) };
+        }
+        var sh_arr: [9][4]f32 = undefined;
+        for (0..9) |i| sh_arr[i] = .{ self.sky_sh.coeffs[i][0], self.sky_sh.coeffs[i][1], self.sky_sh.coeffs[i][2], 0.0 };
+        // SSAO was built for the presented view. Leave it off in the wider capture.
+        sh_arr[1][3] = 1.0 / @as(f32, @floatFromInt(color.width));
+        sh_arr[2][3] = 1.0 / @as(f32, @floatFromInt(color.height));
+        sh_arr[4][3] = if (pp.quality.specular_aa) 1.0 else 0.0;
+        const pcss_on: f32 = if (has_dir and dirs[0].pcss_enabled) (if (shadow_q.pcss) 2.0 else 1.0) else 0.0;
+        const vol_on: f32 = if (lp.volumetric_active) 1.0 else 0.0;
+
+        const sky = self.frame_data.sky;
+        const sky_mode: f32 = switch (sky.kind) {
+            .procedural => 0.0,
+            .solid_color => 1.0,
+            .physical => 2.0,
+            .hdri => 3.0,
+        };
+        const sky_u = layout.SkyUniforms{
+            .inv_view_proj = util.invertMat4(capture_vp),
+            .sun_dir_size = .{ dl_dir[0], dl_dir[1], dl_dir[2], sky.sun_size },
+            .sky_zenith_thick = .{ sky.sky_tint[0], sky.sky_tint[1], sky.sky_tint[2], sky.atmosphere_thickness },
+            .sky_horizon_mode = .{ sky.horizon_tint[0], sky.horizon_tint[1], sky.horizon_tint[2], sky_mode },
+            .ground_solid = .{
+                if (sky.kind == .solid_color) sky.solid_color[0] else sky.ground_albedo[0],
+                if (sky.kind == .solid_color) sky.solid_color[1] else sky.ground_albedo[1],
+                if (sky.kind == .solid_color) sky.solid_color[2] else sky.ground_albedo[2],
+                @floatFromInt(@backingInt(sky.sun_disk)),
+            },
+            .sun_col_intensity = .{ sun_col[0], sun_col[1], sun_col[2], if (sky.kind == .hdri) sky.hdri_exposure_ev else sun_int },
+            .hdri_rotation = .{ if (sky.kind == .hdri) sky.hdri_rotation_rad / (2.0 * std.math.pi) else 0.0, lp.pre_gain, 0, 0 },
+        };
+        const sky_view = if (sky.kind == .physical) g.env_prefilter.view else if (self.hdri_texture) |t| t.view else g.black.view;
+        const sky_group = try groups.get(frame_res.key(&.{ 0x5b79, frame_res.bits(sky_view) }), .{ .layout = g.l_sky, .entries = &.{
+            .{ .binding = 0, .resource = .{ .texture_view = sky_view } },
+            .{ .binding = 32, .resource = .{ .sampler = g.ibl } },
+        } });
+        const sky_attachments = [_]gpu.ColorAttachment{.{ .target = .{ .view = color.view }, .load = .clear, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 1 } }};
+        try rec.beginRenderPass(.{ .label = "pbr transmission capture sky", .color_attachments = &sky_attachments });
+        try rec.setViewport(0, 0, @floatFromInt(color.width), @floatFromInt(color.height));
+        try rec.setRenderPipeline(g.sky);
+        try rec.setBindGroup(0, sky_group, &.{});
+        try rec.setBindGroup(1, self.g_sky, &.{try self.ring.?.pushValue(sky_u)});
+        try rec.draw(3, 1, 0, 0);
+        try rec.endRenderPass();
+
+        const depth = self.scene_capture_depth orelse return;
+        const mesh_attachments = [_]gpu.ColorAttachment{.{ .target = .{ .view = color.view }, .load = .load }};
+        try rec.beginRenderPass(.{
+            .label = "pbr transmission capture",
+            .color_attachments = &mesh_attachments,
+            .depth = .{ .view = depth.view, .depth_load = .clear },
+        });
+        try rec.setViewport(0, 0, @floatFromInt(color.width), @floatFromInt(color.height));
+        try rec.setBindGroup(2, frame_group, &.{});
+
+        var active_pipe: ?gpu.RenderPipelineHandle = null;
+        for (self.queued_draws.items, 0..) |qm, index| {
+            const mat = qm.material;
+            const draw_is_trans = mat.alpha_mode == .blend or mat.transmission > 0 or qm.pipeline_state.phase == .transparent or qm.pipeline_state.blend != .none;
+            if (draw_is_trans) continue;
+            const mesh = self.base.meshes.get(@bitCast(qm.mesh_asset)) orelse continue;
+            const dcd = if (index < self.draw_custom_data.items.len) self.draw_custom_data.items[index] else DrawCustomData{};
+            const custom_desc_opt: ?materials.MaterialDescriptor = if (self.material_registry) |reg|
+                (if (qm.material_handle) |mh| reg.getSlotDescriptor(mh) else null)
+            else
+                null;
+            const custom_bindings: []const materials.BindingDesc = if (dcd.bindings_len > 0)
+                self.draw_custom_bindings_pool.items[dcd.bindings_start..][0..dcd.bindings_len]
+            else if (custom_desc_opt) |d|
+                d.bindings
+            else
+                &.{};
+            const is_custom = qm.custom_vs_wgsl != null or qm.custom_fs_wgsl != null or custom_bindings.len > 0;
+            if (is_custom) continue;
+            const is_skinned = qm.joint_matrices != null and qm.joint_matrices.?.len > 0 and mesh.skin_buffer != null;
+            const use_morph = self.canMorph(mesh, qm.morph_weights);
+            const want: gpu.RenderPipelineHandle = if (use_morph)
+                try g.morphLitPipeline(mat.double_sided, false, false, false, false)
+            else if (is_skinned)
+                (if (mat.double_sided) g.pbr_skinned_double_sided_no_motion else g.pbr_skinned_opaque_no_motion)
+            else if (mat.double_sided)
+                g.pbr_double_sided_no_motion
+            else
+                g.pbr_opaque_no_motion;
+            if (active_pipe == null or !active_pipe.?.eql(want)) {
+                try rec.setRenderPipeline(want);
+                active_pipe = want;
+            }
+
+            const store = input.textures;
+            const base_v = if (store.get2d(mat.base_color_tex)) |e| e.view else g.white.view;
+            const norm_v = if (store.get2d(mat.normal_tex)) |e| e.view else g.flat_normal.view;
+            const mr_v = if (store.get2d(mat.metallic_roughness_tex)) |e| e.view else g.white.view;
+            const ao_v = if (store.get2d(mat.ao_tex)) |e| e.view else g.white.view;
+            const em_v = if (store.get2d(mat.emissive_tex)) |e| e.view else g.white.view;
+            const feature_v = self.featureView(g, mat);
+            const feature_b = self.featureBuffer(g, mat);
+            const mat_group = try groups.get(frame_res.key(&.{ 0x6d01, frame_res.bits(base_v), frame_res.bits(norm_v), frame_res.bits(mr_v), frame_res.bits(ao_v), frame_res.bits(em_v), frame_res.bits(feature_v), frame_res.bits(feature_b) }), .{ .layout = g.l_material, .entries = &.{
+                .{ .binding = 0, .resource = .{ .texture_view = base_v } },
+                .{ .binding = 32, .resource = .{ .sampler = g.material } },
+                .{ .binding = 1, .resource = .{ .texture_view = norm_v } },
+                .{ .binding = 33, .resource = .{ .sampler = g.material } },
+                .{ .binding = 2, .resource = .{ .texture_view = mr_v } },
+                .{ .binding = 34, .resource = .{ .sampler = g.material } },
+                .{ .binding = 8, .resource = .{ .texture_view = ao_v } },
+                .{ .binding = 40, .resource = .{ .sampler = g.material } },
+                .{ .binding = 9, .resource = .{ .texture_view = em_v } },
+                .{ .binding = 41, .resource = .{ .sampler = g.material } },
+                .{ .binding = 20, .resource = .{ .texture_view = feature_v } },
+                .{ .binding = 47, .resource = .{ .sampler = g.material } },
+                .{ .binding = 21, .resource = .{ .buffer = .{ .buffer = feature_b, .size = pbr.feature_slot_count * 16 } } },
+            } });
+
+            var skin_offset: u32 = 0;
+            var skin_count: u32 = 0;
+            if (is_skinned and index < self.joint_palette_offsets.items.len) {
+                skin_offset = self.joint_palette_offsets.items[index];
+                skin_count = @intCast(qm.joint_matrices.?.len);
+            }
+            const prev_skin = if (index < self.previous_joint_offsets.items.len) self.previous_joint_offsets.items[index] else [2]u32{ 0, 0 };
+            const prev_morph = if (index < self.previous_morph_ranges.items.len) self.previous_morph_ranges.items[index] else [2]u32{ 0, 0 };
+            const vu = layout.PbrVertUniforms{
+                .model = qm.model_matrix,
+                .normal_matrix = util.normalMatrixFromModel(qm.model_matrix),
+                .mvp = math3d.Mat4.mul(.{ .m = capture_vp }, .{ .m = qm.model_matrix }).m,
+                .prev_mvp = math3d.Mat4.mul(.{ .m = capture_vp }, .{ .m = qm.prev_model_matrix }).m,
+                .light_vp = .{ lp.light_vps[0].m, lp.light_vps[1].m, lp.light_vps[2].m, lp.light_vps[3].m },
+                .shadow_offset = .{ lp.normal_offset_texels, 0, 0, if (qm.motion_history_valid) 1.0 else 0.0 },
+                .cascade_texel = lp.cascade_texel_world,
+                .to_sun = .{ dl_dir[0], dl_dir[1], dl_dir[2], 0 },
+                .skin_info = .{ skin_offset, skin_count, prev_skin[0], prev_skin[1] },
+                .morph_info = if (use_morph) .{ qm.morph_weights[0], qm.morph_weights[1], prev_morph[0], prev_morph[1] } else .{ 0, 0, 0, 0 },
+            };
+            const fu = layout.PbrFragUniforms{
+                .camera_pos_fog = .{ self.frame_data.camera_position[0], self.frame_data.camera_position[1], self.frame_data.camera_position[2], if (self.frame_data.fog.enabled) 1.0 else 0.0 },
+                .base_color = .{ mat.base_color[0] * qm.tint[0], mat.base_color[1] * qm.tint[1], mat.base_color[2] * qm.tint[2], mat.base_color[3] * qm.tint[3] },
+                .emissive_weight = .{ mat.emissive[0], mat.emissive[1], mat.emissive[2], mat.emissive_exposure_weight },
+                .mat_params = .{ mat.metallic, mat.roughness, mat.reflectance, mat.ao_strength },
+                .mat_flags = .{ if (mat.unlit) 1.0 else 0.0, if (mat.normal_tex != 0) mat.normal_scale else 0.0, lp.shadow_bias, lp.shadows_enabled },
+                .ambient_sky = .{ self.frame_data.ambient.color[0] * self.frame_data.ambient.brightness, self.frame_data.ambient.color[1] * self.frame_data.ambient.brightness, self.frame_data.ambient.color[2] * self.frame_data.ambient.brightness, self.frame_data.fog.density },
+                .fog_color_start = .{ self.frame_data.fog.color[0], self.frame_data.fog.color[1], self.frame_data.fog.color[2], self.frame_data.fog.start_distance },
+                .dir_light_dir = .{ dl_dir[0], dl_dir[1], dl_dir[2], dl_int },
+                .dir_light_col = .{ dl_col[0], dl_col[1], dl_col[2], @floatFromInt(p_n) },
+                .point_pos = pt_pos,
+                .point_col = pt_col,
+                .sky_zenith = .{ self.frame_data.sky.sky_tint[0], self.frame_data.sky.sky_tint[1], self.frame_data.sky.sky_tint[2], @floatFromInt(s_n) },
+                .sky_horizon = .{ self.frame_data.sky.horizon_tint[0], self.frame_data.sky.horizon_tint[1], self.frame_data.sky.horizon_tint[2], @floatFromInt(layout.ENV_MIPS - 1) },
+                .spot_pos = sp_pos,
+                .spot_dir = sp_dir,
+                .spot_col = sp_col,
+                .sh_coeffs = sh_arr,
+                .camera_fwd_overlap = .{ self.frame_data.camera_forward[0], self.frame_data.camera_forward[1], self.frame_data.camera_forward[2], lp.cascade_overlap },
+                .cascade_splits = lp.cascade_splits,
+                .cascade_depth_ranges = lp.cascade_depth_ranges,
+                .cascade_texel_world = lp.cascade_texel_world,
+                .cluster_factors = .{ lp.z_scale, lp.z_bias, 1.0, if (mat.alpha_mode == .mask) mat.alpha_cutoff else -1.0 },
+                .probe_volumetric = .{ @floatFromInt(lp.pr_count), pcss_on, vol_on, self.frame_data.fog.volumetric.scattering },
+                .layer_info = .{ @floatFromInt(qm.layers & pbr.ALL_LAYERS), @floatFromInt(lp.sun_layers & pbr.ALL_LAYERS), lp.pre_gain, if (pp.quality.ltc_area_lights and g.ltc != null) 2.0 else if (pp.quality.area_light_quadrature) 1.0 else 0.0 },
+                .cascade_info = .{ lp.cascade_count, if (has_dir) dirs[0].pcss_light_size else 0.03, shadow_q.depth_bias_floor_m, if (shadow_q.pcss) 1.0 else 0.0 },
+                .surface_ext = .{ mat.transmission, mat.anisotropy, mat.specular_factor, mat.height_scale },
+                .uv_offset_scale = .{ mat.uv_offset[0], mat.uv_offset[1], mat.uv_scale[0], mat.uv_scale[1] },
+                .uv_rotation = .{ mat.uv_rotation, @floatFromInt(mat.tex_coord), if (mesh.uv1_present) 1 else 0, rectLightSampled(self, mat) },
+                .feature_flags = featureFlagsForDraw(self, mat),
+                .decal_center = decalCenter(self.frame_data.decal),
+                .decal_extents = decalExtents(self.frame_data.decal, self.featureCopied(mat)),
+                .surface_ior = .{ mat.ior, 0, mat.thickness, @floatFromInt(@max(mat.height_steps, 1)) },
+                .specular_color = .{ mat.specular_color[0], mat.specular_color[1], mat.specular_color[2], @floatFromInt(decalLayerMask(self.frame_data.decal) & pbr.ALL_LAYERS) },
+                .decal_tint = decalTint(self.frame_data.decal),
+                .transmission_view = .{ 1, 0, 0, 0 },
+            };
+            const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
+            const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));
+            try rec.setBindGroup(0, mat_group, &.{});
+            if (use_morph) {
+                const morph_group = try self.morphVertexGroup(g, groups, .forward, mesh.morph_buffer.?, mesh.morph_buffer_size);
+                try rec.setBindGroup(1, morph_group, &.{vs_off});
+            } else if (is_skinned and self.joint_palette_buffer != null) {
+                const jbuf = self.joint_palette_buffer.?;
+                const skinned_group = try groups.get(frame_res.key(&.{ 0x6d02, frame_res.bits(self.draw_vs.buffer.?), frame_res.bits(jbuf) }), .{
+                    .layout = g.l_vs_pbr_skinned,
+                    .entries = &.{
+                        .{ .binding = 0, .resource = .{ .buffer = .{ .buffer = self.draw_vs.buffer.?, .offset = 0, .size = @sizeOf(layout.PbrVertUniforms) } } },
+                        .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = jbuf, .offset = 0, .size = self.joint_palette_capacity * @sizeOf([16]f32) } } },
+                    },
+                });
+                try rec.setBindGroup(1, skinned_group, &.{vs_off});
+            } else {
+                try rec.setBindGroup(1, self.draw_vs.group.?, &.{vs_off});
+            }
+            try rec.setBindGroup(3, self.draw_fs.group.?, &.{fs_off});
+            try rec.setVertexBuffer(0, mesh.vertex_buffer, 0, 0);
+            if (is_skinned or use_morph) {
+                try rec.setVertexBuffer(1, mesh.skin_buffer.?, 0, 0);
+                try rec.setVertexBuffer(2, mesh.uv1_buffer, 0, 0);
+            } else {
+                try rec.setVertexBuffer(1, mesh.uv1_buffer, 0, 0);
+            }
+            try rec.setIndexBuffer(mesh.index_buffer, .uint32, 0, 0);
+            try rec.drawIndexed(mesh.index_count, 1, 0, 0, 0);
+        }
+        try rec.endRenderPass();
+    }
+
     /// The lit pass: opaque draws front to back, then blended draws back to front, into the HDR target.
     fn litPass(self: *PbrRenderer, input: *frame.FrameInput, g: *Gpu, hdr: Target, depth_view: gpu.TextureViewHandle, probe_view: gpu.TextureViewHandle, reuse_depth: bool, motion_needed: bool, prism_frame: ?PrismFrame, lp: LitParams) !void {
         const rec = input.recorder;
@@ -6107,8 +6396,10 @@ pub const PbrRenderer = struct {
         const vs_stride = gpu_objects.slotSize(device, @sizeOf(layout.PbrVertUniforms));
         const fs_stride = gpu_objects.slotSize(device, @sizeOf(layout.PbrFragUniforms));
         const draws = self.queued_draws.items.len;
-        try self.ensureDrawBuffer(g, &self.draw_vs, g.l_vs_pbr, @sizeOf(layout.PbrVertUniforms), @max(draws, 1) * vs_stride, "pbr vs uniforms");
-        try self.ensureDrawBuffer(g, &self.draw_fs, g.l_fs_pbr, @sizeOf(layout.PbrFragUniforms), @max(draws, 1) * fs_stride, "pbr fs uniforms");
+        // The transmission capture redraws the opaque queue, so reserve a second uniform slot per draw.
+        const uniform_slots = @max(draws * 2, 1);
+        try self.ensureDrawBuffer(g, &self.draw_vs, g.l_vs_pbr, @sizeOf(layout.PbrVertUniforms), uniform_slots * vs_stride, "pbr vs uniforms");
+        try self.ensureDrawBuffer(g, &self.draw_fs, g.l_fs_pbr, @sizeOf(layout.PbrFragUniforms), uniform_slots * fs_stride, "pbr fs uniforms");
 
         // Collect retired custom pipelines whose submission serial has completed on the GPU.
         self.collectRetiredCustomPipelines(g, self.completed_submission_serial);
@@ -6203,8 +6494,8 @@ pub const PbrRenderer = struct {
                     lit_open = false;
                 }
                 const copies = prepass_copies.?;
-                try rec.copyTextureToTexture(.{ .texture = hdr.texture }, .{ .texture = copies.color.texture }, .{ .width = tex_w, .height = tex_h });
                 try rec.copyTextureToTexture(.{ .texture = self.depth.?.texture }, .{ .texture = copies.depth.texture }, .{ .width = tex_w, .height = tex_h });
+                try self.recordTransmissionCapture(input, g, copies.color, probe_view, frame_group, lp, vs_stride, fs_stride);
                 trans_frame_entries[22] = .{ .binding = 18, .resource = .{ .texture_view = copies.color.view } };
                 trans_frame_entries[24] = .{ .binding = 19, .resource = .{ .texture_view = copies.depth.view } };
                 const trans_frame_key = frame_res.key(&.{
@@ -6540,6 +6831,8 @@ pub const PbrRenderer = struct {
                     .decal_extents = decalExtents(self.frame_data.decal, self.featureCopied(mat)),
                     .surface_ior = .{ mat.ior, if (pass_is_transparent and needs_prepass_copy) 1 else 0, mat.thickness, @floatFromInt(@max(mat.height_steps, 1)) },
                     .specular_color = .{ mat.specular_color[0], mat.specular_color[1], mat.specular_color[2], @floatFromInt(decalLayerMask(self.frame_data.decal) & pbr.ALL_LAYERS) },
+                    .decal_tint = decalTint(self.frame_data.decal),
+                    .transmission_view = .{ if (needs_prepass_copy) @floatFromInt(pbr.transmission_capture_expand) else 1, 0, 0, 0 },
                 };
                 const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
                 const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));

@@ -58,6 +58,30 @@ test "each camera exports its own transmitted instance bytes" {
     try testing.expectEqual(@as(?dev_tools.FrameSubmissionStats, null), profiler.cameraSubmission(33));
 }
 
+test "profiler reset clears camera slots and a later ninth camera is recorded" {
+    var profiler = dev_tools.FrameProfilerService{};
+    profiler.recordCameraSubmission(1, .{ .instance_bytes_transmitted = 8, .camera_key = 1 });
+    try testing.expectEqual(@as(u64, 8), profiler.cameraSubmission(1).?.instance_bytes_transmitted);
+    profiler.reset();
+    try testing.expectEqual(@as(?dev_tools.FrameSubmissionStats, null), profiler.cameraSubmission(1));
+    try testing.expectEqual(@as(usize, 0), profiler.camera_count);
+
+    profiler.beginFrame(1);
+    var key: u64 = 1;
+    while (key <= dev_tools.MAX_CAMERA_SUBMISSIONS) : (key += 1) {
+        profiler.recordCameraSubmission(key, .{ .instance_bytes_transmitted = key, .camera_key = key });
+    }
+    try testing.expectEqual(@as(usize, dev_tools.MAX_CAMERA_SUBMISSIONS), profiler.camera_count);
+    profiler.recordCameraSubmission(9, .{ .instance_bytes_transmitted = 9, .camera_key = 9 });
+    try testing.expectEqual(@as(?dev_tools.FrameSubmissionStats, null), profiler.cameraSubmission(9));
+
+    profiler.beginFrame(2);
+    try testing.expectEqual(@as(?dev_tools.FrameSubmissionStats, null), profiler.cameraSubmission(1));
+    profiler.recordCameraSubmission(9, .{ .instance_bytes_transmitted = 90, .camera_key = 9 });
+    try testing.expectEqual(@as(u64, 90), profiler.cameraSubmission(9).?.instance_bytes_transmitted);
+    try testing.expectEqual(@as(?dev_tools.FrameSubmissionStats, null), profiler.cameraSubmission(1));
+}
+
 test "FrameStats is reachable through the public dev_tools module" {
     var stats = dev_tools.FrameStats{};
     stats.push(0.1);

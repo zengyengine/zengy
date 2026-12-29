@@ -110,7 +110,7 @@ pub const FrameProfilerService = struct {
     latest_snapshot: FrameTimingSnapshot = .{},
     /// Submission counters for the most recently recorded lit pass.
     submission: FrameSubmissionStats = .{},
-    /// Latest submission of each camera, in the order the cameras were recorded.
+    /// Latest submission of each camera recorded since `beginFrame` or `reset`.
     cameras: [MAX_CAMERA_SUBMISSIONS]CameraSubmission = @splat(.{}),
     /// Number of valid entries in `cameras`.
     camera_count: usize = 0,
@@ -120,7 +120,9 @@ pub const FrameProfilerService = struct {
     ema_total_ms: f64 = 0.0,
     ema_by_category: [@typeInfo(PassCategory).@"enum".field_names.len]f64 = @splat(0.0),
 
-    /// Records `stats` for `camera_key`. A repeated key replaces that camera. Extra cameras past the cap are dropped.
+    /// Records `stats` for `camera_key`. A repeated key replaces that camera.
+    /// Extra cameras past the cap are dropped for the current frame only. `beginFrame` and `reset`
+    /// clear the slots, so a later camera is recorded after earlier cameras are gone.
     pub fn recordCameraSubmission(self: *FrameProfilerService, camera_key: u64, stats: FrameSubmissionStats) void {
         for (self.cameras[0..self.camera_count]) |*slot| {
             if (slot.camera_key == camera_key) {
@@ -133,7 +135,8 @@ pub const FrameProfilerService = struct {
         self.camera_count += 1;
     }
 
-    /// Latest submission for `camera_key`, or null when that camera has not been recorded.
+    /// Latest submission for `camera_key` in the current profiler frame, or null when that camera
+    /// has not been recorded since the last `beginFrame` or `reset`.
     pub fn cameraSubmission(self: *const FrameProfilerService, camera_key: u64) ?FrameSubmissionStats {
         for (self.cameras[0..self.camera_count]) |slot| {
             if (slot.camera_key == camera_key) return slot.stats;
@@ -141,12 +144,18 @@ pub const FrameProfilerService = struct {
         return null;
     }
 
-    /// Starts a new profiling frame at `now_ns`.
+    /// Starts a new profiling frame at `now_ns` and clears the per-camera submission slots.
     pub fn beginFrame(self: *FrameProfilerService, now_ns: u64) void {
         if (!self.enabled) return;
         self.frame_active = true;
         self.frame_start_ns = now_ns;
         self.current_pass_count = 0;
+        self.clearCameraSubmissions();
+    }
+
+    fn clearCameraSubmissions(self: *FrameProfilerService) void {
+        self.cameras = @splat(.{});
+        self.camera_count = 0;
     }
 
     /// Records a render pass duration in nanoseconds under `name` and `category`.
@@ -231,13 +240,14 @@ pub const FrameProfilerService = struct {
         return samples[index];
     }
 
-    /// Clears recorded pass history and counters.
+    /// Clears recorded pass history, counters, and per-camera submission slots.
     pub fn reset(self: *FrameProfilerService) void {
         self.frame_active = false;
         self.frame_counter = 0;
         self.current_pass_count = 0;
         self.latest_snapshot = .{};
         self.submission = .{};
+        self.clearCameraSubmissions();
         @memset(&self.history, 0.0);
         self.history_head = 0;
         self.history_len = 0;
