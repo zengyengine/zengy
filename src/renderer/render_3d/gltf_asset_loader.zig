@@ -657,6 +657,7 @@ pub const GltfRuntimeBridge = struct {
 
     /// Converts a parsed `gltf.GltfMaterial` into a `pbr.StandardMaterial` without
     /// scene-scoped texture bindings (all texture slots remain `0`).
+    /// `thickness` comes from `KHR_materials_volume.thicknessFactor` and is 0 when that extension is absent.
     pub fn toStandardMaterial(gmat: *const gltf.GltfMaterial) pbr.StandardMaterial {
         return .{
             .base_color = gmat.base_color_factor,
@@ -674,6 +675,7 @@ pub const GltfRuntimeBridge = struct {
             .tex_coord = gmat.tex_coord,
             .transmission = gmat.transmission,
             .ior = gmat.ior,
+            .thickness = gmat.thickness,
             .specular_factor = gmat.specular_factor,
             .specular_color = gmat.specular_color,
             .anisotropy = gmat.anisotropy,

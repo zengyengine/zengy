@@ -31,8 +31,10 @@ revisions and platforms named there.
   the consumer. A local module-mapped test does not change published support.
 - Existing raw systems and legacy include resolvers remain supported. Canonical
   document resolver identities must be nonempty and omit scene fragments.
-- Text remains code-point based; caret placement does not add shaping, bidi,
-  grapheme editing or native IME platform certification.
+- Text layout clusters graphemes, shapes Arabic letters, and reorders bidi runs.
+  The UI caret stops on grapheme boundaries. Kerning and a full shaping library
+  stay with an optional `LayoutProvider`. Native OS IME platform certification
+  remains unverified.
 - Unloadable animation node callbacks can share a `NodeLifetime` token.
   Manual `revoke()` and automatic revocation on `App` plugin unload (via
   `App.registerPluginCleanup`, `NodeLifetime.bindToPlugin` / `createForPlugin`,

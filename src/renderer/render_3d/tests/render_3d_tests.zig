@@ -3332,8 +3332,27 @@ test "glTF material conversion preserves normal and occlusion factors" {
     try testing.expectApproxEqAbs(@as(f32, 0.35), converted.normal_scale, 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 0.65), converted.ao_strength, 1e-6);
     try testing.expectEqual(@as(f32, 0), converted.transmission);
+    try testing.expectEqual(@as(f32, 0), converted.thickness);
     try testing.expectEqual(@as(f32, 1), converted.specular_factor);
     try testing.expectEqual(@as(f32, 1), converted.uv_scale[0]);
+}
+
+test "glTF volume thickness copies onto StandardMaterial" {
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "materials": [
+        \\    { "extensions": { "KHR_materials_volume": { "thicknessFactor": 2.5 } } },
+        \\    {}
+        \\  ]
+        \\}
+    ;
+    var imported = try render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, json, null);
+    defer imported.deinit();
+    const thick = render_3d.GltfRuntimeBridge.toStandardMaterial(&imported.materials[0]);
+    const plain = render_3d.GltfRuntimeBridge.toStandardMaterial(&imported.materials[1]);
+    try testing.expectApproxEqAbs(@as(f32, 2.5), thick.thickness, 1e-6);
+    try testing.expectEqual(@as(f32, 0), plain.thickness);
 }
 
 test "extended material defaults keep the previous surface and decals stay local" {

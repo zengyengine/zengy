@@ -8,6 +8,8 @@
 //!   `TRIANGLE_FAN` primitives are expanded to triangle lists), PBR materials,
 //!   textures/images, node hierarchy and extras metadata, scenes, skins
 //!   (`inverseBindMatrices`), and animations (float or normalized integer sampler outputs).
+//! - A third-party extension registry: unknown required extensions are rejected, unknown optional
+//!   extensions are ignored, and a registered fictional name is accepted as supported.
 
 const std = @import("std");
 const pbr = @import("pbr.zig");
@@ -246,14 +248,22 @@ pub const GltfMaterial = struct {
     normal_scale: f32 = 1.0,
     /// Scalar multiplier controlling ambient occlusion influence (`occlusionTexture.strength`).
     occlusion_strength: f32 = 1.0,
-    /// `KHR_texture_transform` of the base-color texture. Identity when the extension is absent.
+    /// `KHR_texture_transform` of a sampled material texture. Identity when no sampled texture
+    /// carries the extension. The importer prefers `baseColorTexture`, then the other textures
+    /// the 0.6 lit path samples: metallic-roughness, normal, occlusion, emissive, specular, and
+    /// specular color. The lit path applies this one transform to every sampled map.
     uv_offset: [2]f32 = .{ 0, 0 },
     uv_scale: [2]f32 = .{ 1, 1 },
     uv_rotation: f32 = 0,
     tex_coord: u32 = 0,
     transmission: f32 = 0,
+    /// `KHR_materials_transmission.transmissionTexture` index. Null when absent.
+    /// The importer stores the index; the 0.6 lit path multiplies transmission by the factor only.
+    transmission_tex: ?usize = null,
     /// `KHR_materials_ior`. 1.5 when the extension is absent.
     ior: f32 = 1.5,
+    /// `KHR_materials_volume.thicknessFactor`. 0 when the extension is absent.
+    thickness: f32 = 0,
     specular_factor: f32 = 1,
     /// `KHR_materials_specular.specularTexture` index. Null when absent.
     /// The lit path reads the specular factor from that texture's alpha channel.
@@ -264,6 +274,10 @@ pub const GltfMaterial = struct {
     specular_color_tex: ?usize = null,
     /// `KHR_materials_anisotropy.anisotropyStrength`. 0 when the extension is absent.
     anisotropy: f32 = 0,
+    /// `KHR_materials_anisotropy.anisotropyRotation` in radians. 0 when the extension omits it.
+    anisotropy_rotation: f32 = 0,
+    /// `KHR_materials_anisotropy.anisotropyTexture` index. Null when absent.
+    anisotropy_tex: ?usize = null,
 
     pub fn deinit(self: *GltfMaterial, allocator: std.mem.Allocator) void {
         if (self.name) |n| allocator.free(n);
@@ -1151,20 +1165,116 @@ fn parsePrimitive(
     };
 }
 
+/// Extension names the importer already reads. They count as supported without a registry entry.
+pub const builtin_gltf_extensions = [_][]const u8{
+    "KHR_materials_transmission",
+    "KHR_materials_ior",
+    "KHR_materials_volume",
+    "KHR_materials_specular",
+    "KHR_materials_anisotropy",
+    "KHR_texture_transform",
+    "KHR_texture_basisu",
+    "MSFT_texture_dds",
+};
+
+/// Third-party glTF extension registry.
+///
+/// Contract:
+/// - Built-in names in `builtin_gltf_extensions` are always supported.
+/// - `register` adds one third-party name. Registration does not parse that extension's payload;
+///   it only marks the name as supported for the required/optional check.
+/// - A name listed in `extensionsRequired` that is neither built-in nor registered is rejected
+///   with `error.UnsupportedGltfExtension`.
+/// - A name listed only in `extensionsUsed` (optional) and not supported is ignored: the document
+///   still loads, and the unknown payload is left unread.
+/// - Node `extras` are preserved independently of this registry.
+pub const GltfExtensionRegistry = struct {
+    allocator: std.mem.Allocator,
+    names: std.ArrayList([]u8) = .empty,
+
+    /// Creates an empty registry. Built-in importer extensions stay supported without registration.
+    pub fn init(allocator: std.mem.Allocator) GltfExtensionRegistry {
+        return .{ .allocator = allocator };
+    }
+
+    /// Frees registered names.
+    pub fn deinit(self: *GltfExtensionRegistry) void {
+        for (self.names.items) |name| self.allocator.free(name);
+        self.names.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Marks `name` as a supported third-party extension. An empty name is rejected.
+    /// Registering a built-in or already registered name is a no-op.
+    pub fn register(self: *GltfExtensionRegistry, name: []const u8) !void {
+        if (name.len == 0) return error.InvalidGltfExtensionName;
+        if (self.supports(name)) return;
+        const owned = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned);
+        try self.names.append(self.allocator, owned);
+    }
+
+    /// True when `name` is built-in or was registered on this registry.
+    pub fn supports(self: *const GltfExtensionRegistry, name: []const u8) bool {
+        if (isBuiltinGltfExtension(name)) return true;
+        for (self.names.items) |registered| {
+            if (std.mem.eql(u8, registered, name)) return true;
+        }
+        return false;
+    }
+};
+
+fn isBuiltinGltfExtension(name: []const u8) bool {
+    for (builtin_gltf_extensions) |builtin| {
+        if (std.mem.eql(u8, builtin, name)) return true;
+    }
+    return false;
+}
+
+fn extensionSupported(registry: ?*const GltfExtensionRegistry, name: []const u8) bool {
+    if (registry) |reg| return reg.supports(name);
+    return isBuiltinGltfExtension(name);
+}
+
+fn validateExtensionList(list_val: std.json.Value, registry: ?*const GltfExtensionRegistry, required: bool) !void {
+    const items = try jsonArray(list_val);
+    for (items) |item| {
+        const name = try jsonString(item);
+        if (required and !extensionSupported(registry, name)) return error.UnsupportedGltfExtension;
+    }
+}
+
+fn validateDocumentExtensions(root: std.json.ObjectMap, registry: ?*const GltfExtensionRegistry) !void {
+    if (root.get("extensionsUsed")) |used| try validateExtensionList(used, registry, false);
+    if (root.get("extensionsRequired")) |required| try validateExtensionList(required, registry, true);
+}
+
 /// Loads a full glTF 2.0 or GLB 2.0 scene from memory, resolving GLB `BIN` chunks,
 /// `;base64,` data URIs, and `external_buffers` by URI.
+/// Unknown required extensions are rejected. Unknown optional extensions are ignored.
 pub fn loadGltfSceneFromMemory(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     external_buffers: ?[]const ExternalBuffer,
 ) !GltfScene {
-    return loadGltfSceneInternal(allocator, bytes, external_buffers, null);
+    return loadGltfSceneFromMemoryWithRegistry(allocator, bytes, external_buffers, null);
 }
 
-fn applyTextureTransform(mat: *GltfMaterial, info: std.json.ObjectMap) !void {
-    const extensions = info.get("extensions") orelse return;
+/// Same as `loadGltfSceneFromMemory`, using `registry` to accept additional third-party extensions.
+/// A null registry supports only the built-in importer extensions.
+pub fn loadGltfSceneFromMemoryWithRegistry(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    external_buffers: ?[]const ExternalBuffer,
+    registry: ?*const GltfExtensionRegistry,
+) !GltfScene {
+    return loadGltfSceneInternal(allocator, bytes, external_buffers, null, registry);
+}
+
+fn applyTextureTransform(mat: *GltfMaterial, info: std.json.ObjectMap) !bool {
+    const extensions = info.get("extensions") orelse return false;
     const ext_obj = try jsonObject(extensions);
-    const transform_val = ext_obj.get("KHR_texture_transform") orelse return;
+    const transform_val = ext_obj.get("KHR_texture_transform") orelse return false;
     const transform = try jsonObject(transform_val);
     if (transform.get("offset")) |off| {
         const arr = try jsonArray(off);
@@ -1178,6 +1288,14 @@ fn applyTextureTransform(mat: *GltfMaterial, info: std.json.ObjectMap) !void {
     }
     if (transform.get("rotation")) |rot| mat.uv_rotation = try jsonFloat(rot);
     if (transform.get("texCoord")) |tc| mat.tex_coord = @intCast(try jsonUsize(tc));
+    return true;
+}
+
+/// Applies `KHR_texture_transform` from `info` when the material has not already taken a transform
+/// from a higher-priority sampled texture.
+fn applySampledTextureTransform(mat: *GltfMaterial, info: std.json.ObjectMap, applied: *bool) !void {
+    if (applied.*) return;
+    if (try applyTextureTransform(mat, info)) applied.* = true;
 }
 
 fn parseTextureInfoIndex(mat: *GltfMaterial, obj: std.json.ObjectMap, slot_name: []const u8, mat_name: ?[]const u8) !usize {
@@ -1202,11 +1320,13 @@ fn loadGltfSceneInternal(
     bytes: []const u8,
     external_buffers: ?[]const ExternalBuffer,
     fallback_buffer0: ?[]const u8,
+    registry: ?*const GltfExtensionRegistry,
 ) !GltfScene {
     const chunks = try extractGlbChunks(bytes);
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, chunks.json_bytes, .{});
     defer parsed.deinit();
     const root = try jsonObject(parsed.value);
+    try validateDocumentExtensions(root, registry);
 
     // 1. Resolve buffers
     var owned_buffers: std.ArrayList([]u8) = .empty;
@@ -1311,6 +1431,7 @@ fn loadGltfSceneInternal(
                 .name = try optName(allocator, m_obj),
             };
             errdefer mat.deinit(allocator);
+            var uv_transform_applied = false;
             if (m_obj.get("pbrMetallicRoughness")) |pbr_val| {
                 const pbr_obj = try jsonObject(pbr_val);
                 if (pbr_obj.get("baseColorFactor")) |bcf| {
@@ -1323,11 +1444,12 @@ fn loadGltfSceneInternal(
                 if (pbr_obj.get("baseColorTexture")) |bct| {
                     const bct_obj = try jsonObject(bct);
                     mat.base_color_tex = try parseTextureInfoIndex(&mat, bct_obj, "baseColorTexture", mat.name);
-                    try applyTextureTransform(&mat, bct_obj);
+                    try applySampledTextureTransform(&mat, bct_obj, &uv_transform_applied);
                 }
                 if (pbr_obj.get("metallicRoughnessTexture")) |mrt| {
                     const mrt_obj = try jsonObject(mrt);
                     mat.metallic_roughness_tex = try parseTextureInfoIndex(&mat, mrt_obj, "metallicRoughnessTexture", mat.name);
+                    try applySampledTextureTransform(&mat, mrt_obj, &uv_transform_applied);
                 }
             }
             if (m_obj.get("emissiveFactor")) |ef| {
@@ -1352,31 +1474,43 @@ fn loadGltfSceneInternal(
                 const nt_obj = try jsonObject(nt);
                 mat.normal_tex = try parseTextureInfoIndex(&mat, nt_obj, "normalTexture", mat.name);
                 if (nt_obj.get("scale")) |sc| mat.normal_scale = try jsonFloat(sc);
+                try applySampledTextureTransform(&mat, nt_obj, &uv_transform_applied);
             }
             if (m_obj.get("occlusionTexture")) |ot| {
                 const ot_obj = try jsonObject(ot);
                 mat.occlusion_tex = try parseTextureInfoIndex(&mat, ot_obj, "occlusionTexture", mat.name);
                 if (ot_obj.get("strength")) |st| mat.occlusion_strength = try jsonFloat(st);
+                try applySampledTextureTransform(&mat, ot_obj, &uv_transform_applied);
             }
             if (m_obj.get("emissiveTexture")) |et| {
                 const et_obj = try jsonObject(et);
                 mat.emissive_tex = try parseTextureInfoIndex(&mat, et_obj, "emissiveTexture", mat.name);
+                try applySampledTextureTransform(&mat, et_obj, &uv_transform_applied);
             }
             if (m_obj.get("extensions")) |ext_val| {
                 const ext = try jsonObject(ext_val);
                 if (ext.get("KHR_materials_transmission")) |transmission_val| {
                     const transmission = try jsonObject(transmission_val);
                     if (transmission.get("transmissionFactor")) |factor| mat.transmission = try jsonFloat(factor);
+                    if (transmission.get("transmissionTexture")) |tex| {
+                        mat.transmission_tex = try parseTextureInfoIndex(&mat, try jsonObject(tex), "transmissionTexture", mat.name);
+                    }
                 }
                 if (ext.get("KHR_materials_ior")) |ior_val| {
                     const ior = try jsonObject(ior_val);
                     if (ior.get("ior")) |factor| mat.ior = try jsonFloat(factor);
                 }
+                if (ext.get("KHR_materials_volume")) |volume_val| {
+                    const volume = try jsonObject(volume_val);
+                    if (volume.get("thicknessFactor")) |factor| mat.thickness = try jsonFloat(factor);
+                }
                 if (ext.get("KHR_materials_specular")) |specular_val| {
                     const specular = try jsonObject(specular_val);
                     if (specular.get("specularFactor")) |factor| mat.specular_factor = try jsonFloat(factor);
                     if (specular.get("specularTexture")) |tex| {
-                        mat.specular_tex = try parseTextureInfoIndex(&mat, try jsonObject(tex), "specularTexture", mat.name);
+                        const tex_obj = try jsonObject(tex);
+                        mat.specular_tex = try parseTextureInfoIndex(&mat, tex_obj, "specularTexture", mat.name);
+                        try applySampledTextureTransform(&mat, tex_obj, &uv_transform_applied);
                     }
                     if (specular.get("specularColorFactor")) |color_val| {
                         const color = try jsonArray(color_val);
@@ -1384,12 +1518,18 @@ fn loadGltfSceneInternal(
                         mat.specular_color = .{ try jsonFloat(color[0]), try jsonFloat(color[1]), try jsonFloat(color[2]) };
                     }
                     if (specular.get("specularColorTexture")) |tex| {
-                        mat.specular_color_tex = try parseTextureInfoIndex(&mat, try jsonObject(tex), "specularColorTexture", mat.name);
+                        const tex_obj = try jsonObject(tex);
+                        mat.specular_color_tex = try parseTextureInfoIndex(&mat, tex_obj, "specularColorTexture", mat.name);
+                        try applySampledTextureTransform(&mat, tex_obj, &uv_transform_applied);
                     }
                 }
                 if (ext.get("KHR_materials_anisotropy")) |anisotropy_val| {
                     const anisotropy = try jsonObject(anisotropy_val);
                     if (anisotropy.get("anisotropyStrength")) |factor| mat.anisotropy = try jsonFloat(factor);
+                    if (anisotropy.get("anisotropyRotation")) |rotation| mat.anisotropy_rotation = try jsonFloat(rotation);
+                    if (anisotropy.get("anisotropyTexture")) |tex| {
+                        mat.anisotropy_tex = try parseTextureInfoIndex(&mat, try jsonObject(tex), "anisotropyTexture", mat.name);
+                    }
                 }
             }
             materials[mi] = mat;
@@ -1738,7 +1878,7 @@ pub fn loadGltfFromMemory(
     gltf_json: []const u8,
     external_bin: ?[]const u8,
 ) !MeshData {
-    var scene = try loadGltfSceneInternal(allocator, gltf_json, null, external_bin);
+    var scene = try loadGltfSceneInternal(allocator, gltf_json, null, external_bin, null);
     defer scene.deinit();
     if (scene.meshes.len == 0 or scene.meshes[0].primitives.len == 0) return error.InvalidGltf;
     return try scene.meshes[0].primitives[0].mesh_data.clone(allocator);
@@ -1947,6 +2087,114 @@ test "material extensions import and an unextended material keeps the previous f
     try std.testing.expectEqual(@as(?usize, null), sc.materials[1].specular_tex);
     try std.testing.expectEqual([3]f32{ 1, 1, 1 }, sc.materials[1].specular_color);
     try std.testing.expectEqual(@as(?usize, null), sc.materials[1].specular_color_tex);
+    try std.testing.expectEqual(@as(f32, 0), sc.materials[0].thickness);
+    try std.testing.expectEqual(@as(?usize, null), sc.materials[0].transmission_tex);
+    try std.testing.expectEqual(@as(f32, 0), sc.materials[0].anisotropy_rotation);
+    try std.testing.expectEqual(@as(?usize, null), sc.materials[0].anisotropy_tex);
+    try std.testing.expectEqual(@as(f32, 0), sc.materials[1].thickness);
+    try std.testing.expectEqual(@as(?usize, null), sc.materials[1].transmission_tex);
+    try std.testing.expectEqual(@as(f32, 0), sc.materials[1].anisotropy_rotation);
+    try std.testing.expectEqual(@as(?usize, null), sc.materials[1].anisotropy_tex);
+}
+
+test "authored volume, transmission texture, anisotropy, and a non-base-color transform survive import" {
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "textures": [{}, {}, {}],
+        \\  "materials": [
+        \\    {
+        \\      "pbrMetallicRoughness": {
+        \\        "baseColorTexture": { "index": 0 },
+        \\        "metallicRoughnessTexture": {
+        \\          "index": 1,
+        \\          "extensions": { "KHR_texture_transform": { "offset": [0.3, 0.4], "scale": [1.5, 2.5], "rotation": 0.2 } }
+        \\        }
+        \\      },
+        \\      "extensions": {
+        \\        "KHR_materials_transmission": { "transmissionFactor": 0.8, "transmissionTexture": { "index": 2 } },
+        \\        "KHR_materials_volume": { "thicknessFactor": 1.25 },
+        \\        "KHR_materials_anisotropy": { "anisotropyStrength": 0.5, "anisotropyRotation": 0.7, "anisotropyTexture": { "index": 2 } }
+        \\      }
+        \\    },
+        \\    {}
+        \\  ]
+        \\}
+    ;
+    var sc = try loadGltfSceneFromMemory(std.testing.allocator, json, null);
+    defer sc.deinit();
+    const authored = sc.materials[0];
+    try std.testing.expectApproxEqAbs(@as(f32, 1.25), authored.thickness, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), authored.transmission, 1e-6);
+    try std.testing.expectEqual(@as(?usize, 2), authored.transmission_tex);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), authored.anisotropy, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7), authored.anisotropy_rotation, 1e-6);
+    try std.testing.expectEqual(@as(?usize, 2), authored.anisotropy_tex);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), authored.uv_offset[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), authored.uv_offset[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), authored.uv_scale[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), authored.uv_scale[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), authored.uv_rotation, 1e-6);
+
+    const defaults = sc.materials[1];
+    try std.testing.expectEqual(@as(f32, 0), defaults.thickness);
+    try std.testing.expectEqual(@as(f32, 0), defaults.transmission);
+    try std.testing.expectEqual(@as(?usize, null), defaults.transmission_tex);
+    try std.testing.expectEqual(@as(f32, 0), defaults.anisotropy);
+    try std.testing.expectEqual(@as(f32, 0), defaults.anisotropy_rotation);
+    try std.testing.expectEqual(@as(?usize, null), defaults.anisotropy_tex);
+    try std.testing.expectEqual(@as(f32, 0), defaults.uv_offset[0]);
+    try std.testing.expectEqual(@as(f32, 1), defaults.uv_scale[0]);
+    try std.testing.expectEqual(@as(f32, 0), defaults.uv_rotation);
+}
+
+test "third-party glTF extensions distinguish required from optional and keep node extras" {
+    const extras_json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "extensionsUsed": [ "ZENGY_fictional_material" ],
+        \\  "nodes": [{ "name": "Anchor", "extras": { "kind": "marker" } }]
+        \\}
+    ;
+    const required_unknown =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "extensionsUsed": [ "ZENGY_fictional_material" ],
+        \\  "extensionsRequired": [ "ZENGY_fictional_material" ],
+        \\  "nodes": [{ "name": "Anchor", "extras": { "kind": "marker" } }]
+        \\}
+    ;
+
+    var optional_scene = try loadGltfSceneFromMemory(std.testing.allocator, extras_json, null);
+    defer optional_scene.deinit();
+    try std.testing.expectEqual(@as(usize, 1), optional_scene.nodes.len);
+    const extras = optional_scene.nodes[0].extras_json orelse return error.MissingPreservedExtras;
+    try std.testing.expect(std.mem.indexOf(u8, extras, "marker") != null);
+
+    try std.testing.expectError(error.UnsupportedGltfExtension, loadGltfSceneFromMemory(std.testing.allocator, required_unknown, null));
+
+    var registry = GltfExtensionRegistry.init(std.testing.allocator);
+    defer registry.deinit();
+    try registry.register("ZENGY_fictional_material");
+    try std.testing.expect(registry.supports("ZENGY_fictional_material"));
+    try std.testing.expect(!registry.supports("ZENGY_other_optional"));
+
+    var registered = try loadGltfSceneFromMemoryWithRegistry(std.testing.allocator, required_unknown, null, &registry);
+    defer registered.deinit();
+    const registered_extras = registered.nodes[0].extras_json orelse return error.MissingPreservedExtras;
+    try std.testing.expect(std.mem.indexOf(u8, registered_extras, "marker") != null);
+
+    const optional_other =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "extensionsUsed": [ "ZENGY_other_optional" ],
+        \\  "nodes": [{ "extras": { "kind": "kept" } }]
+        \\}
+    ;
+    var ignored = try loadGltfSceneFromMemoryWithRegistry(std.testing.allocator, optional_other, null, &registry);
+    defer ignored.deinit();
+    const kept = ignored.nodes[0].extras_json orelse return error.MissingPreservedExtras;
+    try std.testing.expect(std.mem.indexOf(u8, kept, "kept") != null);
 }
 
 test "loadGltfSceneFromMemory frees node and skin names when a later field is invalid" {

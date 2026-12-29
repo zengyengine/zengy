@@ -145,12 +145,14 @@ pub const FrameProfilerService = struct {
     }
 
     /// Starts a new profiling frame at `now_ns` and clears the per-camera submission slots.
+    /// Camera slots are cleared even when the profiler is disabled, so a later enable still
+    /// sees a fresh frame and a ninth distinct `camera_key` is not dropped by stale slots.
     pub fn beginFrame(self: *FrameProfilerService, now_ns: u64) void {
+        self.clearCameraSubmissions();
         if (!self.enabled) return;
         self.frame_active = true;
         self.frame_start_ns = now_ns;
         self.current_pass_count = 0;
-        self.clearCameraSubmissions();
     }
 
     fn clearCameraSubmissions(self: *FrameProfilerService) void {
