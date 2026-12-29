@@ -3355,6 +3355,152 @@ test "glTF volume thickness copies onto StandardMaterial" {
     try testing.expectEqual(@as(f32, 0), plain.thickness);
 }
 
+test "glTF loader binds transmission and anisotropy maps and keeps per-map transforms" {
+    const allocator = testing.allocator;
+    const MockCtx = struct {
+        next_tex: u64 = 11,
+        linear_uploads: usize = 0,
+
+        fn uploadMesh(_: *anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
+            return 1;
+        }
+        fn destroyMesh(_: *anyopaque, _: u64) void {}
+        fn uploadTexture(
+            ctx_ptr: *anyopaque,
+            _: *const render_3d.gltf.GltfTexture,
+            _: ?*const render_3d.gltf.GltfImage,
+            cs: render_3d.ColorSpace,
+        ) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            if (cs == .linear) self.linear_uploads += 1;
+            const h = self.next_tex;
+            self.next_tex += 1;
+            return h;
+        }
+        fn destroyTexture(_: *anyopaque, _: u64) void {}
+    };
+
+    var mock: MockCtx = .{};
+    var asset_svc = assets.AssetService.init(allocator);
+    defer asset_svc.deinit();
+    var mat_reg = try pbr.MaterialRegistry.init(allocator);
+    defer mat_reg.deinit();
+    var bridge = render_3d.GltfRuntimeBridge.init(allocator);
+    defer bridge.deinit();
+    try bridge.setGpuHooks(.{
+        .context = &mock,
+        .upload_mesh = MockCtx.uploadMesh,
+        .destroy_mesh = MockCtx.destroyMesh,
+        .upload_texture = MockCtx.uploadTexture,
+        .destroy_texture = MockCtx.destroyTexture,
+    });
+
+    var mem_src = assets.MemoryAssetSource.init(allocator);
+    defer mem_src.deinit();
+    const gltf_json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "images": [
+        \\    { "uri": "data:image/png;base64,iVBORw0KGgo=" },
+        \\    { "uri": "data:image/png;base64,iVBORw0KGgo=" }
+        \\  ],
+        \\  "textures": [{ "source": 0 }, { "source": 1 }],
+        \\  "materials": [
+        \\    {
+        \\      "name": "GlassAniso",
+        \\      "pbrMetallicRoughness": {
+        \\        "baseColorTexture": {
+        \\          "index": 0,
+        \\          "extensions": { "KHR_texture_transform": { "offset": [0.15, 0.25], "scale": [1.2, 1.4] } }
+        \\        }
+        \\      },
+        \\      "extensions": {
+        \\        "KHR_materials_transmission": {
+        \\          "transmissionFactor": 0.6,
+        \\          "transmissionTexture": {
+        \\            "index": 0,
+        \\            "extensions": { "KHR_texture_transform": { "offset": [0.35, 0.45], "scale": [0.5, 0.75], "rotation": 0.2 } }
+        \\          }
+        \\        },
+        \\        "KHR_materials_anisotropy": {
+        \\          "anisotropyStrength": 0.4,
+        \\          "anisotropyRotation": 0.7,
+        \\          "anisotropyTexture": {
+        \\            "index": 1,
+        \\            "texCoord": 1,
+        \\            "extensions": { "KHR_texture_transform": { "offset": [0.55, 0.65], "rotation": 1.1 } }
+        \\          }
+        \\        }
+        \\      }
+        \\    },
+        \\    { "name": "Plain" }
+        \\  ]
+        \\}
+    ;
+    try mem_src.put("glass_aniso.gltf", gltf_json);
+    try asset_svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&asset_svc, render_3d.MODULE_OWNER_ID);
+
+    const scene_h = try asset_svc.load(render_3d.gltf.GltfScene, "memory://glass_aniso.gltf");
+    try bridge.uploadScene(&asset_svc, &mat_reg, scene_h.raw);
+
+    const glass_sub = asset_svc.getSubAsset(scene_h.raw, "Material0").?;
+    const glass = mat_reg.getConst(bridge.getMaterialHandle(glass_sub).?).?;
+    try testing.expect(glass.transmission_tex != 0);
+    try testing.expect(glass.anisotropy_tex != 0);
+    try testing.expect(glass.transmission_tex != glass.anisotropy_tex);
+    try testing.expect(bridge.getGpuTextureHandle(glass.transmission_tex) != null);
+    try testing.expect(bridge.getGpuTextureHandle(glass.anisotropy_tex) != null);
+    try testing.expect(mock.linear_uploads >= 2);
+    try testing.expectApproxEqAbs(@as(f32, 0.6), glass.transmission, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.4), glass.anisotropy, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.7), glass.anisotropy_rotation, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.15), glass.uv_offset[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), glass.uv_offset[1], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.35), glass.transmission_uv.offset[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.45), glass.transmission_uv.offset[1], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), glass.transmission_uv.scale[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), glass.transmission_uv.scale[1], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.2), glass.transmission_uv.rotation, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.55), glass.anisotropy_uv.offset[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.65), glass.anisotropy_uv.offset[1], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.1), glass.anisotropy_uv.rotation, 1e-6);
+    try testing.expectEqual(@as(u32, 1), glass.anisotropy_uv.tex_coord);
+
+    const plain_sub = asset_svc.getSubAsset(scene_h.raw, "Material1").?;
+    const plain = mat_reg.getConst(bridge.getMaterialHandle(plain_sub).?).?;
+    try testing.expectEqual(@as(u64, 0), plain.transmission_tex);
+    try testing.expectEqual(@as(u64, 0), plain.anisotropy_tex);
+    try testing.expectEqual(@as(f32, 0), plain.anisotropy_rotation);
+    try testing.expectEqual(@as(f32, 0), plain.transmission_uv.offset[0]);
+    try testing.expectEqual(@as(f32, 1), plain.anisotropy_uv.scale[0]);
+}
+
+test "authored anisotropy rotation and a missing map keep the lit material contract" {
+    const kept = render_3d.pbr.rotateAnisotropyFrame(.{ 1, 0, 0 }, .{ 0, 1, 0 }, 0);
+    try testing.expectEqual([3]f32{ 1, 0, 0 }, kept.tangent);
+    try testing.expectEqual([3]f32{ 0, 1, 0 }, kept.bitangent);
+    const turned = render_3d.pbr.rotateAnisotropyFrame(.{ 1, 0, 0 }, .{ 0, 1, 0 }, std.math.pi / 2.0);
+    try testing.expectApproxEqAbs(@as(f32, 0), turned.tangent[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1), turned.tangent[1], 1e-5);
+    const n = [3]f32{ 0, 0, 1 };
+    const view = [3]f32{ 0, 0, 1 };
+    const light = [3]f32{ 0.35, 0.1, 0.9 };
+    const mesh = render_3d.pbr.anisotropicSpecular(n, kept.tangent, kept.bitangent, view, light, 0.35, 0.8);
+    const rotated = render_3d.pbr.anisotropicSpecular(n, turned.tangent, turned.bitangent, view, light, 0.35, 0.8);
+    try testing.expect(mesh != rotated);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), render_3d.pbr.transmissionFromMap(0.5, null), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.2), render_3d.pbr.transmissionFromMap(0.5, 0.4), 1e-6);
+    const identity = render_3d.pbr.applyUvTransform(.{ 0.25, 0.5 }, .{});
+    try testing.expectEqual([2]f32{ 0.25, 0.5 }, identity);
+    const shifted = render_3d.pbr.applyUvTransform(.{ 0.25, 0.5 }, .{ .offset = .{ 0.1, 0.2 }, .scale = .{ 2, 1 } });
+    try testing.expectApproxEqAbs(@as(f32, 0.6), shifted[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.7), shifted[1], 1e-6);
+    const base_only = render_3d.pbr.StandardMaterial{ .uv_offset = .{ 0.3, 0.4 }, .metallic_roughness_uv = .{ .offset = .{ 0.8, 0.9 } } };
+    try testing.expectApproxEqAbs(@as(f32, 0.3), render_3d.pbr.UvTransform.fromBase(base_only).offset[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.8), base_only.metallic_roughness_uv.offset[0], 1e-6);
+}
+
 test "extended material defaults keep the previous surface and decals stay local" {
     const mat = render_3d.pbr.StandardMaterial{};
     try testing.expectEqual(@as(f32, 0), mat.transmission);
@@ -3460,12 +3606,28 @@ test "lit material resolution maps specular and height texture ids" {
     defer bridge.deinit();
     try bridge.gpu_texture_handles.put(testing.allocator, 7, 70);
     try bridge.gpu_texture_handles.put(testing.allocator, 8, 80);
-    const resolved = render_3d.resolveMaterialTextures(.{ .specular_tex = 7, .height_tex = 8, .height_scale = 0.1 }, &bridge);
+    try bridge.gpu_texture_handles.put(testing.allocator, 9, 90);
+    try bridge.gpu_texture_handles.put(testing.allocator, 10, 100);
+    const resolved = render_3d.resolveMaterialTextures(.{
+        .specular_tex = 7,
+        .height_tex = 8,
+        .height_scale = 0.1,
+        .transmission_tex = 9,
+        .anisotropy_tex = 10,
+        .anisotropy_rotation = 0.7,
+        .transmission_uv = .{ .offset = .{ 0.2, 0.3 } },
+    }, &bridge);
     try testing.expectEqual(@as(u64, 70), resolved.specular_tex);
     try testing.expectEqual(@as(u64, 80), resolved.height_tex);
+    try testing.expectEqual(@as(u64, 90), resolved.transmission_tex);
+    try testing.expectEqual(@as(u64, 100), resolved.anisotropy_tex);
+    try testing.expectApproxEqAbs(@as(f32, 0.7), resolved.anisotropy_rotation, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.2), resolved.transmission_uv.offset[0], 1e-6);
     const unchanged = render_3d.resolveMaterialTextures(.{}, &bridge);
     try testing.expectEqual(@as(u64, 0), unchanged.specular_tex);
     try testing.expectEqual(@as(u64, 0), unchanged.height_tex);
+    try testing.expectEqual(@as(u64, 0), unchanged.transmission_tex);
+    try testing.expectEqual(@as(u64, 0), unchanged.anisotropy_tex);
 }
 
 test "mesh LOD history keeps free slots under LOD entity churn" {

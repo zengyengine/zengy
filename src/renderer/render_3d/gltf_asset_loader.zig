@@ -658,6 +658,7 @@ pub const GltfRuntimeBridge = struct {
     /// Converts a parsed `gltf.GltfMaterial` into a `pbr.StandardMaterial` without
     /// scene-scoped texture bindings (all texture slots remain `0`).
     /// `thickness` comes from `KHR_materials_volume.thicknessFactor` and is 0 when that extension is absent.
+    /// `anisotropy_rotation` and each map's `KHR_texture_transform` are copied even when textures stay unbound.
     pub fn toStandardMaterial(gmat: *const gltf.GltfMaterial) pbr.StandardMaterial {
         return .{
             .base_color = gmat.base_color_factor,
@@ -673,12 +674,21 @@ pub const GltfRuntimeBridge = struct {
             .uv_scale = gmat.uv_scale,
             .uv_rotation = gmat.uv_rotation,
             .tex_coord = gmat.tex_coord,
+            .metallic_roughness_uv = gmat.metallic_roughness_uv,
+            .normal_uv = gmat.normal_uv,
+            .occlusion_uv = gmat.occlusion_uv,
+            .emissive_uv = gmat.emissive_uv,
+            .specular_uv = gmat.specular_uv,
+            .specular_color_uv = gmat.specular_color_uv,
+            .transmission_uv = gmat.transmission_uv,
+            .anisotropy_uv = gmat.anisotropy_uv,
             .transmission = gmat.transmission,
             .ior = gmat.ior,
             .thickness = gmat.thickness,
             .specular_factor = gmat.specular_factor,
             .specular_color = gmat.specular_color,
             .anisotropy = gmat.anisotropy,
+            .anisotropy_rotation = gmat.anisotropy_rotation,
         };
     }
 
@@ -707,7 +717,9 @@ pub const GltfRuntimeBridge = struct {
 
     fn inferTextureColorSpace(gscene: *const gltf.GltfScene, tex_index: usize) ColorSpace {
         for (gscene.materials) |mat| {
-            if (mat.normal_tex == tex_index or mat.metallic_roughness_tex == tex_index or mat.occlusion_tex == tex_index) {
+            if (mat.normal_tex == tex_index or mat.metallic_roughness_tex == tex_index or mat.occlusion_tex == tex_index or
+                mat.transmission_tex == tex_index or mat.anisotropy_tex == tex_index or mat.specular_tex == tex_index)
+            {
                 return .linear;
             }
         }
@@ -749,6 +761,8 @@ pub const GltfRuntimeBridge = struct {
         std_mat.emissive_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.emissive_tex, .srgb);
         std_mat.specular_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.specular_tex, .linear);
         std_mat.specular_color_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.specular_color_tex, .srgb);
+        std_mat.transmission_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.transmission_tex, .linear);
+        std_mat.anisotropy_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.anisotropy_tex, .linear);
         return std_mat;
     }
 

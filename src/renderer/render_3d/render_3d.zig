@@ -620,6 +620,12 @@ pub fn resolveMaterialTextures(mat: pbr.StandardMaterial, bridge: ?*const GltfRu
     if (resolved.height_tex != 0) {
         resolved.height_tex = b.getGpuTextureHandle(resolved.height_tex) orelse resolved.height_tex;
     }
+    if (resolved.transmission_tex != 0) {
+        resolved.transmission_tex = b.getGpuTextureHandle(resolved.transmission_tex) orelse resolved.transmission_tex;
+    }
+    if (resolved.anisotropy_tex != 0) {
+        resolved.anisotropy_tex = b.getGpuTextureHandle(resolved.anisotropy_tex) orelse resolved.anisotropy_tex;
+    }
     return resolved;
 }
 

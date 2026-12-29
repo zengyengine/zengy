@@ -27,9 +27,13 @@ test "shared PBR WGSL source is composed before both shader variants" {
         try std.testing.expect(std.mem.startsWith(u8, source, shader_source.common_prefix));
         try std.testing.expect(std.mem.endsWith(u8, source, body));
         try std.testing.expect(std.mem.indexOf(u8, body, "var zengy_feature_maps: texture_2d<f32>") != null);
-        try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(0u, v_uv_1, true)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(0u, v_uv_1, true).a") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(0u, mapUv(5u), true)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(0u, mapUv(5u), true).a") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(1u, uv, true)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(580u, mapUv(8u), true)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(581u, mapUv(9u), true)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "anisotropy_frame.x") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "map_uv") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "sampleAtlas(2u, uv, false)") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "shaded * ext.z") == null);
         try std.testing.expect(std.mem.indexOf(u8, body, "dielectricSpecularScale()") != null);

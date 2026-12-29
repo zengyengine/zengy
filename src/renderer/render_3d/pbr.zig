@@ -84,13 +84,24 @@ pub const StandardMaterial = struct {
     height_scale: f32 = 0,
     /// Optional height texture sampled by the lit path. 0 means none.
     height_tex: u64 = 0,
-    /// `KHR_texture_transform` offset, scale, and rotation in radians. Identity keeps the previous UVs.
+    /// `KHR_texture_transform` of the base-color map. Identity keeps the previous UVs.
+    /// Other sampled maps use their own transform fields below.
     uv_offset: [2]f32 = .{ 0, 0 },
     uv_scale: [2]f32 = .{ 1, 1 },
     uv_rotation: f32 = 0,
-    /// Texture coordinate set sampled by the lit path. Set 0 is `TEXCOORD_0`. Set 1 is `TEXCOORD_1`
+    /// Texture coordinate set of the base-color map. Set 0 is `TEXCOORD_0`. Set 1 is `TEXCOORD_1`
     /// when the mesh uploaded that set; a missing set falls back to set 0. Other sets fall back to set 0.
     tex_coord: u32 = 0,
+    /// Per-map `KHR_texture_transform` for the other sampled maps. Identity leaves that map on its mesh UV.
+    metallic_roughness_uv: UvTransform = .{},
+    normal_uv: UvTransform = .{},
+    occlusion_uv: UvTransform = .{},
+    emissive_uv: UvTransform = .{},
+    specular_uv: UvTransform = .{},
+    specular_color_uv: UvTransform = .{},
+    height_uv: UvTransform = .{},
+    transmission_uv: UvTransform = .{},
+    anisotropy_uv: UvTransform = .{},
     /// Optical thickness of a transmissive surface. 0 keeps the previous transmission.
     /// A larger value tints the transmitted sample by `base_color` over that path length.
     thickness: f32 = 0,
@@ -100,9 +111,72 @@ pub const StandardMaterial = struct {
     /// Optional `KHR_materials_specular.specularColorTexture`. The lit path multiplies the
     /// dielectric specular lobe by the sampled RGB. 0 means none.
     specular_color_tex: u64 = 0,
+    /// Optional `KHR_materials_transmission.transmissionTexture`. The lit path multiplies
+    /// `transmission` by the red channel. 0 means none, so a missing map keeps the factor-only result.
+    transmission_tex: u64 = 0,
+    /// Optional `KHR_materials_anisotropy.anisotropyTexture`. RG is the tangent-space direction
+    /// and B scales `anisotropy`. 0 means none, so a missing map keeps the scalar strength.
+    anisotropy_tex: u64 = 0,
+    /// `KHR_materials_anisotropy.anisotropyRotation` in radians. 0 keeps the mesh tangent frame.
+    anisotropy_rotation: f32 = 0,
     /// Parallax sample limit. Values below 1 use 1. The lit path stops at this many height samples.
     height_steps: u32 = 8,
 };
+
+/// One sampled map's `KHR_texture_transform`. Identity keeps the mesh UV.
+pub const UvTransform = struct {
+    offset: [2]f32 = .{ 0, 0 },
+    scale: [2]f32 = .{ 1, 1 },
+    rotation: f32 = 0,
+    tex_coord: u32 = 0,
+
+    /// Base-color transform stored in the legacy material fields.
+    pub fn fromBase(material: StandardMaterial) UvTransform {
+        return .{
+            .offset = material.uv_offset,
+            .scale = material.uv_scale,
+            .rotation = material.uv_rotation,
+            .tex_coord = material.tex_coord,
+        };
+    }
+};
+
+/// Applies `transform` to `uv`. Identity returns `uv` unchanged.
+pub fn applyUvTransform(uv: [2]f32, transform: UvTransform) [2]f32 {
+    const scaled = .{ uv[0] * transform.scale[0], uv[1] * transform.scale[1] };
+    const c = @cos(transform.rotation);
+    const s = @sin(transform.rotation);
+    return .{
+        c * scaled[0] - s * scaled[1] + transform.offset[0],
+        s * scaled[0] + c * scaled[1] + transform.offset[1],
+    };
+}
+
+/// Rotates a tangent frame by `rotation` radians. Zero leaves the mesh frame unchanged.
+pub fn rotateAnisotropyFrame(tangent: [3]f32, bitangent: [3]f32, rotation: f32) struct { tangent: [3]f32, bitangent: [3]f32 } {
+    if (rotation == 0) return .{ .tangent = tangent, .bitangent = bitangent };
+    const c = @cos(rotation);
+    const s = @sin(rotation);
+    return .{
+        .tangent = .{
+            c * tangent[0] + s * bitangent[0],
+            c * tangent[1] + s * bitangent[1],
+            c * tangent[2] + s * bitangent[2],
+        },
+        .bitangent = .{
+            c * bitangent[0] - s * tangent[0],
+            c * bitangent[1] - s * tangent[1],
+            c * bitangent[2] - s * tangent[2],
+        },
+    };
+}
+
+/// Transmission used by the lit path. A missing map (`mapped_red` null) keeps `factor`.
+pub fn transmissionFromMap(factor: f32, mapped_red: ?f32) f32 {
+    const base = std.math.clamp(factor, 0, 1);
+    const red = mapped_red orelse return base;
+    return base * std.math.clamp(red, 0, 1);
+}
 
 /// Point-light slots reserved in the atlas. The lit path uploads at most this many point lights.
 pub const feature_point_slots: u32 = 256;
@@ -111,10 +185,14 @@ pub const feature_spot_slots: u32 = 256;
 /// Rectangular-light slots reserved in the atlas. The lit path uploads at most this many rect lights.
 pub const feature_rect_slots: u32 = 64;
 /// Total atlas slots: specular, height, decal, then every reserved point, spot, and rect slot,
-/// then the specular-color map.
-pub const feature_slot_count: u32 = 4 + feature_point_slots + feature_spot_slots + feature_rect_slots;
+/// then the specular-color, transmission, and anisotropy maps.
+pub const feature_slot_count: u32 = 6 + feature_point_slots + feature_spot_slots + feature_rect_slots;
 /// Atlas slot of the specular-color map. Point, spot, and rect slots keep their previous indices.
 pub const feature_specular_color_slot: u32 = 3 + feature_point_slots + feature_spot_slots + feature_rect_slots;
+/// Atlas slot of the transmission map. The lit path multiplies the transmission factor by red.
+pub const feature_transmission_slot: u32 = feature_specular_color_slot + 1;
+/// Atlas slot of the anisotropy map. RG is direction and B scales strength.
+pub const feature_anisotropy_slot: u32 = feature_specular_color_slot + 2;
 /// Kept for callers that still size the old six-layer array. The lit path now uses `feature_slot_count`.
 pub const feature_layer_count: u32 = 6;
 
@@ -758,7 +836,8 @@ fn normalize3(v: [3]f32) [3]f32 {
 
 /// Specular GGX term for one light. Anisotropy 0 matches the isotropic lobe.
 /// A non-zero value stretches the lobe along `tangent`, so a rotated tangent changes the highlight.
-/// The lit pass also bends the environment reflection with the same tangent frame.
+/// The lit pass rotates that frame by `anisotropy_rotation` and, when an anisotropy map is bound,
+/// by the map direction, then bends the environment reflection with the same frame.
 pub fn anisotropicSpecular(normal: [3]f32, tangent: [3]f32, bitangent: [3]f32, view: [3]f32, light: [3]f32, roughness: f32, anisotropy: f32) f32 {
     const n = normalize3(normal);
     const v = normalize3(view);

@@ -39,6 +39,8 @@ fn featureSlots(self: *const PbrRenderer, material: pbr.StandardMaterial, out: *
     out[1] = material.height_tex;
     out[2] = if (self.frame_data.decal) |decal| decal.texture else 0;
     out[pbr.feature_specular_color_slot] = material.specular_color_tex;
+    out[pbr.feature_transmission_slot] = material.transmission_tex;
+    out[pbr.feature_anisotropy_slot] = material.anisotropy_tex;
     const points = @min(self.frame_data.point_lights.len, @as(usize, pbr.feature_point_slots));
     for (0..points) |i| out[pbr.featurePointSlot(@intCast(i))] = self.frame_data.point_lights[i].light_texture;
     const spots = @min(self.frame_data.spot_lights.len, @as(usize, pbr.feature_spot_slots));
@@ -94,7 +96,7 @@ fn scaleClipXY(matrix: [16]f32, expand: f32) [16]f32 {
     return out;
 }
 
-fn decalExtents(decal: ?pbr.ExtractedDecal, copied: u8) [4]f32 {
+fn decalExtents(decal: ?pbr.ExtractedDecal, copied: u16) [4]f32 {
     const value = decal orelse return .{ 0.5, 0.5, 0.5, 0 };
     if ((copied & 16) == 0 and value.texture != 0) return .{ value.half_extents[0], value.half_extents[1], value.half_extents[2], 0 };
     return .{ value.half_extents[0], value.half_extents[1], value.half_extents[2], 1 };
@@ -1799,8 +1801,9 @@ pub const PbrRenderer = struct {
         view: gpu.TextureViewHandle,
         buffer: gpu.BufferHandle,
         groups: []gpu.BindGroupHandle,
-        /// Bit 0 specular, 1 height, 2 any spot, 3 any point, 4 decal, 5 any rect.
-        copied: u8 = 0,
+        /// Bit 0 specular, 1 height, 2 any spot, 3 any point, 4 decal, 5 any rect, 6 specular color,
+        /// 8 transmission, 9 anisotropy.
+        copied: u16 = 0,
     };
 
     fn featureKey(ids: []const u64) u64 {
@@ -1885,7 +1888,7 @@ pub const PbrRenderer = struct {
                 for (groups.items) |group| device.destroyBindGroup(group);
                 groups.deinit(self.allocator);
             }
-            var copied: u8 = 0;
+            var copied: u16 = 0;
             var tile_i: u32 = 0;
             const cell = grid.tile + 1;
             for (sources, 0..) |maybe, slot| {
@@ -1920,6 +1923,8 @@ pub const PbrRenderer = struct {
                 if (slot >= pbr.featureSpotSlot(0) and slot < pbr.featureRectSlot(0)) copied |= 4;
                 if (slot >= pbr.featureRectSlot(0) and slot < pbr.feature_specular_color_slot) copied |= 32;
                 if (slot == pbr.feature_specular_color_slot) copied |= 64;
+                if (slot == pbr.feature_transmission_slot) copied |= 256;
+                if (slot == pbr.feature_anisotropy_slot) copied |= 512;
                 tile_i += 1;
             }
 
@@ -1951,7 +1956,7 @@ pub const PbrRenderer = struct {
         return g.feature_rects;
     }
 
-    fn featureCopied(self: *const PbrRenderer, material: pbr.StandardMaterial) u8 {
+    fn featureCopied(self: *const PbrRenderer, material: pbr.StandardMaterial) u16 {
         if (self.featureLookup(material)) |entry| return entry.copied;
         return 0;
     }
@@ -6211,7 +6216,14 @@ pub const PbrRenderer = struct {
                 .surface_ior = .{ mat.ior, 0, mat.thickness, @floatFromInt(@max(mat.height_steps, 1)) },
                 .specular_color = .{ mat.specular_color[0], mat.specular_color[1], mat.specular_color[2], @floatFromInt(decalLayerMask(self.frame_data.decal) & pbr.ALL_LAYERS) },
                 .decal_tint = decalTint(self.frame_data.decal),
-                .transmission_view = .{ 1, if ((self.featureCopied(mat) & 64) != 0) 1 else 0, 0, 0 },
+                .transmission_view = .{
+                    1,
+                    if ((self.featureCopied(mat) & 64) != 0) 1 else 0,
+                    if ((self.featureCopied(mat) & 256) != 0) 1 else 0,
+                    if ((self.featureCopied(mat) & 512) != 0) 1 else 0,
+                },
+                .map_uv = layout.packMapUv(mat),
+                .anisotropy_frame = .{ mat.anisotropy_rotation, 0, 0, 0 },
             };
             const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
             const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));
@@ -6834,7 +6846,14 @@ pub const PbrRenderer = struct {
                     .surface_ior = .{ mat.ior, if (pass_is_transparent and needs_prepass_copy) 1 else 0, mat.thickness, @floatFromInt(@max(mat.height_steps, 1)) },
                     .specular_color = .{ mat.specular_color[0], mat.specular_color[1], mat.specular_color[2], @floatFromInt(decalLayerMask(self.frame_data.decal) & pbr.ALL_LAYERS) },
                     .decal_tint = decalTint(self.frame_data.decal),
-                    .transmission_view = .{ if (needs_prepass_copy) @floatFromInt(pbr.transmission_capture_expand) else 1, if ((self.featureCopied(mat) & 64) != 0) 1 else 0, 0, 0 },
+                    .transmission_view = .{
+                        if (needs_prepass_copy) @floatFromInt(pbr.transmission_capture_expand) else 1,
+                        if ((self.featureCopied(mat) & 64) != 0) 1 else 0,
+                        if ((self.featureCopied(mat) & 256) != 0) 1 else 0,
+                        if ((self.featureCopied(mat) & 512) != 0) 1 else 0,
+                    },
+                    .map_uv = layout.packMapUv(mat),
+                    .anisotropy_frame = .{ mat.anisotropy_rotation, 0, 0, 0 },
                 };
                 const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
                 const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));

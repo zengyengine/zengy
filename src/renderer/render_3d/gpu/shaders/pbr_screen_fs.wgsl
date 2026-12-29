@@ -95,7 +95,13 @@ struct PbrFragUniforms {
     /// xyz decal RGB. White keeps the previous decal.
     decal_tint: vec4<f32>,
     /// x transmission capture expand. 1 keeps a screen-sized copy. The presented view occupies the center.
+    /// y is 1 when the specular-color map was copied. z is 1 when the transmission map was copied.
+    /// w is 1 when the anisotropy map was copied.
     transmission_view: vec4<f32>,
+    /// Per sampled map: offset.xy + scale.xy, then rotation, texCoord, 0, 0.
+    map_uv: array<vec4<f32>, 20>,
+    /// x is anisotropyRotation in radians. 0 keeps the mesh tangent frame.
+    anisotropy_frame: vec4<f32>,
 }
 
 struct FragmentOutput {
@@ -189,6 +195,10 @@ var zengy_scene_color_samp: sampler;
 var<uniform> global_4: PbrFragUniforms;
 var<private> zengy_tangent: vec3<f32>;
 var<private> zengy_bitangent: vec3<f32>;
+var<private> zengy_raw_uv0: vec2<f32>;
+var<private> zengy_raw_uv1: vec2<f32>;
+var<private> zengy_parallax_delta: vec2<f32>;
+var<private> zengy_aniso_strength: f32;
 var<private> frag_color: vec4<f32>;
 var<private> out_surface: vec4<f32>;
 var<private> out_diffuse: vec4<f32>;
@@ -327,7 +337,7 @@ fn packRgb(v_16: vec3<f32>) -> f32 {
 }
 
 fn distributionGGX(N: vec3<f32>, H: vec3<f32>, roughness: f32) -> f32 {
-    return zengyDistributionAniso(N, zengy_tangent, zengy_bitangent, H, roughness, global_4.surface_ext.y);
+    return zengyDistributionAniso(N, zengy_tangent, zengy_bitangent, H, roughness, zengy_aniso_strength);
 }
 
 fn zengyBuildFrame(N: vec3<f32>, uv: vec2<f32>) {
@@ -349,16 +359,34 @@ fn zengyBuildFrame(N: vec3<f32>, uv: vec2<f32>) {
     }
     zengy_tangent = normalize(T);
     zengy_bitangent = normalize(B);
+    var angle = global_4.anisotropy_frame.x;
+    zengy_aniso_strength = global_4.surface_ext.y;
+    if (global_4.transmission_view.w > 0.5) {
+        let texel = sampleAtlas(581u, mapUv(9u), true);
+        let dir = texel.rg * 2.0 - vec2<f32>(1.0, 1.0);
+        if (dot(dir, dir) > 0.000001) {
+            angle = angle + atan2(dir.y, dir.x);
+        }
+        zengy_aniso_strength = zengy_aniso_strength * texel.b;
+    }
+    if (angle != 0.0) {
+        let c = cos(angle);
+        let s = sin(angle);
+        let turned_t = c * zengy_tangent + s * zengy_bitangent;
+        let turned_b = c * zengy_bitangent - s * zengy_tangent;
+        zengy_tangent = normalize(turned_t);
+        zengy_bitangent = normalize(turned_b);
+    }
 }
 
 fn dielectricSpecularScale() -> vec3<f32> {
     var scale = global_4.surface_ext.z * global_4.specular_color.xyz;
     if (global_4.feature_flags.x > 0.5) {
         // KHR_materials_specular stores the factor in alpha.
-        scale = scale * sampleAtlas(0u, v_uv_1, true).a;
+        scale = scale * sampleAtlas(0u, mapUv(5u), true).a;
     }
     if (global_4.transmission_view.y > 0.5) {
-        scale = scale * sampleAtlas(579u, v_uv_1, true).rgb;
+        scale = scale * sampleAtlas(579u, mapUv(6u), true).rgb;
     }
     return scale;
 }
@@ -2100,7 +2128,7 @@ fn main_1() {
     out_specular = vec4(0f);
     let _e154 = global_4.emissive_weight;
     let _e156 = v_uv_1;
-    let _e157 = textureSample(zengy_u_emissive_tex_image, zengy_u_emissive_tex_sampler, _e156);
+    let _e157 = textureSample(zengy_u_emissive_tex_image, zengy_u_emissive_tex_sampler, mapUv(4u));
     emissive_rgb = (_e154.xyz * _e157.xyz);
     let _e161 = global_4.mat_flags;
     if (_e161.x > 0.5f) {
@@ -2115,7 +2143,7 @@ fn main_1() {
         }
     }
     let _e178 = v_uv_1;
-    let _e179 = textureSample(zengy_u_mr_tex_image, zengy_u_mr_tex_sampler, _e178);
+    let _e179 = textureSample(zengy_u_mr_tex_image, zengy_u_mr_tex_sampler, mapUv(1u));
     mr = _e179;
     let _e181 = global_4.mat_params;
     let _e183 = mr;
@@ -2141,7 +2169,7 @@ fn main_1() {
         {
             let _e217 = N_22;
             let _e218 = V_14;
-            let _e219 = v_uv_1;
+            let _e219 = mapUv(2u);
             let _e220 = perturbNormal(_e217, _e218, _e219);
             N_22 = _e220;
         }
@@ -2480,7 +2508,7 @@ fn main_1() {
     diffuse_ibl = (_e804 * _e805.xyz);
     let _e809 = V_14;
     let _e811 = N_22;
-    R = zengyAnisotropicReflection(_e811, _e809, zengy_tangent, zengy_bitangent, global_4.surface_ext.y);
+    R = zengyAnisotropicReflection(_e811, _e809, zengy_tangent, zengy_bitangent, zengy_aniso_strength);
     let _e814 = R;
     let _e815 = equirectUv(_e814);
     let _e816 = roughness_18;
@@ -2675,7 +2703,7 @@ fn main_1() {
     let _e1153 = Ems;
     specular_ibl = (_e1150 * (_e1151 + (_e1152 * _e1153)));
     let _e1158 = v_uv_1;
-    let _e1159 = textureSample(zengy_u_ao_tex_image, zengy_u_ao_tex_sampler, _e1158);
+    let _e1159 = textureSample(zengy_u_ao_tex_image, zengy_u_ao_tex_sampler, mapUv(3u));
     ao_tex_val = _e1159.x;
     let _mat_ao = mix(1f, ao_tex_val, global_4.mat_params.w) * _zengy_hook_ao;
     diff_ao = zengyCombineDiffuseAo(_mat_ao, ssao);
@@ -2747,13 +2775,17 @@ fn main_1() {
     // @zengy:hook post_lighting
     var shaded = color;
     let ext = global_4.surface_ext;
-    if (ext.x > 0.0) {
+    var transmission_amount = ext.x;
+    if (global_4.transmission_view.z > 0.5) {
+        transmission_amount = transmission_amount * sampleAtlas(580u, mapUv(8u), true).r;
+    }
+    if (transmission_amount > 0.0) {
         var transmitted = sampleTransmission(N_22, V_14);
         let thickness = global_4.surface_ior.z;
         if (thickness > 0.0) {
             transmitted = transmitted * pow(clamp(global_4.base_color.xyz, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(thickness));
         }
-        shaded = mix(shaded, transmitted, clamp(ext.x, 0.0, 1.0));
+        shaded = mix(shaded, transmitted, clamp(transmission_amount, 0.0, 1.0));
     }
     shaded = applyLitFeatureMaps(shaded);
     let _e1315 = shaded;
@@ -2766,7 +2798,7 @@ fn main_1() {
 
 
 struct FeatureRects {
-    rects: array<vec4<f32>, 580>,
+    rects: array<vec4<f32>, 582>,
 }
 @group(0) @binding(21)
 var<storage, read> zengy_feature_rects: FeatureRects;
@@ -2855,19 +2887,32 @@ fn applyLitFeatureMaps(shaded: vec3<f32>) -> vec3<f32> {
     return out_color;
 }
 
-fn selectSampleUv(uv0: vec2<f32>, uv1: vec2<f32>) -> vec2<f32> {
-    var uv = uv0;
-    if (global_4.uv_rotation.y > 0.5 && global_4.uv_rotation.z > 0.5) {
-        uv = uv1;
+fn mapUvRaw(slot: u32) -> vec2<f32> {
+    let offset_scale = global_4.map_uv[slot * 2u];
+    let rot_set = global_4.map_uv[slot * 2u + 1u];
+    var uv = zengy_raw_uv0;
+    if (rot_set.y > 0.5 && global_4.uv_rotation.z > 0.5) {
+        uv = zengy_raw_uv1;
     }
-    let uv_scale = global_4.uv_offset_scale;
-    let uv_rot = global_4.uv_rotation.x;
-    if (uv_scale.x != 0.0 || uv_scale.y != 0.0 || uv_scale.z != 1.0 || uv_scale.w != 1.0 || uv_rot != 0.0) {
-        let scaled = uv * uv_scale.zw;
+    let uv_rot = rot_set.x;
+    if (offset_scale.x != 0.0 || offset_scale.y != 0.0 || offset_scale.z != 1.0 || offset_scale.w != 1.0 || uv_rot != 0.0) {
+        let scaled = uv * offset_scale.zw;
         let c = cos(uv_rot);
         let s = sin(uv_rot);
-        uv = vec2<f32>(c * scaled.x - s * scaled.y, s * scaled.x + c * scaled.y) + uv_scale.xy;
+        uv = vec2<f32>(c * scaled.x - s * scaled.y, s * scaled.x + c * scaled.y) + offset_scale.xy;
     }
+    return uv;
+}
+
+fn mapUv(slot: u32) -> vec2<f32> {
+    return mapUvRaw(slot) + zengy_parallax_delta;
+}
+
+fn selectSampleUv(uv0: vec2<f32>, uv1: vec2<f32>) -> vec2<f32> {
+    zengy_raw_uv0 = uv0;
+    zengy_raw_uv1 = uv1;
+    zengy_parallax_delta = vec2<f32>(0.0, 0.0);
+    var uv = mapUvRaw(7u);
     if (global_4.feature_flags.y > 0.5) {
         let view = normalize(global_4.camera_pos_fog.xyz - v_world_pos_1);
         let steps = max(u32(global_4.surface_ior.w), 1u);
@@ -2877,16 +2922,17 @@ fn selectSampleUv(uv0: vec2<f32>, uv1: vec2<f32>) -> vec2<f32> {
         let sign = select(-1.0, 1.0, height >= 0.5);
         var covered = 0.0;
         var step = 0u;
+        let start = uv;
         loop {
             if (step >= steps || covered >= stop_at) { break; }
             uv = uv - view.xy * (global_4.surface_ext.w * layer * sign);
             covered += layer;
             step += 1u;
         }
+        zengy_parallax_delta = uv - start;
     }
-    return uv;
+    return mapUv(0u);
 }
-
 @fragment
 fn main(@location(0) v_world_pos: vec3<f32>, @location(1) v_world_normal: vec3<f32>, @location(2) v_uv: vec2<f32>, @location(3) v_light_pos: vec4<f32>, @location(4) v_light_pos_1: vec4<f32>, @location(5) v_light_pos_2: vec4<f32>, @location(6) v_light_pos_3: vec4<f32>, @location(7) v_prev_clip_pos: vec4<f32>, @location(8) v_curr_clip_pos: vec4<f32>, @location(9) motion_history_valid: f32, @location(10) v_uv1: vec2<f32>, @builtin(position) gl_FragCoord: vec4<f32>, @builtin(front_facing) gl_FrontFacing: bool) -> FragmentOutput {
     v_world_pos_1 = v_world_pos;

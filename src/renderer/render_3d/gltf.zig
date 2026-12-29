@@ -248,17 +248,25 @@ pub const GltfMaterial = struct {
     normal_scale: f32 = 1.0,
     /// Scalar multiplier controlling ambient occlusion influence (`occlusionTexture.strength`).
     occlusion_strength: f32 = 1.0,
-    /// `KHR_texture_transform` of a sampled material texture. Identity when no sampled texture
-    /// carries the extension. The importer prefers `baseColorTexture`, then the other textures
-    /// the 0.6 lit path samples: metallic-roughness, normal, occlusion, emissive, specular, and
-    /// specular color. The lit path applies this one transform to every sampled map.
+    /// `KHR_texture_transform` of `baseColorTexture`. Identity when that map has no transform.
+    /// Other sampled maps keep their own transforms below, so a metallic-roughness transform
+    /// does not move the base-color UV.
     uv_offset: [2]f32 = .{ 0, 0 },
     uv_scale: [2]f32 = .{ 1, 1 },
     uv_rotation: f32 = 0,
     tex_coord: u32 = 0,
+    /// Per-map `KHR_texture_transform` for the other sampled maps. Identity when that map has none.
+    metallic_roughness_uv: pbr.UvTransform = .{},
+    normal_uv: pbr.UvTransform = .{},
+    occlusion_uv: pbr.UvTransform = .{},
+    emissive_uv: pbr.UvTransform = .{},
+    specular_uv: pbr.UvTransform = .{},
+    specular_color_uv: pbr.UvTransform = .{},
+    transmission_uv: pbr.UvTransform = .{},
+    anisotropy_uv: pbr.UvTransform = .{},
     transmission: f32 = 0,
     /// `KHR_materials_transmission.transmissionTexture` index. Null when absent.
-    /// The importer stores the index; the 0.6 lit path multiplies transmission by the factor only.
+    /// The lit path multiplies `transmission` by the red channel of this map.
     transmission_tex: ?usize = null,
     /// `KHR_materials_ior`. 1.5 when the extension is absent.
     ior: f32 = 1.5,
@@ -277,6 +285,7 @@ pub const GltfMaterial = struct {
     /// `KHR_materials_anisotropy.anisotropyRotation` in radians. 0 when the extension omits it.
     anisotropy_rotation: f32 = 0,
     /// `KHR_materials_anisotropy.anisotropyTexture` index. Null when absent.
+    /// The lit path reads direction from RG and scales strength by B.
     anisotropy_tex: ?usize = null,
 
     pub fn deinit(self: *GltfMaterial, allocator: std.mem.Allocator) void {
@@ -1271,48 +1280,53 @@ pub fn loadGltfSceneFromMemoryWithRegistry(
     return loadGltfSceneInternal(allocator, bytes, external_buffers, null, registry);
 }
 
-fn applyTextureTransform(mat: *GltfMaterial, info: std.json.ObjectMap) !bool {
-    const extensions = info.get("extensions") orelse return false;
+const SampledTexture = struct {
+    index: usize,
+    uv: pbr.UvTransform,
+};
+
+fn readTexCoord(tc: usize, slot_name: []const u8, mat_name: ?[]const u8) u32 {
+    // The lit path samples set 0 and set 1. A higher set falls back to set 0.
+    if (tc <= 1) return @intCast(tc);
+    std.log.warn(
+        "glTF material \"{s}\" {s} uses texCoord={d}; the lit path samples TEXCOORD_0 or TEXCOORD_1",
+        .{ mat_name orelse "<unnamed>", slot_name, tc },
+    );
+    return 0;
+}
+
+fn applyTextureTransform(uv: *pbr.UvTransform, info: std.json.ObjectMap, slot_name: []const u8, mat_name: ?[]const u8) !void {
+    const extensions = info.get("extensions") orelse return;
     const ext_obj = try jsonObject(extensions);
-    const transform_val = ext_obj.get("KHR_texture_transform") orelse return false;
+    const transform_val = ext_obj.get("KHR_texture_transform") orelse return;
     const transform = try jsonObject(transform_val);
     if (transform.get("offset")) |off| {
         const arr = try jsonArray(off);
         if (arr.len != 2) return error.InvalidGltf;
-        mat.uv_offset = .{ try jsonFloat(arr[0]), try jsonFloat(arr[1]) };
+        uv.offset = .{ try jsonFloat(arr[0]), try jsonFloat(arr[1]) };
     }
     if (transform.get("scale")) |sc| {
         const arr = try jsonArray(sc);
         if (arr.len != 2) return error.InvalidGltf;
-        mat.uv_scale = .{ try jsonFloat(arr[0]), try jsonFloat(arr[1]) };
+        uv.scale = .{ try jsonFloat(arr[0]), try jsonFloat(arr[1]) };
     }
-    if (transform.get("rotation")) |rot| mat.uv_rotation = try jsonFloat(rot);
-    if (transform.get("texCoord")) |tc| mat.tex_coord = @intCast(try jsonUsize(tc));
-    return true;
+    if (transform.get("rotation")) |rot| uv.rotation = try jsonFloat(rot);
+    if (transform.get("texCoord")) |tc| uv.tex_coord = readTexCoord(try jsonUsize(tc), slot_name, mat_name);
 }
 
-/// Applies `KHR_texture_transform` from `info` when the material has not already taken a transform
-/// from a higher-priority sampled texture.
-fn applySampledTextureTransform(mat: *GltfMaterial, info: std.json.ObjectMap, applied: *bool) !void {
-    if (applied.*) return;
-    if (try applyTextureTransform(mat, info)) applied.* = true;
-}
-
-fn parseTextureInfoIndex(mat: *GltfMaterial, obj: std.json.ObjectMap, slot_name: []const u8, mat_name: ?[]const u8) !usize {
+fn parseSampledTexture(obj: std.json.ObjectMap, slot_name: []const u8, mat_name: ?[]const u8) !SampledTexture {
     const idx = try jsonUsize(obj.get("index") orelse return error.InvalidGltf);
-    if (obj.get("texCoord")) |tc_val| {
-        const tc = try jsonUsize(tc_val);
-        // The lit path samples set 0 and set 1. A higher set is recorded only as a fallback to set 0.
-        if (tc <= 1) {
-            if (mat.tex_coord == 0) mat.tex_coord = @intCast(tc);
-        } else {
-            std.log.warn(
-                "glTF material \"{s}\" {s} uses texCoord={d}; the lit path samples TEXCOORD_0 or TEXCOORD_1",
-                .{ mat_name orelse "<unnamed>", slot_name, tc },
-            );
-        }
-    }
-    return idx;
+    var uv = pbr.UvTransform{};
+    if (obj.get("texCoord")) |tc_val| uv.tex_coord = readTexCoord(try jsonUsize(tc_val), slot_name, mat_name);
+    try applyTextureTransform(&uv, obj, slot_name, mat_name);
+    return .{ .index = idx, .uv = uv };
+}
+
+fn storeBaseUv(mat: *GltfMaterial, uv: pbr.UvTransform) void {
+    mat.uv_offset = uv.offset;
+    mat.uv_scale = uv.scale;
+    mat.uv_rotation = uv.rotation;
+    mat.tex_coord = uv.tex_coord;
 }
 
 fn loadGltfSceneInternal(
@@ -1431,7 +1445,6 @@ fn loadGltfSceneInternal(
                 .name = try optName(allocator, m_obj),
             };
             errdefer mat.deinit(allocator);
-            var uv_transform_applied = false;
             if (m_obj.get("pbrMetallicRoughness")) |pbr_val| {
                 const pbr_obj = try jsonObject(pbr_val);
                 if (pbr_obj.get("baseColorFactor")) |bcf| {
@@ -1442,14 +1455,14 @@ fn loadGltfSceneInternal(
                 if (pbr_obj.get("metallicFactor")) |mf| mat.metallic_factor = try jsonFloat(mf);
                 if (pbr_obj.get("roughnessFactor")) |rf| mat.roughness_factor = try jsonFloat(rf);
                 if (pbr_obj.get("baseColorTexture")) |bct| {
-                    const bct_obj = try jsonObject(bct);
-                    mat.base_color_tex = try parseTextureInfoIndex(&mat, bct_obj, "baseColorTexture", mat.name);
-                    try applySampledTextureTransform(&mat, bct_obj, &uv_transform_applied);
+                    const sampled = try parseSampledTexture(try jsonObject(bct), "baseColorTexture", mat.name);
+                    mat.base_color_tex = sampled.index;
+                    storeBaseUv(&mat, sampled.uv);
                 }
                 if (pbr_obj.get("metallicRoughnessTexture")) |mrt| {
-                    const mrt_obj = try jsonObject(mrt);
-                    mat.metallic_roughness_tex = try parseTextureInfoIndex(&mat, mrt_obj, "metallicRoughnessTexture", mat.name);
-                    try applySampledTextureTransform(&mat, mrt_obj, &uv_transform_applied);
+                    const sampled = try parseSampledTexture(try jsonObject(mrt), "metallicRoughnessTexture", mat.name);
+                    mat.metallic_roughness_tex = sampled.index;
+                    mat.metallic_roughness_uv = sampled.uv;
                 }
             }
             if (m_obj.get("emissiveFactor")) |ef| {
@@ -1472,20 +1485,22 @@ fn loadGltfSceneInternal(
             if (m_obj.get("doubleSided")) |ds| mat.double_sided = try jsonBool(ds);
             if (m_obj.get("normalTexture")) |nt| {
                 const nt_obj = try jsonObject(nt);
-                mat.normal_tex = try parseTextureInfoIndex(&mat, nt_obj, "normalTexture", mat.name);
+                const sampled = try parseSampledTexture(nt_obj, "normalTexture", mat.name);
+                mat.normal_tex = sampled.index;
+                mat.normal_uv = sampled.uv;
                 if (nt_obj.get("scale")) |sc| mat.normal_scale = try jsonFloat(sc);
-                try applySampledTextureTransform(&mat, nt_obj, &uv_transform_applied);
             }
             if (m_obj.get("occlusionTexture")) |ot| {
                 const ot_obj = try jsonObject(ot);
-                mat.occlusion_tex = try parseTextureInfoIndex(&mat, ot_obj, "occlusionTexture", mat.name);
+                const sampled = try parseSampledTexture(ot_obj, "occlusionTexture", mat.name);
+                mat.occlusion_tex = sampled.index;
+                mat.occlusion_uv = sampled.uv;
                 if (ot_obj.get("strength")) |st| mat.occlusion_strength = try jsonFloat(st);
-                try applySampledTextureTransform(&mat, ot_obj, &uv_transform_applied);
             }
             if (m_obj.get("emissiveTexture")) |et| {
-                const et_obj = try jsonObject(et);
-                mat.emissive_tex = try parseTextureInfoIndex(&mat, et_obj, "emissiveTexture", mat.name);
-                try applySampledTextureTransform(&mat, et_obj, &uv_transform_applied);
+                const sampled = try parseSampledTexture(try jsonObject(et), "emissiveTexture", mat.name);
+                mat.emissive_tex = sampled.index;
+                mat.emissive_uv = sampled.uv;
             }
             if (m_obj.get("extensions")) |ext_val| {
                 const ext = try jsonObject(ext_val);
@@ -1493,7 +1508,9 @@ fn loadGltfSceneInternal(
                     const transmission = try jsonObject(transmission_val);
                     if (transmission.get("transmissionFactor")) |factor| mat.transmission = try jsonFloat(factor);
                     if (transmission.get("transmissionTexture")) |tex| {
-                        mat.transmission_tex = try parseTextureInfoIndex(&mat, try jsonObject(tex), "transmissionTexture", mat.name);
+                        const sampled = try parseSampledTexture(try jsonObject(tex), "transmissionTexture", mat.name);
+                        mat.transmission_tex = sampled.index;
+                        mat.transmission_uv = sampled.uv;
                     }
                 }
                 if (ext.get("KHR_materials_ior")) |ior_val| {
@@ -1508,9 +1525,9 @@ fn loadGltfSceneInternal(
                     const specular = try jsonObject(specular_val);
                     if (specular.get("specularFactor")) |factor| mat.specular_factor = try jsonFloat(factor);
                     if (specular.get("specularTexture")) |tex| {
-                        const tex_obj = try jsonObject(tex);
-                        mat.specular_tex = try parseTextureInfoIndex(&mat, tex_obj, "specularTexture", mat.name);
-                        try applySampledTextureTransform(&mat, tex_obj, &uv_transform_applied);
+                        const sampled = try parseSampledTexture(try jsonObject(tex), "specularTexture", mat.name);
+                        mat.specular_tex = sampled.index;
+                        mat.specular_uv = sampled.uv;
                     }
                     if (specular.get("specularColorFactor")) |color_val| {
                         const color = try jsonArray(color_val);
@@ -1518,9 +1535,9 @@ fn loadGltfSceneInternal(
                         mat.specular_color = .{ try jsonFloat(color[0]), try jsonFloat(color[1]), try jsonFloat(color[2]) };
                     }
                     if (specular.get("specularColorTexture")) |tex| {
-                        const tex_obj = try jsonObject(tex);
-                        mat.specular_color_tex = try parseTextureInfoIndex(&mat, tex_obj, "specularColorTexture", mat.name);
-                        try applySampledTextureTransform(&mat, tex_obj, &uv_transform_applied);
+                        const sampled = try parseSampledTexture(try jsonObject(tex), "specularColorTexture", mat.name);
+                        mat.specular_color_tex = sampled.index;
+                        mat.specular_color_uv = sampled.uv;
                     }
                 }
                 if (ext.get("KHR_materials_anisotropy")) |anisotropy_val| {
@@ -1528,7 +1545,9 @@ fn loadGltfSceneInternal(
                     if (anisotropy.get("anisotropyStrength")) |factor| mat.anisotropy = try jsonFloat(factor);
                     if (anisotropy.get("anisotropyRotation")) |rotation| mat.anisotropy_rotation = try jsonFloat(rotation);
                     if (anisotropy.get("anisotropyTexture")) |tex| {
-                        mat.anisotropy_tex = try parseTextureInfoIndex(&mat, try jsonObject(tex), "anisotropyTexture", mat.name);
+                        const sampled = try parseSampledTexture(try jsonObject(tex), "anisotropyTexture", mat.name);
+                        mat.anisotropy_tex = sampled.index;
+                        mat.anisotropy_uv = sampled.uv;
                     }
                 }
             }
@@ -2130,11 +2149,13 @@ test "authored volume, transmission texture, anisotropy, and a non-base-color tr
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), authored.anisotropy, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.7), authored.anisotropy_rotation, 1e-6);
     try std.testing.expectEqual(@as(?usize, 2), authored.anisotropy_tex);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.3), authored.uv_offset[0], 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.4), authored.uv_offset[1], 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.5), authored.uv_scale[0], 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 2.5), authored.uv_scale[1], 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.2), authored.uv_rotation, 1e-6);
+    try std.testing.expectEqual(@as(f32, 0), authored.uv_offset[0]);
+    try std.testing.expectEqual(@as(f32, 1), authored.uv_scale[0]);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), authored.metallic_roughness_uv.offset[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), authored.metallic_roughness_uv.offset[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), authored.metallic_roughness_uv.scale[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), authored.metallic_roughness_uv.scale[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), authored.metallic_roughness_uv.rotation, 1e-6);
 
     const defaults = sc.materials[1];
     try std.testing.expectEqual(@as(f32, 0), defaults.thickness);
@@ -2146,6 +2167,55 @@ test "authored volume, transmission texture, anisotropy, and a non-base-color tr
     try std.testing.expectEqual(@as(f32, 0), defaults.uv_offset[0]);
     try std.testing.expectEqual(@as(f32, 1), defaults.uv_scale[0]);
     try std.testing.expectEqual(@as(f32, 0), defaults.uv_rotation);
+    try std.testing.expectEqual(@as(f32, 0), defaults.metallic_roughness_uv.offset[0]);
+}
+
+test "each sampled map keeps its own KHR_texture_transform" {
+    const json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "textures": [{}, {}, {}],
+        \\  "materials": [{
+        \\    "pbrMetallicRoughness": {
+        \\      "baseColorTexture": {
+        \\        "index": 0,
+        \\        "extensions": { "KHR_texture_transform": { "offset": [0.1, 0.2], "scale": [2.0, 3.0], "rotation": 0.4 } }
+        \\      },
+        \\      "metallicRoughnessTexture": {
+        \\        "index": 1,
+        \\        "extensions": { "KHR_texture_transform": { "offset": [0.5, 0.6], "scale": [0.5, 0.25] } }
+        \\      }
+        \\    },
+        \\    "extensions": {
+        \\      "KHR_materials_transmission": {
+        \\        "transmissionFactor": 1,
+        \\        "transmissionTexture": {
+        \\          "index": 2,
+        \\          "texCoord": 1,
+        \\          "extensions": { "KHR_texture_transform": { "offset": [0.7, 0.8], "rotation": 0.9 } }
+        \\        }
+        \\      }
+        \\    }
+        \\  }]
+        \\}
+    ;
+    var sc = try loadGltfSceneFromMemory(std.testing.allocator, json, null);
+    defer sc.deinit();
+    const mat = sc.materials[0];
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), mat.uv_offset[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), mat.uv_offset[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2), mat.uv_scale[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), mat.uv_rotation, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), mat.metallic_roughness_uv.offset[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), mat.metallic_roughness_uv.offset[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), mat.metallic_roughness_uv.scale[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), mat.metallic_roughness_uv.scale[1], 1e-6);
+    try std.testing.expectEqual(@as(f32, 0), mat.metallic_roughness_uv.rotation);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7), mat.transmission_uv.offset[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), mat.transmission_uv.offset[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), mat.transmission_uv.rotation, 1e-6);
+    try std.testing.expectEqual(@as(u32, 1), mat.transmission_uv.tex_coord);
+    try std.testing.expectEqual(@as(u32, 0), mat.tex_coord);
 }
 
 test "third-party glTF extensions distinguish required from optional and keep node extras" {

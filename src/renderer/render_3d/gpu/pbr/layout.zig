@@ -105,8 +105,44 @@ pub const PbrFragUniforms = extern struct {
     decal_tint: [4]f32 = .{ 1, 1, 1, 1 },
     /// x transmission capture expand. 1 keeps a screen-sized copy. The presented view occupies the center.
     /// y is 1 when the specular-color map was copied into the feature atlas.
+    /// z is 1 when the transmission map was copied. w is 1 when the anisotropy map was copied.
     transmission_view: [4]f32 = .{ 1, 0, 0, 0 },
+    /// Per sampled map, two vec4s: offset.xy and scale.xy, then rotation, texCoord, 0, 0.
+    /// Order: base, metallic-roughness, normal, occlusion, emissive, specular, specular-color,
+    /// height, transmission, anisotropy. Defaults are identity.
+    map_uv: [20][4]f32 = identity_map_uv,
+    /// x is `anisotropyRotation` in radians. 0 keeps the mesh tangent frame.
+    anisotropy_frame: [4]f32 = .{ 0, 0, 0, 0 },
 };
+
+/// Identity `map_uv` packing: each map keeps offset 0, scale 1, rotation 0, and texCoord 0.
+pub const identity_map_uv: [20][4]f32 = blk: {
+    var values: [20][4]f32 = @splat(.{ 0, 0, 0, 0 });
+    for (0..10) |i| values[i * 2] = .{ 0, 0, 1, 1 };
+    break :blk values;
+};
+
+/// Packs each sampled map's transform for the lit uniform. Base color uses the legacy material fields.
+pub fn packMapUv(material: pbr.StandardMaterial) [20][4]f32 {
+    const maps = [_]pbr.UvTransform{
+        pbr.UvTransform.fromBase(material),
+        material.metallic_roughness_uv,
+        material.normal_uv,
+        material.occlusion_uv,
+        material.emissive_uv,
+        material.specular_uv,
+        material.specular_color_uv,
+        material.height_uv,
+        material.transmission_uv,
+        material.anisotropy_uv,
+    };
+    var out = identity_map_uv;
+    for (maps, 0..) |transform, i| {
+        out[i * 2] = .{ transform.offset[0], transform.offset[1], transform.scale[0], transform.scale[1] };
+        out[i * 2 + 1] = .{ transform.rotation, @floatFromInt(transform.tex_coord), 0, 0 };
+    }
+    return out;
+}
 
 pub const SsaoParams = extern struct {
     proj: [16]f32,
