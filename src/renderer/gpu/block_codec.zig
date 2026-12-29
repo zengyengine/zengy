@@ -34,19 +34,102 @@ pub fn encodeAstc4x4Flat(color: [4]u8, out: *[16]u8) void {
     std.mem.writeInt(u128, out, word, .little);
 }
 
-/// Writes one unsigned BC6H block. Both endpoints are the 10-bit form of `rgb`, and every index selects the first end.
+/// Writes one unsigned BC6H block. `rgb` is three half-float bit patterns. Both endpoints store the
+/// 10-bit code whose decoded half is closest to that value, and every index selects the first end.
 pub fn encodeBc6hFlat(rgb: [3]u16, out: *[16]u8) void {
     var word: u128 = 0b11; // one region
     // mode bits 2..4 stay 0, selecting the 10-bit endpoint mode.
     var shift: u7 = 5;
     const ends = [6]u16{ rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2] };
     for (ends) |half| {
-        const q: u16 = @intCast(@min(@as(u32, half) * 1023 / 0xffff, 1023));
-        word |= @as(u128, q) << shift;
+        word |= @as(u128, bc6hEndpoint(half)) << shift;
         shift += 10;
     }
     // Texel 0 uses a 3-bit index. The remaining indices are 4 bits and stay 0.
     std.mem.writeInt(u128, out, word, .little);
+}
+
+/// Unsigned BC6H unquantizes a 10-bit endpoint, then maps it to half bits with `(value * 31) >> 6`.
+fn bc6hEndpoint(half: u16) u16 {
+    const source = halfBitsToFloat(half);
+    const target: f32 = if (!std.math.isFinite(source) or source <= 0)
+        (if (std.math.isPositiveInf(source)) 65504 else 0)
+    else
+        source;
+    var best: u16 = 0;
+    var best_err: f32 = std.math.inf(f32);
+    var q: u16 = 0;
+    while (true) {
+        const decoded = halfBitsToFloat(bc6hFinish(bc6hUnquantize10(q)));
+        const err = @abs(decoded - target);
+        if (err < best_err) {
+            best_err = err;
+            best = q;
+        }
+        if (q == 1023) break;
+        q += 1;
+    }
+    return best;
+}
+
+fn bc6hUnquantize10(q: u16) u32 {
+    if (q == 0) return 0;
+    if (q == 1023) return 0xffff;
+    return ((@as(u32, q) << 16) + 0x8000) >> 10;
+}
+
+fn bc6hFinish(unquantized: u32) u16 {
+    return @intCast((unquantized * 31) >> 6);
+}
+
+fn halfBitsToFloat(bits: u16) f32 {
+    const sign: u32 = @as(u32, bits >> 15) << 31;
+    const exp: u32 = (bits >> 10) & 0x1f;
+    const mant: u32 = bits & 0x3ff;
+    const out: u32 = if (exp == 0) blk: {
+        if (mant == 0) break :blk sign;
+        var frac = mant;
+        var shift: u32 = 0;
+        while (frac & 0x400 == 0) {
+            frac <<= 1;
+            shift += 1;
+        }
+        frac &= 0x3ff;
+        const biased: u32 = 127 - 14 - shift;
+        break :blk sign | (biased << 23) | (frac << 13);
+    } else if (exp == 31)
+        sign | 0x7f800000 | (mant << 13)
+    else
+        sign | ((exp + 112) << 23) | (mant << 13);
+    return @bitCast(out);
+}
+
+fn floatToHalfBits(value: f32) u16 {
+    if (!std.math.isFinite(value) or value <= 0) {
+        if (std.math.isPositiveInf(value)) return 0x7c00;
+        if (std.math.isNan(value)) return 0x7e00;
+        return 0;
+    }
+    if (value >= 65504) return 0x7bff;
+    const bits: u32 = @bitCast(value);
+    const exp = (bits >> 23) & 0xff;
+    const mant = bits & 0x7fffff;
+    if (exp < 113) {
+        // Subnormal half, including values that round to zero.
+        const shift = 113 - exp;
+        const rounded = (mant | 0x800000) + (@as(u32, 1) << @intCast(shift + 12));
+        return @intCast(rounded >> @intCast(shift + 13));
+    }
+    const half_exp = exp - 112;
+    var half_mant = mant >> 13;
+    const round_bit = (mant >> 12) & 1;
+    const sticky = mant & 0xfff;
+    if (round_bit != 0 and (sticky != 0 or (half_mant & 1) != 0)) half_mant += 1;
+    if (half_mant == 0x400) {
+        half_mant = 0;
+        return @intCast(((half_exp + 1) << 10));
+    }
+    return @intCast((half_exp << 10) | half_mant);
 }
 
 /// Compresses tightly packed RGBA16F pixels as BC6H. Each 4x4 block stores the average RGB.
@@ -61,8 +144,8 @@ pub fn encodeBc6hHalf(allocator: std.mem.Allocator, width: u32, height: u32, pix
     while (by < height) : (by += 4) {
         var bx: u32 = 0;
         while (bx < width) : (bx += 4) {
-            var sum: [3]u32 = .{ 0, 0, 0 };
-            var count: u32 = 0;
+            var sum: [3]f32 = .{ 0, 0, 0 };
+            var count: f32 = 0;
             var y: u32 = 0;
             while (y < 4) : (y += 1) {
                 var x: u32 = 0;
@@ -70,12 +153,12 @@ pub fn encodeBc6hHalf(allocator: std.mem.Allocator, width: u32, height: u32, pix
                     const px = @min(bx + x, width - 1);
                     const py = @min(by + y, height - 1);
                     const texel = pixels[(@as(usize, py) * width + px) * 8 ..][0..8];
-                    for (0..3) |c| sum[c] += std.mem.readInt(u16, texel[c * 2 ..][0..2], .little);
+                    for (0..3) |c| sum[c] += halfBitsToFloat(std.mem.readInt(u16, texel[c * 2 ..][0..2], .little));
                     count += 1;
                 }
             }
             var rgb: [3]u16 = undefined;
-            for (0..3) |c| rgb[c] = @intCast(sum[c] / count);
+            for (0..3) |c| rgb[c] = floatToHalfBits(sum[c] / count);
             encodeBc6hFlat(rgb, out[at..][0..16]);
             at += 16;
         }
@@ -118,8 +201,8 @@ pub fn encode(allocator: std.mem.Allocator, format: gpu.TextureFormat, width: u3
                 continue;
             }
             if (format == .bc6h_rgb_ufloat) {
-                var sum: [3]u32 = .{ 0, 0, 0 };
-                var count: u32 = 0;
+                var sum: [3]f32 = .{ 0, 0, 0 };
+                var count: f32 = 0;
                 var y: u32 = 0;
                 while (y < 4) : (y += 1) {
                     var x: u32 = 0;
@@ -127,12 +210,12 @@ pub fn encode(allocator: std.mem.Allocator, format: gpu.TextureFormat, width: u3
                         const px = @min(bx + x, width - 1);
                         const py = @min(by + y, height - 1);
                         const texel = pixels[(@as(usize, py) * width + px) * 4 ..][0..4];
-                        for (0..3) |c| sum[c] += @as(u32, texel[c]) * 257;
+                        for (0..3) |c| sum[c] += @as(f32, @floatFromInt(texel[c])) / 255.0;
                         count += 1;
                     }
                 }
                 var rgb: [3]u16 = undefined;
-                for (0..3) |c| rgb[c] = @intCast(sum[c] / count);
+                for (0..3) |c| rgb[c] = floatToHalfBits(sum[c] / count);
                 encodeBc6hFlat(rgb, out[at..][0..16]);
                 at += 16;
                 continue;
@@ -726,6 +809,9 @@ test "flat ASTC and BC6H blocks decode back to the encoded color" {
     // 0x3c00 is 1.0. The flat encoder stores the 10-bit endpoint of that half value.
     const red = std.mem.readInt(u16, bc6_back[0..2], .little);
     try std.testing.expect(red != 0);
+    try std.testing.expectEqual(@as(u16, 0x3c00), red);
+    try std.testing.expectEqual(@as(u16, 0x3c00), std.mem.readInt(u16, bc6_back[2..4], .little));
+    try std.testing.expectEqual(@as(u16, 0x3c00), std.mem.readInt(u16, bc6_back[4..6], .little));
 }
 
 test "BC6H gives half floats, and black for a reserved mode" {
