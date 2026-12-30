@@ -12,6 +12,12 @@ pub const components = @import("components.zig");
 pub const events = @import("collision/events.zig");
 pub const queries = @import("queries/queries.zig");
 pub const interface = @import("backend/interface.zig");
+/// Optional backend-neutral checkpoint capability (independent of the physics vtable ABI).
+pub const rollback = @import("rollback.zig");
+/// Provider-owned fixed-step checkpoint service.
+pub const PhysicsRollbackService = rollback.PhysicsRollbackService;
+/// Lifecycle-checked binding to the active backend checkpoint extension.
+pub const PhysicsRollbackBinding = rollback.PhysicsRollbackBinding;
 pub const cabi = @import("backend/cabi.zig");
 pub const physics_world = @import("world/physics_world.zig");
 pub const sync = @import("systems/sync.zig");
@@ -123,3 +129,5 @@ pub const physicsStepTypedSystem = sync.physicsStepTypedSystem;
 pub const physicsSyncOutSystem = sync.physicsSyncOutSystem;
 pub const physicsEventsSystem = sync.physicsEventsSystem;
 pub const physicsInterpolateSystem = sync.physicsInterpolateSystem;
+
+test { _ = rollback; }

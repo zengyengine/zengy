@@ -1,0 +1,23 @@
+name: Physics rollback SDK documentation
+on:
+  pull_request:
+    branches: [main, 'release/**']
+    paths:
+      - 'src/physics/rollback.zig'
+      - 'src/physics/physics.zig'
+      - '.github/workflows/physics-rollback-docs.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  docs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.17.1'
+      - run: zig build docs -Dzengy-profile=headless
+      - run: zig build docs-check -Dzengy-profile=headless
