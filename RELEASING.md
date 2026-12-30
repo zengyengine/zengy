@@ -30,6 +30,9 @@ Official packages are independently versioned and are not required for SDK-only 
 
 At release freeze, reconcile the SDK version in [build.zig.zon](build.zig.zon), public API and ABI declarations, package compatibility documentation, project templates, tests and release notes. Package versions are independent from the SDK version. A package must document its supported SDK versions and test against the exact candidate revision. Do not add a second global resolver, catalog or mandatory lockfile.
 
+
+For every release line, keep `build.zig.zon` synchronized with the SDK version being developed or released on that line. When creating or advancing a `release/<major>.<minor>` branch, set the manifest version to the corresponding development version and update the README's manifest-version note. At release freeze, set the final SDK version in the manifest and reconcile version references in release notes, migration documentation, templates, examples, and package compatibility records. Do not leave an older version in the manifest merely because it was inherited from the branch point.
+
 Maintain the native ABI version separately. Follow [engine_extension.h](include/engine_extension.h) and the ABI skill for incompatible layout or lifecycle changes. Preserve historical releases and source hashes. Never rewrite tags or replace published artifacts silently.
 
 ## Verification gates
@@ -67,7 +70,7 @@ Review [.github/workflows/ci.yml](.github/workflows/ci.yml), [release.yml](.gith
 
 ## Release evidence checklist
 
-- [ ] Scope and SDK version approved; exact final commit recorded.
+- [ ] Scope and SDK version approved; `build.zig.zon` and all version references match the release line and final version; exact final commit recorded.
 - [ ] Package versions, commits, hashes, and compatibility tests recorded.
 - [ ] Required CI jobs and external consumer evidence passed on the final commit.
 - [ ] Per-platform runtime and project distribution archives extracted and tested.
