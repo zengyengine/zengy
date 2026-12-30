@@ -36,7 +36,7 @@ zig build test -Dofficial-integrations=true -Doptimize=ReleaseSafe --summary all
 - [Packages](https://github.com/zengyengine/website/blob/main/content/docs/packages/README.md)
 - [Migration from 0.3](MIGRATING-0.3-TO-0.4.md)
 
-The manifest SDK version on this branch is 0.4.0 (development candidate; latest published release is 0.3.0). A version in the manifest is not proof of a published release; consult GitHub release tags. Hosted graphics tests are distinct from physical GPU validation.
+The manifest SDK version on this branch is 0.6.0-dev (development candidate). The final 0.6.0 release version is set at release freeze. A version in the manifest is not proof of a published release; consult GitHub release tags. Hosted graphics tests are distinct from physical GPU validation.
 
 ## License
 
