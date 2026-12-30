@@ -39,6 +39,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const log_mod = mods.log_mod;
     const zaudio_pkg_mod = mods.zaudio_pkg_mod;
     const audio_zaudio_mod = mods.audio_zaudio_mod;
+    const audio_decode_mod = mods.audio_decode_mod;
     const text_mod = mods.text_mod;
     const render_2d_mod = mods.render_2d_mod;
     const prism_mod = mods.prism_mod;
@@ -1088,11 +1089,20 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "audio", .mod = audio_mod },
     }, null);
+    const audio_fixtures_mod = b.createModule(.{
+        .root_source_file = b.path("src/audio/tests/decode_fixtures.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     addModuleTest(b, audio_tests_step, "src/audio/backends/zaudio/tests/zaudio_tests.zig", target, optimize, true, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "audio", .mod = audio_mod },
         .{ .name = "zaudio", .mod = zaudio_pkg_mod },
         .{ .name = "audio_zaudio", .mod = audio_zaudio_mod },
+        .{ .name = "decode_fixtures", .mod = audio_fixtures_mod },
+    }, null);
+    addModuleTest(b, audio_tests_step, "src/audio/tests/decode_tests.zig", target, optimize, true, &.{
+        .{ .name = "audio_decode", .mod = audio_decode_mod },
     }, null);
 
     // SDL3 provider tests. They need the SDL3 library but no display, sound card or controller, so they

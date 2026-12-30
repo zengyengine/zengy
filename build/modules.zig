@@ -33,6 +33,7 @@ pub const Modules = struct {
     state_mod: *std.Build.Module,
     audio_mod: *std.Build.Module,
     audio_sdl3_mod: *std.Build.Module,
+    audio_decode_mod: *std.Build.Module,
     render_3d_mod: *std.Build.Module,
     gizmos_mod: *std.Build.Module,
     shapes_mod: *std.Build.Module,
@@ -311,6 +312,39 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     audio_mod.addImport("engine", engine_mod);
 
+    const zaudio_dep = b.dependency("zaudio", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zaudio_pkg_mod = zaudio_dep.module("root");
+    const miniaudio_lib = zaudio_dep.artifact("miniaudio");
+
+    const translate_decode = b.addTranslateC(.{
+        .root_source_file = b.path("src/audio/decode/decode_native.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const decode_native_mod = translate_decode.createModule();
+
+    const audio_decode_mod = b.createModule(.{
+        .root_source_file = b.path("src/audio/decode/decode.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    audio_decode_mod.addImport("decode_native", decode_native_mod);
+    audio_decode_mod.addIncludePath(b.path("src/audio/decode"));
+    audio_decode_mod.addIncludePath(zaudio_dep.path("libs/miniaudio"));
+    audio_decode_mod.addCSourceFile(.{
+        .file = b.path("src/audio/decode/decode_native.c"),
+        .flags = &.{ "-std=c99", "-fno-sanitize=undefined" },
+    });
+    audio_decode_mod.addCSourceFile(.{
+        .file = b.path("third_party/stb_vorbis/stb_vorbis.c"),
+        .flags = &.{ "-std=c99", "-fno-sanitize=undefined", "-DSTB_VORBIS_NO_STDIO" },
+    });
+    audio_decode_mod.linkLibrary(miniaudio_lib);
+
     default_plugins_mod.addImport("camera", camera_mod);
     default_plugins_mod.addImport("input", input_mod);
     default_plugins_mod.addImport("input_haptics", input_haptics_mod);
@@ -438,14 +472,11 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     audio_sdl3_mod.addImport("engine", engine_mod);
     audio_sdl3_mod.addImport("audio", audio_mod);
+    audio_sdl3_mod.addImport("audio_decode", audio_decode_mod);
     audio_sdl3_mod.addImport("sdl3_c", sdl3_c_mod);
-
-    const zaudio_dep = b.dependency("zaudio", .{
-        .target = target,
-        .optimize = optimize,
+    audio_sdl3_mod.addAnonymousImport("decode_fixtures", .{
+        .root_source_file = b.path("src/audio/tests/decode_fixtures.zig"),
     });
-    const zaudio_pkg_mod = zaudio_dep.module("root");
-    const miniaudio_lib = zaudio_dep.artifact("miniaudio");
 
     const audio_zaudio_mod = b.createModule(.{
         .root_source_file = b.path("src/audio/backends/zaudio/audio_zaudio.zig"),
@@ -454,6 +485,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     audio_zaudio_mod.addImport("engine", engine_mod);
     audio_zaudio_mod.addImport("audio", audio_mod);
+    audio_zaudio_mod.addImport("audio_decode", audio_decode_mod);
     audio_zaudio_mod.addImport("zaudio", zaudio_pkg_mod);
     audio_zaudio_mod.linkLibrary(miniaudio_lib);
 
@@ -689,6 +721,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .state_mod = state_mod,
         .audio_mod = audio_mod,
         .audio_sdl3_mod = audio_sdl3_mod,
+        .audio_decode_mod = audio_decode_mod,
         .render_3d_mod = render_3d_mod,
         .gizmos_mod = gizmos_mod,
         .shapes_mod = shapes_mod,

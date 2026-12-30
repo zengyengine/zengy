@@ -10,11 +10,22 @@ const engine = @import("engine");
 /// Helpers for audio providers that feed voices in blocks.
 pub const voice_feed = @import("voice_feed.zig");
 
-/// Encoded audio container/stream format hint passed to backends.
+/// Encoded audio container or raw-stream hint passed to backends.
+///
+/// Playback providers identify WAV, Ogg Vorbis, FLAC, and MP3 from the byte
+/// content. `.auto`, `.wav`, `.ogg`, `.flac`, and `.mp3` all use that content
+/// check, so a wrong file extension does not select the decoder. `.pcm_f32` is
+/// raw interleaved IEEE float32 and is not detected from content: the SDL3
+/// provider treats it as stereo samples at 48000 Hz.
+///
+/// Decoded playback samples are the provider's existing PCM representation.
+/// Unsupported containers and corrupt or truncated files fail to load.
 pub const AudioFormat = enum {
     auto,
     wav,
     ogg,
+    flac,
+    mp3,
     pcm_f32,
 };
 
@@ -186,7 +197,12 @@ pub const AudioService = struct {
         self.backend = backend;
     }
 
-    /// Decodes/loads an audio source from raw file bytes (`wav`, `ogg`, or `auto`).
+    /// Loads an audio source from encoded bytes.
+    ///
+    /// The active backend detects WAV, Ogg Vorbis, FLAC, and MP3 from `bytes`.
+    /// `format` is a hint; `.pcm_f32` selects the backend's raw float stream.
+    /// Returns `error.MissingAudioBackend` when no backend is registered, and the
+    /// backend's load error when the bytes are unsupported or corrupt.
     pub fn loadFromBytes(self: *AudioService, bytes: []const u8, format: AudioFormat) !AudioSourceHandle {
         const be = self.backend orelse return error.MissingAudioBackend;
         const backend_id = try be.loadBytes(be.ctx, bytes, format);
@@ -211,16 +227,13 @@ pub const AudioService = struct {
     }
 
     /// Reads an audio file from disk via `std.Io` and loads it into the backend.
+    ///
+    /// The container is identified from the file bytes, not from the path
+    /// extension. The file may be at most 64 MiB.
     pub fn loadFromFile(self: *AudioService, io: std.Io, path: []const u8) !AudioSourceHandle {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(64 * 1024 * 1024));
         defer self.allocator.free(bytes);
-        const fmt: AudioFormat = if (std.mem.endsWith(u8, path, ".wav"))
-            .wav
-        else if (std.mem.endsWith(u8, path, ".ogg"))
-            .ogg
-        else
-            .auto;
-        return self.loadFromBytes(bytes, fmt);
+        return self.loadFromBytes(bytes, .auto);
     }
 
     /// Unloads a previously loaded `AudioSourceHandle` and invalidates stale handles.

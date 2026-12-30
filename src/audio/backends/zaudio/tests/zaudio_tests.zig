@@ -2,8 +2,11 @@
 
 const std = @import("std");
 const testing = std.testing;
+const engine = @import("engine");
+const audio = @import("audio");
 const zaudio = @import("zaudio");
 const audio_zaudio = @import("audio_zaudio");
+const fixtures = @import("decode_fixtures");
 
 test "zaudio module descriptor and miniaudio decoder work cleanly" {
     const desc = audio_zaudio.module().descriptor;
@@ -28,4 +31,29 @@ test "zaudio module descriptor and miniaudio decoder work cleanly" {
         zaudio.Decoder.Config.initDefault(),
     );
     defer decoder.destroy();
+}
+
+test "zaudio loads WAV, float WAV, Ogg Vorbis, FLAC, and MP3 and rejects corrupt bytes" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(audio.module());
+    try app.registerModule(audio_zaudio.module());
+    try app.initialize();
+    defer app.shutdown();
+
+    const svc = app.resources.get(audio.AudioService).?;
+    const wav = try svc.loadFromBytes(&fixtures.wav_pcm_s16, .auto);
+    const wav_f32 = try svc.loadFromBytes(&fixtures.wav_float32, .wav);
+    const ogg = try svc.loadFromBytes(&fixtures.ogg_vorbis, .flac);
+    const flac = try svc.loadFromBytes(&fixtures.flac, .auto);
+    const mp3 = try svc.loadFromBytes(&fixtures.mp3, .mp3);
+    try testing.expect(svc.unloadSource(wav));
+    try testing.expect(svc.unloadSource(wav_f32));
+    try testing.expect(svc.unloadSource(ogg));
+    try testing.expect(svc.unloadSource(flac));
+    try testing.expect(svc.unloadSource(mp3));
+
+    try testing.expectError(error.UnsupportedAudioFormat, svc.loadFromBytes("not an audio container", .auto));
+    try testing.expectError(error.InvalidAudioData, svc.loadFromBytes(fixtures.ogg_vorbis[0..48], .ogg));
+    try testing.expectError(error.InvalidAudioData, svc.loadFromBytes(fixtures.flac[0..12], .auto));
 }

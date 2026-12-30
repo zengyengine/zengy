@@ -1,12 +1,18 @@
 //! `zaudio` (miniaudio) Audio Provider (`official.audio.zaudio`).
 //!
 //! Implements `AudioBackendVTable` for `official.audio` (`engine.audio/1`) on top of
-//! `zig-gamedev/zaudio` (`miniaudio`), supporting WAV, OGG Vorbis, FLAC, and MP3
+//! `zig-gamedev/zaudio` (`miniaudio`), supporting WAV, Ogg Vorbis, FLAC, and MP3
 //! from memory without leaking `zaudio` types into `audio-core` or `src/core/`.
+//!
+//! The container is identified from the bytes. WAV, FLAC, and MP3 stay encoded
+//! and are decoded by miniaudio at playback. Ogg Vorbis is decoded at load with
+//! stb_vorbis and stored as an IEEE float WAV, because this miniaudio build does
+//! not include a Vorbis decoder. Corrupt or unsupported bytes fail the load.
 
 const std = @import("std");
 const engine = @import("engine");
 const audio = @import("audio");
+const audio_decode = @import("audio_decode");
 const zaudio = @import("zaudio");
 
 /// Module owner identifier for `official.audio.zaudio`.
@@ -78,15 +84,25 @@ const ZaudioState = struct {
         const self: *ZaudioState = @ptrCast(@alignCast(raw));
         if (bytes.len == 0) return error.InvalidAudioData;
 
-        // Validate that miniaudio/stb_vorbis can decode this buffer before storing it.
-        const probe = try zaudio.Decoder.createFromMemory(
-            bytes.ptr,
-            bytes.len,
+        const container = audio_decode.detect(bytes) orelse return error.UnsupportedAudioFormat;
+        var encoded_wav: ?[]u8 = null;
+        defer if (encoded_wav) |wav| self.allocator.free(wav);
+        const source_bytes = if (container == .ogg_vorbis) blk: {
+            var decoded = try audio_decode.decode(self.allocator, bytes);
+            defer decoded.deinit();
+            encoded_wav = try audio_decode.encodeFloatWav(self.allocator, &decoded);
+            break :blk encoded_wav.?;
+        } else bytes;
+
+        // Reject containers miniaudio cannot open before the source is stored.
+        const probe = zaudio.Decoder.createFromMemory(
+            source_bytes.ptr,
+            source_bytes.len,
             zaudio.Decoder.Config.initDefault(),
-        );
+        ) catch return error.InvalidAudioData;
         probe.destroy();
 
-        const copy = try self.allocator.dupe(u8, bytes);
+        const copy = try self.allocator.dupe(u8, source_bytes);
         errdefer self.allocator.free(copy);
         const id = self.next_source_id;
         self.next_source_id += 1;

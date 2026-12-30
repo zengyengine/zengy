@@ -4,12 +4,18 @@
 //! SDL3's `SDL_AudioStream` and `SDL_LoadWAV_IO` without leaking SDL types into
 //! `audio-core` or `src/core/`.
 //!
+//! `loadBytes` accepts WAV through SDL, and Ogg Vorbis, FLAC, and MP3 by decoding
+//! them to interleaved float32 PCM. The container is identified from the bytes.
+//! `.pcm_f32` remains raw stereo float32 at 48000 Hz. If SDL rejects a WAV that
+//! the engine decoder can read, the decoded float samples are stored instead.
+//!
 //! Without an output device the provider still starts. Voices then advance silently in real time, and they become
 //! audible at their current position once a device opens.
 
 const std = @import("std");
 const engine = @import("engine");
 const audio = @import("audio");
+const audio_decode = @import("audio_decode");
 const c = @import("sdl3_c");
 const voice_feed = audio.voice_feed;
 
@@ -188,29 +194,6 @@ const SdlAudioState = struct {
         const self: *SdlAudioState = @ptrCast(@alignCast(raw));
         if (bytes.len == 0) return error.InvalidAudioData;
 
-        const is_wav = format == .wav or (format == .auto and bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "RIFF"));
-        if (is_wav) {
-            const io = c.SDL_IOFromConstMem(bytes.ptr, bytes.len) orelse return error.SdlAudioLoadFailed;
-            var spec: c.SDL_AudioSpec = undefined;
-            var buf: ?[*]u8 = null;
-            var len: u32 = 0;
-            if (!c.SDL_LoadWAV_IO(io, true, &spec, @ptrCast(&buf), &len)) {
-                return error.SdlAudioLoadFailed;
-            }
-            const ptr = buf orelse return error.SdlAudioLoadFailed;
-            const id = self.next_source_id;
-            self.next_source_id += 1;
-            errdefer c.SDL_free(ptr);
-            try self.sources.append(self.allocator, .{
-                .id = id,
-                .spec = spec,
-                .data = ptr,
-                .len = len,
-                .sdl_owned = true,
-            });
-            return id;
-        }
-
         if (format == .pcm_f32) {
             const copy = try self.allocator.dupe(u8, bytes);
             errdefer self.allocator.free(copy);
@@ -226,7 +209,50 @@ const SdlAudioState = struct {
             return id;
         }
 
-        return error.UnsupportedAudioFormat;
+        const container = audio_decode.detect(bytes) orelse return error.UnsupportedAudioFormat;
+        if (container == .wav) {
+            const io = c.SDL_IOFromConstMem(bytes.ptr, bytes.len) orelse return error.SdlAudioLoadFailed;
+            var spec: c.SDL_AudioSpec = undefined;
+            var buf: ?[*]u8 = null;
+            var len: u32 = 0;
+            if (c.SDL_LoadWAV_IO(io, true, &spec, @ptrCast(&buf), &len)) {
+                const ptr = buf orelse return error.SdlAudioLoadFailed;
+                if (len == 0) {
+                    c.SDL_free(ptr);
+                    return error.InvalidAudioData;
+                }
+                const id = self.next_source_id;
+                self.next_source_id += 1;
+                errdefer c.SDL_free(ptr);
+                try self.sources.append(self.allocator, .{
+                    .id = id,
+                    .spec = spec,
+                    .data = ptr,
+                    .len = len,
+                    .sdl_owned = true,
+                });
+                return id;
+            }
+        }
+
+        var decoded = try audio_decode.decode(self.allocator, bytes);
+        defer decoded.deinit();
+        const pcm = try self.allocator.dupe(u8, std.mem.sliceAsBytes(decoded.samples));
+        errdefer self.allocator.free(pcm);
+        const id = self.next_source_id;
+        self.next_source_id += 1;
+        try self.sources.append(self.allocator, .{
+            .id = id,
+            .spec = .{
+                .format = c.SDL_AUDIO_F32,
+                .channels = @intCast(decoded.channels),
+                .freq = @intCast(decoded.sample_rate),
+            },
+            .data = pcm.ptr,
+            .len = @intCast(pcm.len),
+            .sdl_owned = false,
+        });
+        return id;
     }
 
     fn unloadSource(raw: *anyopaque, backend_source_id: u64) void {
@@ -516,6 +542,28 @@ test "an app without an audio driver starts silently and gets sound when a devic
 
     app.shutdown();
     try std.testing.expectEqual(@as(c.SDL_InitFlags, 0), c.SDL_WasInit(c.SDL_INIT_AUDIO));
+}
+
+test "SDL3 loads WAV, float WAV, Ogg Vorbis, FLAC, and MP3 from content" {
+    const fixtures = @import("decode_fixtures");
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    _ = try initTestApp(&app, "dummy");
+    const svc = app.resources.get(audio.AudioService).?;
+
+    const wav = try svc.loadFromBytes(&fixtures.wav_pcm_s16, .auto);
+    const wav_f32 = try svc.loadFromBytes(&fixtures.wav_float32, .ogg);
+    const ogg = try svc.loadFromBytes(&fixtures.ogg_vorbis, .auto);
+    const flac = try svc.loadFromBytes(&fixtures.flac, .wav);
+    const mp3 = try svc.loadFromBytes(&fixtures.mp3, .auto);
+    try std.testing.expect(svc.unloadSource(wav));
+    try std.testing.expect(svc.unloadSource(wav_f32));
+    try std.testing.expect(svc.unloadSource(ogg));
+    try std.testing.expect(svc.unloadSource(flac));
+    try std.testing.expect(svc.unloadSource(mp3));
+
+    try std.testing.expectError(error.UnsupportedAudioFormat, svc.loadFromBytes("not an audio container", .auto));
+    try std.testing.expectError(error.InvalidAudioData, svc.loadFromBytes(fixtures.ogg_vorbis[0..48], .ogg));
 }
 
 test "a failed startup releases the audio subsystem" {
