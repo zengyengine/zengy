@@ -319,29 +319,18 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const zaudio_pkg_mod = zaudio_dep.module("root");
     const miniaudio_lib = zaudio_dep.artifact("miniaudio");
 
-    const translate_decode = b.addTranslateC(.{
-        .root_source_file = b.path("src/audio/decode/decode_native.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const decode_native_mod = translate_decode.createModule();
-
     const audio_decode_mod = b.createModule(.{
         .root_source_file = b.path("src/audio/decode/decode.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    audio_decode_mod.addImport("decode_native", decode_native_mod);
-    audio_decode_mod.addIncludePath(b.path("src/audio/decode"));
+    audio_decode_mod.addIncludePath(b.path("third_party/stb_vorbis"));
     audio_decode_mod.addIncludePath(zaudio_dep.path("libs/miniaudio"));
+    // The decoders read untrusted files. `NDEBUG` keeps stb_vorbis assertions from aborting on corrupt input.
     audio_decode_mod.addCSourceFile(.{
         .file = b.path("src/audio/decode/decode_native.c"),
-        .flags = &.{ "-std=c99", "-fno-sanitize=undefined" },
-    });
-    audio_decode_mod.addCSourceFile(.{
-        .file = b.path("third_party/stb_vorbis/stb_vorbis.c"),
-        .flags = &.{ "-std=c99", "-fno-sanitize=undefined", "-DSTB_VORBIS_NO_STDIO" },
+        .flags = &.{ "-std=c99", "-fno-sanitize=undefined", "-DNDEBUG" },
     });
     audio_decode_mod.linkLibrary(miniaudio_lib);
 
@@ -474,9 +463,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     audio_sdl3_mod.addImport("audio", audio_mod);
     audio_sdl3_mod.addImport("audio_decode", audio_decode_mod);
     audio_sdl3_mod.addImport("sdl3_c", sdl3_c_mod);
-    audio_sdl3_mod.addAnonymousImport("decode_fixtures", .{
-        .root_source_file = b.path("src/audio/tests/decode_fixtures.zig"),
-    });
 
     const audio_zaudio_mod = b.createModule(.{
         .root_source_file = b.path("src/audio/backends/zaudio/audio_zaudio.zig"),

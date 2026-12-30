@@ -1099,11 +1099,15 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "audio", .mod = audio_mod },
         .{ .name = "zaudio", .mod = zaudio_pkg_mod },
         .{ .name = "audio_zaudio", .mod = audio_zaudio_mod },
-        .{ .name = "decode_fixtures", .mod = audio_fixtures_mod },
     }, null);
     addModuleTest(b, audio_tests_step, "src/audio/tests/decode_tests.zig", target, optimize, true, &.{
         .{ .name = "audio_decode", .mod = audio_decode_mod },
     }, null);
+
+    // The fixtures are wired only for tests, so consumers of these modules never see them.
+    audio_zaudio_mod.addImport("decode_fixtures", audio_fixtures_mod);
+    mods.audio_sdl3_mod.addImport("decode_fixtures", audio_fixtures_mod);
+    audio_tests_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = audio_zaudio_mod })).step);
 
     // SDL3 provider tests. They need the SDL3 library but no display, sound card or controller, so they
     // stay out of the headless `test` step.

@@ -4,10 +4,12 @@
 //! `zig-gamedev/zaudio` (`miniaudio`), supporting WAV, Ogg Vorbis, FLAC, and MP3
 //! from memory without leaking `zaudio` types into `audio-core` or `src/core/`.
 //!
-//! The container is identified from the bytes. WAV, FLAC, and MP3 stay encoded
-//! and are decoded by miniaudio at playback. Ogg Vorbis is decoded at load with
-//! stb_vorbis and stored as an IEEE float WAV, because this miniaudio build does
-//! not include a Vorbis decoder. Corrupt or unsupported bytes fail the load.
+//! The format hint is ignored and the container is identified from the bytes. WAV, FLAC and MP3 stay encoded and
+//! miniaudio decodes them during playback. This miniaudio build has no Vorbis decoder, so Ogg Vorbis is decoded
+//! whole at load, with up to 8 channels and 512 MiB of float32 samples.
+//!
+//! Errors: `error.UnsupportedAudioFormat` for unrecognized bytes, `error.InvalidAudioData` for corrupt input, and
+//! `error.AudioTooLong` for Ogg Vorbis past 512 MiB of samples.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -24,6 +26,12 @@ pub const PROVIDER_ID = "official.audio.zaudio";
 const SourceEntry = struct {
     id: u64,
     bytes: []u8,
+    /// Whether `bytes` came from `audio_decode.decodeToWav`.
+    decoded: bool,
+
+    fn release(self: SourceEntry, allocator: std.mem.Allocator) void {
+        if (self.decoded) audio_decode.freeBytes(allocator, self.bytes) else allocator.free(self.bytes);
+    }
 };
 
 const PlaybackEntry = struct {
@@ -56,7 +64,7 @@ const ZaudioState = struct {
 
         var src_it = self.sources.valueIterator();
         while (src_it.next()) |src| {
-            self.allocator.free(src.bytes);
+            src.release(self.allocator);
         }
         self.sources.deinit(self.allocator);
         self.sources = .empty;
@@ -84,35 +92,28 @@ const ZaudioState = struct {
         const self: *ZaudioState = @ptrCast(@alignCast(raw));
         if (bytes.len == 0) return error.InvalidAudioData;
 
-        const container = audio_decode.detect(bytes) orelse return error.UnsupportedAudioFormat;
-        var encoded_wav: ?[]u8 = null;
-        defer if (encoded_wav) |wav| self.allocator.free(wav);
-        const source_bytes = if (container == .ogg_vorbis) blk: {
-            var decoded = try audio_decode.decode(self.allocator, bytes);
-            defer decoded.deinit();
-            encoded_wav = try audio_decode.encodeFloatWav(self.allocator, &decoded);
-            break :blk encoded_wav.?;
-        } else bytes;
-
-        // Reject containers miniaudio cannot open before the source is stored.
-        const probe = zaudio.Decoder.createFromMemory(
-            source_bytes.ptr,
-            source_bytes.len,
-            zaudio.Decoder.Config.initDefault(),
-        ) catch return error.InvalidAudioData;
-        probe.destroy();
-
-        const copy = try self.allocator.dupe(u8, source_bytes);
-        errdefer self.allocator.free(copy);
-        const id = self.next_source_id;
+        const container = audio_decode.detect(bytes);
+        const decoded = container == .ogg_vorbis;
+        const stored = if (decoded) try audio_decode.decodeToWav(self.allocator, bytes) else blk: {
+            // Unrecognized bytes still reach miniaudio, which also reads AIFF, W64 and RIFX.
+            const probe = zaudio.Decoder.createFromMemory(
+                bytes.ptr,
+                bytes.len,
+                zaudio.Decoder.Config.initDefault(),
+            ) catch return if (container == null) error.UnsupportedAudioFormat else error.InvalidAudioData;
+            probe.destroy();
+            break :blk try self.allocator.dupe(u8, bytes);
+        };
+        const entry: SourceEntry = .{ .id = self.next_source_id, .bytes = stored, .decoded = decoded };
+        errdefer entry.release(self.allocator);
         self.next_source_id += 1;
-        try self.sources.put(self.allocator, id, .{ .id = id, .bytes = copy });
-        return id;
+        try self.sources.put(self.allocator, entry.id, entry);
+        return entry.id;
     }
 
     fn unloadSource(raw: *anyopaque, backend_source_id: u64) void {
         const self: *ZaudioState = @ptrCast(@alignCast(raw));
-        if (self.sources.fetchRemove(backend_source_id)) |kv| self.allocator.free(kv.value.bytes);
+        if (self.sources.fetchRemove(backend_source_id)) |kv| kv.value.release(self.allocator);
     }
 
     fn play(raw: *anyopaque, backend_source_id: u64, settings: audio.PlaybackSettings) anyerror!u64 {
@@ -252,4 +253,44 @@ pub fn module() engine.Module {
         .start = startZaudio,
         .stop = stopZaudio,
     };
+}
+
+test "zaudio loads WAV, Ogg Vorbis, FLAC and MP3 from content" {
+    const testing = std.testing;
+    const fixtures = @import("decode_fixtures");
+    zaudio.init(testing.allocator);
+    defer zaudio.deinit();
+    // Loading needs no output device, so the state is used without starting the engine.
+    var state: ZaudioState = .{ .allocator = testing.allocator };
+    defer state.deinit();
+    var svc = audio.AudioService.init(testing.allocator);
+    defer svc.deinit();
+    svc.setBackend(state.vtable());
+
+    const cases = [_]struct { bytes: []const u8, hint: audio.AudioFormat, frames: u64 }{
+        .{ .bytes = &fixtures.wav_pcm_s16, .hint = .auto, .frames = 8 },
+        .{ .bytes = &fixtures.wav_float32, .hint = .wav, .frames = 8 },
+        .{ .bytes = &fixtures.ogg_vorbis, .hint = .wav, .frames = 64 },
+        .{ .bytes = &fixtures.flac, .hint = .auto, .frames = 64 },
+        .{ .bytes = &fixtures.mp3, .hint = .ogg, .frames = 240 },
+    };
+    for (cases) |case| {
+        const source = try svc.loadFromBytes(case.bytes, case.hint);
+        const entry = state.findSource(state.next_source_id - 1).?;
+        const decoder = try zaudio.Decoder.createFromMemory(entry.bytes.ptr, entry.bytes.len, zaudio.Decoder.Config.initDefault());
+        defer decoder.destroy();
+        var channels: u32 = 0;
+        var rate: u32 = 0;
+        try decoder.getDataFormat(null, &channels, &rate, null);
+        try testing.expectEqual(@as(u32, 1), channels);
+        try testing.expectEqual(@as(u32, 8000), rate);
+        try testing.expectEqual(case.frames, try decoder.getLengthInPCMFrames());
+        try testing.expect(svc.unloadSource(source));
+    }
+    // Left loaded so that shutdown frees a decoded source.
+    _ = try svc.loadFromBytes(&fixtures.ogg_vorbis, .auto);
+
+    try testing.expectError(error.UnsupportedAudioFormat, svc.loadFromBytes("not an audio container", .auto));
+    try testing.expectError(error.InvalidAudioData, svc.loadFromBytes(fixtures.ogg_vorbis[0..48], .ogg));
+    try testing.expectError(error.InvalidAudioData, svc.loadFromBytes(fixtures.flac[0..12], .auto));
 }

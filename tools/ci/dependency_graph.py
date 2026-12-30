@@ -28,6 +28,8 @@ def affected_domains(paths):
             if domain is None:
                 return None
             domains.add(domain)
+        elif path.replace("\\", "/").startswith("third_party/stb_vorbis/"):
+            domains.add("audio")
         elif path.startswith("examples/runtimes/"):
             domains.add("runtime")
         elif parts[0] in {"tools", "apps"}:

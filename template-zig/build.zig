@@ -49,6 +49,7 @@ pub fn build(b: *std.Build) void {
         .{ .source = b.path("LICENSE"), .destination = "LICENSE" },
         .{ .source = sdk.path("LICENSE"), .destination = "licenses/Zengy.txt" },
         .{ .source = sdk.path("third_party/sdl3/LICENSE.txt"), .destination = "licenses/SDL3.txt" },
+        .{ .source = sdk.path("third_party/stb_vorbis/LICENSE.txt"), .destination = "licenses/stb_vorbis.txt" },
         .{ .source = sdk.path("third_party/wgpu/LICENSE-MIT.txt"), .destination = "licenses/wgpu-native-MIT.txt" },
         .{ .source = sdk.path("third_party/wgpu/LICENSE-APACHE.txt"), .destination = "licenses/wgpu-native-APACHE.txt" },
         // Add selected provider binaries and notices from their dependency LazyPaths.

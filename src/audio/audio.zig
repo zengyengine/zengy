@@ -10,22 +10,15 @@ const engine = @import("engine");
 /// Helpers for audio providers that feed voices in blocks.
 pub const voice_feed = @import("voice_feed.zig");
 
-/// Encoded audio container or raw-stream hint passed to backends.
+/// Encoded audio container/stream format hint passed to backends.
 ///
-/// Playback providers identify WAV, Ogg Vorbis, FLAC, and MP3 from the byte
-/// content. `.auto`, `.wav`, `.ogg`, `.flac`, and `.mp3` all use that content
-/// check, so a wrong file extension does not select the decoder. `.pcm_f32` is
-/// raw interleaved IEEE float32 and is not detected from content: the SDL3
-/// provider treats it as stereo samples at 48000 Hz.
-///
-/// Decoded playback samples are the provider's existing PCM representation.
-/// Unsupported containers and corrupt or truncated files fail to load.
+/// The built-in SDL3 and zaudio backends identify WAV, Ogg Vorbis, FLAC and MP3 from the bytes themselves, so
+/// `.auto`, `.wav` and `.ogg` load all four. `.pcm_f32` marks raw samples: SDL3 reads them as interleaved stereo
+/// `f32` at 48000 Hz, and zaudio ignores the hint. Custom backends decide what each hint means.
 pub const AudioFormat = enum {
     auto,
     wav,
     ogg,
-    flac,
-    mp3,
     pcm_f32,
 };
 
@@ -197,12 +190,18 @@ pub const AudioService = struct {
         self.backend = backend;
     }
 
-    /// Loads an audio source from encoded bytes.
+    /// Loads an audio source from the bytes of an audio file. The backend copies what it needs, so `bytes` may be
+    /// freed after the call. Release the handle with `unloadSource`.
     ///
-    /// The active backend detects WAV, Ogg Vorbis, FLAC, and MP3 from `bytes`.
-    /// `format` is a hint; `.pcm_f32` selects the backend's raw float stream.
-    /// Returns `error.MissingAudioBackend` when no backend is registered, and the
-    /// backend's load error when the bytes are unsupported or corrupt.
+    /// The built-in SDL3 and zaudio backends detect WAV, Ogg Vorbis, FLAC and MP3 from `bytes`. SDL3 decodes
+    /// compressed audio whole at load, and zaudio does so for Ogg Vorbis. That decoding accepts up to 8 channels
+    /// and 512 MiB of `f32` samples per source. An Ogg Vorbis file with a damaged or cut-off page is rejected, and
+    /// only its first stream is read. Damage inside MP3 data can go unnoticed and shorten or distort the sound.
+    ///
+    /// Returns `error.MissingAudioBackend` when no backend is registered. The built-in backends return
+    /// `error.UnsupportedAudioFormat` for unrecognized bytes, `error.InvalidAudioData` for corrupt or empty input
+    /// and `error.AudioTooLong` past the decoded size limit. SDL3 returns `error.SdlAudioLoadFailed` for a WAV
+    /// file that SDL rejects, and for unrecognized bytes passed with `.wav` or starting with `RIFF`.
     pub fn loadFromBytes(self: *AudioService, bytes: []const u8, format: AudioFormat) !AudioSourceHandle {
         const be = self.backend orelse return error.MissingAudioBackend;
         const backend_id = try be.loadBytes(be.ctx, bytes, format);
@@ -226,14 +225,20 @@ pub const AudioService = struct {
         return .{ .index = idx, .generation = 1 };
     }
 
-    /// Reads an audio file from disk via `std.Io` and loads it into the backend.
+    /// Reads an audio file from disk via `std.Io` and loads it into the backend with `loadFromBytes`.
     ///
-    /// The container is identified from the file bytes, not from the path
-    /// extension. The file may be at most 64 MiB.
+    /// The read is limited to 64 MiB. The hint passed on is `.wav` or `.ogg` when `path` ends with that
+    /// extension and `.auto` otherwise. The built-in backends detect the format from the contents either way.
     pub fn loadFromFile(self: *AudioService, io: std.Io, path: []const u8) !AudioSourceHandle {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(64 * 1024 * 1024));
         defer self.allocator.free(bytes);
-        return self.loadFromBytes(bytes, .auto);
+        const fmt: AudioFormat = if (std.mem.endsWith(u8, path, ".wav"))
+            .wav
+        else if (std.mem.endsWith(u8, path, ".ogg"))
+            .ogg
+        else
+            .auto;
+        return self.loadFromBytes(bytes, fmt);
     }
 
     /// Unloads a previously loaded `AudioSourceHandle` and invalidates stale handles.

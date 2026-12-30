@@ -7,6 +7,10 @@ from ci import do_pre_commit
 class DependencySelectionTests(unittest.TestCase):
     def test_audio_isolated(self):
         self.assertEqual(targets_for(["src/audio/audio.zig"]), ["test-audio"])
+    def test_audio_decoder_selects_audio_suite(self):
+        for path in ["src/audio/decode/decode.zig", "src/audio/decode/decode_native.c", "third_party/stb_vorbis/stb_vorbis.c"]:
+            self.assertEqual(targets_for([path]), ["test-audio"])
+        self.assertEqual(targets_for(["third_party/sdl3/include/SDL3/SDL.h"]), ["test"])
     def test_core_propagates_transitively(self):
         selected = targets_for(["src/core/world.zig"])
         self.assertIn("test-core", selected)
